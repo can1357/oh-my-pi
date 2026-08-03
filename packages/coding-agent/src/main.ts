@@ -123,6 +123,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import { defaultAutoRestartWatchPaths, ExecutableUpdateMonitor } from "./session/auto-restart";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
@@ -178,6 +179,7 @@ import {
 	cfgImagesNoAutoResize,
 	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
+	cfgSettingsAutoRestartOnUpdate,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
@@ -903,6 +905,24 @@ async function runInteractiveMode(
 		throw error;
 	}
 
+	let autoRestart: ExecutableUpdateMonitor | undefined;
+	if (session.sessionManager.getSessionFile()) {
+		autoRestart = new ExecutableUpdateMonitor({
+			paths: defaultAutoRestartWatchPaths({
+				argv: process.argv,
+				execPath: process.execPath,
+				env: process.env,
+			}),
+			isEnabled: () => cfgSettingsAutoRestartOnUpdate.get(session.settings),
+			onUpdate: () => {
+				mode.showStatus("OMP update detected. Restarting this session…");
+				mode.interruptIdleInputForAutoRestart();
+			},
+		});
+		await autoRestart.prime();
+		autoRestart.start();
+	}
+
 	const reportErrors = async (run: () => Promise<unknown>): Promise<void> => {
 		try {
 			await run();
@@ -940,8 +960,18 @@ async function runInteractiveMode(
 	}
 	mode.settleStartupRun();
 
-	while (true) {
-		await submitInteractiveInput(mode, session, await mode.getUserInput());
+	try {
+		while (true) {
+			if (autoRestart?.updatePending) {
+				await mode.restart();
+				return;
+			}
+			const input = await mode.getUserInput();
+			if (autoRestart?.updatePending && input.cancelled) continue;
+			await submitInteractiveInput(mode, session, input);
+		}
+	} finally {
+		autoRestart?.stop();
 	}
 }
 
