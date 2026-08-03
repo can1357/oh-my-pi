@@ -2381,6 +2381,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return await promise;
 	}
 
+	interruptIdleInputForAutoRestart(): void {
+		this.onInputCallback?.({ text: "", cancelled: true, started: false });
+	}
+
 	#scheduleLoopAutoSubmit(): void {
 		this.#cancelLoopAutoSubmit();
 		if (!this.loopModeEnabled || !this.loopPrompt || this.#isShuttingDown) return;
