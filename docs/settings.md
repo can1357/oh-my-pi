@@ -1140,6 +1140,12 @@ If the composer is empty when a turn ends, omp can ask the active model to predi
 | `composer.predictionAlternatives` | boolean | `false` | Ask for up to four suggestions in the same request instead of one. After inserting one, press `Tab` again to choose another.   |
 | `composer.predictionTimeoutMs`    | number  | `15000` | How long to wait for a prediction, in milliseconds. The minimum is `1000`.                                                     |
 
+### Startup and updates
+
+| Key | Type | Default | Values |
+|---|---|---|---|
+| `settings.autoRestartOnUpdate` | boolean | `false` | When a persisted interactive session's executable is replaced, let the current turn settle, then resume that session with the new executable. Unsaved editor text is retained. |
+
 ### Providers and services
 
 Model/backend ordering for image generation, web search, speech, dictation, and judgments is configured through the corresponding `modelRoles` and `retry.fallbackChains` entries in [Models](#models). This section contains transport and service behavior that remains independent of model selection.
