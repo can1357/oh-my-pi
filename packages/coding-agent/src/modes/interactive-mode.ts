@@ -226,6 +226,7 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
+import { restoreTmuxWindowName, setTmuxWindowName, setTmuxWindowNameEnabled } from "../utils/tmux-session";
 import {
 	aggregateVibeWorkerTokensPerSecond,
 	type VibeOwnerScope,
@@ -376,6 +377,7 @@ import {
 	cfgTuiTextSizing,
 	cfgTuiTight,
 	cfgTuiTitlePrefix,
+	cfgTuiTmuxWindowName,
 	cfgTuiTitleSpinner,
 	cfgMotionResolved,
 	cfgTuiTitleState,
@@ -2479,7 +2481,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			file: () => this.sessionManager.getSessionFile(),
 			cwd: () => this.sessionManager.getCwd(),
 		});
+		setTmuxWindowNameEnabled(cfgTuiTmuxWindowName.get(this.settings));
 		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+		setTmuxWindowName(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 		this.#applyVimModeSetting();
 		this.#syncVimStatus();
 		void this.#syncSessionPinned();
@@ -2497,6 +2501,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),
 			this.sessionManager.onSessionNameChanged(() => {
 				setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+				setTmuxWindowName(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 				this.#handleSessionAccentInputsChanged();
 			}),
 			// Fork and branch adopt a new session file without retitling.
@@ -2867,6 +2872,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return cannotChange(error);
 		}
 		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+		// The tmux window name falls back to the cwd basename for unnamed sessions.
+		setTmuxWindowName(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 		this.statusLine.invalidateVcs();
 		return true;
 	}
@@ -6698,6 +6705,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			reportProgramResume();
 			disposeProgramResume();
 		}
+		restoreTmuxWindowName();
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
 		try {
