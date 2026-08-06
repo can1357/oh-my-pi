@@ -969,6 +969,18 @@ export const cfgDisplayToolActivity = register({
 /** {@link cfgDisplayToolActivity}'s value. */
 export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
+export const cfgDisplayShowUsageModels = register({
+	id: "display.showUsageModels",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Show Usage Models",
+		description: "List models with live usage data in /usage",
+	},
+});
+
 export const cfgDisplayShowTokenUsage = register({
 	id: "display.showTokenUsage",
 	type: "boolean",
