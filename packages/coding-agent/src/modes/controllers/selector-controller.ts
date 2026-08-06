@@ -111,6 +111,7 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { feedback } from "../view-model/chrome/status-notice";
 import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
+import { resolveUsageModelSelectors } from "../../utils/usage-display";
 import { createAgentsHubDeps } from "../agents-hub-deps";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { collapseSharedUsageReports } from "../../session/usage-display";
@@ -633,7 +634,9 @@ export class SelectorController {
 		const activeAccount = currentProvider
 			? this.ctx.session.modelRegistry.authStorage.oauth.identity(currentProvider, this.ctx.session.sessionId)
 			: undefined;
-		const usageModelSelectors = this.ctx.session.getUsageReportingModelSelectors(reports);
+		const usageModelSelectors = resolveUsageModelSelectors(reports, this.ctx.settings, next =>
+			this.ctx.session.getUsageReportingModelSelectors(next),
+		);
 		const menu = this.#claimMenu(kind);
 		const size = this.ctx.shell.size;
 		const dashboard = new UsageDashboardModel({
