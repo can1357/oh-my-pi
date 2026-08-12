@@ -24,11 +24,11 @@ async function loadPluginManager() {
 /**
  * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
  * caches, rediscover skills, file slash commands, and task agents, reset the
- * capability cache, and reconnect MCP servers (rebinding the session's MCP
- * tools). Shared by `/reload-plugins`'s TUI handler and the `handle`-adapter's
- * `reloadPlugins` hook so both honor the command's documented reload scope.
- * Extension hooks, tools, and modules are bound once at session creation and
- * are not rebuilt here; changing them requires restarting omp.
+ * capability cache, reconnect MCP servers (rebinding the session's MCP tools),
+ * and re-import extension modules. Shared by `/reload-plugins`'s TUI handler
+ * and the `handle`-adapter's `reloadPlugins` hook so both honor the command's
+ * documented reload scope. Extensions reload last so their tool and command
+ * registrations retain the same precedence they have at session start.
  */
 export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
 	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
@@ -42,6 +42,7 @@ export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise
 		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
 		await new MCPCommandController(ctx).reloadServers();
 	}
+	await ctx.session.extensionRunner?.reloadExtensions();
 }
 
 const QUICK_START = "/marketplace add anthropics/claude-plugins-official";
