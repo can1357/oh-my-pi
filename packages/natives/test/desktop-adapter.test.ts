@@ -4,12 +4,16 @@ import { desktopEscapeStops, forgetDesktopEscapeStops } from "../native/desktop.
 import * as loaderState from "../native/loader-state.js";
 
 /** A native session class shape whose prototype has exactly `methods`. */
-const abi = (...methods: string[]) => ({ prototype: Object.fromEntries(methods.map(name => [name, () => {}])) });
+const abi = (...methods: string[]) => ({ prototype: Object.fromEntries(methods.map(name => [name, () => { }])) });
 
 describe("desktop native ABI requirements", () => {
 	// Importing the shared native module must stay safe for non-desktop tools, so rejection waits for use.
+	it("leaves an absent desktop export unavailable", () => {
+		expect(adaptDesktopSession(undefined)).toBeUndefined();
+	});
+
 	it.each([
-		["missing desktop export", undefined, /^Unsupported:/],
+		["null desktop export", null, /^Unsupported:/],
 		["legacy execute ABI", abi("execute"), /^Unsupported:/],
 		["pre-zoom ABI", abi("click", "cancel"), /^Unsupported:/],
 		["uncancellable ABI", abi("click", "captureRegion"), /^Unsupported:/],
@@ -22,7 +26,7 @@ describe("desktop native ABI requirements", () => {
 	it("rejects an addon built before the Escape stop count", () => {
 		// Every method present, so only the getter decides; without it the worker reads each run as stopped.
 		const prototype = (escapeStops: boolean) =>
-			new Proxy({}, { get: () => () => {}, has: (_target, key) => escapeStops || key !== "escapeStops" });
+			new Proxy({}, { get: () => () => { }, has: (_target, key) => escapeStops || key !== "escapeStops" });
 		const Current = { prototype: prototype(true) };
 		expect<unknown>(adaptDesktopSession(Current)).toBe(Current);
 		const Stale = adaptDesktopSession({ prototype: prototype(false) });
