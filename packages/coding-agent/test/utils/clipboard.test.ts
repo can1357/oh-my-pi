@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import {
+	copyToClipboard,
 	isClipboardTerminalLocal,
 	readImageFromClipboard,
 	readMacFileUrlsFromClipboard,
@@ -26,6 +27,21 @@ const sequence = (outputs: SpawnOutput[], exitCodes: number[] = []) =>
 const RED_1X1_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+describe("copyToClipboard on Termux", () => {
+	it("does not invoke the native fallback when the Termux helper fails", async () => {
+		on("linux", { TERMUX_VERSION: "0.118" });
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		const spawn = sequence([""], [1]);
+		const nativeSpy = vi.spyOn(native, "copyToClipboard");
+
+		await copyToClipboard("hello");
+
+		expect(spawn.calls).toHaveLength(1);
+		expect(spawn.calls[0]!.cmd).toEqual(["termux-clipboard-set"]);
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
+});
 
 describe("readImageFromClipboard", () => {
 	it.each([

@@ -9,7 +9,7 @@ async function expectRejectionCode(operation: () => Promise<unknown>, codes: rea
 	await expect(operation()).rejects.toThrow(new RegExp(`^(${codes.join("|")}): `));
 }
 
-describe("DesktopSession", () => {
+describe.skipIf(process.platform === "android")("DesktopSession", () => {
 	it("constructs through the factory and reports the complete capability shape", async () => {
 		const session = createDesktopSession({ display: "all" });
 		try {
