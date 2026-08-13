@@ -51,10 +51,8 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 			if libc::setsid() == -1 {
 				return Err(io::Error::last_os_error());
 			}
-			#[cfg(target_os = "linux")]
-			let controlling = libc::ioctl(0, libc::TIOCSCTTY, 0);
-			#[cfg(not(target_os = "linux"))]
-			let controlling = libc::ioctl(0, libc::c_ulong::from(libc::TIOCSCTTY), 0);
+			// The ioctl request parameter's integer type differs between platforms.
+			let controlling = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
 			if controlling == -1 {
 				return Err(io::Error::last_os_error());
 			}
