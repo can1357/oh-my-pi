@@ -1649,8 +1649,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #streamingEditGuard: StreamingEditGuard;
 	readonly #loopGuards: LoopGuards;
-	/** Speculations launched from partial eval source; created on first streamed eval call. */
-	#evalSpeculation: EvalSpeculationStore | undefined;
+	/** Speculations launched from partial eval source. Injected; undefined leaves speculation off. */
+	readonly #evalSpeculation: EvalSpeculationStore | undefined;
 	#promptInFlightCount = 0;
 	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
 	readonly #inFlightDrainWaiters = new Set<() => void>();
