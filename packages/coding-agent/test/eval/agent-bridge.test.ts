@@ -10,12 +10,13 @@ import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { cfgTaskIsolationEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
-import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { SingleResult, StructuredSubagentOutput } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 const managers = new Set<AsyncJobManager>();
 
-function createResult(output: number, overrides: Partial<SingleResult> = {}): SingleResult {
+function createResult(output = 0, overrides: Partial<SingleResult> = {}): SingleResult {
 	return {
 		index: 0,
 		id: "0-Task",
@@ -67,6 +68,83 @@ function mockTaskAgent() {
 		projectAgentsDir: null,
 	});
 }
+
+describe("runEvalAgent options and output", () => {
+	it("maps per-call timeout without changing omission", async () => {
+		const agent: AgentDefinition = {
+			name: "task",
+			description: "Task agent",
+			systemPrompt: "Handle task",
+			source: "bundled",
+		};
+		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+		const runSubprocessSpy = vi.spyOn(taskExecutor, "runSubprocess").mockResolvedValue(createResult());
+		const session = {
+			cwd: "/tmp",
+			settings: Settings.isolated(),
+			getSessionSpawns: () => "*",
+			getSessionFile: () => null,
+		} as unknown as ToolSession;
+		const options = { session: { ...session, asyncJobManager: new AsyncJobManager({}) } };
+		managers.add(options.session.asyncJobManager);
+		for (const timeout of [undefined, 5, 0.0001, 0]) {
+			const handle = await runEvalAgent({ prompt: "do work", timeout }, options);
+			const [snapshot] = (await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, options)).items;
+			expect(snapshot?.status).toBe("completed");
+		}
+
+		expect(runSubprocessSpy.mock.calls[0]?.[0].maxRuntimeMs).toBeUndefined();
+		expect(runSubprocessSpy.mock.calls[1]?.[0].maxRuntimeMs).toBe(5000);
+		expect(runSubprocessSpy.mock.calls[2]?.[0].maxRuntimeMs).toBe(1);
+		expect(runSubprocessSpy.mock.calls[3]?.[0].maxRuntimeMs).toBe(0);
+	});
+
+	it("returns executor-parsed structured data through the public eval bridge", async () => {
+		const agent: AgentDefinition = {
+			name: "task",
+			description: "Task agent",
+			systemPrompt: "Handle task",
+			source: "bundled",
+			output: { type: "object" },
+		};
+		const structuredOutput: StructuredSubagentOutput = {
+			source: "agent",
+			mode: "strict",
+			status: "valid",
+			data: { status: "ok" },
+		};
+		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+		vi.spyOn(taskExecutor, "runSubprocess").mockResolvedValue(
+			createResult(0, { output: "not JSON", structuredOutput, resolvedModel: "openai/gpt-served@upstream:high" }),
+		);
+		const session = {
+			cwd: "/tmp",
+			settings: Settings.isolated(),
+			getSessionSpawns: () => "*",
+			modelRegistry: {
+				getAvailable: () => [
+					{
+						provider: "openai",
+						id: "gpt-served",
+						identity: { class: "openai", family: "gpt" },
+					},
+				],
+			},
+			getSessionFile: () => null,
+		} as unknown as ToolSession;
+		const options = { session: { ...session, asyncJobManager: new AsyncJobManager({}) } };
+		managers.add(options.session.asyncJobManager);
+		const handle = await runEvalAgent({ prompt: "do work", agent: "task", schemaMode: "strict" }, options);
+		const [snapshot] = (await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, options)).items;
+
+		expect(snapshot).toMatchObject({
+			status: "completed",
+			data: { status: "ok" },
+			model: "openai/gpt-served@upstream:high",
+			family: "openai",
+		});
+	});
+});
 
 describe("runEvalAgent turn budget", () => {
 	it.each([

@@ -54,6 +54,19 @@ describe("eval js agent() handle", () => {
 		expect(calls).toEqual([{ name: "__agent__", args: { prompt: "say hi", label: "Greeter" } }]);
 	});
 
+	it("exposes the served model and family after wait()", async () => {
+		const { run } = prelude({
+			__agent__: agentReply(),
+			__wait__: () => ({ items: [{ status: "completed", text: "done", model: "m", family: "gpt" }] }),
+		});
+		expect(
+			await run(`agent("say hi").then(async h => {
+				const before = [h.model, h.family];
+				return [before, await h.wait(), h.model, h.family];
+			})`),
+		).toEqual([[undefined, undefined], "done", "m", "gpt"]);
+	});
+
 	it("maps positional args onto named options in order", async () => {
 		const { calls, run } = prelude({ __agent__: agentReply("legacy", "reviewer") });
 		const schema = { type: "object", properties: { ok: { type: "boolean" } } };
