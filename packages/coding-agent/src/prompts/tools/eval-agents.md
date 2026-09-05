@@ -31,6 +31,7 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
   - `{% if py %}merge=False{% else %}merge: false{% endif %}` forces patch mode, otherwise `task.isolation.merge` decides.
 {% if evalTools %}
   - `tools`: names of tools you defined with {% if py and js %}`@tool` / `tool(fn)`{% else %}{% if py %}`@tool`{% else %}`tool(fn)`{% endif %}{% endif %} that the child may call.
+    - Agents with `restrictTools: true` keep their built-in allowlist.
 {% endif %}
 {% if py and js %}
   - Python: call without `await`; `await agent(…)` returns the final result, not a handle (`await h` = `h.wait()`).
