@@ -66,7 +66,7 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 }
 
 /** One `--json` row; `compat` holds sparse overrides in force with `extraBody` values redacted, null when none. */
-export function toModelJson(model: Model<Api>) {
+function toModelJson(model: Model<Api>) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
 	const metrics = catalogMetricsOf(model);
