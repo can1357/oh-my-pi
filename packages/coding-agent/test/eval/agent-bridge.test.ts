@@ -114,8 +114,13 @@ describe("runEvalAgent options and output", () => {
 			data: { status: "ok" },
 		};
 		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
-		vi.spyOn(taskExecutor, "runSubprocess").mockResolvedValue(
-			createResult(0, { output: "not JSON", structuredOutput, resolvedModel: "openai/gpt-served@upstream:high" }),
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options =>
+			createResult(0, {
+				id: options.id,
+				output: "not JSON",
+				structuredOutput,
+				resolvedModel: "openai/gpt-served@upstream:high",
+			}),
 		);
 		const session = {
 			cwd: "/tmp",
