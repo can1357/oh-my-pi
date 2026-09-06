@@ -270,6 +270,7 @@ export class AuthBrokerClient {
 				parsed = JSON.parse(sse.data);
 			} catch (err) {
 				throw new AuthBrokerError("Auth broker stream returned malformed JSON", {
+					status: response.status,
 					body: sse.data,
 					cause: err,
 				});
@@ -277,6 +278,7 @@ export class AuthBrokerClient {
 			const validated = snapshotStreamEventSchema(parsed);
 			if (validated instanceof type.errors) {
 				throw new AuthBrokerError("Auth broker stream event failed schema validation", {
+					status: response.status,
 					body: validated.summary,
 				});
 			}
@@ -284,7 +286,10 @@ export class AuthBrokerClient {
 			if (!sawFirstEvent) {
 				sawFirstEvent = true;
 				if (event.kind !== "snapshot") {
-					throw new AuthBrokerError("Auth broker stream did not start with snapshot", { body: sse.data });
+					throw new AuthBrokerError("Auth broker stream did not start with snapshot", {
+						status: response.status,
+						body: sse.data,
+					});
 				}
 			}
 			yield event;
