@@ -26,3 +26,11 @@ test.each([
 	expect(models.map(model => model.id)).toEqual([...ids]);
 	for (const model of models) expect(model).toMatchObject({ kind: "stt", api: "openai-transcriptions" });
 });
+
+test("the ChatGPT subscription seeds a zero-tariff dictation model on the Codex route", async () => {
+	const { models } = await compiledSeed("openai-codex", "openai-codex-transcriptions");
+	expect(models.map(model => model.id)).toEqual(["chatgpt-transcribe"]);
+	expect(models[0]).toMatchObject({ kind: "stt", baseUrl: "https://chatgpt.com/backend-api" });
+	// The subscription funds the request, so no per-token tariff may leak in.
+	expect(models[0]!.cost).toMatchObject({ input: 0, output: 0 });
+});
