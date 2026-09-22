@@ -34,8 +34,8 @@ import {
 	runEvalStatus,
 	runEvalWait,
 } from "../handle-bridge";
+import { evalSpeculationFor } from "../speculation/completion-store";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
-import { evalSpeculationFor } from "../speculation";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
 import {
 	EVAL_MCP_BRIDGE_NAME,
