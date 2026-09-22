@@ -187,7 +187,7 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
-import { type EvalSpeculationStore, streamedEvalCell } from "../eval/speculation";
+import { type EvalSpeculationStore, streamedEvalCell } from "../eval/speculation/completion-store";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
