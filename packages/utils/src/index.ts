@@ -3,6 +3,7 @@ export * from "./async";
 export * from "./binary";
 export * from "./bounded-json";
 export * from "./bytes";
+export * from "./catalog-budget";
 export * from "./cgroup";
 export * from "./color";
 export * from "./dirs";
