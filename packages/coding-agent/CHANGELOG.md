@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added experimental `advisor.judgeGate`: the `judge` model role (e.g. TypeSafe Jev) screens each in-progress advisor update, and low-risk updates wait for the next review instead of costing a full advisor turn
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
