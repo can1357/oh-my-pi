@@ -431,6 +431,7 @@ import type {
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SendUserMessageOptions,
+	RoleModelRebindOutcome,
 	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
@@ -1909,6 +1910,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptSequence = 0;
 	#skippedPostTurnSpeculationCompletion: Promise<void> | undefined;
 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
+	/** Default-role ownership comes from selection provenance, never model equality. */
+	#roleBoundModel: Model | undefined;
+	#pendingRoleModelRebind = false;
+	#roleModelRebindInFlight: Promise<RoleModelRebindOutcome> | undefined;
 	#sessionStopContinuationCount = 0;
 	#sessionStopHookActive = false;
 	readonly #secrets: SessionSecrets;
@@ -3160,6 +3165,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
+			await this.#flushPendingRoleModelRebind();
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
@@ -3273,6 +3279,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
 				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
 			}
+			await this.#flushPendingRoleModelRebind();
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
@@ -3993,7 +4000,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
-		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		// A startup fallback retains ownership of its primary, not its active candidate.
+		if (config.modelFromDefaultRole) {
+			this.#roleBoundModel = this.#recovery.retryFallbackPrimary() ?? this.model ?? undefined;
+		}
+		let defaultRoleValue = this.settings.getModelRole("default");
+		cfgModelRoles.listen(this, async () => {
+			this.#advisors.reconcileModelRoles();
+			const next = this.settings.getModelRole("default");
+			if (next === defaultRoleValue) return;
+			defaultRoleValue = next;
+			await this.reapplyDefaultRoleModel();
+		});
 		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
 		this.addDisposer(this.settings.onSessionModelPresetEdit(() => this.#recordModelPreset()));
 		// Re-derive the active model's effective context window when the
@@ -8686,6 +8704,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
+		this.#roleBoundModel = undefined;
+		this.#pendingRoleModelRebind = false;
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -9001,6 +9021,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await withTimeout(
 				(async () => {
 					await this.agent.waitForIdle();
+					await this.#roleModelRebindInFlight?.catch(() => {});
 					await this.#drainInFlightEventHandlers();
 				})(),
 				options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS,
@@ -9325,6 +9346,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The primary model an active retry fallback stands in for; undefined outside a fallback. */
 	retryFallbackPrimary(): Model | undefined {
 		return this.#recovery.retryFallbackPrimary();
+	}
+
+	/** Selector this session returns to when an active retry fallback is released. */
+	get retryFallbackRestoreSelector(): string | undefined {
+		return this.#recovery.retryFallbackRestoreSelector;
 	}
 
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
@@ -15978,15 +16004,99 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
+		await this.#releaseDefaultRoleModel();
 		return this.#models.setModel(model, role, options);
+	}
+
+	/** Reapply a changed default after plan mode restores its entry model. */
+	reapplyDefaultRoleModel(): Promise<RoleModelRebindOutcome> {
+		return this.#queueRoleModelRebind(false);
+	}
+
+	async #releaseDefaultRoleModel(): Promise<void> {
+		this.#roleBoundModel = undefined;
+		this.#pendingRoleModelRebind = false;
+		if (this.#roleModelRebindInFlight) await this.#roleModelRebindInFlight.catch(() => {});
+	}
+
+	async #queueRoleModelRebind(atModelBoundary: boolean): Promise<RoleModelRebindOutcome> {
+		const previous = this.#roleModelRebindInFlight;
+		const run = (async () => {
+			if (previous) await previous.catch(() => {});
+			return this.#applyDefaultRoleModel(atModelBoundary);
+		})();
+		this.#roleModelRebindInFlight = run;
+		try {
+			return await run;
+		} finally {
+			if (this.#roleModelRebindInFlight === run) this.#roleModelRebindInFlight = undefined;
+		}
+	}
+
+	/** These hooks are awaited by agent-core before it starts another request. */
+	async #flushPendingRoleModelRebind(): Promise<void> {
+		try {
+			if (this.#roleModelRebindInFlight) await this.#roleModelRebindInFlight;
+			if (this.#pendingRoleModelRebind) await this.#queueRoleModelRebind(true);
+		} catch (error) {
+			logger.warn("Failed to apply deferred role model rebind", { error: String(error) });
+		}
+	}
+
+	async #applyDefaultRoleModel(atModelBoundary: boolean): Promise<RoleModelRebindOutcome> {
+		const ownedModel = this.#roleBoundModel;
+		if (this.#isDisposed || !ownedModel) return "declined";
+		if (this.#planModeState?.enabled === true) {
+			this.#pendingRoleModelRebind = true;
+			return "deferred-plan-mode";
+		}
+		const resolved = this.#models.resolveRoleModelWithThinking("default");
+		const target = resolved.model;
+		this.#pendingRoleModelRebind = false;
+		if (!target) return "declined";
+		const desiredThinking = resolved.explicitThinkingLevel ? resolved.thinkingLevel : target.thinking?.defaultLevel;
+		if (this.#recovery.retryFallbackRestoreSelector) {
+			if (!this.#recovery.retargetActiveRetryFallbackPrimary(ownedModel, target, desiredThinking)) return "declined";
+			this.#roleBoundModel = target;
+			return "fallback-retargeted";
+		}
+		const current = this.model;
+		const sameModel = modelsAreEqual(current, target);
+		const thinkingMatches = desiredThinking === undefined || desiredThinking === this.configuredThinkingLevel();
+		if (sameModel && thinkingMatches) {
+			this.#roleBoundModel = target;
+			return "unchanged";
+		}
+		if (this.isStreaming && !atModelBoundary) {
+			this.#pendingRoleModelRebind = true;
+			return "deferred-turn";
+		}
+		if (sameModel) {
+			this.#roleBoundModel = target;
+			this.setThinkingLevel(desiredThinking);
+			return "thinking-applied";
+		}
+		const result = await this.#models.setModel(target, "default");
+		if (!result.switched || this.#isDisposed || this.#roleBoundModel !== ownedModel) return "declined";
+		this.#roleBoundModel = target;
+		// ModelControls applies the model's default effort; a role suffix takes precedence.
+		if (desiredThinking !== undefined && desiredThinking !== this.configuredThinkingLevel()) {
+			this.setThinkingLevel(desiredThinking);
+		}
+		return "switched";
 	}
 
 	/** Selects a model for this session without updating persisted model settings. */
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: TemporaryModelOptions,
+		options?: TemporaryModelOptions & { preserveDefaultRole?: boolean },
 	): Promise<void> {
+		if (options?.preserveDefaultRole) {
+			if (this.#roleModelRebindInFlight) await this.#roleModelRebindInFlight.catch(() => {});
+		} else {
+			await this.#releaseDefaultRoleModel();
+		}
 		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}
 
@@ -16006,7 +16116,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Cycles the scoped model set, or all available models when no scope exists. */
-	cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		await this.#releaseDefaultRoleModel();
 		return this.#models.cycleModel(direction);
 	}
 
@@ -16016,15 +16127,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Applies a resolved role model without changing global settings. */
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
+	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
+		await this.#releaseDefaultRoleModel();
 		return this.#models.applyRoleModel(entry);
 	}
 
 	/** Cycles the configured role models in the supplied order. */
-	cycleRoleModels(
+	async cycleRoleModels(
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
+		await this.#releaseDefaultRoleModel();
 		return this.#models.cycleRoleModels(roleOrder, direction);
 	}
 
@@ -17853,6 +17966,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
+		if (this.#roleModelRebindInFlight) await this.#roleModelRebindInFlight.catch(() => {});
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -17877,6 +17991,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
 		const previousUsagePreflightReadyModel = this.#usagePreflightReadyModel;
 		const previousModel = this.model;
+		const previousRoleBoundModel = this.#roleBoundModel;
+		const previousPendingRoleModelRebind = this.#pendingRoleModelRebind;
 		const previousThinkingLevel = this.thinkingLevel;
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
@@ -18061,6 +18177,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#closeAllProviderSessions("session reload");
 			}
 
+			if (switchingToDifferentSession || explicitModel || (!options?.keepModel && targetModel)) {
+				await this.#releaseDefaultRoleModel();
+			}
 			if (targetModel) {
 				const currentModel = this.model;
 				const shouldResetProviderState =
@@ -18251,6 +18370,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here — before the target session's thinking level is unwound —
 			// would push a { previousModel, target-session-thinking } config that
 			// was never a real session state.
+			this.#roleBoundModel = previousRoleBoundModel;
+			this.#pendingRoleModelRebind = previousPendingRoleModelRebind;
 			const rolledBackModel = this.model;
 			const modelRolledBack =
 				rolledBackModel !== previousModel && !routedModelsAreEqual(rolledBackModel, previousModel);
