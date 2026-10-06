@@ -7,6 +7,7 @@ import { findScopedSettings, Settings, settings, withActiveSettings } from "../.
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { settingsThreadService } from "../../src/thread/services/settings";
+import { cfgToolsApproval } from "../../src/tools/settings";
 
 /** Worker-side probe the test calls through the function it registers at boot. */
 export type SettingsProbe = (op: string, ...args: unknown[]) => unknown;
@@ -83,6 +84,11 @@ const probe: SettingsProbe = async (op, ...args) => {
 		case "flush":
 			await instance(args[0]).flush();
 			return true;
+		case "refreshToolApproval": {
+			const target = instance(args[0]);
+			await target.refreshForToolApproval();
+			return cfgToolsApproval.get(target);
+		}
 		case "storage":
 			return instance(args[0]).getStorage() === null;
 		case "same":

@@ -207,6 +207,8 @@ function runRefresh(target: Settings, refresh: SettingsMirrorRefresh): Promise<v
 			return target.flush();
 		case "reloadFromDisk":
 			return target.reloadFromDisk({ includeParents: refresh.includeParents });
+		case "refreshForToolApproval":
+			return target.refreshForToolApproval() ?? Promise.resolve();
 		case "reloadForCwd":
 			return target.reloadForCwd(refresh.cwd);
 	}
