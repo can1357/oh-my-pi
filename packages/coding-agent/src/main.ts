@@ -10,7 +10,6 @@ import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } fr
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
-	bunUpgradeNotice,
 	directoryIsMissing,
 	getAgentDir,
 	getLogPath,
@@ -39,6 +38,7 @@ import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-fla
 import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
+import { bunUpgradeNotice } from "./cli/bun-upgrade-notice";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
@@ -859,6 +859,11 @@ async function runInteractiveMode(
 			checkedVersionPromise.then(newVersion => {
 				if (newVersion) notifyNewVersion(newVersion);
 			});
+		}
+		// Same switch as the update banner above: turning off `startup.checkUpdate` silences both.
+		if (cfgStartupCheckUpdate.get(settings)) {
+			const bunNotice = bunUpgradeNotice(Bun.version);
+			if (bunNotice) mode.showWarning(bunNotice);
 		}
 
 		const advisorConfigWarnings = session.getAdvisorConfigWarnings();
@@ -1892,9 +1897,6 @@ export async function runRootCommand(
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
-		// Interactive only, so print/RPC/ACP output stays clean for scripts and protocol clients.
-		const bunNotice = isInteractive ? bunUpgradeNotice(Bun.version) : undefined;
-		if (bunNotice) notifs.push({ kind: "warn", message: bunNotice });
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
 		// Built-in schema flags are judged on the startup parse, as --goal and --restore are, so a bad schema exits
