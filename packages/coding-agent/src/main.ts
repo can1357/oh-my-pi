@@ -10,6 +10,7 @@ import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } fr
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
+	bunUpgradeNotice,
 	directoryIsMissing,
 	getAgentDir,
 	getLogPath,
@@ -1891,6 +1892,9 @@ export async function runRootCommand(
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
+		// Interactive only, so print/RPC/ACP output stays clean for scripts and protocol clients.
+		const bunNotice = isInteractive ? bunUpgradeNotice(Bun.version) : undefined;
+		if (bunNotice) notifs.push({ kind: "warn", message: bunNotice });
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
 		// Built-in schema flags are judged on the startup parse, as --goal and --restore are, so a bad schema exits
