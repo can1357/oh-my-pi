@@ -43,6 +43,7 @@ import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry
 import {
 	AUTO_THINKING,
 	clampThinkingLevelToCeiling,
+	concreteThinkingLevel,
 	modelSupportsEffortCeiling,
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
@@ -2111,6 +2112,32 @@ export class TurnRecovery {
 		if (!active) return undefined;
 		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
 		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+	}
+
+	/** Selector this session will return to when the active fallback is released. */
+	get retryFallbackRestoreSelector(): string | undefined {
+		return this.#activeRetryFallback?.originalSelector;
+	}
+
+	/** Retarget a role-owned fallback's primary while leaving its active candidate intact. */
+	retargetActiveRetryFallbackPrimary(
+		expectedFrom: Model,
+		model: Model,
+		thinkingLevel: ConfiguredThinkingLevel | undefined,
+	): boolean {
+		if (!this.#activeRetryFallback) return false;
+		const currentPrimary = parseRetryFallbackSelector(
+			this.#activeRetryFallback.originalSelector,
+			this.#host.modelRegistry,
+		);
+		if (!currentPrimary) return false;
+		if (currentPrimary.provider !== expectedFrom.provider || currentPrimary.id !== expectedFrom.id) return false;
+		this.#activeRetryFallback.originalSelector = formatRetryFallbackSelector(
+			model,
+			concreteThinkingLevel(thinkingLevel),
+		);
+		this.#activeRetryFallback.originalThinkingLevel = thinkingLevel;
+		return true;
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
