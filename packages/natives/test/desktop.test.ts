@@ -9,7 +9,29 @@ async function expectRejectionCode(operation: () => Promise<unknown>, codes: rea
 	await expect(operation()).rejects.toThrow(new RegExp(`^(${codes.join("|")}): `));
 }
 
-describe.skipIf(process.platform === "android")("DesktopSession", () => {
+describe("DesktopSession", () => {
+	it.skipIf(process.platform !== "android")("reports an unavailable backend on Android", async () => {
+		const session = createDesktopSession({ display: "all" });
+		try {
+			expect(session.capabilities).toMatchObject({
+				backend: "unavailable",
+				capture: false,
+				input: false,
+				ax: false,
+				backgroundWindowInput: false,
+				takeover: false,
+				capturePermission: "unavailable",
+				inputPermission: "unavailable",
+				axPermission: "unavailable",
+			});
+			await expect(session.capture("desktop")).rejects.toThrow(
+				"CaptureFailed: desktop backend unavailable on this platform",
+			);
+		} finally {
+			await session.close();
+		}
+	});
+
 	it("constructs through the factory and reports the complete capability shape", async () => {
 		const session = createDesktopSession({ display: "all" });
 		try {
@@ -43,6 +65,14 @@ describe.skipIf(process.platform === "android")("DesktopSession", () => {
 				() => session.capture("no-such-window-id-999999"),
 				["WindowNotFound", "InvalidTarget", "CaptureFailed", "PermissionDenied"],
 			);
+		} finally {
+			await session.close();
+		}
+	});
+
+	it.skipIf(process.platform === "android")("rejects coordinate input before capture", async () => {
+		const session = new DesktopSession({ display: "all" });
+		try {
 			await expectRejectionCode(
 				() => session.click("desktop", 1, 1),
 				["InvalidCoordinateFrame", "PermissionDenied"],
