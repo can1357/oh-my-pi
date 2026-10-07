@@ -1055,6 +1055,11 @@ export class TurnRecovery {
 		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
 	}
 
+	/** Allows the next prompt to reconsider the primary without switching during compaction. */
+	releaseRetryFallbackRefusalPin(): void {
+		if (this.#activeRetryFallback) this.#activeRetryFallback.refusalPinned = false;
+	}
+
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
@@ -2726,7 +2731,13 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
+		options: {
+			pinFallback?: boolean;
+			pinFallbackForRefusal?: boolean;
+			apiKey?: string;
+			signal?: AbortSignal;
+			cause: RetryFallbackCause;
+		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2798,10 +2809,13 @@ export class TurnRecovery {
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
+				refusalPinned: options.pinFallbackForRefusal === true,
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
+			this.#activeRetryFallback.refusalPinned =
+				this.#activeRetryFallback.refusalPinned || options.pinFallbackForRefusal === true;
 		}
 		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
@@ -2819,7 +2833,7 @@ export class TurnRecovery {
 		failedMessage: AssistantMessage,
 		options?: {
 			excludeProvider?: string;
-			pinFallback?: boolean;
+			pinFallbackForRefusal?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
 			/** This hop is a classifier-refusal walk, which visits each model at most once per turn. */
@@ -2967,7 +2981,7 @@ export class TurnRecovery {
 					Bun.deepEquals(this.#host.agent.wireTools?.tools, previousWireTools);
 				if (
 					applied &&
-					options?.pinFallback === true &&
+					options?.pinFallbackForRefusal === true &&
 					creditHandle !== undefined &&
 					canRedeemFallbackCredit &&
 					requestSurfaceUnchanged
@@ -3028,8 +3042,8 @@ export class TurnRecovery {
 	 * model switch cannot fix or must not replay: cancellations (abort-flavored
 	 * errors are not model faults), context overflow the live context actually
 	 * exhibits (compaction's job), classifier refusals (chain consult is handled
-	 * on the retryable path with `pinFallback`), and turns that already emitted
-	 * replay-unsafe output.
+	 * on the retryable path with `pinFallbackForRefusal`), and turns that already
+	 * emitted replay-unsafe output.
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
@@ -3120,7 +3134,7 @@ export class TurnRecovery {
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		const active = this.#activeRetryFallback;
 		if (!active) return false;
-		if (active.pinned) return false;
+		if (active.pinned || active.refusalPinned) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
@@ -3659,7 +3673,7 @@ export class TurnRecovery {
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
-					pinFallback: classifierRefusal,
+					pinFallbackForRefusal: classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 					wrapAround: longUsageLimitFallback,
