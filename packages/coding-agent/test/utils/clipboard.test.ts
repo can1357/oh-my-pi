@@ -30,7 +30,7 @@ const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
 describe("copyToClipboard on Termux", () => {
 	it("does not invoke the native fallback when the Termux helper fails", async () => {
-		on("linux", { TERMUX_VERSION: "0.118" });
+		on("android", { TERMUX_VERSION: "0.118" });
 		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 		const spawn = sequence([""], [1]);
 		const nativeSpy = vi.spyOn(native, "copyToClipboard");
@@ -39,6 +39,31 @@ describe("copyToClipboard on Termux", () => {
 
 		expect(spawn.calls).toHaveLength(1);
 		expect(spawn.calls[0]!.cmd).toEqual(["termux-clipboard-set"]);
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
+	it("uses the Termux helper on Android when available", async () => {
+		setPlatform("android");
+		process.env.TERMUX_VERSION = "0.118";
+		const calls: SpawnCall[] = [];
+		spySpawn(calls, "");
+		const nativeSpy = vi.spyOn(native, "copyToClipboard");
+
+		await copyToClipboard("hello");
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.cmd).toEqual(["termux-clipboard-set"]);
+		expect(calls[0]?.options.stdin).toEqual(Buffer.from("hello"));
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
+
+	it("does not use native clipboard or desktop tools on Android without Termux", async () => {
+		setPlatform("android");
+		const spawnSpy = vi.spyOn(Bun, "spawn");
+		const nativeSpy = vi.spyOn(native, "copyToClipboard");
+
+		await copyToClipboard("hello");
+
+		expect(spawnSpy).not.toHaveBeenCalled();
 		expect(nativeSpy).not.toHaveBeenCalled();
 	});
 });
@@ -127,6 +152,29 @@ describe("readImageFromClipboard", () => {
 			expect(nativeSpy).not.toHaveBeenCalled();
 		},
 	);
+
+	it("returns no image on Android without invoking native or desktop clipboard paths", async () => {
+		setPlatform("android");
+		process.env.WSL_INTEROP = "/run/WSL/1_interop";
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		process.env.DISPLAY = ":0";
+		process.env.WAYLAND_DISPLAY = "wayland-0";
+		const spawnSpy = vi.spyOn(Bun, "spawn");
+		const nativeSpy = vi.spyOn(native, "readImageFromClipboard");
+
+		expect(await readImageFromClipboard()).toBeNull();
+		expect(spawnSpy).not.toHaveBeenCalled();
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
+	it("returns null on Termux without spawning anything", async () => {
+		on("linux", { TERMUX_VERSION: "0.118", WSL_DISTRO_NAME: "Ubuntu" });
+		const spawnSpy = vi.spyOn(Bun, "spawn");
+		const nativeSpy = vi.spyOn(native, "readImageFromClipboard");
+
+		expect(await readImageFromClipboard()).toBeNull();
+		expect(spawnSpy).not.toHaveBeenCalled();
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
 });
 
 describe("readMacFileUrlsFromClipboard", () => {
@@ -160,6 +208,32 @@ describe("readTextFromClipboard", () => {
 	const WL_PASTE = ["wl-paste", "--type", "text", "--no-newline"];
 	const XCLIP = ["xclip", "-selection", "clipboard", "-o"];
 	const XSEL = ["xsel", "--clipboard", "--output"];
+
+	it("returns no text on Android without Termux or desktop/native clipboard access", async () => {
+		setPlatform("android");
+		process.env.WSL_INTEROP = "/run/WSL/1_interop";
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		process.env.DISPLAY = ":0";
+		process.env.WAYLAND_DISPLAY = "wayland-0";
+		const spawnSpy = vi.spyOn(Bun, "spawn");
+		const nativeSpy = vi.spyOn(native, "readTextFromClipboard");
+
+		expect(await readTextFromClipboard()).toBe("");
+		expect(spawnSpy).not.toHaveBeenCalled();
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
+
+	it("reads Android text through termux-clipboard-get", async () => {
+		setPlatform("android");
+		process.env.TERMUX_VERSION = "0.118";
+		const calls: SpawnCall[] = [];
+		spySpawn(calls, "from Termux");
+		const nativeSpy = vi.spyOn(native, "readTextFromClipboard");
+
+		expect(await readTextFromClipboard()).toBe("from Termux");
+		expect(calls.map(call => call.cmd)).toEqual([["termux-clipboard-get"]]);
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
 
 	it.each([
 		["xsel when xclip is unavailable on X11", { DISPLAY: ":0" }, [XCLIP, XSEL]],

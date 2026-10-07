@@ -38,6 +38,7 @@ pub mod console_threads;
 pub mod crash_handler;
 #[cfg(target_os = "linux")]
 mod dbus_rt;
+#[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;

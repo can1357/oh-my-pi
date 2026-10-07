@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { createDesktopSession } from "../native/desktop.js";
-import { DesktopSession } from "../native/index.js";
+import { DesktopSession, visibleWidth } from "@oh-my-pi/pi-natives";
+import { createDesktopSession } from "@oh-my-pi/pi-natives/desktop";
 
 const PERMISSION_STATES = ["granted", "denied", "unknown", "unavailable", "prompt-or-granted"];
+const BACKENDS = ["quartz", "x11", "wayland", "win32", "unavailable"];
 
 /** Native rejections carry a `CODE: ` prefix; `operation` must reject with one of `codes`. */
 async function expectRejectionCode(operation: () => Promise<unknown>, codes: readonly string[]): Promise<void> {
@@ -10,34 +11,20 @@ async function expectRejectionCode(operation: () => Promise<unknown>, codes: rea
 }
 
 describe("DesktopSession", () => {
-	it.skipIf(process.platform !== "android")("reports an unavailable backend on Android", async () => {
-		const session = createDesktopSession({ display: "all" });
-		try {
-			expect(session.capabilities).toMatchObject({
-				backend: "unavailable",
-				capture: false,
-				input: false,
-				ax: false,
-				backgroundWindowInput: false,
-				takeover: false,
-				capturePermission: "unavailable",
-				inputPermission: "unavailable",
-				axPermission: "unavailable",
-			});
-			await expect(session.capture("desktop")).rejects.toThrow(
-				"CaptureFailed: desktop backend unavailable on this platform",
-			);
-		} finally {
-			await session.close();
-		}
+	it.skipIf(process.platform !== "android")("imports safely and rejects the unsupported factory on Android", () => {
+		expect(DesktopSession).toBeUndefined();
+		expect(visibleWidth("native", 3)).toBe(6);
+		expect(() => createDesktopSession({ display: "all" })).toThrow(
+			"Unsupported: desktop sessions are not supported on this platform.",
+		);
 	});
 
-	it("constructs through the factory and reports the complete capability shape", async () => {
+	it.skipIf(process.platform === "android")("constructs through the factory and reports the complete capability shape", async () => {
 		const session = createDesktopSession({ display: "all" });
 		try {
 			expect(session).toBeInstanceOf(DesktopSession);
 			const capabilities = session.capabilities;
-			expect(["quartz", "x11", "wayland", "win32", "unavailable"]).toContain(capabilities.backend);
+			expect(BACKENDS).toContain(capabilities.backend);
 			// napi omits `displayServer` when the backend reports none (headless CI).
 			expect(["string", "undefined"]).toContain(typeof capabilities.displayServer);
 			for (const flag of ["capture", "input", "ax", "backgroundWindowInput", "takeover"] as const) {
@@ -58,7 +45,7 @@ describe("DesktopSession", () => {
 		}
 	});
 
-	it("rejects a nonexistent capture target and coordinate input before capture with documented codes", async () => {
+	it.skipIf(process.platform === "android")("rejects a nonexistent capture target with documented codes", async () => {
 		const session = new DesktopSession({ display: "all" });
 		try {
 			await expectRejectionCode(
@@ -82,10 +69,20 @@ describe("DesktopSession", () => {
 		}
 	});
 
-	it("closes idempotently and rejects calls after close with Closed", async () => {
+	it.skipIf(process.platform === "android")("closes idempotently", async () => {
 		const session = new DesktopSession({ display: "all" });
 		await session.close();
 		await session.close();
+	});
+		const session = new DesktopSession({ display: "all" });
+		await session.close();
+		await session.close();
+	});
+
+	it.skipIf(process.platform === "android")("rejects calls after close with Closed", async () => {
+		const session = new DesktopSession({ display: "all" });
+		await session.close();
+
 		await expectRejectionCode(() => session.capture("desktop"), ["Closed"]);
 		await expectRejectionCode(() => session.listWindows(), ["Closed"]);
 		await expectRejectionCode(() => session.click("desktop", 1, 1), ["Closed"]);
