@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Breaking Changes
+### Added
+
+- Added `todo.sticky` setting (default on). Turn it off to stop pinning the todo list above the editor so it scrolls away with the transcript.
+
+### Changed
 
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
 
