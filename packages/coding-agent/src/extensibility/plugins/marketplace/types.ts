@@ -11,8 +11,8 @@
 
 // ── Plugin ID helpers ────────────────────────────────────────────────
 
-const NAME_RE = /^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
-const MAX_NAME_LENGTH = 64;
+export const NAME_RE = /^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
+export const MAX_NAME_LENGTH = 64;
 const MAX_ID_LENGTH = 128;
 
 /** Validate a plugin or marketplace name segment. */
@@ -53,8 +53,11 @@ export function parsePluginId(id: string): { name: string; marketplace: string }
 	return { name, marketplace };
 }
 
+/** Bare single-segment plugin source name (non-empty, not `.` or `..`, no path separators). Lookaround-free for RE2. */
+export const BARE_PLUGIN_SOURCE_RE = /^(?:[^./\\][^/\\]*|\.[^./\\][^/\\]*|\.\.[^/\\]+)$/;
+
 export function isBarePluginSourceName(source: string): boolean {
-	return source.length > 0 && source !== "." && source !== ".." && !/[/\\]/.test(source);
+	return BARE_PLUGIN_SOURCE_RE.test(source);
 }
 
 // ── Marketplace catalog (from marketplace.json in a marketplace repo) ─

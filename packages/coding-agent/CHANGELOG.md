@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a JSON Schema for `marketplace.json` catalogs (`marketplace-schema.json`) so marketplace authors can validate catalogs in their editor or CI; the docs' example `$schema` now points to it instead of a URL that returned 404 ([#15506](https://github.com/can1357/oh-my-pi/pull/15506) by [@sonsu-lee](https://github.com/sonsu-lee))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
