@@ -10,11 +10,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger, renameWithRetries } from "@oh-my-pi/pi-utils";
-import {
-	MarketplaceCatalogSchema,
-	MarketplacePluginEntrySchema,
-	MarketplacePluginEntryWithRootSchema,
-} from "./schema";
+import { MarketplaceCatalogSchema, MarketplacePluginEntrySchema, MarketplacePluginEntryWithRootSchema } from "./schema";
 import { type MarketplaceCatalog, type MarketplaceSourceType, nameSegmentCollisionKey } from "./types";
 
 const GIT_CLONE_TIMEOUT_MS = 30 * 60 * 1000;

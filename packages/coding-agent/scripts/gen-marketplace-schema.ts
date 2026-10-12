@@ -29,6 +29,21 @@ export function renderMarketplaceSchema(): string {
 			description: "Plugins offered by this marketplace.",
 		},
 	};
+	const hasPluginRoot = {
+		properties: {
+			metadata: {
+				type: "object",
+				properties: {
+					pluginRoot: {
+						type: "string",
+						minLength: 1,
+					},
+				},
+				required: ["pluginRoot"],
+			},
+		},
+		required: ["metadata"],
+	};
 	const schema = {
 		$schema: "https://json-schema.org/draft/2020-12/schema",
 		$id: MARKETPLACE_SCHEMA_URL,
@@ -36,37 +51,27 @@ export function renderMarketplaceSchema(): string {
 		description: "Schema for .omp-plugin/marketplace.json and .claude-plugin/marketplace.json read by omp.",
 		...rootJson,
 		properties,
-		if: {
-			properties: {
-				metadata: {
-					type: "object",
-					properties: {
-						pluginRoot: {
-							type: "string",
-							minLength: 1,
-						},
+		anyOf: [
+			{
+				...hasPluginRoot,
+				properties: {
+					...hasPluginRoot.properties,
+					plugins: {
+						type: "array",
+						items: MarketplacePluginEntryWithRootSchema.toJsonSchema(),
 					},
-					required: ["pluginRoot"],
 				},
 			},
-			required: ["metadata"],
-		},
-		then: {
-			properties: {
-				plugins: {
-					type: "array",
-					items: MarketplacePluginEntryWithRootSchema.toJsonSchema(),
+			{
+				not: hasPluginRoot,
+				properties: {
+					plugins: {
+						type: "array",
+						items: MarketplacePluginEntrySchema.toJsonSchema(),
+					},
 				},
 			},
-		},
-		else: {
-			properties: {
-				plugins: {
-					type: "array",
-					items: MarketplacePluginEntrySchema.toJsonSchema(),
-				},
-			},
-		},
+		],
 	};
 	return `${JSON.stringify(schema, null, "\t")}\n`;
 }
