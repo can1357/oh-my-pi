@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type EmbeddedAddon,
@@ -72,6 +73,80 @@ describe("native addon embedding", () => {
 		const extracted = embeddedAddonPath(cacheDir, embeddedAddon.file);
 		expect(extractEmbeddedAddon({ file: embeddedAddon.file, targetDir: cacheDir })).toBe(extracted);
 		expect(await Bun.file(extracted).text()).toBe(addon);
+	});
+
+	it("extracts the Android ARM64 addon from a standalone executable", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi natives embed-"));
+		const nativeDir = path.join(root, "native");
+		const cacheDir = path.join(root, "cache");
+		const executablePath = path.join(root, "native-embed-smoke");
+		const addon = "binary__piNativesV18_1_1\0";
+		try {
+			await Promise.all([fs.mkdir(nativeDir), fs.mkdir(cacheDir)]);
+			await Bun.write(path.join(nativeDir, "pi_natives.android-arm64.node"), addon);
+			const embeddedFiles = await embeddedAddonFiles({
+				platform: "android",
+				arch: "arm64",
+				nativeDir,
+				version: "18.1.1",
+			});
+			for (const [filePath, contents] of Object.entries(embeddedFiles)) {
+				await Bun.write(filePath, contents);
+			}
+
+			const runner = path.join(root, "run-compiled.ts");
+			await Bun.write(
+				runner,
+				[
+					`import { embeddedAddon } from ${JSON.stringify(path.join(nativeDir, "embedded-addon.js"))};`,
+					`import { extractEmbeddedAddon } from ${JSON.stringify(path.join(import.meta.dir, "../native/loader-state.js"))};`,
+					`const targetDir = process.env.EMBEDDED_TEST_CACHE_DIR;`,
+					`if (!targetDir) throw new Error("Missing embedded test cache directory");`,
+					`const addonPath = extractEmbeddedAddon({ file: embeddedAddon.file, targetDir });`,
+					`if (!addonPath) throw new Error("No embedded addon was extracted");`,
+					`process.stdout.write(JSON.stringify({ embeddedAddon, addonPath, addon: await Bun.file(addonPath).text() }));`,
+				].join("\n"),
+			);
+			const output = await Bun.build({
+				entrypoints: [runner],
+				target: "bun",
+				files: embeddedFiles,
+				compile: { outfile: executablePath },
+				throw: false,
+			});
+			if (!output.success) {
+				throw new Error(
+					`Standalone embedded addon build failed:\n${output.logs.map(log => log.message).join("\n")}`,
+				);
+			}
+
+			const result = Bun.spawnSync([executablePath], {
+				cwd: root,
+				env: { ...Bun.env, EMBEDDED_TEST_CACHE_DIR: cacheDir },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			const loaded = JSON.parse(result.stdout.toString()) as {
+				embeddedAddon: EmbeddedAddon;
+				addonPath: string;
+				addon: string;
+			};
+			expect(loaded.embeddedAddon.platformTag).toBe("android-arm64");
+			expect(loaded.embeddedAddon.version).toBe("18.1.1");
+			const { filename, size, hash } = loaded.embeddedAddon.file;
+			expect({ filename, size, hash }).toEqual({
+				filename: "pi_natives.android-arm64.node",
+				size: addon.length,
+				hash: Bun.hash.xxHash64(addon).toString(16).padStart(16, "0"),
+			});
+			const extracted = embeddedAddonPath(cacheDir, loaded.embeddedAddon.file);
+			expect(loaded.addonPath).toBe(extracted);
+			expect(loaded.addon).toBe(addon);
+			expect(await Bun.file(extracted).text()).toBe(addon);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 });
 
