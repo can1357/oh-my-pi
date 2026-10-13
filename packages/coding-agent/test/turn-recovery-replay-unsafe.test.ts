@@ -146,6 +146,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 			getLastModelChangeRole: () => options.lastModelChangeRole,
 			getBranch: () => [],
 			getBranchView: () => [],
+			iterateBranch: () => [],
 			getSessionId: () => "test-session",
 		} as never,
 		persistedAssistantEntryId: () => undefined,

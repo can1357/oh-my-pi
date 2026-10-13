@@ -1281,14 +1281,14 @@ export class TurnRecovery {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = branch.findLast(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				sessionMessagePersistenceKey(entry.message) === persistenceKey &&
-				(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
-		);
+		let branchEntry: SessionEntry | undefined;
+		for (const entry of this.#host.sessionManager.iterateBranch("message")) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			if (sessionMessagePersistenceKey(entry.message) !== persistenceKey) continue;
+			if (!sameMessageContent(entry.message, message) && !this.#isSameAssistantMessage(entry.message, message))
+				continue;
+			branchEntry = entry;
+		}
 		if (!branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
@@ -1305,21 +1305,19 @@ export class TurnRecovery {
 
 	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
 		if (this.#pendingRetryErrors.length === 0) return [];
-		const branch = this.#host.sessionManager.getBranchView();
 		const branchById = new Map<string, SessionEntry>();
-		for (const entry of branch) {
-			branchById.set(entry.id, entry);
+		const byKey = new Map<string, SessionEntry>();
+		for (const entry of this.#host.sessionManager.iterateBranch("message")) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const key = sessionMessagePersistenceKey(entry.message);
+			if (this.#pendingRetryErrors.some(pending => pending.entryId === entry.id)) branchById.set(entry.id, entry);
+			if (key && this.#pendingRetryErrors.some(pending => pending.persistenceKey === key)) byKey.set(key, entry);
 		}
 		const retryErrors: RetryErrorUpdate[] = [];
 		for (const pending of this.#pendingRetryErrors) {
 			let entry = branchById.get(pending.entryId);
 			if (entry?.type !== "message" || entry.message.role !== "assistant") {
-				entry = branch.findLast(
-					candidate =>
-						candidate.type === "message" &&
-						candidate.message.role === "assistant" &&
-						sessionMessagePersistenceKey(candidate.message) === pending.persistenceKey,
-				);
+				entry = byKey.get(pending.persistenceKey);
 			}
 			if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
 			let retryRecovery: AssistantRetryRecovery;
@@ -1350,6 +1348,7 @@ export class TurnRecovery {
 				};
 			}
 			entry.message.retryRecovery = retryRecovery;
+			this.#host.sessionManager.updateEntry(entry);
 			retryErrors.push({
 				entryId: entry.id,
 				persistenceKey: pending.persistenceKey,
@@ -1851,17 +1850,8 @@ export class TurnRecovery {
 	}
 
 	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchIndex = branch.findLastIndex(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				this.#isSameAssistantMessage(entry.message, assistantMessage),
-		);
-		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
-		// A branch entry's parent is the entry before it on the branch.
-		const parentEntry =
-			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
+		const branchEntry = this.#findPersistedAssistantEntry(assistantMessage);
+		const parentEntry = branchEntry?.parentId ? this.#host.sessionManager.getEntry(branchEntry.parentId) : undefined;
 		const prunePrompt = parentEntry?.type === "custom_message";
 
 		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
@@ -1872,23 +1862,24 @@ export class TurnRecovery {
 		}
 
 		if (!branchEntry) return;
-		this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
+		const cutEntry = prunePrompt ? parentEntry : branchEntry;
+		if (cutEntry) this.#cutBranchBefore(cutEntry);
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 
 	/**
-	 * Move the persisted leaf to the parent of `branch[cutIndex]`, dropping that entry and the rest of the
+	 * Move the persisted leaf to the parent of `cutEntry`, dropping that entry and the rest of the
 	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
 	 * not to the discarded turn, and active context keeps them too.
 	 */
-	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
-		const parentId = branch[cutIndex]!.parentId;
-		const kept = branch
-			.slice(cutIndex + 1)
-			.filter(
-				(entry): entry is CustomMessageEntry =>
-					entry.type === "custom_message" && entry.excludeFromContext === true,
-			);
+	#cutBranchBefore(cutEntry: SessionEntry): void {
+		const parentId = cutEntry.parentId;
+		const kept: CustomMessageEntry[] = [];
+		for (const entry of this.#host.sessionManager.iterateBranch(undefined, { newestFirst: true })) {
+			if (entry.id === cutEntry.id) break;
+			if (entry.type === "custom_message" && entry.excludeFromContext === true) kept.push(entry);
+		}
+		kept.reverse();
 		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
@@ -1919,32 +1910,15 @@ export class TurnRecovery {
 	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		this.removeAssistantMessageFromActiveContext(assistantMessage);
 
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = this.#assistantBranchEntry(branch, assistantMessage);
+		const branchEntry = this.#findPersistedAssistantEntry(
+			assistantMessage,
+			this.#host.persistedAssistantEntryId(assistantMessage),
+		);
 		if (!branchEntry) {
 			return undefined;
 		}
-		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
+		this.#cutBranchBefore(branchEntry);
 		return branchEntry.id;
-	}
-
-	/** The branch entry persisting `message`: its recorded entry id, else the last assistant entry with the same content. */
-	#assistantBranchEntry(branch: readonly SessionEntry[], message: AssistantMessage): SessionEntry | undefined {
-		const persistedEntryId = this.#host.persistedAssistantEntryId(message);
-		return (
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, message),
-			)
-		);
 	}
 
 	/** Index of the last assistant message in `messages` that is `message`, or -1. */
@@ -1956,6 +1930,15 @@ export class TurnRecovery {
 		return -1;
 	}
 
+	#findPersistedAssistantEntry(message: AssistantMessage, preferredId?: string): SessionEntry | undefined {
+		let latest: SessionEntry | undefined;
+		for (const entry of this.#host.sessionManager.iterateBranch("message")) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			if (entry.id === preferredId) return entry;
+			if (this.#isSameAssistantMessage(entry.message, message)) latest = entry;
+		}
+		return latest;
+	}
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
 		return (
 			left === right ||
@@ -4251,8 +4234,7 @@ export class TurnRecovery {
 			}
 		}
 		const anchor = messages[replayStart - 1] as AssistantMessage;
-		const branch = this.#host.sessionManager.getBranchView();
-		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
+		const anchorEntry = this.#findPersistedAssistantEntry(anchor, this.#host.persistedAssistantEntryId(anchor));
 		if (anchorEntry) {
 			this.#host.withBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);

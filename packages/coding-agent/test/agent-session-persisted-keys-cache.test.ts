@@ -38,7 +38,7 @@ it("does not duplicate a message on re-persist attempts", async () => {
 
 it("caches missing-key checks across a growing branch", async () => {
 	const { sessionManager, persist } = setup();
-	const getBranch = spyOn(sessionManager, "getBranchView");
+	const getBranch = spyOn(sessionManager, "iterateBranch");
 	for (let i = 0; i < 25; i++) await persist(user(`Cache perf ${i}`, 2000 + i));
 	expect(getBranch).toHaveBeenCalledTimes(1);
 	getBranch.mockRestore();

@@ -41,6 +41,7 @@ import {
 	resolveRetryFallbackChainKey,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -1626,16 +1627,13 @@ describe("fail-closed revival", () => {
 		{ name: "between open's snapshot read and its adoption", inSnapshotRead: true },
 	])("refuses a transcript deleted $name", async ({ inSnapshotRead }) => {
 		const { sessionFile, revive } = await peeked();
-		const originalReadText = FileSessionStorage.prototype.readText;
 		if (!inSnapshotRead) await fs.promises.rm(sessionFile);
 		else {
-			vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
-				this: FileSessionStorage,
-				p: string,
-			) {
-				const text = await originalReadText.call(this, p);
-				await fs.promises.rm(p);
-				return text;
+			const originalVisit = sessionLoader.visitSessionFileForResume;
+			vi.spyOn(sessionLoader, "visitSessionFileForResume").mockImplementationOnce(async (filePath, visit, options) => {
+				const snapshot = await originalVisit(filePath, visit, options);
+				await fs.promises.rm(filePath);
+				return snapshot;
 			});
 		}
 

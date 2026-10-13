@@ -939,7 +939,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 				timestamp: now,
 			}),
 		);
-
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(notices()).toHaveLength(0);
 	});

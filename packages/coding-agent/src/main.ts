@@ -1407,7 +1407,23 @@ export async function createSessionManager(
 	if (parsed.continue) {
 		const manager = await continueRecent();
 		// Nothing to resume (none left, or all open elsewhere): start up as a plain launch would.
-		if (manager.getEntries().length === 0) parsed.continue = false;
+		if (manager.getEntryCount() === 0) parsed.continue = false;
+		return manager;
+	}
+	// A named session is new: it never auto-resumes.
+	if (sessionDir || sessionId !== undefined) {
+		return SessionManager.create(
+			cwd,
+			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
+			undefined,
+			{ sessionId },
+		);
+	}
+	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
+	// an explicit startup goal starts fresh.
+	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
+		const manager = await continueRecent();
+		if (manager.getEntryCount() > 0) parsed.continue = true;
 		return manager;
 	}
 	// A named session is new: it never auto-resumes.
@@ -2188,7 +2204,7 @@ export async function runRootCommand(
 		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
-			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
+			const pendingToolWarning = describePendingToolCalls(sessionManager.iterateBranch());
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
 					sessionId: sessionManager.getSessionId(),

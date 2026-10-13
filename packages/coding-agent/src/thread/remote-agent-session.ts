@@ -100,13 +100,14 @@ import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-con
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
-	buildSessionContext,
+	type BuildSessionContextOptions,
+	buildSessionContextFromLeafPath,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
-import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -394,10 +395,15 @@ export class RemoteAgentSession implements AgentViewSession {
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
+			getBranchMatching: predicate =>
+				this.#entryIndex
+					.metadataPath()
+					.filter(predicate)
+					.map(metadata => this.#entryIndex.get(metadata.id, false)!),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
 			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),
-			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
+			getConversationTip: () => this.#entryIndex.conversationTip(),
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
 			ensureOnDisk: () => this.#command("ensureOnDisk"),
@@ -617,13 +623,14 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Display transcript built on main from the mirrored entries (already in display form) and leaf. */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
 		const keepLive = options?.keepInFlightToolCalls === true && this.#state.isStreaming;
-		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
+		const contextOptions: BuildSessionContextOptions = {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
-		});
+		};
+		return buildSessionContextFromLeafPath(this.#entryIndex.contextLeafPath(contextOptions), contextOptions);
 	}
 
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {

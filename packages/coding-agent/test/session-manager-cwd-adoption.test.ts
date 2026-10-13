@@ -111,7 +111,7 @@ describe("SessionManager cwd adoption on resume", () => {
 		}
 	});
 
-	it("opens a session whose project directory is gone at the launch cwd with one full read", async () => {
+	it("opens a session whose project directory is gone at the launch cwd without a whole-file read", async () => {
 		const launch = makeTempDir();
 		const store = makeTempDir();
 		const file = await writeOrphanedSession(store);
@@ -129,6 +129,7 @@ describe("SessionManager cwd adoption on resume", () => {
 		expect(manager.getCwd()).toBe(path.resolve(launch));
 		// /new and /branch anchor to the launch cwd, not the deleted project's store.
 		expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(launch));
-		expect(storage.fullReads).toBe(1);
+		// Resume streams the journal; it never buffers the whole file as one string.
+		expect(storage.fullReads).toBe(0);
 	});
 });
