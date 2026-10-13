@@ -55,7 +55,7 @@ import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
-import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+import type { SessionContext, SessionContextEntryMetadata, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 import type { TranscriptViewOptions } from "./transcript-view";
 
@@ -211,13 +211,15 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getEntries(): SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/** Active-branch entries whose metadata matches, read without materializing the rest of the branch. */
+	getBranchMatching(predicate: (metadata: SessionContextEntryMetadata) => boolean): SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
 	getCompactionCount(): number;
 	/** Prompt-cache token counters for this session's own assistant turns since the latest compaction or reset. */
 	getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
-	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
+	/** The newest entry that moves the conversation, when the active branch ends at it (`SessionEntryIndex.conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/**
 	 * history.db holding the session's idle recap journal; undefined: the process agent dir's. Absent on a

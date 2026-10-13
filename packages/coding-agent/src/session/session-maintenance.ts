@@ -156,7 +156,7 @@ import {
 } from "./role-models";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
-	buildSessionContext,
+	buildSessionContextFromLeafPath,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
@@ -997,7 +997,7 @@ export class SessionMaintenance {
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return;
 		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getContextBranch();
 		const boundaryId =
 			branch.findLast(entry => entry.type === "compaction" || entry.type === "reset_boundary")?.id ??
 			branch[0]?.id ??
@@ -1263,7 +1263,7 @@ export class SessionMaintenance {
 			}
 		};
 		assertCurrent();
-		const branchEntries = manager.getModelBranch();
+		const branchEntries = manager.getModelContextBranch(model);
 		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
@@ -1974,7 +1974,7 @@ export class SessionMaintenance {
 					),
 				);
 			}
-			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
+			const pathEntries = snapshot?.entries ?? this.#branchForCompactionPreparation(effectiveSettings, activeModel);
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
 				// Check why we can't compact
@@ -2351,6 +2351,15 @@ export class SessionMaintenance {
 		return this.#emitLifecycleEvent({ type: "manual_compaction_end", aborted, errorMessage }, false);
 	}
 
+	/** Opaque remote summaries require the original history when preparation cannot reuse them. */
+	#branchForCompactionPreparation(settings: EngineCompactionSettings, model: Model | undefined): SessionEntry[] {
+		const branch = this.#host.sessionManager.getModelContextBranch(model);
+		const latest = getLatestCompactionEntry(branch);
+		return latest && model && !remotePreserveReusable(latest.preserveData, model, settings)
+			? this.#host.sessionManager.getModelBranch()
+			: branch;
+	}
+
 	/**
 	 * Whether the branch changed since `sourceLeafId` in a way that invalidates
 	 * the prepared compaction: the source leaf left the branch entirely, or an
@@ -2367,19 +2376,22 @@ export class SessionMaintenance {
 	 * new leaf.
 	 */
 	#branchRewrittenSince(sourceLeafId: string | undefined): boolean {
-		const branch = this.#host.sessionManager.getBranch();
-		const start = sourceLeafId ? branch.findIndex(entry => entry.id === sourceLeafId) + 1 : branch.length;
-		if (sourceLeafId && start === 0) return true;
-		return branch
-			.slice(start)
-			.some(
-				entry =>
-					isTranscriptEntry(entry) ||
-					(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
-					entry.type === "branch_summary" ||
-					entry.type === "compaction" ||
-					entry.type === "reset_boundary",
-			);
+		if (!sourceLeafId) {
+			return false;
+		}
+		for (const entry of this.#host.sessionManager.iterateBranch(undefined, { newestFirst: true })) {
+			if (entry.id === sourceLeafId) return false;
+			if (
+				isTranscriptEntry(entry) ||
+				(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
+				entry.type === "branch_summary" ||
+				entry.type === "compaction" ||
+				entry.type === "reset_boundary"
+			) {
+				return true;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -2392,8 +2404,8 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
-		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
+		const entries = this.#branchForCompactionPreparation(settings, model);
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
 		if (!preparation)
 			throw new ManualCompactionNoOpError("Nothing to compact (session too small or already rolled over)");
@@ -2495,7 +2507,23 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
-		const branch = this.#host.sessionManager.getModelBranch();
+		if (reason === "threshold" && !options.explicitNewContextRequest) {
+			const fixedContextExceedsBand = this.#fixedContextExceedsRecoveryBand();
+			if (fixedContextExceedsBand) {
+				const sessionId = this.#host.sessionManager.getSessionId();
+				if (this.#fixedContextDeadEndNotifiedSessionId !== sessionId) {
+					this.#host.emitNotice(
+						"warning",
+						this.#compactionDeadEndWarning("clear large tool output"),
+						"compaction",
+					);
+					this.#fixedContextDeadEndNotifiedSessionId = sessionId;
+				}
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
+			this.#fixedContextDeadEndNotifiedSessionId = undefined;
+		}
+		const branch = this.#branchForCompactionPreparation(settings, model);
 		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
@@ -2536,7 +2564,7 @@ export class SessionMaintenance {
 				const hookResult = (await this.#host.extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
-					branchEntries: this.#host.sessionManager.getModelBranch(),
+					branchEntries: branch,
 					customInstructions: undefined,
 					signal: controller.signal,
 				})) as SessionBeforeCompactResult | undefined;
@@ -2666,6 +2694,7 @@ export class SessionMaintenance {
 				const entry = this.#host.sessionManager.getLatestCompaction();
 				if (entry) {
 					entry.warning = warning;
+					this.#host.sessionManager.updateEntry(entry);
 					await this.#host.sessionManager.rewriteEntries();
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
@@ -3171,7 +3200,7 @@ export class SessionMaintenance {
 		if (!model) return clear();
 		const settings = this.#compactionSettings;
 		const effectiveSettings = resolveMethodSettings(settings, method);
-		const fullBranch = this.#host.sessionManager.getModelBranch();
+		const fullBranch = this.#branchForCompactionPreparation(effectiveSettings, model);
 		// A bridge runs while a tool call is pending: summarize what preceded the call, which is exactly the
 		// prefix its warm cache entry holds; the call and its coming result stay in the kept tail.
 		const pendingEntry = run.bridge
@@ -3297,25 +3326,42 @@ export class SessionMaintenance {
 		) {
 			return false;
 		}
-		const branch = this.#host.sessionManager.getBranch();
-		const leafIdx = findCompactionSnapshot(branch, armed.snapshotLeafId);
-		if (leafIdx < 0) return false;
-		const nativeAnthropic = isRecord(armed.result.preserveData?.anthropicCompaction);
-		if (leafIdx < branch.length - 1) {
-			const keptIdx = branch.findIndex(entry => entry.id === armed.result.firstKeptEntryId);
-			if (keptIdx < 0 && !(nativeAnthropic && armed.result.firstKeptEntryId === "")) return false;
+		let snapshotFound = false;
+		let hasLaterEntries = false;
+		let keptFound = false;
+		for (const entry of this.#host.sessionManager.iterateBranch(undefined, { newestFirst: true })) {
+			if (entry.id === armed.result.firstKeptEntryId) keptFound = true;
+			if (entry.id === armed.snapshotLeafId) {
+				snapshotFound = true;
+				if (!hasLaterEntries || !armed.result.firstKeptEntryId || keptFound) break;
+				continue;
+			}
+			if (!snapshotFound) {
+				hasLaterEntries = true;
+				if (
+					entry.type === "compaction" ||
+					entry.type === "reset_boundary" ||
+					(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)
+				) {
+					return false;
+				}
+			} else if (keptFound) {
+				break;
+			}
 		}
+		if (!snapshotFound) return false;
+		const nativeAnthropic = isRecord(armed.result.preserveData?.anthropicCompaction);
+		if (hasLaterEntries && !keptFound && !(nativeAnthropic && armed.result.firstKeptEntryId === "")) return false;
 		const projected = this.#projectCompactedContextTokens({
 			...armed.result,
 			method: armed.method,
 			providerReplayThroughEntryId:
 				armed.result.providerReplayThroughEntryId ??
-				(isRecord(armed.result.preserveData?.openaiRemoteCompaction) ||
-				(nativeAnthropic && leafIdx < branch.length - 1)
+				(isRecord(armed.result.preserveData?.openaiRemoteCompaction) || (nativeAnthropic && hasLaterEntries)
 					? armed.snapshotLeafId
 					: undefined),
 		});
-		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+		const branchCurrentTokens = this.#projectCurrentBranchContextTokens();
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -3336,7 +3382,7 @@ export class SessionMaintenance {
 		if (branchCurrentTokens - nonMessageTokens > emptyWrapperTokens && projected >= branchCurrentTokens) {
 			return false;
 		}
-		if (leafIdx < branch.length - 1 && !nativeAnthropic) {
+		if (hasLaterEntries && !nativeAnthropic) {
 			const pendingTokens = Math.max(0, pendingContextTokens ?? 0);
 			const projectedWithPending = projected + pendingTokens;
 			const contextWindow = model.contextWindow ?? 0;
@@ -3543,7 +3589,6 @@ export class SessionMaintenance {
 		this.#failedSpeculations = undefined;
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
-		const newEntries = this.#host.sessionManager.getEntries();
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
@@ -3558,9 +3603,8 @@ export class SessionMaintenance {
 		} else {
 			this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		}
-		const savedCompactionEntry = newEntries.find(e => e.type === "compaction" && e.id === entryId) as
-			| CompactionEntry
-			| undefined;
+		const savedEntry = this.#host.sessionManager.getEntry(entryId);
+		const savedCompactionEntry = savedEntry?.type === "compaction" ? savedEntry : undefined;
 		if (this.#host.extensionRunner && savedCompactionEntry) {
 			const compactEmit = this.#host.extensionRunner.emit({
 				type: "session_compact",
@@ -3884,7 +3928,7 @@ export class SessionMaintenance {
 		}
 		if (pendingMidTurnDeadEnd !== undefined) {
 			const prep = prepareCompaction(
-				this.#host.sessionManager.getModelBranch(),
+				this.#branchForCompactionPreparation(compactionSettings, model),
 				compactionSettings,
 				model,
 				this.#tokenizer,
@@ -4172,7 +4216,12 @@ export class SessionMaintenance {
 			// and MUST re-arm rather than stay suppressed until provider overflow.
 			const deadEndFirstKeptId = this.#midTurnCompactionDeadEnds.get(activeMessages);
 			const prep = model
-				? prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
+				? prepareCompaction(
+						this.#branchForCompactionPreparation(compactionSettings, model),
+						compactionSettings,
+						model,
+						this.#tokenizer,
+					)
 				: undefined;
 			if (prep === undefined || (deadEndFirstKeptId !== null && prep.firstKeptEntryId === deadEndFirstKeptId)) {
 				return;
@@ -4222,8 +4271,12 @@ export class SessionMaintenance {
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
-						?.firstKeptEntryId ?? null)
+				? (prepareCompaction(
+						this.#branchForCompactionPreparation(compactionSettings, model),
+						compactionSettings,
+						model,
+						this.#tokenizer,
+					)?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
 			this.#midTurnDeadEndPendingPrePrompt = deadEndFirstKeptId;
@@ -4363,42 +4416,52 @@ export class SessionMaintenance {
 		// A cut point inside the failing turn is not older reclaimable history.
 		// Require a delivered assistant turn in the part being summarized;
 		// shake selects its own victims and has a no-progress guard.
-		const payloadBranch = trustedPayloadRejection ? this.#host.sessionManager.getModelBranch() : undefined;
+		const payloadBranch = trustedPayloadRejection
+			? this.#branchForCompactionPreparation(payloadCompactionSettings, payloadModel)
+			: undefined;
 		const reclaimablePayloadHistory =
 			trustedPayloadRejection &&
 			compactionAvailable &&
 			!explicitMediaRejection &&
 			payloadModel !== undefined &&
-			payloadBranch?.some(
-				entry =>
-					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error",
-			) === true &&
-			(this.#usesExperimentalContextManagement() ||
-				resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder).some(candidate => {
-					if (
-						!isCompactionMethodUsable(
-							candidate,
-							"overflow",
-							payloadModel,
-							payloadCompactionSettings,
-							true,
-							this.#availability(),
+			(this.#usesExperimentalContextManagement()
+				? payloadBranch?.some(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "assistant" &&
+							entry.message.stopReason !== "error",
+					) === true
+				: resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder).some(candidate => {
+						if (
+							!isCompactionMethodUsable(
+								candidate,
+								"overflow",
+								payloadModel,
+								payloadCompactionSettings,
+								true,
+								this.#availability(),
+							)
 						)
-					)
-						return false;
-					if (candidate === "shake" || candidate === "spotlight" || candidate === "smolscan") return true;
-					const preparation = prepareCompaction(
-						payloadBranch,
-						resolveMethodSettings(payloadCompactionSettings, candidate),
-						payloadModel,
-						this.#tokenizer,
-					);
-					return (
-						preparation?.messagesToSummarize.some(
-							message => message.role === "assistant" && message.stopReason !== "error",
-						) === true
-					);
-				}));
+							return false;
+						const settings = resolveMethodSettings(payloadCompactionSettings, candidate);
+						const branch = this.#branchForCompactionPreparation(settings, payloadModel);
+						if (
+							!branch.some(
+								entry =>
+									entry.type === "message" &&
+									entry.message.role === "assistant" &&
+									entry.message.stopReason !== "error",
+							)
+						)
+							return false;
+						if (candidate === "shake" || candidate === "spotlight" || candidate === "smolscan") return true;
+						const preparation = prepareCompaction(branch, settings, payloadModel, this.#tokenizer);
+						return (
+							preparation?.messagesToSummarize.some(
+								message => message.role === "assistant" && message.stopReason !== "error",
+							) === true
+						);
+					}));
 		const unknownWindowDeadEnd =
 			payloadRejection && contextWindow <= 0 && !ambiguousPayloadRejection && !compactionAvailable;
 		// Explicit media evidence is a terminal signal independent of whether the
@@ -5615,7 +5678,7 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getContextBranch();
 		const leaf = branch.at(-1);
 		const archive = snapcompact.getPreservedArchive(args.preserveData);
 		const blocks = archive
@@ -5649,9 +5712,9 @@ export class SessionMaintenance {
 			preserveData: args.preserveData,
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 		};
-		const projected: SessionEntry[] = [...branch, pending];
+		const projected: SessionEntry[] = [pending, ...branch.toReversed()];
 		if (args.followingMessage) {
-			projected.push({
+			projected.unshift({
 				type: "message",
 				id: `${pending.id}:following`,
 				parentId: pending.id,
@@ -5659,7 +5722,8 @@ export class SessionMaintenance {
 				message: args.followingMessage,
 			});
 		}
-		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
+		// The builder reverses the leaf-to-root path in place, leaving `projected` root to leaf.
+		const rebuilt = buildSessionContextFromLeafPath(projected, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
 
@@ -5700,14 +5764,14 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranch()): number {
+	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getContextBranch()): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
 		if (branch.length === 0) return nonMessageTokens;
-		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptions);
+		const current = buildSessionContextFromLeafPath(branch.toReversed(), this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(current.messages);
 	}
 
@@ -5736,7 +5800,7 @@ export class SessionMaintenance {
 		const keptEntries = firstKeptIdx >= 0 ? branch.slice(firstKeptIdx) : [];
 		const keptContext =
 			keptEntries.length > 0
-				? buildSessionContext(keptEntries, undefined, undefined, this.#contextBuildOptions)
+				? buildSessionContextFromLeafPath(keptEntries.toReversed(), this.#contextBuildOptions)
 				: undefined;
 		const keptTokens = keptContext
 			? this.#countProjectedMessages(keptContext.messages)
@@ -6043,7 +6107,7 @@ export class SessionMaintenance {
 		// elide/image tiers below can never shrink it): rebuild the archive at
 		// a threshold-derived frame budget.
 		const frameRescue = await this.#rescueSnapcompactFrameOverflow(
-			this.#host.sessionManager.getModelBranch(),
+			this.#host.sessionManager.getModelContextBranch(this.#model),
 			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
 			signal,
 			options.pendingTokens,
@@ -6336,9 +6400,8 @@ export class SessionMaintenance {
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		// Extensions must see the entry that is now active, not (only) the one
 		// this rebuild just superseded — mirror the regular append path's hook.
-		const rebuiltEntry = this.#host.sessionManager.getEntries().find(e => e.id === rebuiltEntryId) as
-			| CompactionEntry
-			| undefined;
+		const savedRebuiltEntry = this.#host.sessionManager.getEntry(rebuiltEntryId);
+		const rebuiltEntry = savedRebuiltEntry?.type === "compaction" ? savedRebuiltEntry : undefined;
 		if (this.#host.extensionRunner && rebuiltEntry) {
 			await this.#host.extensionRunner.emit({
 				type: "session_compact",
@@ -6745,10 +6808,12 @@ export class SessionMaintenance {
 			...preserveData,
 			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
 		};
+		this.#host.sessionManager.updateEntry(entry);
 		try {
 			await this.#host.sessionManager.rewriteEntries();
 		} catch (error) {
 			entry.preserveData = preserveData;
+			this.#host.sessionManager.updateEntry(entry);
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -7290,7 +7355,7 @@ export class SessionMaintenance {
 						armedSpec.result.providerReplayThroughEntryId ??
 						(armedSpec.result.preserveData?.openaiRemoteCompaction ||
 						(armedSpec.result.preserveData?.anthropicCompaction &&
-							this.#host.sessionManager.getBranch().at(-1)?.id !== armedSpec.snapshotLeafId)
+							this.#host.sessionManager.getLeafId() !== armedSpec.snapshotLeafId)
 							? armedSpec.snapshotLeafId
 							: undefined),
 					action,
@@ -7343,7 +7408,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 
-			const pathEntries = this.#host.sessionManager.getModelBranch();
+			const pathEntries = this.#branchForCompactionPreparation(effectiveSettings, this.#model);
 
 			let pathEntriesForCompaction = pathEntries;
 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
@@ -7387,7 +7452,7 @@ export class SessionMaintenance {
 					);
 					if (frameRescueResult) {
 						rescueRewroteHistory = true;
-						pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
+						pathEntriesForCompaction = this.#branchForCompactionPreparation(effectiveSettings, this.#model);
 						// A rescue for a reader of the archive's text already fits the pending prompt in the band.
 						frameRescueCreatedHeadroom = this.#compactionCreatedHeadroom();
 					}
@@ -7399,7 +7464,7 @@ export class SessionMaintenance {
 								// Only reached when a tier actually freed something, so the
 								// branch has been rewritten either way.
 								rescueRewroteHistory = true;
-								pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
+								pathEntriesForCompaction = this.#branchForCompactionPreparation(effectiveSettings, this.#model);
 								preparation = prepareCompaction(
 									pathEntriesForCompaction,
 									effectiveSettings,
@@ -7434,6 +7499,7 @@ export class SessionMaintenance {
 						const stampEntry = this.#host.sessionManager.getLatestCompaction();
 						if (stampEntry) {
 							stampEntry.warning = deadEndWarning;
+							this.#host.sessionManager.updateEntry(stampEntry);
 							await this.#host.sessionManager.rewriteEntries();
 						}
 					}
@@ -8344,6 +8410,7 @@ export class SessionMaintenance {
 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
+				this.#host.sessionManager.updateEntry(savedCompactionEntry);
 				await this.#host.sessionManager.rewriteEntries();
 			}
 		}
@@ -8358,6 +8425,7 @@ export class SessionMaintenance {
 			const stampEntry = this.#host.sessionManager.getLatestCompaction() ?? savedCompactionEntry;
 			if (stampEntry) {
 				stampEntry.warning = deadEndWarning;
+				this.#host.sessionManager.updateEntry(stampEntry);
 				await this.#host.sessionManager.rewriteEntries();
 			}
 		}
