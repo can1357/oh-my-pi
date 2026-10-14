@@ -1,5 +1,6 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { cfgDisplayShowZeroUsageMeters } from "../../modes/settings";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import {
@@ -11,7 +12,7 @@ import {
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
-import { resolveUsageModelSelectors } from "../../utils/usage-display";
+import { filterUsageReportsForDisplay, resolveUsageModelSelectors } from "../../utils/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -112,12 +113,11 @@ function formatResetLines(report: UsageReport, peers: readonly UsageReport[], no
 }
 
 function renderUsageReports(
-	reports: UsageReport[],
+	displayReports: UsageReport[],
 	nowMs: number,
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
 ): string {
-	const displayReports = collapseSharedUsageReports(reports);
 	const latestFetchedAt = Math.max(...displayReports.map(report => report.fetchedAt ?? 0));
 	const lines = [`Usage${latestFetchedAt ? ` (${formatCoarseDuration(nowMs - latestFetchedAt)} ago)` : ""}`];
 	const grouped = Map.groupBy(displayReports, report => report.provider);
@@ -191,13 +191,16 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			const activeAccount = currentProvider
 				? runtime.session.modelRegistry.authStorage.oauth.identity(currentProvider, runtime.session.sessionId)
 				: undefined;
+			const displayReports = filterUsageReportsForDisplay(collapseSharedUsageReports(reports), {
+				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(runtime.session.settings),
+			});
 			const usageModelSelectors = resolveUsageModelSelectors(
-				reports,
+				displayReports,
 				runtime.session.settings,
 				next => provider.getUsageReportingModelSelectors?.(next) ?? [],
 			);
 			const report = renderUsageReports(
-				reports,
+				displayReports,
 				Date.now(),
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
 				usageModelSelectors,
