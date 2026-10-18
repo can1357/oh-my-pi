@@ -25,7 +25,7 @@ import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { findAllNearestProjectConfigDirs } from "../config";
-import { pluginUsesClaudeModelDialect } from "../discovery/agent-plugin-format";
+import { legacyProviderAllowed, pluginUsesClaudeModelDialect } from "../discovery/agent-plugin-format";
 import { listClaudePluginRoots } from "../discovery/helpers";
 import { listOmpExtensionRoots } from "../discovery/omp-extension-roots";
 import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
@@ -158,21 +158,28 @@ export async function discoverAgents(
 
 	// Start each lane independently; concatenate their results in precedence order
 	// regardless of which provider or directory finishes first.
+	// A package with a fatally invalid Agent Plugins manifest is rejected whole
+	// (§5.2, §11.3), agents included, on both plugin root lanes below.
 	const [native, packages, marketplace] = await Promise.all([
 		Promise.all(nativeDirs.map(load)),
 		sources & PluginAgentSources.OmpPackages
-			? listOmpExtensionRoots({ cwd: resolvedCwd, home, repoRoot: null, extensionRoots }).then(roots =>
-					Promise.all(
-						roots.map(root =>
-							load({ dir: path.join(root.path, "agents"), source: root.level, packageRoot: root.path }),
-						),
-					),
-				)
+			? listOmpExtensionRoots({ cwd: resolvedCwd, home, repoRoot: null, extensionRoots }).then(async roots => {
+					const allowed = await Promise.all(roots.map(root => legacyProviderAllowed(root.path, "other")));
+					return Promise.all(
+						roots
+							.filter((_, index) => allowed[index])
+							.map(root =>
+								load({ dir: path.join(root.path, "agents"), source: root.level, packageRoot: root.path }),
+							),
+					);
+				})
 			: [],
 		sources & PluginAgentSources.ClaudeMarketplace
-			? listClaudePluginRoots(home, resolvedCwd).then(({ roots }) =>
-					Promise.all(
+			? listClaudePluginRoots(home, resolvedCwd).then(async ({ roots }) => {
+					const allowed = await Promise.all(roots.map(plugin => legacyProviderAllowed(plugin.path, "other")));
+					return Promise.all(
 						roots
+							.filter((_, index) => allowed[index])
 							.toSorted((a, b) => Number(b.scope === "project") - Number(a.scope === "project"))
 							.map(plugin =>
 								load({
@@ -181,8 +188,8 @@ export async function discoverAgents(
 									pluginRoot: plugin.path,
 								}),
 							),
-					),
-				)
+					);
+				})
 			: [],
 	]);
 	void cache.save();

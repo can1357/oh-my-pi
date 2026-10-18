@@ -23,6 +23,7 @@ import { type ExtensionModule, extensionModuleCapability } from "../../capabilit
 import { type Hook, hookCapability } from "../../capability/hook";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
 import { loadCapability } from "../../discovery";
+import { legacyProviderAllowed } from "../../discovery/agent-plugin-format";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
@@ -37,7 +38,7 @@ import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
-import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
+import { getLoadablePlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
@@ -718,7 +719,7 @@ export async function listPackageExtensionModules(
 ): Promise<PackageExtensionModule[]> {
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
-		for (const plugin of await getEnabledPlugins(cwd)) {
+		for (const plugin of await getLoadablePlugins(cwd)) {
 			for (const entry of resolvePluginExtensionPaths(plugin)) {
 				modules.push({ path: entry, level: plugin.scope, toggleable: true });
 			}
@@ -726,8 +727,13 @@ export async function listPackageExtensionModules(
 	}
 
 	const level = options.configuredLevel ?? "user";
-	for (const configuredPath of configuredPaths) {
-		const resolved = resolvePath(configuredPath, cwd);
+	const resolvedConfigured = configuredPaths.map(configuredPath => resolvePath(configuredPath, cwd));
+	const configuredAllowed = await Promise.all(
+		resolvedConfigured.map(resolved => legacyProviderAllowed(resolved, "other")),
+	);
+	for (let i = 0; i < resolvedConfigured.length; i++) {
+		if (!configuredAllowed[i]) continue;
+		const resolved = resolvedConfigured[i];
 
 		let stat: fs1.Stats | null = null;
 		try {
@@ -797,6 +803,13 @@ export async function discoverExtensionPaths(
 		}
 	};
 
+	// A configured package directory with a fatally invalid Agent Plugins manifest
+	// is rejected whole (§5.2, §11.3): none of its hooks or modules may load.
+	const configuredAllowed = await Promise.all(
+		configuredPaths.map(configuredPath => legacyProviderAllowed(resolvePath(configuredPath, cwd), "other")),
+	);
+	const loadableConfiguredPaths = configuredPaths.filter((_, index) => configuredAllowed[index]);
+
 	const ambient = options.ambient !== false;
 	if (ambient) {
 		// 1. Discover extension modules via capability API (native .omp/.pi only).
@@ -828,14 +841,14 @@ export async function discoverExtensionPaths(
 			}
 		}
 	} else {
-		for (const configuredPath of configuredPaths) {
+		for (const configuredPath of loadableConfiguredPaths) {
 			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
 		}
 	}
 
 	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
 	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
+	for (const module of await listPackageExtensionModules(loadableConfiguredPaths, cwd, { plugins: ambient })) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
 		await addPath(module.path);
 	}

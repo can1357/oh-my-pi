@@ -10,7 +10,12 @@ import {
 	parseAgentPluginManifest,
 	parseAgentPluginMcp,
 } from "@oh-my-pi/pi-coding-agent/discovery/agent-plugin-format";
-import { injectPluginDirRoots, listClaudePluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import {
+	clearClaudePluginRootsCache,
+	injectPluginDirRoots,
+	listClaudePluginRoots,
+} from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { configFileSources } from "@oh-my-pi/pi-coding-agent/utils/config-file-sources";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { getPluginsDir } from "@oh-my-pi/pi-utils";
 import "@oh-my-pi/pi-coding-agent/discovery/agent-plugins";
@@ -375,6 +380,38 @@ describe("agent-plugins discovery", () => {
 			await injectPluginDirRoots(ctx.home, [dirPath], ctx.home);
 			const { roots } = await listClaudePluginRoots(ctx.home, ctx.home);
 			expect(roots.find(root => root.path === dirPath)?.plugin).toBe("standard-name");
+		} finally {
+			await injectPluginDirRoots(ctx.home, []);
+		}
+	});
+
+	test("reads plugin LSP/DAP config from a valid standard root but not a fatally invalid one (§5.2)", async () => {
+		const valid = path.join(ctx.home, "plugins", "valid-dir");
+		const invalid = path.join(ctx.home, "plugins", "invalid-dir");
+		await writeFiles(ctx.home, {
+			"plugins/valid-dir/plugin.json": manifest({ name: "valid-plugin" }),
+			"plugins/valid-dir/lsp.json": JSON.stringify({ servers: {} }),
+			"plugins/invalid-dir/plugin.json": manifest({ name: "Bad--Name" }),
+			"plugins/invalid-dir/lsp.json": JSON.stringify({ servers: {} }),
+		});
+
+		const readLspPaths = () =>
+			configFileSources("lsp", ctx.home, (_content, filePath) => filePath)
+				.map(source => source.read())
+				.filter(filePath => filePath !== null);
+
+		try {
+			await injectPluginDirRoots(ctx.home, [valid, invalid], ctx.home);
+			// Hybrid packages keep client-specific config; a rejected package contributes none.
+			const readPaths = readLspPaths();
+			expect(readPaths).toContain(path.join(valid, "lsp.json"));
+			expect(readPaths).not.toContain(path.join(invalid, "lsp.json"));
+
+			// A cache clear reseeds the sync list before its async re-warm finishes.
+			clearClaudePluginRootsCache();
+			const reseeded = readLspPaths();
+			expect(reseeded).toContain(path.join(valid, "lsp.json"));
+			expect(reseeded).not.toContain(path.join(invalid, "lsp.json"));
 		} finally {
 			await injectPluginDirRoots(ctx.home, []);
 		}
