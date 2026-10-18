@@ -364,6 +364,21 @@ describe("agent-plugins discovery", () => {
 		}
 	});
 
+	test("names a --plugin-dir root from its standard manifest even beside a Claude manifest (§5.1)", async () => {
+		const dirPath = path.join(ctx.home, "plugins", "dual-dir");
+		await writeFiles(ctx.home, {
+			"plugins/dual-dir/plugin.json": manifest({ name: "standard-name" }),
+			"plugins/dual-dir/.claude-plugin/plugin.json": JSON.stringify({ name: "claude-name" }),
+		});
+
+		try {
+			await injectPluginDirRoots(ctx.home, [dirPath], ctx.home);
+			const { roots } = await listClaudePluginRoots(ctx.home, ctx.home);
+			expect(roots.find(root => root.path === dirPath)?.plugin).toBe("standard-name");
+		} finally {
+			await injectPluginDirRoots(ctx.home, []);
+		}
+	});
 	test("gives same-name installs distinct, stable persistent data directories", async () => {
 		const otherPath = path.join(ctx.home, "plugins", "std-plugin-b");
 		const server = (name: string) => mcp({ [name]: { type: "stdio", command: "server" } });

@@ -888,6 +888,42 @@ describe("MarketplaceManager", () => {
 		expect(await manager.checkForUpdates()).toEqual(expected);
 	});
 
+	describe("Agent Plugins root plugin.json (§5.1)", () => {
+		// A package shipping both the standard root manifest and a Claude manifest.
+		function writeStandardManifest(fields: Record<string, unknown>): void {
+			put(helloFile("plugin.json"), {
+				$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+				name: "hello-plugin",
+				...fields,
+			});
+		}
+
+		it("takes the version from the standard root manifest over .claude-plugin/plugin.json", async () => {
+			writeStandardManifest({ version: "2.0.0" });
+			await addHello();
+
+			const entry = await installHello();
+
+			expect(entry.version).toBe("2.0.0");
+			expect(await manager.checkForUpdates()).toEqual([]);
+		});
+
+		it("never fills a version the standard root manifest omits from a sibling package file", async () => {
+			writeStandardManifest({});
+			await addHello();
+
+			// .claude-plugin/plugin.json and package.json both say 1.0.0; neither may supply it.
+			await setCatalogEntry("version", undefined);
+			const unversioned = await installHello();
+			expect(unversioned.version).toBe("0.0.0");
+
+			// The catalog entry sits outside the package and still applies.
+			await setCatalogEntry("version", "3.0.0");
+			const versioned = await installHello({ force: true });
+			expect(versioned.version).toBe("3.0.0");
+		});
+	});
+
 	it("upgradePlugin keeps the scope and names the new version in the registry before removing old files", async () => {
 		const [first] = await installHelloIn("project");
 		await setPluginJsonVersion("2.0.0");
