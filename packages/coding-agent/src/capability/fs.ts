@@ -16,15 +16,20 @@ export function createFileReader(): (filePath: string) => Promise<string | null>
 	return filePath => readFileWithCache(filePath, cache);
 }
 
-/** Read a discovery file through the process-local content cache. */
-export function readFile(filePath: string): Promise<string | null> {
-	return readFileWithCache(filePath, contentCache);
+/**
+ * Read a discovery file through the process-local content cache.
+ * `cache: false` bypasses both cache reads and writes without changing file-type checks.
+ */
+export function readFile(filePath: string, options?: { cache?: boolean }): Promise<string | null> {
+	return readFileWithCache(filePath, options?.cache === false ? null : contentCache);
 }
 
-async function readFileWithCache(filePath: string, cache: Map<string, string | null>): Promise<string | null> {
+async function readFileWithCache(filePath: string, cache: Map<string, string | null> | null): Promise<string | null> {
 	const abs = resolvePath(filePath);
-	const cached = cache.get(abs);
-	if (cached !== undefined) return cached;
+	if (cache) {
+		const cached = cache.get(abs);
+		if (cached !== undefined) return cached;
+	}
 
 	try {
 		// Gate on the file type first: discovery scans foreign config dirs
@@ -34,14 +39,24 @@ async function readFileWithCache(filePath: string, cache: Map<string, string | n
 		// context files (CLAUDE.md -> AGENTS.md) still resolve.
 		const stats = await fs.promises.stat(abs);
 		if (!stats.isFile()) {
-			cache.set(abs, null);
+			cache?.set(abs, null);
 			return null;
 		}
 		const content = await Bun.file(abs).text();
-		cache.set(abs, content);
+		cache?.set(abs, content);
 		return content;
 	} catch {
-		cache.set(abs, null);
+		cache?.set(abs, null);
+		return null;
+	}
+}
+
+/** Fresh, regular-file-only read for callers that must publish configuration synchronously. */
+export function readFileSync(filePath: string): string | null {
+	try {
+		if (!fs.statSync(filePath).isFile()) return null;
+		return fs.readFileSync(filePath, "utf-8");
+	} catch {
 		return null;
 	}
 }

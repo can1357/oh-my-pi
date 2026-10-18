@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/capability";
 import type { MCPServer } from "@oh-my-pi/pi-coding-agent/capability/mcp";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/capability/skill";
+import * as agentPluginFormat from "@oh-my-pi/pi-coding-agent/discovery/agent-plugin-format";
 import {
 	AGENT_PLUGIN_MANIFEST_SCHEMA,
 	AGENT_PLUGIN_MCP_SCHEMA,
@@ -11,9 +12,10 @@ import {
 	parseAgentPluginMcp,
 } from "@oh-my-pi/pi-coding-agent/discovery/agent-plugin-format";
 import {
-	clearClaudePluginRootsCache,
+	clearPluginRootsAndCaches,
 	injectPluginDirRoots,
 	listClaudePluginRoots,
+	preloadPluginRoots,
 } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { configFileSources } from "@oh-my-pi/pi-coding-agent/utils/config-file-sources";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -385,14 +387,14 @@ describe("agent-plugins discovery", () => {
 		}
 	});
 
-	test("reads plugin LSP/DAP config from a valid standard root but not a fatally invalid one (§5.2)", async () => {
+	test("revalidates injected LSP/DAP config immediately on refresh and restores repaired packages", async () => {
 		const valid = path.join(ctx.home, "plugins", "valid-dir");
-		const invalid = path.join(ctx.home, "plugins", "invalid-dir");
+		const changing = path.join(ctx.home, "plugins", "changing-dir");
 		await writeFiles(ctx.home, {
 			"plugins/valid-dir/plugin.json": manifest({ name: "valid-plugin" }),
 			"plugins/valid-dir/lsp.json": JSON.stringify({ servers: {} }),
-			"plugins/invalid-dir/plugin.json": manifest({ name: "Bad--Name" }),
-			"plugins/invalid-dir/lsp.json": JSON.stringify({ servers: {} }),
+			"plugins/changing-dir/plugin.json": manifest({ name: "changing-plugin" }),
+			"plugins/changing-dir/lsp.json": JSON.stringify({ servers: {} }),
 		});
 
 		const readLspPaths = () =>
@@ -401,18 +403,65 @@ describe("agent-plugins discovery", () => {
 				.filter(filePath => filePath !== null);
 
 		try {
-			await injectPluginDirRoots(ctx.home, [valid, invalid], ctx.home);
-			// Hybrid packages keep client-specific config; a rejected package contributes none.
-			const readPaths = readLspPaths();
-			expect(readPaths).toContain(path.join(valid, "lsp.json"));
-			expect(readPaths).not.toContain(path.join(invalid, "lsp.json"));
+			await injectPluginDirRoots(ctx.home, [valid, changing], ctx.home);
+			expect(readLspPaths()).toContain(path.join(changing, "lsp.json"));
 
-			// A cache clear reseeds the sync list before its async re-warm finishes.
-			clearClaudePluginRootsCache();
-			const reseeded = readLspPaths();
-			expect(reseeded).toContain(path.join(valid, "lsp.json"));
-			expect(reseeded).not.toContain(path.join(invalid, "lsp.json"));
+			await Bun.write(
+				path.join(changing, "plugin.json"),
+				JSON.stringify({ $schema: AGENT_PLUGIN_MANIFEST_SCHEMA, name: "Bad--Name" }),
+			);
+			clearPluginRootsAndCaches();
+			// No await: synchronous consumers must see the new rejection immediately,
+			// while an unchanged valid package remains available.
+			expect(readLspPaths()).toContain(path.join(valid, "lsp.json"));
+			expect(readLspPaths()).not.toContain(path.join(changing, "lsp.json"));
+			await preloadPluginRoots(ctx.home, ctx.home);
+			expect(readLspPaths()).not.toContain(path.join(changing, "lsp.json"));
+
+			await Bun.write(
+				path.join(changing, "plugin.json"),
+				JSON.stringify({ $schema: AGENT_PLUGIN_MANIFEST_SCHEMA, name: "changing-plugin" }),
+			);
+			clearPluginRootsAndCaches();
+			expect(readLspPaths()).toContain(path.join(valid, "lsp.json"));
+			expect(readLspPaths()).toContain(path.join(changing, "lsp.json"));
+			await preloadPluginRoots(ctx.home, ctx.home);
+			expect(readLspPaths()).toContain(path.join(changing, "lsp.json"));
 		} finally {
+			await injectPluginDirRoots(ctx.home, []);
+		}
+	});
+
+	test("an older asynchronous preload cannot restore config rejected by a later refresh", async () => {
+		await Bun.write(path.join(pluginPath, "plugin.json"), manifest({ name: "std-plugin" }));
+		await Bun.write(path.join(pluginPath, "lsp.json"), JSON.stringify({ servers: {} }));
+		await injectPluginDirRoots(ctx.home, [pluginPath], ctx.home);
+		const admitted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = agentPluginFormat.legacyProviderAllowed;
+		const spy = spyOn(agentPluginFormat, "legacyProviderAllowed").mockImplementationOnce(async (root, surface) => {
+			const allowed = await original(root, surface);
+			admitted.resolve();
+			await release.promise;
+			return allowed;
+		});
+		const oldPreload = preloadPluginRoots(ctx.home, ctx.home);
+		try {
+			await admitted.promise;
+			await Bun.write(path.join(pluginPath, "plugin.json"), manifest({ name: "Bad--Name" }));
+			clearPluginRootsAndCaches();
+			await preloadPluginRoots(ctx.home, ctx.home);
+			release.resolve();
+			await oldPreload;
+
+			const paths = configFileSources("lsp", ctx.home, (_content, filePath) => filePath).map(source =>
+				source.read(),
+			);
+			expect(paths).not.toContain(path.join(pluginPath, "lsp.json"));
+		} finally {
+			spy.mockRestore();
+			release.resolve();
+			await oldPreload;
 			await injectPluginDirRoots(ctx.home, []);
 		}
 	});

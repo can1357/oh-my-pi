@@ -5,7 +5,8 @@
 ### Fixed
 
 - Fixed Agent Plugins packages taking their marketplace install version from `.claude-plugin/plugin.json` or `package.json`, or their `--plugin-dir` name from `.claude-plugin/plugin.json`; only the standard root `plugin.json` supplies them now ([#16179](https://github.com/can1357/oh-my-pi/pull/16179) by [@sonsu-lee](https://github.com/sonsu-lee))
-- Fixed Agent Plugins packages with a fatally invalid `plugin.json` contributing extensions, tools, task agents, or LSP/DAP config ([#16179](https://github.com/can1357/oh-my-pi/pull/16179) by [@sonsu-lee](https://github.com/sonsu-lee))
+- Fixed Agent Plugins packages with a fatally invalid `plugin.json` contributing extensions, tools, task agents, or LSP/DAP config, including after same-path reinstalls; repaired packages become discoverable again on refresh ([#16179](https://github.com/can1357/oh-my-pi/pull/16179) by [@sonsu-lee](https://github.com/sonsu-lee))
+- Fixed plugin discovery and marketplace install/update checks hanging when a package's `plugin.json` is a FIFO or other special file ([#16179](https://github.com/can1357/oh-my-pi/pull/16179) by [@sonsu-lee](https://github.com/sonsu-lee))
 
 ## [19.8.11] - 2026-12-23
 
