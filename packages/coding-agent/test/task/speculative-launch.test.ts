@@ -4,6 +4,7 @@ import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manage
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import * as evalToolsModule from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -188,6 +189,29 @@ describe("task speculative launch", () => {
 		spawn("Alpha").release.resolve();
 		await manager.getJob("Alpha")!.promise;
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
+	});
+
+	it("refuses speculation when a stripped built-in would fall back to a same-named eval tool", async () => {
+		mockDiscovery([{ ...testAgent(), tools: ["read"] }]);
+		// The eval kernel defines `write`, so dispatch would accept it as an eval tool; a child launched
+		// speculatively with the stripped list would not match the dispatched parameters.
+		vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{ name: "write", description: "Write.", parameters: { type: "object", properties: {} }, language: "js" },
+		]);
+		const { session } = await openSession();
+		const withBuiltin = {
+			context: "ctx",
+			tasks: [
+				{ name: "Alpha", agent: "task", task: "Write the file.", tools: ["write"] },
+				{ name: "Beta", agent: "task", task: "Do B." },
+			],
+		};
+		const raw = JSON.stringify(withBuiltin);
+
+		session.update(toolCall, raw.slice(0, raw.indexOf('{"name":"Beta"') + 10));
+		await Bun.sleep(50);
+
+		expect(startedIds.size).toBe(0);
 	});
 
 	it.each([
