@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed long OpenAI Responses reasoning streams disconnecting with an idle timeout while the server was still sending heartbeats ([#16525](https://github.com/can1357/oh-my-pi/pull/16525) by [@Komzpa](https://github.com/Komzpa))
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
