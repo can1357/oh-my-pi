@@ -191,9 +191,13 @@ const withTail = (message: AssistantMessage, tail: AgentMessage[] = []) => rec({
 function continuationHost(message: AssistantMessage, options: HostOptions = {}, current: Model = model) {
 	const messages: AgentMessage[] = [message];
 	const continues: string[] = [];
+	const beforeContinue: (() => void)[] = [];
 	const host = createHost(current, { ...options, messages });
-	host.scheduleAgentContinue = opts => continues.push(opts.source);
-	return { recovery: new TurnRecovery(host), messages, continues };
+	host.scheduleAgentContinue = opts => {
+		continues.push(opts.source);
+		if (opts.beforeContinue) beforeContinue.push(opts.beforeContinue);
+	};
+	return { recovery: new TurnRecovery(host), messages, continues, beforeContinue };
 }
 
 describe("TurnRecovery replay-unsafe output classification", () => {
@@ -771,10 +775,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		],
 	)("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source, maxRetries) => {
 		const message = turn();
-		const { recovery, messages, continues } = continuationHost(message);
+		const { recovery, messages, continues, beforeContinue } = continuationHost(message);
 		expect(recovery.isRetryableError(message)).toBe(false);
 		expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
 		expect(handle(recovery, message)).toBe(true);
+		if (beforeContinue.length > 0) {
+			// The reminder lands only when the delayed continuation starts.
+			expect(messages).toEqual([message]);
+			for (const run of beforeContinue) run();
+		}
 		expect(messages[0]).toBe(message);
 		const text = reminderText(messages[1]);
 		expect(text).toContain(phrase);
