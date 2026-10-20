@@ -41,6 +41,25 @@ describe("AgentOutputManager", () => {
 		});
 	});
 
+	it("restarts a generated collision chain from its root instead of growing the chain", async () => {
+		const mgr = new AgentOutputManager(() => null);
+		expect(await mgr.allocate("Worker")).toBe("Worker");
+		expect(await mgr.allocate("Worker")).toBe("Worker-2");
+		// Re-spawning a manager-generated suffixed id must not yield `Worker-2-2`.
+		expect(await mgr.allocate("Worker-2")).toBe("Worker-3");
+		expect(await mgr.allocate("Worker-3")).toBe("Worker-4");
+	});
+
+	it("keeps a literal numeric suffix even when its un-suffixed prefix is also taken", async () => {
+		const mgr = new AgentOutputManager(() => null);
+		expect(await mgr.allocate("gpt-5")).toBe("gpt-5");
+		expect(await mgr.allocate("gpt")).toBe("gpt");
+		// `gpt-5` was requested literally rather than generated from `gpt`, so it suffixes to `gpt-5-2`.
+		expect(await mgr.allocate("gpt-5")).toBe("gpt-5-2");
+		// Re-requesting the generated `gpt-5-2` restarts from `gpt-5` rather than `gpt-5-2-2`.
+		expect(await mgr.allocate("gpt-5-2")).toBe("gpt-5-3");
+	});
+
 	it("scans existing output files so a resume never clobbers prior outputs", async () => {
 		// Unrelated tool artifacts (numeric `.log` ids) must not be mistaken for names.
 		await withFiles(["Anna.md", "Anna-2.md", "Bob.jsonl", "7.bash.log"], async dir => {
