@@ -41,6 +41,7 @@ import { withRepoLock } from "../utils/repo-lock";
 import type { ExecutorOptions } from "./executor";
 import { runSubprocess } from "./executor";
 import { needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
+import { repairBorrowedWorkspaceNodeModules } from "./workspace-dependencies";
 import type { NestedRepoPatch, SingleResult } from "./task-details";
 import {
 	applyNestedPatches,
@@ -599,6 +600,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
+		await repairBorrowedWorkspaceNodeModules(isolationDir);
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
 		changes = runChanges;
 		const result = await runSubprocess({
