@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
+import { readWorkspacePatterns, workspaceMemberRoots } from "../../utils/workspace-packages";
 
 const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUNDLED);
 
@@ -1681,36 +1682,24 @@ async function findWorkspaceMemberPackageRoot(dir: string, packageName: string):
 	}
 	const manifestCache = packageManifestCache;
 	const manifest = await readPackageManifest(dir);
-	const rawWorkspaces = manifest?.workspaces;
-	const patterns = Array.isArray(rawWorkspaces)
-		? rawWorkspaces
-		: isRecord(rawWorkspaces) && Array.isArray(rawWorkspaces.packages)
-			? rawWorkspaces.packages
-			: null;
-	if (!patterns) {
+	const patterns = await readWorkspacePatterns(dir, manifest ?? undefined);
+	if (patterns.length === 0) {
 		return null;
 	}
-	for (const pattern of patterns) {
-		if (typeof pattern !== "string" || pattern.startsWith("!")) {
-			continue;
-		}
-		const glob = new Bun.Glob(path.join(pattern, "package.json"));
-		// Overlap a bounded batch of manifest reads rather than serializing the
-		// workspace scan on a missing optional dependency.
-		const candidates: PackageManifestCache = new Map();
-		for await (const match of glob.scan({ cwd: dir, onlyFiles: true })) {
-			const memberRoot = path.dirname(path.join(dir, match));
-			candidates.set(memberRoot, manifestCache.get(memberRoot) ?? readPackageManifestUncached(memberRoot));
-			if (candidates.size === 8) {
-				const found = await findMatchingWorkspaceMember(candidates, packageName, manifestCache);
-				if (found) return found;
-				candidates.clear();
-			}
-		}
-		if (candidates.size > 0) {
+	// Overlap a bounded batch of manifest reads rather than serializing the
+	// workspace scan on a missing optional dependency.
+	const candidates: PackageManifestCache = new Map();
+	for await (const memberRoot of workspaceMemberRoots(dir, patterns)) {
+		candidates.set(memberRoot, manifestCache.get(memberRoot) ?? readPackageManifestUncached(memberRoot));
+		if (candidates.size === 8) {
 			const found = await findMatchingWorkspaceMember(candidates, packageName, manifestCache);
 			if (found) return found;
+			candidates.clear();
 		}
+	}
+	if (candidates.size > 0) {
+		const found = await findMatchingWorkspaceMember(candidates, packageName, manifestCache);
+		if (found) return found;
 	}
 	return null;
 }
