@@ -146,6 +146,7 @@ import {
 	resolveContextPromotionConfiguredTarget,
 	resolveRoleModelFull,
 } from "./role-models";
+import { getPruningBranch } from "./pruning-branch";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContextFromLeafPath,
@@ -1083,7 +1084,7 @@ export class SessionMaintenance {
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const model = this.#host.model();
-		const branchEntries = this.#host.sessionManager.getContextBranch({ model });
+		const branchEntries = getPruningBranch(this.#host.sessionManager);
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1125,7 +1126,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const model = this.#host.model();
-		const branchEntries = this.#host.sessionManager.getContextBranch({ model });
+		const branchEntries = getPruningBranch(this.#host.sessionManager);
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const result = pruneSupersededToolResults(
 			branchEntries,
