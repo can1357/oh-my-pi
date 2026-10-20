@@ -54,6 +54,35 @@ describe("error-id classification", () => {
 		},
 	);
 
+	it("classifies OpenAI Responses stream_incomplete websocket drops as transient", () => {
+		const assistant = message({
+			api: "openai-responses",
+			provider: "codex-lb",
+			model: "gpt-6-sol",
+			errorId: 0,
+			errorStatus: null as unknown as undefined,
+			errorMessage:
+				"stream_incomplete: Upstream websocket closed before response.completed: Upstream websocket receive failed",
+		});
+		const id = AIError.classifyMessage(assistant);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
+		expect(assistant.errorId).toBe(id);
+	});
+
+	it("keeps OpenAI Responses invalid_request errors terminal", () => {
+		const assistant = message({
+			api: "openai-responses",
+			provider: "codex-lb",
+			model: "gpt-6-sol",
+			errorStatus: 400,
+			errorMessage: "invalid_request_error: malformed request body",
+		});
+		const id = AIError.classifyMessage(assistant);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
 	it.each([400, 401, 403, 408, 429, 500])("uses HTTP %s when classifying Codex body-read diagnostics", errorStatus => {
 		const error = new AIError.ProviderHttpError(bodyRead, errorStatus);
 		const retry = errorStatus === 408 || errorStatus === 429 || errorStatus >= 500;
