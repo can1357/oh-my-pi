@@ -313,6 +313,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			name: "reports an unresolved explicit pattern instead of falling back",
 			pattern: MISSING,
 			message: `Model "${MISSING}" not found`,
+			resolutionFailed: true,
 		},
 		{
 			name: "runs a subagent on its parent's model when its pattern matches nothing",
@@ -327,6 +328,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			parent: RUNTIME_FALLBACK,
 			values: { disabledProviders: ["runtime-provider"] },
 			message: `Model "${RUNTIME}" not found`,
+			resolutionFailed: true,
 		},
 		{
 			name: "uses the configured default fallback before an arbitrary authenticated model",
@@ -423,7 +425,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				requested.provider === "anthropic" ? "test-key" : undefined,
 			);
 		}
-		const { session, modelFallbackMessage } = await start({
+		const { session, modelFallbackMessage, modelPatternResolutionFailed } = await start({
 			...env,
 			extensions: [providerExtension],
 			settings: withRoles(roles, values),
@@ -434,6 +436,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(model);
 		if (row.messageParts) for (const part of row.messageParts) expect(modelFallbackMessage).toContain(part);
 		else expect(modelFallbackMessage).toBe(message);
+		if ("resolutionFailed" in row) expect(modelPatternResolutionFailed).toBe(row.resolutionFailed);
 		if ("thinking" in row) expect(session.thinkingLevel).toBe(row.thinking);
 		if (row.contextWindow) expect(session.model?.contextWindow).toBe(row.contextWindow);
 	});
