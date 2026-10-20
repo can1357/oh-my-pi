@@ -1951,6 +1951,57 @@ describe("lsp regressions", () => {
 		for (const fragment of text) expect(textResult(result)).toContain(fragment);
 	});
 
+	it("rename_file reports a plain move when no server supports workspace/willRenameFiles", async () => {
+		const source = path.join(cwd, "src", "old.ts");
+		const dest = path.join(cwd, "src", "new.ts");
+		await Bun.write(source, "export const value = 42;\n");
+		// The server does not implement workspace/willRenameFiles, so it
+		// cannot rewrite the imports pointing at the old path.
+		renameServer({ error: { code: -32601, message: "Method not found" } });
+
+		const result = await renameFile(source, dest);
+
+		// The path moves, but the result must not read as a semantic rename:
+		// the caller has to know the imports were left pointing at a file
+		// that no longer exists.
+		expect(fs.existsSync(source)).toBe(false);
+		expect(fs.existsSync(dest)).toBe(true);
+		const output = textResult(result);
+		expect(output).toContain("does not support workspace/willRenameFiles");
+		expect(output).toContain("NOT updated");
+		expect(result.details).toMatchObject({
+			action: "rename_file",
+			// `success` reports the file move; `semanticRename` reports that
+			// no server rewrote the references.
+			success: true,
+			semanticRename: false,
+			referenceEdits: 0,
+			unsupportedServers: ["fake-lsp"],
+		});
+	});
+
+	it("rename_file distinguishes a supporting server that finds no references to update", async () => {
+		const source = path.join(cwd, "src", "old.ts");
+		const dest = path.join(cwd, "src", "new.ts");
+		await Bun.write(source, "export const value = 42;\n");
+		// A supporting server answers and reports that nothing references
+		// the old path — a real "0 reference edits", not a missing server.
+		renameServer({ result: { documentChanges: [] } });
+
+		const result = await renameFile(source, dest);
+
+		expect(fs.existsSync(dest)).toBe(true);
+		const output = textResult(result);
+		expect(output).toContain("0 reference edits");
+		expect(output).not.toContain("NOT updated");
+		expect(result.details).toMatchObject({
+			action: "rename_file",
+			success: true,
+			semanticRename: true,
+			referenceEdits: 0,
+		});
+	});
+
 	it("rename_file enumerates every file inside a directory rename", async () => {
 		const srcDir = path.join(cwd, "old");
 		const dstDir = path.join(cwd, "new");
