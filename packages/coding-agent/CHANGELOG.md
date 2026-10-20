@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed committed-text turns stopping after a Responses `stream_incomplete` drop (including drops reported only through the classification message); the turn now continues with a resume reminder ([#16539](https://github.com/can1357/oh-my-pi/pull/16539) by [@Komzpa](https://github.com/Komzpa)).
+- Fixed committed-text stream-drop recovery exhausting its continuation budget within seconds on repeated provider transport drops: the per-sequence cap for provider-reported mid-stream transport drops is raised from 3 to 5 and paced at 2s, 5s, 15s, 30s, and 60s with a visible retry status; local idle-watchdog stalls and Codex steer rejections keep the immediate 3-attempt behavior ([#16539](https://github.com/can1357/oh-my-pi/pull/16539) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

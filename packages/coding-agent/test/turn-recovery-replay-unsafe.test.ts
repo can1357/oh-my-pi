@@ -786,13 +786,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(messages[0]).toBe(message);
 		const text = reminderText(messages[1]);
 		expect(text).toContain(phrase);
-		expect(text).toContain("Attempt #1/3");
+		expect(text).toContain(`Attempt #1/${maxRetries}`);
 		expect(continues).toEqual([source]);
 
-		expect(handle(recovery, message)).toBe(true);
-		expect(handle(recovery, message)).toBe(true);
+		for (let i = 1; i < maxRetries; i++) {
+			expect(handle(recovery, message)).toBe(true);
+		}
 		expect(handle(recovery, message)).toBe(false);
-		expect(continues).toHaveLength(3);
+		expect(continues).toHaveLength(maxRetries);
 		recovery.resetForNewPrompt();
 		expect(handle(recovery, message)).toBe(true);
 	});
@@ -853,6 +854,24 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		recovery.setAutoRetryEnabled(false);
 		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
 		expect(continues).toEqual([]);
+	});
+
+	it("resets the stall sequence after a successful turn", () => {
+		const message = stalledTextTurn();
+		const { recovery, continues } = continuationHost(message);
+
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		const settled = msg([TEXT], { stopReason: "stop" });
+		expect(recovery.handleCommittedTextStreamStall(settled)).toBe(false);
+
+		// The successful turn restarted the sequence: a full fresh budget of
+		// continuations runs before the cap refuses again.
+		for (let i = 0; i < 5; i++) {
+			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+		}
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
+		expect(continues).toHaveLength(7);
 	});
 
 	// A mid-turn server-side fallback persists a `fallback` boundary before the fallback model emits anything; an
