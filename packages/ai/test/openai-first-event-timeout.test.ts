@@ -508,7 +508,7 @@ describe("generic Responses localhost heartbeat smoke", () => {
 			// Real timers deliberately exercise the platform HTTP socket/SSE arrival race;
 			// fake time cannot drive network I/O. Exact unscaled budgets are tested above
 			// the transport boundary in stream-timeout-defaults.test.ts.
-			const successPayload = await createOpenAIResponsesSuccessResponse().text();
+			const successPayload = await responsesSse().text();
 			const encoder = new TextEncoder();
 			const timers = new Set<NodeJS.Timeout>();
 			let requests = 0;
@@ -556,8 +556,7 @@ describe("generic Responses localhost heartbeat smoke", () => {
 					expect(result.stopReason).toBe("error");
 					expect(result.errorMessage).toBe(error);
 				} else {
-					expect(result.stopReason).toBe("stop");
-					expect(getFirstTextContent(result)).toMatchObject({ text: "Hello delayed" });
+					expectDelayedText(result);
 				}
 			} finally {
 				for (const timer of timers) clearInterval(timer);
