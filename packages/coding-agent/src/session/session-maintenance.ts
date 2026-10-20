@@ -154,6 +154,7 @@ import {
 	resolveContextPromotionConfiguredTarget,
 	resolveRoleModelFull,
 } from "./role-models";
+import { getPruningBranch } from "./pruning-branch";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContextFromLeafPath,
@@ -166,7 +167,7 @@ import {
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
+import { applyShakeImages, projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import {
@@ -1115,7 +1116,7 @@ export class SessionMaintenance {
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getModelBranchView();
+		const branchEntries = projectShakeBranch(getPruningBranch(this.#host.sessionManager));
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const plan = planSupersededToolResults(
