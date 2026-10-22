@@ -58,6 +58,7 @@ describe("omp models kind filtering", () => {
 				return kind === "all" ? models : models.filter(model => modelKind(model) === kind);
 			},
 			getError: () => undefined,
+			isUsingLastGoodConfig: () => false,
 		};
 
 		const chat = await render(source);
@@ -108,7 +109,11 @@ describe("omp models image support column", () => {
 	it.each(rows)("%s reports images=%s", async (_name, images, spec, responses) => {
 		if (responses === undefined) delete Bun.env.PI_OPENROUTER_RESPONSES;
 		else Bun.env.PI_OPENROUTER_RESPONSES = responses;
-		const output = await render({ getAvailable: () => [proxyModel(spec)], getError: () => undefined });
+		const output = await render({
+			getAvailable: () => [proxyModel(spec)],
+			getError: () => undefined,
+			isUsingLastGoodConfig: () => false,
+		});
 
 		const cells = output
 			.split("\n")
@@ -227,7 +232,8 @@ describe("omp models extension loading", () => {
 			{ pattern: "myprovider", disableExtensionDiscovery: true },
 			tmp.join("invalid-models.yml"),
 		);
-		expect(output).toContain("Warning: models.yml validation failed — custom providers disabled");
+		expect(output).toContain("Warning: models.yml validation failed");
+		expect(output).toContain("— custom providers disabled");
 		expect(output).toContain("providers.myprovider.compat.thinkingFormat");
 		expect(output).toContain("deepseek");
 	});
