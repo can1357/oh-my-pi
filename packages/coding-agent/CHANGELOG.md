@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Invalid model configuration retains validated last-good custom providers in memory and across restarts through a private sidecar. Commented JSONC snapshots retain their original parser, and CLI warnings report recovery only when a validated configuration was retained ([#16540](https://github.com/can1357/oh-my-pi/pull/16540) by [@Komzpa](https://github.com/Komzpa))
+- Invalid `models.yml` warnings report the offending YAML source line rather than JavaScript call-site lines or unrelated provider keys ([#16540](https://github.com/can1357/oh-my-pi/pull/16540) by [@Komzpa](https://github.com/Komzpa))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

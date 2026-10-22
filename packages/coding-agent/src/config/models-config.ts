@@ -385,8 +385,19 @@ function validationError(check: () => void): string | undefined {
  * that remain scope them, and no other provider is touched, so an error never
  * moves a provider off the address its valid fields set.
  */
-export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
-	const dropped: string[] = [];
+interface SkippedModelsConfigEntry {
+	message: string;
+	keyPath: readonly (string | number)[];
+}
+
+export interface SkippedModelsConfigDiagnostics {
+	messages: readonly string[];
+	filePath?: string;
+	line?: number;
+}
+
+function collectSkippedModelsConfigEntries(config: ModelsConfig): SkippedModelsConfigEntry[] {
+	const dropped: SkippedModelsConfigEntry[] = [];
 	const providers = config.providers ?? {};
 	for (const providerName of Object.keys(providers)) {
 		const providerConfig = providers[providerName];
@@ -394,7 +405,10 @@ export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 			validateProviderFields(providerName, providerValidationConfig(providerConfig), "models-config"),
 		);
 		if (fieldsError) {
-			dropped.push(`${fieldsError} The provider entry was skipped.`);
+			dropped.push({
+				message: `${fieldsError} The provider entry was skipped.`,
+				keyPath: ["providers", providerName],
+			});
 			delete providers[providerName];
 			continue;
 		}
@@ -403,15 +417,23 @@ export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 				validateDeclaredModelsRoute(providerName, providerValidationConfig(providerConfig), "models-config"),
 			);
 			if (routeError) {
-				dropped.push(`${routeError} Its declared models were skipped.`);
+				dropped.push({
+					message: `${routeError} Its declared models were skipped.`,
+					keyPath: ["providers", providerName],
+				});
 				providerConfig.models = [];
 			} else {
 				const validation = providerValidationConfig(providerConfig);
-				providerConfig.models = providerConfig.models.filter(model => {
+				providerConfig.models = providerConfig.models.filter((model, modelIndex) => {
 					const modelError = validationError(() =>
 						validateDeclaredModel(providerName, validation, model as ProviderValidationModel, "models-config"),
 					);
-					if (modelError) dropped.push(`${modelError} The model was skipped.`);
+					if (modelError) {
+						dropped.push({
+							message: `${modelError} The model was skipped.`,
+							keyPath: ["providers", providerName, "models", modelIndex],
+						});
+					}
 					return modelError === undefined;
 				});
 			}
@@ -424,7 +446,10 @@ export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 					validateModelOverride(providerName, validation, modelId, overrides[modelId]),
 				);
 				if (!overrideError) continue;
-				dropped.push(`${overrideError} The override was skipped.`);
+				dropped.push({
+					message: `${overrideError} The override was skipped.`,
+					keyPath: ["providers", providerName, "modelOverrides", modelId],
+				});
 				delete overrides[modelId];
 			}
 		}
@@ -435,6 +460,10 @@ export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 		}
 	}
 	return dropped;
+}
+
+export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
+	return collectSkippedModelsConfigEntries(config).map(entry => entry.message);
 }
 
 function isObjectSchema(
@@ -501,11 +530,16 @@ export function getUnknownCompatKeys(config: ModelsConfig): string[] {
 /** Stage name of the error that reports the entries a load of models.yml skipped. */
 export const SKIPPED_MODELS_CONFIG_ENTRIES_STAGE = "Validate(models)";
 
-const skippedEntriesByConfig = new WeakMap<ModelsConfig, readonly string[]>();
+const skippedEntriesByConfig = new WeakMap<ModelsConfig, SkippedModelsConfigDiagnostics>();
+
+/** Diagnostic messages and source coordinates for the entries the load that produced `config` skipped. */
+export function skippedModelsConfigDiagnostics(config: ModelsConfig): SkippedModelsConfigDiagnostics | undefined {
+	return skippedEntriesByConfig.get(config);
+}
 
 /** The entries the load that produced `config` skipped, one message each; empty when it loaded whole. */
 export function skippedModelsConfigEntries(config: ModelsConfig): readonly string[] {
-	return skippedEntriesByConfig.get(config) ?? [];
+	return skippedEntriesByConfig.get(config)?.messages ?? [];
 }
 
 export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", {
@@ -513,7 +547,13 @@ export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", {
 	resolve: getModelsConfigSchema,
 })
 	.withNormalization("models", normalizeModelsConfig)
-	.withValidation("models", config => {
-		const skipped = dropInvalidModelsConfigEntries(config);
-		if (skipped.length > 0) skippedEntriesByConfig.set(config, skipped);
+	.withValidation("models", (config, context) => {
+		const skipped = collectSkippedModelsConfigEntries(config);
+		if (skipped.length > 0) {
+			skippedEntriesByConfig.set(config, {
+				messages: skipped.map(entry => entry.message),
+				filePath: context.filePath,
+				line: context.lineOf(skipped[0].keyPath),
+			});
+		}
 	});

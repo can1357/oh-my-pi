@@ -4,6 +4,7 @@ import { OmpErrors, type Type } from "@oh-my-pi/omptype";
 import { getAgentDir, isEnoent, logger, stringifyYamlConfig } from "@oh-my-pi/pi-utils";
 import { JSONC, YAML } from "bun";
 import { writeFileAtomicallySync } from "../utils/atomic-file";
+import { isMap, isNode, isScalar, isSeq, parseDocument } from "yaml";
 
 /** Minimal subset of the AJV ConfigSchemaError shape this module actually relies on. */
 interface ConfigSchemaError {
@@ -17,6 +18,50 @@ interface ConfigSchemaError {
  * the migration over and over on the boot path.
  */
 const migratedPaths = new Set<string>();
+
+/** Diagnose failures using source ranges, never JavaScript error call-site coordinates. */
+function configErrorLine(content: string, keyPath?: readonly unknown[]): number | undefined {
+	try {
+		const document = parseDocument(content, { prettyErrors: false });
+		let offset: number | undefined;
+		if (keyPath) {
+			if (document.errors.length > 0) return undefined;
+			let node: unknown = document.contents;
+			for (const key of keyPath) {
+				if (isMap(node)) {
+					const pair = node.items.find(item => isScalar(item.key) && item.key.value === key);
+					if (!pair) break;
+					if (isScalar(pair.key)) offset = pair.key.range?.[0] ?? offset;
+					node = pair.value;
+				} else if (isSeq(node)) {
+					const index = typeof key === "number" ? key : Number(key);
+					if (!Number.isInteger(index) || index < 0 || index >= node.items.length) break;
+					const item = node.items[index];
+					// A schema failure on the element itself must report that element's line.
+					const itemOffset = isNode(item) ? item.range?.[0] : undefined;
+					if (itemOffset !== undefined) offset = itemOffset;
+					node = item;
+				} else {
+					break;
+				}
+			}
+		} else {
+			offset = document.errors[0]?.pos[0];
+		}
+		if (offset === undefined || !Number.isInteger(offset) || offset < 0 || offset > content.length) {
+			return undefined;
+		}
+		// EOF errors belong to the last content line, not a synthetic line after its final newline.
+		const end = Math.min(offset, content.trimEnd().length);
+		let line = 1;
+		for (let i = 0; i < end; i++) {
+			if (content[i] === "\n") line++;
+		}
+		return line;
+	} catch {
+		return undefined;
+	}
+}
 
 function migrationKey(jsonPath: string, ymlPath: string): string {
 	return `${jsonPath}\u0000${ymlPath}`;
@@ -76,12 +121,34 @@ export interface IConfigFile<T> {
 	invalidate?(): void;
 }
 
+export interface ConfigValidationContext {
+	/** Source file path currently being parsed. */
+	readonly filePath: string;
+	/** Resolve the 1-based source line for a parsed key path in the current file content. */
+	lineOf(keyPath?: readonly unknown[]): number | undefined;
+}
+
+/** Validation failure carrying the parsed key path so diagnostics can point at its source line. */
+export class ConfigValidationError extends Error {
+	readonly keyPath?: readonly unknown[];
+	constructor(message: string, keyPath?: readonly unknown[]) {
+		super(message);
+		this.name = "ConfigValidationError";
+		this.keyPath = keyPath;
+	}
+}
+
 export class ConfigError extends Error {
 	readonly #message: string;
+	readonly filePath?: string;
+	readonly line?: number;
+
 	constructor(
 		public readonly id: string,
 		public readonly schemaErrors: ConfigSchemaError[] | null | undefined,
 		public readonly other?: { err: unknown; stage: string },
+		filePath?: string,
+		line?: number,
 	) {
 		let messages: string[] | undefined;
 		let cause: Error | undefined;
@@ -118,6 +185,8 @@ export class ConfigError extends Error {
 		super(message, { cause });
 		this.name = "LoadError";
 		this.#message = message;
+		this.filePath = filePath;
+		this.line = line;
 	}
 
 	override get message(): string {
@@ -141,9 +210,10 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	readonly #yamlFallbackPath: string | null;
 	readonly #jsonMigrationPath: string | null;
 	readonly #schemaSource: ConfigSchemaSource;
+	#formatPath: string;
 	#resolvedSchema?: Type;
 	#cache?: LoadResult<T>;
-	#auxValidate?: (value: T) => void;
+	#auxValidate?: (value: T, context: ConfigValidationContext) => void;
 	#normalize?: ConfigNormalizer;
 
 	constructor(
@@ -153,6 +223,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	) {
 		this.#schemaSource = typeof schema === "function" ? { kind: "eager", schema } : schema;
 		this.#basePath = configPath;
+		this.#formatPath = configPath;
 		if (configPath.endsWith(".yml")) {
 			this.#yamlFallbackPath = `${configPath.slice(0, -4)}.yaml`;
 			this.#jsonMigrationPath = `${configPath.slice(0, -4)}.json`;
@@ -187,9 +258,11 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		migrateJsonToYml(this.#jsonMigrationPath, this.#basePath);
 	}
 
-	relocate(configPath?: string): ConfigFile<T> {
-		if (!configPath || configPath === this.#basePath) return this;
+	/** Relocate storage while optionally retaining the source configuration format. */
+	relocate(configPath?: string, formatPath?: string): ConfigFile<T> {
+		if (!configPath || (configPath === this.#basePath && !formatPath)) return this;
 		const result = new ConfigFile<T>(this.id, this.#schemaSource, configPath);
+		result.#formatPath = formatPath ?? configPath;
 		result.#auxValidate = this.#auxValidate;
 		result.#normalize = this.#normalize;
 		result.#resolvedSchema = this.#resolvedSchema;
@@ -216,14 +289,26 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		}
 	}
 
-	withValidation(name: string, validate: (value: T) => void): this {
+	withValidation(name: string, validate: (value: T, context: ConfigValidationContext) => void): this {
 		const prev = this.#auxValidate;
-		this.#auxValidate = (value: T) => {
-			prev?.(value);
+		this.#auxValidate = (value: T, context: ConfigValidationContext) => {
+			prev?.(value, context);
 			try {
-				validate(value);
+				validate(value, context);
 			} catch (error) {
-				throw new ConfigError(this.id, undefined, { err: error, stage: `Validate(${name})` });
+				if (error instanceof ConfigError) {
+					if (error.filePath !== undefined) throw error;
+					throw new ConfigError(error.id, error.schemaErrors, error.other, context.filePath, error.line);
+				}
+				const keyPath = error instanceof ConfigValidationError ? error.keyPath : undefined;
+				const line = context.lineOf(keyPath);
+				throw new ConfigError(
+					this.id,
+					undefined,
+					{ err: error, stage: `Validate(${name})` },
+					context.filePath,
+					line,
+				);
 			}
 		};
 		return this;
@@ -264,9 +349,9 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		try {
 			let parsed: unknown;
 			const readPath = this.#resolveReadPath();
-			if (readPath.endsWith(".json") || readPath.endsWith(".jsonc")) {
+			if (this.#formatPath.endsWith(".json") || this.#formatPath.endsWith(".jsonc")) {
 				parsed = JSONC.parse(content);
-			} else if (readPath.endsWith(".yml") || readPath.endsWith(".yaml")) {
+			} else if (this.#formatPath.endsWith(".yml") || this.#formatPath.endsWith(".yaml")) {
 				parsed = YAML.parse(content);
 			} else {
 				throw new Error(`Invalid config file path: ${readPath}`);
@@ -290,25 +375,40 @@ export class ConfigFile<T> implements IConfigFile<T> {
 					instancePath: error.path.length === 0 ? "root" : error.path.join("."),
 					message: error.problem,
 				}));
-				const error = new ConfigError(this.id, schemaErrors);
+				const line = configErrorLine(content, checked[0]?.path);
+				const error = new ConfigError(this.id, schemaErrors, undefined, readPath, line);
 				logger.warn("Failed to parse config file", { path: this.path(), error });
 				return this.#storeCache({ error, status: "error" });
 			}
 			const value = checked as T;
+			const validationContext: ConfigValidationContext = {
+				filePath: readPath,
+				lineOf: keyPath => configErrorLine(content, keyPath),
+			};
 			try {
-				this.#auxValidate?.(value);
+				this.#auxValidate?.(value, validationContext);
 			} catch (error) {
 				const wrapped =
 					error instanceof ConfigError
-						? error
-						: new ConfigError(this.id, undefined, { err: error, stage: "AuxValidate" });
+						? error.filePath !== undefined
+							? error
+							: new ConfigError(error.id, error.schemaErrors, error.other, readPath, error.line)
+						: new ConfigError(
+								this.id,
+								undefined,
+								{ err: error, stage: "AuxValidate" },
+								readPath,
+								error instanceof ConfigValidationError ? validationContext.lineOf(error.keyPath) : undefined,
+							);
 				return this.#storeCache({ error: wrapped, status: "error" });
 			}
 			return this.#storeCache({ value, warnings, status: "ok" });
 		} catch (error) {
+			const readPath = this.#resolveReadPath();
+			const line = configErrorLine(content);
 			logger.warn("Failed to parse config file", { path: this.path(), error });
 			return this.#storeCache({
-				error: new ConfigError(this.id, undefined, { err: error, stage: "Unexpected" }),
+				error: new ConfigError(this.id, undefined, { err: error, stage: "Unexpected" }, readPath, line),
 				status: "error",
 			});
 		}
@@ -320,7 +420,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 
 		let content: string;
 		try {
-			content = fs.readFileSync(this.#resolveReadPath(), "utf-8").trim();
+			content = fs.readFileSync(this.#resolveReadPath(), "utf-8");
 		} catch (error) {
 			if (isEnoent(error)) {
 				return this.#storeCache({ status: "not-found" });

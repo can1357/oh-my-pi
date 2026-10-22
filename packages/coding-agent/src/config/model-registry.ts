@@ -1,4 +1,5 @@
 import { deserialize, serialize } from "bun:jsc";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
@@ -192,9 +193,11 @@ import {
 	ModelsConfigFile,
 	type ProviderValidationModel,
 	SKIPPED_MODELS_CONFIG_ENTRIES_STAGE,
+	skippedModelsConfigDiagnostics,
 	skippedModelsConfigEntries,
 	validateProviderConfiguration,
 } from "./models-config";
+import { writeFileAtomicallySync } from "../utils/atomic-file";
 import { probeEndpointType } from "./endpoint-type-probe";
 import { endpointTypeProbeBaseUrl, resolveProviderApi, resolveProviderEndpointType } from "./provider-endpoint-type";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
@@ -270,8 +273,39 @@ interface CustomModelsResult {
 	keylessProviders?: Set<string>;
 	discoverableProviders?: DiscoveryProviderConfig[];
 	configuredProviders?: Set<string>;
+	/** Config-sourced `apiKey` values by provider, re-installed when a retained snapshot is restored. */
+	providerApiKeys?: Map<string, string>;
+	/** `!command` credential sources by provider, re-registered when a retained snapshot is restored. */
+	commandConfigs?: Map<string, Set<string>>;
+	/** Endpoint type probe targets by provider, restored when an in-memory snapshot is reused. */
+	configEndpointProbes?: Map<string, EndpointProbeTarget>;
 	error?: ConfigError;
+	recovered?: boolean;
 	found: boolean;
+}
+
+/** Independent copy of a parsed models.yml result, so a reload that clears live collections cannot corrupt a retained snapshot. */
+function cloneCustomModelsResult(result: CustomModelsResult): CustomModelsResult {
+	return {
+		...result,
+		overrides: result.overrides && new Map(result.overrides),
+		modelOverrides:
+			result.modelOverrides &&
+			new Map([...result.modelOverrides].map(([provider, models]) => [provider, new Map(models)])),
+		keylessProviders: result.keylessProviders && new Set(result.keylessProviders),
+		discoverableProviders:
+			result.discoverableProviders &&
+			result.discoverableProviders.map(provider => ({
+				...provider,
+				...(provider.fallbackBaseUrls ? { fallbackBaseUrls: [...provider.fallbackBaseUrls] } : {}),
+			})),
+		configuredProviders: result.configuredProviders && new Set(result.configuredProviders),
+		providerApiKeys: result.providerApiKeys && new Map(result.providerApiKeys),
+		commandConfigs:
+			result.commandConfigs &&
+			new Map([...result.commandConfigs].map(([provider, configs]) => [provider, new Set(configs)])),
+		configEndpointProbes: result.configEndpointProbes && new Map(result.configEndpointProbes),
+	};
 }
 
 /** Hydrate every eligible credential-scoped provider, or only the named providers for this startup. */
@@ -699,6 +733,8 @@ export class ModelRegistry {
 	#publishedModelsLoad?: LoadResult<ModelsConfig>;
 	/** Findings copied from {@link #publishedModelsLoad}, replaced when a new load is published. */
 	#publishedModelsFileWarnings: string[] = [];
+	#configRecovered = false;
+	#lastGoodCustomModels: CustomModelsResult | undefined;
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	/** `null` means no config file; `undefined` invalidates the static snapshot. */
 	#lastStaticLoadMtime: number | null | undefined;
@@ -2077,9 +2113,15 @@ export class ModelRegistry {
 		}
 	}
 
+	/** Whether the failed primary load retained a validated in-memory or sidecar configuration. */
+	isUsingLastGoodConfig(): boolean {
+		return this.#configRecovered;
+	}
+
 	#loadModels() {
 		this.#resetStaticComposition();
 		// Load custom config first (to know which providers to override).
+		const customModelsResult = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		const {
 			models: customModels = [],
 			overrides = new Map(),
@@ -2088,8 +2130,15 @@ export class ModelRegistry {
 			discoverableProviders = [],
 			configuredProviders = new Set<string>(),
 			error: configError,
-		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
+		} = customModelsResult;
+		if (
+			customModelsResult.found &&
+			(!customModelsResult.error || (customModelsResult.recovered && !this.#lastGoodCustomModels))
+		) {
+			this.#lastGoodCustomModels = cloneCustomModelsResult(customModelsResult);
+		}
 		this.#configError = configError;
+		this.#configRecovered = customModelsResult.recovered ?? false;
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
@@ -3191,11 +3240,49 @@ export class ModelRegistry {
 				found: false,
 			};
 		}
-		const loaded = this.#modelsConfigFile.tryLoad();
+		let loaded = this.#modelsConfigFile.tryLoad();
 		this.#publishModelsFileWarnings(loaded);
-		const { value, error, status } = loaded;
+		let restoredFromSidecar = false;
+		const error = loaded.status === "error" ? loaded.error : undefined;
+		const configPath = this.#modelsConfigFile.path();
+		// Namespaced by the configured file so registries on different `modelsPath`
+		// values in one directory never restore each other's providers or keys.
+		const sidecarPath = configPath
+			? path.join(path.dirname(configPath), `${path.parse(configPath).name}.last-good.yml`)
+			: undefined;
+		if (
+			loaded.status === "ok" &&
+			skippedModelsConfigEntries(loaded.value).length === 0 &&
+			configPath &&
+			sidecarPath
+		) {
+			try {
+				writeFileAtomicallySync(sidecarPath, fs.readFileSync(configPath, "utf8"));
+			} catch (writeError) {
+				logger.warn("Failed to persist last-good models config", { path: sidecarPath, error: writeError });
+			}
+		}
+		if (loaded.status === "error" && !this.#lastGoodCustomModels && sidecarPath) {
+			const sidecar = this.#modelsConfigFile.relocate(sidecarPath, configPath).tryLoad();
+			if (sidecar.status === "ok" && skippedModelsConfigEntries(sidecar.value).length === 0) {
+				loaded = sidecar;
+				restoredFromSidecar = true;
+			}
+		}
+		const { value, status } = loaded;
 
 		if (status === "error") {
+			if (this.#lastGoodCustomModels) {
+				const snapshot = cloneCustomModelsResult(this.#lastGoodCustomModels);
+				// The reload cleared config credentials; put the retained ones back.
+				for (const [provider, apiKey] of snapshot.providerApiKeys ?? [])
+					this.#installProviderApiKey(provider, apiKey);
+				for (const [provider, configs] of snapshot.commandConfigs ?? []) {
+					this.#commandConfigsByProvider.set(provider, configs);
+				}
+				this.#configEndpointProbes = new Map(snapshot.configEndpointProbes);
+				return { ...snapshot, error, recovered: true };
+			}
 			return {
 				models: [],
 				overrides: new Map(),
@@ -3231,6 +3318,9 @@ export class ModelRegistry {
 		const overrides = new Map<string, ProviderOverride>();
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
+		const providerApiKeys = new Map<string, string>();
+		const parsedCommandConfigs = new Map<string, Set<string>>();
+		const configEndpointProbes = new Map<string, EndpointProbeTarget>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
 		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
 		setFallbackProviderImageBudget(value.fallbackImageCountBudget);
@@ -3301,11 +3391,13 @@ export class ModelRegistry {
 					? endpointTypeProbeBaseUrl(providerName, providerConfig)
 					: undefined;
 			if (probeBaseUrl) {
-				this.#configEndpointProbes.set(providerName, {
+				const probeTarget: EndpointProbeTarget = {
 					baseUrl: probeBaseUrl,
 					headers: providerConfig.headers,
 					config: providerConfig,
-				});
+				};
+				this.#configEndpointProbes.set(providerName, probeTarget);
+				configEndpointProbes.set(providerName, probeTarget);
 			}
 
 			if (providerConfig.discovery && (providerApi || providerConfig.discovery.type === "proxy")) {
@@ -3332,6 +3424,7 @@ export class ModelRegistry {
 			// must authenticate the outbound request.
 			if (providerConfig.apiKey) {
 				this.#installProviderApiKey(providerName, providerConfig.apiKey);
+				providerApiKeys.set(providerName, providerConfig.apiKey);
 			}
 
 			// Parse per-model overrides. Header values stay raw (`!cmd` intact)
@@ -3345,17 +3438,26 @@ export class ModelRegistry {
 				}
 				allModelOverrides.set(providerName, perModel);
 			}
-			if (commandConfigs.size > 0) this.#commandConfigsByProvider.set(providerName, commandConfigs);
+			if (commandConfigs.size > 0) {
+				this.#commandConfigsByProvider.set(providerName, commandConfigs);
+				parsedCommandConfigs.set(providerName, commandConfigs);
+			}
 		}
 
 		// Skipped entries stay an error, so it reaches the user where a rejected file's does;
 		// the entries that passed still load.
-		const skipped = skippedModelsConfigEntries(value);
+		const skipped = skippedModelsConfigDiagnostics(value);
 		let skippedError: ConfigError | undefined;
-		if (skipped.length > 0) {
-			const err = new Error(skipped.join("\n"));
+		if (skipped && skipped.messages.length > 0) {
+			const err = new Error(skipped.messages.join("\n"));
 			const stage = SKIPPED_MODELS_CONFIG_ENTRIES_STAGE;
-			skippedError = new ConfigError(this.#modelsConfigFile.id, undefined, { err, stage });
+			skippedError = new ConfigError(
+				this.#modelsConfigFile.id,
+				undefined,
+				{ err, stage },
+				skipped.filePath,
+				skipped.line,
+			);
 		}
 		return {
 			models: this.#parseModels(value),
@@ -3364,7 +3466,11 @@ export class ModelRegistry {
 			keylessProviders,
 			discoverableProviders,
 			configuredProviders,
-			error: skippedError,
+			error: restoredFromSidecar ? error : skippedError,
+			providerApiKeys,
+			commandConfigs: parsedCommandConfigs,
+			configEndpointProbes,
+			...(restoredFromSidecar ? { recovered: true } : {}),
 			found: true,
 		};
 	}
