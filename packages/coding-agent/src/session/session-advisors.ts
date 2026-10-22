@@ -1441,7 +1441,12 @@ export class SessionAdvisors {
 				() => cfgAdvisorWipDelivery.get(this.#host.settings),
 			);
 
-			const systemPrompt = [prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate })];
+			const systemPrompt = [
+				prompt.render(advisorSystemPrompt, {
+					max_notes_per_update: budgetPerUpdate,
+					wip_aside: cfgAdvisorWipDelivery.get(this.#host.settings) === "aside",
+				}),
+			];
 			if (this.#advisorContextPrompt) systemPrompt.push(this.#advisorContextPrompt);
 			if (this.#advisorMemoryPrompt) systemPrompt.push(this.#advisorMemoryPrompt);
 			if (this.#advisorWatchdogPrompt) systemPrompt.push(this.#advisorWatchdogPrompt);
