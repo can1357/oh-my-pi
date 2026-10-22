@@ -8,7 +8,11 @@ import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
+import {
+	cfgAdvisorEnabled,
+	cfgAdvisorMaxNotesPerUpdate,
+	cfgAdvisorWipDelivery,
+} from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -980,6 +984,7 @@ describe("AgentSession advisor toggle", () => {
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"advisor.syncBacklog": "off",
+			"advisor.wipDelivery": "defer",
 		});
 		settings.setModelRole("advisor", replacementRole);
 		const live = newSession({
@@ -1110,6 +1115,9 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("enforces budget precedence through advisor calls: per-advisor > shared WATCHDOG.yml > settings > default", async () => {
+		// This test observes the per-update budget through the deferred ack; pin WIP
+		// delivery to defer so the default (aside) does not route mid-run notes live.
+		cfgAdvisorWipDelivery.set(session.settings, "defer");
 		const exerciseBudget = async (prefix: string, budget: number): Promise<void> => {
 			const tool = session.getAdvisorAgent()?.state.tools?.find(candidate => candidate.name === "advise");
 			if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advise tool");
