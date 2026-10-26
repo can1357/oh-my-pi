@@ -3,7 +3,6 @@ import { DesktopSession, visibleWidth } from "@oh-my-pi/pi-natives";
 import { createDesktopSession } from "@oh-my-pi/pi-natives/desktop";
 
 const PERMISSION_STATES = ["granted", "denied", "unknown", "unavailable", "prompt-or-granted"];
-const BACKENDS = ["quartz", "x11", "wayland", "win32", "unavailable"];
 
 /** Native rejections carry a `CODE: ` prefix; `operation` must reject with one of `codes`. */
 async function expectRejectionCode(operation: () => Promise<unknown>, codes: readonly string[]): Promise<void> {
@@ -24,7 +23,7 @@ describe("DesktopSession", () => {
 		try {
 			expect(session).toBeInstanceOf(DesktopSession);
 			const capabilities = session.capabilities;
-			expect(BACKENDS).toContain(capabilities.backend);
+			expect(["quartz", "x11", "wayland", "win32", "unavailable"]).toContain(capabilities.backend);
 			// napi omits `displayServer` when the backend reports none (headless CI).
 			expect(["string", "undefined"]).toContain(typeof capabilities.displayServer);
 			for (const flag of ["capture", "input", "ax", "backgroundWindowInput", "takeover"] as const) {
@@ -70,10 +69,6 @@ describe("DesktopSession", () => {
 	});
 
 	it.skipIf(process.platform === "android")("closes idempotently", async () => {
-		const session = new DesktopSession({ display: "all" });
-		await session.close();
-		await session.close();
-	});
 		const session = new DesktopSession({ display: "all" });
 		await session.close();
 		await session.close();

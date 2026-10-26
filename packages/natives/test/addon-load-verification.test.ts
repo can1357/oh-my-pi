@@ -125,7 +125,7 @@ describe("targetToolchainArgs", () => {
 	test("adds the NDK toolchain argument only for Android targets", () => {
 		expect(targetToolchainArgs(["android-arm64"], linuxX64)).toEqual([ndkToolchainArg]);
 		expect(targetToolchainArgs(["host"], termuxArm64)).toEqual([ndkToolchainArg]);
-		expect(targetToolchainArgs(["linux-x64-baseline"], linuxX64)).toEqual([]);
+		expect(targetToolchainArgs(["linux-x64"], linuxX64)).toEqual([]);
 		expect(targetToolchainArgs(["all"], linuxX64)).toEqual([]);
 	});
 });

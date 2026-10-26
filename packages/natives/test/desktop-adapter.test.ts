@@ -3,7 +3,6 @@ import { adaptDesktopSession } from "../native/desktop-adapter.js";
 import { desktopEscapeStops, forgetDesktopEscapeStops } from "../native/desktop.js";
 import * as loaderState from "../native/loader-state.js";
 
-
 describe("desktop native ABI requirements", () => {
 	// Importing the shared native module must stay safe for non-desktop tools, so rejection waits for use.
 	it("leaves an absent desktop export unavailable", () => {
@@ -12,7 +11,7 @@ describe("desktop native ABI requirements", () => {
 
 	it("rejects a present class with an incomplete ABI when constructing a desktop session", () => {
 		class NativeSession {
-			click() { }
+			click() {}
 		}
 		const DesktopSession = adaptDesktopSession(NativeSession);
 		expect(() => new DesktopSession({ display: "active" })).toThrow(
@@ -20,17 +19,16 @@ describe("desktop native ABI requirements", () => {
 		);
 	});
 
-
 	it("rejects an addon built before the Escape stop count", () => {
 		// Every method is present, so only the getter decides; without it the worker reads each run as stopped.
 		const methods = new Proxy(
 			{},
 			{
-				get: () => () => { },
+				get: () => () => {},
 				has: (_target, key) => key !== "escapeStops",
 			},
 		);
-		class NativeSession { }
+		class NativeSession {}
 		Object.setPrototypeOf(NativeSession.prototype, methods);
 		class Current extends NativeSession {
 			get escapeStops() {
@@ -38,7 +36,7 @@ describe("desktop native ABI requirements", () => {
 			}
 		}
 		expect<unknown>(adaptDesktopSession(Current)).toBe(Current);
-		class Stale extends NativeSession { }
+		class Stale extends NativeSession {}
 		expect(() => new (adaptDesktopSession(Stale))({ display: "active" })).toThrow(
 			/^Unsupported: .*\(missing escapeStops\)/,
 		);
