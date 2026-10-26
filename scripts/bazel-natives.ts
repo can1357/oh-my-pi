@@ -138,9 +138,7 @@ export function resolveTargetMembers(names: string[], host: HostInfo): string[] 
  * Add the local Android NDK toolchain only when resolved members include Android.
  */
 export function targetToolchainArgs(names: string[], host: HostInfo): string[] {
-	return resolveTargetMembers(names, host).includes("android-arm64")
-		? ["--extra_toolchains=@androidndk//:all"]
-		: [];
+	return resolveTargetMembers(names, host).includes("android-arm64") ? ["--extra_toolchains=@androidndk//:all"] : [];
 }
 
 /**
@@ -555,14 +553,7 @@ async function main(): Promise<void> {
 		const startupArgs = rcPath ? [`--bazelrc=${rcPath}`] : [];
 		const toolchainArgs = targetToolchainArgs(options.targets, host);
 
-		const buildArgs = [
-			...startupArgs,
-			"build",
-			...options.bazelArgs,
-			...toolchainArgs,
-			"--",
-			...labels,
-		];
+		const buildArgs = [...startupArgs, "build", ...options.bazelArgs, ...toolchainArgs, "--", ...labels];
 		console.log(`$ ${path.basename(bazel)} ${buildArgs.join(" ")}`);
 		const build = await runBazel(bazel, buildArgs, "inherit");
 		if (build.exitCode !== 0) {
@@ -575,14 +566,7 @@ async function main(): Promise<void> {
 		// into a single union rather than positional args.
 		const cquery = await runBazel(
 			bazel,
-			[
-				...startupArgs,
-				"cquery",
-				...options.bazelArgs,
-				...toolchainArgs,
-				"--output=files",
-				labels.join(" + "),
-			],
+			[...startupArgs, "cquery", ...options.bazelArgs, ...toolchainArgs, "--output=files", labels.join(" + ")],
 			"pipe",
 		);
 		if (cquery.exitCode === 0) {
@@ -624,7 +608,9 @@ async function main(): Promise<void> {
 				? `installed ${path.basename(output)} (stamped ${version}) → ${destPath}`
 				: `installed ${path.basename(output)} (prebuilt without a version stamp slot; left unstamped) → ${destPath}`,
 		);
-		if (!options.source) await verifyLinuxAddon(destPath);
+		if (!options.source && path.basename(output).startsWith("pi_natives.linux-")) {
+			await verifyLinuxAddon(destPath);
+		}
 		if (probeFilename && path.basename(output) === probeFilename) {
 			await verifyHostAddonLoads(destPath, undefined, stamped ? version : undefined);
 		}

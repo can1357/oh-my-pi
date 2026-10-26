@@ -42,10 +42,8 @@ describe("copyToClipboard on Termux", () => {
 		expect(nativeSpy).not.toHaveBeenCalled();
 	});
 	it("uses the Termux helper on Android when available", async () => {
-		setPlatform("android");
-		process.env.TERMUX_VERSION = "0.118";
-		const calls: SpawnCall[] = [];
-		spySpawn(calls, "");
+		on("android", { TERMUX_VERSION: "0.118" });
+		const { calls } = sequence([""]);
 		const nativeSpy = vi.spyOn(native, "copyToClipboard");
 
 		await copyToClipboard("hello");
@@ -224,10 +222,8 @@ describe("readTextFromClipboard", () => {
 	});
 
 	it("reads Android text through termux-clipboard-get", async () => {
-		setPlatform("android");
-		process.env.TERMUX_VERSION = "0.118";
-		const calls: SpawnCall[] = [];
-		spySpawn(calls, "from Termux");
+		on("android", { TERMUX_VERSION: "0.118" });
+		const { calls } = sequence(["from Termux"]);
 		const nativeSpy = vi.spyOn(native, "readTextFromClipboard");
 
 		expect(await readTextFromClipboard()).toBe("from Termux");
