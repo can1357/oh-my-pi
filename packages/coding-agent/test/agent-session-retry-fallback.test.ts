@@ -307,6 +307,35 @@ function cyberRefusal(explanation = "Declined.", fields: Partial<MockResponse> =
 	};
 }
 
+const FABLE = "anthropic/claude-fable-5";
+const OPUS_48 = "anthropic/claude-opus-4-8";
+
+/** A Fable `cyber` refusal carrying a live Anthropic fallback credit `token`. */
+function creditRefusal(token: string, fields: Partial<MockResponse> = {}): MockResponse {
+	return cyberRefusal("Classifier declined this turn.", {
+		stopDetails: {
+			type: "refusal",
+			category: "cyber",
+			explanation: "Classifier declined this turn.",
+			fallback_credit_token: token,
+			fallback_has_prefill_claim: true,
+		},
+		fallbackCreditHandle: {
+			token,
+			prefillClaim: true,
+			params: {
+				model: "claude-fable-5",
+				messages: [{ role: "user", content: "Test prompt" }],
+				max_tokens: 1024,
+				stream: true,
+			},
+			betas: ["fallback-credit-2026-06-01"],
+			expiresAt: Date.now() + 60000,
+		},
+		...fields,
+	});
+}
+
 /** Give the latest assistant turn `model`'s identity, as its real provider would have stamped it (the mock stamps its own). */
 function restampLastAssistant(agent: Agent, model: Model<Api>): void {
 	const message = agent.state.messages.findLast((entry): entry is AssistantMessage => entry.role === "assistant");
@@ -2163,15 +2192,6 @@ describe("AgentSession retry fallback", () => {
 			attempts: 1,
 		},
 		{
-			name: "a classifier refusal",
-			failure: {
-				stopReason: "error",
-				stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined." },
-				errorMessage: "Refusal (cyber): Classifier declined this turn.",
-			},
-			attempts: 1,
-		},
-		{
 			name: "an account-policy denial and no sibling credential to rotate to",
 			failure: {
 				stopReason: "error",
@@ -2273,33 +2293,139 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	/** A Fable session whose primary refuses with a fallback credit and whose Opus 4.8 entry answers `answer`. */
+	function creditRefusalRun(token: string, answer: string, settings: Record<string, unknown>): FallbackRun {
+		const anthropicMock = createMockModel({ provider: "anthropic", id: "claude-fable-5" });
+		return h.fallback({
+			model: FABLE,
+			chains: [OPUS_48],
+			settings,
+			respond: (model, { context }) => {
+				anthropicMock.push(
+					sel(model) === FABLE
+						? creditRefusal(token, {
+								content: [
+									{ type: "thinking", thinking: "Fable reasoning before refusal.", thinkingSignature: "fable-sig" },
+								],
+							})
+						: { content: [answer] },
+				);
+				return anthropicMock.stream(model, context);
+			},
+		});
+	}
+
+	it("hands a structured classifier refusal back without walking the fallback chain", async () => {
+		// A refusal judges the request's content and does not mean the route failed. Re-sending the
+		// refused request on every configured entry re-triggers the refusal (or the next provider's
+		// filter) at full price. Without a redeemable fallback credit the turn ends on the refusal
+		// itself after one failed call, and the agent sees it and can change what it asks for.
 		const { session, requested, events } = h.fallback({
 			chains: [MINI],
-			settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
+			settings: { "retry.maxRetries": 1, ...COOLDOWN_REVERT },
 			respond: {
 				[SONNET]: cyberRefusal("Classifier declined this turn.", {
 					content: [{ type: "thinking", thinking: "Classifier evaluation before refusal." }],
 				}),
 			},
 		});
+
+		await turn(session, "Refused without a fallback credit");
+
+		expect(requested).toEqual([SONNET]);
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(sel(session.model!)).toBe(SONNET);
+		// The refusal is pruned from the active context but stays visible to terminal-outcome consumers.
+		expect(session.messages.at(-1)?.role).toBe("user");
+		expect(session.getLastAssistantMessage()).toMatchObject({
+			stopReason: "error",
+			stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined this turn." },
+		});
+	});
+
+	it("keeps the refusal text as the terminal error when the retry budget is already spent", async () => {
+		// `retry.maxRetries: 0` spends the budget on the first refusal. The agent still sees the
+		// provider's refusal text. No "Retry budget exhausted" wrapper replaces it.
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.maxRetries": 0, ...COOLDOWN_REVERT },
+			respond: { [SONNET]: cyberRefusal("Classifier declined this turn.", { content: [] }) },
+		});
+
+		await turn(session, "Refused with no retry budget");
+
+		expect(requested).toEqual([SONNET]);
+		expect(session.getLastAssistantMessage()).toMatchObject({
+			stopReason: "error",
+			errorMessage: "Refusal (cyber): Classifier declined this turn.",
+		});
+	});
+
+	it("returns a refusal's credit fallback to the primary when the cooldown expires", async () => {
+		// A refusal that redeems its fallback credit switches to the credit target without pinning it.
+		// The refusal records the default cooldown window on this session alone, and
+		// `retry.fallbackRevertPolicy: cooldown-expiry` restores the primary once that window ends.
+		// A pinned fallback once kept an unattended session on the fallback for its remaining 12 hours.
+		const run = creditRefusalRun("fct_revert_test", "answered on the credit target", {
+			"retry.maxRetries": 1,
+			...COOLDOWN_REVERT,
+		});
 		let now = Date.now();
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 
-		await turn(session, "Recover from classifier refusal");
+		await turn(run.session, "Refused with a redeemable credit");
 
-		expect(requested).toEqual([SONNET, MINI]);
-		expect(events("retry_fallback_applied")).toEqual([
-			applied(SONNET, MINI, "default", "Classifier declined this turn."),
+		expect(run.requested).toEqual([FABLE, OPUS_48]);
+		expect(run.events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
+			`${FABLE} -> ${OPUS_48}`,
 		]);
-		expect(events("retry_fallback_succeeded")).toEqual([
-			{ type: "retry_fallback_succeeded", model: MINI, role: "default" },
-		]);
-		expect(sel(session.model!)).toBe(MINI);
+		expect(sel(run.session.model!)).toBe(OPUS_48);
 
+		// Inside the refusal's cooldown window the session stays on the credit target. An early
+		// revert would re-ask the model that just refused.
+		now += 2 * 60 * 1000;
+		await turn(run.session, "Still inside the refusal cooldown");
+		expect(run.requested.slice(2)).toEqual([OPUS_48]);
+		expect(sel(run.session.model!)).toBe(OPUS_48);
+
+		// Once the window ends, the next prompt's first request goes to the primary again. The mock
+		// refuses there every time. The prompt takes a fresh credit hop back to the fallback, which
+		// then waits for the next expiry instead of staying pinned.
+		const beforeExpiry = run.requested.length;
 		now += 10 * 60 * 1000;
-		await turn(session, "Next turn stays pinned on fallback");
-		expect(requested).toEqual([SONNET, MINI, MINI]);
+		await turn(run.session, "Cooldown expired, back to the primary");
+		expect(run.requested[beforeExpiry]).toBe(FABLE);
+		expect(sel(run.session.model!)).toBe(OPUS_48);
+	});
+
+	it("still redeems a refusal's fallback credit when the retry budget is already spent", async () => {
+		// The credit consult is budget-exempt because a refusal is not a same-model retry. A
+		// `retry.maxRetries: 0` budget cannot block the one zero-cost retry Anthropic hands out with it.
+		const run = creditRefusalRun("fct_spent_budget", "recovered with the credit", { "retry.maxRetries": 0 });
+
+		await turn(run.session, "Refused with no retries left but a live credit");
+
+		expect(run.requested).toEqual([FABLE, OPUS_48]);
+		expect(sel(run.session.model!)).toBe(OPUS_48);
+	});
+
+	it("hands a Bedrock content_filtered stop back without retrying or walking the chain", async () => {
+		// Bedrock's `content_filtered` stop used to classify as a generic hard error. Each filtered
+		// reply then walked to the next chain entry at full price, seven times in one unattended run.
+		// A provider content filter judges the request the way a classifier refusal does. The turn
+		// ends after the first filtered reply.
+		const filteredMessage = "Response filtered by Amazon Bedrock content filters (stop reason: content_filtered).";
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.maxRetries": 3 },
+			respond: { [SONNET]: { content: [], stopReason: "error", errorMessage: filteredMessage } },
+		});
+
+		await turn(session, "Filtered by Bedrock");
+
+		expect(requested).toEqual([SONNET]);
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorMessage: filteredMessage });
 	});
 
 	describe("reasoning_extraction refusal of other models' reasoning", () => {
@@ -2386,23 +2512,23 @@ describe("AgentSession retry fallback", () => {
 				refusals: [2],
 				prompts: 2,
 				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${SONNET} omit=true`],
-				answer: "Claude answer",
+				settled: { content: [{ type: "text", text: "Claude answer" }] },
 			},
 			{
-				name: "resamples a mid-stream refusal that carried no reasoning once, then walks the fallback chain",
+				name: "resamples a mid-stream refusal that carried no reasoning once, then hands it back",
 				refusals: [undefined, undefined],
 				prompts: 1,
-				requests: [`${SONNET} omit=false`, `${SONNET} omit=false`, `${MINI} omit=false`],
-				answer: "GPT answer",
+				requests: [`${SONNET} omit=false`, `${SONNET} omit=false`],
+				settled: { stopReason: "error", errorMessage: "Refusal (reasoning_extraction)" },
 			},
 			{
-				name: "walks the fallback chain when the refusal outlives the strip",
+				name: "hands the refusal back when it outlives the strip",
 				refusals: [2, 2],
 				prompts: 1,
-				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${MINI} omit=false`],
-				answer: "GPT answer",
+				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`],
+				settled: { stopReason: "error", errorMessage: "Refusal (reasoning_extraction)" },
 			},
-		])("$name", async ({ refusals, prompts, requests, answer }) => {
+		])("$name", async ({ refusals, prompts, requests, settled }) => {
 			const omits: string[] = [];
 			const run: FallbackRun = h.fallback({
 				chains: [MINI],
@@ -2417,7 +2543,8 @@ describe("AgentSession retry fallback", () => {
 			for (let index = 0; index < prompts; index++) await turn(run.session, `Prompt ${index}`);
 
 			expect(omits).toEqual([...requests]);
-			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
+			// A pruned terminal refusal is absent from `session.messages`. The session reader still reports it.
+			expect(run.session.getLastAssistantMessage()).toMatchObject(settled);
 		});
 
 		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
@@ -2566,7 +2693,7 @@ describe("AgentSession retry fallback", () => {
 		// target (Opus 5.5 for Fable) must not take the hop ahead of one it can and forfeit the credit.
 		{ primaryId: "claude-fable-5", fallbackId: "claude-opus-4-8", swapRebuildsPrompt: false, nonTargetFirst: true },
 	])(
-		"redeems Anthropic fallback credit across a same-provider refusal fallback with signed thinking unless the swap rebuilt the prompt (%o)",
+		"redeems Anthropic fallback credit across a same-provider refusal fallback with signed thinking, undoing a swap that rebuilt the prompt (%o)",
 		async ({ primaryId, fallbackId, swapRebuildsPrompt, nonTargetFirst }) => {
 			const primary = `anthropic/${primaryId}`;
 			const fallback = `anthropic/${fallbackId}`;
@@ -2631,9 +2758,16 @@ describe("AgentSession retry fallback", () => {
 			restampLastAssistant(run.agent, bundled(primary));
 			await turn(run.session, "Recover from classifier refusal with signed thinking");
 
-			expect(run.requested).toEqual([primary, primary, fallback]);
+			// A swap that rebuilt the request surface cannot arm the credit. The switch is undone and
+			// the refusal is handed back on the primary. The fallback never gets the refused content
+			// at full price.
+			expect(run.requested).toEqual(swapRebuildsPrompt ? [primary, primary] : [primary, primary, fallback]);
 			expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([fallback]);
-			expect(sel(run.session.model!)).toBe(fallback);
+			expect(sel(run.session.model!)).toBe(swapRebuildsPrompt ? primary : fallback);
+			if (swapRebuildsPrompt) {
+				// The undo restores the pre-swap request surface together with the model.
+				expect(run.agent.state.systemPrompt).not.toContain("Rebuilt for the fallback model");
+			}
 			expect(redemption).toEqual(
 				swapRebuildsPrompt ? undefined : expect.objectContaining({ token: "fct_signed_test" }),
 			);
@@ -2688,7 +2822,7 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
-	it("keeps walking the chain on a refusal after the retry budget is spent, each model once", async () => {
+	it("stops a mid-walk refusal instead of walking the rest of the chain", async () => {
 		const declined = "Classifier declined this fallback turn.";
 		const { session, requested, events } = h.fallback({
 			chains: [MINI, GPT4O],
@@ -2700,130 +2834,21 @@ describe("AgentSession retry fallback", () => {
 			},
 		});
 
-		await turn(session, "Walk the chain once the budget is spent");
+		await turn(session, "Stop at the first refusal");
 
-		// The budget bounds same-model retries against a failing provider; it does not stop a
-		// refusal from reaching the rest of the chain. The walk is bounded by the chain instead.
-		expect(requested).toEqual([SONNET, MINI, GPT4O]);
+		// After a provider error the walk moves on to a different model, which is a fresh chance.
+		// The fallback's refusal judges the same content. The second entry is never tried, and the
+		// turn ends on the refusal.
+		expect(requested).toEqual([SONNET, MINI]);
 		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
 			`${SONNET} -> ${MINI}`,
-			`${MINI} -> ${GPT4O}`,
 		]);
 		const ends = events("auto_retry_end");
 		expect(ends).toMatchObject([{ success: false, attempt: 1, finalError: `Refusal (cyber): ${declined}` }]);
-		// Both superseded attempts are aggregated onto the one terminal event, so the transcript
-		// renders a single error rather than a row per model the walk tried.
+		// The superseded provider error is aggregated onto the one terminal event. The transcript
+		// renders a single error for the whole turn.
 		const superseded = expect.objectContaining({ kind: "auto-retry", recovery: "model", status: "superseded" });
-		expect(ends[0].retryErrors?.map(error => error.retryRecovery)).toEqual([superseded, superseded]);
-	});
-
-	it.each([{ thinkingLevel: undefined }, { thinkingLevel: Effort.High }])(
-		"terminates a refusal walk across chains that name each other, and starts each later turn's walk fresh (%o)",
-		async ({ thinkingLevel }) => {
-			// The walk visits each model at most once; at a thinking level the current selector
-			// (`…:high`) and the bare chain entries must reduce to the same model. Every model declines
-			// the first prompt; each later turn is declined once and then answered.
-			const { session, requested } = h.fallback({
-				chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
-				settings: { "retry.maxRetries": 0 },
-				session: { thinkingLevel },
-				respond: {
-					[SONNET]: [cyberRefusal(), { content: ["answered request 4"] }, cyberRefusal()],
-					[MINI]: [cyberRefusal(), cyberRefusal(), { content: ["answered request 6"] }],
-				},
-			});
-
-			await turn(session, "Both chains point at each other");
-			expect(requested).toEqual([SONNET, MINI]);
-
-			// A turn that ended on the walk's last refusal must not carry its record into the next
-			// prompt: the other model, which would now answer, has to be asked rather than skipped.
-			await turn(session, "Ask again");
-			expect(requested.slice(2)).toEqual([MINI, SONNET]);
-			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "answered request 4" }]);
-
-			// The same holds for an extension-started turn, which skips prompt()'s per-prompt reset.
-			await session.sendCustomMessage(
-				{ customType: "test-nudge", content: "Carry on", display: false },
-				{ triggerTurn: true },
-			);
-			await session.waitForIdle();
-			expect(requested.slice(4)).toEqual([SONNET, MINI]);
-			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "answered request 6" }]);
-		},
-	);
-
-	it("walks a refusal on an Anthropic fallback to the next entry of the requested model's chain", async () => {
-		// A Codex session running on its Anthropic fallback signs its thinking every turn. A refusal
-		// there must follow the chain that served the refused model, not skip the remaining Anthropic
-		// entries because the latest turn carried another Anthropic model's signed thinking.
-		const codex = "openai-codex/gpt-5.6-terra";
-		const opus55 = "anthropic/claude-opus-5-5";
-		const opus5 = "anthropic/claude-opus-5";
-		const { session, requested, events, agent, sessionManager } = h.fallback({
-			model: codex,
-			chains: { [codex]: [opus55, opus5], [opus55]: ["anthropic/claude-opus-4-8"] },
-			settings: { "retry.maxRetries": 1 },
-			respond: {
-				[codex]: { throw: "503 overloaded_error: provider returned error" },
-				[opus55]: [
-					{
-						content: [
-							{ type: "thinking", thinking: "Opus 5.5 reasoning.", thinkingSignature: "opus-5-5-signature" },
-							"Answered on the fallback",
-						],
-					},
-					cyberRefusal(),
-				],
-				[opus5]: { content: ["Answered on the next chain entry"] },
-			},
-		});
-
-		await turn(session, "Fail over to the Anthropic fallback");
-		restampLastAssistant(agent, bundled(opus55));
-		await turn(session, "Declined by the fallback's classifier");
-
-		expect(requested).toEqual([codex, opus55, opus55, opus5]);
-		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
-			`${codex} -> ${opus55}`,
-			`${opus55} -> ${opus5}`,
-		]);
-		expect(sel(session.model!)).toBe(opus5);
-		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Answered on the next chain entry" }]);
-		const modelChanges = sessionManager.getEntries().filter(entry => entry.type === "model_change");
-		expect(modelChanges.at(-1)).toMatchObject({ model: opus5, role: "fallback" });
-	});
-
-	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
-		const fallbackRequestStarted = Promise.withResolvers<void>();
-		const run: FallbackRun = h.fallback({
-			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
-			settings: { "retry.maxRetries": 3 },
-			respond: () => {
-				const request = run.requested.length;
-				if (request === 2) {
-					fallbackRequestStarted.resolve();
-					return { content: ["never delivered"], delayMs: 60_000 };
-				}
-				return request === 4 ? { content: ["answered after the abort"] } : cyberRefusal();
-			},
-		});
-
-		const firstPrompt = run.session.prompt("Refused, then aborted on the fallback");
-		await fallbackRequestStarted.promise;
-		await run.session.abort();
-		await firstPrompt;
-		expect(run.requested).toEqual([SONNET, MINI]);
-
-		await run.session.sendCustomMessage(
-			{ customType: "test-nudge", content: "Carry on", display: false },
-			{ triggerTurn: true },
-		);
-		await run.session.waitForIdle();
-
-		expect(run.requested.slice(2)).toEqual([MINI, SONNET]);
-		expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "answered after the abort" }]);
+		expect(ends[0].retryErrors?.map(error => error.retryRecovery)).toEqual([superseded]);
 	});
 
 	it("emits auto_retry_end when a mid-saga classifier refusal has no fallback to switch to", async () => {
