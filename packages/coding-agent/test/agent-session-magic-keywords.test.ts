@@ -9,6 +9,7 @@ import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-ag
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession magic keyword settings", () => {
@@ -78,7 +79,6 @@ describe("AgentSession magic keyword settings", () => {
 		const jevify = await promptMessages("jevify this commit", ["eval"]);
 		expect(noticeText(jevify, "jevify-notice")).toContain("judge(state, questions)");
 
-		// Scout disabled during the session.
 		const workflow = await promptMessages("please workflowz this", undefined, s =>
 			cfgTaskDisabledAgents.set(s, ["scout"]),
 		);
@@ -90,6 +90,55 @@ describe("AgentSession magic keyword settings", () => {
 		const noticeIdx = ultrathink.findIndex(m => m.role === "custom" && m.customType === "ultrathink-notice");
 		expect(noticeIdx).toBeGreaterThanOrEqual(0);
 		expect(noticeIdx).toBeLessThan(ultrathink.findIndex(m => m.role === "user"));
+	});
+
+	it("applies magic keyword notices to user-attributed Collab prompts", async () => {
+		const { session, promptSpy } = create();
+		await session.promptCustomMessage({
+			customType: COLLAB_PROMPT_MESSAGE_TYPE,
+			content: "orchestrate workflowz review this",
+			display: true,
+			details: { sender: "guest-1" },
+			attribution: "user",
+		});
+		const messages = promptSpy.mock.calls[0]![0] as AgentMessage[];
+		expect(noticeTypes(messages)).toEqual(["orchestrate-notice", "workflow-notice", COLLAB_PROMPT_MESSAGE_TYPE]);
+		expect(messages.at(-1)).toMatchObject({
+			content: "orchestrate workflowz review this",
+			attribution: "user",
+			display: true,
+		});
+	});
+
+	it("queues keyword notices with user-attributed Collab steer prompts", async () => {
+		const { session } = create();
+		session.agent.state.isStreaming = true;
+		await session.promptCustomMessage(
+			{
+				customType: COLLAB_PROMPT_MESSAGE_TYPE,
+				content: "orchestrate finish this",
+				display: true,
+				attribution: "user",
+			},
+			{ streamingBehavior: "steer" },
+		);
+		const queued = session.agent.peekSteeringQueue().map(message =>
+			message.role === "custom" ? message.customType : message.role,
+		);
+		expect(queued).toEqual(["orchestrate-notice", COLLAB_PROMPT_MESSAGE_TYPE]);
+	});
+
+	it("applies auto thinking to user-attributed Collab prompts", async () => {
+		const { session } = create();
+		session.setThinkingLevel(AUTO_THINKING);
+		await session.promptCustomMessage({
+			customType: COLLAB_PROMPT_MESSAGE_TYPE,
+			content: "ultrathink through the unsafe refactor",
+			display: true,
+			attribution: "user",
+		});
+		expect(session.autoResolvedThinkingLevel()).toBe(Effort.XHigh);
+		expect(session.thinkingLevel).toBe(Effort.XHigh);
 	});
 
 	it.each([
