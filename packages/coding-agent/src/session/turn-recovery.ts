@@ -1866,7 +1866,7 @@ export class TurnRecovery {
 			suppressContinuation?: boolean;
 		},
 	): Promise<RecoveryCompactionResult> {
-		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
+		const compactionIdBefore = this.#host.sessionManager.getLatestCompaction()?.id;
 		await this.dropPersistedAssistantTurn(assistantMessage);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
@@ -1875,8 +1875,8 @@ export class TurnRecovery {
 			excludeMediaMethods: options.excludeMediaMethods,
 			suppressContinuation: options.suppressContinuation,
 		});
-		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
-		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
+		const compactionIdAfter = this.#host.sessionManager.getLatestCompaction()?.id;
+		if (result.historyRewritten !== true && compactionIdAfter === compactionIdBefore) {
 			this.#restoreFailedAssistantTurn(assistantMessage);
 		}
 		return result;
