@@ -419,6 +419,10 @@ function parameterHash(tool: AgentTool): string {
 	return hash;
 }
 
+function isPromptDigestMetadata(metadata: SessionContextEntryMetadata): boolean {
+	return metadata.type === "custom" && metadata.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE;
+}
+
 /**
  * Structured payload persisted on each {@link TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE}
  * custom message. Lets a resumed session reconstruct which tool commands the
