@@ -1412,7 +1412,7 @@ export class UiHelpers {
 					context = buildContext();
 				}
 			}
-			let replayEntryCount = session.sessionManager.getEntries().length;
+			let replayEntryCount = session.sessionManager.getEntryCount();
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
 			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 			if (superseded()) return;
@@ -1458,7 +1458,7 @@ export class UiHelpers {
 					await ctx.renderSessionContextIncrementally(context, renderOptions);
 				}
 				if (superseded()) return;
-				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
+				const entriesChanged = ctx.viewSession.sessionManager.getEntryCount() !== replayEntryCount;
 				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
@@ -1468,7 +1468,7 @@ export class UiHelpers {
 					logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
 						attempts: replayAttempts,
 						replayEntryCount,
-						currentEntryCount: ctx.viewSession.sessionManager.getEntries().length,
+						currentEntryCount: ctx.viewSession.sessionManager.getEntryCount(),
 					});
 					break;
 				}
@@ -1477,7 +1477,7 @@ export class UiHelpers {
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
 				context = buildContext();
-				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
+				replayEntryCount = ctx.viewSession.sessionManager.getEntryCount();
 				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 				if (superseded()) return;
 				transcript.abort();

@@ -109,7 +109,6 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
-import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -1822,7 +1821,7 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
-		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionIdBefore = this.#host.sessionManager.getLatestCompactionEntry()?.id;
 		await this.dropPersistedAssistantTurn(assistantMessage);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
@@ -1830,8 +1829,8 @@ export class TurnRecovery {
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
 		});
-		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
+		const compactionIdAfter = this.#host.sessionManager.getLatestCompactionEntry()?.id;
+		if (result.historyRewritten !== true && compactionIdAfter === compactionIdBefore) {
 			this.#restoreFailedAssistantTurn(assistantMessage);
 		}
 		return result;
