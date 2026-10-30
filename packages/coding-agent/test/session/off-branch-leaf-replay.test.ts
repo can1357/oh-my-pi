@@ -24,3 +24,40 @@ it("keeps the active branch when a late bash result lands on an abandoned branch
 	await manager.close();
 	expectActiveBranch(await SessionManager.open(sessionFile));
 });
+
+it("replays to the newest real entry when a late bash result's captured leaf is gone", async () => {
+	await using root = await TempDir.create("pi-off-branch-leaf-");
+	const manager = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = manager.getSessionFile()!;
+	const firstUser = manager.appendMessage(userMsg("first prompt"));
+	const firstAnswer = manager.appendMessage(assistantMsg("first answer"));
+	const bash = {
+		role: "bashExecution",
+		command: "sleep 5 && echo done",
+		output: "done",
+		exitCode: 0,
+		cancelled: false,
+		truncated: false,
+		timestamp: 0,
+	} as const;
+	// The leaf the result captured was rolled back, or a replica has not received it yet.
+	manager.ingestReplicatedEntry({
+		type: "message",
+		id: "late-bash-result",
+		parentId: firstUser,
+		timestamp: "2026-10-26T00:00:00.000Z",
+		message: bash,
+		activeLeafId: "removed-entry",
+	});
+
+	expect(manager.buildSessionContext().messages.map(message => message.role)).toEqual(["user", "assistant"]);
+	await manager.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	try {
+		expect(reopened.getLeafId()).toBe(firstAnswer);
+		expect(reopened.buildSessionContext().messages.map(message => message.role)).toEqual(["user", "assistant"]);
+	} finally {
+		await reopened.close();
+	}
+});
