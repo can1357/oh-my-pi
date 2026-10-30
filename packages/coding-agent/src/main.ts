@@ -2204,7 +2204,10 @@ export async function runRootCommand(
 		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
-			const pendingToolWarning = describePendingToolCalls(sessionManager.iterateBranch());
+			const pendingToolWarning = describePendingToolCalls(
+				sessionManager.iterateBranch(undefined, { newestFirst: true }),
+				{ newestFirst: true },
+			);
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
 					sessionId: sessionManager.getSessionId(),
