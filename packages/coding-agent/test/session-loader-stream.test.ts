@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import type { SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
@@ -218,6 +219,46 @@ describe("visitEntriesFromFileStream", () => {
 		expect(visited).toEqual([]);
 		expect(reads).toBe(1);
 		expect(bytesRead).toBeLessThan(Buffer.byteLength(content));
+	});
+
+	it("parses multi-line records in work proportional to the file", async () => {
+		// No record is valid JSON on its own line, so each one is found by parsing:
+		// a run of short records, then one that spans two thousand lines.
+		const records = Array.from({ length: 400 }, (_, index) =>
+			JSON.stringify(msg(`m${index}`, index === 0 ? "s1" : `m${index - 1}`, `text ${index}`), null, 2),
+		);
+		const long = msg("long", "m399", "");
+		long.message.content = Array.from({ length: 500 }, (_, index) => ({ type: "text", text: `part ${index}` }));
+		records.push(JSON.stringify(long, null, 2));
+		const content = `${JSON.stringify(HEADER)}\n${records.join("\n")}\n`;
+		const file = writeTemp(content);
+		const parseChunk = spyOn(Bun.JSONL, "parseChunk");
+		try {
+			const loaded = await sessionLoader.loadEntriesFromFileStream(file);
+			let parsedBytes = 0;
+			for (const [chunk, start, end] of parseChunk.mock.calls) {
+				parsedBytes += end !== undefined ? end - (start ?? 0) : chunk.byteLength;
+			}
+			expect(loaded.entries.filter(entry => entry.type === "message")).toHaveLength(401);
+			expect(loaded.malformedRecords).toBe(0);
+			expect(parsedBytes).toBeLessThan(32 * Buffer.byteLength(content));
+
+			parseChunk.mockClear();
+			const resumedIds: string[] = [];
+			const resume = await sessionLoader.visitSessionFileForResume(file, entry => {
+				if (entry.type === "message") resumedIds.push(entry.id);
+			});
+			if (resume.sourceFd !== undefined) fs.closeSync(resume.sourceFd);
+			let resumedBytes = 0;
+			for (const [chunk, start, end] of parseChunk.mock.calls) {
+				resumedBytes += end !== undefined ? end - (start ?? 0) : chunk.byteLength;
+			}
+			expect(resumedIds).toHaveLength(401);
+			expect(resume.malformedRecords).toBe(0);
+			expect(resumedBytes).toBeLessThan(32 * Buffer.byteLength(content));
+		} finally {
+			parseChunk.mockRestore();
+		}
 	});
 });
 
