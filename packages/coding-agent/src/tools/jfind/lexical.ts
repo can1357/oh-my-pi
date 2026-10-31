@@ -4,7 +4,9 @@
  * judgment is spent.
  */
 import * as natives from "@oh-my-pi/pi-natives";
-import { ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { resolveSearchResultPath } from "../path-utils";
+import { throwIfAborted } from "../tool-errors";
 import { countOccurrences } from "./text";
 
 export interface GrepIndex {
@@ -27,11 +29,18 @@ export interface GrepIndexOptions {
 	includeHidden: boolean;
 	/** Filesystem URL roots and their entries resolve through. */
 	filesystem: natives.ShellFilesystem;
+	maxScanFiles?: number;
+	maxScanBytes?: number;
+	/** Walk-relative globs for files that are neither searched nor counted toward the scan budget. */
+	excludeGlobs?: readonly string[];
 	signal?: AbortSignal;
 	timeoutMs?: number;
 	/** Stop indexing early and keep streamed counts, unlike caller cancellation. */
 	budgetMs?: number;
 }
+
+/** Largest file the truncated-line recount reopens: the native scan's own read window. */
+const RECOUNT_MAX_BYTES = 4 * 1024 * 1024;
 
 /**
  * Count keyword occurrences (case-insensitive, any keyword) in every file under
@@ -51,14 +60,26 @@ export async function grepIndex(
 	if (keywords.length === 0) return index;
 	const { perFileKw } = index;
 	const signal = ptree.combineSignals(options.signal, options.budgetMs);
+	const pattern = keywords.map(escapeRegex).join("|");
+	const truncated = new Set<string>();
+	// One deadline covers the initial scan and every recount.
+	const limitMs =
+		options.timeoutMs !== undefined && options.budgetMs !== undefined
+			? Math.min(options.timeoutMs, options.budgetMs)
+			: (options.timeoutMs ?? options.budgetMs);
+	const deadline = limitMs === undefined ? undefined : Date.now() + limitMs;
 	const scan = natives.grep({
-		pattern: keywords.map(escapeRegex).join("|"),
+		pattern,
 		path: root,
 		ignoreCase: true,
 		hidden: options.includeHidden,
 		gitignore: true,
 		mode: natives.GrepOutputMode.Content,
 		filesystem: options.filesystem,
+		maxScanFiles: options.maxScanFiles,
+		maxScanBytes: options.maxScanBytes,
+		excludeGlobs: options.excludeGlobs ? [...options.excludeGlobs] : undefined,
+		maxColumns: 512,
 		signal,
 		timeoutMs: options.timeoutMs,
 		onMatches: matches => {
@@ -70,6 +91,7 @@ export async function grepIndex(
 					counts = Array.from({ length: keywords.length }, () => 0);
 					perFileKw.set(match.path, counts);
 				}
+				if (match.truncated) truncated.add(match.path);
 				const line = match.line.toLowerCase();
 				for (let k = 0; k < keywords.length; k++) {
 					counts[k]! += countOccurrences(line, keywords[k]!);
@@ -83,6 +105,60 @@ export async function grepIndex(
 	} catch (error) {
 		if (!signal?.aborted || options.signal?.aborted) throw error;
 		index.partial = true;
+		return index;
+	}
+	// A truncated matching line hides occurrences past the retained prefix, so
+	// recount the affected files over their untruncated lines. The recount is a
+	// best-effort refinement of the prefix counts already folded in: it never
+	// reopens a file larger than the native scan's own read window (that would
+	// stream the whole file, and a single huge line can fail the grep), it shares
+	// the scan's deadline, and a failed recount keeps the lower-bound counts.
+	for (const rel of truncated) {
+		throwIfAborted(options.signal);
+		if (signal?.aborted) {
+			index.partial = true;
+			break;
+		}
+		const remaining = deadline === undefined ? undefined : Math.max(0, deadline - Date.now());
+		if (remaining === 0) {
+			if (options.budgetMs !== undefined) index.partial = true;
+			break;
+		}
+		let recount: Awaited<ReturnType<typeof natives.grep>>;
+		try {
+			recount = await untilAborted(
+				signal,
+				natives.grep({
+					pattern,
+					path: resolveSearchResultPath(root, rel),
+					ignoreCase: true,
+					hidden: options.includeHidden,
+					gitignore: true,
+					mode: natives.GrepOutputMode.Content,
+					filesystem: options.filesystem,
+					maxScanFiles: 1,
+					maxScanBytes: RECOUNT_MAX_BYTES,
+					signal,
+					timeoutMs: options.timeoutMs === undefined ? undefined : remaining,
+				}),
+			);
+		} catch (error) {
+			throwIfAborted(options.signal);
+			if (signal?.aborted) {
+				index.partial = true;
+				break;
+			}
+			logger.debug("jfind: truncated-line recount skipped", { rel, error });
+			continue;
+		}
+		const counts = Array.from({ length: keywords.length }, () => 0);
+		for (const match of recount.matches) {
+			const line = match.line.toLowerCase();
+			for (let k = 0; k < keywords.length; k++) {
+				counts[k]! += countOccurrences(line, keywords[k]!);
+			}
+		}
+		perFileKw.set(rel, counts);
 	}
 	return index;
 }
