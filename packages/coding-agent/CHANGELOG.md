@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bounded `find` native scans (20,000 entries / 256 MB / 30 s) so huge directory trees no longer grow memory unboundedly; hitting a scan cap now degrades to partial coverage with ranked results instead of failing ([#16541](https://github.com/can1357/oh-my-pi/pull/16541) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

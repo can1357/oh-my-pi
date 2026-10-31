@@ -3419,6 +3419,22 @@ export interface GlobOptions {
   hidden?: boolean
   /** Maximum number of results to return. */
   maxResults?: number
+  /**
+   * Stop collecting and report `scanLimitReached` instead of inspecting
+   * more than this many entries.
+   */
+  maxScanEntries?: number
+  /**
+   * Stop collecting and report `scanLimitReached` instead of inspecting
+   * regular files beyond this accumulated byte budget.
+   */
+  maxScanBytes?: number
+  /**
+   * Walk-relative glob patterns applied only to regular files: matching
+   * files are omitted and never count toward `maxScanEntries` /
+   * `maxScanBytes`, while matching directories are still traversed.
+   */
+  excludeFiles?: Array<string>
   /** Respect .gitignore files (default: true). */
   gitignore?: boolean
   /** Reuse unchanged directory listings across calls (default: false). */
@@ -3454,6 +3470,8 @@ export interface GlobResult {
   matches: Array<GlobMatch>
   /** Number of returned matches (`matches.len()`), clamped to `u32::MAX`. */
   totalMatches: number
+  /** Whether `maxScanEntries` or `maxScanBytes` stopped the walk early. */
+  scanLimitReached?: boolean
 }
 
 /**
@@ -3550,6 +3568,22 @@ export interface GrepOptions {
    * reached.
    */
   maxCountPerFile?: number
+  /**
+   * Stop the directory walk after this many candidate files and set
+   * `scanLimitReached`.
+   */
+  maxScanFiles?: number
+  /**
+   * Stop before reading candidate files beyond this aggregate byte budget
+   * and set `scanLimitReached`.
+   */
+  maxScanBytes?: number
+  /**
+   * Walk-relative glob patterns applied only to regular files: matching
+   * files are neither searched nor counted toward `maxScanFiles` /
+   * `maxScanBytes`, while matching directories are still traversed.
+   */
+  excludeFiles?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
@@ -3597,6 +3631,8 @@ export interface GrepResult {
   filesSearched: number
   /** Whether the limit/offset stopped the search early. */
   limitReached?: boolean
+  /** Whether `maxScanFiles` or `maxScanBytes` stopped the walk early. */
+  scanLimitReached?: boolean
   /** Number of files skipped because they exceed the size limit. */
   skippedOversized?: number
   /**

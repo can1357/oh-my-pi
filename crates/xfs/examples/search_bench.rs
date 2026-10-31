@@ -131,7 +131,7 @@ async fn main() {
 				..GlobOptions::default()
 			};
 			let run = async || glob::glob(&fs, &args.root, &opts).await.expect("glob");
-			let summary = format!("matches={}", run().await.len());
+			let summary = format!("matches={}", run().await.matches.len());
 			bench(&summary, async || {
 				run().await;
 			})

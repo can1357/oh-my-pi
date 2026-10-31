@@ -1257,3 +1257,108 @@ async fn unlistable_root_fails_the_search() {
 		);
 	}
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bounded_grep_stops_at_file_cap_and_reports_partial_results() {
+	let dir = TempDir::new();
+	for index in 0..128 {
+		dir.write(&format!("{index:03}.txt"), "needle\n");
+	}
+	let engine = needle();
+	for max_count in [None, Some(8192)] {
+		let opts = GrepOptions { max_scan_files: Some(32), max_count, ..options(&engine) };
+		let res = grep(&Fs::native(), dir.path(), opts)
+			.await
+			.expect("capped grep returns partial results");
+		assert!(res.scan_limit_reached, "expected scan_limit_reached for max_count={max_count:?}");
+		assert!(res.files_searched <= 32, "searched {} files", res.files_searched);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn excluded_globs_do_not_spend_the_scan_budget() {
+	let dir = TempDir::new();
+	for index in 0..32 {
+		dir.write(&format!("blob{index:02}.bin"), "needle\n");
+	}
+	for name in ["a.txt", "b.txt", "c.txt"] {
+		dir.write(name, "needle\n");
+	}
+	let engine = needle();
+	let opts = GrepOptions {
+		max_scan_files: Some(3),
+		max_count: Some(8192),
+		exclude_files: vec!["**/*.bin".to_owned()],
+		..options(&engine)
+	};
+	let res = run(dir.path(), &opts).await;
+	assert!(!res.scan_limit_reached);
+	assert_eq!(res.files_with_matches, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exclude_files_never_prunes_matching_directories() {
+	let dir = TempDir::new();
+	dir.write("fixtures/archive.zip", "needle\n");
+	dir.write("fixtures/unpacked.zip/main.ts", "needle\n");
+	dir.write("fixtures/unpacked.zip/nested.zip", "needle\n");
+	let engine = needle();
+	for max_count in [None, Some(10)] {
+		let opts =
+			GrepOptions { exclude_files: vec!["**/*.zip".to_owned()], max_count, ..options(&engine) };
+		let res = run(dir.path(), &opts).await;
+		assert_eq!(sorted_paths(&res), ["fixtures/unpacked.zip/main.ts"]);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_budget_counts_candidates_after_filters() {
+	let dir = TempDir::new();
+	// Entries the walk's filters discard must not consume the caller's
+	// candidate budget.
+	for index in 0..32 {
+		dir.write(&format!(".hidden{index:02}"), "needle\n");
+	}
+	for name in ["a.txt", "b.txt", "c.txt"] {
+		dir.write(name, "needle\n");
+	}
+	let engine = needle();
+	let mut opts = GrepOptions { max_scan_files: Some(3), ..options(&engine) };
+	opts.walk.hidden = false;
+	for max_count in [None, Some(8192)] {
+		let opts = GrepOptions { max_count, ..opts.clone() };
+		let res = run(dir.path(), &opts).await;
+		assert!(!res.scan_limit_reached);
+		assert_eq!(res.files_with_matches, 3);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bounded_grep_stops_at_byte_budget_before_reading_next_file() {
+	let dir = TempDir::new();
+	dir.write("a.txt", "needle\n");
+	dir.write("b.txt", "needle\n");
+	let engine = needle();
+	for max_count in [None, Some(8192)] {
+		let opts = GrepOptions { max_scan_bytes: Some(7), max_count, ..options(&engine) };
+		let res = grep(&Fs::native(), dir.path(), opts)
+			.await
+			.expect("capped grep returns partial results");
+		assert!(res.scan_limit_reached, "expected scan_limit_reached for max_count={max_count:?}");
+		assert!(res.files_searched <= 1, "searched {} files", res.files_searched);
+	}
+	// A file root over the byte cap returns partial empty results; one within it
+	// is searched.
+	let file = dir.path().join("a.txt");
+	let over = GrepOptions { max_scan_bytes: Some(6), ..options(&engine) };
+	let over_res = grep(&Fs::native(), &file, over)
+		.await
+		.expect("capped file root returns empty partial result");
+	assert!(over_res.scan_limit_reached);
+	assert_eq!(over_res.files_searched, 0);
+	let within =
+		GrepOptions { max_scan_files: Some(1), max_scan_bytes: Some(7), ..options(&engine) };
+	let within_res = run(&file, &within).await;
+	assert!(!within_res.scan_limit_reached);
+	assert_eq!(within_res.files_with_matches, 1);
+}

@@ -86,6 +86,16 @@ pub struct GlobOptions<'env> {
 	pub hidden:               Option<bool>,
 	/// Maximum number of results to return.
 	pub max_results:          Option<u32>,
+	/// Stop collecting and report `scanLimitReached` instead of inspecting
+	/// more than this many entries.
+	pub max_scan_entries:     Option<u32>,
+	/// Stop collecting and report `scanLimitReached` instead of inspecting
+	/// regular files beyond this accumulated byte budget.
+	pub max_scan_bytes:       Option<u32>,
+	/// Walk-relative glob patterns applied only to regular files: matching
+	/// files are omitted and never count toward `maxScanEntries` /
+	/// `maxScanBytes`, while matching directories are still traversed.
+	pub exclude_files:        Option<Vec<String>>,
 	/// Respect .gitignore files (default: true).
 	pub gitignore:            Option<bool>,
 	/// Reuse unchanged directory listings across calls (default: false).
@@ -113,9 +123,11 @@ pub struct GlobOptions<'env> {
 #[napi(object)]
 pub struct GlobResult {
 	/// Matched filesystem entries.
-	pub matches:       Vec<GlobMatch>,
+	pub matches:            Vec<GlobMatch>,
 	/// Number of returned matches (`matches.len()`), clamped to `u32::MAX`.
-	pub total_matches: u32,
+	pub total_matches:      u32,
+	/// Whether `maxScanEntries` or `maxScanBytes` stopped the walk early.
+	pub scan_limit_reached: Option<bool>,
 }
 
 impl From<omp_xfs::glob::GlobMatch> for GlobMatch {
@@ -160,6 +172,9 @@ pub fn glob<'env>(
 		follow_links,
 		hidden,
 		max_results,
+		max_scan_entries,
+		max_scan_bytes,
+		exclude_files,
 		gitignore,
 		sort_by_mtime,
 		cache,
@@ -178,7 +193,10 @@ pub fn glob<'env>(
 		max_results: max_results.map(|value| value as usize),
 		sort_by_mtime: sort_by_mtime.unwrap_or(false),
 		include_node_modules,
+		max_scan_entries: max_scan_entries.map(u64::from),
+		max_scan_bytes: max_scan_bytes.map(u64::from),
 		exclude: exclude.unwrap_or_default(),
+		exclude_files: exclude_files.unwrap_or_default(),
 		walk: omp_xfs::walk::Options {
 			hidden: hidden.unwrap_or(false),
 			gitignore: gitignore.unwrap_or(true),
@@ -194,12 +212,14 @@ pub fn glob<'env>(
 			.await
 			.map_err(task::walk_failure)?;
 		let fs = omp_xfs::Fs::new(&filesystem, &root);
-		let matches: Vec<GlobMatch> = omp_xfs::glob::glob(&fs, &root, &opts)
+		let glob_result = omp_xfs::glob::glob(&fs, &root, &opts)
 			.await
 			.map_err(|err| match err {
 				omp_xfs::glob::GlobError::Walk(err) => task::walk_failure(err),
 				err @ omp_xfs::glob::GlobError::Pattern(_) => Error::from_reason(err.to_string()),
-			})?
+			})?;
+		let matches: Vec<GlobMatch> = glob_result
+			.matches
 			.into_iter()
 			.map(GlobMatch::from)
 			.collect();
@@ -209,6 +229,10 @@ pub fn glob<'env>(
 			}
 		}
 		let total_matches = crate::utils::clamp_u32(matches.len() as u64);
-		Ok(GlobResult { matches, total_matches })
+		Ok(GlobResult {
+			matches,
+			total_matches,
+			scan_limit_reached: glob_result.scan_limit_reached.then_some(true),
+		})
 	})
 }

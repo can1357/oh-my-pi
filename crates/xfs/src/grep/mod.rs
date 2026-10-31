@@ -195,6 +195,10 @@ pub struct GrepOptions {
 	pub recursive:          bool,
 	/// [`crate::glob::Selector::exclude`] patterns; ignored for a file root.
 	pub exclude:            Vec<String>,
+	/// [`crate::glob::Selector::exclude`] patterns applied only to regular
+	/// files; ignored for a file root, and directories matching the pattern
+	/// are still searched.
+	pub exclude_files:      Vec<String>,
 	/// Keep files of one type from pi's table (`rust`, `ts`, `py`, …); any
 	/// other value is a case-insensitive extension or exact file name. A
 	/// leading `.` is ignored.
@@ -215,6 +219,13 @@ pub struct GrepOptions {
 	pub max_count:          Option<u64>,
 	/// Keep at most this many matches per file ([`Mode::Content`]).
 	pub max_count_per_file: Option<u64>,
+	/// Stop searching and set [`GrepResult::scan_limit_reached`] instead of
+	/// searching more than this many files; only files the filters keep count.
+	pub max_scan_files:     Option<u64>,
+	/// Stop searching and set [`GrepResult::scan_limit_reached`] before
+	/// searching files whose sizes add up to more than this many bytes; only
+	/// files the filters keep count.
+	pub max_scan_bytes:     Option<u64>,
 	/// Traversal: `hidden`, `gitignore`, `follow_links`, `workers`, `cache`
 	/// are honoured;
 	/// `.git` is always pruned and `node_modules` unless the glob names it.
@@ -236,6 +247,7 @@ impl GrepOptions {
 			glob: None,
 			recursive: true,
 			exclude: Vec::new(),
+			exclude_files: Vec::new(),
 			file_type: None,
 			mode: Mode::Content,
 			before: 0,
@@ -244,6 +256,8 @@ impl GrepOptions {
 			offset: 0,
 			max_count: None,
 			max_count_per_file: None,
+			max_scan_files: None,
+			max_scan_bytes: None,
 			walk: walk::Options { hidden: true, gitignore: true, ..walk::Options::default() },
 			sink: None,
 		}
@@ -279,6 +293,9 @@ pub struct GrepResult {
 	pub files_searched:     u64,
 	/// Results were left out by `max_count` or `max_count_per_file`.
 	pub limit_reached:      bool,
+	/// The walk stopped early because `max_scan_files` or `max_scan_bytes`
+	/// was reached.
+	pub scan_limit_reached: bool,
 	/// Files over [`MAX_FILE_BYTES`] that could not be read.
 	pub skipped_oversized:  u64,
 	/// Walk-relative paths, sorted, of files whose content binary detection

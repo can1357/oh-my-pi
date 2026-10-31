@@ -27,6 +27,12 @@ export interface GrepIndexOptions {
 	includeHidden: boolean;
 	/** Filesystem URL roots and their entries resolve through. */
 	filesystem: natives.ShellFilesystem;
+	maxScanFiles?: number;
+	maxScanBytes?: number;
+	/** Walk-relative globs for directories/paths excluded from search and budget. */
+	exclude?: readonly string[];
+	/** Walk-relative globs for regular files excluded from search and budget. */
+	excludeFiles?: readonly string[];
 	signal?: AbortSignal;
 	timeoutMs?: number;
 	/** Stop indexing early and keep streamed counts, unlike caller cancellation. */
@@ -59,6 +65,10 @@ export async function grepIndex(
 		gitignore: true,
 		mode: natives.GrepOutputMode.Content,
 		filesystem: options.filesystem,
+		maxScanFiles: options.maxScanFiles,
+		maxScanBytes: options.maxScanBytes,
+		exclude: options.exclude ? [...options.exclude] : undefined,
+		excludeFiles: options.excludeFiles ? [...options.excludeFiles] : undefined,
 		signal,
 		timeoutMs: options.timeoutMs,
 		onMatches: matches => {
@@ -78,8 +88,9 @@ export async function grepIndex(
 		},
 	});
 	try {
-		const result = await untilAborted(signal, scan);
+		const result: natives.GrepResult = await untilAborted(signal, scan);
 		index.filesScanned = result.filesSearched + (result.skippedOversized ?? 0);
+		if (result.scanLimitReached) index.partial = true;
 	} catch (error) {
 		if (!signal?.aborted || options.signal?.aborted) throw error;
 		index.partial = true;

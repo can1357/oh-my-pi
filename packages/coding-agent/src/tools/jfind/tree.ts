@@ -12,6 +12,7 @@ import { buildPathTree, type PathTreeInput, walkPathTree } from "@oh-my-pi/pi-ut
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { type InternalUrlFilesystem, type UrlFileStat, UrlFsError } from "../../internal-urls/url-filesystem";
 import { resolveSearchBase, resolveSearchResultPath } from "../path-utils";
+import { throwIfAborted } from "../tool-errors";
 
 /** One eligible file under the search root. */
 export interface FileEntry {
@@ -175,6 +176,23 @@ function hasExt(lower: string, exts: readonly string[]): boolean {
 	return exts.some(ext => lower.length > ext.length && lower.endsWith(`.${ext}`));
 }
 
+/**
+ * Walk-relative globs for denied directories, derived from {@link DENY_DIRS}.
+ * Matching descendants rather than the bare directory name keeps regular files
+ * named like a denied directory (e.g. `out`, `build`, `dist`) eligible.
+ */
+export const INELIGIBLE_DIR_GLOBS: readonly string[] = Object.keys(DENY_DIRS).map(dir => `**/${dir}/**`);
+
+/**
+ * Walk-relative globs for regular files {@link eligibleFile} always rejects
+ * (lockfiles, binaries), derived from the same tables. Passed via
+ * `excludeFiles` so matching directories (e.g. `fixtures/unpacked.zip/`) are
+ * still traversed.
+ */
+export const INELIGIBLE_FILE_GLOBS: readonly string[] = [
+	...Object.keys(DENY_FILES).map(name => `**/${name}`),
+	...BINARY_EXT.map(ext => `**/*.${ext}`),
+];
 /** Whether a root-relative regular file is searchable. */
 export function eligibleFile(rel: string, size: number, includeHidden: boolean): boolean {
 	if (size <= 0) return false;
@@ -194,7 +212,12 @@ export interface ListFilesOptions {
 	includeHidden: boolean;
 	/** Filesystem URL roots and their entries resolve through. */
 	filesystem: natives.ShellFilesystem;
+	maxScanEntries?: number;
+	maxScanBytes?: number;
+	/** Called when the native walk stopped early due to a scan limit. */
+	onScanLimit?: () => void;
 	signal?: AbortSignal;
+	timeoutMs?: number;
 }
 
 /**
@@ -221,8 +244,15 @@ export async function listFiles(root: SearchRoot, options: ListFilesOptions): Pr
 		gitignore: true,
 		sortByMtime: true,
 		filesystem: options.filesystem,
+		maxScanEntries: options.maxScanEntries,
+		maxScanBytes: options.maxScanBytes,
+		exclude: [...INELIGIBLE_DIR_GLOBS],
+		excludeFiles: [...INELIGIBLE_FILE_GLOBS],
 		signal: options.signal,
+		timeoutMs: options.timeoutMs,
 	});
+	throwIfAborted(options.signal);
+	if (result.scanLimitReached) options.onScanLimit?.();
 	const entries: FileEntry[] = [];
 	for (const match of result.matches) {
 		const size = match.size ?? 0;

@@ -43,7 +43,7 @@ import {
 	spotlightNames,
 } from "./questions";
 import { lines, readText, ReadTextError, takeChars } from "./text";
-import { type FileEntry, listFiles, type SearchRoot } from "./tree";
+import { type FileEntry, INELIGIBLE_DIR_GLOBS, INELIGIBLE_FILE_GLOBS, listFiles, type SearchRoot } from "./tree";
 
 /** Requests in flight per dispatched phase, and per session across its concurrent searches. */
 export const PARALLEL = 16;
@@ -84,6 +84,9 @@ const SKETCH_CARDS_MAX = 48;
 const VERIFY_STATE_BYTES = 24 * 1024;
 /** Wall-clock budget for the native lexical scan. */
 const SCAN_TIMEOUT_MS = 30_000;
+/** Native walk limits keep the initial scan and its retained results bounded. */
+const SCAN_MAX_FILES = 20_000;
+const SCAN_MAX_BYTES = 256 * 1024 * 1024;
 /** Distinct failure messages retained for the report. */
 const FAILURES_KEPT = 5;
 
@@ -340,24 +343,50 @@ class Cascade {
 		if (!singleFile) onProgress?.("lexical scan");
 		const native = filesystem.shellFilesystem();
 		const scanMs = singleFile ? undefined : this.#budgetMs(4);
+		const scanController = new AbortController();
+		const scanSignal = ptree.combineSignals(signal, scanController.signal) ?? scanController.signal;
+		const abortSibling = (error: unknown): never => {
+			if (!scanController.signal.aborted) scanController.abort(error);
+			throw error;
+		};
+		let listingPartial = false;
 		const [entries, index] = await Promise.all([
-			listFiles(root, { includeHidden, filesystem: native, signal }),
+			listFiles(root, {
+				includeHidden,
+				filesystem: native,
+				maxScanEntries: SCAN_MAX_FILES,
+				maxScanBytes: SCAN_MAX_BYTES,
+				onScanLimit: () => {
+					listingPartial = true;
+				},
+				signal: scanSignal,
+				timeoutMs: SCAN_TIMEOUT_MS,
+			}).catch(abortSibling),
 			// A named file's lexical rank cannot reject it; scoring needs no index either.
 			singleFile
 				? Promise.resolve(undefined)
 				: grepIndex(root.path, keywords, {
 						includeHidden,
 						filesystem: native,
-						signal,
+						maxScanFiles: SCAN_MAX_FILES,
+						maxScanBytes: SCAN_MAX_BYTES,
+						exclude: INELIGIBLE_DIR_GLOBS,
+						excludeFiles: INELIGIBLE_FILE_GLOBS,
+						signal: scanSignal,
 						timeoutMs: scanMs === undefined ? SCAN_TIMEOUT_MS : undefined,
 						budgetMs: scanMs === undefined ? undefined : Math.min(scanMs, SCAN_TIMEOUT_MS),
-					}),
+					}).catch(abortSibling),
 		]);
 		this.stats.listed = entries.length;
-		if (index?.partial) {
-			// The interrupted native scan has no final file count. Use the independent listing for IDF.
-			index.filesScanned = entries.length;
-			this.#fail("lexical scan", "scan budget expired; using partial keyword counts");
+		if (listingPartial || index?.partial) {
+			if (index?.partial) {
+				// The interrupted or capped native scan may not have searched every listed file; use the listing for IDF.
+				index.filesScanned = Math.max(index.filesScanned, entries.length);
+			}
+			const reasons: string[] = [];
+			if (listingPartial) reasons.push("file listing hit scan limit");
+			if (index?.partial) reasons.push("keyword scan stopped early");
+			this.#fail("lexical scan", `${reasons.join("; ")}; using partial coverage`);
 		}
 		const weights = index ? idf(index) : keywords.map(() => 1);
 		const noCounts = Array.from({ length: keywords.length }, () => 0);
