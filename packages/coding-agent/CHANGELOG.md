@@ -5,7 +5,7 @@
 ### Added
 
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
-- Added `images.maxDimension` and `images.maxBytes` settings to raise (or lower) the size images are resized to before they reach a model (defaults unchanged: 1568px, 500KB), e.g. for OCR or fine detail.
+- Added `images.maxDimension` and `images.maxBytes` settings to raise (or lower) the size images are resized to before they reach a model (defaults unchanged: 1568px, 500KB), e.g. for OCR or fine detail ([#17851](https://github.com/can1357/oh-my-pi/pull/17851) by [@ianderse](https://github.com/ianderse))
 
 ### Fixed
 
