@@ -2,6 +2,7 @@ import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { ThemePreferences } from "../ui/theme/service";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION, setImageResizeLimits } from "../utils/image-resize";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
@@ -427,9 +428,26 @@ export const cfgImagesNoAutoResize = register({
 		group: "Images",
 		label: "Keep Original Image Size",
 		description:
-			"Stop resizing large images to 1568px max for model compatibility: attached and @file images keep their original size, which a provider may reject. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when on.",
+			"Stop resizing large images to the images.maxDimension and images.maxBytes limits (1568px and 500KB by default) for model compatibility: attached and @file images keep their original size, which a provider may reject. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when on.",
 	},
 });
+
+export const cfgImagesMaxDimension = register({
+	id: "images.maxDimension",
+	type: "number",
+	default: DEFAULT_MAX_DIMENSION,
+	description:
+		"Longest edge in pixels that images are resized to before they reach a model (default 1568). Raise it for OCR or fine detail; providers may enforce their own caps. Non-positive values restore the default.",
+});
+
+export const cfgImagesMaxBytes = register({
+	id: "images.maxBytes",
+	type: "number",
+	default: DEFAULT_MAX_BYTES,
+	description:
+		"Encoded-size budget in bytes for resized images (default 512000, i.e. 500KB). Raise it to keep more detail in large images. Non-positive values restore the default.",
+});
+effect(combine({ maxDimension: cfgImagesMaxDimension, maxBytes: cfgImagesMaxBytes }), setImageResizeLimits);
 
 export const cfgImagesBlockImages = register({
 	id: "images.blockImages",
