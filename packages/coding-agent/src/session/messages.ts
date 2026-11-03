@@ -17,6 +17,7 @@ import {
 	type HookMessage,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
+	isUserCollabPrompt,
 	isUserTurnInitiator,
 	type SkillPromptDetails,
 	BTW_INJECT_MESSAGE_TYPE,
@@ -60,6 +61,7 @@ export {
 	type HookMessage,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
+	isUserCollabPrompt,
 	isUserTurnInitiator,
 	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
@@ -765,8 +767,8 @@ function isSteeringUserMessage(message: AgentMessage | undefined): message is St
 	if (message?.role === "user") return message.steering === true;
 	return (
 		message?.role === "custom" &&
-		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
-		message.attribution === "user"
+		(isUserCollabPrompt(message) ||
+			(message.customType === BTW_INJECT_MESSAGE_TYPE && message.attribution === "user"))
 	);
 }
 
