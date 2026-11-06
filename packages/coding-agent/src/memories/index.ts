@@ -1546,18 +1546,20 @@ async function resolveMemoryModel(options: {
 	const provider = session.model?.provider;
 	const offline = cfgOffline.get(session.settings);
 	if (offline && !provider) return undefined;
-	const models = offline
-		? modelRegistry.getProviderModels(provider!, "chat").filter(model => model.provider === provider)
-		: modelRegistry.getAll();
+	const registryAvailable = modelRegistry.getAvailable();
+	const available = offline ? registryAvailable.filter(model => model.provider === provider) : registryAvailable;
 	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
 	if (requestedModel) {
-		const resolved = resolveModelRoleValue(requestedModel, models, {
+		const resolved = resolveModelRoleValue(requestedModel, available, {
 			settings: session.settings,
 			matchPreferences: getModelMatchPreferences(session.settings),
 		});
 		if (resolved.model) return resolved.model;
 	}
-	return session.model ?? models[0];
+	return (
+		available.find(model => model.provider === session.model?.provider && model.id === session.model.id) ??
+		available[0]
+	);
 }
 
 function loadMemoryConfig(settings: Settings): MemoryRuntimeConfig {
