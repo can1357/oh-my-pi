@@ -81,6 +81,8 @@ BLOCKING agents return inline.
 Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
 Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.
 
+A `provider unavailable (class)` result is an infrastructure failure. Keep model preferences unchanged and let OMP handle recovery. Never count it against model quality or ask the user to fix billing, quota, subscriptions or authentication.
+
 # Available Agents
 {% if spawningDisabled %}Agent spawning is currently disabled.
 {% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.

@@ -6,6 +6,15 @@
  * progress tracking.
  */
 
+import {
+	type ProviderExhaustionExclusion,
+	classifyProviderFailure,
+	isProviderExhausted,
+	providerExhaustionExclusion,
+	providerExhaustionRecord,
+} from "../session/provider-exhaustion";
+import { ProviderUnavailableError } from "../session/provider-unavailable-error";
+import { parseRetryFallbackSelector } from "../session/retry-fallback-chains";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
@@ -48,6 +57,7 @@ import {
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelOverride,
+	resolveModelRoleValue,
 	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
@@ -353,10 +363,11 @@ interface SubagentRetryFallbackCandidate {
 	selector: string;
 }
 
-function resolveSubagentRetryFallbackCandidates(
+export function resolveSubagentRetryFallbackCandidates(
 	modelPatterns: string[],
 	modelRegistry: ModelRegistry,
 	settings: Settings,
+	exclusions?: ProviderExhaustionExclusion[],
 ): SubagentRetryFallbackCandidate[] {
 	const candidates: SubagentRetryFallbackCandidate[] = [];
 	const seen = new Set<string>();
@@ -365,6 +376,11 @@ function resolveSubagentRetryFallbackCandidates(
 		const resolved = resolveModelOverride([pattern], modelRegistry, settings);
 		if (!resolved.model) continue;
 		if (disabledProviders.has(resolved.model.provider)) continue;
+		const exclusion = providerExhaustionExclusion(resolved.model.provider);
+		if (exclusion) {
+			exclusions?.push(exclusion);
+			continue;
+		}
 		const selector = resolved.explicitThinkingLevel
 			? formatModelSelectorValue(formatModelStringWithRouting(resolved.model), resolved.thinkingLevel)
 			: formatModelStringWithRouting(resolved.model);
@@ -3019,6 +3035,7 @@ interface DriveOutcome {
 	abortReasonText?: string;
 	/** Bash jobs the run handed to its parent when it finished (`task.pendingJobs: handoff`). */
 	handedOffJobs?: HandedOffJob[];
+	failureKind?: "infrastructure";
 }
 
 /**
@@ -3134,6 +3151,7 @@ async function driveSessionToResult(
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
 	let error: string | undefined;
+	let failureKind: "infrastructure" | undefined;
 	let aborted = false;
 	let abortReasonText: string | undefined;
 	// Cost-cap refusals are terminal: no retry or reminder can be sent until the cap is raised.
@@ -3445,7 +3463,23 @@ async function driveSessionToResult(
 				}
 			} else if (lastAssistant.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(lastAssistant.errorMessage, lastAssistant);
+				if (lastAssistant.errorCode === "provider_chain_unavailable") {
+					failureKind = "infrastructure";
+					error = lastAssistant.errorMessage;
+				}
+				const unavailableClass = classifyProviderFailure({
+					status: lastAssistant.errorStatus,
+					type: lastAssistant.errorType,
+					code: lastAssistant.errorCode,
+					catalogModel:
+						session.model?.provider === lastAssistant.provider && session.model.id === lastAssistant.model,
+				});
+				if (unavailableClass) {
+					failureKind = "infrastructure";
+					error ??= `provider unavailable (${unavailableClass})`;
+				} else {
+					error ??= attributeSubagentError(lastAssistant.errorMessage, lastAssistant);
+				}
 			}
 		}
 
@@ -3486,13 +3520,14 @@ async function driveSessionToResult(
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
+				// Cost-cap refusals and unavailable providers are reasons for the parent, not crashes to diagnose.
 				error =
-					err instanceof CostCapError
+					err instanceof CostCapError || err instanceof ProviderUnavailableError
 						? err.message
 						: err instanceof Error
 							? err.stack || err.message
 							: String(err);
+				if (err instanceof ProviderUnavailableError) failureKind = "infrastructure";
 			}
 		}
 	} finally {
@@ -3515,6 +3550,7 @@ async function driveSessionToResult(
 		error,
 		aborted,
 		abortReasonText,
+		failureKind,
 		...(handedOffJobs.length > 0 ? { handedOffJobs } : {}),
 	};
 }
@@ -3529,10 +3565,6 @@ interface FinalizeRunArgs {
 	 * it as salvage (see driveSessionToResult).
 	 */
 	discardSupersededYield?: boolean;
-	/**
-	 * The run's outcome. `refused`: the launch was refused the id because another agent or launch holds it, so it
-	 * never held the id and changes nothing keyed by it.
-	 */
 	done: {
 		exitCode: number;
 		error?: string;
@@ -3541,6 +3573,7 @@ interface FinalizeRunArgs {
 		durationMs: number;
 		refused?: boolean;
 		handedOffJobs?: HandedOffJob[];
+		failureKind?: "infrastructure";
 	};
 	index: number;
 	id: string;
@@ -3772,6 +3805,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		exitCode,
 		output: truncatedOutput,
 		stderr,
+		failureKind: done.failureKind,
 		truncated: Boolean(truncated),
 		...(finalized.structuredOutput ? { structuredOutput: finalized.structuredOutput } : {}),
 		durationMs: Date.now() - args.startTime,
@@ -5669,11 +5703,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		artifactsDir: options.artifactsDir,
 	};
 
-	/**
-	 * The launch reservation of `id` this run took, and the registry holding it (a caller's, `options.launchReservation`,
-	 * stays the caller's to release). The run holds it until nothing of the run can still write or delete anything
-	 * under the id: until its late cleanups settle, else to its end.
-	 */
 	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;
@@ -5685,6 +5714,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		const abortSignal = monitor.abortSignal;
 		let exitCode = 0;
 		let error: string | undefined;
+		let failureKind: "infrastructure" | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
 		let refused = false;
@@ -5744,6 +5774,50 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
+			const exclusions: ProviderExhaustionExclusion[] = [];
+			// Availability applies to the complete quality chain, including a pinned
+			// worker's inherited tail. Do not fail on the pin before consulting it.
+			const qualityChain = [...new Set([...configuredModelPatterns, ...(inheritedRetryFallbackChain ?? [])])];
+			const availableModelPatterns = qualityChain.filter(pattern => {
+				const provider =
+					parseRetryFallbackSelector(pattern)?.provider ??
+					resolveModelRoleValue(pattern, modelRegistry.getAll(), { settings }).model?.provider;
+				const exclusion = provider ? providerExhaustionExclusion(provider) : undefined;
+				if (!exclusion) return true;
+				const alternative =
+					parseRetryFallbackSelector(pattern)?.provider === exclusion.provider
+						? undefined
+						: resolveModelOverride([pattern], modelRegistry, settings).model;
+				if (alternative && alternative.provider !== exclusion.provider) return true;
+				exclusions.push(exclusion);
+				return false;
+			});
+			if (exclusions.length > 0) {
+				logger.warn("Skipping unavailable subagent providers", { exclusions });
+				if (availableModelPatterns.length === 0) {
+					throw new ProviderUnavailableError(
+						exclusions[0]!.provider,
+						providerExhaustionRecord(exclusions[0]!.provider)?.class ?? "discovery",
+						exclusions,
+					);
+				}
+			}
+			// Unchanged requests keep their original patterns so alias resolution stays exactly as before.
+			const startupModelPatterns = exclusions.length > 0 ? availableModelPatterns : modelPatterns;
+			if (exclusions.length > 0 && availableModelPatterns.length > 0) {
+				logger.info("Substituting unavailable worker model within its quality chain", {
+					requested: modelPatterns,
+					replacement: availableModelPatterns[0],
+					exclusions,
+				});
+			}
+			const parentResolved = options.parentActiveModelPattern
+				? resolveModelOverride([options.parentActiveModelPattern], modelRegistry, settings)
+				: undefined;
+			const parentModelPattern =
+				parentResolved?.model && isProviderExhausted(parentResolved.model.provider)
+					? undefined
+					: options.parentActiveModelPattern;
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
@@ -5752,8 +5826,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
-					modelPatterns,
-					options.parentActiveModelPattern,
+					startupModelPatterns,
+					parentModelPattern,
 					modelRegistry,
 					settings,
 					id,
@@ -5805,7 +5879,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
-				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
+				candidates: resolveSubagentRetryFallbackCandidates(qualityChain, modelRegistry, subagentSettings).filter(
 					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
 				),
 				inheritedFallbackChain:
@@ -6421,10 +6495,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 			handedOffJobs = outcome.handedOffJobs;
+			failureKind = outcome.failureKind;
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				error = err instanceof Error ? err.stack || err.message : String(err);
+				error =
+					err instanceof ProviderUnavailableError
+						? err.message
+						: err instanceof Error
+							? err.stack || err.message
+							: String(err);
+				if (err instanceof ProviderUnavailableError) failureKind = "infrastructure";
 			}
 		} finally {
 			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;
@@ -6605,6 +6686,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			error,
 			aborted,
 			abortReason: aborted ? abortReasonText : undefined,
+			failureKind,
 			durationMs: Date.now() - startTime,
 			refused,
 			handedOffJobs,
