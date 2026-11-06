@@ -125,24 +125,40 @@ describe("plugin extension discovery", () => {
 		expect(await getAllPluginToolPaths(project.path())).toContain(toolPath);
 	});
 
-	it("loads a configured extension directory only when its Agent Plugins manifest is valid (§5.2)", async () => {
-		const writePackage = async (dirName: string, pluginName: string, cmdName: string): Promise<string> => {
-			const dir = path.join(project.path(), dirName);
-			await Bun.write(
-				path.join(dir, "plugin.json"),
-				JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", name: pluginName }),
-			);
-			await Bun.write(path.join(dir, "index.ts"), named(cmdName));
-			return dir;
-		};
-		const valid = await writePackage("valid-pkg", "valid-pkg", "valid-ext");
-		const invalid = await writePackage("invalid-pkg", "Bad--Name", "invalid-ext");
+	// `-e`/settings paths are filtered by the loader; legacy `.omp/settings.json#extensions`
+	// is expanded separately by the native provider, so each source must reject on its own.
+	it.each(["configured", "settings.json"] as const)(
+		"loads a %s extension directory only when its Agent Plugins manifest is valid (§5.2)",
+		async source => {
+			const writePackage = async (dirName: string, pluginName: string, cmdName: string): Promise<string> => {
+				const dir = path.join(project.path(), dirName);
+				await Bun.write(
+					path.join(dir, "plugin.json"),
+					JSON.stringify({
+						$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+						name: pluginName,
+					}),
+				);
+				await Bun.write(path.join(dir, "index.ts"), named(cmdName));
+				return dir;
+			};
+			const valid = await writePackage("valid-pkg", "valid-pkg", "valid-ext");
+			const invalid = await writePackage("invalid-pkg", "Bad--Name", "invalid-ext");
+			let configuredPaths = [valid, invalid];
+			if (source === "settings.json") {
+				await Bun.write(
+					path.join(project.path(), ".omp", "settings.json"),
+					JSON.stringify({ extensions: configuredPaths }),
+				);
+				configuredPaths = [];
+			}
 
-		const result = await discoverAndLoadExtensions([valid, invalid], project.path());
+			const result = await discoverAndLoadExtensions(configuredPaths, project.path());
 
-		expect(result.extensions.some(ext => ext.commands.has("valid-ext"))).toBe(true);
-		expect(result.extensions.some(ext => ext.commands.has("invalid-ext"))).toBe(false);
-	});
+			expect(result.extensions.some(ext => ext.commands.has("valid-ext"))).toBe(true);
+			expect(result.extensions.some(ext => ext.commands.has("invalid-ext"))).toBe(false);
+		},
+	);
 
 	it("loads an installed omp extension whose detached API methods retain their receiver", async () => {
 		const entry = "dist/extension.ts";
