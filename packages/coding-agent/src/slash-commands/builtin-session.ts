@@ -15,6 +15,7 @@ import { numberedChipLabel } from "../atoms/format";
 import { isUnsafeSecretName } from "../secrets/detect";
 import { normalizeSecretId } from "../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../secrets/settings";
+import { providersCommand } from "../session/providers-command";
 import {
 	formatScheduledConfirmation,
 	formatScheduledList,
@@ -39,7 +40,7 @@ import { jobDisplayLabel } from "../async/job-label";
 import { buildContextReportText } from "./helpers/context-report";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import { shortenEmbeddedPaths } from "../utils/render-utils";
-import { truncateToWidth } from "../utils/text-width";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../modes/view-model/overlays/job-tree";
 import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
 import { handleMcpAcp } from "./helpers/mcp";
@@ -609,6 +610,24 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else if (verb === "reset") await ctx.showResetUsageSelector();
 			else ctx.showStatus(USAGE_USAGE);
 		}),
+	},
+	{
+		name: "providers",
+		description: "List provider cooldowns or probe recovery now",
+		allowArgs: true,
+		inlineHint: "[probe [<provider>|--all]]",
+		handle: async (command, runtime) => {
+			const args = command.args.trim() ? command.args.trim().split(/\s+/) : [];
+			if (args[0] === "clear") return usage("Use omp providers clear <provider> for an explicit override.", runtime);
+			try {
+				await runtime.output(
+					replaceTabs(sanitizeText(await providersCommand(args, async () => runtime.session.modelRegistry))),
+				);
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+			return commandConsumed();
+		},
 	},
 	{
 		name: "stats",
