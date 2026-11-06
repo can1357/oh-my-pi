@@ -47,6 +47,7 @@ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-set
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { isProviderExhausted } from "../session/provider-exhaustion";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
@@ -328,7 +329,8 @@ export function resolveGatewayModel(
 	options?: ModelResolveOptions,
 	settings?: Settings,
 ): Model<Api> | undefined {
-	const accepts = options?.accepts ?? (() => true);
+	const accepts = (model: Model<Api>): boolean =>
+		!isProviderExhausted(model.provider) && (options?.accepts?.(model) ?? true);
 	const exact = index.qualified.get(id);
 	if (exact) return accepts(exact) ? exact : undefined;
 	const role = settings ? resolveExplicitModelRole(id, settings) : undefined;
@@ -343,6 +345,11 @@ export function resolveGatewayModel(
 	if (!id.startsWith(prefix)) return undefined;
 	const variant = resolveProviderModelReference("openrouter", id.slice(prefix.length), index.models);
 	return variant && accepts(variant) ? variant : undefined;
+}
+
+/** Recheck shared exhaustion on every catalog request, without rebuilding the index. */
+export function gatewayAvailableModels(index: GatewayModelIndex): Model<Api>[] {
+	return [...index.qualified.values()].filter(model => !isProviderExhausted(model.provider));
 }
 
 /**
@@ -448,7 +455,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		version: VERSION,
 		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
-		listModels: () => index.qualified.values(),
+		listModels: () => gatewayAvailableModels(index),
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
 	});

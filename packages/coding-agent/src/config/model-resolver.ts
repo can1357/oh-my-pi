@@ -55,6 +55,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
+import { isProviderExhausted } from "../session/provider-exhaustion";
 import {
 	DEFAULT_MODEL_ROLE_ALIAS,
 	formatModelRoleAlias,
@@ -1877,7 +1878,7 @@ export function resolveModelOverride(
 	options?: { exactOnly?: boolean },
 ): { model?: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean; warning?: string } {
 	if (modelPatterns.length === 0) return { explicitThinkingLevel: false };
-	const availableModels = modelRegistry.getAvailable();
+	const availableModels = modelRegistry.getAvailable().filter(model => !isProviderExhausted(model.provider));
 	if (options?.exactOnly) {
 		const find = (selector: string) =>
 			availableModels.find(model => `${model.provider}/${model.id}` === selector) ??
@@ -2004,7 +2005,9 @@ export function resolveSessionModelSelector(
 	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
 	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	return !isProviderExhausted(resolved.model.provider) && modelRegistry.hasConfiguredAuth(resolved.model)
+		? resolved
+		: undefined;
 }
 
 /**
@@ -2656,6 +2659,7 @@ export function tryResolveExplicitProviderCliModel(
 		const providerModels = getProviderModels.call(modelRegistry, rawProvider).filter(m => modelKind(m) === "chat");
 		if (providerModels.length === 0) return undefined;
 		const canonicalProvider = providerModels[0].provider;
+		if (isProviderExhausted(canonicalProvider)) return undefined;
 		if (disabled.has(canonicalProvider)) {
 			return {
 				model: undefined,
@@ -2693,7 +2697,7 @@ export function tryResolveExplicitProviderCliModel(
 
 	const exact = resolveProviderModelReference(maybeProvider, maybeModelId, providerModels);
 	if (exact) {
-		if (disabled.has(exact.provider)) {
+		if (disabled.has(exact.provider) || isProviderExhausted(exact.provider)) {
 			// Fall back to full resolution: an unqualified/cross-provider flat id might
 			// still match an enabled provider, or else the full path reports the disabled provider.
 			return undefined;
@@ -2719,7 +2723,7 @@ export function tryResolveExplicitProviderCliModel(
 			const baseModelId = exactBase.substring(baseSlash + 1).trim();
 			if (baseProvider.toLowerCase() === maybeProvider.toLowerCase() && baseModelId) {
 				const suffixed = resolveProviderModelReference(baseProvider, baseModelId, providerModels);
-				if (suffixed && !disabled.has(suffixed.provider)) {
+				if (suffixed && !disabled.has(suffixed.provider) && !isProviderExhausted(suffixed.provider)) {
 					return {
 						model: suffixed,
 						selector: formatModelString(suffixed),
@@ -2744,7 +2748,8 @@ function resolveCliModelInScope(
 		...mergeModelMatchPreferences(settings, options.preferences),
 		isKnownProvider: id => modelRegistry.hasProvider?.(id) ?? false,
 	};
-	const { all: allModels, available: availableModels } = scope;
+	const allModels = scope.all.filter(model => !isProviderExhausted(model.provider));
+	const availableModels = scope.available.filter(model => !isProviderExhausted(model.provider));
 	if (allModels.length === 0) {
 		return {
 			model: undefined,
