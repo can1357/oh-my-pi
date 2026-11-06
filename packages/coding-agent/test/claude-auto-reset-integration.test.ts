@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type {
 	ResetCreditAccountStatus,
@@ -25,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, getProviderCooldownsPath, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const ACCOUNT_ID = "claude-account";
@@ -154,6 +155,7 @@ describe("Claude saved-reset trigger integration", () => {
 		for (const session of sessions.splice(0).reverse()) await session.dispose();
 		for (const manager of managers.splice(0).reverse()) await manager.close();
 		tempDir.removeSync();
+		fs.rmSync(getProviderCooldownsPath(), { force: true });
 		vi.restoreAllMocks();
 	});
 
