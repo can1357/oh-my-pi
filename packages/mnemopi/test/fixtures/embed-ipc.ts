@@ -42,6 +42,9 @@ spyOn(fastembedRuntime, "loadFastembed").mockResolvedValue(fakeRuntime);
 spyOn(fastembedRuntime, "withEmbedSessionBudget").mockImplementation((_cache, work) => work());
 
 if (mode === "serve") {
+	// A real `mnemopi embed-serve` runs as the CLI entry point, which installs
+	// pi-utils' SIGINT/SIGTERM handlers; this fixture calls runCli directly.
+	utils.postmortem.installProcessHandlers();
 	try {
 		process.exit(await runCli(["embed-serve", ...args]));
 	} catch (error) {
@@ -62,6 +65,8 @@ if (mode === "serve") {
 			{ embeddings: { model: "BAAI/bge-small-en-v1.5", disabled: false, apiUrl: "" } },
 			() => embed([text]),
 		);
-		process.stdout.write(`${JSON.stringify({ vectors: vectors?.map(row => Array.from(row)) ?? null, loads })}\n`);
+		process.stdout.write(
+			`${JSON.stringify({ vectors: vectors?.map(row => row && Array.from(row)) ?? null, loads })}\n`,
+		);
 	}
 }
