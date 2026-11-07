@@ -859,6 +859,134 @@ describe("async result batch messages", () => {
 		expect(message?.content).not.toContain("agent://Foo-t1-2");
 	});
 
+	it("reports a background task's resolved model and fallback verdict in details", () => {
+		// A parent verifying a required review model used to parse the child's
+		// session JSONL. The delivery's details now carry the same facts the
+		// `<task-result>` envelope's attributes do (#16017).
+		const message = deliver(
+			makeJob({
+				id: "model-job",
+				agentId: "ModelWorker",
+				label: "model task",
+				latestDetails: {
+					progress: [
+						{ id: "other-spawn", resolvedModel: "openai/gpt-4o" },
+						{ id: "model-job", resolvedModel: "anthropic/claude-opus-5-5:high", resolvedModelIsFallback: false },
+					],
+				},
+			}),
+		);
+
+		expect(message?.details?.jobs[0]?.model).toEqual({
+			selector: "anthropic/claude-opus-5-5:high",
+			fallback: false,
+		});
+	});
+
+	it("attributes the model of a job whose id was suffixed on collision", () => {
+		// `register()` suffixes a requested id when another live job owns it, but
+		// the shared `progress[]` rows keep the unsuffixed agent id. Matching only
+		// the job id found nothing and reported the first, different spawn's
+		// model (#16135 review).
+		const message = deliver(
+			makeJob({
+				id: "worker-1",
+				agentId: "worker",
+				label: "collided task",
+				latestDetails: {
+					progress: [
+						{ id: "other", resolvedModel: "openai/gpt-4o", resolvedModelIsFallback: false },
+						{ id: "worker", resolvedModel: "anthropic/claude-opus-5-5:high", resolvedModelIsFallback: true },
+					],
+				},
+			}),
+		);
+
+		expect(message?.details?.jobs[0]?.model).toEqual({
+			selector: "anthropic/claude-opus-5-5:high",
+			fallback: true,
+		});
+	});
+
+	it("prefers the job's agent id over an earlier row whose id is the job-id suffix", () => {
+		// A mixed batch can produce a row whose id equals another job's suffix:
+		// rows `worker-2, worker`, with a live `worker` job forcing the async job
+		// to `{ jobId: "worker-2", agentId: "worker" }`. Matching the job id
+		// first returned the earlier row's model (#16135 review); the rows are
+		// keyed by the requested agent id, so that is the id to match.
+		const message = deliver(
+			makeJob({
+				id: "worker-2",
+				agentId: "worker",
+				label: "collided task",
+				latestDetails: {
+					progress: [
+						{ id: "worker-2", resolvedModel: "openai/gpt-4o", resolvedModelIsFallback: false },
+						{ id: "worker", resolvedModel: "anthropic/claude-opus-5-5:high", resolvedModelIsFallback: true },
+					],
+				},
+			}),
+		);
+
+		expect(message?.details?.jobs[0]?.model).toEqual({
+			selector: "anthropic/claude-opus-5-5:high",
+			fallback: true,
+		});
+	});
+
+	it("reports the model of a run that never streamed progress", () => {
+		// A restored subagent, wake turn, or resumed delivery settles without
+		// `progress[]`; the job's own carrier is the only source then (#16017).
+		const message = deliver(
+			makeJob({
+				id: "restored-job",
+				agentId: "restored",
+				label: "restored task",
+				latestDetails: { model: { selector: "anthropic/claude-opus-5-5", fallback: false } },
+			}),
+		);
+
+		expect(message?.details?.jobs[0]?.model).toEqual({
+			selector: "anthropic/claude-opus-5-5",
+			fallback: false,
+		});
+	});
+
+	it("reports the raw model id in details, not the envelope's escaped one", () => {
+		// The delivery's `details` is read as JSON: a consumer verifying which
+		// model ran must see the id the parent configured, not the `<task-result>`
+		// attribute's escaped form (`&quot;`), which is a different string than
+		// the model id (#16135 review).
+		const message = deliver(
+			makeJob({
+				id: "raw-model-job",
+				agentId: "RawModelWorker",
+				label: "raw model task",
+				latestDetails: {
+					progress: [{ id: "RawModelWorker", resolvedModel: 'evil" & <model>', resolvedModelIsFallback: false }],
+				},
+			}),
+		);
+
+		expect(message?.details?.jobs[0]?.model).toEqual({
+			selector: 'evil" & <model>',
+			fallback: false,
+		});
+	});
+
+	it("omits the model when the job never resolved one", () => {
+		const message = deliver(
+			makeJob({
+				id: "unresolved-job",
+				agentId: "UnresolvedWorker",
+				label: "unresolved task",
+				status: "failed",
+			}),
+		);
+
+		expect(message?.details?.jobs[0]).not.toHaveProperty("model");
+	});
+
 	it.each([
 		{ outcome: "completed", body: async () => ({ text: "DONE2" }), handles: "Agent: agent://Quick, history://Quick" },
 		// A failed follow-up leaves `Quick.md` holding the previous turn's output, so only history:// is named.

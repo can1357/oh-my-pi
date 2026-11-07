@@ -172,8 +172,10 @@ async function restoreInterruptedChild(
 	);
 	const delivered = Promise.withResolvers<string>();
 	const deliveredIds: string[] = [];
-	workspace.manager.registerDeliverySink(MAIN_AGENT_ID, (jobId, text) => {
+	const deliveredJobs: { latestDetails?: { model?: unknown } }[] = [];
+	workspace.manager.registerDeliverySink(MAIN_AGENT_ID, (jobId, text, job) => {
 		deliveredIds.push(jobId);
+		if (job) deliveredJobs.push(job);
 		delivered.resolve(text);
 	});
 
@@ -194,6 +196,16 @@ async function restoreInterruptedChild(
 		const text = await delivered.promise;
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
+		// A restored subagent never streams `progress[]`, so its job's own
+		// carrier is the only place the delivery `details` can report the model
+		// from; without it the parent is back to parsing the child's session
+		// JSONL (#16135 review). The exact selector differs per case (spawn or
+		// handoff model, plus the resolved thinking suffix), so this asserts the
+		// carrier's shape rather than one case's id.
+		const model = deliveredJobs[0]?.latestDetails?.model as { selector?: unknown; fallback?: unknown } | undefined;
+		expect(typeof model?.selector).toBe("string");
+		expect(String(model?.selector)).toMatch(/^mock\//);
+		expect(model?.fallback).toBe(false);
 		return { delivered: text, deliveredIds, readResults, readEfforts };
 	} finally {
 		await active.close();

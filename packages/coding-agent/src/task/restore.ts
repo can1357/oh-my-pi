@@ -26,6 +26,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
+import { resolvedModelDisplay } from "./task-details";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
 import {
@@ -208,10 +209,14 @@ async function startRevival(
 			});
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 			const structuredOutput = result.structuredOutput;
+			// A restored subagent never streams `progress[]`, so the job's own
+			// carrier is the only place its delivery `details` can report the
+			// model from (#16135 review).
+			const model = resolvedModelDisplay(result);
 			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-				throw new AsyncJobError(text, structuredOutput);
+				throw new AsyncJobError(text, structuredOutput, model);
 			}
-			return structuredOutput ? { text, structured: structuredOutput } : text;
+			return { text, ...(model ? { model } : {}), ...(structuredOutput ? { structured: structuredOutput } : {}) };
 		},
 		{ id, agentId: id, ownerId: ref.parentId },
 	);
