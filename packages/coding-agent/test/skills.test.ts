@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
-import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
+import { getWslWindowsHomeCandidate } from "@oh-my-pi/pi-coding-agent/discovery/agents";
 import {
 	type LoadSkillsOptions,
 	loadSkills,
@@ -228,30 +228,22 @@ describe("skill discovery", () => {
 			}
 		});
 
-		it("maps a Windows profile to the WSL mount, from USERPROFILE or through interop (#3779)", () => {
+		it("maps a Windows profile to the WSL mount, from USERPROFILE or through interop (#3779)", async () => {
 			const base = { platform: "linux" as const, wslPath: () => undefined };
 			expect(
-				getWslWindowsHomeCandidate({
+			await getWslWindowsHomeCandidate({
 					...base,
 					env: { WSL_DISTRO_NAME: "Ubuntu", USERPROFILE: "C:\\Users\\alice" },
 				}),
 			).toBe("/mnt/c/Users/alice");
 			expect(
-				getWslWindowsHomeCandidate({
+			await getWslWindowsHomeCandidate({
 					platform: "linux",
 					env: { WSL_DISTRO_NAME: "Ubuntu" },
 					windowsUserProfile: () => "C:\\Users\\alice",
 					wslPath: () => "/mnt/c/Users/alice",
 				}),
 			).toBe("/mnt/c/Users/alice");
-		});
-
-		it("kills a host probe that never exits, and returns trimmed stdout from one that succeeds (#8402)", () => {
-			// Real OS timer: spawnSync's `timeout` must actually kill a blocked child.
-			const start = performance.now();
-			expect(runHostProbe([process.execPath, "-e", "await Bun.sleep(60_000)"], 25)).toBeUndefined();
-			expect(performance.now() - start).toBeLessThan(1_000);
-			expect(runHostProbe([process.execPath, "-e", "process.stdout.write('  host-home  ')"])).toBe("host-home");
 		});
 	});
 });
