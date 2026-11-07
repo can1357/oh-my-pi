@@ -551,7 +551,7 @@ export class EventController {
 				const hideThinking = this.ctx.effectiveHideThinkingBlock;
 				if (hideThinking === this.#prevHideThinking) return;
 				this.#prevHideThinking = hideThinking;
-				if (this.ctx.streaming && this.ctx.streamingMessage) this.#streamingReveal.resyncVisibility();
+				if (this.ctx.streaming && this.ctx.streamingMessage) this.resyncStreamingReveal();
 			},
 			goal_updated: async () => {},
 			// The pending-messages bar mirrors the queue snapshot this event carries.
@@ -568,6 +568,20 @@ export class EventController {
 	presentIdleRecap(reply: string): void {
 		const recap = previewLine(reply, TRUNCATE_LENGTHS.RECAP);
 		if (recap) this.ctx.present(() => recapBlock(recap));
+	}
+
+	/**
+	 * Re-read the cached display flags (hide-thinking, prose-only, smooth
+	 * streaming) into the streaming reveal controller and re-render the live
+	 * message through its truncating view. Public entry point for every
+	 * mid-stream display change: the thinking toggles (Ctrl+T, /settings, the
+	 * on-disk reload) and the extension text-renderer swap. Callers must have
+	 * already applied the new flag value. Pushing the raw cumulative message
+	 * here would bypass the reveal view (text snapping to 100% then re-typing),
+	 * and a separate smooth-streaming resync would leave two paths to keep in step.
+	 */
+	resyncStreamingReveal(): void {
+		this.#streamingReveal.resyncVisibility();
 	}
 
 	dispose(): void {
@@ -763,7 +777,7 @@ export class EventController {
 	 * by themselves; renderers take the full text, so a running typing reveal is dropped.
 	 */
 	applyAssistantTextRenderers(): void {
-		this.#streamingReveal.resyncSmoothStreaming();
+		this.resyncStreamingReveal();
 	}
 	#approvalPreviewGate(toolCallId: string): ApprovalPreviewGate {
 		let gate = this.#approvalPreviewGates.get(toolCallId);
@@ -1861,7 +1875,7 @@ export class EventController {
 		const streaming = this.ctx.streaming;
 		if (streaming) {
 			// Rendered replies read the effective visibility reactively; the reveal caches it.
-			if (this.ctx.noteDisplayableThinkingContent(message)) this.#streamingReveal.resyncVisibility();
+			if (this.ctx.noteDisplayableThinkingContent(message)) this.resyncStreamingReveal();
 			this.ctx.streamingMessage = message;
 			const timeline = splitAssistantMessageToolTimeline(this.ctx.streamingMessage);
 			this.#streamingReveal.setTarget(timeline.beforeTools, timeline.hasToolCalls);
@@ -2055,7 +2069,7 @@ export class EventController {
 		}
 		const unlockedThinkingVisibility =
 			event.message.role === "assistant" && this.ctx.noteDisplayableThinkingContent(event.message);
-		if (unlockedThinkingVisibility && this.ctx.streaming) this.#streamingReveal.resyncVisibility();
+		if (unlockedThinkingVisibility && this.ctx.streaming) this.resyncStreamingReveal();
 		if (event.message.role === "assistant" && cfgSpeechEnabled.get(settings)) {
 			if (event.message.stopReason === "aborted") {
 				// Esc / Ctrl+C / interrupt: stop speaking now and drop the trailing partial.

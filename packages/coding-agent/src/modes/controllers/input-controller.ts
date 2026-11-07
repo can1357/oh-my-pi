@@ -3798,6 +3798,28 @@ export class InputController {
 		this.ctx.toolOutputExpanded = expanded;
 	}
 
+	/**
+	 * Shared display propagation for every hide-thinking gesture (the Ctrl+T
+	 * keybinding and the /settings / on-disk-reload branch in InteractiveMode):
+	 * rendered blocks read the flag reactively; resync the streaming reveal
+	 * controller so the in-flight message keeps its reveal-shaped view (NOT the
+	 * raw cumulative message), then rebuild terminal history so rows already
+	 * retired from the viewport are re-rendered under the new visibility (#10177).
+	 *
+	 * `deferDisplayReset` leaves the paired history replay to a caller that
+	 * ends in exactly one replay of its own, so a coalesced settings batch that
+	 * also rebuilds the transcript does not replay twice.
+	 */
+	applyThinkingBlockVisibility(hide: boolean, options: { deferDisplayReset?: boolean } = {}): void {
+		this.ctx.hideThinkingBlock = hide;
+		// The reveal controller caches the effective flag; resync it instead of
+		// pushing the raw cumulative message, which snaps the text to 100% and re-types.
+		if (this.ctx.streaming && this.ctx.streamingMessage) {
+			this.ctx.eventController.resyncStreamingReveal();
+		}
+		if (!options.deferDisplayReset) this.ctx.shell.host?.replayHistory();
+	}
+
 	toggleThinkingBlockVisibility(): void {
 		// When thinking is "off" and the session has not produced reasoning
 		// content, thinking blocks stay auto-hidden; the toggle would only corrupt
@@ -3810,12 +3832,10 @@ export class InputController {
 			this.ctx.showStatus("Thinking is off — enable thinking to show blocks");
 			return;
 		}
-		this.ctx.hideThinkingBlock = !this.ctx.hideThinkingBlock;
-		cfgHideThinkingBlock.set(this.ctx.settings, this.ctx.hideThinkingBlock);
-		// An explicit display gesture: rebuild terminal history so the change also applies to rows
-		// already retired from the viewport (#10177).
-		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
+		const hide = !this.ctx.hideThinkingBlock;
+		cfgHideThinkingBlock.set(this.ctx.settings, hide);
+		this.applyThinkingBlockVisibility(hide);
+		this.ctx.showStatus(`Thinking blocks: ${hide ? "hidden" : "visible"}`);
 	}
 
 	async openExternalEditor(): Promise<void> {

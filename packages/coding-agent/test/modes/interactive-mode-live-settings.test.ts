@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -19,7 +20,7 @@ import {
 	cfgStatusLineLeftSegments,
 	cfgSymbolPreset,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgHideThinkingBlock, cfgProseOnlyThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 describe("InteractiveMode live settings", () => {
 	let tempDir: TempDir;
@@ -143,4 +144,115 @@ describe("InteractiveMode live settings", () => {
 			if (explicit) expect(currentTheme().symbols.preset).toBe("unicode");
 		},
 	);
+
+	it("routes /settings hide-thinking changes through the shared display resync", async () => {
+		// /settings regression: the branch must run the exact same propagation as
+		// the Ctrl+T keybinding — reveal resync plus one history replay — so rows
+		// already retired from the viewport are re-rendered under the new
+		// visibility (#10177).
+		// Thinking on, so the raw preference flip below also flips the effective
+		// visibility every block renders by — that is the #10177 path this
+		// guards (a raw flip that leaves the effective value alone must skip the
+		// replay; see the test below).
+		session.setThinkingLevel(ThinkingLevel.High);
+		await Promise.resolve();
+		expect(mode.effectiveHideThinkingBlock).toBe(false);
+		const replayHistory = vi.spyOn(mode.shell.host!, "replayHistory");
+
+		cfgHideThinkingBlock.set(session.settings, true);
+		await Promise.resolve();
+
+		expect(mode.hideThinkingBlock).toBe(true);
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not replay the terminal when a hide-thinking preference flip leaves visibility hidden", async () => {
+		// Regression: an on-disk reload or programmatic update flipped the raw
+		// hideThinkingBlock preference while thinking was off and the session had
+		// produced no displayable reasoning, so effectiveHideThinkingBlock stayed
+		// hidden on both sides of the update. The batch compared the raw
+		// preference and replayed the whole terminal anyway — an avoidable
+		// stall/flicker on a long transcript for a change nothing observes. The
+		// preference must still persist; only the destructive replay must go away.
+		session.setThinkingLevel(ThinkingLevel.Off);
+		await Promise.resolve();
+		expect(mode.effectiveHideThinkingBlock).toBe(true);
+		const replayHistory = vi.spyOn(mode.shell.host!, "replayHistory");
+
+		cfgHideThinkingBlock.set(session.settings, true);
+		await Promise.resolve();
+		expect(mode.hideThinkingBlock).toBe(true);
+
+		// Same no-op in the other direction: the persisted preference flips back
+		// while thinking is still hidden.
+		cfgHideThinkingBlock.set(session.settings, false);
+		await Promise.resolve();
+
+		expect(mode.hideThinkingBlock).toBe(false);
+		expect(cfgHideThinkingBlock.get(session.settings)).toBe(false);
+		expect(replayHistory).not.toHaveBeenCalled();
+	});
+
+	it("does not replay the terminal when a prose-only preference update carries no change", async () => {
+		// The proseOnlyThinking propagation is value-guarded against the mode's
+		// cached field, but the batch below diffs on the listener's snapshot. The
+		// two disagree whenever the mode's field already holds the value the
+		// snapshot is landing on: the constructor resolves the setting when the
+		// mode is built while the coalesced listener only subscribes later in
+		// init(), so a settings layer resolving in between leaves the mode's
+		// field ahead of the listener's snapshot. Such a batch must owe nothing —
+		// in particular not a transcript rebuild for a change nothing observes.
+		expect(mode.proseOnlyThinking).toBe(true);
+		// Thinking must be visible for the flip to be observable at all: a hidden
+		// thinking block renders no rows, so the prose mode changes nothing on
+		// screen and owes no rebuild (see the test below).
+		session.setThinkingLevel(ThinkingLevel.High);
+		await Promise.resolve();
+		expect(mode.effectiveHideThinkingBlock).toBe(false);
+		const rebuildChat = vi.spyOn(mode, "rebuildChatFromMessages");
+		const replayHistory = vi.spyOn(mode.shell.host!, "replayHistory");
+
+		// A real flip establishes the one rebuild the change owes.
+		cfgProseOnlyThinking.set(session.settings, false);
+		await Promise.resolve();
+		expect(mode.proseOnlyThinking).toBe(false);
+		expect(rebuildChat).toHaveBeenCalledTimes(1);
+		expect(replayHistory).not.toHaveBeenCalled();
+
+		// The mode's field runs ahead of the listener's snapshot, so the batch below
+		// diffs on the snapshot while the mode already renders the value it lands on.
+		mode.proseOnlyThinking = true;
+		cfgProseOnlyThinking.set(session.settings, true);
+		await Promise.resolve();
+		expect(mode.proseOnlyThinking).toBe(true);
+		expect(cfgProseOnlyThinking.get(session.settings)).toBe(true);
+		// Nothing observes a difference, so the batch owes nothing.
+		expect(rebuildChat).toHaveBeenCalledTimes(1);
+		expect(replayHistory).not.toHaveBeenCalled();
+	});
+
+	it("does not replay the terminal when a prose-only change lands while thinking is hidden", async () => {
+		// A hidden thinking block renders no rows, so the prose mode changes
+		// nothing on screen: it only decides how a block is formatted if it is
+		// shown later. Rebuilding the transcript anyway clears and re-renders an
+		// arbitrarily long transcript for a change nothing observes — the same
+		// stall the adjacent effective-visibility guard avoids. The mode state
+		// must still carry the new mode, but the destructive rebuild must wait
+		// until thinking is visible.
+		session.setThinkingLevel(ThinkingLevel.Off);
+		await Promise.resolve();
+		expect(mode.effectiveHideThinkingBlock).toBe(true);
+		const rebuildChat = vi.spyOn(mode, "rebuildChatFromMessages");
+		const replayHistory = vi.spyOn(mode.shell.host!, "replayHistory");
+
+		cfgProseOnlyThinking.set(session.settings, false);
+		await Promise.resolve();
+
+		// The preference lands on the mode...
+		expect(mode.proseOnlyThinking).toBe(false);
+		expect(cfgProseOnlyThinking.get(session.settings)).toBe(false);
+		// ...but nothing is rebuilt for a change no row can show.
+		expect(rebuildChat).not.toHaveBeenCalled();
+		expect(replayHistory).not.toHaveBeenCalled();
+	});
 });
