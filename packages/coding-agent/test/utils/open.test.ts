@@ -15,7 +15,7 @@ const setPlatform = usePlatformEnv(["WSL_DISTRO_NAME", "WSL_INTEROP", "SystemRoo
 const decodedCommand = (cmd: string[]) => Buffer.from(String(cmd.at(-1)), "base64").toString("utf16le");
 
 describe("openPath", () => {
-	it("opens existing WSL mount files through wslview with a Windows path", () => {
+	it("opens existing WSL mount files through wslview with a Windows path", async () => {
 		setPlatform("linux");
 		process.env.WSL_DISTRO_NAME = "Ubuntu";
 		// A Windows dev host's path.resolve would rewrite /mnt/c/… against the drive root.
@@ -25,17 +25,34 @@ describe("openPath", () => {
 		);
 		vi.spyOn(piUtils, "$which").mockImplementation(command => (command === "wslview" ? "/usr/bin/wslview" : null));
 		vi.spyOn(fs, "existsSync").mockImplementation(candidate => candidate === existingLinuxPath);
-		const spawnSync = vi.spyOn(Bun, "spawnSync").mockReturnValue({
-			stdout: Buffer.from(windowsPath),
-			exitCode: 0,
-			success: true,
-		} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
-		const spawn = spySpawn();
+		const spawnSync = vi.spyOn(Bun, "spawnSync");
+		const { promise: opened, resolve: markOpened } = Promise.withResolvers<void>();
+		// The wslpath probe resolves its Windows path from the child's stdout, so
+		// the fake answers a wslpath spawn with the converted path. Resolving
+		// `opened` off the wslview spawn lets the test wait on the real signal the
+		// code emits instead of a guessed wall-clock delay.
+		const spawn = spySpawn(call => {
+			if (call.cmd[0] === "wslview") markOpened();
+			return {
+				pid: 1,
+				exited: Promise.resolve(0),
+				exitCode: 0,
+				killed: false,
+				kill: () => true,
+				stdout: new Response(call.cmd[0] === "wslpath" ? windowsPath : "").body,
+				stderr: new Response("").body,
+			} as unknown as Subprocess;
+		});
 
 		openPath(existingLinuxPath);
+		await opened;
 
-		expect(spawnSync.mock.calls.map(([cmd]) => cmd)).toEqual([["wslpath", "-w", existingLinuxPath]]);
-		expect(spawn.cmds()).toEqual([["wslview", windowsPath]]);
+		// Issue #8402: no code path may go back to a blocking spawn.
+		expect(spawnSync).not.toHaveBeenCalled();
+		expect(spawn.cmds()).toEqual([
+			["wslpath", "-w", existingLinuxPath],
+			["wslview", windowsPath],
+		]);
 	});
 
 	it.each([
@@ -56,6 +73,21 @@ describe("openPath", () => {
 		openPath(target);
 		expect(spawnSync).not.toHaveBeenCalled();
 		expect(spawn.cmds()).toEqual([["xdg-open", target]]);
+	});
+
+	it("keeps a non-local file URL on xdg-open instead of throwing", () => {
+		setPlatform("linux");
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		vi.spyOn(piUtils, "$which").mockReturnValue("/usr/bin/wslview");
+		const spawnSync = vi.spyOn(Bun, "spawnSync");
+		const spawn = spySpawn();
+
+		// `file://server/share` has no local path: the URL parse rejects it, so the
+		// best-effort opener falls back to xdg-open instead of throwing.
+		expect(() => openPath("file://server/share")).not.toThrow();
+		// Issue #8402: no code path may go back to a blocking spawn.
+		expect(spawnSync).not.toHaveBeenCalled();
+		expect(spawn.cmds()).toEqual([["xdg-open", "file://server/share"]]);
 	});
 
 	it("resolves PowerShell through %SystemRoot% so a broken machine PATH cannot silence the opener", () => {
