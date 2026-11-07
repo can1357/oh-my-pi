@@ -35,6 +35,57 @@ import type {
 type Row = Record<string, unknown>;
 type EventPayload = Omit<BeamEvent, "type" | "sessionId" | "timestamp">;
 
+/** `working_memory.id` as read by the duplicate check. */
+type WorkingIdRow = { id: string };
+
+/** `working_memory` row the TTL trim deletes by rowid, keeping its text when it has no id. */
+type TrimmedWorkingRow = { row_key: string; id: unknown; unkeyed_text: string | Uint8Array | null };
+
+/** `memory_embeddings.model`; NULL marks rows stamped before the column existed. */
+type EmbeddingModelRow = { model: string | null };
+
+/** `working_memory` context row (one JSON object per memory). */
+type ContextRow = {
+	id: string;
+	content: string;
+	source: string | null;
+	timestamp: string | null;
+	importance: number | null;
+	scope: string | null;
+};
+
+/** Columns {@link get} reads from `working_memory` / `episodic_memory`. */
+type MemoryRow = {
+	id: string;
+	content: string;
+	source: string | null;
+	timestamp: string | null;
+	session_id: string | null;
+	importance: number | null;
+	metadata_json: string | null;
+	veracity: string | null;
+	created_at: string | null;
+	valid_until: string | null;
+	superseded_by: string | null;
+};
+
+/** `facts` row read by {@link getFact}; `scope` only exists on banks that added the column. */
+type FactRow = {
+	fact_id: string;
+	session_id: string | null;
+	subject: string | null;
+	predicate: string | null;
+	object: string | null;
+	timestamp: string | null;
+	source_msg_id: string | null;
+	confidence: number | null;
+	created_at: string | null;
+	scope?: string | null;
+};
+
+/** Scratchpad row read by {@link scratchpadRead}. */
+type ScratchpadRow = { id: string; content: string; created_at: string; updated_at: string };
+
 type StoreRememberOptions = RememberOptions & {
 	memoryId?: string;
 	memory_id?: string;
@@ -163,13 +214,15 @@ function invalidateCaches(beam: BeamMemoryState): void {
 }
 
 function findDuplicate(beam: BeamMemoryState, content: string): string | null {
-	using statement = beam.db.prepare("SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1");
-	const row = statement.get(content, beam.sessionId) as { id: string } | null;
+	using statement = beam.db.prepare<WorkingIdRow, [string, string]>(
+		"SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1",
+	);
+	const row = statement.get(content, beam.sessionId);
 	return row?.id ?? null;
 }
 
 function tableExists(db: BeamMemoryState["db"], table: string): boolean {
-	using statement = db.prepare(
+	using statement = db.prepare<{ "1": number }, [string]>(
 		"SELECT 1 FROM sqlite_master WHERE type IN ('table','virtual table') AND name = ? LIMIT 1",
 	);
 	return statement.get(table) !== null;
@@ -251,7 +304,7 @@ function trimWorkingMemory(beam: BeamMemoryState): void {
 	const ttlHours = beam.config.workingMemoryTtlHours;
 	const cutoff = toUtcIso(new Date(Date.now() - ttlHours * 3_600_000));
 	transaction(beam.db, () => {
-		using selectStatement = beam.db.prepare(`
+		using selectStatement = beam.db.prepare<TrimmedWorkingRow, [string, string, string, number]>(`
 			SELECT CAST(rowid AS TEXT) AS row_key, id,
 				CASE WHEN id IS NULL THEN COALESCE(embed_text, content) END AS unkeyed_text
 			FROM working_memory
@@ -268,11 +321,7 @@ function trimWorkingMemory(beam: BeamMemoryState): void {
 				)
 			  )
 		`);
-		const trimmed = selectStatement.all(beam.sessionId, cutoff, beam.sessionId, limit) as {
-			row_key: string;
-			id: unknown;
-			unkeyed_text: string | Uint8Array | null;
-		}[];
+		const trimmed = selectStatement.all(beam.sessionId, cutoff, beam.sessionId, limit);
 		if (trimmed.length === 0) return;
 		const rowKeys = trimmed.map(row => row.row_key);
 		const placeholders = rowKeys.map(() => "?").join(", ");
@@ -507,21 +556,19 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
 				}
-				const staleModels = beam.db
-					.query("SELECT DISTINCT model FROM memory_embeddings WHERE model IS NOT ?")
-					.all(active) as { model: string | null }[];
-				const live = embeddableRows(
-					beam.db
-						.query(`
+				using staleStmt = beam.db.prepare<EmbeddingModelRow, [string]>(
+					"SELECT DISTINCT model FROM memory_embeddings WHERE model IS NOT ?",
+				);
+				const staleModels = staleStmt.all(active);
+				using liveStmt = beam.db.prepare<LiveMemoryRow, []>(`
 							SELECT 'working_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId,
 								COALESCE(embed_text, content) AS content
 							FROM working_memory WHERE superseded_by IS NULL
 							UNION ALL
 							SELECT 'episodic_memory' AS tableName, CAST(rowid AS TEXT) AS rowid, id AS memoryId, content
 							FROM episodic_memory WHERE superseded_by IS NULL
-						`)
-						.all() as LiveMemoryRow[],
-				);
+						`);
+				const live = embeddableRows(liveStmt.all());
 
 				// Embed the whole corpus before touching anything stored. embed() handles the provider's
 				// per-request cap; a rejected chunk abandons the rebuild and leaves the stored vectors alone.
@@ -598,9 +645,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// when the subquery returns a NULL. It would drop a row with no id before embeddableRows()
 	// reports it, and one active-model vector with no memory_id would hide every missing memory.
 	// A text the provider already refused under the active model is not re-sent on every open.
-	const unembedded = embeddableRows(
-		beam.db
-			.query(`
+	using unembeddedStmt = beam.db.prepare<LiveMemoryRow, [string]>(`
 				SELECT 'working_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId,
 					COALESCE(m.embed_text, m.content) AS content
 				FROM working_memory AS m
@@ -611,9 +656,8 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 				FROM episodic_memory AS m
 				WHERE m.superseded_by IS NULL
 					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
-			`)
-			.all(active) as LiveMemoryRow[],
-	);
+			`);
+	const unembedded = embeddableRows(unembeddedStmt.all(active));
 	const refusals = liveRefusals(beam, active);
 	const missing =
 		refusals.size === 0
@@ -842,19 +886,19 @@ export function rememberBatch(
 
 export function getContext(beam: BeamMemoryState, limit = 10): Row[] {
 	const now = toUtcIso();
-	using statement = beam.db.prepare(`
-		SELECT id, content, source, timestamp, importance, scope
-		FROM working_memory
-		WHERE (session_id = ? OR scope = 'global')
-		  AND (valid_until IS NULL OR valid_until > ?)
-		  AND superseded_by IS NULL
-		ORDER BY
-			CASE WHEN scope = 'global' THEN 0 ELSE 1 END,
-			importance DESC,
-			timestamp DESC
-		LIMIT ?
-	`);
-	return (statement.all(beam.sessionId, now, limit) as Row[]).map(rowToDict);
+	using statement = beam.db.prepare<ContextRow, [string, string, number]>(`
+			SELECT id, content, source, timestamp, importance, scope
+			FROM working_memory
+			WHERE (session_id = ? OR scope = 'global')
+			  AND (valid_until IS NULL OR valid_until > ?)
+			  AND superseded_by IS NULL
+			ORDER BY
+				CASE WHEN scope = 'global' THEN 0 ELSE 1 END,
+				importance DESC,
+				timestamp DESC
+			LIMIT ?
+		`);
+	return statement.all(beam.sessionId, now, limit).map(rowToDict);
 }
 
 export function invalidate(beam: BeamMemoryState, memoryId: string, replacementId: string | null = null): boolean {
@@ -946,22 +990,22 @@ export function updateWorking(
 }
 
 export function get(beam: BeamMemoryState, memoryId: string): Row | null {
-	using workingStatement = beam.db.prepare(`
-		SELECT id, content, source, timestamp, session_id,
+	using workingStmt = beam.db.prepare<MemoryRow, [string]>(
+		`SELECT id, content, source, timestamp, session_id,
 			   importance, metadata_json, veracity, created_at, valid_until, superseded_by
-		FROM working_memory
-		WHERE id = ?
-	`);
-	const working = workingStatement.get(memoryId) as Row | null | undefined;
+			FROM working_memory
+			WHERE id = ?`,
+	);
+	const working = workingStmt.get(memoryId);
 	if (working != null) return { ...working, metadata: working.metadata_json, memory_store: "working" };
 
-	using episodicStatement = beam.db.prepare(`
-		SELECT id, content, source, timestamp, session_id,
+	using episodicStmt = beam.db.prepare<MemoryRow, [string, string]>(
+		`SELECT id, content, source, timestamp, session_id,
 			   importance, metadata_json, veracity, created_at, valid_until, superseded_by
-		FROM episodic_memory
-		WHERE id = ? AND (session_id = ? OR scope = 'global')
-	`);
-	const episodic = episodicStatement.get(memoryId, beam.sessionId) as Row | null | undefined;
+			FROM episodic_memory
+			WHERE id = ? AND (session_id = ? OR scope = 'global')`,
+	);
+	const episodic = episodicStmt.get(memoryId, beam.sessionId);
 	if (episodic != null) return { ...episodic, metadata: episodic.metadata_json, memory_store: "episodic" };
 
 	return getFact(beam, memoryId);
@@ -980,8 +1024,11 @@ export function get(beam: BeamMemoryState, memoryId: string): Row | null {
  * path mutates `facts`.
  */
 function getFact(beam: BeamMemoryState, memoryId: string): Row | null {
+	// `SELECT *` must stay on `prepare()`: bun's `db.query` cache keys on the SQL
+	// string and keeps the pre-ALTER column set, so a cached `SELECT *` would not
+	// see a `scope` column added by ALTER TABLE (schema-tolerant fact reads).
 	using statement = beam.db.prepare("SELECT * FROM facts WHERE fact_id = ?");
-	const fact = statement.get(memoryId) as Row | null | undefined;
+	const fact = statement.get(memoryId) as FactRow | null | undefined;
 	if (fact == null) return null;
 	if (fact.session_id !== beam.sessionId && fact.scope !== "global") return null;
 	const subject = typeof fact.subject === "string" ? fact.subject : "";
@@ -1036,16 +1083,16 @@ export function scratchpadWrite(beam: BeamMemoryState, content: string): string 
 }
 
 export function scratchpadRead(beam: BeamMemoryState): Row[] {
-	using statement = beam.db.prepare(`
-		SELECT id, content, created_at, updated_at
-		FROM scratchpad
-		WHERE session_id = ?
-		ORDER BY updated_at DESC
-		LIMIT ?
-	`);
-	return (
-		statement.all(beam.sessionId, Number.isFinite(SCRATCHPAD_MAX_ITEMS) ? SCRATCHPAD_MAX_ITEMS : 1000) as Row[]
-	).map(rowToDict);
+	using statement = beam.db.prepare<ScratchpadRow, [string, number]>(
+		`SELECT id, content, created_at, updated_at
+			FROM scratchpad
+			WHERE session_id = ?
+			ORDER BY updated_at DESC
+			LIMIT ?`,
+	);
+	return statement
+		.all(beam.sessionId, Number.isFinite(SCRATCHPAD_MAX_ITEMS) ? SCRATCHPAD_MAX_ITEMS : 1000)
+		.map(rowToDict);
 }
 
 export function scratchpadClear(beam: BeamMemoryState): void {

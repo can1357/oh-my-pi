@@ -4,7 +4,7 @@
  * The AuthCredentialStore contract lives in ./store so local and remote stores
  * share the same interface.
  */
-import type { Database, Statement } from "bun:sqlite";
+import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -126,6 +126,70 @@ type CredentialBlockRow = {
 	block_scope: string;
 	blocked_until_ms: number;
 	updated_at: number;
+};
+
+/** Block columns read by {@link SqliteAuthCredentialStore.getCredentialBlock}. */
+type CredentialBlockStateRow = {
+	blocked_until_ms: number;
+	updated_at: number;
+};
+
+/** Block scope columns read by {@link SqliteAuthCredentialStore.getCredentialBlockScopes}. */
+type CredentialBlockScopeRow = {
+	block_scope: string;
+	blocked_until_ms: number;
+};
+
+/** `cache.value` for one key. */
+type CacheValueRow = { value: string };
+
+/** Expiry of the refresh lease held on one credential. */
+type RefreshLeaseRow = { expires_at_ms: number };
+
+/** Owner and expiry of the refresh lease held on one credential. */
+type RefreshLeaseHolderRow = { owner: string; expires_at_ms: number };
+
+/** Newest `usage_history` row for one (provider, account, limit) series. */
+type UsageHistoryKeyRow = { id: number; recorded_at: number };
+
+/** `usage_history` row read by {@link SqliteAuthCredentialStore.listUsageHistory}. */
+type UsageHistoryRow = {
+	recorded_at: number;
+	provider: string;
+	account_key: string;
+	email: string | null;
+	account_id: string | null;
+	limit_id: string;
+	label: string;
+	window_label: string | null;
+	used_fraction: number | null;
+	status: string | null;
+	resets_at: number | null;
+};
+
+/** One `clients` row for the usage summary. */
+type ClientRow = { install_id: string; hostname: string | null; first_seen: number; last_seen: number };
+
+/** `auth_credentials` row read while splitting the retired SingularityAPI provider id. */
+type SingularitySplitRow = { id: number; credential_type: string; data: string };
+
+/** `id` returned by the credential INSERT's `RETURNING` clause. */
+type InsertedAuthIdRow = { id: number };
+
+/** Newest merge bucket for one (install, app, provider, model) usage series. */
+type ClientUsageBucketRow = { id: number };
+
+/** Per-(install, app, provider) client usage aggregate. */
+type ClientUsageAggregateRow = {
+	install_id: string;
+	app: string;
+	provider: string;
+	requests: number;
+	input_tokens: number;
+	output_tokens: number;
+	cache_read_tokens: number;
+	cache_write_tokens: number;
+	cost_usd: number;
 };
 
 type SerializedCredentialRecord = {
@@ -519,23 +583,23 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#encrypt: boolean;
 	/** One warning per store for rows sealed under a key this machine does not hold. */
 	#warnedUnopenable = false;
-	#listActiveStmt: Statement;
-	#listActiveByProviderStmt: Statement;
-	#listDisabledStmt: Statement;
-	#listDisabledByProviderStmt: Statement;
-	#insertStmt: Statement;
+	#listActiveStmt: Statement<AuthRow, []>;
+	#listActiveByProviderStmt: Statement<AuthRow, [string]>;
+	#listDisabledStmt: Statement<DisabledAuthRow, []>;
+	#listDisabledByProviderStmt: Statement<DisabledAuthRow, [string]>;
+	#insertStmt: Statement<InsertedAuthIdRow, [string, string, string, string | null, string | null]>;
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
 	#deleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
-	#getCacheStmt: Statement;
-	#getCacheIncludingExpiredStmt: Statement;
+	#getCacheStmt: Statement<CacheValueRow, [string]>;
+	#getCacheIncludingExpiredStmt: Statement<CacheValueRow, [string]>;
 	#upsertCacheStmt: Statement;
 	#deleteCachePrefixStmt: Statement;
 	#deleteExpiredCacheStmt: Statement;
-	#getCredentialBlockStmt: Statement;
-	#listCredentialBlockScopesStmt: Statement;
-	#listCredentialBlocksStmt: Statement;
+	#getCredentialBlockStmt: Statement<CredentialBlockStateRow, [number, string, string, number]>;
+	#listCredentialBlockScopesStmt: Statement<CredentialBlockScopeRow, [number, string, number]>;
+	#listCredentialBlocksStmt: Statement<CredentialBlockRow, [string, number, string, string]>;
 	#upsertCredentialBlockStmt: Statement;
 	#deleteCredentialBlocksStmt: Statement;
 	#deleteCredentialBlockStmt: Statement;
@@ -543,18 +607,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/** Wall-clock time of the last expired-block sweep; throttles read-path sweeps. */
 	#lastCredentialBlockSweepMs = Number.NEGATIVE_INFINITY;
 	#acquireCredentialRefreshLeaseStmt: Statement;
-	#getCredentialRefreshLeaseStmt: Statement;
-	#getCredentialRefreshLeaseHolderStmt: Statement;
+	#getCredentialRefreshLeaseStmt: Statement<RefreshLeaseRow, [number]>;
+	#getCredentialRefreshLeaseHolderStmt: Statement<RefreshLeaseHolderRow, [number]>;
 	#handBackCredentialRefreshLeaseStmt: Statement;
 	#renewCredentialRefreshLeaseStmt: Statement;
 	#releaseCredentialRefreshLeaseStmt: Statement;
-	#getCredentialStateStmt: Statement;
+	#getCredentialStateStmt: Statement<CredentialStateRow, [number]>;
 	#holdsCredentialRefreshLeaseStmt: Statement;
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	#insertUsageHistoryStmt: Statement;
-	#lastUsageHistoryStmt: Statement;
-	#listUsageHistoryStmt: Statement;
+	#lastUsageHistoryStmt: Statement<UsageHistoryKeyRow, [string, string, string]>;
+	#listUsageHistoryStmt: Statement<UsageHistoryRow, [number, string | null, string | null]>;
 	#updateUsageHistoryStmt: Statement;
+	#dataVersionStmt: Statement<{ data_version: number }, []>;
+	#authRevisionStmt: Statement<{ revision: number }, []>;
+	#localAuthRevisionStmt: Statement<{ revision: number }, []>;
 	#dataVersion: number;
 	#authRevision: number;
 	#localAuthRevision: number;
@@ -566,29 +633,41 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#cipher = options.cipher;
 		this.#encrypt = options.encrypt === true && options.cipher !== undefined;
 		this.#initializeSchema();
+		// Field-cached statements use `prepare()`, not `db.query()`: Bun memoizes one
+		// Statement per SQL string on the connection, so two stores sharing a borrowed
+		// connection would receive the SAME object and closing either store would
+		// finalize it out from under the sibling. `prepare()` hands out a per-instance
+		// statement, so every finalize() in close() stays owned by this store.
+		const prepare = <Row, Params extends SQLQueryBindings[]>(sql: string) => {
+			const stmt = db.prepare<Row, Params>(sql);
+			this.#statements.push(stmt);
+			return stmt;
+		};
+		this.#dataVersionStmt = prepare<{ data_version: number }, []>("PRAGMA data_version");
+		this.#authRevisionStmt = prepare<{ revision: number }, []>(
+			"SELECT revision FROM auth_change_revision WHERE id = 1",
+		);
+		this.#localAuthRevisionStmt = prepare<{ revision: number }, []>(
+			"SELECT revision FROM auth_local_change_revision WHERE id = 1",
+		);
 		this.#dataVersion = this.#readDataVersion();
 		this.#authRevision = this.#readAuthRevision();
 		this.#localAuthRevision = this.#readLocalAuthRevision();
 
-		const prepare = (sql: string) => {
-			const stmt = db.prepare(sql);
-			this.#statements.push(stmt);
-			return stmt;
-		};
 		try {
-			this.#listActiveStmt = prepare(
+			this.#listActiveStmt = prepare<AuthRow, []>(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
 			);
-			this.#listActiveByProviderStmt = prepare(
+			this.#listActiveByProviderStmt = prepare<AuthRow, [string]>(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL ORDER BY id ASC",
 			);
-			this.#listDisabledStmt = prepare(
+			this.#listDisabledStmt = prepare<DisabledAuthRow, []>(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE disabled_cause IS NOT NULL ORDER BY id ASC",
 			);
-			this.#listDisabledByProviderStmt = prepare(
+			this.#listDisabledByProviderStmt = prepare<DisabledAuthRow, [string]>(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC",
 			);
-			this.#insertStmt = prepare(
+			this.#insertStmt = prepare<InsertedAuthIdRow, [string, string, string, string | null, string | null]>(
 				`INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ${SQLITE_NOW_EPOCH}, ${SQLITE_NOW_EPOCH}) RETURNING id`,
 			);
 			this.#updateStmt = prepare(
@@ -601,22 +680,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
 			);
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
-			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
-			this.#getCacheIncludingExpiredStmt = prepare("SELECT value FROM cache WHERE key = ?");
+			this.#getCacheStmt = prepare<CacheValueRow, [string]>(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
+			this.#getCacheIncludingExpiredStmt = prepare<CacheValueRow, [string]>("SELECT value FROM cache WHERE key = ?");
 			this.#upsertCacheStmt = prepare(
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
 			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
-			this.#getCredentialBlockStmt = prepare(
+			this.#getCredentialBlockStmt = prepare<CredentialBlockStateRow, [number, string, string, number]>(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
 			);
-			this.#listCredentialBlockScopesStmt = prepare(
+			this.#listCredentialBlockScopesStmt = prepare<CredentialBlockScopeRow, [number, string, number]>(
 				"SELECT block_scope, blocked_until_ms FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND blocked_until_ms > ?",
 			);
 			// One statement for any number of ids: `json_each` keeps the caller's id
 			// order (`ids.key`) and the per-credential provider/scope order.
-			this.#listCredentialBlocksStmt = prepare(
+			this.#listCredentialBlocksStmt = prepare<CredentialBlockRow, [string, number, string, string]>(
 				`SELECT b.credential_id, b.provider_key, b.block_scope, b.blocked_until_ms, b.updated_at
 			FROM json_each(?) AS ids
 			JOIN auth_credential_blocks AS b ON b.credential_id = ids.value
@@ -647,10 +726,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				updated_at = excluded.updated_at
 			WHERE auth_credential_refresh_leases.expires_at_ms <= ?`,
 			);
-			this.#getCredentialRefreshLeaseStmt = prepare(
+			this.#getCredentialRefreshLeaseStmt = prepare<RefreshLeaseRow, [number]>(
 				"SELECT expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?",
 			);
-			this.#getCredentialRefreshLeaseHolderStmt = prepare(
+			this.#getCredentialRefreshLeaseHolderStmt = prepare<RefreshLeaseHolderRow, [number]>(
 				"SELECT owner, expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?",
 			);
 			this.#handBackCredentialRefreshLeaseStmt = prepare(
@@ -662,7 +741,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#releaseCredentialRefreshLeaseStmt = prepare(
 				"DELETE FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ?",
 			);
-			this.#getCredentialStateStmt = prepare(
+			this.#getCredentialStateStmt = prepare<CredentialStateRow, [number]>(
 				"SELECT provider, credential_type, data, salt, identity_key, disabled_cause FROM auth_credentials WHERE id = ?",
 			);
 			this.#holdsCredentialRefreshLeaseStmt = prepare(
@@ -671,13 +750,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#insertUsageHistoryStmt = prepare(
 				"INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			);
-			this.#lastUsageHistoryStmt = prepare(
+			this.#lastUsageHistoryStmt = prepare<UsageHistoryKeyRow, [string, string, string]>(
 				"SELECT id, recorded_at FROM usage_history WHERE provider = ? AND account_key = ? AND limit_id = ? ORDER BY recorded_at DESC LIMIT 1",
 			);
 			this.#updateUsageHistoryStmt = prepare(
 				"UPDATE usage_history SET recorded_at = ?, email = ?, account_id = ?, label = ?, window_label = ?, used_fraction = ?, status = ?, resets_at = ? WHERE id = ?",
 			);
-			this.#listUsageHistoryStmt = prepare(
+			this.#listUsageHistoryStmt = prepare<UsageHistoryRow, [number, string | null, string | null]>(
 				"SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at FROM usage_history WHERE recorded_at >= ? AND (? IS NULL OR provider = ?) ORDER BY recorded_at ASC",
 			);
 		} catch (error) {
@@ -900,19 +979,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#activeRows(provider?: string): AuthRow[] {
-		const rows = (provider ? this.#listActiveByProviderStmt.all(provider) : this.#listActiveStmt.all()) as AuthRow[];
+		const rows = provider ? this.#listActiveByProviderStmt.all(provider) : this.#listActiveStmt.all();
 		return rows.map(row => this.#reveal(row));
 	}
 
 	#disabledRows(provider?: string): DisabledAuthRow[] {
-		const rows = (
-			provider ? this.#listDisabledByProviderStmt.all(provider) : this.#listDisabledStmt.all()
-		) as DisabledAuthRow[];
+		const rows = provider ? this.#listDisabledByProviderStmt.all(provider) : this.#listDisabledStmt.all();
 		return rows.map(row => this.#reveal(row));
 	}
 
 	#credentialState(id: number): CredentialStateRow | null {
-		const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
+		const row = this.#getCredentialStateStmt.get(id);
 		return row && this.#reveal(row);
 	}
 
@@ -923,9 +1000,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	#insertRow(provider: string, serialized: SerializedCredentialRecord): number | null {
 		const { data, salt } = this.#seal(serialized.data);
-		const row = this.#insertStmt.get(provider, serialized.credentialType, data, salt, serialized.identityKey) as
-			| { id?: number }
-			| undefined;
+		const row = this.#insertStmt.get(provider, serialized.credentialType, data, salt, serialized.identityKey);
 		return row?.id ?? null;
 	}
 
@@ -1184,25 +1259,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#authCredentialsTableExists(): boolean {
-		const stmt = this.#db.prepare(
+		using stmt = this.#db.prepare<{ present: number }, []>(
 			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'",
 		);
-		try {
-			const row = stmt.get() as { present?: number } | undefined;
-			return row?.present === 1;
-		} finally {
-			stmt.finalize();
-		}
+		const row = stmt.get();
+		return row?.present === 1;
 	}
 
 	#readAuthSchemaVersion(): number | null {
-		const stmt = this.#db.prepare("SELECT version FROM auth_schema_version WHERE id = 1");
-		try {
-			const row = stmt.get() as { version?: number } | undefined;
-			return typeof row?.version === "number" ? row.version : null;
-		} finally {
-			stmt.finalize();
-		}
+		using stmt = this.#db.prepare<{ version: number }, []>("SELECT version FROM auth_schema_version WHERE id = 1");
+		const row = stmt.get();
+		return typeof row?.version === "number" ? row.version : null;
 	}
 
 	#writeAuthSchemaVersion(version: number): void {
@@ -1215,16 +1282,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#inferAuthSchemaVersion(): number {
-		const stmt = this.#db.prepare("PRAGMA table_info(auth_credentials)");
-		try {
-			const cols = stmt.all() as Array<{ name?: string }>;
-			return this.#inferAuthSchemaVersionFromColumns(cols);
-		} finally {
-			stmt.finalize();
-		}
+		using stmt = this.#db.prepare<{ name: string }, []>("PRAGMA table_info(auth_credentials)");
+		const cols = stmt.all();
+		return this.#inferAuthSchemaVersionFromColumns(cols);
 	}
 
-	#inferAuthSchemaVersionFromColumns(cols: Array<{ name?: string }>): number {
+	#inferAuthSchemaVersionFromColumns(cols: Array<{ name: string }>): number {
 		const hasDisabledCause = cols.some(column => column.name === "disabled_cause");
 		const hasIdentityKey = cols.some(column => column.name === "identity_key");
 		const hasAccountId = cols.some(column => column.name === "account_id");
@@ -1519,14 +1582,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	#migrateAuthSchemaV0ToV1(): void {
 		const migrate = this.#db.transaction(() => {
-			const stmt = this.#db.prepare("PRAGMA table_info(auth_credentials)");
-			let hasDisabled = false;
-			try {
-				const v0Cols = stmt.all() as Array<{ name?: string }>;
-				hasDisabled = v0Cols.some(col => col.name === "disabled");
-			} finally {
-				stmt.finalize();
-			}
+			using v0ColsStmt = this.#db.prepare<{ name: string }, []>("PRAGMA table_info(auth_credentials)");
+			const v0Cols = v0ColsStmt.all();
+			const hasDisabled = v0Cols.some(col => col.name === "disabled");
 
 			this.#db.run("ALTER TABLE auth_credentials RENAME TO auth_credentials_v0");
 			this.#db.run(`
@@ -1695,15 +1753,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// observed live 2026-09-22), and neither key is accepted by the other
 			// host. Route each stored credential to the product that serves it
 			// instead of orphaning it under an id nothing reads anymore.
-			const select = this.#db.prepare(
+			using rowsStmt = this.#db.prepare<SingularitySplitRow, []>(
 				"SELECT id, credential_type, data FROM auth_credentials WHERE provider = 'singularityapi'",
 			);
-			let rows: Array<{ id: number; credential_type: string; data: string }>;
-			try {
-				rows = select.all() as Array<{ id: number; credential_type: string; data: string }>;
-			} finally {
-				select.finalize();
-			}
+			const rows = rowsStmt.all();
 			for (const row of rows) {
 				let provider = "singularityapi-tech";
 				try {
@@ -1741,15 +1794,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#backfillCredentialIdentityKeys(): void {
-		const selectRowsStmt = this.#db.prepare(
+		using rowsStmt = this.#db.prepare<AuthRow, []>(
 			"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL ORDER BY id ASC",
 		);
-		let rows: AuthRow[];
-		try {
-			rows = (selectRowsStmt.all() as AuthRow[]).map(row => this.#reveal(row));
-		} finally {
-			selectRowsStmt.finalize();
-		}
+		const rows = rowsStmt.all().map(row => this.#reveal(row));
 		if (rows.length === 0) return;
 
 		let updateIdentity: Statement | null = null;
@@ -1964,7 +2012,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		);
 		if (!storedAnonymous) return;
 		try {
-			for (const row of this.#listDisabledByProviderStmt.all(provider) as AuthRow[]) {
+			for (const row of this.#listDisabledByProviderStmt.all(provider)) {
 				if (row.credential_type === "api_key") continue;
 				if (resolveRowCredentialIdentityKey(provider, row) === null) this.#hardDeleteStmt.run(row.id);
 			}
@@ -2076,7 +2124,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
 		try {
 			const stmt = options?.includeExpired === true ? this.#getCacheIncludingExpiredStmt : this.#getCacheStmt;
-			const row = stmt.get(key) as { value?: string } | undefined;
+			const row = stmt.get(key);
 			return row?.value ?? null;
 		} catch {
 			return null;
@@ -2115,17 +2163,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			return undefined;
 		}
 		this.#sweepExpiredCredentialBlocks();
-		const row = this.#getCredentialBlockStmt.get(credentialId, providerKey, blockScope, Date.now()) as
-			| { blocked_until_ms?: number; updated_at?: number }
-			| undefined;
+		const row = this.#getCredentialBlockStmt.get(credentialId, providerKey, blockScope, Date.now());
 		return typeof row?.blocked_until_ms === "number" ? row.blocked_until_ms : undefined;
 	}
 
 	getCredentialBlockScopes(credentialId: number, providerKey: string): Map<string, number> {
 		this.#sweepExpiredCredentialBlocks();
-		const rows = this.#listCredentialBlockScopesStmt.all(credentialId, providerKey, Date.now()) as Array<
-			Pick<CredentialBlockRow, "block_scope" | "blocked_until_ms">
-		>;
+		const rows = this.#listCredentialBlockScopesStmt.all(credentialId, providerKey, Date.now());
 		const hidesLegacyShared = providerKey === LEGACY_CODEX_BLOCK_PROVIDER_KEY;
 		const scopes = new Map<string, number>();
 		for (const row of rows) {
@@ -2141,9 +2185,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		this.#sweepExpiredCredentialBlocks();
 		const nowMs = Date.now();
-		const row = this.#getCredentialBlockStmt.get(credentialId, providerKey, blockScope, nowMs) as
-			| { blocked_until_ms?: number; updated_at?: number }
-			| undefined;
+		const row = this.#getCredentialBlockStmt.get(credentialId, providerKey, blockScope, nowMs);
 		if (typeof row?.blocked_until_ms !== "number") return undefined;
 		const memoryReconcileAfter =
 			this.#credentialBlockReconcileAfter.get(`${credentialId}\0${providerKey}\0${blockScope}`) ?? 0;
@@ -2236,7 +2278,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			Date.now(),
 			LEGACY_CODEX_BLOCK_PROVIDER_KEY,
 			LEGACY_CODEX_BLOCK_SCOPE,
-		) as CredentialBlockRow[];
+		);
 		return rows.map(row => ({
 			credentialId: row.credential_id,
 			providerKey: row.provider_key,
@@ -2254,7 +2296,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	getCredentialRefreshLeaseExpiresAt(credentialId: number): number | undefined {
-		const row = this.#getCredentialRefreshLeaseStmt.get(credentialId) as { expires_at_ms?: number } | undefined;
+		const row = this.#getCredentialRefreshLeaseStmt.get(credentialId);
 		if (typeof row?.expires_at_ms !== "number") return undefined;
 		if (row.expires_at_ms <= Date.now()) return undefined;
 		return row.expires_at_ms;
@@ -2268,10 +2310,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	getCredentialRefreshLeaseHolder(credentialId: number): CredentialRefreshLeaseHolder | undefined {
-		const row = this.#getCredentialRefreshLeaseHolderStmt.get(credentialId) as
-			| { owner?: string; expires_at_ms?: number }
-			| undefined;
-		if (typeof row?.owner !== "string" || typeof row.expires_at_ms !== "number") return undefined;
+		const row = this.#getCredentialRefreshLeaseHolderStmt.get(credentialId);
+		if (row === null) return undefined;
 		return { owner: row.owner, expiresAtMs: row.expires_at_ms };
 	}
 
@@ -2297,9 +2337,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		try {
 			for (const entry of entries) {
 				const bucket = Math.floor(entry.recordedAt / USAGE_HISTORY_BUCKET_MS);
-				const last = this.#lastUsageHistoryStmt.get(entry.provider, entry.accountKey, entry.limitId) as
-					| { id: number; recorded_at: number }
-					| undefined;
+				const last = this.#lastUsageHistoryStmt.get(entry.provider, entry.accountKey, entry.limitId);
 				if (last && Math.floor(last.recorded_at / USAGE_HISTORY_BUCKET_MS) === bucket) {
 					this.#updateUsageHistoryStmt.run(
 						entry.recordedAt,
@@ -2336,19 +2374,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	listUsageHistory(query?: UsageHistoryQuery): UsageHistoryEntry[] {
 		try {
 			const provider = query?.provider ?? null;
-			const rows = this.#listUsageHistoryStmt.all(query?.sinceMs ?? 0, provider, provider) as Array<{
-				recorded_at: number;
-				provider: string;
-				account_key: string;
-				email: string | null;
-				account_id: string | null;
-				limit_id: string;
-				label: string;
-				window_label: string | null;
-				used_fraction: number | null;
-				status: string | null;
-				resets_at: number | null;
-			}>;
+			const rows = this.#listUsageHistoryStmt.all(query?.sinceMs ?? 0, provider, provider);
 			return rows.map(row => ({
 				recordedAt: row.recorded_at,
 				provider: row.provider as Provider,
@@ -2373,7 +2399,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * legacy rows take its default (`client_usage.app` `''` reads as unlabeled).
 	 */
 	#ensureColumn(table: "client_usage" | "clients", column: string, definition: string): void {
-		const columns = this.#db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+		using columnsStmt = this.#db.prepare<{ name: string }, []>(`PRAGMA table_info(${table})`);
+		const columns = columnsStmt.all();
 		if (!columns.some(existing => existing.name === column)) {
 			this.#db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 		}
@@ -2389,7 +2416,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			)
 			.run(report.installId, report.hostname ?? null, report.version ?? null, now, now);
 		const app = report.app?.trim() ?? "";
-		const findBucket = this.#db.query(
+		using findBucket = this.#db.prepare<ClientUsageBucketRow, [string, string, string, string, number]>(
 			`SELECT id FROM client_usage
 			 WHERE install_id = ? AND app = ? AND provider = ? AND model = ? AND recorded_at >= ?
 			 ORDER BY recorded_at DESC LIMIT 1`,
@@ -2407,9 +2434,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Merge into the newest row of the same (install, provider, model)
 			// bucket so 10s client flushes don't accrete one row apiece forever.
 			const bucketFloor = entry.at - CLIENT_USAGE_BUCKET_MS;
-			const existing = findBucket.get(report.installId, app, entry.provider, entry.model, bucketFloor) as {
-				id: number;
-			} | null;
+			const existing = findBucket.get(report.installId, app, entry.provider, entry.model, bucketFloor);
 			if (existing) {
 				merge.run(
 					entry.at,
@@ -2440,28 +2465,18 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	getClientUsageSummary(sinceMs: number): ClientUsageSummary {
-		const clients = this.#db
-			.query("SELECT install_id, hostname, first_seen, last_seen FROM clients ORDER BY last_seen DESC")
-			.all() as Array<{ install_id: string; hostname: string | null; first_seen: number; last_seen: number }>;
-		const aggregates = this.#db
-			.query(
-				`SELECT install_id, app, provider, SUM(requests) requests, SUM(input_tokens) input_tokens,
-					SUM(output_tokens) output_tokens, SUM(cache_read_tokens) cache_read_tokens,
-					SUM(cache_write_tokens) cache_write_tokens, SUM(cost_usd) cost_usd
-				 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider
-				 ORDER BY install_id, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC`,
-			)
-			.all(sinceMs) as Array<{
-			install_id: string;
-			app: string;
-			provider: string;
-			requests: number;
-			input_tokens: number;
-			output_tokens: number;
-			cache_read_tokens: number;
-			cache_write_tokens: number;
-			cost_usd: number;
-		}>;
+		using clientsStmt = this.#db.prepare<ClientRow, []>(
+			"SELECT install_id, hostname, first_seen, last_seen FROM clients ORDER BY last_seen DESC",
+		);
+		const clients = clientsStmt.all();
+		using aggregatesStmt = this.#db.prepare<ClientUsageAggregateRow, [number]>(
+			`SELECT install_id, app, provider, SUM(requests) requests, SUM(input_tokens) input_tokens,
+				SUM(output_tokens) output_tokens, SUM(cache_read_tokens) cache_read_tokens,
+				SUM(cache_write_tokens) cache_write_tokens, SUM(cost_usd) cost_usd
+			 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider
+			 ORDER BY install_id, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC`,
+		);
+		const aggregates = aggregatesStmt.all(sinceMs);
 		const providersByInstall = new Map<string, ClientProviderUsage[]>();
 		for (const row of aggregates) {
 			let list = providersByInstall.get(row.install_id);
@@ -2541,7 +2556,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * List all providers with credentials.
 	 */
 	listProviders(): string[] {
-		const rows = this.#listActiveStmt.all() as AuthRow[];
+		const rows = this.#listActiveStmt.all();
 		const providers = new Set<string>();
 		for (const row of rows) {
 			providers.add(row.provider);
@@ -2635,21 +2650,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#readDataVersion(): number {
-		const row = this.#db.query("PRAGMA data_version").get() as { data_version?: number } | null;
+		const row = this.#dataVersionStmt.get();
 		return row?.data_version ?? 0;
 	}
 
 	#readAuthRevision(): number {
-		const row = this.#db.query("SELECT revision FROM auth_change_revision WHERE id = 1").get() as {
-			revision?: number;
-		} | null;
+		const row = this.#authRevisionStmt.get();
 		return row?.revision ?? 0;
 	}
 
 	#readLocalAuthRevision(): number {
-		const row = this.#db.query("SELECT revision FROM auth_local_change_revision WHERE id = 1").get() as {
-			revision?: number;
-		} | null;
+		const row = this.#localAuthRevisionStmt.get();
 		return row?.revision ?? 0;
 	}
 
