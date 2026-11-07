@@ -158,6 +158,9 @@ export class SessionHandoff {
 						thinkingLevel: this.#host.thinkingLevel(),
 						// One more turn over the live conversation: keep its reasoning.
 						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
+						// Bill the handoff request against the branch that issued it,
+						// even when the handoff document is later discarded.
+						onUsage: this.#host.sessionManager.createUsageObserver(),
 					},
 				);
 			} finally {

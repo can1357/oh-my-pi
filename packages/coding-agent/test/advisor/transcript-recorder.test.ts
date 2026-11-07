@@ -92,6 +92,45 @@ describe("AdvisorTranscriptRecorder", () => {
 		expect(await readMessages()).toHaveLength(2);
 	});
 
+	it("persists a billed request the advisor made on its own", async () => {
+		const r = recorder();
+		// The advisor's overflow compaction bypasses the advisor `Agent`, so
+		// its spend arrives here instead of as a message.
+		r.recordUsage({
+			purpose: "compaction:summary",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "test-advisor-model",
+			usage: {
+				input: 80,
+				output: 20,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 100,
+				cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 },
+			},
+			stopReason: "stop",
+		});
+		await r.close();
+
+		const entries = (await Bun.file(transcript).text())
+			.trim()
+			.split("\n")
+			.map(
+				line =>
+					JSON.parse(line) as {
+						type?: string;
+						purpose?: string;
+						usage?: { totalTokens?: number; cost?: { total?: number } };
+					},
+			);
+		const usage = entries.find(entry => entry.type === "model_usage");
+		expect(usage).toBeDefined();
+		expect(usage?.purpose).toBe("compaction:summary");
+		expect(usage?.usage?.totalTokens).toBe(100);
+		expect(usage?.usage?.cost?.total).toBe(3);
+	});
+
 	it("routes later turns to the new session file after a switch", async () => {
 		sessionFile = path.join(dir, "first.jsonl");
 		const r = recorder();
