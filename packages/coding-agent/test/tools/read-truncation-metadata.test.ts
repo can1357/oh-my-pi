@@ -10,6 +10,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ReadToolDetails, ReadTruncationStats } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { formatTruncationMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { cfgReadPageBudget } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { printRows } from "../../src/ui/print-rows";
 import { ToolBlock } from "../../src/ui/transcript/tool-block";
 import { toolCall, toolText } from "../helpers/tool-text";
@@ -105,7 +106,8 @@ describe("read truncation metadata", () => {
 		const line = "é".repeat(36_000);
 		await Bun.write(path.join(root, "artifacts", "local", "0.log"), `before\n${line}\nafter`);
 		const result = persistedResult(await tool.execute("artifact-line", { path: "local://0.log:raw:2-2" }));
-		const preview = line.slice(0, DEFAULT_MAX_BYTES / 2);
+		const previewCap = Math.min(DEFAULT_MAX_BYTES, cfgReadPageBudget.get(session.settings) * 1024);
+		const preview = line.slice(0, previewCap / 2);
 
 		expect(textOutput(result)).toBe(preview);
 		expect(result.details?.displayContent).toMatchObject({ text: preview, startLine: 2, lineNumbers: [2] });
