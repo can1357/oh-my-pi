@@ -4,6 +4,7 @@ import {
 	clearMemoryToolDeveloperInstructionsCache,
 	enqueueMemoryConsolidation,
 	saveLearnedLesson,
+	stagedMemorySnapshot,
 	startMemoryStartupTask,
 } from "../memories";
 import type { MemoryBackend } from "./types";
@@ -22,15 +23,13 @@ export const localBackend: MemoryBackend = {
 		startMemoryStartupTask(options);
 	},
 	async buildDeveloperInstructions(agentDir, cwd, settings, session, _taskDepth, sessionManager) {
-		return buildMemoryToolDeveloperInstructions(
-			agentDir,
-			cwd,
-			settings,
-			session ?? (sessionManager ? { sessionManager } : undefined),
-		);
+		return buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, sessionManager ?? session?.sessionManager);
+	},
+	pendingInstructionsCommit(sessionManager) {
+		return stagedMemorySnapshot(sessionManager);
 	},
 	async clear(agentDir, cwd, session) {
-		clearMemoryToolDeveloperInstructionsCache(session);
+		clearMemoryToolDeveloperInstructionsCache(session?.sessionManager);
 		await clearMemoryData(agentDir, cwd);
 	},
 	async enqueue(agentDir, cwd) {
