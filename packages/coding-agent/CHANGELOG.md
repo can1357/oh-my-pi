@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- A resumed session keeps the memory block its prompt was built from instead of rebuilding it from disk, so a lesson learned or a consolidation in another session no longer rewrites the whole prompt cache on the next turn ([#16465](https://github.com/can1357/oh-my-pi/pull/16465) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.5] - 2026-12-05
 

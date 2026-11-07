@@ -77,6 +77,24 @@ export interface MemoryBackendOperationContext {
 	session?: AgentSession;
 }
 
+/**
+ * The memory block staged for a session's prompt, and the commit that records
+ * it.
+ */
+export interface PendingInstructionsCommit {
+	/**
+	 * The callback that records the staged memory block in the transcript once
+	 * the prompt carrying it commits, or `undefined` when the prompt does not
+	 * carry it.
+	 *
+	 * A prompt that replaced the staged block — an override that dropped it, or
+	 * an empty prompt — cancels the staging: the transcript must not claim a
+	 * memory block the session never sent, and the next build reads the
+	 * current memory state instead of the rejected one.
+	 */
+	commit(promptParts: readonly string[]): (() => void) | undefined;
+}
+
 export interface MemoryRuntimeContext {
 	status(): Promise<MemoryBackendStatus>;
 	search(query: string, options?: MemoryBackendSearchOptions): Promise<MemoryBackendSearchResult>;
@@ -125,7 +143,8 @@ export interface MemoryBackend {
 	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
 	 * session). The first rebuild runs before `start`, so a backend whose instructions
 	 * differ for a subagent reads it here, not from its own session state.
-	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
+	 * `sessionManager` is the transcript the prompt is built for; the SDK passes
+	 * it even for the initial prompt, which is built before the session exists, so a
 	 * backend that records per-session state can resume it from the session file.
 	 */
 	buildDeveloperInstructions(
@@ -136,6 +155,14 @@ export interface MemoryBackend {
 		taskDepth?: number,
 		sessionManager?: SessionManager,
 	): Promise<string | undefined>;
+
+	/**
+	 * The memory block staged by the last `buildDeveloperInstructions` call for
+	 * `sessionManager`, and the commit that records it.
+	 *
+	 * `undefined` when nothing is staged.
+	 */
+	pendingInstructionsCommit?(sessionManager: SessionManager): PendingInstructionsCommit | undefined;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
 	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;

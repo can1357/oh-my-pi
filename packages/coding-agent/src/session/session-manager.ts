@@ -73,6 +73,7 @@ import {
 	TEMPORARY_MODEL_CHANGE_ROLE,
 	type FileEntry,
 	type LabelEntry,
+	MEMORY_SNAPSHOT_ENTRY_TYPE,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
 	type ModelFallbackCause,
@@ -604,7 +605,14 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 			return true;
 		case "custom":
 			// A process start or session switch (`--restore` boundary), not conversation state.
-			return entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE;
+			// The memory block records what a prompt was built from, not a
+			// conversation: a session that never produced a message holds
+			// nothing else, so its file must not outlive the draft it was
+			// created for.
+			return (
+				entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE ||
+				entry.customType === MEMORY_SNAPSHOT_ENTRY_TYPE
+			);
 		default:
 			return false;
 	}
