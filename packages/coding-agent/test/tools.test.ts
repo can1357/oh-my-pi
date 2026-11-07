@@ -530,7 +530,7 @@ describe("Coding Agent Tools", () => {
 			);
 
 			const output = getTextOutput(await artifactReadTool.execute("read", { path: "local://7.log:3-4" }));
-			expect(output).toContain("[Showing lines 2-2 of 4 (50.0KB limit)]");
+			expect(output).toContain("[Showing lines 2-2 of 4 (32.0KB limit)]");
 			expect(output).toContain("Line 3 is 60.0KB");
 			expect(output).toContain("local://7.log:raw:3-3");
 			expect(output).not.toContain("Use :3- to continue");
@@ -602,7 +602,7 @@ describe("Coding Agent Tools", () => {
 			expect(Buffer.byteLength(getTextOutput(closerPage), "utf-8")).toBeLessThan(20 * 1024);
 		});
 
-		it("bounds oversized URL reads like plain files, except pages of local:// files", async () => {
+		it("bounds oversized URL reads like plain files, and pages of spill files by the page budget", async () => {
 			const payload = numberedLines(3000, n => `payload line ${n - 1}`);
 			const skillDir = path.join(testDir, "skills", "demo");
 			put("skills/demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nBody\n");
@@ -643,11 +643,15 @@ describe("Coding Agent Tools", () => {
 			// the full budget and is never copied into another spill.
 			const artifactId = await manager.saveArtifact(payload);
 			const saveArtifact = vi.spyOn(manager, "saveArtifact");
-			for (const target of [`${spillUrl(artifactId!)}:1-3000`, "local://big.md:1-3000"]) {
-				const page = await run(target, urlReadTool);
-				expect(page.details?.meta?.truncation?.artifactId).toBeUndefined();
-				expect(getTextOutput(page)).toContain("payload line 2999");
-			}
+			const bigPage = await run("local://big.md:1-3000", urlReadTool);
+			expect(bigPage.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(getTextOutput(bigPage)).toContain("payload line 2999");
+			// A spill page stops at the per-call page budget with a continuation, and is
+			// never copied into another spill.
+			const spillPage = await run(`${spillUrl(artifactId!)}:1-3000`, urlReadTool);
+			expect(spillPage.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(getTextOutput(spillPage)).not.toContain("payload line 2999");
+			expect(spillPage.details?.meta?.truncation?.nextOffset).toBeGreaterThan(0);
 			expect(saveArtifact).not.toHaveBeenCalled();
 		});
 
