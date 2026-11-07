@@ -35,15 +35,16 @@ export function sqliteNumber(value: number | bigint | null | undefined): number 
 // db/-wal/-shm files) open after close() until GC, and Windows refuses to delete or replace an open file.
 /** Whether `table` exists as a table or view; gc and the purge paths probe optional dashboard schemas. */
 export function tableExists(db: Database, table: string): boolean {
-	using stmt = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type IN ('table','view') AND name = ?");
-	const row = stmt.get(table) as { present?: number } | null;
-	return row?.present === 1;
+	using stmt = db.prepare<{ present: number }, [string]>(
+		"SELECT 1 AS present FROM sqlite_master WHERE type IN ('table','view') AND name = ?",
+	);
+	return stmt.get(table)?.present === 1;
 }
 
 /** Whether `table` has `column`, for stores whose schema predates the column. */
 export function tableHasColumn(db: Database, table: string, column: string): boolean {
-	using stmt = db.prepare(`PRAGMA table_info(${table})`);
-	const rows = stmt.all() as Array<{ name?: string | null }>;
+	using stmt = db.prepare<{ name: string }, []>(`PRAGMA table_info(${table})`);
+	const rows = stmt.all();
 	return rows.some(row => row.name === column);
 }
 

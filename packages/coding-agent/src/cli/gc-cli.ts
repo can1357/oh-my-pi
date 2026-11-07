@@ -288,9 +288,9 @@ interface SqliteRunResult {
 }
 
 interface WalCheckpointRow {
-	busy?: number | bigint | null;
-	log?: number | bigint | null;
-	checkpointed?: number | bigint | null;
+	busy: number;
+	log: number;
+	checkpointed: number;
 }
 
 interface GcLockSnapshot {
@@ -1218,10 +1218,8 @@ function collectStoredStatsSessionPaths(db: Database): string[] {
 	const sessionPaths = new Set<string>();
 	for (const table of STATS_SESSION_TABLES) {
 		if (!tableExists(db, table) || !tableHasColumn(db, table, "session_file")) continue;
-		using stmt = db.prepare(`SELECT DISTINCT session_file FROM ${table}`);
-		const rows = stmt.all() as Array<{
-			session_file?: string | null;
-		}>;
+		using stmt = db.prepare<{ session_file: string | null }, []>(`SELECT DISTINCT session_file FROM ${table}`);
+		const rows = stmt.all();
 		for (const row of rows) {
 			if (typeof row.session_file === "string") sessionPaths.add(row.session_file);
 		}
@@ -2241,8 +2239,8 @@ async function checkpointWal(dbPath: string, apply: boolean, busyTimeoutMs: numb
 	let checkpointAttempted = false;
 	try {
 		db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-		using checkpointStmt = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)");
-		const row = checkpointStmt.get() as WalCheckpointRow | null;
+		using checkpointStmt = db.prepare<WalCheckpointRow, []>("PRAGMA wal_checkpoint(TRUNCATE)");
+		const row = checkpointStmt.get();
 		checkpointAttempted = true;
 		result.busy = sqliteNumber(row?.busy);
 		result.log = sqliteNumber(row?.log);
