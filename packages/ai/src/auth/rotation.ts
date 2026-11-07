@@ -7,7 +7,7 @@ import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
-import { raceSignal } from "./abort";
+import { raceWithSignal } from "../utils/abort";
 import {
 	ACCOUNT_POLICY_BLOCK_SCOPE,
 	AUTH_BLOCK_SCOPE,
@@ -422,7 +422,7 @@ export class RateLimits implements LimitsApi {
 		// The account's usage report cannot extend a model-only limit: its windows
 		// measure the whole account, which this refusal says still has quota.
 		if (target && routing.strategy && modelLimitScope === undefined) {
-			const report = await raceSignal(
+			const report = await raceWithSignal(
 				this.#deps.usage.report(provider, target.credential, options),
 				options?.signal,
 				"usage fetch aborted",
