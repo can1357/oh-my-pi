@@ -8,6 +8,12 @@
 
 - Replace `/reload-plugins` with `/reload keep` to reload the same sources without invalidating the prompt cache.
 - Import `splitBtwInject` and `BtwInjectParts` from `@oh-my-pi/pi-coding-agent/session/btw-inject` instead of `@oh-my-pi/pi-coding-agent/session/btw-history-model`. RPC hosts can bundle the new module without native or Bun-only dependencies ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95)).
+- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+
+### Changed
+
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- `goal` usage flushes persist only counters instead of copying the full objective; reopening a session in an older omp loses usage since its last full goal record.
 
 ### Added
 
