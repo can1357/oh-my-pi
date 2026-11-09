@@ -419,7 +419,8 @@ function parameterHash(tool: AgentTool): string {
 	return hash;
 }
 
-function isPromptDigestMetadata(metadata: SessionContextEntryMetadata): boolean {
+/** Whether `metadata` is a recorded prompt digest's, so {@link promptDigestOfEntry} may find one in its payload. */
+export function isPromptDigestMetadata(metadata: SessionContextEntryMetadata): boolean {
 	return metadata.type === "custom" && metadata.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE;
 }
 

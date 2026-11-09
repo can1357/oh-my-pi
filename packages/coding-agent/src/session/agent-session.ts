@@ -981,23 +981,34 @@ function cacheModelKey(provider: string, modelId: string): string {
 }
 
 /**
- * A branch view folded up to `scanned`. The session manager extends its
- * memoized view in place on append and hands out a new array otherwise, so a
- * later read of the same array folds only the appended entries.
+ * The branch of one session file folded up to `leafId`, at `graphRevision`. While both hold, a later
+ * read folds only the entries appended after that leaf; anchoring on ids, not on a branch array,
+ * holds no payload.
  */
 interface BranchPromptCacheScan {
-	branch: readonly SessionEntry[];
-	scanned: number;
+interface BranchPromptCacheScan {
+	sessionFile: string | undefined;
+	graphRevision: number;
+	leafId: string | null;
 	observation: BranchPromptCacheObservation | undefined;
 	/** Newest observation per model ({@link cacheModelKey}), for models other than the current one. */
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
-/** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
-function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
-	const { branch } = scan;
-	for (let index = scan.scanned; index < branch.length; index++) {
-		const entry = branch[index]!;
+/** The entries {@link scanBranchPromptCache} folds, by their payload-free metadata. */
+function foldsIntoPromptCacheScan(metadata: SessionContextEntryMetadata): boolean {
+	return (
+		metadata.type === "compaction" ||
+		(metadata.type === "custom" && metadata.customType === SHAKE_DELTA_TYPE) ||
+		metadata.type === "reset_boundary" ||
+		metadata.type === "model_usage" ||
+		metadata.messageRole === "assistant"
+	);
+}
+
+/** Folds `entries`, in path order, into what the newest reply that read or wrote the prompt cache left. */
+function scanBranchPromptCache(scan: BranchPromptCacheScan, entries: Iterable<SessionEntry>): void {
+	for (const entry of entries) {
 		const observation = scan.observation;
 		// History rewrites: no earlier cached prefix is a prefix of the next request, for any model.
 		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
@@ -1026,7 +1037,6 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
 		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
 	}
-	scan.scanned = branch.length;
 }
 
 type AgentContinueSkipReason =
@@ -1252,16 +1262,6 @@ function addPersistedMessageKeys(keys: Set<string>, entries: Iterable<SessionEnt
 		if (key !== undefined) keys.add(key);
 	}
 	return keys;
-}
-
-/** A retry supersedes a failed operation only when its intent matches, allowing a missing append phase to be supplied. */
-function todoRetryMatches(failed: Record<string, unknown>, retry: Record<string, unknown>): boolean {
-	if (Bun.deepEquals(failed, retry)) return true;
-	if (failed.op !== "append" || Object.hasOwn(failed, "phase") || typeof retry.phase !== "string") return false;
-	for (const key in failed) {
-		if (!Object.hasOwn(retry, key) || !Bun.deepEquals(failed[key], retry[key])) return false;
->>>>>>> 4c187067844 (perf(session): check persisted message keys against new entries only)
-	}
 }
 
 /** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
@@ -1875,7 +1875,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
-	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
+	/** {@link #branchPromptCacheObservation}'s fold of the current branch. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
@@ -7778,22 +7778,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The branch's newest reply that used the prompt cache, with what followed it
-	 * (the latest warm refresh, a compaction).
+	 * (the latest warm refresh, a compaction). Each entry is folded once while
+	 * the branch only grows; entries the fold ignores are not read.
 	 */
 	#branchPromptCacheObservation(): BranchPromptCacheObservation | undefined {
 		return this.#branchPromptCacheScanned().observation;
 	}
 
-	/** The branch folded into per-model cache observations; each entry is folded once per branch view. */
+	/** The branch folded into per-model cache observations; each entry is folded once while the branch only grows. */
 	#branchPromptCacheScanned(): BranchPromptCacheScan {
-		const branch = this.sessionManager.getBranchView();
-		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map() };
-			this.#branchPromptCacheScan = scan;
+		const sessionManager = this.sessionManager;
+		const sessionFile = sessionManager.getSessionFile();
+		const graphRevision = sessionManager.graphRevision;
+		const leafId = sessionManager.getLeafId();
+		const scan = this.#branchPromptCacheScan;
+		const options = { matching: foldsIntoPromptCacheScan };
+		if (scan && scan.sessionFile === sessionFile && scan.graphRevision === graphRevision) {
+			if (scan.leafId === leafId) return scan;
+			const appended = sessionManager.iterateBranchAfter(scan.leafId, undefined, options);
+			if (appended) {
+				scanBranchPromptCache(scan, appended);
+				scan.leafId = leafId;
+				return scan;
+			}
 		}
-		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
-		return scan;
+		const fresh: BranchPromptCacheScan = {
+			sessionFile,
+			graphRevision,
+			leafId,
+			observation: undefined,
+			byModel: new Map(),
+		};
+		this.#branchPromptCacheScan = fresh;
+		scanBranchPromptCache(fresh, sessionManager.iterateBranch(undefined, options));
+		return fresh;
 	}
 
 	/**
