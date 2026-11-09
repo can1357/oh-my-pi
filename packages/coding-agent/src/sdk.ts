@@ -283,7 +283,7 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
-import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import { getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
@@ -5881,10 +5881,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// payload budget, standing on the newest compaction. Rebuild only when that model sizes the archive
 			// differently or cannot replay that compaction.
 			const frameBudget = frameDataBytesBudget(model);
-			const branch = sessionManager.getBranch();
 			const restored =
 				frameBudget === DEFAULT_FRAME_DATA_BYTES_BUDGET &&
-				getReadableCompactionEntry(branch, model) === getReadableCompactionEntry(branch, undefined)
+				sessionManager.getReadableCompactionEntry(model)?.id === sessionManager.getLatestCompactionEntry()?.id
 					? existingSession
 					: sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model });
 			agent.replaceMessages(restored.messages);

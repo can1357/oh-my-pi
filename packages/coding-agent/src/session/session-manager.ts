@@ -5940,6 +5940,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * The newest compaction on the current branch that `model` can read, as `getReadableCompactionEntry`
+	 * finds it on the branch, or null; only compactions are read. Without a model, the newest compaction.
+	 */
+	getReadableCompactionEntry(model: Model | undefined): CompactionEntry | null {
+		for (const entry of this.iterateBranch("compaction", { newestFirst: true })) {
+			if (entry.type === "compaction" && (!model || readsCompactionBoundary(entry, model))) return entry;
+		}
+		return null;
+	}
+
+	/**
 	 * All session entries (excludes header) without the defensive copy. The
 	 * array is live and owned by the manager: never mutate it, and use
 	 * `getEntries()` when you need a snapshot that survives appends.
