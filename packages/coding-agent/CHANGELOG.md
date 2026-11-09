@@ -52,6 +52,7 @@
 
 ### Changed
 
+- Extensions that block or revise `browser` calls now see the same calls when eval makes them, and a `tool_result` follows each one so a handler can release what it set up ([#18277](https://github.com/can1357/oh-my-pi/pull/18277) by [@aleister1102](https://github.com/aleister1102))
 - Opening a compacted session no longer shows a notice; the context gauge shows the compaction count instead (`1M ×2`)
 - `/move` and `/wt` interrupt a running turn instead of waiting, and record the move so the agent knows its new working directory
 - Shell command previews show negation as `!` and draw `until` loops as `until`
