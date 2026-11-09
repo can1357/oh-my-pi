@@ -22,11 +22,7 @@ import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
 import { convertToLlm } from "./messages";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
-import {
-	getReadableCompactionEntry,
-	type SessionContext,
-	type TranscriptSessionContextOptions,
-} from "./session-context";
+import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { SessionManager } from "./session-manager";
 
 import {
@@ -132,8 +128,8 @@ export class SessionProviderBoundary {
 	 * provider-native compaction the other can), so the context built for one does not serve the other.
 	 */
 	readsOtherCompaction(a: Model | undefined, b: Model | undefined): boolean {
-		const branch = this.#host.sessionManager.getBranch();
-		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
+		const sessionManager = this.#host.sessionManager;
+		return sessionManager.getReadableCompactionEntry(a)?.id !== sessionManager.getReadableCompactionEntry(b)?.id;
 	}
 
 	/**

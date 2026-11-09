@@ -5018,9 +5018,10 @@ export class SessionMaintenance {
 		// A larger window only helps when the target reads this same context. One
 		// that cannot replay the compaction it stands on reads the history behind
 		// it instead, so promote only when that history fits too.
-		const branch = this.#host.sessionManager.getBranch();
+		const sessionManager = this.#host.sessionManager;
 		if (
-			getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel) &&
+			sessionManager.getReadableCompactionEntry(candidate)?.id !==
+				sessionManager.getReadableCompactionEntry(currentModel)?.id &&
 			!this.contextFitsModel(candidate)
 		) {
 			return undefined;
@@ -5951,7 +5952,7 @@ export class SessionMaintenance {
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
 	overrunsNativeCompaction(reader: Model): boolean {
-		const entry = this.#model && getReadableCompactionEntry(this.#host.sessionManager.getBranch(), this.#model);
+		const entry = this.#model && this.#host.sessionManager.getReadableCompactionEntry(this.#model);
 		return !!entry && !canReplayRemoteCompaction(entry.preserveData, reader) && !this.contextFitsModel(reader);
 	}
 
@@ -6003,10 +6004,11 @@ export class SessionMaintenance {
 		const storedExcludedTokens = activeExcludedMessage
 			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
 			: 0;
-		const branch = this.#host.sessionManager.getBranch();
+		const sessionManager = this.#host.sessionManager;
 		if (
 			this.#model &&
-			getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, this.#model)
+			sessionManager.getReadableCompactionEntry(model)?.id !==
+				sessionManager.getReadableCompactionEntry(this.#model)?.id
 		) {
 			// `model` stands on another compaction boundary than the active model
 			// (it cannot replay a provider-native compaction, or can replay one the
