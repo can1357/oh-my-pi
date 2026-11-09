@@ -1347,6 +1347,16 @@ describe("requestCompactionV2Streaming", () => {
 		...["The socket connection was closed unexpectedly", "socket connection closed unexpectedly"].map(
 			message => [message, () => Promise.reject(new Error(message))] as [string, () => Promise<Response>],
 		),
+		[
+			"connection lost before any response",
+			() =>
+				Promise.reject(
+					new AIError.ConnectionLostBeforeResponseError(
+						Object.assign(new Error("The socket connection was closed unexpectedly"), { code: "ECONNRESET" }),
+						{ bodyBytes: 6_500_000, bodySent: false, elapsedMs: 15_300 },
+					),
+				),
+		],
 		["HTTP 500", () => new Response("try again", { status: 500, statusText: "Internal Server Error" })],
 	])("retries a transient V2 failure with a fresh attempt: %s", async (_name, fail) => {
 		const model = v2Model();
