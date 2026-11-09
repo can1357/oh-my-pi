@@ -13,6 +13,7 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import { fetchWithUploadProgress } from "./upload-progress-fetch";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -23,7 +24,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
  * proxy, and `PI_REQ_DEBUG` request/response recording — then
- * calls `fetchImpl` (or the model's default fetch) exactly once.
+ * calls `fetchImpl` (or the model's default fetch) exactly once. On the Bun
+ * `fetch` default, a large request body is streamed so a connection lost
+ * before the response names how far the upload got
+ * ({@link fetchWithUploadProgress}).
  *
  * A request whose signal already aborted is refused with the signal's reason,
  * as `fetch` refuses it, before `beforeDispatch` and without calling
@@ -45,6 +49,9 @@ export function transportFetch(
 	const base =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
+	// coworkFetch needs the body whole and reports upload progress itself; a caller's fetch is left as given.
+	const send: FetchImpl =
+		given || base === lazyCoworkFetch ? base : (input, init) => fetchWithUploadProgress(base, input, init);
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
@@ -62,9 +69,9 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (!isRequestDebugEnabled()) return base(input, init);
+		if (!isRequestDebugEnabled()) return send(input, init);
 		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await base(input, init));
+		return session.wrapResponse(await send(input, init));
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;
