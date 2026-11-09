@@ -252,9 +252,30 @@ describe("snapcompact archive read by another model", () => {
 		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
 		const { session } = startSession(sessionManager, gpt);
-		const branchLookups = vi.spyOn(sessionManager.getBranchView(), "findLast");
+		const branchReads = vi.spyOn(sessionManager, "iterateBranch");
+		const branchViews = vi.spyOn(sessionManager, "getBranchView");
 		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
-		expect(branchLookups).toHaveBeenCalledTimes(1);
+		expect(branchReads.mock.calls.filter(args => args.length === 1 && args[0] === "compaction")).toHaveLength(1);
+		expect(branchViews).not.toHaveBeenCalled();
+	});
+
+	it("reads an archive an announced edit attaches to a summary first found without one", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
+		const compaction = sessionManager.getLatestCompactionEntry()!;
+		sessionManager.updateEntry({ ...compaction, preserveData: undefined });
+		const { session } = startSession(sessionManager, gpt);
+		const before = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect(before.text).toContain(EXTENSION_FACT);
+		expect(before.images).toEqual([]);
+
+		// The edit leaves the branch's shape and leaf as they were.
+		sessionManager.updateEntry({ ...sessionManager.getLatestCompactionEntry()!, preserveData: original.preserveData });
+		const after = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		const variant = snapcompact.getPreservedArchive(sessionManager.getLatestCompactionEntry()!.preserveData)!.withoutThinking!;
+		expect(after.text).toContain(EXTENSION_FACT);
+		expect(after.text).not.toContain(REASONING);
+		expect(after.images).toEqual(variant.archive.frames.map(frame => frame.data));
 	});
 
 	it("sends text without reasoning and no frames when the variant cannot be rendered", async () => {
