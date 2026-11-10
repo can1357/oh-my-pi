@@ -8074,11 +8074,16 @@ export class SessionMaintenance {
 		) {
 			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
 			// eval state note appended after the entry when the compaction keeps no tail.
+			// `tokensAfter` is display metadata: the transcript divider and the stats
+			// trace marker. Correct it on the retained entry without `updateEntry` or
+			// `rewriteEntries`: either would rewrite the whole session file, and
+			// serializing a long session's body holds all of it in memory (about
+			// 1.3 GB extra for a 477 MB file). The journal keeps the count recorded
+			// when the compaction committed, so a resumed session, a re-read entry
+			// and a mirrored view of a worker-homed one show that count instead.
 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				this.#host.sessionManager.updateEntry(savedCompactionEntry);
-				await this.#host.sessionManager.rewriteEntries();
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
