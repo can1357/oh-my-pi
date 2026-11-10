@@ -305,6 +305,7 @@ function runBridgedTool(
 	toolArgs: Record<string, unknown>,
 	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
 	context: AgentToolContext | undefined,
+	signal?: AbortSignal,
 ): BridgedToolResult | Promise<BridgedToolResult> {
 	try {
 		const validatedArgs = validateAgentToolArguments(tool, {
@@ -313,7 +314,7 @@ function runBridgedTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
-		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, signal, onUpdate, context)).then(
 			result => ({ result, isError: result.isError === true }),
 			bridgedToolFailure,
 		);
@@ -351,6 +352,7 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	signal?: AbortSignal,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -380,7 +382,7 @@ async function executeTool(
 		: undefined;
 
 	const bridgeContext = createBridgeToolContext(options);
-	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context, signal);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
@@ -1243,6 +1245,14 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			isError: error !== null,
 		});
 		return result;
+	}
+
+	/** Cursor's native `AskQuestion`; without an `ask` tool (subagents, headless) the error result becomes a rejection. */
+	async askQuestion(
+		call: Parameters<NonNullable<ICursorExecHandlers["askQuestion"]>>[0],
+		frame?: CursorExecFrameContext,
+	) {
+		return executeTool(this.options, "ask", call.toolCallId, call.args, undefined, frame?.signal);
 	}
 
 	async mcp(call: CursorMcpCall) {
