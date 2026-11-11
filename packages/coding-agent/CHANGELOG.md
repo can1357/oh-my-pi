@@ -1067,6 +1067,14 @@
 - Fixed Spotlight retry and account handling, including waitlisted accounts, rate limits, outages, and request identification.
 - Fixed cross-platform shell and desktop behavior, including macOS startup and redraw performance, Windows file operations and application lookup, speech output, and desktop opening.
 
+### Breaking Changes
+
+- Inside `tab.run`, `tab.url()` on a Chromium tab now returns a promise, since it waits for the page after an action like the other reads: use `await tab.url()`; cmux and Tern tabs still return a string
+
+### Changed
+
+- Browser reads on Chromium tabs (`text`, `html`, `value`, `evaluate`, `screenshot`, `url` and the other tab, frame and element reads) wait the same way after an action, so `click()` then `text()` reads the result instead of the loading state
+
 ## [18.22.2] - 2026-11-18
 
 ### Added
