@@ -24,7 +24,7 @@ import type { IrcMessage } from "../irc/irc-types";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
-import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
+import { cfgLaunchEnabled, cfgWaitMaxMs, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
 /**
@@ -539,7 +539,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			message: replyWait,
 		});
 		const { promise: timeout, resolve: timedOut } = Promise.withResolvers<void>();
-		const timer = span ? setTimeout(timedOut, span.ms) : undefined;
+		const maxMs = cfgWaitMaxMs.get(this.session.settings);
+		const timer = span && maxMs > 0 ? setTimeout(timedOut, Math.min(span.ms, maxMs)) : undefined;
 		const abort = Promise.withResolvers<void>();
 		const onAbort = () => abort.resolve();
 		if (signal) {
