@@ -2357,6 +2357,11 @@ export class Agent {
 				context.standbyTools = this.#standbyTools;
 				requestWire = { wire: this.#wireToolsFor(syncModel) };
 			},
+			refreshContextAfterDelivery: context => {
+				context.systemPrompt = this.#state.systemPrompt;
+				this.#onModelCallSystemPrompt?.(context.systemPrompt);
+				context.tools = this.#toolsForModel(this.#state.model ?? model);
+			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {
