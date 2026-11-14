@@ -34,7 +34,7 @@ import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
-import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
+import { cfgLaunchEnabled, cfgWaitMaxMs, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
 /**
@@ -626,15 +626,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			message: replyWait,
 		});
 		const { promise: timeout, resolve: timedOut } = Promise.withResolvers<void>();
-		let elapsedMs = 0;
-		let timer: NodeJS.Timeout | undefined;
-		if (span) {
-			const waitingSince = performance.now();
-			timer = setTimeout(() => {
-				elapsedMs = performance.now() - waitingSince;
-				timedOut();
-			}, span.ms);
-		}
+{
+	"path": "conflict://1",
+	"content": "		let elapsedMs = 0;\n		let timer: NodeJS.Timeout | undefined;\n		const maxMs = cfgWaitMaxMs.get(this.session.settings);\n		if (span && maxMs > 0) {\n			const waitingSince = performance.now();\n			timer = setTimeout(() => {\n				elapsedMs = performance.now() - waitingSince;\n				timedOut();\n			}, Math.min(span.ms, maxMs));\n		}"
+}
 		const abort = Promise.withResolvers<void>();
 		const onAbort = () => abort.resolve();
 		if (signal) {
