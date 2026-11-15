@@ -16,6 +16,11 @@
 ### Changed
 
 - The auth gateway now supports Spotlight requests up to 32 MiB over HTTP or stdio, including gzip- and zstd-compressed uploads.
+- The auth gateway now relays Spotlight requests up to 32 MiB over HTTP or stdio, including zstd and gzip uploads
+- Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
+- Gemini Interactions (Google AI Ultra) streams now fail as a retryable stall after 5 minutes without an event, instead of waiting up to an hour
+- Tool-call validation errors for a missing or unknown argument now list the tool's expected parameters, marking which are required ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+- Debug logs now record which OAuth account each request used and why another account was skipped ([#19312](https://github.com/can1357/oh-my-pi/pull/19312) by [@pedropaulovc](https://github.com/pedropaulovc))
 
 ### Fixed
 
