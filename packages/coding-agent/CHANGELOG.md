@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+
+- Added the billed cost to each request's transcript usage row, alongside tokens, TTFT, and throughput.
 
 ### Added
 
