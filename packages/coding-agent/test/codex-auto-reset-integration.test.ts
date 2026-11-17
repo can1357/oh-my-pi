@@ -22,14 +22,15 @@ const EMAIL = "user@example.com";
 const ACCOUNT_ID = "acct-a";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 const CODEX_USAGE_LIMIT_ERROR =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}} retry-after-ms=259200000';
 const NO_UI_NOTICE = "auto-redeem is unset and no prompt UI is available";
 
 /** A weekly-exhausted, limit-reached Codex account. */
-function codexReport(): UsageReport {
+function codexReport(accountId = ACCOUNT_ID): UsageReport {
 	const now = Date.now();
-	const scope = { provider: "openai-codex", accountId: ACCOUNT_ID };
+	const scope = { provider: "openai-codex", accountId };
 	const limit = (id: string, windowId: string, label: string, resetsInMs: number, usedFraction: number) => ({
 		id: `openai-codex:${id}`,
 		label,
@@ -41,7 +42,7 @@ function codexReport(): UsageReport {
 		provider: "openai-codex",
 		fetchedAt: now,
 		limits: [limit("primary", "5h", "5 Hour", 2 * HOUR, 0.1), limit("secondary", "7d", "Weekly", 72 * HOUR, 1)],
-		metadata: { accountId: ACCOUNT_ID, email: EMAIL, limitReached: true },
+		metadata: { accountId, email: EMAIL, limitReached: true },
 	};
 }
 
@@ -67,35 +68,59 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 	afterEach(async () => {
 		for (const session of sessions.splice(0).reverse()) await session.dispose();
 		for (const manager of managers.splice(0).reverse()) await manager.close();
+		authStorage.setAccountPolicies({ accountPolicies: [], defaultReservePct: 10 });
 		tempDir.removeSync();
 		vi.restoreAllMocks();
 	});
 
 	afterAll(() => authStorage.close());
 
-	/** Session whose first turn hits a Codex usage limit; `acpForm` builds it the way ACP does. */
-	function buildSession(creditExpiresInMs: number, acpForm?: boolean) {
+	/**
+	 * Session whose first turn hits a Codex usage limit on the first of `accounts`, each holding one saved
+	 * reset; `acpForm` builds it the way ACP does.
+	 */
+	function buildSession(
+		creditExpiresInMs: number,
+		acpForm?: boolean,
+		{
+			accounts = [{ accountId: ACCOUNT_ID, credentialId: 1 }],
+			settings: extraSettings,
+		}: { accounts?: { accountId: string; credentialId: number }[]; settings?: Record<string, unknown> } = {},
+	) {
 		const model = getTestModel("openai-codex", candidate => !candidate.id.includes("-spark"));
+		const [active] = accounts;
 		authStorage.keys.setRuntime("openai-codex", "test-key");
-		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL });
-		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [codexReport()]);
-		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [
-			{
+		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: active.accountId, email: EMAIL });
+		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () =>
+			accounts.map(account => codexReport(account.accountId)),
+		);
+		vi.spyOn(authStorage.resets, "list").mockImplementation(async () =>
+			accounts.map(account => ({
 				provider: "openai-codex",
-				credentialId: 1,
-				accountId: ACCOUNT_ID,
+				credentialId: account.credentialId,
+				accountId: account.accountId,
 				email: EMAIL,
-				active: true,
+				active: account === active,
 				availableCount: 1,
 				credits: [
 					{
-						id: "credit-1",
+						id: `credit-${account.credentialId}`,
 						status: "available",
 						expiresAt: new Date(Date.now() + creditExpiresInMs).toISOString(),
 					},
 				],
-			},
-		]);
+			})),
+		);
+		// The runtime key hides stored OAuth rows; account policies match the accounts the listing names.
+		vi.spyOn(authStorage.oauth, "accounts").mockImplementation(() =>
+			accounts.map((account, position) => ({
+				position,
+				credentialId: account.credentialId,
+				accountId: account.accountId,
+				email: EMAIL,
+				active: account === active,
+			})),
+		);
 		const targets: ResetCreditTarget[] = [];
 		vi.spyOn(authStorage.resets, "redeem").mockImplementation(async request => {
 			targets.push(request.target);
@@ -120,6 +145,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			"retry.maxRetries": 1,
 			"codexResets.autoRedeem": "unset",
 			"claudeResets.autoRedeem": "no",
+			...extraSettings,
 		});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const sessionManager = SessionManager.inMemory();
@@ -182,6 +208,29 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			expect(targets).toEqual([]);
 			expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
 			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+		},
+	);
+
+	it.each(["no", "yes"])(
+		"spends only the account whose policy consents while codexResets.autoRedeemWeekly is %s",
+		async providerMode => {
+			authStorage.setAccountPolicies({
+				accountPolicies: [
+					{ provider: "openai-codex", account: { accountId: "acct-pro" }, autoRedeemWeekly: "no" },
+					{ provider: "openai-codex", account: { accountId: "acct-team" }, autoRedeemWeekly: "yes" },
+				],
+				defaultReservePct: 10,
+			});
+			const { session, targets, notices } = buildSession(DAY, undefined, {
+				accounts: [
+					{ accountId: "acct-pro", credentialId: 1 },
+					{ accountId: "acct-team", credentialId: 2 },
+				],
+				settings: { "codexResets.autoRedeem5h": providerMode, "codexResets.autoRedeemWeekly": providerMode },
+			});
+			await trigger(session);
+			expect(targets.map(target => target.credentialId)).toEqual([2]);
+			expect(notices).not.toContainEqual(expect.stringContaining("auto-redeem is unset"));
 		},
 	);
 
