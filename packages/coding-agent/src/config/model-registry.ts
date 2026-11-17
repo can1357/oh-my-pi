@@ -3421,11 +3421,13 @@ export class ModelRegistry {
 			// context-v9 invalidates rows cached before the OpenRouter-style
 			// `reasoning: { supported_efforts, default_effort, mandatory }` object
 			// was read; warm v8 rows kept the guessed ladder and no `none` off-switch.
+			// context-v10 invalidates rows cached before a row's top-level
+			// `display_name` / `name` were read; warm v9 rows kept the bundled name.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v9`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -3441,7 +3443,8 @@ export class ModelRegistry {
 			// LM Studio rows go through the openai-models-list parser. context-v1
 			// leaves the bare provider id, where pre-fix builds cached rows without
 			// the `reasoning` object ladder; the opt-out splits off as above.
-			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
+			// context-v2 refetches rows cached before `display_name` / `name` were read.
+			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
 			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted

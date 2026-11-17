@@ -1863,6 +1863,63 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
 
+	test("openai-models-list names a row from metadata.display_name, then display_name, then name", async () => {
+		// codex-lb nests the label under `metadata`, Anthropic/Together/Novita send
+		// `display_name`, OpenRouter/agentgateway `name`. `display_name` outranks
+		// `name` because Synthetic puts a repo path in `name`. A value equal to the
+		// id (Envoy and new-api send `display_name == id`) is not a name.
+		const models = await discoverRows([
+			{ id: "gw-name-only", name: "  Gateway Name  " },
+			{ id: "gw-display-only", display_name: "Top Display Name" },
+			{ id: "gw-metadata-only", metadata: { display_name: "Metadata Name" } },
+			{
+				id: "gw-all-three",
+				name: "Name Loses",
+				display_name: "Display Loses",
+				metadata: { display_name: "Metadata Wins" },
+			},
+			{ id: "gw-display-and-name", name: "openai/gw-repo-path", display_name: "Display Wins" },
+			{ id: "gw-display-is-id", name: "Name After Display Equals Id", display_name: "gw-display-is-id" },
+			{
+				id: "gw-metadata-is-id",
+				display_name: "Display After Metadata Equals Id",
+				metadata: { display_name: "gw-metadata-is-id" },
+			},
+			{ id: "gw-name-is-id", name: "gw-name-is-id" },
+			{ id: "gw-display-is-id-only", display_name: "gw-display-is-id-only" },
+			{ id: "gw-blank-name", name: "   " },
+			{ id: "gw-non-string-name", name: 7 },
+		]);
+		const nameById = Object.fromEntries(models.map(model => [model.id, model.name]));
+
+		expect(nameById).toEqual({
+			"gw-name-only": "Gateway Name",
+			"gw-display-only": "Top Display Name",
+			"gw-metadata-only": "Metadata Name",
+			"gw-all-three": "Metadata Wins",
+			"gw-display-and-name": "Display Wins",
+			"gw-display-is-id": "Name After Display Equals Id",
+			"gw-metadata-is-id": "Display After Metadata Equals Id",
+			"gw-name-is-id": "gw-name-is-id",
+			"gw-display-is-id-only": "gw-display-is-id-only",
+			"gw-blank-name": "gw-blank-name",
+			"gw-non-string-name": "gw-non-string-name",
+		});
+	});
+
+	test("openai-models-list keeps the bundled reference name for a row that advertises no name of its own", async () => {
+		// Existing providers must not be renamed: no name key, a blank or
+		// non-string one, or a `name` / `display_name` equal to the id all leave
+		// the bundled catalog's name (`gpt-5` is "GPT-5") in place.
+		const models = await discoverRows([
+			{ id: "gpt-5" },
+			{ id: "gpt-5", name: "gpt-5", display_name: "gpt-5", metadata: { display_name: "gpt-5" } },
+			{ id: "gpt-5", name: "  ", display_name: 7 },
+		]);
+
+		expect(models.map(model => model.name)).toEqual(["GPT-5", "GPT-5", "GPT-5"]);
+	});
+
 	test.each(["openai-models-list", "proxy", "lm-studio"] as const)(
 		"%s discovery distinguishes missing reasoning evidence from advertised true and false",
 		async type => {
