@@ -258,6 +258,10 @@
 - Extension presenters now receive TTSR notices and todo reminders, and invalid `context` hook output is dropped and reported ([#20994](https://github.com/can1357/oh-my-pi/issues/20994), [#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
 - Codex auto-reset no longer uses another Team member's reset ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
 
+### Added
+
+- Browser tabs and frames can wait for a condition in the page with `waitForFunction(fnOrExpression, { timeout?, polling? }, ...args)`, which resolves with the condition's first truthy value, instead of a loop of `evaluate` calls and sleeps; `waitFor` and `waitForSelector` given a function or a number of milliseconds now name the call and the helper to use instead ([#19542](https://github.com/can1357/oh-my-pi/pull/19542) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
