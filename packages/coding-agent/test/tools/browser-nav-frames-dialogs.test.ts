@@ -317,7 +317,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 			return await tab.waitForFunction("window.hang ? new Promise(() => {}) : document.body?.dataset.path", { timeout: 10_000 });
 		`);
 		expect(result).toBe("/b");
-	}, 30_000);
+	});
 
 	test("lists managed tabs with live metadata and persistence", async () => {
 		await host.tab("listed-one").open(url("one"), { persist: true });
