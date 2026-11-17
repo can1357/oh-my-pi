@@ -1215,7 +1215,7 @@ A Claude Fable launch reset restores Fable weekly usage (its 5h clear is inciden
 
 When a usage refresh detects an eligible banked reset expiring within the next **5 minutes**, auto-consumption attempts it even with little or no usage, a credit reserve, or `salvageHorizonHours: 0`. Consent, provider eligibility, covered-limit requirements, cooldowns, and duplicate-spend protections still apply.
 
-`salvageHorizonHours` controls earlier, usage-based salvage; setting it to `0` leaves the five-minute last-chance rule active. Set every window key of a provider to `no` to disable its automatic spending.
+`salvageHorizonHours` controls earlier, usage-based salvage; setting it to `0` leaves the five-minute last-chance rule active. Set every window key of a provider to `no`, with no account policy setting one to `yes`, to disable its automatic spending.
 
 Salvaging a credit before a window is exhausted resets the whole window, so any remaining headroom (for example 30% of a weekly allowance) is forfeited and the window restarts. Set `codexResets.expirySalvage: false` for an exhaustion-only policy: Codex resets are then auto-spent only to restore an account blocked by an exhausted window, and expiring credits — including the five-minute last chance — are left to lapse. It defaults to `true`.
 
