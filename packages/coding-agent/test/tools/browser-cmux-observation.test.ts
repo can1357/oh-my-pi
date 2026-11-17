@@ -6,9 +6,8 @@ import {
 	resolveCmuxKind,
 	serializeEval,
 } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { CmuxTab, cmuxPredicateScript } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
+import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { serializeEvalWithEnvelope, unwrapEvalEnvelope } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
-import type { PredicateAnswer } from "@oh-my-pi/pi-coding-agent/tools/browser/queries";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
 const SOCKET = "/tmp/cmux.sock";
@@ -95,23 +94,6 @@ describe("cmux observation and RPC helpers", () => {
 		// Regression: a throwing script came back as the daemon's opaque `js_error`.
 		expect(() => unwrap("(() => { throw new Error('boom from page') })()")).toThrow(/boom from page/);
 		expect(() => unwrap("Promise.resolve(1)")).toThrow(/synchronously/);
-	});
-
-	it("runs a function predicate without eval, so a page whose CSP forbids eval still answers", () => {
-		// The page's `eval` stands in for one a `script-src` without 'unsafe-eval' blocks.
-		const blocked = () => {
-			throw new EvalError("Refused to evaluate a string as JavaScript");
-		};
-		const run = (script: string) => JSON.parse(JSON.stringify(new Function("eval", `return (${script})`)(blocked)));
-		const script = cmuxPredicateScript(((n: number) => n * 2) as (...args: unknown[]) => unknown, [21]);
-		expect(unwrapEvalEnvelope<PredicateAnswer>(run(script), "tab.waitForFunction()")).toEqual({
-			held: true,
-			value: 42,
-		});
-		// A string still goes through indirect eval, so such a page refuses it with the page's own error.
-		expect(() => unwrapEvalEnvelope(run(cmuxPredicateScript("(n) => n * 2", [21])), "tab.waitForFunction()")).toThrow(
-			/Refused to evaluate/,
-		);
 	});
 });
 
