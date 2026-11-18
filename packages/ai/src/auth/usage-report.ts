@@ -348,6 +348,17 @@ export function isCurrentUsageLimit(report: UsageReport, limit: UsageLimit, nowM
 	return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
 }
 
+/** Reserve-scoped limits, minus windows that have reset since the report was fetched. */
+export function currentReserveUsageLimits(
+	strategy: CredentialRankingStrategy | undefined,
+	report: UsageReport,
+	rankingContext: CredentialRankingContext,
+	nowMs: number,
+): UsageLimit[] {
+	return reserveUsageLimits(strategy, report, rankingContext).filter(limit =>
+		isCurrentUsageLimit(report, limit, nowMs),
+	);
+}
 /** Measure currently available quota outside expired windows. */
 export function remainingUsageFraction(
 	strategy: CredentialRankingStrategy | undefined,
@@ -356,8 +367,7 @@ export function remainingUsageFraction(
 	nowMs: number,
 ): number | undefined {
 	if (!report) return undefined;
-	const usedFractions = reserveUsageLimits(strategy, report, rankingContext)
-		.filter(limit => isCurrentUsageLimit(report, limit, nowMs))
+	const usedFractions = currentReserveUsageLimits(strategy, report, rankingContext, nowMs)
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined);
 	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));
