@@ -3,13 +3,15 @@ import {
 	BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
 	BROWSER_PROTOCOL_TIMEOUT_MS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { createFrameApi, type FrameApiHooks } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { resolveOpTimeouts, resolveWaitTimeout } from "@oh-my-pi/pi-coding-agent/tools/browser/op-timeouts";
 import { parseRoleSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/query-handlers";
 import { renderTabCall, tabCallBudgetSeconds } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-call";
 import { dispatchScroll, normalizeSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import { resolvePredicateTimeout } from "@oh-my-pi/pi-coding-agent/tools/run-scope";
-import type { ConnectionTransport, Logger } from "puppeteer-core";
+import type { ConnectionTransport, Frame, Logger } from "puppeteer-core";
 import { Connection } from "puppeteer-core/lib/puppeteer/cdp/Connection.js";
+import { rejectionOf } from "../helpers/rejection";
 
 const silentLogger: Logger = () => undefined;
 
@@ -131,6 +133,12 @@ describe("browser wait-helper timeout resolution", () => {
 			waitForFunction: (...values: unknown[]) => values,
 		});
 		expect(received).toEqual(["(n) => n", { timeout: 0 }, 7]);
+	});
+
+	it("rejects frame.waitFor given a function, as frame.waitForSelector does, instead of throwing", async () => {
+		const frame = createFrameApi({} as Frame, {} as FrameApiHooks);
+		const pending = frame.waitFor((() => true) as never);
+		expect(String(await rejectionOf(pending))).toContain("frame.waitFor(fn) waits for a selector string");
 	});
 
 	it.each([

@@ -344,4 +344,17 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe after an action", () => {
 			pages.stop();
 		}
 	}, 45_000);
+
+	it("does not settle after a waitForFunction, which waits rather than acts", async () => {
+		const result = await runOnSavePage(`
+			await tab.observe();
+			await tab.waitForFunction(() => true);
+			const sent = page.waitForRequest(request => request.url().endsWith("/hold"));
+			await tab.evaluate(() => startPoll());
+			await sent;
+			const names = ${NAMES};
+			return [names, await page.evaluate(() => document.body.dataset.late ?? "early")];
+		`);
+		expect(result).toEqual([["Save", "Hang"], "early"]);
+	}, 45_000);
 });
