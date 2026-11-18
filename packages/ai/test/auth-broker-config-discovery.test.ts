@@ -90,7 +90,13 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 
 	test("loads account policy config with the configured or default global reserve", async () => {
 		const accountPolicies = [
-			{ provider: "anthropic", account: { email: "policy@example.com" }, reservePct: 25, reclaimAbovePct: 60 },
+			{
+				provider: "anthropic",
+				account: { email: "policy@example.com" },
+				reservePct: 25,
+				reservePctByLimit: { "anthropic:7d:fable": 40 },
+				reclaimAbovePct: 60,
+			},
 		] satisfies AuthAccountPolicies;
 		await writeConfig(policiesYaml(accountPolicies, { retry: { usageReservePct: 17 } }));
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual({ accountPolicies, defaultReservePct: 17 });
@@ -157,6 +163,10 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 			`${P0}.account has unknown fields: tenantId`,
 		],
 		[policyYaml({ reservePct: 101 }), `${P0}.reservePct must be between 0 and 100`],
+		[
+			policyYaml({ reservePctByLimit: { "anthropic:7d:fable": "high" } }),
+			`${P0}.reservePctByLimit["anthropic:7d:fable"] must be between 0 and 100`,
+		],
 		[policyYaml({ reclaimAbovePct: "high" }), `${P0}.reclaimAbovePct must be a finite number`],
 		[policyYaml({ provider: " openai-codex" }), `${P0}.provider must not contain surrounding whitespace`],
 		["retry:\n  usageReservePct: .inf\n", "retry.usageReservePct must be a finite number"],

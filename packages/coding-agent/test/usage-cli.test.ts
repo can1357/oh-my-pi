@@ -165,7 +165,12 @@ function resetText(reports: UsageReport[], resetSettings: Record<string, unknown
 	return breakdown(reports, [], { now: NOW, resetSettings });
 }
 
-type PolicyFields = { priority?: number; reservePct?: number; reclaimAbovePct?: number };
+type PolicyFields = {
+	priority?: number;
+	reservePct?: number;
+	reservePctByLimit?: Record<string, number>;
+	reclaimAbovePct?: number;
+};
 /** Expected diagnostics prefix for an account on the global reserve, or on its own override. */
 const globalReserve = (reservePct: number) => ({ priority: 0, reservePct, reserveSource: "global" });
 const overrideReserve = (priority: number, reservePct: number) => ({ priority, reservePct, reserveSource: "override" });
@@ -469,6 +474,39 @@ describe("usage policy diagnostics", () => {
 			{},
 			{ ...globalReserve(1), scopedExhausted: ["anthropic:7d:fable"], state: "eligible", remainingPct: 2 },
 			"eligible · 2.0% left · Claude 7 Day (Fable) exhausted",
+		],
+		[
+			"judges the account by its shared windows and lists a model row inside its own reserve",
+			[
+				makeLimit("anthropic:7d", 0.6, { windowId: "7d", shared: true }),
+				makeLimit("anthropic:7d:fable", 0.75, { label: "Claude 7 Day (Fable)", tier: "fable" }),
+			],
+			10,
+			{ reservePct: 2, reservePctByLimit: { "anthropic:7d:fable": 30 } },
+			{
+				...overrideReserve(0, 2),
+				reservePctByLimit: { "anthropic:7d:fable": 30 },
+				scopedInsideReserve: ["anthropic:7d:fable"],
+				state: "eligible",
+				remainingPct: 40,
+			},
+			"policy: priority 0 · reserve 2% (override) · anthropic:7d:fable reserve 30% · eligible · 40.0% left · Claude 7 Day (Fable) inside reserve",
+		],
+		[
+			"lets a per-limit reserve on a shared window decide the account's state",
+			[
+				makeLimit("anthropic:7d", 0.6, { windowId: "7d", shared: true }),
+				makeLimit("anthropic:7d:fable", 0.75, { label: "Claude 7 Day (Fable)", tier: "fable" }),
+			],
+			10,
+			{ reservePct: 2, reservePctByLimit: { "anthropic:7d": 50 } },
+			{
+				...overrideReserve(0, 2),
+				reservePctByLimit: { "anthropic:7d": 50 },
+				state: "inside-reserve",
+				remainingPct: 40,
+			},
+			undefined,
 		],
 		[
 			// A third-party subpool is marked `shared` with a `sharedGroup`; the Gemini counter stays unmarked.
