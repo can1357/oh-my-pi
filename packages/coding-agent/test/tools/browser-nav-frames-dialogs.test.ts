@@ -284,6 +284,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		).toEqual(["run", expect.stringContaining("run"), expect.stringContaining("selector must be a string")]);
 		await tab.chain(["frame", "#f"], ["fill", "#in", "direct"]);
 		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
+		// The predicate runs in the frame's document: the top page has no `#out`.
+		expect(
+			await tab.chain(
+				["frame", "#f"],
+				["waitForFunction", "document.querySelector('#out')?.textContent", { timeout: 5_000 }],
+			),
+		).toBe("direct");
 	}, 30_000);
 
 	test.each(["observe-frames", "observe-shadow-frame"])(

@@ -87,7 +87,7 @@ function describeNonString(selector: unknown): string {
 	if (typeof selector === "number")
 		return "a number (an observe() id goes through tab.id(n); to pause for milliseconds, sleep in the cell with await Bun.sleep(ms) or call wait(ms) inside tab.run)";
 	if (typeof selector === "function")
-		return "a function (to wait for a page condition, call page.waitForFunction(fn) inside tab.run, or use tab.waitForText/tab.waitForUrl)";
+		return "a function (to wait for a page condition, call tab.waitForFunction(fn, { timeout }), or use tab.waitForText/tab.waitForUrl)";
 	if (typeof selector !== "object") return `a ${typeof selector}`;
 	if ("then" in selector && typeof selector.then === "function") return "a Promise (missing await?)";
 	const proto = Object.getPrototypeOf(selector);

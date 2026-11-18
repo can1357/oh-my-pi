@@ -18,7 +18,7 @@ const TAB_VALUE_METHODS = methodList(`
 	url title goto back forward reload pushState frames dialog handleDialog setDialogs observe ariaSnapshot a11y
 	webmcpList webmcpInvoke webmcpEvents screenshot diffScreenshot pdf extract click dblclick hover focus check
 	uncheck keyDown keyUp mouseMove mouseDown mouseUp clickAt wheel highlight type fill press scroll drag
-	scrollIntoView select uploadFile waitForUrl text html value attr count box styles isVisible isEnabled
+	scrollIntoView select uploadFile waitForUrl waitForFunction text html value attr count box styles isVisible isEnabled
 	isChecked waitForText evaluate emulate devices clipboardRead clipboardWrite clipboardCopy clipboardPaste
 	cookies setCookies clearCookies storage setStorage clearStorage saveState loadState addInitScript
 	removeInitScript initScripts waitForDownload downloads console errors clearConsole traceStart traceStop
@@ -42,7 +42,7 @@ const ELEMENT_METHODS = methodList(`
 /** Methods allowed on frame handles returned by tab.frame(). */
 const FRAME_METHODS = methodList(`
 	click fill type press text html value attr count isVisible ariaSnapshot evaluate waitFor waitForSelector
-	screenshot
+	waitForFunction screenshot
 `);
 
 const DIRECT_METHODS_DESCRIPTION = [...TAB_VALUE_METHODS, ...TAB_PRESENCE_METHODS].join(", ");
@@ -55,11 +55,12 @@ export type ParsedTabCall =
 
 function normalizeWaitStep(step: TabCallStep): TabCallStep {
 	if (!step.method.startsWith("waitFor")) return step;
-	const options = step.args.at(-1);
+	const optionsIndex = step.method === "waitForFunction" ? 1 : step.args.length - 1;
+	const options = step.args[optionsIndex];
 	if (!isRecord(options) || options.timeout !== Number.POSITIVE_INFINITY) return step;
 	// JSON.stringify turns Infinity into null; zero is the equivalent bounded disable sentinel.
 	const args = step.args.slice();
-	args[args.length - 1] = { ...options, timeout: 0 };
+	args[optionsIndex] = { ...options, timeout: 0 };
 	return { method: step.method, args };
 }
 
@@ -156,7 +157,8 @@ export function tabCallBudgetSeconds(
 	let budget: number | undefined;
 	if (cellTimeoutMs === 0) budget = TOOL_TIMEOUTS.browser.max;
 	else if (cellTimeoutMs !== undefined && cellTimeoutMs > 0) budget = Math.ceil(cellTimeoutMs / 1000);
-	const options = chain?.at(-1)?.args.at(-1);
+	const step = chain?.at(-1);
+	const options = step?.args[step.method === "waitForFunction" ? 1 : step.args.length - 1];
 	const timeout = isRecord(options) ? options.timeout : undefined;
 	if (timeout === 0 || timeout === Number.POSITIVE_INFINITY) {
 		budget = Math.max(budget ?? 0, TOOL_TIMEOUTS.browser.max);

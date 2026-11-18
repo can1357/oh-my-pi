@@ -18,6 +18,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { waitForPagePredicate } from "./queries";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
@@ -66,6 +67,11 @@ export interface BrowserFrameApi {
 	/** Wait for a selector and report whether it appeared. */
 	waitFor(selector: string, options?: SelectorWaitOptions): Promise<boolean>;
 	waitForSelector(selector: string, options?: SelectorWaitOptions): Promise<boolean>;
+	/** Wait until a function or expression evaluated in this frame returns a truthy value, and resolve with it. */
+	waitForFunction(
+		predicate: string | (() => unknown),
+		options?: { timeout?: number; polling?: number },
+	): Promise<unknown>;
 	/** Capture a matching element inside this frame; without a selector, the whole frame. */
 	screenshot(selector?: string): Promise<string>;
 }
@@ -370,6 +376,16 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			)) as BrowserFrameApi["evaluate"],
 		waitFor: waitForSelector,
 		waitForSelector,
+		waitForFunction: (predicate, options) => {
+			const deadline = hooks.waitMs(options?.timeout);
+			return hooks.op("frame.waitForFunction()", deadline, signal =>
+				waitForPagePredicate(frame, "frame.waitForFunction()", predicate, {
+					timeout: deadline,
+					polling: options?.polling,
+					signal,
+				}),
+			);
+		},
 		screenshot: selector =>
 			hooks.op(
 				selector === undefined ? "frame.screenshot()" : call("screenshot", selector),
