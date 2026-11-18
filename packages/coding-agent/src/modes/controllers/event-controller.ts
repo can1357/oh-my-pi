@@ -23,6 +23,7 @@ import {
 } from "../../session/messages";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
+import { formatNoticeAccountLabel } from "../../slash-commands/helpers/active-oauth-account";
 import {
 	groupedReadUsageCallIds,
 	readArgsCollapseIntoGroup,
@@ -3001,9 +3002,9 @@ export class EventController {
 	}
 
 	async #handleAccountSwitched(event: Extract<AgentSessionEvent, { type: "account_switched" }>): Promise<void> {
-		const from = event.from === undefined ? "a removed account" : sanitizeText(event.from);
+		const from = event.from === undefined ? "a removed account" : formatNoticeAccountLabel(event.from);
 		const reason = event.reason ? ` (${event.reason})` : "";
-		this.ctx.showStatus(`${event.provider} account: ${from} -> ${sanitizeText(event.to)}${reason}`);
+		this.ctx.showStatus(`${event.provider} account: ${from} -> ${formatNoticeAccountLabel(event.to)}${reason}`);
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {
