@@ -22,6 +22,7 @@
 - New session-title prompt that gives more reliable titles with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
+- Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, is now recorded in the omp log, so it shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
@@ -701,11 +702,6 @@
 - Fixed MCP OAuth reauthentication errors to expose registration endpoints, status details, and remedies, and fixed auth-broker shutdown so refreshed tokens are saved safely.
 - Fixed Spotlight retry and account handling, including waitlisted accounts, rate limits, outages, and request identification.
 - Fixed cross-platform shell and desktop behavior, including macOS startup and redraw performance, Windows file operations and application lookup, speech output, and desktop opening.
-
-### Added
-
-- Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, now writes an info line `reset spend` to the omp log with the provider, account, credential and credit id, governing window, trigger (`blocked`, `sweep` or `manual`), planner reason and outcome code, so the log shows which process spent an account's reset and why
-- Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, now writes an info line `reset spend` to the omp log with the provider, account, credential and credit id, governing window, trigger (`blocked`, `sweep` or `manual`), planner reason and outcome code, so the log shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [18.22.2] - 2026-11-18
 
