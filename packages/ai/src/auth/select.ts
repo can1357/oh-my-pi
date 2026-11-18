@@ -962,7 +962,20 @@ export class CredentialSelector {
 		// allowance left), and opt-in reclaim (the sibling ranking picks next has
 		// higher priority and is measured at or above its `reclaimAbovePct`). The
 		// tier outranks the rest: a pin confirmed to offer it holds against siblings
-		// that are not, since only it can serve what the request asked for.
+		// that are not, since only it can serve what the request asked for. Routing
+		// and the switch reason both read the rules below, so a reported reason is
+		// the rule that fired.
+		const evictionRules = {
+			reclaim: (pinned: OAuthCandidate, sibling: OAuthCandidate): boolean =>
+				sibling.reclaimReady === true && (sibling.accountPriority ?? 0) > (pinned.accountPriority ?? 0),
+			reserve: (pinned: OAuthCandidate, sibling: OAuthCandidate): boolean =>
+				pinned.inReserve === true && sibling.reserveMeasured === true && sibling.inReserve === false,
+			"allowance-spent": (pinned: OAuthCandidate, sibling: OAuthCandidate): boolean =>
+				pinned.allowanceSpent === true &&
+				sibling.usage !== null &&
+				sibling.allowanceSpent === false &&
+				!blockedNow(sibling.selection),
+		};
 		const automaticPinWouldBeEvicted = (excludePreflightFailures: boolean): boolean => {
 			if (sessionPinIsExplicit || preferredCandidate === undefined) return false;
 			const rankedWinner = candidates.find(
@@ -973,8 +986,8 @@ export class CredentialSelector {
 			);
 			const pinOffersTier = preferredCandidate.serviceTierOffered === true;
 			if (
-				rankedWinner?.reclaimReady === true &&
-				(rankedWinner.accountPriority ?? 0) > (preferredCandidate.accountPriority ?? 0) &&
+				rankedWinner !== undefined &&
+				evictionRules.reclaim(preferredCandidate, rankedWinner) &&
 				!(pinOffersTier && rankedWinner.serviceTierOffered !== true)
 			) {
 				return true;
@@ -987,18 +1000,9 @@ export class CredentialSelector {
 				} else if (!pinOffersTier && !blockedNow(candidate.selection)) {
 					return true;
 				}
-				if (
-					preferredCandidate.inReserve === true &&
-					candidate.reserveMeasured === true &&
-					candidate.inReserve === false
-				) {
-					return true;
-				}
 				return (
-					preferredCandidate.allowanceSpent === true &&
-					candidate.usage !== null &&
-					candidate.allowanceSpent === false &&
-					!blockedNow(candidate.selection)
+					evictionRules.reserve(preferredCandidate, candidate) ||
+					evictionRules["allowance-spent"](preferredCandidate, candidate)
 				);
 			});
 		};
@@ -1235,26 +1239,9 @@ export class CredentialSelector {
 			if (!sessionPreferredIsWarm) return "cold";
 			const servedCandidate = candidateFor(served);
 			if (servedCandidate === undefined) return undefined;
-			if (
-				servedCandidate.reclaimReady === true &&
-				(servedCandidate.accountPriority ?? 0) > (pinned.accountPriority ?? 0)
-			) {
-				return "reclaim";
-			}
-			if (
-				pinned.inReserve === true &&
-				servedCandidate.reserveMeasured === true &&
-				servedCandidate.inReserve === false
-			) {
-				return "reserve";
-			}
-			if (
-				pinned.allowanceSpent === true &&
-				servedCandidate.usage !== null &&
-				servedCandidate.allowanceSpent === false
-			) {
-				return "allowance-spent";
-			}
+			if (evictionRules.reclaim(pinned, servedCandidate)) return "reclaim";
+			if (evictionRules.reserve(pinned, servedCandidate)) return "reserve";
+			if (evictionRules["allowance-spent"](pinned, servedCandidate)) return "allowance-spent";
 			return undefined;
 		};
 
