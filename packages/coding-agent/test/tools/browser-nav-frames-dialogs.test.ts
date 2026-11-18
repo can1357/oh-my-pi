@@ -309,6 +309,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		30_000,
 	);
 
+	test("waits a predicate out across a navigation and checks it on the page that loads", async () => {
+		const tab = await open("predicate-nav", "one");
+		// On the first page the predicate never settles, so the navigation always lands mid-check.
+		const result = await tab.run(`
+			await tab.evaluate("window.hang = true; setTimeout(() => { location.href = '/b'; }, 200); 0");
+			return await tab.waitForFunction("window.hang ? new Promise(() => {}) : document.body?.dataset.path", { timeout: 10_000 });
+		`);
+		expect(result).toBe("/b");
+	}, 30_000);
+
 	test("lists managed tabs with live metadata and persistence", async () => {
 		await host.tab("listed-one").open(url("one"), { persist: true });
 		await open("listed-two", "two");
