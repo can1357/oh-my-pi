@@ -3845,6 +3845,9 @@ export class InputController {
 		// Every live block (and the `!`/`$` runs queued while the agent streams) follows the flag;
 		// blocks already committed to terminal history keep their committed presentation.
 		this.ctx.toolOutputExpanded = expanded;
+		// Rows already retired to terminal scrollback cannot be repainted by a
+		// viewport render: replay the transcript so committed blocks follow the toggle.
+		this.ctx.shell.host?.replayHistory();
 	}
 
 	toggleThinkingBlockVisibility(): void {
