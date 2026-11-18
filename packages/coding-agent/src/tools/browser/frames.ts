@@ -95,7 +95,9 @@ export interface FrameApiHooks {
 	waitMs(timeout?: number): number;
 	/** Run a named, abort-aware operation. */
 	op: FrameOperation;
-	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
+	/** Read after settling preceding actions, without creating an action mark. */
+	read: FrameOperation;
+	/** Run an input action like {@link op}, so the tab's next look or read waits for its effects. */
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
 	/** Show the caller `text` (a fill's warning) at once. */
@@ -254,7 +256,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		read: (element: Element, ...args: string[]) => T,
 		...args: string[]
 	) =>
-		hooks.op(
+		hooks.read(
 			label,
 			hooks.quickOpMs,
 			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
@@ -410,18 +412,18 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 				name,
 			),
 		count: selector =>
-			hooks.op(call("count", selector), hooks.quickOpMs, signal =>
+			hooks.read(call("count", selector), hooks.quickOpMs, signal =>
 				untilAborted(signal, () => frame.$$eval(hooks.normalizeSelector(selector), elements => elements.length)),
 			),
 		isVisible: selector =>
-			hooks.op(call("isVisible", selector), hooks.quickOpMs, async signal => {
+			hooks.read(call("isVisible", selector), hooks.quickOpMs, async signal => {
 				const handle = await first(selector, signal);
 				return handle ? await withHandle(handle, found => untilAborted(signal, () => found.isVisible())) : false;
 			}),
 		ariaSnapshot: (selectorArg, optionsArg) => {
 			const { selector, opts: options } = optionalSelectorArgs(selectorArg, optionsArg);
 			if (selector !== undefined) assertSelectorString(selector);
-			return hooks.op("frame.ariaSnapshot()", hooks.quickOpMs, async signal => {
+			return hooks.read("frame.ariaSnapshot()", hooks.quickOpMs, async signal => {
 				let snapshot: string;
 				if (!selector) snapshot = await untilAborted(signal, () => captureAriaSnapshot(frame, null, options));
 				else {
@@ -438,13 +440,13 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			});
 		},
 		evaluate: ((fn: string | ((...args: unknown[]) => unknown), ...args: unknown[]) =>
-			hooks.op("frame.evaluate()", Number.POSITIVE_INFINITY, signal =>
+			hooks.read("frame.evaluate()", Number.POSITIVE_INFINITY, signal =>
 				untilAborted(signal, () => frame.evaluate(fn as never, ...args)),
 			)) as BrowserFrameApi["evaluate"],
 		waitFor: waitForSelector,
 		waitForSelector,
 		screenshot: selector =>
-			hooks.op(
+			hooks.read(
 				selector === undefined ? "frame.screenshot()" : call("screenshot", selector),
 				hooks.quickOpMs,
 				signal => hooks.captureScreenshot(frame, selector, signal),
