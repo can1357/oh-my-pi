@@ -186,7 +186,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 			await tab.back();
 			await tab.forward(wait);
 			await tab.reload(wait);
-			return [tab.url(), await tab.evaluate(() => document.readyState)];
+			return [await tab.url(), await tab.evaluate(() => document.readyState)];
 		`,
 				10,
 			),
@@ -201,7 +201,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 			try { await tab.goto(${JSON.stringify(url("two"))}, { waitUntil: "networkidle" }); }
 			catch (error) { message = String(error?.message ?? error); }
 			await tab.goto(${JSON.stringify(url("three"))}, { waitUntil: ["load", "domcontentloaded"] });
-			return [message, tab.url()];
+			return [message, await tab.url()];
 		`,
 			20,
 		);
