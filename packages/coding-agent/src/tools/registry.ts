@@ -45,7 +45,7 @@ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
-import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
+import { type AgentDefinition, canSpawnAtDepth, spawnDepthOf } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
@@ -313,6 +313,11 @@ export interface ToolSession {
 	restrictToolNames?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/**
+	 * Spawn depth gating spawn capacity (`task.maxRecursionDepth`). Defaults to `taskDepth`.
+	 * Read only by spawn-capacity checks; feature gates remain keyed on `taskDepth`.
+	 */
+	spawnDepth?: number;
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away
@@ -644,13 +649,13 @@ export interface BuiltinToolPlan {
 	isAllowed(name: string): boolean;
 }
 
-function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
-	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
+function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth" | "spawnDepth">): boolean {
+	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), spawnDepthOf(session));
 }
 
 /** Whether startup can begin the agent scan for the requested built-in task tool. */
 export function isBuiltinTaskPlanned(
-	session: Pick<ToolSession, "settings" | "taskDepth" | "restrictToolNames">,
+	session: Pick<ToolSession, "settings" | "taskDepth" | "spawnDepth" | "restrictToolNames">,
 	toolNames?: readonly string[],
 ): boolean {
 	return (

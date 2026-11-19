@@ -966,6 +966,11 @@ export interface CreateAgentSessionOptions {
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
 	/**
+	 * Depth that gates spawn capacity (`task.maxRecursionDepth`) for this session. Default: `taskDepth`.
+	 * Only spawn gating reads it; every other depth-dependent behaviour keys on `taskDepth`.
+	 */
+	spawnDepth?: number;
+	/**
 	 * Mark the session as a `/tan` fork: an idle wait then steers the fork to
 	 * wait again while its assignment is blocked.
 	 */
@@ -2128,7 +2133,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	customToolPathsPromise?.catch(() => {});
 	if (
 		isBuiltinTaskPlanned(
-			{ settings, taskDepth: options.taskDepth, restrictToolNames: options.restrictToolNames },
+			{
+				settings,
+				taskDepth: options.taskDepth,
+				spawnDepth: options.spawnDepth,
+				restrictToolNames: options.restrictToolNames,
+			},
 			options.toolNames,
 		)
 	) {
@@ -2718,6 +2728,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			spawnDepth: options.spawnDepth ?? options.taskDepth ?? 0,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,

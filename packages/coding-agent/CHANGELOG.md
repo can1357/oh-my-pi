@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a spawn depth for the SDK and task executor (`createAgentSession({ spawnDepth })`, executor `spawnDepth`/`parentSpawnDepth`) that limits subagent nesting separately from task depth, so a long-lived worker started with a reset spawn depth keeps the full `task.maxRecursionDepth` helper budget, also after it is parked and revived
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
