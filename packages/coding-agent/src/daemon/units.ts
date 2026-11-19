@@ -191,7 +191,8 @@ async function fileTextSlice(filePath: string, head: boolean): Promise<string> {
 			.text();
 	} catch (error) {
 		if (isEnoent(error)) return "";
-		throw error;
+		logger.warn("Failed to read unit log file", { filePath, error: errorMessage(error) });
+		return "";
 	}
 }
 
@@ -2039,6 +2040,8 @@ export class UnitTable {
 			if (launch !== runtime.launch) return;
 			const logPath = path.join(unitLogDir(entry.snapshot.id), LOG_FILE);
 			const ownedLog = !entry.snapshot.adopted;
+			const previousOffset = entry.outputOffset;
+			let consumed = false;
 			try {
 				const file = await fsp.open(logPath, ownedLog ? "r+" : "r");
 				try {
@@ -2066,6 +2069,7 @@ export class UnitTable {
 							const { bytesRead } = await file.read(buffer, 0, length, entry.outputOffset);
 							if (launch !== runtime.launch || bytesRead === 0) return;
 							entry.outputOffset += bytesRead;
+							consumed = true;
 							entry.snapshot.outputBytes += bytesRead;
 							const chunk = buffer.subarray(0, bytesRead);
 							const text = decoder.decode(chunk, { stream: entry.outputOffset < size });
@@ -2101,7 +2105,10 @@ export class UnitTable {
 				}
 			} catch (error) {
 				if (launch !== runtime.launch || isEnoent(error)) return;
-				throw error;
+				// Keep the pre-read offset: a failed read of a truncated replacement
+				// must not pin it to 0, or the old log replays from the start when it returns.
+				if (!consumed) entry.outputOffset = previousOffset;
+				logger.warn("Failed to read detached unit log", { id: entry.snapshot.id, error: errorMessage(error) });
 			}
 		});
 		runtime.detachedRead = read.catch(() => undefined);
