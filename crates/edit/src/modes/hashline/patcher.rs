@@ -175,6 +175,7 @@ pub(crate) fn mismatch(
 	// session that *did* issue the same tag — so the rejection can name the
 	// file the tag was actually for and the model doesn't follow a wrong-tree
 	// suggestion.
+	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
 	mismatch_error(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
@@ -184,8 +185,13 @@ pub(crate) fn mismatch(
 		moved_anchors,
 		changed_anchors,
 		removed_anchors,
-		hash_recognized: previous.is_some(),
-		tag_origin_paths: tag_origin_paths(store, canonical, expected),
+		// A tag this path issued but no longer retains gets the stale-tag reply
+		// only when no other read file holds it. Otherwise the tag may have been
+		// pasted from that file, and the other-file reply names it.
+		hash_recognized: previous.is_some()
+			|| (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected)),
+		anchors_relocated: previous.is_some(),
+		tag_origin_paths,
 	})
 }
 
