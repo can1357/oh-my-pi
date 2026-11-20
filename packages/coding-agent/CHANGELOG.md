@@ -6,6 +6,10 @@
 
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
 
+### Changed
+
+- Sessions that fell back after their model refused the content (for example `Refusal (cyber)`) now retry that model after a compaction, unless `retry.fallbackRevertPolicy` is `never` ([#14744](https://github.com/can1357/oh-my-pi/pull/14744) by [@mvid](https://github.com/mvid))
+
 ### Fixed
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
