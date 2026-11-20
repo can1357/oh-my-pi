@@ -1,4 +1,5 @@
 import type { Settings } from "../config/settings";
+import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
@@ -69,8 +70,8 @@ export interface SlashCommandRuntime {
 	report?: (title: string, text: string) => void;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
-	/** Reload plugin state (caches, skills, slash commands, project registries) and re-emit available commands. */
-	reloadPlugins: () => Promise<void>;
+	/** Refresh plugin state. Restart extension instances only for an explicit `/reload-plugins`. */
+	reloadPlugins: (restartExtensions?: boolean) => Promise<ExtensionReloadResult | null | void>;
 	/**
 	 * Keep the host's prompt turn open until the session goes idle. ACP only: its prompt turn owns
 	 * the event subscription, so work a command merely schedules (`/retry`) would otherwise stream

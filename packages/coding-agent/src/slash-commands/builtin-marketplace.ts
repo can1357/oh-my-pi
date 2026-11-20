@@ -5,8 +5,10 @@ import {
 	resolveActiveProjectRegistryPath,
 	resolveOrDefaultProjectRegistryPath,
 } from "../discovery/helpers.js";
+import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { MarketplaceManager } from "../extensibility/plugins/marketplace/manager";
 import type { InteractiveModeContext } from "../modes/types";
+import { setExtensionTerminalTitle } from "../utils/title-generator";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { parseMarketplaceInstallArgs, parsePluginScopeArgs } from "./marketplace-install-parser";
@@ -21,28 +23,33 @@ async function loadPluginManager() {
 	return (await import("../extensibility/plugins")).PluginManager;
 }
 
-/**
- * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
- * caches, rediscover skills, file slash commands, and task agents, reset the
- * capability cache, reconnect MCP servers (rebinding the session's MCP tools),
- * and re-import extension modules. Shared by `/reload-plugins`'s TUI handler
- * and the `handle`-adapter's `reloadPlugins` hook so both honor the command's
- * documented reload scope. Extensions reload last so their tool and command
- * registrations retain the same precedence they have at session start.
- */
-export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
+/** Refresh plugin discovery. Restart extension instances only when explicitly requested. */
+export async function reloadTuiPluginState(
+	ctx: InteractiveModeContext,
+	restartExtensions = false,
+): Promise<ExtensionReloadResult | null> {
 	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
 	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 	const { refreshAgentDiscovery } = await import("../task");
 	await refreshAgentDiscovery(ctx.sessionManager.getCwd(), ctx.session.effectiveExtensionRoots);
 	await ctx.refreshSkillState();
-	await ctx.refreshSlashCommandState();
+	if (!restartExtensions) await ctx.refreshSlashCommandState();
 	resetCapabilities();
 	if (ctx.mcpManager) {
 		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
 		await new MCPCommandController(ctx).reloadServers();
 	}
-	await ctx.session.extensionRunner?.reloadExtensions();
+	const result = restartExtensions
+		? await ctx.session.extensionRunner?.reloadExtensions(() => setExtensionTerminalTitle(""))
+		: null;
+	if (restartExtensions) await ctx.refreshSlashCommandState();
+	return result ?? null;
+}
+
+function extensionReloadFailure(result: ExtensionReloadResult | null | void): string | undefined {
+	if (!result?.errors.length) return;
+	const paths = result.errors.map(({ path }) => path).join(", ");
+	return `Plugin reload completed with errors. Check the log for details: ${paths}`;
 }
 
 const QUICK_START = "/marketplace add anthropics/claude-plugins-official";
@@ -72,7 +79,7 @@ interface MarketplaceIo {
 	tui: boolean;
 	output: (text: string) => Promise<void> | void;
 	/** Reload plugin state after install, uninstall, or upgrade (ACP only). */
-	reload?: () => Promise<void> | undefined;
+	reload?: (() => Promise<unknown>) | undefined;
 }
 
 /** Run one `/marketplace` subcommand; returns false when it was rejected (the reason is already reported). */
@@ -363,19 +370,25 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 	{
 		name: "reload-plugins",
 		icon: "restart",
-		description: "Reload plugin skills, commands, agents, and MCP (restart for extension hooks/tools)",
-		acpDescription: "Reload plugin skills and commands (restart for extension hooks/tools)",
+		description: "Reload plugin skills, commands, agents, MCP servers and extensions",
+		acpDescription: "Reload plugin skills, commands, agents and extensions",
 		handle: async (_command, runtime) => {
-			await runtime.reloadPlugins();
-			await runtime.output(
-				"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
-			);
+			try {
+				const failure = extensionReloadFailure(await runtime.reloadPlugins(true));
+				if (failure) return usage(failure, runtime);
+				await runtime.output("Plugins reloaded.");
+			} catch (error) {
+				return usage(`Plugin reload failed: ${errorMessage(error)}`, runtime);
+			}
 		},
 		handleTui: thenClear(async ctx => {
-			await reloadTuiPluginState(ctx);
-			ctx.showStatus(
-				"Reloaded skills, slash commands, task agents, and MCP servers. Extension hooks and tools are unchanged; restart omp to apply their changes.",
-			);
+			try {
+				const failure = extensionReloadFailure(await reloadTuiPluginState(ctx, true));
+				if (failure) ctx.showError(failure);
+				else ctx.showStatus("Plugins reloaded.");
+			} catch (error) {
+				ctx.showError(`Plugin reload failed: ${errorMessage(error)}`);
+			}
 		}),
 	},
 ];

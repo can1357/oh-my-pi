@@ -203,6 +203,57 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 }
 
+class ExtensionEventBus extends EventBus {
+	readonly #subscriptions = new Set<() => void>();
+	#disposed = false;
+
+	constructor(bus: EventBus) {
+		super();
+		this.emit = bus.emit;
+		this.hasListeners = bus.hasListeners;
+		this.on = (channel, handler) => this.#subscribe(() => bus.on(channel, handler));
+		this.watchListeners = (channel, handler) => this.#subscribe(() => bus.watchListeners(channel, handler));
+		this.clear = () => {
+			for (const unsubscribe of this.#subscriptions) unsubscribe();
+			this.#subscriptions.clear();
+		};
+	}
+
+	dispose = (): void => {
+		this.#disposed = true;
+		this.clear();
+	};
+
+	#subscribe(subscribe: () => () => void): () => void {
+		if (this.#disposed) return () => {};
+		const unsubscribe = subscribe();
+		this.#subscriptions.add(unsubscribe);
+		return () => {
+			if (this.#subscriptions.delete(unsubscribe)) unsubscribe();
+		};
+	}
+}
+
+async function bindFactory(
+	extension: Extension,
+	factory: ExtensionFactory,
+	cwd: string,
+	eventBus: EventBus,
+	binding: { runtime: IExtensionRuntime },
+): Promise<Extension> {
+	const events = new ExtensionEventBus(eventBus);
+	const api = new ConcreteExtensionAPI(extension, binding, cwd, events);
+	try {
+		await runExtensionFactory(factory, api, binding.runtime);
+	} catch (error) {
+		events.dispose();
+		throw error;
+	}
+	extension.disposeEvents = events.dispose;
+	if (!isFilesystemSourcePath(extension.resolvedPath)) extension.factory = factory;
+	return extension;
+}
+
 /**
  * ExtensionAPI implementation for an extension.
  * Registration methods write to the extension object.
@@ -224,9 +275,13 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return getCodingAgentApi();
 	}
 
+	get #runtime(): IExtensionRuntime {
+		return this.binding.runtime;
+	}
+
 	constructor(
 		private readonly extension: Extension,
-		private readonly runtime: IExtensionRuntime,
+		private readonly binding: { runtime: IExtensionRuntime },
 		private readonly cwd: string,
 		public readonly events: EventBus,
 	) {
@@ -292,7 +347,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	getShortcutConflict(shortcut: KeyId): ShortcutConflict | undefined {
-		return this.runtime.getShortcutConflict(shortcut, this.extension.path);
+		return this.#runtime.getShortcutConflict(shortcut, this.extension.path);
 	}
 
 	registerFlag(
@@ -301,7 +356,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	): void {
 		this.extension.flags.set(name, { name, extensionPath: this.extension.path, ...options });
 		if (options.default !== undefined) {
-			this.runtime.flagValues.set(name, options.default);
+			this.#runtime.flagValues.set(name, options.default);
 		}
 	}
 
@@ -404,22 +459,22 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	getFlag(name: string): boolean | string | undefined {
 		if (!this.extension.flags.has(name)) return undefined;
-		return this.runtime.flagValues.get(name);
+		return this.#runtime.flagValues.get(name);
 	}
 
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void {
-		this.runtime.sendMessage(message, options);
+		this.#runtime.sendMessage(message, options);
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
-		return this.runtime.sendUserMessage(content, options);
+		return this.#runtime.sendUserMessage(content, options);
 	}
 
 	appendEntry(customType: string, data?: unknown): void {
-		this.runtime.appendEntry(customType, data);
+		this.#runtime.appendEntry(customType, data);
 	}
 
 	exec(command: string, args: string[], options?: ExecOptions) {
@@ -427,59 +482,59 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	getActiveTools(): string[] {
-		return this.runtime.getActiveTools();
+		return this.#runtime.getActiveTools();
 	}
 
 	getAllTools(): ToolInfo[] {
-		return this.runtime.getAllTools();
+		return this.#runtime.getAllTools();
 	}
 
 	setActiveTools(toolNames: string[]): Promise<void> {
-		return this.runtime.setActiveTools(toolNames);
+		return this.#runtime.setActiveTools(toolNames);
 	}
 
 	getCommands() {
-		return this.runtime.getCommands();
+		return this.#runtime.getCommands();
 	}
 
 	setModel(model: Model): Promise<boolean> {
-		return this.runtime.setModel(model);
+		return this.#runtime.setModel(model);
 	}
 
 	getThinkingLevel(): ThinkingLevel | undefined {
-		return this.runtime.getThinkingLevel();
+		return this.#runtime.getThinkingLevel();
 	}
 
 	setThinkingLevel(level: ThinkingLevel, persist?: boolean): void {
-		this.runtime.setThinkingLevel(level, persist);
+		this.#runtime.setThinkingLevel(level, persist);
 	}
 
 	getServiceTiers(): Readonly<ServiceTierByFamily> {
-		return { ...this.runtime.getServiceTiers() };
+		return { ...this.#runtime.getServiceTiers() };
 	}
 
 	setServiceTier(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
 		if (!isServiceTierFamily(family) || (tier !== undefined && !isServiceTierForFamily(family, tier))) {
 			throw new TypeError(`Invalid service tier "${String(tier)}" for family "${String(family)}"`);
 		}
-		this.runtime.setServiceTier(family, tier);
+		this.#runtime.setServiceTier(family, tier);
 	}
 
 	getSessionName(): string | undefined {
-		return this.runtime.getSessionName();
+		return this.#runtime.getSessionName();
 	}
 
 	setSessionName(name: string): Promise<void> {
-		return this.runtime.setSessionName(name);
+		return this.#runtime.setSessionName(name);
 	}
 
 	registerProvider(name: string, config: ProviderConfig): void {
 		this.extension.registersProviders = true;
-		this.runtime.registerProvider(name, config, this.extension.path);
+		this.#runtime.registerProvider(name, config, this.extension.path);
 	}
 
 	unregisterProvider(name: string): void {
-		this.runtime.unregisterProvider(name, this.extension.path);
+		this.#runtime.unregisterProvider(name, this.extension.path);
 	}
 }
 
@@ -559,7 +614,7 @@ async function bindExtension(
 	imported: PreparedExtension,
 	cwd: string,
 	eventBus: EventBus,
-	runtime: IExtensionRuntime,
+	binding: { runtime: IExtensionRuntime },
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	const factory = imported.factory;
 	if (imported.error !== null || factory === null) {
@@ -567,9 +622,7 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
-
+		await withHostGuard(() => bindFactory(extension, factory, cwd, eventBus, binding));
 		return { extension, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -587,10 +640,7 @@ export async function loadExtensionFromFactory(
 	runtime: IExtensionRuntime,
 	name = "<inline>",
 ): Promise<Extension> {
-	const extension = createExtension(name, name);
-	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-	await runExtensionFactory(factory, api, runtime);
-	return extension;
+	return bindFactory(createExtension(name, name), factory, cwd, eventBus, { runtime });
 }
 
 /**
@@ -615,19 +665,23 @@ export async function loadExtensions(
  * Bind previously imported extension factories. A fresh session runtime is
  * created unless `runtime` is given: deferred startup extensions bind into the
  * live session's runtime so they share its flag values and wired actions.
+ * Reloads can provide `runtimeAfterBinding` to use startup registration and
+ * rollback semantics, then route the bound APIs to the initialized runtime.
  */
 export async function bindPreparedExtensions(
 	preparedExtensions: readonly PreparedExtension[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
+	runtimeAfterBinding?: IExtensionRuntime,
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
+	const binding = { runtime };
 
 	for (const prepared of preparedExtensions) {
-		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, runtime);
+		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, binding);
 
 		if (error) {
 			errors.push({ path: prepared.path, error });
@@ -638,6 +692,7 @@ export async function bindPreparedExtensions(
 			extensions.push(extension);
 		}
 	}
+	if (runtimeAfterBinding) binding.runtime = runtimeAfterBinding;
 
 	return {
 		extensions,

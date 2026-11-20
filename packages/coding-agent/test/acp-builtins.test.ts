@@ -12,6 +12,7 @@ import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -134,7 +135,7 @@ function createRuntime() {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: (async () => {}) as SlashCommandRuntime["reloadPlugins"],
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -304,17 +305,11 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reports that /reload-plugins leaves extension hooks and tools for a restart", async () => {
-		const { output, runtime } = createRuntime();
-		let reloads = 0;
-		runtime.reloadPlugins = async () => {
-			reloads++;
-		};
+	it("requests an extension restart for an explicit /reload-plugins", async () => {
+		const { runtime } = createRuntime();
+		const reload = spyOn(runtime, "reloadPlugins");
 		expect(await run("/reload-plugins", runtime)).toEqual(CONSUMED);
-		expect(reloads).toBe(1);
-		expect(output).toEqual([
-			"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
-		]);
+		expect(reload.mock.calls).toEqual([[true]]);
 	});
 
 	it("toggles extended context with explicit controls and reports state", async () => {

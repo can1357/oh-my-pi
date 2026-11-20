@@ -2219,13 +2219,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
-	const reloadPluginState = async () => {
+	const reloadPluginState = async (restartExtensions = false) => {
 		const cwd = session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
 		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+		const result = restartExtensions ? await session.extensionRunner?.reloadExtensions() : null;
 		await session.refreshSkillsAndCommands();
-		await session.extensionRunner?.reloadExtensions();
 		await emitAvailableCommandsUpdate();
+		return result;
 	};
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });

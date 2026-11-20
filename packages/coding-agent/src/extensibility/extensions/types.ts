@@ -2867,6 +2867,9 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
+	/** Inline factories can be rebound without importing a source file. */
+	factory?: ExtensionFactory;
+	disposeEvents?: () => void;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
