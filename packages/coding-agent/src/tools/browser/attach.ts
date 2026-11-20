@@ -371,9 +371,10 @@ function normalizeCandidateArgs(args: string[]): string[] {
  * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
  * still name the profile in its argv, so a stale lock whose pid was recycled is ignored.
  */
-async function findProfileLockOwner(
-	normalizedUserDataDir: string,
+export async function findProfileLockOwner(
+	userDataDir: string,
 ): Promise<{ owner: Process; executable: string } | null> {
+	const normalizedUserDataDir = normalizeUserDataDir(userDataDir);
 	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
 	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
 	if (!match || match[1] !== os.hostname()) return null;
