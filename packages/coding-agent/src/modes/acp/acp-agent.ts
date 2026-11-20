@@ -1514,7 +1514,7 @@ export class AcpAgent implements Agent {
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
-			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
+			reloadPlugins: restartExtensions => this.#reloadPluginState(record, promptTurn, restartExtensions),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -3188,21 +3188,18 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	/**
-	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload-plugins` flow: invalidates the plugin-roots cache,
-	 * refreshes task agents, resets the capability cache, refreshes slash commands
-	 * and extension modules, then re-advertises commands so the client sees newly
-	 * installed/disabled plugins.
-	 */
-	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
+	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState, restartExtensions = false) {
 		const cwd = record.session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
 		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
+		const result =
+			restartExtensions && record.extensionsConfigured
+				? await record.session.extensionRunner?.reloadExtensions()
+				: null;
 		await record.session.refreshSkillsAndCommands();
-		await record.session.extensionRunner?.reloadExtensions();
 		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
+		return result;
 	}
 
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {

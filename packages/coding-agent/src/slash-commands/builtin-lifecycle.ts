@@ -467,7 +467,11 @@ async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRu
 	const main = session.agentKind !== "sub";
 	let changed = false;
 	if (!keepCache) {
-		changed = main ? await session.foldHead(() => runtime.reloadPlugins()) : await session.reloadContext(false);
+		changed = main
+			? await session.foldHead(async () => {
+					await runtime.reloadPlugins();
+				})
+			: await session.reloadContext(false);
 	} else if (main) {
 		await runtime.reloadPlugins();
 	} else {
@@ -481,7 +485,7 @@ async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRu
 			: changed
 				? "Applied the held context changes. The next request rewrites the cached prompt (one cache break)."
 				: "Nothing to apply; the model already has the current context.",
-		"Extension hooks and tools are unchanged; restart omp to apply their changes.",
+		"Extension hooks and tools are unchanged; run /reload-plugins to restart extensions.",
 	];
 	if (tree) {
 		const result = await session.reloadSubagents(keepCache);

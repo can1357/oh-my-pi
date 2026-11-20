@@ -1,236 +1,229 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { AuthStorage } from "../src/session/auth-storage";
-import { ModelRegistry } from "../src/config/model-registry";
-import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { Settings } from "../src/config/settings";
-import { loadExtensions } from "../src/extensibility/extensions/loader";
-import { ExtensionRunner } from "../src/extensibility/extensions/runner";
-import { SessionManager } from "../src/session/session-manager";
-import { EventBus } from "../src/utils/event-bus";
-import { setAgentDir } from "@oh-my-pi/pi-utils";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-
-/**
- * `/reload-plugins` re-imports extension modules (issue: extension edits
- * previously required a full session restart, because nothing re-entered the
- * load path even though the import specifier already cache-busts).
- *
- * These tests exercise the property that actually matters to someone editing an
- * extension: after a reload, the NEW source is what runs.
- */
-
-const tempDirs: string[] = [];
-
-function extensionDir(): string {
-	const dir = mkdtempSync(path.join(tmpdir(), "omp-ext-reload-"));
-	tempDirs.push(dir);
-	return dir;
-}
+import { afterEach, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 afterEach(() => {
-	authStorage?.close();
-	authStorage = undefined;
-	restoreSettingsTestState(settingsState);
-	while (tempDirs.length > 0) {
-		const dir = tempDirs.pop();
-		if (dir) rmSync(dir, { recursive: true, force: true });
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
+
+async function createTestSession(cwd: string, options: CreateAgentSessionOptions = {}) {
+	const authStorage = createInMemoryAuthStorage();
+	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+	const settings = Settings.isolated({ "startup.quiet": true, "marketplace.autoUpdate": "off" });
+	const sessionManager = SessionManager.inMemory(cwd);
+	const eventBus = new EventBus();
+	let session: AgentSession | undefined;
+	try {
+		({ session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir: cwd,
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			toolNames: ["read"],
+			rules: [],
+			eventBus,
+			...options,
+		}));
+		const runner = session.extensionRunner!;
+		runner.setFlagValue("hot-reload-flag", "cli");
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: (_action, error) => errors.push(error),
+			reportRuntimeError: error => errors.push(error),
+		});
+		const live = session;
+		return {
+			session: live,
+			runner,
+			modelRegistry,
+			sessionManager,
+			settings,
+			eventBus,
+			errors,
+			async [Symbol.asyncDispose]() {
+				try {
+					await live.dispose();
+				} finally {
+					authStorage.close();
+				}
+			},
+		};
+	} catch (error) {
+		await session?.dispose();
+		authStorage.close();
+		throw error;
 	}
-});
+}
 
-/** An extension that records the marker it was compiled with on session_start. */
-function extensionSource(marker: string): string {
-	return `export default function ext(pi) {
+function extensionSource(version: string): string {
+	return `export default pi => {
+	pi.registerFlag("hot-reload-flag", { type: "string", default: "default" });
+	pi.registerProvider("hot-reload-test", {
+		baseUrl: "https://example.invalid/${version}", api: "openai-completions", apiKey: "test",
+		models: [{ id: "probe", name: "Probe", reasoning: false, input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16384, maxTokens: 4096 }],
+	});
+	const register = name => pi.registerTool({
+		name, label: "${version}", description: "Extension tool",
+		parameters: pi.typebox.Type.Object({}), execute: async () => ({ content: [] }),
+	});
+	register("extension_${version}");
 	pi.on("session_start", async () => {
-		globalThis.__ompReloadMarkers ??= [];
-		globalThis.__ompReloadMarkers.push(${JSON.stringify(marker)});
+		register("late_tool");
+		await pi.setSessionName("${version}:" + pi.getFlag("hot-reload-flag"));
 	});
-}
-`;
-}
-
-function toolExtensionSource(marker: string): string {
-	return `export default function ext(pi) {
-	const { Type } = pi.typebox;
-	pi.registerTool({
-		name: "reload_probe",
-		label: ${JSON.stringify(marker)} + "-initial",
-		description: "Reload probe",
-		parameters: Type.Object({}),
-		async execute() { return { content: [{ type: "text", text: ${JSON.stringify(marker)} }], details: {} }; },
-	});
-	pi.on("session_start", () => {
-		pi.registerTool({
-			name: "reload_probe_late",
-			label: ${JSON.stringify(marker)} + "-late",
-			description: "Late reload probe",
-			parameters: Type.Object({}),
-			async execute() { return { content: [{ type: "text", text: ${JSON.stringify(marker)} }], details: {} }; },
-		});
-	});
-}
-`;
+	pi.events.on("reload-probe", () => pi.appendEntry("reload-probe", "${version}"));
+};`;
 }
 
-function markers(): string[] {
-	return (globalThis as { __ompReloadMarkers?: string[] }).__ompReloadMarkers ?? [];
-}
-
-function resetMarkers(): void {
-	(globalThis as { __ompReloadMarkers?: string[] }).__ompReloadMarkers = [];
-}
-
-let modelRegistry: ModelRegistry;
-let authStorage: AuthStorage | undefined;
-let settingsState: SettingsTestState;
-
-beforeEach(async () => {
-	settingsState = beginSettingsTest();
-	const home = extensionDir();
-	setAgentDir(home);
-	await Settings.init({ inMemory: true, cwd: home });
-	cfgStartupQuiet.set(Settings.instance, true);
-	authStorage = await AuthStorage.create(path.join(home, "testauth.db"));
-	modelRegistry = new ModelRegistry(authStorage, path.join(home, "models.yml"));
-});
-
-async function makeRunner(file: string) {
-	const cwd = path.dirname(file);
-	const events = new EventBus();
-	const loaded = await loadExtensions([file], cwd, events);
-	expect(loaded.errors).toEqual([]);
-	const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, SessionManager.inMemory(), modelRegistry);
-	runner.setExtensionReloader(() => loadExtensions([file], cwd, events));
-	return runner;
-}
-
-describe("extension hot reload", () => {
-	test("reload runs the edited source, not the originally imported module", async () => {
-		resetMarkers();
-		const dir = extensionDir();
-		const file = path.join(dir, "marker-extension.ts");
-
-		writeFileSync(file, extensionSource("v1"));
-		const runner = await makeRunner(file);
-		await runner.emit({ type: "session_start" });
-		expect(markers()).toEqual(["v1"]);
-
-		// Edit the file the way a user would, then reload.
-		writeFileSync(file, extensionSource("v2"));
-		const result = await runner.reloadExtensions();
-
-		expect(result).not.toBeNull();
-		expect(result?.errors).toEqual([]);
-		expect(result?.loaded).toBe(1);
-		// The reload emits session_start itself; without that the new module is
-		// loaded but inert, which is indistinguishable from reload not working.
-		expect(markers()).toEqual(["v1", "v2"]);
+test("reload rebinds live actions, flags and providers and replaces tools and subscriptions", async () => {
+	await using dir = await TempDir.create("@omp-hot-reload-");
+	const cwd = dir.join("project");
+	vi.spyOn(os, "homedir").mockReturnValue(dir.path());
+	const file = path.join(cwd, ".omp", "extensions", "probe.ts");
+	await Bun.write(file, extensionSource("v1"));
+	await Bun.write(
+		path.join(cwd, ".omp", "tools", "probe.ts"),
+		`export default api => ({
+			name: "custom_probe", description: "File custom tool", parameters: api.typebox.Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "custom" }] }),
+		});`,
+	);
+	let inlineStarts = 0;
+	await using testSession = await createTestSession(cwd, {
+		disableExtensionDiscovery: false,
+		extensions: [pi => pi.on("session_start", () => void inlineStarts++)],
 	});
+	const { session, runner, modelRegistry, sessionManager, eventBus, errors } = testSession;
+	expect(session.getAllToolNames()).toContain("extension_v1");
+	expect(sessionManager.getSessionName()).toBe("v1:cli");
+	expect(modelRegistry.find("hot-reload-test", "probe")?.baseUrl).toBe("https://example.invalid/v1");
 
-	test("teardown for a reload is distinguishable from a real shutdown", async () => {
-		resetMarkers();
-		const dir = extensionDir();
-		const file = path.join(dir, "shutdown-reason-extension.ts");
+	await Bun.write(file, extensionSource("v2"));
+	const reloads = await Promise.all([runner.reloadExtensions(), runner.reloadExtensions()]);
+	for (const result of reloads) expect(result?.errors).toEqual([]);
+	expect(sessionManager.getSessionName()).toBe("v2:cli");
+	expect(modelRegistry.find("hot-reload-test", "probe")?.baseUrl).toBe("https://example.invalid/v2");
+	expect(session.getAllToolNames()).not.toContain("extension_v1");
+	expect(session.getEnabledToolNames()).not.toContain("extension_v1");
+	expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["extension_v2", "late_tool", "custom_probe"]));
+	expect(session.getToolByName("late_tool")?.label).toBe("v2");
+	expect((await session.getToolByName("custom_probe")?.execute("probe", {}))?.content).toEqual([
+		{ type: "text", text: "custom" },
+	]);
+	expect(inlineStarts).toBe(2);
+	expect(runner.getRegisteredCommands().map(command => command.name)).toContain("autoresearch");
+	eventBus.emit("reload-probe", null);
+	expect(
+		sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "reload-probe"),
+	).toEqual([expect.objectContaining({ data: "v2" })]);
+	expect(errors).toEqual([]);
+}, 30_000);
 
-		// Extensions that announce a session ending to something outside the
-		// process (a bridge posting to a chat room, a transcript flush) must be
-		// able to tell a reload apart, or they report an ending that did not
-		// happen seconds before announcing a start.
-		writeFileSync(
-			file,
-			`export default function ext(pi) {
-	pi.on("session_start", async () => {
-		globalThis.__ompReloadMarkers ??= [];
-		globalThis.__ompReloadMarkers.push("start");
+test("reload rebinds prepared inline sources without importing their synthetic paths", async () => {
+	await using dir = await TempDir.create("@omp-inline-reload-");
+	const sourceId = "<inline-0>";
+	const starts: string[] = [];
+	await using testSession = await createTestSession(dir.path(), {
+		preloadedPreparedExtensions: [
+			{
+				path: sourceId,
+				resolvedPath: sourceId,
+				factory: pi => pi.on("session_start", () => void starts.push(sourceId)),
+				error: null,
+			},
+		],
 	});
-	pi.on("session_shutdown", async (event) => {
-		globalThis.__ompReloadMarkers.push("shutdown:" + String(event?.reason ?? "unset"));
+	expect((await testSession.runner.reloadExtensions())?.errors).toEqual([]);
+	expect(starts).toEqual([sourceId, sourceId]);
+}, 30_000);
+
+test("reload finds new sources in the current cwd and drops the old cwd's extensions", async () => {
+	await using dir = await TempDir.create("@omp-cwd-reload-");
+	vi.spyOn(os, "homedir").mockReturnValue(dir.path());
+	const cwd = dir.join("before");
+	const nextCwd = dir.join("after");
+	await Bun.write(path.join(cwd, ".omp", "extensions", "before.ts"), extensionSource("before"));
+	await fs.mkdir(nextCwd);
+	await using testSession = await createTestSession(cwd, { disableExtensionDiscovery: false });
+	const { session, sessionManager, runner } = testSession;
+	expect(session.getAllToolNames()).toContain("extension_before");
+	await sessionManager.moveTo(nextCwd);
+	await session.refreshProjectScope();
+	await Bun.write(path.join(nextCwd, ".omp", "extensions", "after.ts"), extensionSource("after"));
+	expect((await runner.reloadExtensions())?.errors).toEqual([]);
+	expect(session.getAllToolNames()).not.toContain("extension_before");
+	expect(session.getAllToolNames()).toContain("extension_after");
+	expect(sessionManager.getSessionName()).toBe("after:cli");
+}, 30_000);
+
+test("the slash command reports a broken import and withdraws its old tool", async () => {
+	await using dir = await TempDir.create("@omp-broken-reload-");
+	const file = dir.join("broken-edit.ts");
+	await Bun.write(file, extensionSource("good"));
+	await using testSession = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
+	const { session, runner, sessionManager, settings } = testSession;
+	expect(session.getAllToolNames()).toContain("extension_good");
+	await Bun.write(file, "export default function (");
+	const output: string[] = [];
+	const result = await executeAcpBuiltinSlashCommand("/reload-plugins", {
+		session,
+		sessionManager,
+		settings,
+		cwd: dir.path(),
+		output: text => void output.push(text),
+		refreshCommands: () => {},
+		reloadPlugins: async restart => (restart ? runner.reloadExtensions() : null),
 	});
-}
-`,
-		);
-		const runner = await makeRunner(file);
-		await runner.emit({ type: "session_start" });
-		await runner.reloadExtensions();
+	expect(result).toMatchObject({ consumed: true, failed: true });
+	expect(output.join("\n")).toContain("broken-edit.ts");
+	expect(session.getToolByName("extension_good")).toBeUndefined();
+	await Bun.write(file, extensionSource("recovered"));
+	expect((await runner.reloadExtensions())?.errors).toEqual([]);
+	expect(session.getAllToolNames()).toContain("extension_recovered");
+}, 30_000);
 
-		expect(markers()).toEqual(["start", "shutdown:reload", "start"]);
-
-		// A real shutdown still reports as one, so existing handlers that do not
-		// check `reason` keep working.
-		await runner.emit({ type: "session_shutdown" });
-		expect(markers()).toEqual(["start", "shutdown:reload", "start", "shutdown:unset"]);
+test("reload clears old timers and distinguishes reload from real shutdown", async () => {
+	await using dir = await TempDir.create("@omp-timer-reload-");
+	const ticks = vi.fn();
+	const lifecycle: string[] = [];
+	await using testSession = await createTestSession(dir.path(), {
+		extensions: [
+			pi => {
+				pi.on("session_shutdown", event => void lifecycle.push(event.reason ?? "unset"));
+				pi.on("session_start", (_event, ctx) => {
+					if (vi.isFakeTimers()) ctx.setInterval(ticks, 1000);
+				});
+			},
+		],
 	});
-
-	test("a broken edit reports an error and leaves the session running", async () => {
-		resetMarkers();
-		const dir = extensionDir();
-		const file = path.join(dir, "broken-extension.ts");
-
-		writeFileSync(file, extensionSource("good"));
-		const runner = await makeRunner(file);
-		await runner.emit({ type: "session_start" });
-		expect(markers()).toEqual(["good"]);
-
-		// A syntax error mid-edit must not throw out of the reload: the user is
-		// typing, and the session has to survive to be told about it.
-		writeFileSync(file, "export default function ext(pi) { this is not valid typescript");
-		const result = await runner.reloadExtensions();
-
-		expect(result?.errors.length).toBe(1);
-		expect(result?.loaded).toBe(0);
-		expect(markers()).toEqual(["good"]);
-	});
-
-	test("reload refreshes initial and lifecycle-registered tools", async () => {
-		const dir = extensionDir();
-		const file = path.join(dir, "tool-extension.ts");
-		writeFileSync(file, toolExtensionSource("v1"));
-		const runner = await makeRunner(file);
-		const labels: string[] = [];
-		const unsubscribe = runner.onToolRegistered(tool => {
-			labels.push(tool.definition.label);
-		});
-
-		writeFileSync(file, toolExtensionSource("v2"));
-		await runner.reloadExtensions();
-
-		expect(labels).toEqual(["v2-initial", "v2-late"]);
-		unsubscribe();
-	});
-
-	test("reload stops old interval callbacks while the replacement keeps ticking", async () => {
-		resetMarkers();
-		const file = path.join(extensionDir(), "timer-extension.ts");
-		writeFileSync(
-			file,
-			`export default pi => {
-	pi.on("session_start", (_event, ctx) => {
-		ctx.setInterval(() => globalThis.__ompReloadMarkers.push("v1"), 1000);
-	});
-};`,
-		);
-		const runner = await makeRunner(file);
-		vi.useFakeTimers();
-		try {
-			await runner.emit({ type: "session_start" });
-			vi.advanceTimersByTime(1000);
-			expect(markers()).toEqual(["v1"]);
-			writeFileSync(
-				file,
-				`export default pi => {
-	pi.on("session_start", (_event, ctx) => {
-		ctx.setInterval(() => globalThis.__ompReloadMarkers.push("v2"), 1000);
-	});
-};`,
-			);
-			await runner.reloadExtensions();
-			vi.advanceTimersByTime(1000);
-			expect(markers()).toEqual(["v1", "v2"]);
-		} finally {
-			runner.clearManagedTimers();
-			vi.useRealTimers();
-		}
-	});
-});
+	const { runner } = testSession;
+	vi.useFakeTimers();
+	await runner.emit({ type: "session_start" });
+	vi.advanceTimersByTime(1000);
+	expect(ticks).toHaveBeenCalledTimes(1);
+	await runner.reloadExtensions();
+	vi.advanceTimersByTime(1000);
+	expect(ticks).toHaveBeenCalledTimes(2);
+	vi.useRealTimers();
+	await testSession.session.dispose();
+	expect(lifecycle).toEqual(["reload", "shutdown"]);
+}, 30_000);
