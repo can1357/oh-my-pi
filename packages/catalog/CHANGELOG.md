@@ -97,6 +97,7 @@
 
 - Devin's Gemini 4 Carbon and Hydrogen now get 1568px snapcompact frames instead of Gemini's 2048px, which they read back more exactly ([#21623](https://github.com/can1357/oh-my-pi/pull/21623) by [@will-bogusz](https://github.com/will-bogusz))
 
+- Gemini models on Devin's own host now carry up to 80 images per request (`official-image-count-budget`) instead of Devin's 60; Claude stays at 20 and a custom Devin base URL at 40
 ### Fixed
 
 - Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot ([#21816](https://github.com/can1357/oh-my-pi/pull/21816) by [@yyydddkkk](https://github.com/yyydddkkk))

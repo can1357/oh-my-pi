@@ -222,6 +222,13 @@ provider "devin" {
 		image-count-budget 20
 		official-image-count-budget 20
 	}
+	// Devin's own host took 80 snapcompact frames of Gemini 4 Hydrogen and Neon
+	// (snapcompact's own frame ceiling) and 72 of Carbon in one request. The
+	// inline image byte budget still bounds the bytes; a custom baseUrl keeps the
+	// provider's 40.
+	class "gemini" {
+		official-image-count-budget 80
+	}
 	class "openai" {
 		family "gpt" {
 			revision ">=5.6 <7" {
