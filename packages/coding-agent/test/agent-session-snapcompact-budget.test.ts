@@ -6,6 +6,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { DEVIN_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/wire/devin";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -163,6 +164,25 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
 
 		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
+	});
+
+	it("caps maxFrames at Devin's 80 Gemini images on its own host", async () => {
+		session.agent.setModel(
+			buildModel({
+				id: "gemini-4-carbon",
+				name: "Gemini 4 Carbon",
+				api: "devin-agent",
+				provider: "devin",
+				baseUrl: DEVIN_DEFAULT_BASE_URL,
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_048_576,
+				maxTokens: 64_000,
+			}),
+		);
+
+		expect(await compactMaxFrames()).toBe(80);
 	});
 
 	it.each([

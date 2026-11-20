@@ -279,9 +279,10 @@ describe("provider context image budgets", () => {
 		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
 		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
 		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 5],
-		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
+		["Gemini on Devin", DEVIN_GEMINI_MODEL, 80],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
+		["GPT on Devin", devinModel("gpt-5-5"), 60],
 	] as const)(
 		"keeps the newest images within the count %s allows, dropping in quarter-cap steps",
 		(_label, model, budget) => {
