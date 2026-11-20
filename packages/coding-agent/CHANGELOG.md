@@ -464,6 +464,9 @@
 - Click a pasted-text label in a sent Tern message to open the full text in the editor.
 - Enable `wait.watchdog: true` to interrupt long waits when a background job or subagent goes quiet, no update reaches you, or completed results are waiting to be processed.
 - Extensions can use `ctx.ui.searchSelect` to fetch options as users type and page through results. The `searchSelect` helper falls back to dialogs on RPC and ACP.
+- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- Added `tui.tmuxWindowName` (default off) to name the tmux window after the active session without its title card. Omp restores the original name and `automatic-rename` setting on exit ([#7850](https://github.com/can1357/oh-my-pi/pull/7850) by [@mvid](https://github.com/mvid)).
+- Added `tui.tmuxWindowNameColor` to tint the session's tmux status entry with its accent color, restoring the window's prior styles on exit ([#7850](https://github.com/can1357/oh-my-pi/pull/7850) by [@mvid](https://github.com/mvid)).
 
 ### Changed
 
