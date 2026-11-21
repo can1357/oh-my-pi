@@ -1466,6 +1466,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCommands?: readonly ToolCommandDispatch[];
 			/** What the run did through the embedded shell's filesystem. */
 			access?: BashRunAccess;
+			/**
+			 * A program (eval `tool.bash`, the shell tool-command bridge), not the model, reads the result. Skips the
+			 * seen-lines step: crediting rows the model never saw would mark unseen lines as seen, and the tag footer
+			 * would corrupt output the script parses.
+			 */
+			programmatic?: boolean;
 		},
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const exitCode = result.exitCode;
@@ -1582,6 +1588,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!shaped?.whole) resultBuilder.truncationFromSummary(result, { direction: "tail" });
 		if (failedExit) resultBuilder.error();
 		const built = resultBuilder.done();
+		if (options.programmatic) return built;
 
 		// Rows the result shows with their line numbers count as displayed for the edit guard, but only when the
 		// result reaches the model uncut: a later spill or follow-up preview would drop credited rows. The tag
@@ -1937,6 +1944,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						toolCallId: options.toolCallId,
 						toolCommands: toolCommandRecorder.list(),
 						access,
+						programmatic: options.context?.programmatic === true,
 					});
 					const finalResult = (toolSecrets?.transformResult(rawResult, "bash") ?? rawResult) as typeof rawResult;
 					const finalText = this.#extractTextResult(finalResult);
@@ -2576,6 +2584,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						wallTimeMs: performance.now() - bridgeWallTimeStart,
 						toolCallId,
 						sanitizeOutput,
+						programmatic: ctx?.programmatic === true,
 					});
 				}
 
@@ -2665,6 +2674,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							wallTimeMs: performance.now() - bridgeWallTimeStart,
 							toolCallId,
 							sanitizeOutput,
+							programmatic: ctx?.programmatic === true,
 						});
 					}
 
@@ -2744,6 +2754,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					wallTimeMs: performance.now() - bridgeWallTimeStart,
 					toolCallId,
 					sanitizeOutput,
+					programmatic: ctx?.programmatic === true,
 				});
 			} finally {
 				clearTimeout(timeoutTimer);
@@ -2885,6 +2896,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCallId,
 			sanitizeOutput,
 			access,
+			programmatic: ctx?.programmatic === true,
 		});
 	}
 }
