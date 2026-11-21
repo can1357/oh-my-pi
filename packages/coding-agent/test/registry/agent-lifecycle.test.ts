@@ -319,25 +319,32 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("tombstoning a parked agent during revive prevents the stale session from attaching", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-revive-killed-");
+		const id = "Revive-Killed";
+		const sessionFile = path.join(tempDir.path(), `${id}.jsonl`);
 		const gate = Promise.withResolvers<void>();
 		const revived = makeSessionStub();
-		const ref = sub("Revive-Killed");
+		const ref = sub(id, { sessionFile });
 		const revive = async () => {
 			await gate.promise;
 			return revived.session;
 		};
-		lifecycle.adopt("Revive-Killed", { idleTtlMs: 0, revive }, ref);
+		lifecycle.adopt(id, { idleTtlMs: 0, revive }, ref);
 
-		const revival = lifecycle.ensureLive("Revive-Killed");
-		expect(await lifecycle.release("Revive-Killed", ref, { tombstone: true })).toBe(true);
-		expect(registry.get("Revive-Killed")).toMatchObject({ status: "aborted", session: null });
-
-		gate.resolve();
+		const revival = lifecycle.ensureLive(id);
+		const revivalSettled = Promise.allSettled([revival]);
+		try {
+			expect(await lifecycle.release(id, ref, { tombstone: true })).toBe(true);
+			expect(registry.get(id)).toMatchObject({ status: "aborted", session: null });
+			expect(await Bun.file(`${sessionFile}.tombstone`).exists()).toBe(true);
+		} finally {
+			gate.resolve();
+			await revivalSettled;
+		}
 		await expect(revival).rejects.toThrow(/became terminal/);
 		expect(revived.disposeCalls()).toBe(1);
-		expect(registry.get("Revive-Killed")).toMatchObject({ status: "aborted", session: null });
+		expect(registry.get(id)).toMatchObject({ status: "aborted", session: null });
 	});
-
 	it("explains why ensureLive cannot revive: unknown id, no reviver, or a declining factory", async () => {
 		await expect(lifecycle.ensureLive("9-Ghost")).rejects.toThrow(/history:\/\/9-Ghost/);
 
