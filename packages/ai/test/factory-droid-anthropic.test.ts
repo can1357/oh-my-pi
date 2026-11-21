@@ -439,11 +439,22 @@ describe("Factory Droid native thinking-history boundary", () => {
 	});
 
 	it("builds a fresh request when the redemption expires while the request is prepared", async () => {
-		// The first expiry read (at entry) is live; any later read sees it expired, as when preparation outlasts the token.
-		let expiryReads = 0;
+		let expiresAt = Date.now() + 60_000;
 		const late = redemption("fct_late", { messages: [{ role: "user", content: "saved" }] });
+		// The credit is live at entry but has expired once preparation reads the frozen body.
+		Object.defineProperty(late, "params", {
+			get: () => {
+				expiresAt = 0;
+				return {
+					model: "claude-sonnet-5-5",
+					messages: [{ role: "user", content: "saved" }],
+					max_tokens: 1024,
+					stream: true,
+				};
+			},
+		});
 		Object.defineProperty(late, "expiresAt", {
-			get: () => (expiryReads++ === 0 ? Date.now() + 60_000 : Date.now() - 1),
+			get: () => expiresAt,
 		});
 		const { captured } = await factoryTurn(
 			factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]),
