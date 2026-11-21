@@ -957,6 +957,7 @@ mod foreground {
 	use crate::desktop::{
 		types::DesktopFocusReturn,
 		win32::{
+			activity,
 			delivery::{TextUnit, text_units},
 			window,
 		},
@@ -995,6 +996,10 @@ mod foreground {
 			control::check()?;
 			let target = background::hwnd(id)?;
 			background::ensure_integrity(id, target)?;
+			// Finding an element's window can take a while after the lease's
+			// admission check: the session must still be quiet as it comes
+			// forward.
+			activity::activating()?;
 			// SAFETY: GetForegroundWindow has no preconditions.
 			let previous = unsafe { GetForegroundWindow() };
 			if previous.is_null() {
@@ -1159,10 +1164,12 @@ mod foreground {
 		if events.is_empty() {
 			return Ok(());
 		}
+		let sending = activity::sending();
 		// SAFETY: `events` is an initialized INPUT slice copied synchronously by
 		// Win32.
 		let sent =
 			unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		if sent as usize == events.len() {
 			Ok(())
 		} else {
@@ -1173,8 +1180,11 @@ mod foreground {
 			let cleanup = control::cleanup(|| {
 				let mut cleanup = Ok(());
 				for release in releases.iter().rev() {
+					let sending = activity::sending();
 					// SAFETY: release is one initialized INPUT copied synchronously.
-					if unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } != 1 {
+					let released = unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } == 1;
+					sending.sent(released);
+					if !released {
 						cleanup =
 							Err(DesktopError::input_failed("SendInput could not release inserted input"));
 					}
@@ -1688,9 +1698,11 @@ mod foreground {
 		let marker = [key_event(DRAIN_KEY, false, layout), key_event(DRAIN_KEY, true, layout)];
 		// The text is out, so the marker goes even after a cancel that came
 		// since; the wait below ends on it.
+		let sending = activity::sending();
 		// SAFETY: `marker` is an initialized INPUT slice copied synchronously.
 		let sent =
 			unsafe { SendInput(marker.len() as u32, marker.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		let deadline = Instant::now() + DRAIN_TIMEOUT;
 		let unread = if sent as usize == marker.len() {
 			loop {
