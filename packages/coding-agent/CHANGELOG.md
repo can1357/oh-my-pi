@@ -17,6 +17,7 @@
 ### Fixed
 
 - The browser relay's "Another debugger is already attached" error now names the actual cause, another omp session holding the tab through an outdated omp extension, instead of blaming other extensions.
+- Fixed hashline edits on lines shown by numbered bash output (`grep -n`, `rg -n`, `nl -ba`, `cat -n`) being rejected as never displayed; such output now also lists the file's edit tag ([#20054](https://github.com/can1357/oh-my-pi/pull/20054) by [@apoc](https://github.com/apoc))
 - Web reads now accept compressed responses on the first request instead of fetching binary-looking pages twice.
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
