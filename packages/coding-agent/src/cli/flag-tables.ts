@@ -88,9 +88,13 @@ const setResume: OptionalSetter = (result, value) => {
 	result.resume = value !== undefined ? value : true;
 };
 
-/** `--restore` selects its session exactly as `--resume` does, then goes on with it. */
+/**
+ * `--restore` selects its session exactly as `--resume` does, then goes on with it. A bare
+ * `--restore` keeps a session `--session` or `--resume` already named, so `--session <id> --restore`
+ * restores that session, as `--restore --session <id>` does, instead of opening the picker.
+ */
 const setRestore: OptionalSetter = (result, value) => {
-	setResume(result, value);
+	if (value !== undefined || typeof result.resume !== "string") setResume(result, value);
 	result.restore = true;
 };
 
@@ -357,6 +361,9 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
 	"--from-codex",
 	"--no-session",
 	"--no-tools",
+	"--no-judge",
+	"--no-spotlight",
+	"--offline",
 	"--no-lsp",
 	"--no-pty",
 	"--hide-thinking",
@@ -407,11 +414,14 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
 	// `--flag=value` carries its own value inline.
 	if (flag.startsWith("--") && flag.includes("=")) return false;
 	if (next === undefined) return false;
+	// Extension-shadowable built-in string flags (e.g. `--plan`) are in
+	// `STRING_VALUE_FLAGS` too, so check them first: they consume value-like
+	// successors (`--plan opus`) while leaving flag-looking ones untouched.
+	const valueLike = !next.startsWith("-");
+	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
 	// Known string flags consume any successor, even a flag-looking one
 	// (`--system-prompt --foo` ⇒ the system prompt is literally `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
-	const valueLike = !next.startsWith("-");
-	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) {
 		const config = OPTIONAL_FLAGS[flag];
 		return valueLike && !(config.rejectEmpty === true && next.length === 0);

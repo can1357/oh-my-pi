@@ -47,6 +47,7 @@ function createHandle(opts?: { newCwd?: string }) {
 		},
 		sessionManager: {
 			getCwd: vi.fn().mockReturnValueOnce(cwd).mockReturnValue(newCwd),
+			getRecordedCwd: vi.fn(() => newCwd),
 			getLastAgentName: vi.fn(() => undefined),
 			getSessionName: vi.fn(() => "test-session"),
 			getSessionFile: vi.fn(() => "/tmp/original-project/sessions/session.jsonl"),
