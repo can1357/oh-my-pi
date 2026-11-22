@@ -8,10 +8,10 @@ import { $ } from "bun";
 import { git } from "../helpers/ucodingagen14";
 
 const repos: TempDir[] = [];
-function tempRepo(init = true): string {
+function tempRepo(): string {
 	const repo = TempDir.createSync("omp-git-vcs-adapter-");
 	repos.push(repo);
-	if (init) git(repo.path(), "init", "-q", "-b", "main");
+	git(repo.path(), "init", "-q", "-b", "main");
 	return repo.path();
 }
 
@@ -51,14 +51,12 @@ describe("native Git adapter regressions", () => {
 		expect(git(repo, "show", `${tree}:tracked.txt`)).toBe("after");
 		expect(git(repo, "status", "--porcelain")).toBe("");
 	});
-	test("headSync stays authoritative when a JS read of HEAD raises EINTR", async () => {
-		const repo = tempRepo(false);
-		const commit = "0123456789abcdef0123456789abcdef01234567";
-		const gitDir = path.join(repo, ".git");
-		await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
-		await fs.writeFile(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
-		await fs.writeFile(path.join(gitDir, "refs", "heads", "main"), `${commit}\n`);
-		const headPath = path.join(gitDir, "HEAD");
+	test("headSync stays authoritative when a JS read of HEAD raises EINTR", () => {
+		// A real repository: native reads resolve a ref only to an object present in the repository.
+		const repo = tempRepo();
+		git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+		const commit = git(repo, "rev-parse", "HEAD");
+		const headPath = path.join(repo, ".git", "HEAD");
 
 		const realReadFileSync = nodeFs.readFileSync;
 		vi.spyOn(nodeFs, "readFileSync").mockImplementation(((

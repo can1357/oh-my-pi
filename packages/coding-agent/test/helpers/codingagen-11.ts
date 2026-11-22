@@ -11,7 +11,8 @@ import { createRoot, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { $which, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TEST_PYTHON } from "./python";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./settings-test-state";
 import { trackedFilesPrefix } from "./tracked-files";
 
@@ -83,7 +84,7 @@ export function evalToolSandbox(
 				skills: [],
 				settings: Settings.isolated({
 					"eval.autoProvision": false,
-					"python.interpreter": Bun.env.PYTHON ?? $which("python3") ?? $which("python") ?? "",
+					"python.interpreter": TEST_PYTHON ?? "",
 					...settings,
 				}),
 				getSessionFile: () => null,

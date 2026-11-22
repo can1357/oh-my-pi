@@ -192,7 +192,7 @@ describe("raw URL response bytes", () => {
 		const artifactPath = path.join(testDir, "session", spillFileName(artifactId!));
 		expect(await Bun.file(artifactPath).text()).toBe(body);
 
-		const materialized = await materializeSearchUrl(session, `${origin}/body:raw`);
+		const materialized = await materializeSearchUrl(session, `${origin}/body:raw`, undefined, "grep");
 		expect(await Bun.file(materialized!.sourcePath).text()).toBe(body);
 		for (const target of [`${origin}/body`, artifactPath, materialized!.sourcePath]) {
 			expect((await read(`${target}:301-302:raw`)).text).toBe("body 301\nbody 302\n");

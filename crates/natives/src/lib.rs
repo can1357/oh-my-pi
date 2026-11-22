@@ -120,6 +120,8 @@ pub mod pty;
 #[cfg(not(target_family = "wasm"))]
 pub mod rawproc;
 #[cfg(not(target_family = "wasm"))]
+pub mod sandbox;
+#[cfg(not(target_family = "wasm"))]
 pub mod shell;
 #[cfg(not(target_family = "wasm"))]
 pub mod summary;

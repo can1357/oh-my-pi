@@ -62,6 +62,7 @@ fontdb = { workspace = true, features = ["fs", "fontconfig"] }
 stencil-hash.workspace = true
 stencil-path.workspace = true
 stencil-svg.workspace = true
+mxc-sdk.workspace = true
 omp-vcs.workspace = true
 flume.workspace = true
 omp-ast = { workspace = true, features = ["wasm"] }

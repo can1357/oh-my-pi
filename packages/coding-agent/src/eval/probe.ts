@@ -60,6 +60,46 @@ export interface BoundedProbeSpawnOptions extends BackendProbeOptions {
 	timeoutCeilingMs?: number;
 }
 
+/** `timeoutMs` (when positive) clamped to `ceiling`, else `ceiling`. */
+export function probeBound(timeoutMs: number | undefined, ceiling = DEFAULT_PROBE_TIMEOUT_MS): number {
+	return Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : ceiling, ceiling);
+}
+
+/**
+ * Await a spawned probe's exit, calling `kill` once `bound` ms pass or `signal` aborts. A killed
+ * probe reports `exitCode: null` with the reason, as soon as the kill is issued: reaping can
+ * take longer than the bound and finishes in the background, so it never eats into the
+ * caller's discovery budget.
+ */
+export async function awaitBoundedProbe(
+	exited: Promise<number>,
+	kill: () => void,
+	bound: number,
+	signal?: AbortSignal,
+): Promise<BoundedProbeResult> {
+	const killed = Promise.withResolvers<null>();
+	let timedOut = false;
+	let aborted = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		kill();
+		killed.resolve(null);
+	}, bound);
+	const onAbort = (): void => {
+		aborted = true;
+		kill();
+		killed.resolve(null);
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		const exitCode = await Promise.race([exited, killed.promise]);
+		return { exitCode: timedOut || aborted ? null : exitCode, timedOut, aborted };
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+	}
+}
+
 /**
  * Spawn `command` detached from the host's stdio, bounded by a timeout and an
  * optional AbortSignal. Never inherits stdin (the Windows wedge in #9466) and
@@ -76,8 +116,7 @@ export async function runBoundedProbe(
 	if (signal?.aborted) {
 		return { exitCode: null, timedOut: false, aborted: true };
 	}
-	const ceiling = Math.max(timeoutCeilingMs ?? 0, DEFAULT_PROBE_TIMEOUT_MS);
-	const bound = Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : ceiling, ceiling);
+	const bound = probeBound(timeoutMs, Math.max(timeoutCeilingMs ?? 0, DEFAULT_PROBE_TIMEOUT_MS));
 	const detached = process.platform !== "win32";
 	const proc = Bun.spawn(command, {
 		cwd,
@@ -89,8 +128,6 @@ export async function runBoundedProbe(
 		detached,
 	});
 	const root = detached ? null : Process.fromPid(proc.pid);
-	let timedOut = false;
-	let aborted = false;
 	const forceKill = (): void => {
 		if (detached) {
 			// Bun makes the spawned PID the group ID. Signal it even if the
@@ -108,22 +145,7 @@ export async function runBoundedProbe(
 			// Already exited; nothing to reap.
 		}
 	};
-	const timer = setTimeout(() => {
-		timedOut = true;
-		forceKill();
-	}, bound);
-	const onAbort = (): void => {
-		aborted = true;
-		forceKill();
-	};
-	signal?.addEventListener("abort", onAbort, { once: true });
-	try {
-		const exitCode = await proc.exited;
-		return { exitCode: timedOut || aborted ? null : exitCode, timedOut, aborted };
-	} finally {
-		clearTimeout(timer);
-		signal?.removeEventListener("abort", onAbort);
-	}
+	return awaitBoundedProbe(proc.exited, forceKill, bound, signal);
 }
 
 /** A single interpreter candidate to probe, plus the label used in failure messages. */
@@ -147,18 +169,27 @@ export type CandidateProbeResult =
 	| { ok: true; index: number }
 	| { ok: false; aborted: boolean; timedOut?: boolean; failures: string[] };
 
+/** Runs one bounded probe; {@link runBoundedProbe} unless the caller must contain it (OS sandbox). */
+export type BoundedProbeRunner = (command: string[], options: BoundedProbeSpawnOptions) => Promise<BoundedProbeResult>;
+
 /**
  * Probe candidates in priority order and return the first that exits 0, sharing
  * ONE discovery deadline across the whole list. Each candidate is bounded by the
  * budget still remaining, so N hung candidates can never consume N× the eval
  * timeout (issue #9466 review). A fast failure (wrong exit code, ENOENT) barely
- * touches the budget, so healthy fallbacks still get their turn.
+ * touches the budget, so healthy fallbacks still get their turn. `runProbe`
+ * replaces the host spawn (a sandbox-contained probe), keeping these semantics.
  */
 export async function probeCandidates(
 	candidates: ProbeCandidate[],
-	{ cwd, signal, timeoutMs }: BackendProbeOptions & { cwd: string },
+	{
+		cwd,
+		signal,
+		timeoutMs,
+		runProbe = runBoundedProbe,
+	}: BackendProbeOptions & { cwd: string; runProbe?: BoundedProbeRunner },
 ): Promise<CandidateProbeResult> {
-	const bound = Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS);
+	const bound = probeBound(timeoutMs);
 	const deadline = Date.now() + bound;
 	const failures: string[] = [];
 	let timedOut = false;
@@ -174,7 +205,7 @@ export async function probeCandidates(
 			break;
 		}
 		try {
-			const probe = await runBoundedProbe(candidate.command, {
+			const probe = await runProbe(candidate.command, {
 				cwd,
 				env: candidate.env,
 				signal,

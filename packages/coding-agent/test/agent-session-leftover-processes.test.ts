@@ -26,9 +26,9 @@ function alive(pid: number): boolean {
 }
 
 /** Polls real OS process state (a kill or spawn has no event to await), bounded at ~3s. */
-async function waitFor(check: () => boolean, what: string): Promise<void> {
+async function waitFor(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
 	for (let i = 0; i < 300; i++) {
-		if (check()) return;
+		if (await check()) return;
 		await Bun.sleep(10);
 	}
 	throw new Error(`Timed out waiting for ${what}`);
@@ -108,9 +108,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	}
 
 	/** What the tracker sees: env-tagged processes plus the externals the session's shells hold. */
-	function sessionProcesses() {
+	async function sessionProcesses() {
 		const sessionId = sessionManager.getSessionId();
-		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
+		const held = (await heldShellProcesses(sessionId)).map(proc => proc.pid);
 		const tag = bashSessionTag(sessionId);
 		const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
 		return [...tagged, ...natives.processInfo(held)];
@@ -119,8 +119,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	/** Waits for the session process whose command ends with `suffix`; it is killed after the test. */
 	async function pidOf(suffix: string): Promise<number> {
 		let pid = 0;
-		await waitFor(() => {
-			pid = sessionProcesses().find(proc => proc.command.endsWith(suffix))?.pid ?? 0;
+		await waitFor(async () => {
+			pid = (await sessionProcesses()).find(proc => proc.command.endsWith(suffix))?.pid ?? 0;
 			return pid > 0;
 		}, suffix);
 		spawned.push(pid);
@@ -166,9 +166,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		});
 	}
 
-	afterEach(() => {
+	afterEach(async () => {
 		// Also whatever still carries the tag: a disposed session's shells stop listing what they held.
-		for (const pid of [...spawned.splice(0), ...sessionProcesses().map(proc => proc.pid)]) {
+		for (const pid of [...spawned.splice(0), ...(await sessionProcesses()).map(proc => proc.pid)]) {
 			try {
 				process.kill(pid, "SIGKILL");
 			} catch {}

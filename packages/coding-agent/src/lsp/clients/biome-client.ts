@@ -4,7 +4,9 @@
  */
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { runLinterCli } from "../../exec/exec";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import { mutateFile, readFileText, withContainedFileAccess } from "../../sandbox/file-access";
 
 /**
  * A single diagnostic from Biome's `--reporter=json` output (Biome 2.x).
@@ -22,25 +24,6 @@ interface BiomeDiagnostic {
 }
 
 const SEVERITIES: Record<string, DiagnosticSeverity> = { error: 1, warning: 2, info: 3, hint: 4 };
-
-/** Run a linter CLI; a spawn failure surfaces as `exitCode: -1` with the error in stderr. */
-export async function runLinterCli(
-	command: string,
-	args: string[],
-	cwd: string,
-	signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-	try {
-		const proc = Bun.spawn([command, ...args], { cwd, stdout: "pipe", stderr: "pipe", windowsHide: true, signal });
-		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-		const exitCode = await proc.exited;
-		signal?.throwIfAborted();
-		return { stdout, stderr, exitCode };
-	} catch (err) {
-		if (signal?.aborted) throw err;
-		return { stdout: "", stderr: String(err), exitCode: -1 };
-	}
-}
 
 // Surface broken-binary / CLI failures once instead of silently reporting
 // "no diagnostics" forever (and instead of spamming every writethrough).
@@ -68,14 +51,18 @@ export class BiomeClient implements LinterClient {
 
 	async format(filePath: string, content: string): Promise<string> {
 		// Keep the standalone LinterClient contract: callers supply the content to
-		// format, regardless of what is currently on disk.
-		await Bun.write(filePath, content);
-		const result = await runLinterCli(
-			this.#config.resolvedCommand ?? "biome",
-			["format", "--write", filePath],
-			this.#cwd,
-		);
-		return result.exitCode === 0 ? await Bun.file(filePath).text() : content;
+		// format, regardless of what is currently on disk. The write and the read-back
+		// run in contained file access (the calling tool's, else this workspace's): the
+		// contained Biome rewrote the file, and could have swapped it for a symlink.
+		return withContainedFileAccess({ cwd: this.#cwd }, async () => {
+			await mutateFile({ kind: "write", path: filePath, data: content });
+			const result = await runLinterCli(
+				this.#config.resolvedCommand ?? "biome",
+				["format", "--write", filePath],
+				this.#cwd,
+			);
+			return result.exitCode === 0 ? await readFileText(filePath) : content;
+		});
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {

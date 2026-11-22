@@ -30,6 +30,11 @@
  * (`edit`'s `REM`) and `HashlineFilesystem.move`'s source unlink, plus
  * `LspFileSystem.delete` and `defaultFileSystem.delete` for `apply_patch`.
  *
+ * Inside a tool call whose mutations are contained (the OS sandbox is active; see
+ * `sandbox/file-access.ts`), the write, unlink and recovery `mkdir` below run in
+ * the session's sandbox host instead of this process, so the container decides them.
+ * A denial there reaches the handlers like an in-process one.
+ *
  * ## What is NOT routed
  *
  * This is deliberately not an exhaustive interception of every syscall the tools
@@ -122,6 +127,7 @@ import { isEnoent, isFsError, logger, truncate } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { BunFile } from "bun";
 import type { ExtensionContext } from "../extensibility/extensions/types";
+import { containedFileAccess, mutateFile } from "../sandbox/file-access";
 import { resolveSyscallTarget } from "./path-utils";
 
 /** A denied write, captured for a registered fallback to retry through a privileged channel. */
@@ -295,10 +301,10 @@ export function withFileMutationSession<T>(sessionId: string | undefined, fn: ()
  */
 export async function deleteFileWithFallback(dst: string, file?: BunFile): Promise<void> {
 	try {
-		if (file) {
+		if (file && !containedFileAccess()) {
 			await file.unlink();
 		} else {
-			await fs.unlink(dst);
+			await mutateFile({ kind: "unlink", path: dst });
 		}
 	} catch (error) {
 		if (deleteFallbackHandlers.length === 0 || !isPermissionDeniedError(error)) throw error;
@@ -360,11 +366,15 @@ export async function writeFileWithFallback(dst: string, content: string, file?:
 	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
 	// The native lock check is Linux-only; don't load the addon elsewhere.
 	if (process.platform === "linux") assertNotHeldOpen(dst);
-	const pathBacked = !file || file.name === dst;
+	const contained = containedFileAccess();
+	// A contained call writes by path through its host; a descriptor or an
+	// external writer cannot be reopened by path.
+	const pathBacked = contained !== undefined || !file || file.name === dst;
 	for (let attempt = 0; ; attempt++) {
 		try {
-			if (!pathBacked) {
-				// A descriptor or an external writer cannot be reopened by path.
+			if (contained) {
+				await contained.mutate({ kind: "write", path: dst, data: content });
+			} else if (!pathBacked) {
 				await file.write(content);
 			} else if (content.length < WRITE_CHUNK_LENGTH) {
 				await fs.writeFile(dst, content, attempt === 0 ? SMALL_WRITE_OPTIONS : undefined);
@@ -387,7 +397,7 @@ export async function writeFileWithFallback(dst: string, content: string, file?:
 			// can also hide a mkdir denial behind ENOENT when a broker is present.
 			if (attempt === 0 && (pathBacked || hasFileWriteFallback()) && isEnoent(error)) {
 				try {
-					await fs.mkdir(path.dirname(dst), { recursive: true });
+					await mutateFile({ kind: "mkdir", path: path.dirname(dst) });
 					continue;
 				} catch (mkdirError) {
 					cause = mkdirError;

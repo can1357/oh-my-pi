@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { WhichCachePolicy } from "@oh-my-pi/pi-utils";
+import { execContainedTool } from "../exec/exec";
+import { SandboxRuntime } from "../sandbox/runtime";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { resolveCommand } from "./config";
 
@@ -65,12 +67,31 @@ function parseGoWorkspaceBuildPatterns(output: string): string[] {
 	return [...patterns];
 }
 
-/** Runs `command` in `cwd` to completion, killed if `signal` aborts, and collects its output. */
+/** What one checker run produced. */
+interface CheckerRun {
+	stdout: string;
+	stderr: string;
+	exitCode: number;
+	/** The killing signal; `null` when unknown (contained runs) or the checker exited by itself. */
+	signalCode: NodeJS.Signals | number | null;
+}
+
+/**
+ * Run `command` in `cwd` to completion; an abort kills it. Under an applying sandbox (`sandbox`, the
+ * `lsp` scope) it runs contained like the language servers: checkers execute workspace code
+ * (`cargo check` build scripts and proc-macros, the workspace's own `tsc`).
+ */
 async function runChecker(
 	command: string[],
 	cwd: string,
-	signal: AbortSignal | undefined,
-): Promise<{ stdout: string; stderr: string; exitCode: number; signalCode: NodeJS.Signals | number | null }> {
+	sandbox: SandboxRuntime | undefined,
+	signal?: AbortSignal,
+): Promise<CheckerRun> {
+	if (sandbox) {
+		const result = await execContainedTool(sandbox, command, cwd, "Workspace checker", signal);
+		return { stdout: result.stdout, stderr: result.stderr, exitCode: result.code, signalCode: null };
+	}
+
 	const proc = Bun.spawn(command, {
 		cwd,
 		stdout: "pipe",
@@ -92,11 +113,15 @@ async function runChecker(
 	}
 }
 
-/** Resolve the `go build` command for a `go.work` workspace. */
+/**
+ * Resolve the `go build` command for a `go.work` workspace. `fallback: block` without a sandbox
+ * backend rejects instead of running `go`.
+ */
 async function resolveGoWorkspaceDiagnosticsCommand(cwd: string, signal?: AbortSignal): Promise<string[]> {
 	const fallback = ["go", "build", "./..."];
+	const sandbox = await SandboxRuntime.forScope(cwd, "lsp");
 	try {
-		const { stdout, exitCode } = await runChecker(["go", "work", "edit", "-json"], cwd, signal);
+		const { stdout, exitCode } = await runChecker(["go", "work", "edit", "-json"], cwd, sandbox, signal);
 		throwIfAborted(signal);
 		if (exitCode !== 0) return fallback;
 		const patterns = parseGoWorkspaceBuildPatterns(stdout);
@@ -220,8 +245,9 @@ async function mapWithConcurrency<T, R>(
 async function runProjectDiagnostics(cwd: string, projectType: ProjectType, signal?: AbortSignal): Promise<string> {
 	const command = projectType.command;
 	if (!command) return projectType.skipped ?? UNSUPPORTED_PROJECT;
+	const sandbox = await SandboxRuntime.forScope(cwd, "lsp");
 	try {
-		const { stdout, stderr, exitCode, signalCode } = await runChecker(command, cwd, signal);
+		const { stdout, stderr, exitCode, signalCode } = await runChecker(command, cwd, sandbox, signal);
 		throwIfAborted(signal);
 		const combined = (stdout + stderr).trim();
 		if (!combined) {
@@ -250,7 +276,10 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 	}
 }
 
-/** Run workspace diagnostics command and parse output */
+/**
+ * Run workspace diagnostics command and parse output. Under an applying sandbox (`lsp` scope) the
+ * checkers run contained; `fallback: block` without a backend rejects instead of running them.
+ */
 export async function runWorkspaceDiagnostics(
 	cwd: string,
 	signal?: AbortSignal,
