@@ -56,7 +56,7 @@ import {
 } from "./config/model-presets";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
-import { sanitizeDisplayWarnings } from "./utils/render-utils";
+import { sanitizeDisplayWarning, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
@@ -76,6 +76,8 @@ import { ModelsConfigFile } from "./config/models-config";
 import { modelSpeedError, serviceTierSettingToTier } from "./config/service-tier";
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
+import { sandboxEnabled } from "./sandbox/policy";
+import { SandboxRuntime } from "./sandbox/runtime";
 import { initializeWithSettings } from "./discovery";
 import {
 	clearPluginRootsAndCaches,
@@ -1172,6 +1174,25 @@ async function switchToResumedProject(
 }
 
 /**
+ * The startup notice for a sandbox that is enabled but has no usable backend on this host; undefined
+ * when the sandbox is off or available. Probing only happens when the sandbox is enabled.
+ */
+async function sandboxUnavailableNotice(settingsInstance: Settings, workspace: string): Promise<string | undefined> {
+	if (!sandboxEnabled(settingsInstance)) return undefined;
+	try {
+		const status = (await SandboxRuntime.for(workspace)).status();
+		if (status.state !== "unavailable") return undefined;
+		const reason = sanitizeDisplayWarnings([status.reason])[0];
+		return status.fallback === "block"
+			? `Sandbox unavailable: ${reason}. Contained tools fail until a backend is available or /sandbox off.`
+			: `Sandbox unavailable: ${reason}. Commands run unsandboxed.`;
+	} catch (error) {
+		logger.warn("Sandbox status probe failed", { error: String(error) });
+		return undefined;
+	}
+}
+
+/**
  * Resolve the model allow-list from `--models` or the active project's `enabledModels`, hydrating
  * credential-scoped catalogs first. A collapsed scope gets one cache-aware discovery pass so an
  * all-discovery scope does not start on an unrelated static model; extension-only scopes stay empty
@@ -2201,6 +2222,12 @@ export async function runRootCommand(
 
 		let startupTelemetry: CreateAgentSessionOptions["telemetry"];
 		let startupTopLevelExtensions: CreateAgentSessionOptions["topLevelExtensions"];
+		// The runtime's one "enabled but unavailable, running unsandboxed" warning: interactive mode
+		// raises it as a startup notification (below), anything else on stderr when it first applies.
+		if (!isInteractive) {
+			// Single line, never cut: the created-path warning names a full path the user must read.
+			SandboxRuntime.setWarningSink(message => writeStartupWarning(sanitizeDisplayWarning(message)));
+		}
 		// SQLite runs on OFD locks; without them reading a live store in-process can corrupt it (#15586).
 		if (process.platform === "linux" && !ensureSqliteLockShim()) {
 			startupWarning(
@@ -2244,6 +2271,10 @@ export async function runRootCommand(
 				onPrewalkWarning: startupWarning,
 			});
 		};
+		// Who answers `sandbox_request`: interactive mode, or the RPC client (requests are refused until it opts in); elsewhere it is not offered.
+		SandboxRuntime.setAccessPromptHost(
+			isInteractive ? "interactive" : mode === "rpc" || mode === "rpc-ui" ? "rpc" : undefined,
+		);
 		let sessionOptions = await buildStartupSessionOptions(sessionManager);
 		const marketplaceAutoUpdateOptions: MarketplaceAutoUpdateOptions = {
 			autoUpdate: cfgMarketplaceAutoUpdate.get(settingsInstance),
@@ -2704,6 +2735,8 @@ export async function runRootCommand(
 			);
 			const pythonEvalWarning = await pythonEvalWarningPromise;
 			if (pythonEvalWarning) notifs.push({ kind: "warn", message: pythonEvalWarning });
+			const sandboxNotice = await sandboxUnavailableNotice(settingsInstance, session.sessionManager.getCwd());
+			if (sandboxNotice) notifs.push({ kind: "warn", message: sandboxNotice });
 
 			if ($env.PI_TIMING) {
 				logger.printTimings("interactive handoff, before TUI");

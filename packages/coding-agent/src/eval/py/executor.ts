@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
+import { sessionSandboxWritableRoots } from "../../internal-urls/context";
 import * as path from "node:path";
 
 import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ArtifactAllocator } from "../../tools/streaming-output";
 import type { Settings } from "../../config/settings";
 import type { ToolSession } from "../../tools";
+import { SandboxRuntime } from "../../sandbox/runtime";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
 	abortReasonError,
@@ -24,6 +26,7 @@ import {
 import type { JsStatusEvent } from "../js/shared/types";
 import { getEnabledEvalPreludes } from "../preludes";
 import { updateEvalState } from "../state";
+import { evalSandboxFingerprint } from "../kernel-base";
 import { type EvalToolDescriptor, type EvalToolInvokeResult, parseEvalToolDescriptors } from "../types";
 import {
 	createKernelSessionRegistry,
@@ -143,6 +146,8 @@ export interface PythonExecutorOptions {
 }
 
 export interface PythonKernelExecutor {
+	/** Sandbox policy fingerprint a contained kernel runs under; `undefined` when uncontained. */
+	readonly sandbox?: string;
 	execute: (code: string, options?: KernelExecuteOptions) => Promise<KernelExecuteResult>;
 	syncPreludes?: (
 		preludes: readonly PythonPreludeSource[],
@@ -249,7 +254,7 @@ const kernelEnvKeys = new WeakMap<PythonKernel, string>();
 
 async function startKernel(cwd: string, options: PythonExecutorOptions): Promise<PythonKernel> {
 	requireRemainingTimeoutMs(options.deadlineMs);
-	const kernel = await PythonKernel.start({
+	const startOptions = {
 		cwd,
 		env: buildManagedKernelEnv(options),
 		signal: options.signal,
@@ -257,7 +262,22 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		interpreter: options.interpreter,
 		settings: options.settings,
 		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
-	});
+	};
+	// Containment ruled out by configuration: start exactly as without the sandbox, no extra await.
+	const pendingFingerprint = evalSandboxFingerprint(cwd);
+	let kernel: PythonKernel;
+	if (pendingFingerprint === undefined || (await pendingFingerprint) === undefined) {
+		kernel = await PythonKernel.start(startOptions);
+	} else {
+		// A contained kernel's `write()` helpers target the session's `local://` root: keep it writable,
+		// and give it the bridge it can reach (tool calls outside a run read the start env).
+		const bridge = await containedKernelBridge(options.bridge, cwd);
+		kernel = await PythonKernel.start({
+			...startOptions,
+			env: buildManagedKernelEnv({ ...options, bridge }),
+			sandboxExtraWrite: sessionSandboxWritableRoots(options.toolSession),
+		});
+	}
 	if (options.settings) kernelEnvKeys.set(kernel, envPassthroughKey(options.settings));
 	return kernel;
 }
@@ -349,6 +369,11 @@ async function acquireLiveSessionKernel(
 	context: KernelSessionRegistryContext<PythonKernel, PythonExecutorOptions, PythonSession>,
 ): Promise<PythonKernel> {
 	while (context.sessions.get(session.sessionKey) === session) {
+		// A kernel started under another sandbox policy (or uncontained) is replaced like a dead one.
+		// The policy is resolved before the liveness check so that check is not stale across an
+		// await; when configuration rules containment out there is no await at all.
+		const pendingFingerprint = evalSandboxFingerprint(cwd);
+		const fingerprint = pendingFingerprint === undefined ? undefined : await pendingFingerprint;
 		const kernel = session.kernel;
 		// The environment is fixed at kernel start: a retained kernel started under other
 		// `eval.envPassthrough.*` values is restarted, so added variables appear and removed ones go.
@@ -357,7 +382,7 @@ async function acquireLiveSessionKernel(
 			startedEnv !== undefined &&
 			options.settings !== undefined &&
 			startedEnv !== envPassthroughKey(options.settings);
-		if (kernel.isAlive() && !stale) {
+		if (kernel.isAlive() && !stale && kernel.sandbox === fingerprint) {
 			reportKernelAlive(session, kernel, options.toolSession);
 			return kernel;
 		}
@@ -384,6 +409,12 @@ async function executeWithKernel(
 	code: string,
 	options: PythonExecutorOptions | undefined,
 ): Promise<PythonResult> {
+	// A contained kernel reaches the Unix-socket bridge; an uncontained one keeps its bridge, unawaited.
+	if (kernel.sandbox !== undefined) {
+		const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
+		const bridge = await containedKernelBridge(options?.bridge, cwd);
+		if (bridge !== options?.bridge) options = { ...options, bridge };
+	}
 	const remainingMs = getRemainingTimeoutMs(options?.deadlineMs);
 	await kernel.syncPreludes?.(
 		pythonPreludeSources(options?.toolSession),
@@ -423,6 +454,21 @@ async function ensureToolBridge(options: PythonExecutorOptions): Promise<void> {
 			error: err instanceof Error ? err.message : String(err),
 		});
 	}
+}
+
+/**
+ * The bridge a sandbox-contained kernel can reach. On POSIX it cannot reach host loopback, so it
+ * gets a Unix-socket bridge inside the private temp dir of the sandbox runtime for `cwd` (the
+ * kernel's writable root) instead of the TCP one `ensureToolBridge` set up. Callers consult it
+ * only for contained kernels, so an uncontained run takes no extra await.
+ */
+async function containedKernelBridge(
+	bridge: PythonExecutorOptions["bridge"],
+	cwd: string,
+): Promise<PythonExecutorOptions["bridge"]> {
+	if (!bridge || process.platform === "win32") return bridge;
+	const runtime = await SandboxRuntime.for(cwd);
+	return await ensurePyToolBridge(runtime.tempDir());
 }
 
 async function executePerCall(code: string, cwd: string, options: PythonExecutorOptions): Promise<PythonResult> {
@@ -506,6 +552,9 @@ async function invokePythonToolRequest(
 		kernelOwnerId: options.kernelOwnerId,
 	});
 	if (!kernel) throw new EvalKernelNotRunningError("Python");
+	const pendingFingerprint = evalSandboxFingerprint(cwd);
+	const fingerprint = pendingFingerprint === undefined ? undefined : await pendingFingerprint;
+	if (kernel.sandbox !== fingerprint) throw new EvalKernelNotRunningError("Python");
 
 	const bridgeOptions: PythonExecutorOptions = {
 		cwd,
@@ -516,6 +565,7 @@ async function invokePythonToolRequest(
 		signal: options.signal,
 	};
 	await ensureToolBridge(bridgeOptions);
+	if (kernel.sandbox !== undefined) await containedKernelBridge(bridgeOptions.bridge, cwd);
 
 	const runId = Snowflake.next();
 	const unregister = registerPyToolBridge(options.sessionId, runId, {
@@ -587,7 +637,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
 	// What the cell's Python writes is recorded as the agent's edits.
-	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, options?.parentToolCallId);
+	const touchLog = await openCellTouchLog(options?.toolSession, cwd, options?.onFileChange, options?.parentToolCallId);
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,

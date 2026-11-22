@@ -3,6 +3,25 @@
 ## [Unreleased]
 
 ## [19.8.2] - 2026-12-18
+### Breaking Changes
+
+- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+
+- Rust SDK: `SessionState` and `BashResult` struct literals need `sandbox: None` ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- A project `.env` can no longer set the names that choose omp's config or natives dir (`PI_CONFIG_FILES`, agent/config dirs, profile, XDG roots); set them in your shell or omp's own `.env` ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
+### Added
+
+- Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
+- Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Added an opt-in OS sandbox (seatbelt on macOS, bubblewrap on Linux, processcontainer on Windows) for `bash`, eval cells, the file tools, `read`'s binary analysis, eval's `dsm`, extension and hook commands, opted-in MCP and language servers, and the `browser` helper's Chromium: writes stay in the workspace, secret stores are unreadable, and the network is off, open, or allowlisted through an egress proxy that `read`, `grep` and `ast_grep` web reads follow too. Configure it with `/sandbox`, `sandbox.*` settings (a project can only tighten them) or `PI_SANDBOX=1`; `omp --smoke-test` checks it (see `docs/sandbox.md`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- With the sandbox on, git config and hooks and the project config omp loads (`.omp/`, `.claude/`, `.mcp.json`, …) are read-only to sandboxed commands; one they create or replace is ignored until you trust it in `/sandbox`, and the eval `commit` helper runs commit hooks contained ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added the `sandbox_request` tool: a sandbox refusal names the path, host or host-side action the agent can ask for; RPC clients can read and edit the sandbox, answer its prompts and revoke grants (see `docs/rpc.md#sandbox`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added the `/sandbox` panel (terminal and Tern), the sandbox access dialog, the `sandbox_request` tool card, and a `sandboxed` badge with blocked-host and likely-denial notes on bash and eval cards ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
+### Changed
+
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
 
 ### Added
 
@@ -279,6 +298,8 @@
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 - In a terminal ask form, PgUp/PgDn now page through a question taller than the card before moving to the previous or next question ([#22645](https://github.com/can1357/oh-my-pi/pull/22645) by [@RiriAgent](https://github.com/RiriAgent)).
 - The mouse wheel over a terminal ask form now scrolls a question taller than the card, then the transcript once the question's edge is reached ([#22646](https://github.com/can1357/oh-my-pi/pull/22646) by [@RiriAgent](https://github.com/RiriAgent)).
+- Approval modes now gate `read` and search URLs on `192.0.0.0/24`, `198.18.0.0/15` and the TEST-NET ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) like other non-public addresses ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- omp's own git no longer follows symlinks planted in `.git` in place of `HEAD`, refs, the commit message file or worktree entries, and treats a ref to a missing object as unresolved ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ### Fixed
 
@@ -323,6 +344,8 @@
 - ACP sessions now pick up rule and context-file edits made while `omp acp` runs; each `session/new`, `session/load` and `session/fork` reads them from disk ([#22627](https://github.com/can1357/oh-my-pi/pull/22627) by [@nick-maderight](https://github.com/nick-maderight))
 - A session no longer keeps running after the `yield` that completes a workpool batch: it ends the run, as the task executor already did ([#22554](https://github.com/can1357/oh-my-pi/pull/22554) by [@Dangerboi](https://github.com/Dangerboi))
 - In `/btw` questions and follow-ups, you can see pasted images instead of raw attachment tags and local file paths ([#22724](https://github.com/can1357/oh-my-pi/pull/22724) by [@wolfiesch](https://github.com/wolfiesch))
+- On Windows, a cancelled JavaScript eval cell keeps the output it printed just before the cancel, and a hung Python probe no longer delays backend discovery ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- A config file that fails validation now prints one `Error:` line naming the file and setting instead of a stack trace ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ### Removed
 

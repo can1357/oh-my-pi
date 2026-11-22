@@ -208,6 +208,27 @@ describe("RpcInputDispatcher", () => {
 		expect(ids()).toEqual(["abort", "slow"]);
 	});
 
+	test("respond_sandbox_host and respond_sandbox_access overtake a blocked serial command and the commands queued behind it", async () => {
+		const releaseSlow = Promise.withResolvers<void>();
+		const { ids, dispatcher } = makeDeps({
+			compact: () => releaseSlow.promise,
+			get_sandbox: () => undefined,
+			respond_sandbox_host: () => undefined,
+			respond_sandbox_access: () => undefined,
+		});
+
+		dispatcher.dispatch({ id: "slow", type: "compact" });
+		dispatcher.dispatch({ id: "queued", type: "get_sandbox" });
+		dispatcher.dispatch({ id: "answer", type: "respond_sandbox_host", requestId: "r", decision: "deny" });
+		dispatcher.dispatch({ id: "access", type: "respond_sandbox_access", requestId: "a", decision: "deny" });
+		await flushMicrotasks();
+		expect(ids()).toEqual(["answer", "access"]);
+
+		releaseSlow.resolve();
+		await dispatcher.drain();
+		expect(ids()).toEqual(["answer", "access", "slow", "queued"]);
+	});
+
 	test("a prompt waits for an earlier session change without blocking a later abort", async () => {
 		const reset = Promise.withResolvers<void>();
 		const admission = Promise.withResolvers<void>();

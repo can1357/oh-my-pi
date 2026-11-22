@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { type PdfPageImage, renderPdfPage } from "@oh-my-pi/pi-natives";
 import { $which, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
+import { withReadableCopy } from "../sandbox/file-access";
 import type { ToolSession } from "../sdk";
 import { readImageHeaderDimensions } from "../utils/image-resize";
 import { CHROMIUM_INSTALL_HINT, chromiumAvailability, NO_CHROME_FOR_TESTING_BUILD } from "./browser/launch";
@@ -103,9 +104,21 @@ function findPdfRasterizer(): PdfRasterizer | undefined {
  * the longest track record with damaged and unusual files, then to the browser capability's shared headless
  * Chromium, which costs a browser launch.
  *
+ * Every backend opens the PDF itself, outside any container, so a contained call hands them a private copy of
+ * the bytes read through the verified handle instead of the path.
+ *
  * @throws ToolError for a page past the end, a timeout, or a document no available backend could render.
  */
-export async function renderPdfPageScreenshot(
+export function renderPdfPageScreenshot(
+	session: ToolSession,
+	absolutePdfPath: string,
+	page: number,
+	signal?: AbortSignal,
+): Promise<ScreenshotResult> {
+	return withReadableCopy(absolutePdfPath, "input.pdf", pdfPath => renderPdfFilePage(session, pdfPath, page, signal));
+}
+
+async function renderPdfFilePage(
 	session: ToolSession,
 	absolutePdfPath: string,
 	page: number,

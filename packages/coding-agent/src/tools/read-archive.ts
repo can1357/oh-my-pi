@@ -1,8 +1,16 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { formatBytes, type ImageMetadata, parseImageMetadata, TempDir } from "@oh-my-pi/pi-utils";
-import { type ArchiveFormat, type ArchiveReader, formatArchiveEntryLines, openArchive } from "@oh-my-pi/pi-utils/ar";
+import {
+	type ArchiveFormat,
+	ArchiveError,
+	type ArchiveReader,
+	archiveFormatFromPath,
+	formatArchiveEntryLines,
+	openArchive,
+} from "@oh-my-pi/pi-utils/ar";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { containedFileAccess, openReadableByteSource, outsideContainedFileAccess } from "../sandbox/file-access";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
 import type { ReadToolDetails } from "./details/read";
@@ -74,6 +82,36 @@ async function openArchiveCached(absolutePath: string, format?: ArchiveFormat): 
 	return reader;
 }
 
+export interface ReadableArchive {
+	archive: ArchiveReader;
+	[Symbol.asyncDispose](): Promise<void>;
+}
+
+/**
+ * Opens an archive to read. In a contained call its bytes are read through the container-verified
+ * handle, bypassing the path-keyed cache (a cached reader reads by path, which the container never
+ * decided); disposing the result closes that handle.
+ */
+export async function openReadableArchive(
+	absolutePath: string,
+	sniffedFormat?: ArchiveFormat,
+): Promise<ReadableArchive> {
+	if (!containedFileAccess()) {
+		return { archive: await openArchiveCached(absolutePath, sniffedFormat), [Symbol.asyncDispose]: async () => {} };
+	}
+	const format = sniffedFormat ?? archiveFormatFromPath(absolutePath);
+	if (!format) throw new ArchiveError(`Unsupported archive format: ${absolutePath}`);
+	const { source, close } = await openReadableByteSource(absolutePath);
+	try {
+		// An ASAR reads its `.unpacked` payloads by path next to the archive: contained, they are refused.
+		const archive = await openArchive({ source, format, path: format === "asar" ? undefined : absolutePath });
+		return { archive, [Symbol.asyncDispose]: close };
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
 export async function readArchive(
 	session: ToolSession,
 	readPath: string,
@@ -86,7 +124,8 @@ export async function readArchive(
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedArchivePath;
-	const archive = await openArchiveCached(absolutePath, resolvedArchivePath.format);
+	await using opened = await openReadableArchive(absolutePath, resolvedArchivePath.format);
+	const { archive } = opened;
 	throwIfAborted(signal);
 
 	const noticeResult = (resultDetails: ReadToolDetails, text: string, sourcePath: string) =>
@@ -165,7 +204,8 @@ export async function readArchive(
 		await using scratch = await TempDir.create(prefix);
 		const filePath = scratch.join(name);
 		await Bun.write(filePath, entry.bytes);
-		const result = await load(filePath);
+		// The scratch copy is omp's own, made from the verified member bytes: load it outside the contained call.
+		const result = await outsideContainedFileAccess(() => load(filePath));
 		return toolResult<ReadToolDetails>({ ...result.details, ...memberDetails })
 			.content(result.content)
 			.sourcePath(memberPath)
