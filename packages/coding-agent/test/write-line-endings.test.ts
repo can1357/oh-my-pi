@@ -66,13 +66,19 @@ describe("write tool keeps the replaced file's line endings and BOM", () => {
 			new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]),
 			"text\n",
 		],
-		["BOM file emptied", "\uFEFFold\r\n", ""],
 	])("writes content verbatim for a %s", async (_label, original, content) => {
 		const file = path.join(tmpDir, "text.txt");
 		if (original !== undefined) await Bun.write(file, original);
 		const result = await write(file, content);
 		expect(await fs.readFile(file, "utf8")).toBe(content);
 		expect(textOutput(result)).not.toContain("Note: kept");
+	});
+
+	it("refuses to empty a BOM file and keeps its BOM", async () => {
+		const file = path.join(tmpDir, "empty.txt");
+		await Bun.write(file, "\uFEFFold\r\n");
+		await expect(write(file, "")).rejects.toThrow(/Refusing to overwrite/);
+		expect(await fs.readFile(file, "utf8")).toBe("\uFEFFold\r\n");
 	});
 
 	it("finds the first line break past the binary sniff window", async () => {
