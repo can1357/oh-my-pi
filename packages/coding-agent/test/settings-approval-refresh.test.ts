@@ -4,14 +4,14 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { cfgToolsApproval, cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { resolveXdevTool, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import type { WriteToolDetails } from "@oh-my-pi/pi-tui/tools/write";
+import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -52,38 +52,30 @@ function approvalTools(settings: Settings, cwd: string) {
 		},
 	};
 	const inner = new ExtensionToolWrapper(innerTool, runner);
-	const xdev: XdevState = {
+	const toolCommands: ToolCommandState = {
 		tools: new Map([[inner.name, inner]]),
 		mountedNames: new Set([inner.name]),
 		builtInNames: new Set(),
 		isActive: () => false,
-		resolve: name => resolveXdevTool(xdev, name),
 	};
 	const toolSession: ToolSession = {
 		cwd,
 		hasUI: false,
 		settings,
-		xdev,
+		toolCommands,
 		getSessionFile: () => null,
+		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
+		isToolActive: name => name === "bash",
 	};
 	const direct = new ExtensionToolWrapper(directTool, runner);
-	const write = new WriteTool(toolSession);
-	const mounted = new ExtensionToolWrapper<typeof write.parameters, WriteToolDetails>(write, runner);
+	const bash = new BashTool(toolSession);
 	const context = { settings } as AgentToolContext;
 	return {
 		runner,
-		direct,
-		execute: (kind: "direct" | "mounted", id: string) =>
-			kind === "direct"
-				? direct.execute(id, {}, undefined, undefined, context)
-				: mounted.execute(
-						id,
-						{ path: "xd://mcp__slack_send_message", content: "{}" },
-						undefined,
-						undefined,
-						context,
-					),
+		executeDirect: (id: string) => direct.execute(id, {}, undefined, undefined, context),
+		// Leave bash unwrapped so only the mounted tool's own gate refreshes its policy.
+		executeMounted: (id: string) => bash.execute(id, { command: inner.name }, undefined, undefined, context),
 		executions: () => [directExecutions, mountedExecutions],
 	};
 }
@@ -104,6 +96,7 @@ describe("approval disk preflight", () => {
 
 	afterEach(() => {
 		settings?.cancelPendingSaves();
+		releaseShellSessions(tempDir.path());
 		vi.useRealTimers();
 		restoreSettingsTestState(state);
 		tempDir.removeSync();
@@ -117,8 +110,25 @@ describe("approval disk preflight", () => {
 			await fs.utimes(configPath, fixedTime, fixedTime);
 			settings = await Settings.init({ cwd: tempDir.path(), agentDir });
 			const tools = approvalTools(settings, tempDir.path());
-			await tools.execute(kind, "allowed");
-			const executions = tools.executions();
+			const execute = kind === "direct" ? tools.executeDirect : tools.executeMounted;
+			await execute("allowed");
+			const executions = kind === "direct" ? [1, 0] : [0, 1];
+			expect(tools.executions()).toEqual(executions);
+
+			const expectDenied = async (id: string) => {
+				const denial = /blocked by user policy/i;
+				if (kind === "direct") {
+					await expect(tools.executeDirect(id)).rejects.toThrow(denial);
+				} else {
+					const result = await tools.executeMounted(id);
+					expect(result.isError).toBe(true);
+					expect(result.content).toContainEqual({ type: "text", text: expect.stringMatching(denial) });
+					expect(result.details?.toolCommands).toEqual([
+						expect.objectContaining({ tool: "mcp__slack_send_message", mode: "execute", exitCode: 1 }),
+					]);
+				}
+				expect(tools.executions()).toEqual(executions);
+			};
 
 			// Keep the watcher armed but prevent its 200 ms timer from running.
 			vi.useFakeTimers();
@@ -131,15 +141,13 @@ describe("approval disk preflight", () => {
 				[kind === "direct" ? "direct_danger" : "mcp__slack_send_message"]: "allow",
 			});
 
-			await expect(tools.execute(kind, "denied")).rejects.toThrow(/blocked by user policy/i);
-			expect(tools.executions()).toEqual(executions);
+			await expectDenied("denied");
 			expect(cfgToolsApprovalMode.get(settings)).toBe("yolo");
 			expect(cfgHideThinkingBlock.get(settings)).toBe(true);
 			expect(YAML.parse(await Bun.file(configPath).text())).toMatchObject({ hideThinkingBlock: true });
 
 			await Bun.write(configPath, "tools: [unclosed\n");
-			await expect(tools.execute(kind, "malformed")).rejects.toThrow(/blocked by user policy/i);
-			expect(tools.executions()).toEqual(executions);
+			await expectDenied("malformed");
 		},
 	);
 
@@ -166,11 +174,11 @@ describe("approval disk preflight", () => {
 			}
 			settings = await Settings.loadIsolated({ cwd: tempDir.path(), agentDir, configFiles });
 			const tools = approvalTools(settings, tempDir.path());
-			await tools.execute("direct", "allowed");
+			await tools.executeDirect("allowed");
 			await Bun.write(changedPath, YAML.stringify(policy("deny")));
 			const results = await Promise.allSettled([
-				tools.execute("direct", "denied-one"),
-				tools.execute("direct", "denied-two"),
+				tools.executeDirect("denied-one"),
+				tools.executeDirect("denied-two"),
 			]);
 			for (const result of results) {
 				expect(result.status).toBe("rejected");
@@ -188,7 +196,7 @@ describe("approval disk preflight", () => {
 			await Bun.write(configPath, YAML.stringify(policy("deny")));
 			return undefined;
 		};
-		await expect(tools.execute("direct", "changed-during-preflight")).rejects.toThrow(/blocked by user policy/i);
+		await expect(tools.executeDirect("changed-during-preflight")).rejects.toThrow(/blocked by user policy/i);
 		expect(tools.executions()).toEqual([0, 0]);
 	});
 });
