@@ -20,6 +20,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -37,6 +38,8 @@ const ONE_PX_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 	"base64",
 );
+// Two colors keep this clipboard screenshot fixture distinct from a rejected blank bitmap.
+const SCREENSHOT_PNG = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255, 255, 255]), 2, 1, 4);
 // Stands in for Finder's generated file-icon bitmap; byte-different from ONE_PX_PNG.
 const ICON_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8Dwn4EIwDiqEAAmvwPxaR3sQwAAAABJRU5ErkJggg==";
@@ -44,7 +47,7 @@ const ICON = { data: Buffer.from(ICON_PNG_BASE64, "base64"), mimeType: "image/pn
 // No image on it, so a real screenshot on the dev's clipboard cannot flip the clipboard-image fallback.
 const EMPTY_CLIPBOARD = { readImage: async () => null, readText: async () => "" };
 const PNG_CLIPBOARD = {
-	readImage: async () => ({ data: ONE_PX_PNG, mimeType: "image/png" }),
+	readImage: async () => ({ data: SCREENSHOT_PNG, mimeType: "image/png" }),
 	readText: async () => "",
 };
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
@@ -231,7 +234,7 @@ describe("InputController.handleImagePaste after a sent draft", () => {
 	// #21267: the follow-up key cleared the draft but left its chips registered, so the next paste's
 	// `📷 #1` showed beside the sent one's and expanded to the sent image's marker.
 	it("gives the next paste its own chip once a mid-turn follow-up took the draft", async () => {
-		let image = ICON;
+		let image: { data: Uint8Array; mimeType: string } = ICON;
 		const t = createContext({ readImage: async () => image, readText: async () => "" });
 		t.session.isStreaming = true;
 		await t.controller.handleImagePaste();
@@ -242,13 +245,13 @@ describe("InputController.handleImagePaste after a sent draft", () => {
 			expect.anything(),
 		);
 
-		image = { data: ONE_PX_PNG, mimeType: "image/png" };
+		image = { data: SCREENSHOT_PNG, mimeType: "image/png" };
 		await t.controller.handleImagePaste();
 		expect(t.editor.richText()).toEqual([
-			expect.objectContaining({ type: "image", n: 1, dims: { w: 1, h: 1 } }),
+			expect.objectContaining({ type: "image", n: 1, dims: { w: 2, h: 1 } }),
 			" ",
 		]);
-		expect(t.editor.expandedText()).toBe('<IMG id="1" size="1x1" path="/tmp/h.png"/> ');
+		expect(t.editor.expandedText()).toBe('<IMG id="1" size="2x1" path="/tmp/h.png"/> ');
 	});
 });
 

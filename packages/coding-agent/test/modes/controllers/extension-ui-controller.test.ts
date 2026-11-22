@@ -21,6 +21,7 @@ import { InputController } from "../../../src/modes/controllers/input-controller
 import type { InteractiveModeContext } from "../../../src/modes/types";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
+import { encodeRawPng } from "../../../src/utils/png-encode";
 import {
 	disposeProgramStatus,
 	initProgramStatus,
@@ -244,10 +245,8 @@ describe("ExtensionUiController ask dialog", () => {
 });
 
 describe("ExtensionUiController image paste into prompts", () => {
-	const PNG = Buffer.from(
-		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-		"base64",
-	);
+	// Non-blank 2x1 PNG; solid single-pixel clipboard bitmaps are rejected at the paste boundary.
+	const PNG = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255, 255, 255]), 2, 1, 4);
 
 	beforeAll(async () => {
 		if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
