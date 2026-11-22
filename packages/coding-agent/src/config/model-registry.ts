@@ -3748,8 +3748,12 @@ export class ModelRegistry {
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
+			const catalogSuffix =
+				providerConfig.discovery.modelsUrl || providerConfig.discovery.includeHidden
+					? `:catalog:${JSON.stringify([providerConfig.discovery.modelsUrl ?? null, providerConfig.discovery.includeHidden === true])}`
+					: "";
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10${catalogSuffix}`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised

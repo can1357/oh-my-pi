@@ -1494,6 +1494,9 @@ describe("ModelRegistry runtime discovery", () => {
 		[{ type: "llama.cpp", timeoutMs: 0 }, false],
 		[{ type: "llama.cpp", timeoutMs: Number.NaN }, false],
 		[{ type: "llama.cpp", timeoutMs: "30000" }, false],
+		[{ type: "openai-models-list", modelsUrl: "https://x.invalid/m", includeHidden: true }, true],
+		[{ type: "lm-studio", modelsUrl: "https://x.invalid/m" }, false],
+		[{ type: "proxy", includeHidden: true }, false],
 		[{ type: "openai-models-list", injectV1: false }, true],
 		[{ type: "openai-models-list", injectV1: true }, true],
 		[{ type: "lm-studio", injectV1: false }, false],
@@ -2551,6 +2554,172 @@ describe("ModelRegistry runtime discovery", () => {
 		]);
 		expect(rosterFor(registry, "tts")).toEqual(["openrouter/vendor/tts-lite", "speechify/simba-3.5"]);
 		expect(rosterFor(registry, "stt")).toEqual(["x-ai/grok-stt-2.0"]);
+	});
+
+	test("native catalog URL and hidden opt-in do not reuse another roster offline", async () => {
+		const configure = (modelsUrl: string, includeHidden: boolean) =>
+			writeRawModelsJson({
+				"cache-native": {
+					baseUrl: "https://gateway.invalid/v1",
+					api: "openai-responses",
+					auth: "none",
+					discovery: { type: "openai-models-list", modelsUrl, includeHidden },
+				},
+			});
+		configure("https://gateway.invalid/catalog-a", true);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () =>
+				Response.json({ models: [{ slug: "cached-hidden", visibility: "hide", supported_in_api: true }] }),
+		});
+		await registry.refresh();
+		expect(registry.find("cache-native", "cached-hidden")?.id).toBe("cached-hidden");
+		const sameCatalog = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => {
+				throw new Error("Offline discovery must not fetch");
+			},
+		});
+		await sameCatalog.refresh("offline");
+		expect(sameCatalog.find("cache-native", "cached-hidden")?.id).toBe("cached-hidden");
+		for (const [url, hidden] of [
+			["https://gateway.invalid/catalog-a", false],
+			["https://gateway.invalid/catalog-b", true],
+		] as const) {
+			configure(url, hidden);
+			const offline = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async () => {
+					throw new Error("Offline discovery must not fetch");
+				},
+			});
+			await offline.refresh("offline");
+			expect(offline.find("cache-native", "cached-hidden")).toBeUndefined();
+		}
+	});
+
+	test("native catalogs discover slugs and require opt-in for hidden API models", async () => {
+		for (const includeHidden of [false, true]) {
+			writeRawModelsJson({
+				"native-test": {
+					baseUrl: "https://gateway.invalid/v1",
+					api: "openai-responses",
+					auth: "apiKey",
+					apiKey: "fixture-secret",
+					discovery: {
+						type: "openai-models-list",
+						modelsUrl: "https://gateway.invalid/backend-api/codex/models",
+						includeHidden,
+					},
+				},
+			});
+			const fetchMock: FetchImpl = async (input, init) => {
+				expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer fixture-secret");
+				expect(String(input)).toBe("https://gateway.invalid/backend-api/codex/models");
+				return Response.json({
+					models: [
+						{
+							slug: "canary-visible",
+							display_name: "Canary",
+							context_window: 64000,
+							supported_in_api: true,
+							supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }],
+						},
+						{ slug: "canary-hidden", visibility: "hide", supported_in_api: true },
+						{ slug: "canary-hidden-cased", visibility: "Hidden", supported_in_api: true },
+						{ slug: "canary-unsupported", visibility: "hide", supported_in_api: false },
+					],
+				});
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refresh();
+			expect(registry.find("native-test", "canary-visible")?.baseUrl).toBe("https://gateway.invalid/v1");
+			expect(registry.find("native-test", "canary-visible")?.contextWindow).toBe(64000);
+			expect(registry.find("native-test", "canary-visible")?.name).toBe("Canary");
+			expect(registry.find("native-test", "canary-visible")?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+			expect(Boolean(registry.find("native-test", "canary-hidden"))).toBe(includeHidden);
+			expect(Boolean(registry.find("native-test", "canary-hidden-cased"))).toBe(includeHidden);
+			expect(registry.find("native-test", "canary-unsupported")).toBeUndefined();
+		}
+	});
+
+	test("cross-origin discovery.modelsUrl omits Authorization and provider headers", async () => {
+		writeRawModelsJson({
+			"cross-origin-catalog": {
+				baseUrl: "https://inference.invalid/v1",
+				api: "openai-responses",
+				auth: "apiKey",
+				apiKey: "private-inference-key",
+				headers: { "X-Secret": "1" },
+				discovery: {
+					type: "openai-models-list",
+					modelsUrl: "https://catalog.invalid/models",
+				},
+			},
+		});
+		const fetchMock = routes({
+			"https://catalog.invalid/models": { models: [{ slug: "public-catalog-model", supported_in_api: true }] },
+		});
+		const registry = newRegistry(fetchMock);
+		await registry.refresh();
+		const catalogCalls = fetchMock.to("https://catalog.invalid/models");
+		expect(catalogCalls).toHaveLength(1);
+		expect(catalogCalls[0].headers.has("Authorization")).toBe(false);
+		expect(catalogCalls[0].headers.has("X-Secret")).toBe(false);
+		expect(registry.find("cross-origin-catalog", "public-catalog-model")?.baseUrl).toBe(
+			"https://inference.invalid/v1",
+		);
+	});
+
+	test("same-origin discovery.modelsUrl forwards Authorization and provider headers", async () => {
+		writeRawModelsJson({
+			"same-origin-catalog": {
+				baseUrl: "https://inference.invalid/v1",
+				api: "openai-responses",
+				auth: "apiKey",
+				apiKey: "private-inference-key",
+				headers: { "X-Secret": "1" },
+				discovery: {
+					type: "openai-models-list",
+					modelsUrl: "https://inference.invalid/catalog/models",
+				},
+			},
+		});
+		const fetchMock = routes({
+			"https://inference.invalid/catalog/models": {
+				models: [{ slug: "private-catalog-model", supported_in_api: true }],
+			},
+		});
+		const registry = newRegistry(fetchMock);
+		await registry.refresh();
+		const catalogCalls = fetchMock.to("https://inference.invalid/catalog/models");
+		expect(catalogCalls).toHaveLength(1);
+		expect(catalogCalls[0].headers.get("Authorization")).toBe("Bearer private-inference-key");
+		expect(catalogCalls[0].headers.get("X-Secret")).toBe("1");
+		expect(registry.find("same-origin-catalog", "private-catalog-model")?.baseUrl).toBe(
+			"https://inference.invalid/v1",
+		);
+	});
+
+	test("unparseable discovery.modelsUrl fails closed without forwarding credentials", async () => {
+		let seenHeaders: Headers | undefined;
+		await expect(
+			discoverOpenAIModelsList(
+				{
+					provider: "bad-models-url",
+					baseUrl: "https://inference.invalid/v1",
+					api: "openai-responses",
+					headers: { "X-Secret": "1" },
+					discovery: { type: "openai-models-list", modelsUrl: "://not-a-valid-url" },
+				},
+				{
+					fetch: async (_input, init) => {
+						seenHeaders = new Headers(init?.headers);
+						return Response.json({ models: [] });
+					},
+					getBearerApiKeyResolver: async () => "private-inference-key",
+				},
+			),
+		).resolves.toEqual([]);
+		expect(seenHeaders?.has("Authorization")).toBe(false);
+		expect(seenHeaders?.has("X-Secret")).toBe(false);
 	});
 
 	test("openai-models-list with injectV1: false lists {baseUrl}/models verbatim and drops the query from the chat base", async () => {
