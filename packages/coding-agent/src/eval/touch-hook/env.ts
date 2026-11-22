@@ -25,6 +25,8 @@ export const TOUCH_PRELOAD = "_omp_preload.cjs";
 export const TOUCH_TRACKER = "_omp_touch.cjs";
 /** The worker thread `_omp_touch.cjs` talks to the touch channel through. */
 export const TOUCH_WORKER = "_omp_touch_worker.cjs";
+/** The `runner-cache` staging name of the hook directory when the agent's cache path has whitespace. */
+export const TOUCH_HOOK_FALLBACK_STAGING = "omp-touch-hook";
 
 // Both staging layouts end in the base36 content hash. Never remove an unrelated user's preload.
 const STAGED_HOOK = /(?:^|[\\/])(?:cache[\\/]touch-hook|omp-touch-hook(?:-\d+(?:-[\w-]+)?)?)[\\/][a-z0-9]+$/;

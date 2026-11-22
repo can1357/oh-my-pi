@@ -1,4 +1,5 @@
 import { getWebKitHostPath } from "@oh-my-pi/pi-utils";
+import { sandboxEnabled } from "../../sandbox/policy";
 import type { ToolSession } from "../registry";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
@@ -158,6 +159,8 @@ export function ownBrowserKind(
 ): BrowserKind {
 	const chromium = chromiumKind(params, session);
 	const { settings } = session;
+	// The OS sandbox contains omp's Chromium but not its WebKit host: only `app: "webkit"` picks that one then.
+	if (sandboxEnabled(settings)) return chromium;
 	const webkit = resolveWebKitKind(
 		{ settingEnabled: cfgBrowserWebKit.get(settings), settingPath: cfgBrowserWebKitPath.get(settings) },
 		env,

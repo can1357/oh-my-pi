@@ -2,22 +2,12 @@
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
+import { isPublicAddress, parseIPv4 } from "../utils/ip-address";
 import { approvalCacheKeyForPath } from "./approval-cache";
 import { resolveToCwd } from "./path-utils";
 
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
 const APPROVAL_TREE_SEARCH_PREFIX = "tree\0";
-
-/** Private IPv4 ranges as `[first octet, second octet low, high]`; 224+ (multicast, reserved) is private too. */
-const PRIVATE_IPV4: readonly (readonly [number, number, number])[] = [
-	[0, 0, 255],
-	[10, 0, 255],
-	[127, 0, 255],
-	[192, 168, 168],
-	[172, 16, 31],
-	[169, 254, 254],
-	[100, 64, 127],
-];
 
 /** Entries a listing scans before it stops: the counts become lower bounds, and huge folders cannot stall a prompt. */
 const APPROVAL_FOLDER_SCAN_LIMIT = 200;
@@ -46,16 +36,12 @@ export function isApprovalPublicUrl(url: string): boolean {
 		.toLowerCase()
 		.replace(/^\[(.*)\]$/, "$1")
 		.replace(/\.+$/, "");
-	// Intranet names: a single label, or a reserved local suffix.
+	// Intranet names: a single label (IPv6 literals included: `URL` writes them dotless), or a
+	// reserved local suffix.
 	if (!host.includes(".") || /\.(local|localhost|internal)$/.test(host)) return false;
-	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-	if (v4) {
-		const a = Number(v4[1]);
-		const b = Number(v4[2]);
-		return a < 224 && !PRIVATE_IPV4.some(([first, low, high]) => a === first && b >= low && b <= high);
-	}
-	// IPv6 literals: loopback, link-local, unique-local and v4-mapped ranges are private.
-	return !host.includes(":") || !(host === "::1" || /^(fe80:|fc|fd|::ffff:)/.test(host));
+	// IPv4 literals: loopback, private, link-local, reserved and multicast ranges are private.
+	if (parseIPv4(host)) return isPublicAddress(host);
+	return true;
 }
 
 /** Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. */

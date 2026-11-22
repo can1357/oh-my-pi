@@ -1,7 +1,9 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult, SandboxSubject } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
+import { sandboxEnabled } from "../../sandbox/policy";
+import type { SandboxNetworkMode } from "../../sandbox/types";
 import type { ToolSession } from "../../sdk";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
@@ -31,6 +33,15 @@ import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
 import { relayEndpointsToSearch } from "./relay/discovery";
 import { isRelayOnly, type RelayKind } from "./relay/kind";
+import {
+	browserCallSubjects,
+	browserExecTarget,
+	chromiumSandbox,
+	HOST_DIALOGS_TARGET,
+	RELAY_TARGET,
+	sandboxNetworkMode,
+	tabExecTarget,
+} from "./sandbox";
 import { relayExtensionNotice, resolveWslRelay } from "./relay/probe";
 import { getWslNetworkingMode } from "./relay/wsl-networking";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./tern/blocks";
@@ -146,6 +157,64 @@ interface BrowserPreludeDetails {
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
 	screenshots?: ScreenshotResult[];
 	value?: unknown;
+}
+
+/**
+ * What a browser call does on the host, for the sandbox gate: the exec target of a browser omp cannot contain that
+ * an open, `targets` or tab call drives; the user's Chrome that `allowDownloads` acts through (`browser:relay`, for
+ * whatever `app` names); the host desktop popups that `chromeDialogs` and `answerChromeDialog` read and press
+ * (`browser:dialogs`); and the files and host code the call names ({@link browserCallSubjects}). Unparseable
+ * parameters name nothing: the call fails validation.
+ */
+export function browserSandboxSubjects(session: ToolSession, parameters: unknown): SandboxSubject[] {
+	const parsed = browserSchema(withStringApp(parameters));
+	if (parsed instanceof type.errors) return [];
+	const tab = getTab(parsed.name ?? DEFAULT_TAB_NAME);
+	const network = sandboxNetworkMode(session.settings);
+	const execTargets = new Set<string | undefined>();
+	switch (parsed.action) {
+		case "open":
+			// An open may keep the browser of the tab it reopens.
+			if (tab) execTargets.add(browserExecTarget(tab.browser.kind));
+			execTargets.add(selectedExecTarget(parsed, session, network));
+			break;
+		case "targets":
+			execTargets.add(selectedExecTarget({ ...parsed, target: parsed.target ?? "" }, session));
+			break;
+		case "allowDownloads":
+			execTargets.add(RELAY_TARGET);
+			break;
+		case "chromeDialogs":
+		case "answerChromeDialog":
+			execTargets.add(HOST_DIALOGS_TARGET);
+			break;
+		case "call":
+		case "run":
+		case "act":
+		case "expect":
+			if (tab) execTargets.add(tabExecTarget(tab.browser, network, session.cwd));
+			break;
+	}
+	const subjects: SandboxSubject[] = [];
+	for (const target of execTargets) if (target) subjects.push({ kind: "exec", target });
+	return [...subjects, ...browserCallSubjects(parsed, session.cwd)];
+}
+
+/**
+ * The exec target of the browser `params` select ({@link browserExecTarget}). `app: "webkit"`
+ * names its backend, which omp cannot contain, even when it does not resolve: the call installs the
+ * engine it lacks and then opens it. Nothing for any other call that fails to resolve.
+ */
+function selectedExecTarget(
+	params: BrowserParams,
+	session: ToolSession,
+	network?: SandboxNetworkMode,
+): string | undefined {
+	try {
+		return browserExecTarget(selectBrowserKind(params, session), network);
+	} catch {
+		return params.app === "webkit" ? "browser:webkit" : undefined;
+	}
 }
 
 /** Status-tree line for a completed browser call: `open main https://…`, `main.id(5).click()`, `close all`. */
@@ -590,7 +659,8 @@ async function installWebKitForOpen(
 	}
 	if (!explicit) {
 		const kind = selectBrowserKind(params, session);
-		if (kind.kind !== "headless" || params.app === "chromium") return undefined;
+		// Under the OS sandbox an automatic open never takes the WebKit engine ({@link ownBrowserKind}).
+		if (kind.kind !== "headless" || params.app === "chromium" || sandboxEnabled(session.settings)) return undefined;
 		if (!kind.headless && !VIEWER_PLATFORMS.includes(process.platform)) return undefined;
 		if (!(await chromiumNeedsDownload())) return undefined;
 	}
@@ -623,8 +693,10 @@ function matchingTab(name: string, kind: BrowserKind, opener: TabOpener): TabSes
 		return existing;
 	}
 	claimTabName(existing, opener, "replace");
+	// No open gets back the containment of a tab from another sandbox state.
+	const contained = [existing.browser.kind, kind].some(k => k.kind === "headless" && k.sandbox);
 	throw new ToolError(
-		`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
+		`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first${contained ? "" : ", or reopen it with the app and headed it was opened with"}.`,
 	);
 }
 
@@ -684,11 +756,18 @@ async function openOnKind(
 	name: string,
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
-	kind: BrowserKind,
+	requested: BrowserKind,
 	timeoutMs: number,
 	notes: readonly string[],
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
+	// omp's Chromium launches contained by the OS sandbox while it is active, and is keyed by that containment.
+	let kind = requested;
+	if (requested.kind === "headless") {
+		const { sandbox: _stale, ...chromium } = requested;
+		const sandbox = await chromiumSandbox(session);
+		kind = sandbox ? { ...chromium, sandbox } : chromium;
+	}
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
@@ -746,6 +825,7 @@ async function openOnKind(
 				cwd: session.cwd,
 				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 				signal: openSignal,
+				settings: session.settings,
 			}),
 		);
 
@@ -1206,7 +1286,7 @@ function ternNotes(tab: TernTabSession, requested: { width: number; height: numb
 function describeKind(kind: BrowserKind): string {
 	switch (kind.kind) {
 		case "headless":
-			return `managed Chromium (${kind.headless ? "headless" : "in a window"})`;
+			return `managed Chromium (${kind.headless ? "headless" : "in a window"}${kind.sandbox ? `, sandboxed for ${kind.sandbox.workspace} with network ${kind.sandbox.network}` : ""})`;
 		case "spawned":
 			return `spawned:${kind.path}`;
 		case "connected":

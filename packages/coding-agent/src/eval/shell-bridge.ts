@@ -110,6 +110,9 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
 		},
+		// A contained cell must not escape through `sh()`: the shell runs in the sandbox when it applies.
+		sandboxWorkspace: session.cwd,
+		sandboxScope: "eval",
 		// 0 disables the executor deadline: the cell's own deadline governs.
 		timeout: timeout === undefined ? 0 : timeout * 1000,
 		signal,

@@ -118,7 +118,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
 	const cwd = options.cwd ?? options.session.cwd;
 	// What the cell's own file I/O writes is recorded as the agent's edits.
-	const touchLog = await openCellTouchLog(options.session, options.onFileChange, options.parentToolCallId);
+	const touchLog = await openCellTouchLog(options.session, cwd, options.onFileChange, options.parentToolCallId);
 
 	try {
 		const installOptions = {

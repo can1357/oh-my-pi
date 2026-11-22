@@ -39,6 +39,7 @@ import {
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { SandboxRuntime } from "@oh-my-pi/pi-coding-agent/sandbox/runtime";
 import { BUILTIN_TOOLS, GrepTool, ReadTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -48,6 +49,12 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries, spillFileName, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
 import { initWorktreeFixture } from "./helpers/git-worktree";
+import {
+	beginContainedSandboxTest,
+	type ContainedSandboxTest,
+	endContainedSandboxTest,
+	SANDBOX_SUPPORTED,
+} from "./helpers/sandbox-test-state";
 
 type BridgeOptions = ConstructorParameters<typeof CursorExecHandlers>[0];
 type BridgeInit = Omit<Partial<BridgeOptions>, "tools"> & {
@@ -97,6 +104,10 @@ function stubTool(
 function textOf(result: Pick<ToolResultMessage, "content">): string {
 	return result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
+
+const del = (h: CursorExecHandlers, target: string) =>
+	h.delete(create(DeleteArgsSchema, { toolCallId: "call-del", path: target }));
+const exists = (target: string) => Bun.file(target).exists();
 
 function expectText(text: string, shown: string[], hidden: string[]): void {
 	for (const s of shown) expect(text).toContain(s);
@@ -1088,10 +1099,6 @@ describe("CursorExecHandlers advise routing (issue #5680)", () => {
 
 // Issue #5680 review: the native `delete` frame removes files directly, bypassing the tool map.
 describe("CursorExecHandlers native delete gating (issue #5680)", () => {
-	const del = (h: CursorExecHandlers, target: string) =>
-		h.delete(create(DeleteArgsSchema, { toolCallId: "call-del", path: target }));
-	const exists = (target: string) => Bun.file(target).exists();
-
 	it("deletes and reports the deleted file size, including zero-byte files", async () => {
 		const h = bridge({ allowDirectFileMutation: true, getToolContext: yolo });
 		for (const content of ["café", ""]) {
@@ -1142,6 +1149,38 @@ describe("CursorExecHandlers native delete gating (issue #5680)", () => {
 		const result = await del(h, "protected.txt");
 		expect(result.isError).toBe(true);
 		expect(textOf(result)).toContain(message);
+		expect(await exists(target)).toBe(true);
+	});
+});
+
+describe("CursorExecHandlers native delete under the OS sandbox", () => {
+	let fixture: ContainedSandboxTest;
+
+	beforeEach(async () => {
+		fixture = await beginContainedSandboxTest("cursor-delete");
+		SandboxRuntime.resetForTest(SANDBOX_SUPPORTED);
+	});
+
+	afterEach(() => endContainedSandboxTest(fixture));
+
+	it("refuses a native delete outside the writable roots, naming sandbox_request, and keeps the file", async () => {
+		// The frame removes the file with `fs.rmSync` in omp's own process, so only the gate stands between
+		// the model and a file the container would never let a contained command touch.
+		const target = path.join(fixture.outside, "victim.txt");
+		await Bun.write(target, "keep me\n");
+		const h = bridge({
+			cwd: fixture.workspace,
+			tools: { sandbox_request: {} as AgentTool },
+			allowDirectFileMutation: true,
+			getToolContext: () => ({ settings: fixture.settings }) as AgentToolContext,
+		});
+
+		const result = await del(h, target);
+
+		expect(result.isError).toBe(true);
+		const text = textOf(result);
+		expect(text).toContain("Sandbox refused `delete`");
+		expect(text).toContain("sandbox_request");
 		expect(await exists(target)).toBe(true);
 	});
 });

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Rust SDK: `SessionState` and `BashResult` struct literals need `sandbox: None` ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- A project `.env` can no longer set the names that choose omp's config or natives dir (`PI_CONFIG_FILES`, agent/config dirs, profile, XDG roots); set them in your shell or omp's own `.env` ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
 ### Added
 
 - Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, is now recorded in the omp log, so it shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
@@ -10,6 +15,15 @@
 - Added `fallbackImageCountBudget` to `models.yml`: the per-request image limit for models no catalog rule or `imageCountBudget` covers (default 5), or `off` to send every image ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
 - `/resume` folds a conversation's rewinds, edits and retries into one row that resumes its newest branch ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - Alt+E in `/resume` unfolds a conversation into its tree: the prompt each branch split after, and each resumable branch named by what it asked next ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
+- Added an opt-in OS sandbox (seatbelt on macOS, bubblewrap on Linux, processcontainer on Windows) for `bash`, eval cells, the file tools, `read`'s binary analysis, eval's `dsm`, extension and hook commands, opted-in MCP and language servers, and the `browser` helper's Chromium: writes stay in the workspace, secret stores are unreadable, and the network is off, open, or allowlisted through an egress proxy that `read`, `grep` and `ast_grep` web reads follow too. Configure it with `/sandbox`, `sandbox.*` settings (a project can only tighten them) or `PI_SANDBOX=1`; `omp --smoke-test` checks it (see `docs/sandbox.md`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- With the sandbox on, git config and hooks and the project config omp loads (`.omp/`, `.claude/`, `.mcp.json`, …) are read-only to sandboxed commands; one they create or replace is ignored until you trust it in `/sandbox`, and the eval `commit` helper runs commit hooks contained ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added the `sandbox_request` tool: a sandbox refusal names the path, host or host-side action the agent can ask for; RPC clients can read and edit the sandbox, answer its prompts and revoke grants (see `docs/rpc.md#sandbox`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added the `/sandbox` panel (terminal and Tern), the sandbox access dialog, the `sandbox_request` tool card, and a `sandboxed` badge with blocked-host and likely-denial notes on bash and eval cards ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
+### Changed
+
+- Approval modes now gate `read` and search URLs on `192.0.0.0/24`, `198.18.0.0/15` and the TEST-NET ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) like other non-public addresses ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- omp's own git no longer follows symlinks planted in `.git` in place of `HEAD`, refs, the commit message file or worktree entries, and treats a ref to a missing object as unresolved ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ### Fixed
 
@@ -37,6 +51,8 @@
 - The `computer` tool's guidance now says `UserIntervened` also comes from Windows takeovers, which wait for you to pause before they start ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
 - Fixed Auto-Learn capture running indefinitely in the background: each capture stops after `autolearn.maxTurns` model requests (default 10), or earlier when it keeps repeating a tool call, and shows a notice saying why ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
+- On Windows, a cancelled JavaScript eval cell keeps the output it printed just before the cancel, and a hung Python probe no longer delays backend discovery ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- A config file that fails validation now prints one `Error:` line naming the file and setting instead of a stack trace ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ## [19.4.4] - 2026-12-04
 
