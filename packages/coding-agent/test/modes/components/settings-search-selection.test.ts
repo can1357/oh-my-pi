@@ -45,7 +45,10 @@ describe("settings search selection", () => {
 		term.type("comp");
 		expect(selectedRow(term)).toContain("Omit Thinking summaries");
 		// `Omit Thinking summaries` leaves the `compo` results; the released rule
-		// falls to its previous (last) index instead of restarting at the top.
+		// falls to its previous (last) index instead of restarting at the top. Pages are
+		// ordered by their best match, so the last row is the last row of the last page
+		// (Providers: `Sandbox Allowed Hosts` also fuzzy-matches `compo`, which moves the
+		// Tools page ahead of Providers).
 		term.type("o");
 		expect(selectedRow(term)).toContain("Cache Bridge Compaction Tokens");
 		expect(highlightedTab(term)).toContain("Providers");

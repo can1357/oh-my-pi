@@ -51,6 +51,9 @@ import {
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
+import { renderSandboxDenialNotice } from "../sandbox/denial-notice";
+import { EVAL_EGRESS_SCOPE, SandboxRuntime } from "../sandbox/runtime";
+import type { SandboxResultMeta } from "../sandbox/types";
 import { cfgToolsMaxTimeout } from "./settings";
 
 /** Language tokens the eval tool accepts, in stable display order. */
@@ -530,6 +533,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const { backend, notice, excludeWebP } = cell;
 		if (signal?.aborted) throw new ToolAbortError();
 		session.assertEvalExecutionAllowed?.();
+		// Every cell runs contained when the sandbox applies to `eval`; the card reports it.
+		const evalSandbox = await SandboxRuntime.forScope(session.cwd, "eval");
+		const evalStartedAt = Date.now();
 
 		const languages = [backend.id];
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
@@ -593,6 +599,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		});
 		let dumped: Promise<OutputSummary> | undefined;
 		const finalizeOutput = () => (dumped ??= outputSink.dump());
+		// The refusals of the eval kernels and `sh()` hosts while this call runs are its own.
+		const evalCall = evalSandbox?.beginEgressCall([EVAL_EGRESS_SCOPE]);
 
 		try {
 			// The timeout budgets the runtime's own work; bridge waits pause it (EVAL_TIMEOUT_PAUSE_OP/RESUME_OP), and
@@ -700,32 +708,49 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
 			let outputText: string;
+			let sandboxMeta: SandboxResultMeta | undefined;
 			if (failed) {
 				cellResult.status = "error";
+				// Only the failing cell's own output, and none for a cancelled cell, as bash does.
+				sandboxMeta = evalSandbox?.resultMeta({
+					blockedSince: evalStartedAt,
+					call: evalCall,
+					output: result.cancelled ? undefined : result.output,
+				});
 				outputText =
 					result.cancelled || exitCode === undefined
 						? cellOutput || result.output || "[aborted]"
-						: [cellOutput, formatExitCodeNotice(exitCode)].filter(Boolean).join("\n\n");
+						: [cellOutput, renderSandboxDenialNotice(sandboxMeta, session, true), formatExitCodeNotice(exitCode)]
+								.filter(Boolean)
+								.join("\n\n");
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";
-				outputText =
+				sandboxMeta = evalSandbox?.resultMeta({ blockedSince: evalStartedAt, call: evalCall });
+				outputText = [
 					cellOutput ||
-					(images.length > 0
-						? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
-						: "(no output)");
+						(images.length > 0
+							? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
+							: "(no output)"),
+					// A succeeded call names only the hosts refused to its own kernels and shells.
+					renderSandboxDenialNotice(sandboxMeta, session, false),
+				]
+					.filter(Boolean)
+					.join("\n\n");
 			}
 			pushUpdate();
 
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
 			if (failed) details.isError = true;
+			if (sandboxMeta) details.sandbox = sandboxMeta;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
 				.truncationFromSummary(summary, { direction: "tail" })
 				.error(failed)
 				.done();
 		} finally {
+			evalCall?.end();
 			clearTimeout(updateTimer);
 			if (!dumped) await finalizeOutput().catch(() => {});
 		}
