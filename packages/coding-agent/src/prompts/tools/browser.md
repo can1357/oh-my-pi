@@ -96,9 +96,10 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - `fetchFile(url)`: downloads same-site/CORS URLs using page cookies (Chromium only).
 
 ## Browsers
-- Default (no `app`): relay (if enabled) > `browser.cdpUrl` > Tern > cmux > omp's own (WebKit, else managed Chromium). Subagents skip relay, Tern, and cmux — pass `app: "relay"` or `"tern"` explicitly if needed.
+- Default (no `app`): relay (if enabled) > `browser.cdpUrl` > Tern > cmux > omp's own (WebKit, else managed Chromium; Chromium only while `sandbox.enabled`). Subagents skip relay, Tern, and cmux — pass `app: "relay"` or `"tern"` explicitly if needed.
 - `app`: `"relay"` (user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed), `"own"` (omp's own; skips relay/CDP/Tern/cmux), `"auto"` (default order without relay), a CDP/relay URL (`http://127.0.0.1:9222`), or an executable path (uses omp profile unless `argv` passes `--user-data-dir`).
 - `targets({app?})` lists adoptable pages/Tern blocks; pass a returned `target`, NEVER guess. `headed`: show/hide window per open (WebKit toggles live where viewer exists; elsewhere Chromium). `insecure`: per-tab TLS bypass.
+- OS sandbox: a `file:` page in omp's Chromium cannot read other files from script; its frames, images, scripts and navigations load only files the sandbox lets omp read. Page downloads land only in the `downloads` folder and omp's temp folders.
 - WebKit: sees a visible focused window with no automation flag; `target` unsupported. Core ops are engine-native; `route`, `emulate` (`geolocation`/`locale`/`offline`), `vitals`, `reactEnable`, `init_scripts`, recording cursor overlay, and persistent `evaluate` changes inject into page world — AVOID on fingerprinting sites.
 - Relay (`app: "relay"`): no `target` opens a background tab (`url` navigates it); `target` borrows an existing tab by URL/title substring; reopening a name you or a parent opened keeps it. Multi-profile: `targets()` lists all running relays; pass a relay URL in `app` to pin one.
 {% if x11Guidance %}

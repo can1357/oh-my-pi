@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -24,10 +23,10 @@ import {
 	archiveFormatFromPath,
 	assertInMemorySize,
 	DEFAULT_ARCHIVE_LIMITS,
+	encodeArchive,
 	isWritableArchiveFormat,
 	parseArchivePathCandidates,
 	readArchiveEntries,
-	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
@@ -46,6 +45,7 @@ import {
 	cfgOperatorLspSources,
 } from "../lsp/settings";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
+import { containedFileAccess, containToolExecute, mutateFile, openReadableByteSource } from "../sandbox/file-access";
 import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
@@ -65,16 +65,7 @@ import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialF
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
-import {
-	deleteRowByKey,
-	deleteRowByRowId,
-	insertRow,
-	isSqliteFile,
-	parseSqlitePathCandidates,
-	resolveTableRowLookup,
-	updateRowByKey,
-	updateRowByRowId,
-} from "./sqlite-reader";
+import { isSqliteFile, parseSqlitePathCandidates, writeSqliteRow } from "./sqlite-reader";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
@@ -262,7 +253,7 @@ async function maybeMarkExecutableForShebang(absolutePath: string, content: stri
 		const currentMode = (await fs.stat(absolutePath)).mode & 0o7777;
 		const newMode = currentMode | 0o111;
 		if (newMode === currentMode) return false;
-		await fs.chmod(absolutePath, newMode);
+		await mutateFile({ kind: "chmod", path: absolutePath, mode: newMode });
 		return ((await fs.stat(absolutePath)).mode & 0o111) === 0o111;
 	} catch {
 		return false;
@@ -360,31 +351,6 @@ function parseSqliteWriteTarget(subPath: string, queryString: string): { table: 
 	if (!table) throw new ToolError("SQLite write path must target a table");
 	if (key?.length === 0) throw new ToolError("SQLite row writes require a non-empty row key");
 	return { table, key };
-}
-
-/** Insert (no key), update (key + JSON5 object), or delete (key + blank content) one row; returns the result line. */
-function writeSqliteRow(db: Database, table: string, key: string | undefined, content: string): string {
-	if (content.trim().length === 0) {
-		if (!key) throw new ToolError("SQLite deletes require a row key in the path");
-		const lookup = resolveTableRowLookup(db, table);
-		const deleted = lookup.kind === "pk" ? deleteRowByKey(db, table, lookup, key) : deleteRowByRowId(db, table, key);
-		return deleted > 0 ? `Deleted row '${key}' from ${table}` : `No row deleted from ${table} for key '${key}'`;
-	}
-	let row: unknown;
-	try {
-		row = Bun.JSON5.parse(content);
-	} catch (error) {
-		throw new ToolError(`SQLite write content must be valid JSON5: ${errorMessage(error)}`);
-	}
-	if (!isRecord(row)) throw new ToolError("SQLite write content must be a JSON object");
-	if (!key) {
-		insertRow(db, table, row);
-		return `Inserted row into ${table}`;
-	}
-	const lookup = resolveTableRowLookup(db, table);
-	const updated =
-		lookup.kind === "pk" ? updateRowByKey(db, table, lookup, key, row) : updateRowByRowId(db, table, key, row);
-	return updated > 0 ? `Updated row '${key}' in ${table}` : `No row updated in ${table} for key '${key}'`;
 }
 
 /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
@@ -501,7 +467,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	): Promise<AgentToolResult<WriteToolDetails>> {
 		const { absolutePath, archiveSubPath } = resolved;
 		const parentDir = path.dirname(absolutePath);
-		await fs.mkdir(parentDir, { recursive: true });
+		await mutateFile({ kind: "mkdir", path: parentDir });
 		// Canonicalize so every spelling (symlinks, a not-yet-existing archive) locks the same resource.
 		const finalPath = await fs.realpath(absolutePath).catch(async error => {
 			if (!isEnoent(error)) throw error;
@@ -511,6 +477,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const format = archiveFormatFromPath(finalPath) ?? "tar";
 		if (!isWritableArchiveFormat(format)) {
 			throw new ToolError(`Writing entries inside ${format} archives is not supported (read-only format).`);
+		}
+		// `withFileLock` flocks `<archive>.lock` on Unix other than Linux, creating it in this
+		// process. Under the sandbox the contained host creates it first (an empty append never
+		// truncates a held lock file), so the OS decides that create like the archive's own.
+		if (containedFileAccess() && process.platform !== "linux" && process.platform !== "win32") {
+			await mutateFile({ kind: "append", path: `${finalPath}.lock`, data: new Uint8Array() });
 		}
 
 		return withFileLock(
@@ -524,8 +496,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					try {
 						// A plain tar indexes lazily, so nothing upstream bounds its size; the
 						// rewrite holds every member in memory, so reject before reading any.
-						if (format === "tar") assertInMemorySize((await fs.stat(finalPath)).size, DEFAULT_ARCHIVE_LIMITS);
-						entries = await readArchiveEntries({ path: finalPath, format });
+						// Read through the (container-verified, when contained) handle: a path read here
+						// could be redirected to an archive the container denies after the realpath above.
+						const { source, close } = await openReadableByteSource(finalPath);
+						try {
+							if (format === "tar") assertInMemorySize(source.size, DEFAULT_ARCHIVE_LIMITS);
+							entries = await readArchiveEntries({ source, format });
+						} finally {
+							await close();
+						}
 					} catch (error) {
 						throw new ToolError(errorMessage(error));
 					}
@@ -541,11 +520,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				// Publish atomically under the lock; a unique temp path avoids stale leftovers.
 				const tmpPath = `${finalPath}.tmp-${process.pid}-${Bun.randomUUIDv7()}`;
 				try {
-					await writeArchive(tmpPath, format, entries);
+					await mutateFile({ kind: "write", path: tmpPath, data: await encodeArchive(format, entries) });
 					signal?.throwIfAborted();
-					await fs.rename(tmpPath, finalPath);
+					await mutateFile({ kind: "rename", from: tmpPath, to: finalPath });
 				} catch (error) {
-					await fs.rm(tmpPath, { force: true }).catch(() => {});
+					await mutateFile({ kind: "rm", path: tmpPath, recursive: false, force: true }).catch(() => {});
 					throw new ToolError(errorMessage(error));
 				}
 				return {
@@ -592,18 +571,22 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const notFound = () => new ToolError(`SQLite database '${displayPath}' not found`);
 		if (!exists) throw notFound();
 		try {
-			using db = new Database(absolutePath, { create: false, strict: true });
-			db.run("PRAGMA busy_timeout = 3000");
-			// FK enforcement is per-connection and off by default; honor REFERENCES and ON DELETE/UPDATE.
-			db.run("PRAGMA foreign_keys = ON");
+			const contained = containedFileAccess();
+			const resultText = contained
+				? await contained.request({ op: "sqlite.write", write: { dbPath: absolutePath, table, key, content } })
+				: writeSqliteRow(absolutePath, table, key, content);
 			return toolResult<WriteToolDetails>({ resolvedPath: absolutePath })
-				.text(writeSqliteRow(db, table, key, content))
+				.text(resultText)
 				.sourcePath(absolutePath)
 				.done();
 		} catch (error) {
 			if (isEnoent(error)) throw notFound();
 			throw error instanceof ToolError ? error : new ToolError(errorMessage(error));
 		}
+	}
+
+	static {
+		containToolExecute(this, tool => tool.session);
 	}
 
 	async execute(

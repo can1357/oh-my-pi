@@ -23,3 +23,7 @@ export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
 /** Probe-only session ownership and move-control daemon bridge. */
 export const SESSION_LEASE_WORKER_ARG = "__omp_worker_session_lease";
+/** Sandboxed JS eval subprocess selector (stdio-framed transport) shared by the CLI dispatcher and the JS context manager. */
+export const JS_EVAL_STDIO_WORKER_ARG = "__omp_worker_js_eval_stdio";
+/** In-sandbox shell host selector shared by the CLI dispatcher and `sandbox/shell-client.ts`. */
+export const SANDBOX_HOST_ARG = "__omp_sandbox_host";

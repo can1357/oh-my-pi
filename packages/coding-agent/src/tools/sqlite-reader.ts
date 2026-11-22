@@ -1,7 +1,8 @@
-import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
-import { formatBytes } from "@oh-my-pi/pi-utils";
+import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
+import { errorMessage, formatBytes, isRecord } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { ToolError } from "./tool-errors";
+import { peekReadableFile } from "../sandbox/file-access";
 
 const SQLITE_MAGIC = new TextEncoder().encode("SQLite format 3\0");
 
@@ -331,7 +332,7 @@ export function parseSqliteSelectorBoundaryCandidates(filePath: string): SqliteP
 
 export async function isSqliteFile(absolutePath: string): Promise<boolean> {
 	try {
-		return looksLikeSqlite(await Bun.file(absolutePath).slice(0, SQLITE_MAGIC.byteLength).bytes());
+		return await peekReadableFile(absolutePath, SQLITE_MAGIC.byteLength, looksLikeSqlite);
 	} catch {
 		return false;
 	}
@@ -610,6 +611,40 @@ export function deleteRowByKey(db: Database, table: string, pk: RowKey, key: str
 
 export function deleteRowByRowId(db: Database, table: string, key: string): number {
 	return deleteRow(db, table, null, key);
+}
+
+/**
+ * The `write` tool's row write into the existing database at `dbPath`: empty `content` deletes the
+ * row `key`, a JSON5 object updates it (or inserts one when `key` is absent). Returns the result
+ * line; throws `ToolError` for bad input and the driver's error (`ENOENT` included) otherwise.
+ * Shared by the tool and the sandbox host, which runs it contained.
+ */
+export function writeSqliteRow(dbPath: string, table: string, key: string | undefined, content: string): string {
+	using db = new Database(dbPath, { create: false, strict: true });
+	db.run("PRAGMA busy_timeout = 3000");
+	// FK enforcement is per-connection and off by default; honor REFERENCES and ON DELETE/UPDATE.
+	db.run("PRAGMA foreign_keys = ON");
+	if (content.trim().length === 0) {
+		if (!key) throw new ToolError("SQLite deletes require a row key in the path");
+		const lookup = resolveTableRowLookup(db, table);
+		const deleted = lookup.kind === "pk" ? deleteRowByKey(db, table, lookup, key) : deleteRowByRowId(db, table, key);
+		return deleted > 0 ? `Deleted row '${key}' from ${table}` : `No row deleted from ${table} for key '${key}'`;
+	}
+	let row: unknown;
+	try {
+		row = Bun.JSON5.parse(content);
+	} catch (error) {
+		throw new ToolError(`SQLite write content must be valid JSON5: ${errorMessage(error)}`);
+	}
+	if (!isRecord(row)) throw new ToolError("SQLite write content must be a JSON object");
+	if (!key) {
+		insertRow(db, table, row);
+		return `Inserted row into ${table}`;
+	}
+	const lookup = resolveTableRowLookup(db, table);
+	const updated =
+		lookup.kind === "pk" ? updateRowByKey(db, table, lookup, key, row) : updateRowByRowId(db, table, key, row);
+	return updated > 0 ? `Updated row '${key}' in ${table}` : `No row updated in ${table} for key '${key}'`;
 }
 
 /** "N more rows" phrase for rows behind `shown` (`N+` / `~N` for capped or estimated counts); null when none remain. */

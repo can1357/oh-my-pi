@@ -22,6 +22,10 @@ export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefin
 			const { describeBrowserCallBudget } = require("./actions") as typeof import("./actions");
 			return describeBrowserCallBudget(session, parameters, cellTimeoutMs);
 		},
+		sandboxSubjects(parameters) {
+			const { browserSandboxSubjects } = require("./actions") as typeof import("./actions");
+			return browserSandboxSubjects(session, parameters);
+		},
 		// The documentation promises omp's own browser for an open without `app`; while
 		// the relay takes that open, the prompt says so: the only browser in relay-only
 		// mode, otherwise naming where `app: "auto"` goes instead.

@@ -11,6 +11,8 @@
  * — if the env var is set, omp trusts that the migration has been done.
  */
 
+// First: drops directory/profile names a project's dotenv files set before anything below resolves them.
+import "./dotenv-provenance";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1098,6 +1100,11 @@ export function getAvatarCacheDir(): string {
 /** Get the directory holding the `bun` stub a compiled omp appends to its JS eval kernel's PATH (~/.omp/cache/bun-stub). */
 export function getBunStubDir(): string {
 	return dirs.rootSubdir(path.join("cache", "bun-stub"), "cache");
+}
+
+/** Get the directory holding the staged touch hook files, one hashed subdirectory per version (<agent cache dir>/touch-hook). */
+export function getTouchHookDir(): string {
+	return path.join(getAgentCacheDir(), "touch-hook");
 }
 
 /** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed). */
