@@ -23,7 +23,14 @@ import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
 import { relayEndpointsToSearch } from "./relay/discovery";
 import { isRelayOnly, type RelayKind } from "./relay/kind";
-import { browserCallSubjects, browserExecTarget, chromiumSandbox, sandboxNetworkMode, tabExecTarget } from "./sandbox";
+import {
+	browserCallSubjects,
+	browserExecTarget,
+	chromiumSandbox,
+	isHeadedChromium,
+	sandboxNetworkMode,
+	tabExecTarget,
+} from "./sandbox";
 import { relayExtensionNotice, resolveWslRelay } from "./relay/probe";
 import { getWslNetworkingMode } from "./relay/wsl-networking";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./tern/blocks";
@@ -162,7 +169,10 @@ export function browserSandboxSubjects(session: ToolSession, parameters: unknown
 	}
 	const subjects: SandboxSubject[] = [];
 	for (const target of execTargets) if (target) subjects.push({ kind: "exec", target });
-	return [...subjects, ...browserCallSubjects(parsed, session.cwd)];
+	return [
+		...subjects,
+		...browserCallSubjects(parsed, session.cwd, tab !== undefined && isHeadedChromium(tab.browser)),
+	];
 }
 
 /**
