@@ -2134,8 +2134,9 @@ fn load_local_config(
 	let home_dir = std::env::var_os("HOME")
 		.or_else(|| std::env::var_os("USERPROFILE"))
 		.map(std::path::PathBuf::from);
-	let head_ref = std::fs::read_to_string(common_dir.join("HEAD"))
+	let head_ref = read_git_file(&common_dir.join("HEAD"), HEAD_LIMIT, false)
 		.ok()
+		.and_then(|bytes| String::from_utf8(bytes).ok())
 		.and_then(|head| {
 			head
 				.trim()
