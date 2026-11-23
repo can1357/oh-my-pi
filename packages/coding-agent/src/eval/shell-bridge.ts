@@ -22,7 +22,7 @@ import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { cfgBashGitGuard } from "../exec/settings";
-import { sessionResolveContext } from "../internal-urls/context";
+import { sessionResolveContext, sessionSandboxWritableRoots } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { ovnfsCommand } from "../task/settings";
 import type { ToolSession } from "../tools";
@@ -122,6 +122,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		},
 		// A contained cell must not escape through `sh()`: the shell runs in the sandbox when it applies.
 		sandboxWorkspace: session.cwd,
+		sandboxExtraWrite: sessionSandboxWritableRoots(session),
 		sandboxScope: "eval",
 		timeout: seconds * 1000,
 		deadline,

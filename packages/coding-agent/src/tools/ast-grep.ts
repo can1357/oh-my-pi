@@ -25,7 +25,7 @@ import { singleLine } from "../utils/text-width";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import type { AstGrepToolDetails } from "./details/ast-grep";
-import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
+import { MaterializedUrlFiles, materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { webUrlSandboxSubjects } from "./web-url-subjects";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
@@ -83,6 +83,7 @@ async function runMultiTargetAstGrep(
 	base: AstFindOptions,
 	commonBasePath: string,
 	skip: number,
+	urlFiles: MaterializedUrlFiles,
 ): Promise<AstFindResult> {
 	const collected: AstFindMatch[] = [];
 	const capacity = skip + DEFAULT_AST_LIMIT + 1;
@@ -93,13 +94,16 @@ async function runMultiTargetAstGrep(
 	let filesSearched = 0;
 	let limitReached = false;
 	for (const target of targets) {
-		const targetResult = await containedAstGrep({
-			...base,
-			path: target.basePath,
-			glob: target.glob,
-			offset: 0,
-			limit: capacity,
-		});
+		// A fetched web page is omp's own file, outside every container root: it is searched in omp.
+		const targetResult = await urlFiles.search(target.basePath, () =>
+			containedAstGrep({
+				...base,
+				path: target.basePath,
+				glob: target.glob,
+				offset: 0,
+				limit: capacity,
+			}),
+		);
 		totalMatches += targetResult.totalMatches;
 		filesWithMatches += targetResult.filesWithMatches;
 		filesSearched += targetResult.filesSearched;
@@ -210,6 +214,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				tier: resolveToolTier(this, params),
 			});
 			const filesystem = urlFilesystem.shellFilesystem();
+			const urlFiles = new MaterializedUrlFiles();
 			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
 				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
 				cwd: this.session.cwd,
@@ -224,6 +229,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 						signal,
 						this.name,
 					);
+					urlFiles.add(materialized.path);
 					return { sourcePath: materialized.path, immutable: true };
 				},
 			});
@@ -232,8 +238,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			const base: AstFindOptions = { patterns: [pattern], lang: params.lang, includeMeta: true, signal, filesystem };
 			const result = await rerunWithGrammars(() =>
 				multiTargets
-					? runMultiTargetAstGrep(multiTargets, base, searchPath, skip)
-					: containedAstGrep({ ...base, path: searchPath, glob: globFilter, offset: skip }),
+					? runMultiTargetAstGrep(multiTargets, base, searchPath, skip, urlFiles)
+					: urlFiles.search(searchPath, () =>
+							containedAstGrep({ ...base, path: searchPath, glob: globFilter, offset: skip }),
+						),
 			);
 
 			const normalizedParseErrors = (result.parseErrors ?? []).map(
