@@ -164,6 +164,7 @@ function entryId(list: string, value: string): string {
 	return `${list}:entry:${value.replaceAll("%", "%25").replaceAll("=", "%3D")}`;
 }
 
+/** The test terminal knows nothing of its emoji support, so the warning mark is the theme's one-cell fallback `▲`, not `⚠`. */
 const flat = (text: string): string => text.replace(/[│\s]+/g, " ");
 
 describe("/sandbox sheet in a plain terminal", () => {
@@ -456,7 +457,7 @@ describe("/sandbox sheet in a plain terminal", () => {
 			ignored: [{ id: "sandbox.network.allowedHosts", reason: "dropped" }],
 		});
 		// The ignored setting is named without the common prefix.
-		expect(s.screen()).toMatch(/network\.allowedHosts ⚠\s+dropped/);
+		expect(s.screen()).toMatch(/network\.allowedHosts ▲\s+dropped/);
 		const before = s.screen().split("\n").length;
 		s.handle.setNotice("unknown path token $HOME");
 		expect(s.screen()).toContain("unknown path token $HOME");
@@ -625,6 +626,22 @@ describe("/sandbox sheet in a plain terminal", () => {
 		expect(wide.screen()).toContain("~/project dir");
 	});
 
+	it("keeps tabs, line breaks and escapes of a list entry out of the prefs page, and still maps its row back to the entry", () => {
+		const hostile = "a\tb\n\x1b[31mc=%41\x7f\x85";
+		const s = open({ allowedHosts: [hostile] });
+		// Network page.
+		s.press("tab", "tab");
+		const props = JSON.stringify(s.props());
+		for (const raw of ["\\t", "\\n", "\\u001b"]) expect(props).not.toContain(raw);
+		const id = s
+			.props()
+			.sections.flatMap(section => section.rows)
+			.find(candidate => candidate.id.startsWith("allowedHosts:entry:"))?.id;
+		expect(id).toBe("allowedHosts:entry:a%09b%0A%1B[31mc%3D%2541%7F%85");
+		s.send({ type: "change", item: id!, value: "" });
+		expect(s.calls).toEqual([["remove", "allowedHosts", hostile]]);
+	});
+
 	describe("network modes the host cannot enforce", () => {
 		const missing =
 			'Network mode "allow" needs slirp4netns on this host; missing: slirp4netns. Install it to use it.';
@@ -634,8 +651,8 @@ describe("/sandbox sheet in a plain terminal", () => {
 			const s = open({ networkMode: "deny", networkUnavailable: unavailable });
 			s.press("tab", "tab");
 			const page = flat(s.screen());
-			expect(page).toContain('allow ⚠ Network mode "allow" needs slirp4netns');
-			expect(page).toContain('allowlist ⚠ Network mode "allowlist" is unavailable: no namespaces.');
+			expect(page).toContain('allow ▲ Network mode "allow" needs slirp4netns');
+			expect(page).toContain('allowlist ▲ Network mode "allowlist" is unavailable: no namespaces.');
 		});
 
 		it("never writes an unavailable option: stepping onto it shows its reason as a notice", () => {
@@ -644,7 +661,7 @@ describe("/sandbox sheet in a plain terminal", () => {
 			expect(s.screen()).not.toContain("Rejected");
 			s.press("down", "right");
 			expect(s.calls).toEqual([]);
-			expect(flat(s.screen())).toContain('Rejected ⚠ Network mode "allow" needs');
+			expect(flat(s.screen())).toContain('Rejected ▲ Network mode "allow" needs');
 			s.press("enter", "left");
 			expect(s.calls).toEqual([]);
 		});
@@ -662,7 +679,7 @@ describe("/sandbox sheet in a plain terminal", () => {
 
 		it("shows the reason on the Overview when the sandbox is not active and the configured mode is the unavailable one", () => {
 			const s = open({ status: { state: "off" }, networkMode: "allow", networkUnavailable: { allow: missing } });
-			expect(flat(s.screen())).toContain('Network allow ⚠ Network mode "allow" needs');
+			expect(flat(s.screen())).toContain('Network allow ▲ Network mode "allow" needs');
 			s.term.dispose();
 			const fine = open({ status: { state: "off" }, networkMode: "deny", networkUnavailable: { allow: missing } });
 			expect(fine.screen()).not.toContain("slirp4netns");
