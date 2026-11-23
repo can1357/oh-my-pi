@@ -28,7 +28,7 @@ import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { formatSandboxCallDenial } from "../sandbox/gate";
 import type { SandboxAccessDenial } from "../sandbox/runtime";
-import { containingSandbox } from "../sandbox/file-access";
+import { containingSandbox, outsideContainedFileAccess } from "../sandbox/file-access";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { HostUndecided, primaryRequest, type RequestHostGuard, withRequestHostGuard } from "../web/host-guard";
 import { findParallelApiKey } from "../web/parallel";
@@ -690,6 +690,23 @@ export async function materializeReadUrlToFile(
 	const contentPath = path.join(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
 	await Bun.write(contentPath, content);
 	return { path: contentPath, details };
+}
+
+/**
+ * The files {@link materializeReadUrlToFile} wrote for one search call: omp's own temp files, holding
+ * only the response body, outside every container root, so a search of one runs in omp.
+ */
+export class MaterializedUrlFiles {
+	readonly #paths = new Set<string>();
+
+	add(file: string): void {
+		this.#paths.add(path.resolve(file));
+	}
+
+	/** `search()`, outside contained file access when `target` is one of these files. */
+	search<T>(target: string, search: () => T): T {
+		return this.#paths.has(path.resolve(target)) ? outsideContainedFileAccess(search) : search();
+	}
 }
 
 export async function executeReadUrl(
