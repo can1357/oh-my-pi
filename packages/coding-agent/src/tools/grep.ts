@@ -43,7 +43,7 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
-import { materializeSearchUrl, parseReadUrlTarget } from "./fetch";
+import { MaterializedUrlFiles, materializeSearchUrl, parseReadUrlTarget } from "./fetch";
 import { webUrlSandboxSubjects } from "./web-url-subjects";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches, groupedOutputRows } from "./grouped-file-output";
@@ -637,6 +637,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			const rawEntries = searchEntries.length > 0 ? searchEntries : ["."];
 			const pathSpecs = await parsePathSpecs(rawEntries, this.session.cwd);
 			const filesystem = urlFilesystem.shellFilesystem();
+			// A fetched web page is omp's own temp file, outside every container root: search it in
+			// omp, as the notebook projections below are. It holds only the response body omp wrote.
+			const urlFiles = new MaterializedUrlFiles();
 			const {
 				resolvedPaths,
 				displayMap,
@@ -669,7 +672,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					cwd: this.session.cwd,
 					internalUrlAction: "search",
 					filesystem: urlFilesystem,
-					resolveExternalUrl: rawPath => materializeSearchUrl(this.session, rawPath, signal, this.name),
+					resolveExternalUrl: async rawPath => {
+						const resolved = await materializeSearchUrl(this.session, rawPath, signal, this.name);
+						if (resolved) urlFiles.add(resolved.sourcePath);
+						return resolved;
+					},
 					surfaceExactFilePaths: true,
 					fanOutFileTargets: true,
 					multipathStatHint: " (`path` list entries must each exist relative to cwd)",
@@ -775,30 +782,32 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								}))
 							: (multiTargets ?? []);
 						for (const target of targets) {
-							const targetResult = await containedGrep(
-								{
-									pattern: normalizedPattern,
-									path: target.basePath,
-									glob: target.glob,
-									recursive: target.bareGlob === true,
-									ignoreCase,
-									multiline: effectiveMultiline,
-									hidden: true,
-									gitignore: useGitignore,
-									// Skills are often linked into place, file by file or whole trees; read follows those links too.
-									followLinks: target.basePath.startsWith("skill://"),
-									maxCount: nativeMaxCount,
-									contextBefore: normalizedContextBefore,
-									contextAfter: normalizedContextAfter,
-									maxColumns: DEFAULT_MAX_COLUMN,
-									mode: effectiveOutputMode,
-									maxCountPerFile: nativeMaxCountPerFile,
-									exclude: exclusionsForRoot(exclusions, this.session.cwd, target.basePath),
-									signal,
-									timeoutMs: SEARCH_GREP_TIMEOUT_MS,
-									filesystem,
-								},
-								undefined,
+							const targetResult = await urlFiles.search(target.basePath, () =>
+								containedGrep(
+									{
+										pattern: normalizedPattern,
+										path: target.basePath,
+										glob: target.glob,
+										recursive: target.bareGlob === true,
+										ignoreCase,
+										multiline: effectiveMultiline,
+										hidden: true,
+										gitignore: useGitignore,
+										// Skills are often linked into place, file by file or whole trees; read follows those links too.
+										followLinks: target.basePath.startsWith("skill://"),
+										maxCount: nativeMaxCount,
+										contextBefore: normalizedContextBefore,
+										contextAfter: normalizedContextAfter,
+										maxColumns: DEFAULT_MAX_COLUMN,
+										mode: effectiveOutputMode,
+										maxCountPerFile: nativeMaxCountPerFile,
+										exclude: exclusionsForRoot(exclusions, this.session.cwd, target.basePath),
+										signal,
+										timeoutMs: SEARCH_GREP_TIMEOUT_MS,
+										filesystem,
+									},
+									undefined,
+								),
 							);
 							literalFallback ??= targetResult.literalFallback;
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
@@ -833,29 +842,31 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							literalFallback,
 						};
 					} else {
-						result = await containedGrep(
-							{
-								pattern: normalizedPattern,
-								path: searchPath,
-								glob: globFilter,
-								recursive: scope.bareGlob,
-								ignoreCase,
-								multiline: effectiveMultiline,
-								hidden: true,
-								gitignore: useGitignore,
-								followLinks: searchPath.startsWith("skill://"),
-								maxCount: nativeMaxCount,
-								contextBefore: normalizedContextBefore,
-								contextAfter: normalizedContextAfter,
-								maxColumns: DEFAULT_MAX_COLUMN,
-								mode: effectiveOutputMode,
-								maxCountPerFile: nativeMaxCountPerFile,
-								exclude: exclusionsForRoot(exclusions, this.session.cwd, searchPath),
-								signal,
-								timeoutMs: SEARCH_GREP_TIMEOUT_MS,
-								filesystem,
-							},
-							undefined,
+						result = await urlFiles.search(searchPath, () =>
+							containedGrep(
+								{
+									pattern: normalizedPattern,
+									path: searchPath,
+									glob: globFilter,
+									recursive: scope.bareGlob,
+									ignoreCase,
+									multiline: effectiveMultiline,
+									hidden: true,
+									gitignore: useGitignore,
+									followLinks: searchPath.startsWith("skill://"),
+									maxCount: nativeMaxCount,
+									contextBefore: normalizedContextBefore,
+									contextAfter: normalizedContextAfter,
+									maxColumns: DEFAULT_MAX_COLUMN,
+									mode: effectiveOutputMode,
+									maxCountPerFile: nativeMaxCountPerFile,
+									exclude: exclusionsForRoot(exclusions, this.session.cwd, searchPath),
+									signal,
+									timeoutMs: SEARCH_GREP_TIMEOUT_MS,
+									filesystem,
+								},
+								undefined,
+							),
 						);
 						skippedOversizedCount = result.skippedOversized ?? 0;
 						binaryMatches = result.binaryMatches ?? [];
