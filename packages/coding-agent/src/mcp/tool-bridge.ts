@@ -6,7 +6,7 @@
 import * as path from "node:path";
 import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
 import type { MCPProgress } from "../tools/mcp-progress";
-import type { AgentToolContext, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
@@ -928,7 +928,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		toolCallId: string,
 		params: unknown,
 		onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
-		ctx: AgentToolContext,
+		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		const settle = this.observeCall?.(toolCallId);
