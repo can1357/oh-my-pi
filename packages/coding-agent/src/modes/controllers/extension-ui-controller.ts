@@ -59,7 +59,7 @@ import {
 	type TextField,
 } from "../../tools/html-form/parse";
 import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
-import { formMedia, HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../ui/forms/html-form";
+import { formMedia, type HtmlFormAction, HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../ui/forms/html-form";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
 import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
 import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
@@ -174,6 +174,12 @@ function givenFormAnswers(
 	}
 	return changed ? withNotes(data, notes) : undefined;
 }
+
+/** The form buttons of a caller that tells declining from cancelling; see `ExtensionUIDialogOptions.onDismiss`. */
+const DISMISS_ACTIONS: readonly HtmlFormAction[] = [
+	{ id: "decline", label: "Decline" },
+	{ id: "cancel", label: "Cancel" },
+];
 
 export class ExtensionUiController {
 	#extensionTerminalInputUnsubscribers = new Set<() => void>();
@@ -837,12 +843,17 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
+		const onDismiss = dialogOptions.onDismiss;
 		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
 				form,
 				{
 					onSubmit: (data, notes) => settle(withNotes(data, notes)),
 					onCancel: () => settle(undefined),
+					onAction: id => {
+						if (id === "decline" || id === "cancel") onDismiss?.(id);
+						settle(undefined);
+					},
 					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
 						settle({ ...withNotes(data, notes), timedOut: true });
@@ -862,6 +873,8 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
+					// A caller that tells declining from cancelling (an MCP elicitation) gets both as buttons beside Submit.
+					actions: onDismiss ? DISMISS_ACTIONS : undefined,
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
