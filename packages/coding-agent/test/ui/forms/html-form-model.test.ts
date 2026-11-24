@@ -48,6 +48,34 @@ const textarea = `<form><label>Notes <textarea name="notes"></textarea></label><
 const twoFields = `<form><label>A <input name="a"></label><label>B <input name="b"></label></form>`;
 
 describe("html form model", () => {
+	it("presses an action beside Submit without submitting, whatever the fields hold", () => {
+		const onAction = vi.fn();
+		const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+		const actions = [
+			{ id: "decline", label: "Decline" },
+			{ id: "cancel", label: "Cancel" },
+		];
+		const model = new HtmlFormModel(
+			parseHtmlForm(`<form><label>Name <input name="name" required></label></form>`),
+			{ onSubmit, onCancel: vi.fn(), onAction },
+			{ actions },
+		);
+		model.key(keyEvent("tab")); // the Submit row
+		model.key(keyEvent("right")); // Decline
+		expect(model.pressed()?.id).toBe("decline");
+		model.key(keyEvent("enter"));
+		// The required name is still empty: declining needs no valid answers.
+		expect(onAction).toHaveBeenCalledWith("decline");
+		model.key(keyEvent("left"));
+		model.key(keyEvent("left")); // wraps past Submit to Cancel
+		model.key(keyEvent("enter"));
+		expect(onAction).toHaveBeenLastCalledWith("cancel");
+		// A click on an action button in Tern.
+		model.action("action:decline", "actions/action:decline");
+		expect(onAction).toHaveBeenLastCalledWith("decline");
+		expect(onSubmit).not.toHaveBeenCalled();
+	});
+
 	it("flags rule breaks without blocking Submit, an empty required field once passed over", () => {
 		const { model, press, onSubmit } = dialog(`<form>
 <label>Name <input name="name" required></label>
