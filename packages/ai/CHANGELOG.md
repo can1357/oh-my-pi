@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `SPECSTREAM_API_KEY` as the env key for the `specstream` provider ([#20345](https://github.com/can1357/oh-my-pi/pull/20345) by [@Specstreamai](https://github.com/Specstreamai))
 - Thinking blocks in streamed replies now include a `duration` field with the time the model spent thinking, in milliseconds. Saved replies keep their thinking time.
 
 ### Fixed

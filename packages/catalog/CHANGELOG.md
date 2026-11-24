@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added the `web/specstream` search model ([#20345](https://github.com/can1357/oh-my-pi/pull/20345) by [@Specstreamai](https://github.com/Specstreamai))
 - `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header` and `session-header`) now accept any header name.
 
 ### Changed
