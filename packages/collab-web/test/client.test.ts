@@ -8,7 +8,7 @@ import type {
 	SubagentProgressPayload,
 } from "@oh-my-pi/pi-wire";
 import { GuestClient } from "../src/lib/client";
-import { COLLAB_PROTO } from "../src/lib/link";
+import { COLLAB_PROTO, encodeBase64Url } from "../src/lib/link";
 import { CollabSocket } from "../src/lib/socket";
 import { assistant, guestClient, message, TIMESTAMP, userEntry } from "./helpers/Ucollabweb1";
 
@@ -45,8 +45,10 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-function guest(live = true, entries: SessionEntry[] = []) {
-	const client = guestClient();
+function guest(live = true, entries: SessionEntry[] = [], formSupport = false) {
+	const client = formSupport
+		? new GuestClient(`roomroomroom1234#${encodeBase64Url(new Uint8Array(32))}`, "tester", { formSupport: true })
+		: guestClient();
 	clients.push(client);
 	const apply = client.applyFrameForTest.bind(client);
 	const snap = () => client.getSnapshot();
@@ -99,6 +101,51 @@ it("keeps existing entries visible during resync and appends queued live entries
 		stream: null,
 		streamDone: false,
 	});
+});
+
+it("retains a form until accepted and reports a rejected replay without queuing it", () => {
+	const { client, apply, snap } = guest();
+	const request = { reqId: 11, kind: "form" as const, title: "Questions", html: "<form></form>" };
+	apply({ t: "ui-request", request });
+	client.sendUiResponse(11, { fields: ["draft"] });
+	expect(snap().uiRequest).toEqual(request);
+	expect(snap().uiFormStatus).toBe("pending");
+	apply({ t: "ui-request", request });
+	expect(snap().uiFormStatus).toBe("rejected");
+	client.sendUiResponse(11, { fields: ["corrected"] });
+	expect(snap().uiFormStatus).toBe("pending");
+	apply({ t: "ui-request-end", reqId: 11 });
+	expect(snap().uiRequest).toBeNull();
+	expect(snap().uiFormStatus).toBe("idle");
+});
+
+it("advertises forms on open and rejoin while accepting an old welcome and requests", () => {
+	const { sent, open } = captureSent();
+	const { client, apply, snap, welcome } = guest(true, [], true);
+	client.sendAbort();
+	open();
+	welcome();
+	apply({ t: "ui-request", request: { reqId: 10, kind: "editor", title: "Old host", prefill: "draft" } });
+	expect(snap().uiRequest?.kind).toBe("editor");
+	client.sendUiResponse(10, "answer");
+	apply(REJOIN);
+	const hellos = sent.filter(frame => frame.t === "hello");
+	expect(hellos).toHaveLength(2);
+	expect(hellos.every(frame => frame.t === "hello" && frame.capabilities?.includes("form-v2") &&
+		!frame.capabilities?.includes("form"))).toBe(true);
+	expect(sent).toContainEqual({ t: "ui-response", reqId: 10, value: "answer" });
+});
+
+it("does not advertise forms by default on open or rejoin", () => {
+	const { sent, open } = captureSent();
+	const { client, apply, welcome } = guest();
+	client.sendAbort();
+	open();
+	welcome();
+	apply(REJOIN);
+	const hellos = sent.filter(frame => frame.t === "hello");
+	expect(hellos).toHaveLength(2);
+	expect(hellos.every(frame => frame.t === "hello" && !frame.capabilities?.includes("form-v2"))).toBe(true);
 });
 
 it("restarts the snapshot timeout on progress and cancels it once the advertised count arrives", () => {
