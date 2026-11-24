@@ -1,4 +1,4 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-wire";
 // A leaf import, not the pi-utils root: RPC hosts bundle this module for Node, and the
 // root pulls in `bun:sqlite` and `bun:ffi`.
 import { flattenLine } from "@oh-my-pi/pi-utils/format";

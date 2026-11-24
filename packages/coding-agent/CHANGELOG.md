@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Writable Collab browser guests can answer a complete Ask form with its context. Older guests keep field-by-field prompts ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added the `mediaNotices` option to the HTML form parser ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
