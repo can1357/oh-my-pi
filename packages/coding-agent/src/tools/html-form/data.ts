@@ -1,4 +1,4 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-wire";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
 	type ChoiceField,

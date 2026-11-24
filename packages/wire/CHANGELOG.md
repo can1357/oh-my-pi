@@ -76,6 +76,9 @@
 - Added a TSP checkout event to indicate when a pane displays its checkout view.
 - Added a waiting state for agent tray cards when an agent is running but waiting on its own agents or jobs.
 - Extended the TSP toggle event to support the open state used by menus and selectable controls, including the selected item ID when available.
+- Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added `waiting` on agent tray cards: the agent runs, but its current call only waits on its own agents or jobs.
+- TSP `toggle` also accepts the `open` state Tern sends for menus and selectable controls, including the item id when supplied.
 
 ## [19.1.0] - 2026-11-21
 
