@@ -83,6 +83,14 @@ it("keeps /context focused fullscreen during a live turn and restores the draft"
 		mode.handleToolsCommand();
 		expect(mode.shell.overlays.open()).toBe(false);
 		expect(mode.shell.dock.slot("report").occupied()).toBe(true);
+		await mode.handleContextCommand(true);
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.shell.dock.slot("report").occupied()).toBe(true);
+		await screen.waitFor(rows => rows.some(row => row.includes("System tools")));
+		const detailReport = screen.screen().join("\n");
+		expect(detailReport).toContain("System tools");
+		expect(detailReport).toContain("Skills");
+		expect(detailReport).toContain("None");
 	} finally {
 		release.resolve();
 		try {
