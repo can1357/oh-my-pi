@@ -2349,6 +2349,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (err) {
 			logger.warn("Failed to restore session draft", { error: String(err) });
 		}
+		this.#eventController.composerPrediction.restore();
 
 		// Subscribe to agent events
 		this.#subscribeToAgent();
