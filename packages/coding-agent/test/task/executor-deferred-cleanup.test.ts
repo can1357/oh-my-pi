@@ -36,8 +36,9 @@ function mockSession(opts: {
 }): AgentSession {
 	const { emit, subscribe } = sessionEvents();
 	const state = { messages: [] as AssistantMessage[] };
+	const defaults = childSessionDefaults();
 	return {
-		...childSessionDefaults(),
+		...defaults,
 		state,
 		subscribe,
 		prompt: async () => {
@@ -50,7 +51,10 @@ function mockSession(opts: {
 		getLastAssistantMessage: () => state.messages[state.messages.length - 1],
 		getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 		abort: opts.abort ?? (async () => {}),
-		dispose: opts.dispose ?? (async () => {}),
+		dispose: async () => {
+			await defaults.dispose();
+			await opts.dispose?.();
+		},
 	} as unknown as AgentSession;
 }
 
