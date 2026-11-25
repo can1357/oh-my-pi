@@ -93,9 +93,13 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 		const creationGate = Promise.withResolvers<void>();
 		const creationStarted = Promise.withResolvers<CreateAgentSessionOptions>();
 		const lateDisposed = Promise.withResolvers<void>();
+		const lateDefaults = createSessionDefaults();
 		const lateSession = {
-			...createSessionDefaults(),
-			dispose: async () => lateDisposed.resolve(),
+			...lateDefaults,
+			dispose: async () => {
+				await lateDefaults.dispose();
+				lateDisposed.resolve();
+			},
 		} as unknown as AgentSession;
 		let lateInstall = registry.get("late-generation");
 		mockCreateAgentSession(async options => {
