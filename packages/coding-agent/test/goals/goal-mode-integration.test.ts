@@ -8,8 +8,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ModeCommandResult, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -22,6 +23,8 @@ import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
+import { submitDraft } from "../helpers/tcodingagen16";
+import { key, sendKey } from "../ui/composer/harness";
 
 interface InputWaiter {
 	done: Promise<void>;
@@ -116,7 +119,7 @@ describe("InteractiveMode goal mode integration", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 	}
 
-	function startGoal(): Promise<boolean> {
+	function startGoal(): Promise<ModeCommandResult> {
 		return mode.handleGoalModeCommand("Ship the release");
 	}
 
@@ -174,6 +177,61 @@ describe("InteractiveMode goal mode integration", () => {
 
 		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
+	});
+
+	it("restores a rich stash after local goal actions without repeating the slash command", async () => {
+		await initMode();
+		await startGoal();
+		const savedImage = image("aGVsbG8=");
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+
+		for (const [command, enabled] of [
+			["/goal show", true],
+			["/goal budget 120", true],
+			["/goal pause", false],
+			["/goal resume", true],
+			["/goal drop", false],
+		] as const) {
+			setDraftAttachments([savedImage], ["file:///saved.png"]);
+			mode.composer.setText("saved [Image #1]");
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			mode.composer.setText(command);
+			mode.composer.setText(""); // Enter detaches the submitted text before onSubmit.
+			await submitDraft(mode.composer, command);
+			expect(mode.goalModeEnabled).toBe(enabled);
+			expect(mode.composer.expandedText()).toBe("saved [Image #1]");
+			expectDraftAttachments([savedImage], ["file:///saved.png"]);
+			mode.composer.clearDraft({ recall: false });
+		}
+	});
+
+	it("restores the stash when the /goal set dialog is cancelled", async () => {
+		await initMode();
+		vi.spyOn(mode, "showHookEditor").mockResolvedValue(undefined);
+		mode.composer.setText("saved draft");
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		mode.composer.setText("/goal set");
+		mode.composer.setText(""); // Enter detaches the submitted text before onSubmit.
+
+		await submitDraft(mode.composer, "/goal set");
+
+		expect(mode.composer.text()).toBe("saved draft");
+		expect(mode.goalModeEnabled).toBe(false);
+	});
+
+	it("keeps a rejected goal objective in front of the untouched stash", async () => {
+		await initMode();
+		await startGoal();
+		mode.composer.setText("saved draft");
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		mode.composer.setText("/goal another objective");
+		mode.composer.setText(""); // Enter detaches the submitted text before onSubmit.
+
+		await submitDraft(mode.composer, "/goal another objective");
+		expect(mode.composer.text()).toBe("/goal another objective");
+		mode.composer.clearDraft({ recall: false });
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		expect(mode.composer.text()).toBe("saved draft");
 	});
 
 	type DraftInput = Pick<SubmittedUserInput, "images" | "imageLinks">;
@@ -428,6 +486,77 @@ describe("InteractiveMode goal mode integration", () => {
 		await shutdown;
 		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await waiter.done;
+	});
+
+	it("returns a dropped slash objective to the editor without consuming the stash", async () => {
+		await initMode();
+		const savedImage = image("aGVsbG8=");
+		setDraftAttachments([savedImage], ["file:///stash.png"]);
+		mode.composer.setText("saved [Image #1]");
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+
+		const waiter = await armInputWaiter();
+		mode.composer.setText("/goal ship the release");
+		mode.composer.setText(""); // Enter detaches the submitted text before onSubmit.
+		await submitDraft(mode.composer, "/goal ship the release");
+		await waiter.done;
+		expect(waiter.input()?.text).toBe("ship the release");
+		expect(mode.composer.text()).toBe("");
+		// Abort real session preflight after the pending objective enters prompt().
+		// AgentSession reports a dropped user prompt; cancelling the UI submission
+		// itself would not exercise that hand-back path.
+		const { promise: preflightEntered, resolve: enterPreflight } = Promise.withResolvers<void>();
+		const { promise: releasePreflight, resolve: release } = Promise.withResolvers<void>();
+		const getApiKey = session.modelRegistry.getApiKey.bind(session.modelRegistry);
+		vi.spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async (...args) => {
+			enterPreflight();
+			await releasePreflight;
+			return getApiKey(...args);
+		});
+		const dispatch = submitInteractiveInput(mode, session, waiter.input()!);
+		await preflightEntered;
+		const aborting = session.abort({ goalReason: "internal" });
+		release();
+		await Promise.all([dispatch, aborting]);
+		expect(mode.composer.text()).toBe("ship the release");
+		mode.composer.clearDraft({ recall: false });
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		expect(mode.composer.expandedText()).toBe("saved [Image #1]");
+		expectDraftAttachments([savedImage], ["file:///stash.png"]);
+	});
+
+	it("continues the goal across an untouched restored draft, but pauses for ordinary edits", async () => {
+		await initMode();
+		await startGoal();
+		const savedImage = image("aGVsbG8=");
+		setDraftAttachments([savedImage], ["file:///stash.png"]);
+		mode.composer.setText("saved [Image #1]");
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		expect(mode.composer.expandedText()).toBe("saved [Image #1]");
+
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+		vi.advanceTimersByTime(800);
+		await waiter.done;
+		const input = waiter.input();
+		expect(input?.customType).toBe("goal-continuation");
+		expect(mode.composer.expandedText()).toBe("saved [Image #1]");
+		expect(mode.composer.pendingImages).toEqual([savedImage]);
+		if (!input) throw new Error("expected goal continuation");
+		expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+		mode.finishPendingSubmission(input);
+
+		sendKey(mode.composer.node, mode.composer.field, key("x"));
+		const edited = mode.composer.expandedText();
+		const nextWaiter = await armInputWaiter();
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+		expect(nextWaiter.input()).toBeUndefined();
+		expect(mode.composer.expandedText()).toBe(edited);
+		mode.cancelGoalContinuation();
+		mode.onInputCallback?.({ text: "cleanup", cancelled: true, started: false });
+		await nextWaiter.done;
 	});
 
 	it("stops repeated goal continuations when identical tool evidence adds no new signal", async () => {
@@ -821,6 +950,100 @@ describe("InteractiveMode goal mode integration", () => {
 			await mode.handleGuidedGoalCommand("ship it");
 
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+		});
+
+		it("restores the stashed composer as soon as the kickoff is accepted, before its turn completes", async () => {
+			await initMode();
+			const savedImage = image("c2F2ZWQ=");
+			const submittedImage = image("bmV3");
+			setDraftAttachments([savedImage], ["file:///saved.png"]);
+			mode.composer.setText("saved [Image #1]");
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			setDraftAttachments([submittedImage], ["file:///submitted.png"]);
+			mode.composer.setText("/guided-goal ship [Image #1]");
+
+			const accepted = Promise.withResolvers<void>();
+			const turn = Promise.withResolvers<void>();
+			const promptSpy = vi.spyOn(session, "prompt").mockImplementation(async (_text, options) => {
+				expect(mode.composer.text()).toBe("");
+				expect(mode.composer.pendingImages).toEqual([]);
+				expect(options?.images).toEqual([submittedImage]);
+				options?.onAccepted?.();
+				accepted.resolve();
+				await turn.promise;
+				return true;
+			});
+			mode.composer.setText(""); // Enter detaches submitted text before invoking onSubmit.
+			const submission = submitDraft(mode.composer, "/guided-goal ship [Image #1]");
+			await accepted.promise;
+			expect(mode.composer.expandedText()).toBe("saved [Image #1]");
+			expectDraftAttachments([savedImage], ["file:///saved.png"]);
+			turn.resolve();
+			await submission;
+			expect(promptSpy).toHaveBeenCalledTimes(1);
+			expect(mode.composer.expandedText()).toBe("saved [Image #1]");
+		});
+
+		it("retains a rejected guided-goal attempt without consuming the stash", async () => {
+			await initMode();
+			mode.composer.setText("saved draft");
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			mode.composer.setText("/guided-goal ship");
+			const pending = Promise.withResolvers<boolean>();
+			vi.spyOn(session, "prompt").mockImplementation(() => pending.promise);
+			mode.composer.setText("");
+			const submission = submitDraft(mode.composer, "/guided-goal ship");
+			expect(mode.composer.text()).toBe("");
+			pending.resolve(false);
+			await submission;
+			expect(mode.composer.text()).toBe("/guided-goal ship");
+			mode.composer.clearDraft({ recall: false });
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			expect(mode.composer.text()).toBe("saved draft");
+		});
+
+		it("restores the stash immediately after a streaming kickoff is queued", async () => {
+			await initMode();
+			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			mode.composer.setText("saved draft");
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			mode.composer.setText("/guided-goal ship");
+			mode.composer.setText("");
+			await submitDraft(mode.composer, "/guided-goal ship");
+			expect(session.agent.peekFollowUpQueue()).toHaveLength(1);
+			expect(mode.composer.text()).toBe("saved draft");
+		});
+
+		it("keeps the attempted slash command and stash when a streaming kickoff fails to enqueue", async () => {
+			await initMode();
+			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			mode.composer.setText("saved draft");
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			mode.composer.setText("/guided-goal ship");
+			vi.spyOn(session.agent, "followUp").mockImplementationOnce(() => {
+				throw new Error("enqueue failed");
+			});
+			mode.composer.setText("");
+			await submitDraft(mode.composer, "/guided-goal ship");
+			expect(session.agent.peekFollowUpQueue()).toHaveLength(0);
+			expect(mode.composer.text()).toBe("/guided-goal ship");
+			mode.composer.clearDraft({ recall: false });
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			expect(mode.composer.text()).toBe("saved draft");
+		});
+
+		it("preserves a rejected bare guided-goal command ahead of the stash", async () => {
+			cfgGoalEnabled.set(session.settings, false);
+			await initMode();
+			mode.composer.setText("saved draft");
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			mode.composer.setText("/guided-goal");
+			mode.composer.setText("");
+			await submitDraft(mode.composer, "/guided-goal");
+			expect(mode.composer.text()).toBe("/guided-goal");
+			mode.composer.clearDraft({ recall: false });
+			sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+			expect(mode.composer.text()).toBe("saved draft");
 		});
 	});
 });
