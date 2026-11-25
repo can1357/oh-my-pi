@@ -10,6 +10,7 @@ import { SessionManager } from "../../src/session/session-manager";
 import { buildSessionContextView, computeSessionContextCategories } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
 import {
+	computeContextUsageDetails,
 	computeNonMessageBreakdown,
 	invalidateToolSchemaMetadata,
 	type SystemPromptSources,
@@ -354,6 +355,7 @@ describe("context snapshot tool schemas", () => {
 			expect(entry.text.match(/example query/g) ?? []).toHaveLength(spec.description ? 1 : 0);
 			expect(entry.tokens).toBe(tokens);
 			expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(tokens);
+			expect(computeContextUsageDetails(session).tools).toEqual([{ name: spec.name, tokens }]);
 			expect(session.getContextUsage()?.tokens).toBe(tokens + agent.tokenizer.countTokens(session.systemPrompt));
 		};
 		check();
