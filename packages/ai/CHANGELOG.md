@@ -296,6 +296,9 @@
 
 - Fixed Codex requests incorrectly sending a service tier to accounts whose plans do not support it.
 - Successful OAuth token refreshes now restore normal account selection after a temporary refresh outage.
+### Added
+
+- Auth-gateway hosts can set `fallbackModels` to retry failed JSON requests with other models ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
 
 ## [19.2.0] - 2026-11-25
 
