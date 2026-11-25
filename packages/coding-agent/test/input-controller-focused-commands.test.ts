@@ -91,6 +91,7 @@ describe("focused subagent view slash commands", () => {
 		["/session", "handleSessionCommand", []],
 		["/session info", "handleSessionCommand", []],
 		["/context", "handleContextCommand", []],
+		["/context all", "handleContextCommand", [true]],
 		["/usage", "handleUsageCommand", []],
 		["/jobs", "handleJobsCommand", [{ full: false }]],
 		["/jobs full", "handleJobsCommand", [{ full: true }]],
