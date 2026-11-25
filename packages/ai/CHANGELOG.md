@@ -320,11 +320,6 @@
 
 - Fixed Codex requests incorrectly sending a service tier to accounts whose plans do not support it.
 - Successful OAuth token refreshes now restore normal account selection after a temporary refresh outage.
-- Codex requests no longer send a service tier to an account whose own plan does not offer it.
-### Fixed
-
-- Successful OAuth refreshes now clear refresh-failure backoff so healthy accounts stop triggering usage-aware fallback after an outage ([#20454](https://github.com/can1357/oh-my-pi/issues/20454)).
-- Error classification now recognizes Bedrock `content_filtered` message stops, Anthropic's "Output blocked by content filtering policy" and Gemini's "blocked by content filters" wording as non-retryable content blocks ([#17304](https://github.com/can1357/oh-my-pi/pull/17304) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.2.0] - 2026-11-25
 
