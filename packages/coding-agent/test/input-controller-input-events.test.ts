@@ -8,6 +8,7 @@ import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/ext
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -111,6 +112,7 @@ async function createHarness(factory: ExtensionFactory) {
 	const draft = () => ({ images: editor.pendingImages, links: editor.pendingImageLinks });
 	return {
 		ctx,
+		controller,
 		editor,
 		session,
 		prompt,
@@ -193,6 +195,24 @@ describe("interactive native input ingress", () => {
 		expect(h.draft()).toEqual({ images: [transformedImage], links: ["local://new.jpeg"] });
 	});
 
+	for (const decision of ["handles", "empties"] as const) {
+		it(`Ctrl+Enter restores a rich stash when its input hook ${decision} the next submission`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", () => (decision === "handles" ? { handled: true } : { text: "", images: [] }));
+			});
+			h.draftWithImage("saved [Image #1]");
+			h.controller.handleStash();
+			h.editor.setText("intervening input");
+
+			await h.pressSubmit(FOLLOW_UP);
+
+			expect(h.prompt).not.toHaveBeenCalled();
+			expect(h.editor.expandedText()).toBe('saved <IMG id="1" path="local://original.png"/>');
+			expect(h.editor.pendingImages).toEqual([originalImage]);
+			expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
+		});
+	}
+
 	it.each([{ handled: true }, { text: "", images: [] }])(
 		"Ctrl+Enter preserves a newer draft when its delayed hook returns %p",
 		async result => {
@@ -271,6 +291,54 @@ describe("interactive native input ingress", () => {
 		expect(h.editor.expandedText()).toBe('=> second\n\nnewer <IMG id="1" path="local://newer.jpg"/>');
 		expect(h.editor.pendingImages).toEqual([newerImage]);
 		expect(h.ctx.showError).toHaveBeenCalledWith("queue rejected");
+	});
+
+	it("Ctrl+Enter /queue hands a detached idle list's tail to its first entry and leaves the editor clear on acceptance", async () => {
+		const h = await createHarness(() => {});
+		h.session.isStreaming = false;
+		let submitted: Parameters<InteractiveModeContext["startPendingSubmission"]>[0] | undefined;
+		h.ctx.startPendingSubmission = vi.fn((input: Parameters<InteractiveModeContext["startPendingSubmission"]>[0]) => {
+			submitted = input;
+			return { ...input, cancelled: false, started: false };
+		});
+		h.ctx.onInputCallback = vi.fn();
+		h.draftWithImage("/queue 1. first [Image #1]\n2. second");
+
+		await h.pressSubmit(FOLLOW_UP);
+		expect(submitted?.text).toBe('first <IMG id="1" path="local://original.png"/>');
+		expect(submitted?.images).toEqual([originalImage]);
+		expect(submitted?.followUps).toEqual([{ text: "second", richText: ["second"], images: undefined }]);
+		expect(h.session.followUp).not.toHaveBeenCalled();
+		expect(h.editor.expandedText()).toBe("");
+		submitted?.onAccepted?.();
+		expect(h.editor.expandedText()).toBe("");
+		expect(h.editor.pendingImages).toEqual([]);
+		expect(h.editor.pendingImageLinks).toEqual([]);
+	});
+
+	it("Ctrl+Enter /queue does not consume a stash made during its input hook", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const h = await createHarness(pi => {
+			pi.on("input", async () => {
+				entered.resolve();
+				await release.promise;
+			});
+		});
+		h.editor.setText("/queue queued");
+		const submitting = h.pressSubmit(FOLLOW_UP);
+		await entered.promise;
+		h.draftWithImage("later [Image #1]", newerImage, "local://newer.jpg");
+		h.controller.handleStash();
+		release.resolve();
+		await submitting;
+		expect(h.session.followUp.mock.calls).toEqual([["queued", undefined, { richText: undefined }]]);
+		expect(h.editor.text()).toBe("");
+		expect(h.editor.pendingImages).toEqual([]);
+		h.controller.handleStash();
+		expect(h.editor.expandedText()).toBe('later <IMG id="1" path="local://newer.jpg"/>');
+		expect(h.editor.pendingImages).toEqual([newerImage]);
+		expect(h.editor.pendingImageLinks).toEqual(["local://newer.jpg"]);
 	});
 
 	it("Ctrl+Enter /queue keeps a newer draft typed while its input hook ran", async () => {
