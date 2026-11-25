@@ -4,7 +4,7 @@ import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -175,11 +175,8 @@ function givenFormAnswers(
 	return changed ? withNotes(data, notes) : undefined;
 }
 
-/** The form buttons of a caller that tells declining from cancelling; see `ExtensionUIDialogOptions.onDismiss`. */
-const DISMISS_ACTIONS: readonly HtmlFormAction[] = [
-	{ id: "decline", label: "Decline" },
-	{ id: "cancel", label: "Cancel" },
-];
+/** The Decline button of a caller that tells declining from cancelling; see `ExtensionUIDialogOptions.onDismiss`. */
+const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
 export class ExtensionUiController {
 	#extensionTerminalInputUnsubscribers = new Set<() => void>();
@@ -845,15 +842,21 @@ export class ExtensionUiController {
 		} as const;
 		const onDismiss = dialogOptions.onDismiss;
 		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
+			// Tell a caller that tells declining from cancelling how the form ended; the dialog closes whatever it does.
+			const dismiss = (action: "decline" | "cancel" | undefined): void => {
+				try {
+					if (action) onDismiss?.(action);
+				} catch (error) {
+					logger.warn("Form dialog onDismiss threw", { action, error: String(error) });
+				}
+				settle(undefined);
+			};
 			const model = new HtmlFormModel(
 				form,
 				{
 					onSubmit: (data, notes) => settle(withNotes(data, notes)),
-					onCancel: () => settle(undefined),
-					onAction: id => {
-						if (id === "decline" || id === "cancel") onDismiss?.(id);
-						settle(undefined);
-					},
+					onCancel: () => dismiss("cancel"),
+					onAction: id => dismiss(id === "decline" ? "decline" : undefined),
 					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
 						settle({ ...withNotes(data, notes), timedOut: true });
@@ -873,8 +876,8 @@ export class ExtensionUiController {
 					focused: false,
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
-					// A caller that tells declining from cancelling (an MCP elicitation) gets both as buttons beside Submit.
-					actions: onDismiss ? DISMISS_ACTIONS : undefined,
+					// A caller that tells declining from cancelling (an MCP elicitation) also gets Decline beside Cancel.
+					actions: onDismiss ? DECLINE_ACTIONS : undefined,
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
