@@ -99,6 +99,7 @@ interface RefSnapshot {
 	readonly kind: AgentRef["kind"];
 	readonly parentId: AgentRef["parentId"];
 	readonly parentSessionKey: AgentRef["parentSessionKey"];
+	readonly rootSessionId: AgentRef["rootSessionId"];
 	readonly status: AgentRef["status"];
 	readonly session: AgentSessionHandle | null;
 	readonly sessionFile: string | null;
@@ -108,6 +109,7 @@ interface RefSnapshot {
 	readonly history: AgentRef["history"];
 	readonly lifecycle: AgentRef["lifecycle"];
 	readonly runsElsewhere: AgentRef["runsElsewhere"];
+	readonly activeTime: AgentRef["activeTime"];
 }
 
 /** Worker → main: which ref generation the worker means. */
@@ -155,6 +157,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			kind: ref.kind,
 			parentId: ref.parentId,
 			parentSessionKey: ref.parentSessionKey,
+			rootSessionId: ref.rootSessionId,
 			status: ref.status,
 			session: ref.session,
 			sessionFile: ref.sessionFile,
@@ -164,6 +167,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			history: ref.history,
 			lifecycle: ref.lifecycle,
 			runsElsewhere: ref.runsElsewhere,
+			activeTime: ref.activeTime,
 		}) satisfies RefSnapshot,
 	decode: data => {
 		if (!isRefIdentity(data)) throw new Error("Malformed agent ref identity");
@@ -188,6 +192,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.kind = snapshot.kind;
 	ref.parentId = snapshot.parentId;
 	ref.parentSessionKey = snapshot.parentSessionKey;
+	ref.rootSessionId = snapshot.rootSessionId;
 	ref.status = snapshot.status;
 	ref.session = snapshot.session;
 	ref.sessionFile = snapshot.sessionFile;
@@ -197,6 +202,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.history = snapshot.history;
 	ref.lifecycle = snapshot.lifecycle;
 	if (snapshot.runsElsewhere) ref.runsElsewhere = true;
+	ref.activeTime = snapshot.activeTime;
 	return ref;
 }
 
