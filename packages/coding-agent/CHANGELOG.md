@@ -70,6 +70,11 @@
 - Session titles are more reliable with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now explains how to log in again ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool shows Authorization, Cookie, Set-Cookie and Proxy-Authorization header values as `[redacted]` in both `request(id)` and `requests()`, and its description says so ([#19582](https://github.com/can1357/oh-my-pi/issues/19582), [#20427](https://github.com/can1357/oh-my-pi/pull/20427) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Bash loads approved `.envrc` and opt-in `.env` files without a `direnv` executable on `PATH`, using the exact file contents checked for approval.
+- URL reads keep cookies across redirects, follow meta refresh, and fall back to the headless browser when a site blocks plain fetch.
+- URL reads use the native reader for X, YouTube, docs.rs, Discourse, and Mastodon; raw reads still skip site-specific rendering.
+- Debugger attach detects the target executable natively, and Windows eval probes no longer need `taskkill.exe` for cleanup.
+- ACP `usage_update` now carries the context size at which omp will auto-compact under `_meta.compaction.thresholdTokens`, so clients can show it beside the full window
 
 ### Fixed
 
