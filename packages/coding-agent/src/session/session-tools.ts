@@ -912,6 +912,12 @@ export class SessionTools {
 		};
 	}
 
+	/** Reads the current discovery result without changing the session's skill state. */
+	async discoverCurrentSkills(): Promise<readonly Skill[]> {
+		resetCapabilities();
+		return (await this.#discoverSkills()).discovered.skills;
+	}
+
 	/** Diagnostics produced while loading the current skills. */
 	get skillWarnings(): SkillWarning[] {
 		return this.#skillWarnings;

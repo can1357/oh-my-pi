@@ -8967,6 +8967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const reloadable = this.#tools.skillsReloadable;
 		return {
 			skills: this.skills,
+			discoverSkills: reloadable ? () => this.#tools.discoverCurrentSkills() : undefined,
 			refreshSkills: reloadable
 				? async () => {
 						await this.refreshSkills();

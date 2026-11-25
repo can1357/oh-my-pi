@@ -1,15 +1,16 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
-import { type ManagedSkillScope, sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
+import { writeManagedSkill } from "../autolearn/managed-skills";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
-import { assertVisibleSkillIsAddressable, isNameClaimedByAuthoredSkill } from "../extensibility/skills";
+import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { managedSkillToolLocation } from "./managed-skill-location";
 
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
@@ -47,16 +48,6 @@ function textResult(text: string, details: Record<string, unknown>, isError?: tr
 	return { content: [{ type: "text", text }], ...(isError && { isError }), details };
 }
 
-function isClaimedSkillName(name: string): boolean {
-	let safeName: string;
-	try {
-		safeName = sanitizeSkillName(name);
-	} catch {
-		return false;
-	}
-	return isNameClaimedByAuthoredSkill(safeName);
-}
-
 /**
  * Persists a lesson to long-term memory and, given a `skill` payload, mints/enhances a managed skill.
  * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, or `local` memory backend.
@@ -87,47 +78,6 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		if (!cfgAutolearnEnabled.get(session.settings)) return null;
 		const stores = cfgMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session);
 		return stores ? new LearnTool(session) : null;
-	}
-
-	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
-		const memoryMessage = await this.#storeLesson(toolCallId, params);
-		const skill = params.skill;
-		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
-
-		// A managed skill resolves below an authored one of the same name, so minting it would never surface.
-		if (skill.action === "create" && isClaimedSkillName(skill.name)) {
-			return textResult(
-				`${memoryMessage}. Did not create managed skill "${skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
-				{ skill: null, shadowed: true },
-				true,
-			);
-		}
-		let scope: ManagedSkillScope;
-		try {
-			if (!skill.scope && skill.action === "update") assertVisibleSkillIsAddressable(sanitizeSkillName(skill.name));
-			({ scope } = await writeManagedSkill(
-				{
-					...skill,
-					origin: { generator: "learn", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
-				},
-				{ scope: skill.scope, cwd: this.session.cwd },
-			));
-		} catch (err) {
-			throw new Error(`${memoryMessage}, but the managed skill could not be written: ${errorMessage(err)}`);
-		}
-		const verb = skill.action === "create" ? "Created" : "Updated";
-		try {
-			await this.session.refreshSkills?.();
-		} catch (err) {
-			throw new Error(
-				`${memoryMessage}. ${verb} ${scope} managed skill "${skill.name}", but refreshing session skills failed: ${errorMessage(err)}`,
-			);
-		}
-		return textResult(`${memoryMessage}. ${verb} ${scope} managed skill "${skill.name}".`, {
-			skill: skill.name,
-			action: skill.action,
-			scope,
-		});
 	}
 
 	/** Stores (or queues) the lesson and returns how; throws when nothing was stored, so no skill is written. */
@@ -164,5 +114,52 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		// Throws before queueing when global scope has no destination or the outbox cannot persist the lesson.
 		await state.enqueueRetain(toolCallId, [{ content: params.memory, context: params.context, scope: params.scope }]);
 		return "Lesson queued for retention";
+	}
+
+	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
+		const lesson = this.#storeLesson(toolCallId, params);
+		const skill = params.skill;
+		if (!skill) return textResult(`${await lesson}.`, { skill: null });
+
+		// Queue by name before awaiting storage. A later edit cannot pass this one,
+		// and a failed lesson never changes the skill.
+		const write = writeManagedSkill(
+			{
+				...skill,
+				origin: { generator: "learn", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
+			},
+			managedSkillToolLocation(this.session, skill.scope),
+			async name => {
+				await lesson;
+				return skill.action !== "create" || !isNameClaimedByAuthoredSkill(name);
+			},
+		);
+		const [memoryMessage, result] = await Promise.all([lesson, write]).catch(async err => {
+			// Invalid names can fail before storage finishes. Report a partial outcome
+			// only if the lesson actually made it to the backend.
+			const stored = await lesson;
+			throw new Error(`${stored}, but the managed skill could not be written: ${errorMessage(err)}`);
+		});
+		if (!result) {
+			return textResult(
+				`${memoryMessage}. Did not create managed skill "${skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
+				{ skill: null, shadowed: true },
+				true,
+			);
+		}
+		const { scope } = result;
+		const verb = skill.action === "create" ? "Created" : "Updated";
+		try {
+			await this.session.refreshSkills?.();
+		} catch (err) {
+			throw new Error(
+				`${memoryMessage}. ${verb} ${scope} managed skill "${skill.name}", but refreshing session skills failed: ${errorMessage(err)}`,
+			);
+		}
+		return textResult(`${memoryMessage}. ${verb} ${scope} managed skill "${skill.name}".`, {
+			skill: skill.name,
+			action: skill.action,
+			scope,
+		});
 	}
 }

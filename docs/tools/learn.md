@@ -40,14 +40,14 @@
 ## Flow
 
 1. `LearnTool.createIf(...)` checks `autolearn.enabled`, the supported backend, and Hindsight configuration when that backend is selected.
-2. `execute(...)` stores the lesson before attempting any skill mutation:
-   - Mnemopi: for `scope: "global"`, first resolves `state.getGlobalRetainTarget()`, which throws under `per-project` scoping before anything is stored or any skill is written; then calls `rememberScoped(...)` (with that target for a global lesson) with `source: "coding-agent-learn"`, `importance: 0.8`, `scope: "bank"`, fact and entity extraction enabled, `veracity: "tool"`, `memoryType: "fact"`, and session/cwd/context metadata. A thrown storage error is reported as `Mnemopi did not store the lesson: <reason>`; the return value is not checked.
+2. With a `skill` payload, `execute(...)` reserves the name before it waits for lesson storage. No skill write occurs until the lesson succeeds:
+   - Mnemopi: `rememberToolFact(...)` stores and extracts a fact with session, directory, and context metadata. For a global lesson, `state.getGlobalRetainTarget()` selects the target before the write. The tool waits for the write and reports failures as `Mnemopi did not store the lesson: <reason>`.
    - Local backend: calls `localBackend.save(...)`, which normalizes and writes a project-scoped `learned.md`; `stored === 0` is treated as failure.
    - Local backend: rejects `scope: "global"` with `Global memory scope is not available with the local memory backend.` before storing or writing a skill.
    - Hindsight: awaits `state.enqueueRetain(toolCallId, [{ content: memory, context, scope }])`, which writes the lesson to the same [durable outbox as retain](./retain.md) before the lesson is reported as queued. A global lesson is retained untagged; `enqueueRetain` throws before queueing or writing a skill while `hindsight.globalScope` is off (`Hindsight global scope is off; set hindsight.globalScope to true to enable it.`), under `per-project` scoping (`Hindsight global scope requires global or per-project-tagged scoping.`), or when the outbox is full or unwritable.
 3. If `skill` is absent, the tool returns after the memory write/queue.
 4. If `skill.action == "create"`, the tool checks the lowercased/validated name against active authored skills. A conflict returns an error result after the lesson has already been stored or queued.
-5. Otherwise, `writeManagedSkill(...)` records provenance and writes the skill. If it fails, the error reports that the lesson succeeded.
+5. `writeManagedSkill(...)` records provenance and writes the skill in the reserved turn. If the skill write fails, the error reports that the lesson succeeded.
 6. After a skill write, `learn` calls the session's `refreshSkills` callback when available. A refresh error reports that both writes succeeded; it does not undo them.
 
 ## Modes / Variants

@@ -351,9 +351,22 @@ describe("managed-skills primitives", () => {
 		it("keeps the project store independent of the global store across create, update, and delete", async () => {
 			await write("create", "same", "global body", "Global.");
 			// A same-named global skill must not block a project create.
-			await writeManagedSkill({ action: "create", name: "same", description: "Project.", body: "v1", origin }, project);
-			await writeManagedSkill({ action: "update", name: "same", description: "Project.", body: "v2", origin }, project);
+			await writeManagedSkill(
+				{ action: "create", name: "same", description: "Project.", body: "v1", origin },
+				project,
+			);
+			const updateOrigin = { generator: "learn", sessionId: "project-session" } as const;
+			await writeManagedSkill(
+				{ action: "update", name: "same", description: "Project.", body: "v2", origin: updateOrigin },
+				project,
+			);
 			expect(await bodyOf(projectSkillFile("same"))).toContain("v2");
+			const { frontmatter } = parseFrontmatter(await Bun.file(projectSkillFile("same")).text(), { rawKeys: true });
+			expect(readManagedSkillProvenance(frontmatter)).toMatchObject({
+				generator: "learn",
+				created: expect.any(String),
+				sessions: ["project-session"],
+			});
 			expect(await bodyOf(skillFile("same"))).toContain("global body");
 
 			await deleteManagedSkill("same", project);

@@ -99,10 +99,10 @@ Current registered skill providers:
    - `codex`
 7. `opencode` (priority 55)
 8. `omp-managed` (priority 5) — auto-learn skills from `src/discovery/builtin.ts`. Discovery always runs, but only `autolearn.enabled` allows writing and prompts to learn. Authored skills take precedence. Two stores:
-   - project (`omp-managed:project`): `~/.omp/agent/project-managed-skills/<project-key>/<name>/SKILL.md`. Linked worktrees of a standard Git checkout share the primary checkout's store. Sharing is not guaranteed for submodules or separate Git directories. Outside a repository, the working directory identifies the project. The key combines a readable path tail with a SHA-256 prefix of the canonical root.
+   - project (`omp-managed:project`): `~/.omp/agent/project-managed-skills/<project-key>/<name>/SKILL.md`. Registered linked worktrees of a standard Git checkout share the primary checkout's store. Unregistered directories use their own stores. Sharing is not guaranteed for submodules or separate Git directories. Outside a repository, the working directory identifies the project. The key combines a readable path tail with a SHA-256 prefix of the canonical root.
    - global (`omp-managed:user`): `~/.omp/agent/managed-skills/<name>/SKILL.md`, loaded in every session.
 
-Choose the store per call with `manage_skill.scope` or `learn`'s `skill.scope`. Without a scope, create uses global; update and delete target the visible managed copy, project before global. A linked skill cannot be changed. Only the global store root may link to an existing directory.
+Choose the store per call with `manage_skill.scope` or `learn`'s `skill.scope`. Without a scope, create uses global; update and delete target the managed copy visible to that session, project before global. A skill excluded by discovery requires an explicit scope. Manual skills remain addressable. A linked skill cannot be changed. Only the global store root may link to an existing directory.
 
 Both stores record the writing tool, dates, and contributing sessions and projects in `x-omp-provenance` frontmatter. The `/skills learned` and `/skills forget <name>` commands operate on the global store, including shadowed skills.
 

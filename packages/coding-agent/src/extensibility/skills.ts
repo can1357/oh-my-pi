@@ -308,19 +308,6 @@ export function withExplicitSkills(skills: Skill[], explicit: readonly Skill[]):
 	return [...skills.filter(skill => !names.has(skill.name)), ...explicit];
 }
 
-/** Never let an unscoped edit reach behind an authored skill or an on-disk alias. */
-export function assertVisibleSkillIsAddressable(name: string): void {
-	const visible = getActiveSkills().find(skill => skill.name === name);
-	if (
-		visible &&
-		(visible._source?.provider !== MANAGED_SKILLS_PROVIDER_ID || path.basename(visible.baseDir) !== name)
-	) {
-		throw new Error(
-			`The visible skill "${name}" is not an addressable managed copy. Specify a managed scope to edit a hidden copy.`,
-		);
-	}
-}
-
 export interface LoadSkillsFromDirOptions {
 	/** Directory to scan for skills */
 	dir: string;
@@ -699,6 +686,8 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 export interface SkillRediscoveryHost {
 	/** The holder's current skills. */
 	skills: readonly Skill[];
+	/** Discovers the holder's current skills without changing its registry or prompt. */
+	discoverSkills?: () => Promise<readonly Skill[]>;
 	/** Rediscovers the holder's own skills in place and returns them; absent when the list is fixed. */
 	refreshSkills?: () => Promise<readonly Skill[]>;
 	/** Stores a re-pointed fixed list, so later reads and subagents spawned from the holder use it. */

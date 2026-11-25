@@ -54,7 +54,7 @@
 ## Side Effects
 
 - Filesystem: writes or deletes `<agent-dir>/managed-skills/<name>/SKILL.md` (global) or `<agent-dir>/project-managed-skills/<project-key>/<name>/SKILL.md` (project); the default agent directory is `~/.omp/agent`. `<project-key>` is a readable path tail plus a SHA-256 prefix of the canonical project root. Neither store is inside the repository.
-- Linked worktrees of a standard Git checkout share the primary checkout's store. Submodules and separate Git directories do not guarantee this. Outside a repository, the working directory identifies the project.
+- Registered linked worktrees of a standard Git checkout share the primary checkout's store. An unregistered checkout uses its own store. Submodules and separate Git directories do not guarantee sharing. Outside a repository, the working directory identifies the project.
 - Network: none.
 - Session state: reads `autolearn.enabled` during tool creation and refreshes the active skill list after a successful mutation when `refreshSkills` is available.
 - Background work: none.
@@ -87,3 +87,4 @@
 - The `x-omp-provenance` block records the last writer (`manage_skill` or `learn`), creation and update dates, contributing session IDs, and working directories. An update keeps the original creation date, if present, and moves repeat contributors to the end of each list. The system prompt does not show the block.
 - Use `/skills learned` to review global managed skills and `/skills forget <name>` to delete them. Use `manage_skill` with `scope: "project"` to delete a project copy.
 - If an authored skill or an alias owns the visible name, unscoped edits fail. An explicit scope selects the managed copy directly.
+- Unscoped edits use the calling session's discovery rules. `ignoredSkills` excludes a skill from those edits; `manualSkills` only hides it from the prompt.
