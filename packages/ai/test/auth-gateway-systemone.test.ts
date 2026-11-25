@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type ImageContent, type JudgmentRequest, NativeJudge } from "@oh-my-pi/pi-ai";
+import type { AuthGatewayRouteOptions } from "@oh-my-pi/pi-ai/auth-gateway";
 import { buildGatewayApiKeyResolver } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -87,11 +88,15 @@ describe("auth-gateway POST /v1/systemone", () => {
 		await gw?.close();
 		gw = undefined;
 	});
-	const boot = async (respond: (call: UpstreamCall) => Response = () => Response.json(UPSTREAM_ANSWER)) => {
+	const boot = async (
+		respond: (call: UpstreamCall) => Response = () => Response.json(UPSTREAM_ANSWER),
+		fallbackModels?: AuthGatewayRouteOptions["fallbackModels"],
+	) => {
 		gw = await startGateway({
 			keys: { typesafe: "ts-secret", openai: "openai-secret", openrouter: "or-secret" },
 			models: MODELS,
 			upstream: respond,
+			fallbackModels,
 		});
 		return gw;
 	};
@@ -345,6 +350,26 @@ describe("auth-gateway POST /v1/systemone", () => {
 			});
 		}
 		expect(harness.calls).toHaveLength(2);
+	});
+
+	it("rejects image input for a model without image capability before credential lookup", async () => {
+		const fallbacks = vi.fn(() => [openaiDecisionModel("openai-vision", ["text", "image"])]);
+		const harness = await boot(() => Response.json(OPENAI_ANSWER), fallbacks);
+		const credentialLookup = vi.spyOn(harness.storage.keys, "getWithCredential");
+		const response = await harness.post("/v1/systemone", {
+			model: "openai-text-only",
+			state: "Check this image.",
+			questions: { urgent: { type: "noul", instructions: "Does the image convey urgency?" } },
+			images: [{ type: "image", data: PNG_DATA, mimeType: "image/png" }],
+		});
+
+		expect(response.status).toBe(422);
+		expect(await response.json()).toMatchObject({
+			error: { type: "invalid_request_error", message: expect.stringContaining("does not support image inputs") },
+		});
+		expect(credentialLookup).not.toHaveBeenCalled();
+		expect(fallbacks).not.toHaveBeenCalled();
+		expect(harness.calls).toHaveLength(0);
 	});
 
 	it("keeps image-like JSON state separate from top-level image content", async () => {

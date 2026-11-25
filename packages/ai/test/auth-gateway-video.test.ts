@@ -63,14 +63,18 @@ describe("auth-gateway asynchronous video generation", () => {
 		await gw?.close();
 		gw = undefined;
 	});
-	const boot = async () => {
+	const boot = async (failedModelFallback?: Model<Api>) => {
 		gw = await startGateway({
 			keys: { openrouter: "openrouter-secret" },
 			models: [
 				videoModel("google/veo-3.1", "openrouter-video", "video"),
 				videoModel("openrouter/auto", "openrouter"),
 			],
-			upstream: answer,
+			fallbackModels: failedModelFallback && (() => [failedModelFallback]),
+			upstream: call =>
+				failedModelFallback && call.method === "POST" && call.json?.model === "google/veo-3.1"
+					? new Response("unavailable", { status: 503 })
+					: answer(call),
 		});
 		return gw;
 	};
@@ -81,6 +85,14 @@ describe("auth-gateway asynchronous video generation", () => {
 		const { id } = (await response.json()) as { id: string };
 		return id;
 	}
+
+	it("does not submit a fallback video job that the stateless poll route cannot resolve", async () => {
+		const harness = await boot(videoModel("fallback-only", "openrouter-video", "video"));
+		const response = await harness.post("/v1/videos", { model: "openrouter/google/veo-3.1", ...SUBMISSION });
+		expect(response.status).toBe(503);
+		expect(await response.json()).not.toHaveProperty("polling_url");
+		expect(harness.calls).toHaveLength(1);
+	});
 
 	it("submits with the broker credential and returns a stateless gateway job id", async () => {
 		const harness = await boot();
