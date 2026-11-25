@@ -62,6 +62,7 @@ The **ID** column is the name you use to remap a shortcut. Rows marked *fixed* c
 | `Ctrl+.` | Show spelling suggestions. | `tui.editor.spellingSuggestions` |
 | `Tab` | Complete a path or accept the highlighted suggestion. | `tui.input.tab` |
 | `Ctrl+G` | Edit the draft in `$VISUAL` or `$EDITOR`. | `app.editor.external` |
+| `Ctrl+S` | Stash the draft, or restore it when the prompt is empty. Sending another prompt also restores it. | `app.editor.stash` |
 | `Ctrl+R` | Search prompt history. | `app.history.search` |
 
 ### Copy and paste
@@ -158,7 +159,7 @@ In the session tree (`/tree`), `Alt+Up` and `Alt+Down` jump between turns, and `
 
 | Key | What it does | ID |
 |---|---|---|
-| `Alt+A`, `Ctrl+S` | Open the Agent Hub, the view of your subagents. | `app.agents.hub`, `app.session.observe` |
+| `Alt+A` | Open the Agent Hub, the view of your subagents. | `app.agents.hub` |
 | `Left` `Left` | With an empty prompt, also opens the Agent Hub. | *fixed* |
 | `Alt+G` | Pick one of the session's `local://` scratch files and open it in your editor. | `app.local.open` |
 | `Alt+I` | Send the suggested follow-up from a `/btw` answer to the main session. Needs the `btw.inject` setting. | `app.btw.inject` |
