@@ -144,10 +144,16 @@ function commandText(command: ParsedSlashCommand): string {
 function wholeDraftHandler(
 	run: (ctx: InteractiveModeContext, text: string, images: ImageContent[] | undefined) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
-	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, commandText(command), runtime.input?.images), {
-			restoreText: true,
-		});
+	return async (command, runtime) => {
+		await runWithDetachedDraft(
+			command,
+			runtime,
+			() => run(runtime.ctx, commandText(command), runtime.input?.images),
+			{
+				restoreText: true,
+			},
+		);
+	};
 }
 
 /** TUI handler for a text-only command: a draft with images is refused and returned to the editor. */
