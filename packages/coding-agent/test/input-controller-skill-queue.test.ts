@@ -56,14 +56,16 @@ afterEach(() => {
 });
 
 function createStub(opts: { isStreaming?: boolean; isCompacting?: boolean; loopModeEnabled?: boolean } = {}) {
-	const promptCustomMessage = vi.fn(async (_message: SkillMessage, _options?: unknown) => {});
+	const promptCustomMessage = vi.fn(
+		async (_message: SkillMessage, _options?: { onAccepted?: () => void; [key: string]: unknown }) => {},
+	);
 	const t = createInputContext({
 		ctx: {
 			skillCommands,
 			loopModeEnabled: opts.loopModeEnabled ?? false,
 			setLoopPrompt: vi.fn((_prompt: string) => {}),
 			armLoopAutoSubmit: vi.fn(),
-			handleGoalModeCommand: vi.fn(async (_rest?: string) => {}),
+			handleGoalModeCommand: vi.fn(async (_rest?: string) => true),
 			queueCompactionMessage: vi.fn(),
 			optimisticSkillMessagePending: false,
 			renderOptimisticSkillMessage: vi.fn(),
@@ -202,6 +204,26 @@ describe("InputController optimistic skill row (#8895)", () => {
 		expect(t.fn.clearOptimisticSkillMessage).toHaveBeenCalledTimes(1);
 		expect(t.ctx.showError).toHaveBeenCalledTimes(1);
 		expect(t.editor.expandedText()).toBe("/skill:test-skill go");
+	});
+
+	it("does not replace a restored rich stash when accepted skill dispatch later rejects", async () => {
+		const { ctx, controller, editor, promptCustomMessage } = createStub({ isStreaming: false });
+		const image: ImageContent = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+		editor.pendingImages.push(image);
+		editor.pendingImageLinks.push("file:///stash.png");
+		editor.setText("stashed [Image #1]");
+		controller.handleStash();
+		promptCustomMessage.mockImplementation(async (_message, options) => {
+			options?.onAccepted?.();
+			throw new Error("post-prompt failure");
+		});
+		editor.setText("/skill:test-skill go");
+		await submitDraft(editor, "/skill:test-skill go");
+
+		expect(ctx.showError).toHaveBeenCalledWith("post-prompt failure");
+		expect(editor.expandedText()).toBe("stashed [Image #1]");
+		expect(editor.pendingImages).toEqual([image]);
+		expect(editor.pendingImageLinks).toEqual(["file:///stash.png"]);
 	});
 });
 

@@ -329,6 +329,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		syncComposerShape: vi.fn(),
 		syncComposerState: vi.fn(),
 		syncExtensionLinks: vi.fn(),
+		notifyComposerStash: vi.fn(),
+		cancelComposerStashNotice: vi.fn(),
 		rerenderInLinkBrowser: vi.fn(),
 		redrawTranscriptBlocks: vi.fn(),
 		refreshTranscriptPresentation: vi.fn(),
