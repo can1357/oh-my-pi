@@ -5,6 +5,7 @@
 ### Added
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- Added project-scoped managed skills to `manage_skill` and `learn` (partially addresses [#4067](https://github.com/can1357/oh-my-pi/issues/4067)). Standard Git worktrees share the primary checkout's store. Existing global skills keep their scope ([#16772](https://github.com/can1357/oh-my-pi/pull/16772) by [@enieuwy](https://github.com/enieuwy)).
 
 ### Changed
 

@@ -1,9 +1,9 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
-import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
+import { type ManagedSkillScope, sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
-import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
+import { assertVisibleSkillIsAddressable, isNameClaimedByAuthoredSkill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -20,6 +20,9 @@ const skillField = {
 	"skill?": type({
 		action: "'create' | 'update'",
 		name: type("string").describe("kebab-case skill name"),
+		"scope?": type("'project' | 'global'").describe(
+			"where the skill lives: global (every session) or project (only this repository); omitted: create → global, update → the visible copy",
+		),
 		description: type("string").describe("one-line description of when to use the skill"),
 		body: type("string").describe("the SKILL.md body in markdown (no frontmatter)"),
 	}).describe("also create or enhance a managed skill in the same call"),
@@ -99,11 +102,16 @@ export class LearnTool implements AgentTool<LearnSchema> {
 				true,
 			);
 		}
+		let scope: ManagedSkillScope;
 		try {
-			await writeManagedSkill({
-				...skill,
-				origin: { generator: "learn", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
-			});
+			if (!skill.scope && skill.action === "update") assertVisibleSkillIsAddressable(sanitizeSkillName(skill.name));
+			({ scope } = await writeManagedSkill(
+				{
+					...skill,
+					origin: { generator: "learn", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
+				},
+				{ scope: skill.scope, cwd: this.session.cwd },
+			));
 		} catch (err) {
 			throw new Error(`${memoryMessage}, but the managed skill could not be written: ${errorMessage(err)}`);
 		}
@@ -112,12 +120,13 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			await this.session.refreshSkills?.();
 		} catch (err) {
 			throw new Error(
-				`${memoryMessage}. ${verb} managed skill "${skill.name}", but refreshing session skills failed: ${errorMessage(err)}`,
+				`${memoryMessage}. ${verb} ${scope} managed skill "${skill.name}", but refreshing session skills failed: ${errorMessage(err)}`,
 			);
 		}
-		return textResult(`${memoryMessage}. ${verb} managed skill "${skill.name}".`, {
+		return textResult(`${memoryMessage}. ${verb} ${scope} managed skill "${skill.name}".`, {
 			skill: skill.name,
 			action: skill.action,
+			scope,
 		});
 	}
 
