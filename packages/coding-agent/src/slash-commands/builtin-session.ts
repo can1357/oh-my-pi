@@ -720,15 +720,30 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "context",
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",
+		acpInputHint: "[all]",
+		subcommands: subcommands({
+			all: "Show per-tool and per-skill token estimates",
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const usage = runtime.ctx.session.getContextUsage();
 			if (!usage) return "Context: unavailable";
 			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},
-		handle: async (_command, runtime) => {
-			await runtime.output(await buildContextReportText(runtime));
+		handle: async (command, runtime) => {
+			const argument = command.args.trim().toLowerCase();
+			if (argument && argument !== "all") return usage("Usage: /context [all]", runtime);
+			await runtime.output(await buildContextReportText(runtime, argument === "all"));
 		},
-		handleTui: thenClear(ctx => ctx.handleContextCommand()),
+		handleTui: thenClear((ctx, command) => {
+			const argument = command.args.trim().toLowerCase();
+			if (argument && argument !== "all") {
+				ctx.showWarning("Usage: /context [all]");
+				return;
+			}
+			return ctx.handleContextCommand(argument === "all");
+		}),
 	},
 	{
 		name: "extensions",

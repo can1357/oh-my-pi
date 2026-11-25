@@ -1,4 +1,7 @@
-import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
+import {
+	computeSessionContextBreakdownWithSavings,
+	computeSessionContextUsageDetails,
+} from "../../session/context-usage-runtime";
 import type { SlashCommandRuntime } from "../types";
 import { renderAsciiBar } from "../../modes/view-model/chrome/format";
 
@@ -7,7 +10,10 @@ import { renderAsciiBar } from "../../modes/view-model/chrome/format";
  * (categories + auto-compact buffer + free slack) and falls back to the
  * minimal "window/used" lines when the breakdown helper throws.
  */
-export async function buildContextReportText(runtime: SlashCommandRuntime): Promise<string> {
+export async function buildContextReportText(
+	runtime: Pick<SlashCommandRuntime, "session">,
+	showAll = false,
+): Promise<string> {
 	try {
 		const session = runtime.session;
 		const breakdown = await computeSessionContextBreakdownWithSavings(session);
@@ -57,6 +63,21 @@ export async function buildContextReportText(runtime: SlashCommandRuntime): Prom
 					lines.push(`  Estimated next request: ~${breakdown.usedTokens - snap.savedTokens} tokens on the wire`);
 				}
 			}
+		}
+		if (showAll) {
+			const details = computeSessionContextUsageDetails(session);
+			const appendDetails = (label: string, entries: readonly { name: string; tokens: number }[]): void => {
+				lines.push("", label);
+				if (entries.length === 0) {
+					lines.push("└ None");
+					return;
+				}
+				for (const [index, detail] of entries.entries()) {
+					lines.push(`${index === entries.length - 1 ? "└" : "├"} ${detail.name}: ${detail.tokens} tokens`);
+				}
+			};
+			appendDetails("System tools", details.tools);
+			appendDetails("Skills", details.skills);
 		}
 		return lines.join("\n");
 	} catch {
