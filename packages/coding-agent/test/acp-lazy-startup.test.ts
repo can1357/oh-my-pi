@@ -142,6 +142,7 @@ class LazyFakeSession {
 	setClientBridge = noop;
 	setMcpServerInstructionsSource = noop;
 	setPlanModeState = noop;
+	holdStallReminderDelivery = (): Disposable => ({ [Symbol.dispose]() {} });
 	sendCustomMessage = noop;
 	sendUserMessage = noop;
 	compact = noop;

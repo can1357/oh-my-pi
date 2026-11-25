@@ -48,10 +48,13 @@ function stepSession(answer: (prompt: string, child: Child) => void, tools: stri
 			emit({ type: "message_end", message } as AgentSessionEvent);
 		},
 	};
+	const defaults = childSessionDefaults(tools);
 	const session = {
-		...childSessionDefaults(tools),
+		...defaults,
 		state: { messages },
 		sessionManager: {
+			getBranch: () => defaults.sessionManager.getBranch(),
+			getSessionId: () => defaults.sessionManager.getSessionId(),
 			appendSessionInit: () => {},
 			appendCustomEntry: (customType: string, data: unknown) => {
 				entries.push({ type: "custom", customType, data } as FileEntry);

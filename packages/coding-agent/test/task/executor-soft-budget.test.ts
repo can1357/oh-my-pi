@@ -59,7 +59,11 @@ interface Scout extends FakeSession {
 /** A scout session whose IRC deliveries wake it into a turn that yields "resumed findings". */
 function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, onAbort?: () => unknown): Scout {
 	let observer: WakeObserver | undefined;
-	const fake = fakeSession({ onPrompt, onAbort, extra: { model: { api: "anthropic-messages" } } });
+	const fake = fakeSession({
+		onPrompt,
+		onAbort,
+		extra: { baseSystemPrompt: ["test"], model: { api: "anthropic-messages" } },
+	});
 	Object.assign(fake.session, {
 		setIrcWakeTurnObserver: (next: WakeObserver | undefined) => {
 			observer = next;

@@ -62,13 +62,13 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 			fake.emit({ type: "message_end", message });
 		},
 	};
+	const defaults = createSessionDefaults();
 	fake.session = {
-		...createSessionDefaults(),
+		...defaults,
 		state: { messages: [] },
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
 		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => tools,
 		getEnabledToolNames: () => tools,
 		getAllToolNames: () => tools,
@@ -96,6 +96,7 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 			await hooks.onAbort?.(fake);
 		},
 		dispose: async () => {
+			await defaults.dispose();
 			fake.disposes += 1;
 		},
 		...hooks.extra,

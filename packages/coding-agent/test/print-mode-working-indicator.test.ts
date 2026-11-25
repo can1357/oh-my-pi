@@ -49,6 +49,7 @@ function createDelayedSession(finalText: string, { defaultPlanMode = false } = {
 		setPlanModeState: (state: PlanModeState | undefined) => {
 			planModeState = state;
 		},
+		holdStallReminderDelivery: () => ({ [Symbol.dispose]() {} }),
 		preparePlanForReview: async (title: string) => ({
 			content: [{ type: "text" as const, text: "Plan ready for review." }],
 			details: { planFilePath: `local://${title}-plan.md`, title, planExists: true },
