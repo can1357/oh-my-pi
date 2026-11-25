@@ -22,6 +22,7 @@ import {
 	logger,
 	parseHeifImageMimeType,
 	parseImageMetadata,
+	parseSpillUrl,
 	prompt,
 	readImageMetadata,
 	untilAborted,
@@ -331,10 +332,11 @@ function formatOmittedRequestedLineNotice(
 	line: NonNullable<ReadLineWindow["byteLimitLine"]>,
 	maxBytes: number,
 	rawTarget: string,
+	precedingContext = true,
 ): string {
 	return `[Line ${line.index + 1} is ${formatBytes(
 		line.byteLength,
-	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${rawTarget} to read that line without context (byte-capped if it exceeds the budget), or widen the requested range to increase the budget.]`;
+	)} and could not fit${precedingContext ? " after preceding context" : ""} in the ${formatBytes(maxBytes)} read budget. Use ${rawTarget} to read that line without context (byte-capped if it exceeds the budget), or widen the requested range to increase the budget.]`;
 }
 
 /**
@@ -1650,11 +1652,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		/** Target the in-body continuation hints name (a located read's URL, else empty). */
 		selectorBase: string,
 		signal: AbortSignal | undefined,
+		maxColumns: number,
+		spillTarget: string | undefined,
 		allowBridge = true,
 	): Promise<{
 		outputText: string;
 		columnCut: ColumnCut | undefined;
 		details?: ReadToolDetails;
+		truncation?: TruncationResult;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
 	}> {
 		const rawSelector = isRawSelector(parsed);
@@ -1683,7 +1688,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const shouldAddHashLines = !rawSelector && displayMode.hashLines;
 		const shouldAddLineNumbers = rawSelector ? false : shouldAddHashLines ? false : displayMode.lineNumbers;
-		const maxColumns = resolveOutputMaxColumns(this.session.settings);
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
@@ -1691,6 +1695,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
 		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
+		const contextMaxColumns = spillTarget ? resolveOutputMaxColumns(this.session.settings) : maxColumns;
+		let budgetTruncation: TruncationResult | undefined;
+		let selectedBytes = 0;
+		let selectedLines = 0;
+		let outputBytes = 0;
+		let outputLines = 0;
 		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
 
 		for (const range of ranges) {
@@ -1698,16 +1708,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
 			const maxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
 
-			// The file is already in memory for everything within the snapshot byte
-			// cap, so slice ranges out of it instead of re-streaming per range. Raw
-			// mode keeps CR bytes, so it slices the original segments instead.
+			// Buffered ordinary reads retain their display-only column cap.
+			// Spill recovery and raw reads collect from the same buffer with
+			// byte accounting, rather than returning unbounded selected lines.
 			let collectedLines: string[];
 			let totalFileLines: number;
 			let endsTerminated = false;
 			let prefixLines: Map<number, number> | undefined;
 			let stoppedInRange = false;
+			let oversizedLine: ReadLineWindow["byteLimitLine"];
 			const maxBytesForRead = Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
-			if (fullLines) {
+			if (fullLines && !spillTarget) {
 				totalFileLines = fullLines.length;
 				collectedLines = fullLines.slice(rangeStart, rangeStart + maxLines);
 			} else {
@@ -1728,6 +1739,28 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				// A raw range keeps its last line's terminator: every line has one but an unterminated final line.
 				endsTerminated =
 					!window.reachedEof || rangeStart + collectedLines.length < totalFileLines || window.hasTrailingNewline;
+				if (!rawSelector && spillTarget) {
+					selectedBytes += window.selectedBytes;
+					selectedLines += Math.min(maxLines, Math.max(0, totalFileLines - rangeStart));
+					outputBytes += window.collectedBytes;
+					outputLines += collectedLines.length;
+					if (stoppedInRange) {
+						budgetTruncation ??= {
+							content: "",
+							truncated: true,
+							truncatedBy: "bytes",
+							totalLines: 0,
+							totalBytes: 0,
+							outputLines: 0,
+							outputBytes: 0,
+							lastLinePartial: false,
+							firstLineExceedsLimit: false,
+							partialByteWindows: true,
+						};
+						// A full spill line larger than the whole budget cannot be continued by line range.
+						if (collectedLines.length === 0) oversizedLine = window.byteLimitLine;
+					}
+				}
 			}
 
 			const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}-`;
@@ -1735,7 +1768,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
-			if (stoppedInRange) {
+			if (oversizedLine && spillTarget) {
+				notices.push(
+					formatOmittedRequestedLineNotice(
+						oversizedLine,
+						maxBytesForRead,
+						`${spillTarget}:raw:${oversizedLine.index + 1}-${oversizedLine.index + 1}`,
+						false,
+					),
+				);
+			} else if (stoppedInRange) {
 				const nextLine = range.startLine + collectedLines.length;
 				const rest = range.endLine !== undefined ? `${nextLine}-${range.endLine}` : `${nextLine}-`;
 				notices.push(
@@ -1769,7 +1811,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				fullLines,
 				visibleSpans,
 				{ path: absolutePath, text: buffered?.normalizedText },
-				{ lineText: blockContextLineText(cuts, maxColumns, displayLineByNumber) },
+				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
+			).filter(
+				entry =>
+					!spillTarget ||
+					entry.kind !== "line" ||
+					displayLineByNumber.has(entry.lineNumber) ||
+					!ranges.some(
+						range =>
+							entry.lineNumber >= range.startLine &&
+							entry.lineNumber <= (range.endLine ?? range.startLine + this.#defaultLimit - 1),
+					),
 			);
 			const firstLine = entries.find(entry => entry.kind === "line");
 			displayContent = {
@@ -1806,7 +1858,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			raw: rawSelector || undefined,
 		};
 		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
-		return { outputText, columnCut: cuts.cut, details };
+		if (budgetTruncation) {
+			budgetTruncation.totalLines = selectedLines;
+			budgetTruncation.totalBytes = selectedBytes;
+			budgetTruncation.outputLines = outputLines;
+			budgetTruncation.outputBytes = outputBytes;
+		}
+		return { outputText, columnCut: cuts.cut, details, truncation: budgetTruncation };
 	}
 
 	async execute(
@@ -2093,6 +2151,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const programmatic = toolContext?.programmatic === true;
 		const immutable = located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
+		// Spill recovery (`local://<N>.log`) must not reapply the column cap that elided the original output.
+		// Line and byte budgets still bound each page, and off-window context retains the configured cap.
+		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
+		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
+		const maxColumns = spillTarget ? 0 : contextMaxColumns;
 		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
 		const selectorBase = located?.url ?? "";
 
@@ -2425,7 +2488,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			| {
 					result: TruncationResult;
 					options: {
-						direction: "head";
+						direction: "head" | "middle";
 						startLine?: number;
 						totalFileLines?: number;
 						nextOffset?: number | null;
@@ -2632,6 +2695,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						suffixResolution,
 						selectorBase,
 						undefined, // plain-file read: deterministic and fast, never abort mid-read
+						maxColumns,
+						spillTarget,
 						!located, // located URLs read their backing file directly, as their handlers do
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
@@ -2639,6 +2704,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					sourcePath = absolutePath;
 					details = multiResult.details ?? {};
 					cuts.cut = multiResult.columnCut;
+					if (multiResult.truncation) {
+						details.truncation = toReadTruncationStats(multiResult.truncation);
+						truncationInfo = { result: multiResult.truncation, options: { direction: "middle" } };
+					}
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(sel);
@@ -2712,10 +2781,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						const prefixReserve = Math.min(lineCount * prefixWidth, Math.floor(threshold / 2));
 						return Math.min(scaled, threshold - prefixReserve);
 					};
-					// Per-line column cap. Skipped in raw mode so `:raw` always returns
-					// verbatim bytes for paste-back-into-tool workflows. Numbered pages
-					// charge a cut line its capped width, so the budget bounds what is shown.
-					const maxColumns = resolveOutputMaxColumns(this.session.settings);
+					// Per-line column cap. Raw reads and spill recovery preserve full
+					// lines within the byte budget. Numbered pages charge a cut line its
+					// capped width, so the budget bounds what is shown.
 					const displayColumns = rawSelector ? 0 : maxColumns;
 					const collectWindow = async (
 						firstLine: number,
@@ -2934,7 +3002,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							bracketContextFullLines,
 							[{ startLine: startLineDisplay, endLine: displayedEndLine }],
 							{ path: absolutePath, text: buffered?.normalizedText },
-							{ lineText: blockContextLineText(cuts, maxColumns, displayLineByNumber) },
+							{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
 						);
 						const firstLine = entries.find(entry => entry.kind === "line");
 						capturedDisplayContent = {
