@@ -20,6 +20,7 @@
 - Repeated empty `wait` calls now trip the tool-call loop guard despite the wait exemption, so an agent stuck in a wait loop is redirected instead of looping indefinitely ([#23194](https://github.com/can1357/oh-my-pi/pull/23194) by [@daemonsysph](https://github.com/daemonsysph))
 - `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes` and `tools.artifactTailLines` for their inline output; previously it stayed near 50 KB regardless ([#23172](https://github.com/can1357/oh-my-pi/issues/23172))
 - Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
+- Pasting a pdf, docx, pptx, xlsx, or epub file path into the prompt attaches the document as markdown text (the same conversion as `read`, capped like an `@` mention) instead of inserting the raw path ([#9931](https://github.com/can1357/oh-my-pi/issues/9931), [#19172](https://github.com/can1357/oh-my-pi/pull/19172) by [@Skare69](https://github.com/Skare69))
 
 ## [19.8.2] - 2026-12-18
 
