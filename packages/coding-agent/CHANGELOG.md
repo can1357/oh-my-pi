@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pasting a pdf, docx, pptx, xlsx, or epub file path into the prompt attaches the document as markdown text (the same conversion as `read`, capped like an `@` mention) instead of inserting the raw path ([#9931](https://github.com/can1357/oh-my-pi/issues/9931), [#19172](https://github.com/can1357/oh-my-pi/pull/19172) by [@Skare69](https://github.com/Skare69))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

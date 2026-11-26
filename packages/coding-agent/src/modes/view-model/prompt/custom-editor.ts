@@ -1,4 +1,5 @@
 import * as url from "node:url";
+import { isConvertibleDocumentPath } from "../../../utils/markit";
 import { isVideoPath } from "../../../utils/video-preview";
 
 const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
@@ -171,6 +172,17 @@ export function extractImagePastePathsFromText(text: string): string[] | undefin
 	if (paths !== undefined) return paths.every(isPreviewableAttachmentPath) ? paths : undefined;
 	const wholePath = extractWholeTextAttachmentPath(text);
 	return wholePath ? [wholePath] : undefined;
+}
+
+/**
+ * The main composer's attachment paths: like {@link extractImagePastePathsFromText}, but a
+ * segment may also be a document markit converts (#9931). Any other payload, plain files and
+ * directories included, returns undefined so the composer pastes it verbatim.
+ */
+export function extractComposerPastePathsFromText(text: string): string[] | undefined {
+	const paths = extractPastePathsFromText(text);
+	if (paths?.every(path => isPreviewableAttachmentPath(path) || isConvertibleDocumentPath(path))) return paths;
+	return extractImagePastePathsFromText(text);
 }
 
 /**
