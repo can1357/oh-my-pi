@@ -266,7 +266,7 @@ function providerScopedPool(
  */
 export function validateRetryFallbackChains(
 	settings: Settings,
-	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels">,
+	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "isKnownProvider" | "getProviderModels">,
 	warn: (message: string) => void,
 	options: { isDiscoveryPending?: (provider: string) => boolean } = {},
 ): void {
@@ -282,6 +282,14 @@ export function validateRetryFallbackChains(
 	for (const key in configuredChains) {
 		const chain = configuredChains[key];
 		const keyKind = isRetryFallbackModelKey(key) ? "model" : "role";
+		const resolvesMigrationTarget =
+			Array.isArray(chain) &&
+			chain.length > 0 &&
+			chain.every(selectorStr => {
+				if (typeof selectorStr !== "string") return false;
+				const parsed = parseRetryFallbackSelector(selectorStr, modelRegistry);
+				return parsed !== undefined && resolveRoutedModelSelector(modelRegistry, parsed.raw) !== undefined;
+			});
 		if (keyKind === "model") {
 			if (isRetryFallbackWildcardKey(key)) {
 				const { provider } = parseRetryFallbackWildcard(key, candidate =>
@@ -296,7 +304,10 @@ export function validateRetryFallbackChains(
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
 					!resolveRoutedModelSelector(modelRegistry, parsedKey.raw) &&
-					!isDiscoveryPending(parsedKey.provider)
+					!isDiscoveryPending(parsedKey.provider) &&
+					// Only a provider this install no longer names makes a migration key,
+					// as resume decides: a cold built-in provider still warns.
+					!(resolvesMigrationTarget && !modelRegistry.isKnownProvider(parsedKey.provider))
 				) {
 					report(`retry.fallbackChains key references unknown model: ${key}`);
 				}

@@ -315,6 +315,7 @@ describe("retry fallback route validation", () => {
 		const registry = {
 			find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
 			hasProvider: (provider: string) => provider === "openrouter",
+			isKnownProvider: (provider: string) => provider === "openrouter",
 			getProviderModels: (provider: string) => models.filter(candidate => candidate.provider === provider),
 			getAll: (): Model[] => {
 				throw new Error("Route validation must not compose the full catalog");
@@ -351,6 +352,7 @@ describe("retry fallback kind-role validation", () => {
 			kind === "all" ? models : models.filter(model => (model.kind ?? "chat") === kind),
 		find: (provider: string, id: string) => models.find(model => model.provider === provider && model.id === id),
 		hasProvider: (provider: string) => models.some(model => model.provider === provider),
+		isKnownProvider: (provider: string) => models.some(model => model.provider === provider),
 		getProviderModels: (provider: string) => models.filter(model => model.provider === provider),
 	};
 
@@ -407,5 +409,75 @@ describe("retry fallback kind-role validation", () => {
 		);
 		expect(warnings).toEqual([]);
 		expect(fullCatalogReads).toBe(1);
+	});
+
+	it("accepts a retired selector key when every migration step resolves", () => {
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(
+			Settings.isolated({
+				"retry.fallbackChains": {
+					"retired-provider/retired-model": ["openai/gpt-4o-mini"],
+				},
+			}),
+			registry,
+			warning => warnings.push(warning),
+		);
+
+		expect(warnings).toEqual([]);
+	});
+
+	it("warns about a present-provider key with valid targets because it is not a migration", () => {
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(
+			Settings.isolated({
+				"retry.fallbackChains": {
+					"openai/gpt-4o-mini-typo": ["openai/gpt-4o-mini"],
+				},
+			}),
+			registry,
+			warning => warnings.push(warning),
+		);
+
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: openai/gpt-4o-mini-typo");
+	});
+
+	it("warns when a retired selector key has no target or an unresolved target", () => {
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(
+			Settings.isolated({
+				"retry.fallbackChains": {
+					"retired-provider/empty": [],
+					"retired-provider/mixed": ["openai/gpt-4o-mini", "openai/missing-model"],
+				},
+			}),
+			registry,
+			warning => warnings.push(warning),
+		);
+
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: retired-provider/empty");
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: retired-provider/mixed");
+		expect(warnings).toContain(
+			"Fallback chain for model 'retired-provider/mixed' references unknown model: openai/missing-model",
+		);
+	});
+
+	it("warns about a key on a known provider that has no rows yet, which resume does not migrate", () => {
+		const warnings: string[] = [];
+		// litellm is a built-in provider with no bundled rows: known to this install, rows or not.
+		const coldLitellm = {
+			...registry,
+			isKnownProvider: (provider: string) => provider === "litellm" || registry.isKnownProvider(provider),
+		};
+
+		validateRetryFallbackChains(
+			Settings.isolated({ "retry.fallbackChains": { "litellm/cold-model": ["openai/gpt-4o-mini"] } }),
+			coldLitellm,
+			warning => warnings.push(warning),
+		);
+
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: litellm/cold-model");
 	});
 });

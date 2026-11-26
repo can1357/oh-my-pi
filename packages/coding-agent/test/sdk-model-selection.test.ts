@@ -59,7 +59,13 @@ const RUNTIME = "runtime-provider/runtime-model";
 const RUNTIME_FALLBACK = "runtime-provider/runtime-fallback-model";
 const SONNET = "anthropic/claude-sonnet-4-5";
 const MISSING = "missing-provider/missing-model";
-const RESTORE_FAILED = `Could not restore model ${MISSING}`;
+/** A saved model whose provider is registered, so its restore failure names no migration key. */
+const MISSING_SAVED = "anthropic/missing-model";
+const RESTORE_FAILED = `Could not restore model ${MISSING_SAVED}`;
+/** A saved selector whose provider is gone: only its own exact chain key can restore it. */
+const RETIRED = "retired-gateway/openai/gpt-4o-mini";
+const RETIRED_MODEL = "retired-provider/retired-model";
+const MINI = "openai/gpt-4o-mini";
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 const modelKey = (model?: { provider: string; id: string }) => model && `${model.provider}/${model.id}`;
@@ -270,8 +276,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		return { fetch, calls };
 	}
 
-	/** A session file saving `models` as default-role changes (plus an optional smol change and user turn). */
-	async function writeSession(models: string[], { smol, message = false }: { smol?: string; message?: boolean } = {}) {
+	/** A session file saving `models` as default-role changes, plus an optional smol change, saved level and user turn. */
+	async function writeSession(
+		models: string[],
+		{ smol, thinking, message = false }: { smol?: string; thinking?: string; message?: boolean } = {},
+	) {
 		const file = path.join(tempDir, `saved-${Snowflake.next()}.jsonl`);
 		const timestamp = "2026-06-01T00:00:00.000Z";
 		const entries: object[] = [
@@ -285,6 +294,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		};
 		for (const model of models) append({ type: "model_change", model, role: "default" });
 		if (smol) append({ type: "model_change", model: smol, role: "smol" });
+		if (thinking) append({ type: "thinking_level_change", thinkingLevel: thinking, configured: thinking });
 		if (message) {
 			append({
 				type: "message",
@@ -1208,7 +1218,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	/** A transcript saved on an unavailable model, with the settings default available. */
 	function resumeOptions() {
 		const sessionManager = SessionManager.inMemory();
-		sessionManager.appendModelChange(MISSING);
+		sessionManager.appendModelChange(MISSING_SAVED);
 		return {
 			...authed(["anthropic"]),
 			sessionManager,
@@ -1295,6 +1305,212 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
+	/** `resumeOptions` saved on `selector`, with `chains` configured and `openai` keyed too. */
+	function retiredResume(selector: string, chains: Readonly<Record<string, readonly string[]>>) {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange(selector);
+		return {
+			...authed(["anthropic", "openai"]),
+			sessionManager,
+			settings: Settings.isolated({ modelRoles: { default: SONNET }, "retry.fallbackChains": chains }),
+		};
+	}
+
+	test("migrates a retired saved selector to the same model under its new provider", async () => {
+		const { session, modelFallbackMessage } = await start({
+			...retiredResume(RETIRED, { [RETIRED]: [MINI] }),
+			hasUI: true,
+		});
+		expect(modelKey(session.model)).toBe(MINI);
+		expect(modelFallbackMessage).toBeUndefined();
+	});
+
+	test("migrates a retired preferred role before an older saved default", async () => {
+		const options = retiredResume(SONNET, { [RETIRED]: [MINI] });
+		options.sessionManager.appendModelChange(RETIRED, "task");
+		const { session } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe(MINI);
+	});
+
+	test("discovers a cold migration target before resuming a retired selector", async () => {
+		const cold = "retired-provider/cached-runtime-model";
+		const { session } = await start({
+			...retiredResume(cold, { [cold]: ["runtime-provider/cached-runtime-model"] }),
+			hasUI: true,
+			extensions: [dynamicOnlyProviderExtension],
+		});
+		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
+	});
+
+	test.each<{ name: string; selector: string; chains: Record<string, string[]> }>([
+		{ name: "its exact key leads to a different model", selector: RETIRED, chains: { [RETIRED]: [SONNET] } },
+		{ name: "only a wildcard key matches it", selector: RETIRED, chains: { "retired-gateway/*": [MINI] } },
+		{ name: "only a role key matches it", selector: RETIRED, chains: { default: [MINI] } },
+		{
+			name: "every step of its exact key is unusable",
+			selector: RETIRED_MODEL,
+			chains: { [RETIRED_MODEL]: ["anthropic/missing-model", "google/gemini-2.5-pro"] },
+		},
+		{
+			name: "its exact key leads to another namespace's model of the same name",
+			selector: "retired-gateway/team-a/gpt-4o-mini",
+			chains: { "retired-gateway/team-a/gpt-4o-mini": [MINI] },
+		},
+	])("refuses a resume on a retired selector when $name", async ({ selector, chains }) => {
+		await expect(start({ ...retiredResume(selector, chains), hasUI: true })).rejects.toThrow(
+			`Could not restore model ${selector}`,
+		);
+	});
+
+	test("names the migration key only when the saved provider was removed", async () => {
+		await expect(start(resumeOptions())).rejects.toThrow(`${RESTORE_FAILED}. Use --model to choose a model.`);
+		await expect(start(retiredResume(RETIRED, {}))).rejects.toThrow(
+			`Could not restore model ${RETIRED}. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.`,
+		);
+	});
+
+	test("falls back with a warning for a built-in provider whose roster is not loaded yet", async () => {
+		// litellm bundles no rows, so with a cold cache it has none, but it has not
+		// been removed: an interactive resume falls back with a warning, as before.
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange("litellm/cold-model");
+		const { session, modelFallbackMessage } = await start({ ...resumeOptions(), sessionManager, hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelFallbackMessage).toContain("Could not restore model litellm/cold-model");
+	});
+
+	test.each([
+		{ arm: "resume", entry: `${SONNET}:high`, expected: Effort.High },
+		{ arm: "switch", entry: `${SONNET}:high`, expected: Effort.High },
+		{ arm: "resume", entry: SONNET, expected: Effort.Low },
+		{ arm: "switch", entry: SONNET, expected: Effort.Low },
+	] as const)(
+		"a $arm through a retired selector's key to $entry runs at $expected over a saved low",
+		async ({ arm, entry, expected }) => {
+			// A migration entry's suffix names the level for the model it moves to; without one, the
+			// session keeps the level it saved. Startup resume and a session switch must agree.
+			const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+			const chains = { [retiredSonnet]: [entry] };
+			let session: AgentSession;
+			if (arm === "resume") {
+				const options = retiredResume(retiredSonnet, chains);
+				options.sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
+				({ session } = await start({ ...options, hasUI: true }));
+			} else {
+				({ session } = await start({ ...retiredSwitchOptions(chains), hasUI: true }));
+				const target = await writeSession([retiredSonnet], { message: true, thinking: Effort.Low });
+				await expect(session.switchSession(target)).resolves.toBe(true);
+			}
+			expect(modelKey(session.model)).toBe(SONNET);
+			expect(session.configuredThinkingLevel()).toBe(expected);
+		},
+	);
+
+	test("records a migration, so a later resume keeps the thinking level chosen after it", async () => {
+		const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+		const options = retiredResume(retiredSonnet, { [retiredSonnet]: [`${SONNET}:high`] });
+		const first = await start({ ...options, hasUI: true });
+		expect(first.session.configuredThinkingLevel()).toBe(Effort.High);
+		// The user picks another level after the migration.
+		options.sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+
+		const { session } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
+	});
+
+	test.each([
+		{ last: "default", roles: ["task", "default"], moved: ["default"], kept: ["task"] },
+		{ last: "task", roles: ["task"], moved: ["default", "task"], kept: [] },
+	])(
+		"records a migration under the roles that saved the selector ($last last active)",
+		async ({ last, roles, moved, kept }) => {
+			const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+			// `retiredResume` saves the selector under the default role first.
+			const options = retiredResume(retiredSonnet, { [retiredSonnet]: [SONNET] });
+			for (const role of roles) {
+				options.sessionManager.appendModelChange(retiredSonnet, role === "default" ? undefined : role);
+			}
+			await start({ ...options, hasUI: true });
+			const { models } = options.sessionManager.buildSessionContext();
+			for (const role of moved) expect(models[role]).toBe(SONNET);
+			for (const role of kept) expect(models[role]).toBe(retiredSonnet);
+			// The role last active before the resume stays last active.
+			expect(options.sessionManager.getLastModelChangeRole() ?? "default").toBe(last);
+		},
+	);
+
+	test.each([
+		{ shape: "the default role alone", roles: [] },
+		{ shape: "the default role and a role last active", roles: ["task"] },
+	])("records a migration of $shape once, so a resume after a retry-fallback hop keeps it", async ({ roles }) => {
+		const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+		const options = retiredResume(retiredSonnet, { [retiredSonnet]: [`${SONNET}:high`] });
+		for (const role of roles) options.sessionManager.appendModelChange(retiredSonnet, role);
+		await start({ ...options, hasUI: true });
+		options.sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+		// A retry-fallback hop and its return to the primary leave the ephemeral role last.
+		options.sessionManager.appendModelChange(MINI, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: SONNET, trigger: "request-error" },
+		});
+		options.sessionManager.appendModelChange(SONNET, EPHEMERAL_MODEL_CHANGE_ROLE);
+		const modelChanges = () => options.sessionManager.getBranch().filter(entry => entry.type === "model_change");
+		const recorded = modelChanges().length;
+
+		const { session } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
+		expect(modelChanges()).toHaveLength(recorded);
+		expect(options.sessionManager.buildSessionContext().models.default).toBe(SONNET);
+	});
+
+	test("records a migration after a retry-fallback hop under the default role, once", async () => {
+		const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+		const options = retiredResume(retiredSonnet, { [retiredSonnet]: [`${SONNET}:high`] });
+		// A retry-fallback hop and its return to the primary leave the ephemeral role last.
+		options.sessionManager.appendModelChange(MINI, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: retiredSonnet, trigger: "request-error" },
+		});
+		options.sessionManager.appendModelChange(retiredSonnet, EPHEMERAL_MODEL_CHANGE_ROLE);
+		await start({ ...options, hasUI: true });
+		options.sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+		const modelChanges = () => options.sessionManager.getBranch().filter(entry => entry.type === "model_change");
+		const recorded = modelChanges().length;
+
+		const { session } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
+		expect(modelChanges()).toHaveLength(recorded);
+		expect(options.sessionManager.buildSessionContext().models.default).toBe(SONNET);
+	});
+
+	test("records a migrated auto level, so a second resume before any turn stays on auto", async () => {
+		const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+		const options = retiredResume(retiredSonnet, { [retiredSonnet]: [`${SONNET}:auto`] });
+		options.sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
+		const first = await start({ ...options, hasUI: true });
+		expect(first.session.configuredThinkingLevel()).toBe("auto");
+
+		const { session } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(session.configuredThinkingLevel()).toBe("auto");
+	});
+
+	test("a switch through a migration to auto records auto for the next resume", async () => {
+		const retiredSonnet = "retired-gateway/anthropic/claude-sonnet-4-5";
+		const chains = { [retiredSonnet]: [`${SONNET}:auto`] };
+		const { session } = await start({ ...retiredSwitchOptions(chains), hasUI: true });
+		const target = await writeSession([retiredSonnet], { message: true, thinking: Effort.Low });
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		const context = session.sessionManager.buildSessionContext();
+		expect(context.models.default).toBe(SONNET);
+		const thinking = session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "thinking_level_change")
+			.at(-1);
+		expect(thinking?.type === "thinking_level_change" ? thinking.configured : undefined).toBe("auto");
+	});
+
 	test("restores an extension-discovered session model before rejecting headless resume", async () => {
 		const options = resumeOptions();
 		options.sessionManager.appendModelChange("runtime-provider/cached-runtime-model");
@@ -1323,7 +1539,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		...resumeOptions(),
 		sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
 	});
-	const unavailableTarget = () => writeSession([MISSING], { message: true });
+	const unavailableTarget = () => writeSession([MISSING_SAVED], { message: true });
+
+	/** `switchOptions` with `openai` keyed too and `chains` configured, for a retired saved selector. */
+	const retiredSwitchOptions = (chains: Readonly<Record<string, readonly string[]>>) => ({
+		...switchOptions(),
+		...authed(["anthropic", "openai"]),
+		settings: Settings.isolated({ modelRoles: { default: SONNET }, "retry.fallbackChains": chains }),
+	});
 
 	test.each(strictHosts)(
 		"keeps a %s session when switching to one whose saved model is unavailable",
@@ -1355,6 +1578,24 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await session.switchSession(await unavailableTarget(), { onModelFallback: message => reported.push(message) });
 		expect(reported).toEqual([warning]);
 		expect(notices).toHaveLength(1);
+	});
+
+	test("switches through a retired selector to the same model under its new provider", async () => {
+		const { session } = await start({ ...retiredSwitchOptions({ [RETIRED]: [MINI] }), hasUI: true });
+		const target = await writeSession([RETIRED], { message: true });
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		expect(modelKey(session.model)).toBe(MINI);
+	});
+
+	test("keeps the current session when a retired selector has no exact migration key", async () => {
+		const chains = { default: [MINI], "retired-provider/*": [MINI] };
+		const { session } = await start({ ...retiredSwitchOptions(chains), hasUI: true });
+		const previousFile = session.sessionFile;
+		const target = await writeSession([RETIRED_MODEL], { message: true });
+		await expect(session.switchSession(target)).rejects.toThrow(`Could not restore model ${RETIRED_MODEL}`);
+		expect(session.sessionFile).toBe(previousFile);
+		expect(session.messages).toEqual([]);
+		expect(modelKey(session.model)).toBe(SONNET);
 	});
 
 	test("restores an extension-discovered model when switching before discovery ran", async () => {
