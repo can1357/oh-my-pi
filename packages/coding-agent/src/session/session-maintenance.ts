@@ -270,6 +270,40 @@ function hasUsableCompactionMethod(
 	);
 }
 
+/** Whether system prompt and tool schemas alone exceed the band a threshold compaction must land under. */
+function fixedContextExceedsRecoveryBand(
+	contextWindow: number,
+	compaction: CompactionSettings,
+	fixedContextTokens: number,
+): boolean {
+	if (contextWindow <= 0) return false;
+	return fixedContextTokens > Math.floor(resolveThresholdTokens(contextWindow, compaction) * COMPACTION_RECOVERY_BAND);
+}
+
+/**
+ * Context tokens past which threshold auto-compaction fires for `model`, or
+ * `undefined` when it never fires there: auto-compaction off, window unknown,
+ * the fixed context (`fixedContextTokens`: system prompt and tool schemas)
+ * alone past the recovery band, where `runAutoCompaction` stops before
+ * selecting a method, or neither notes-backed rollover nor a method it could
+ * select for a threshold pass (an empty `methodOrder`, which the legacy
+ * `strategy: off` migrates to, or `snapcompact` alone on a text-only model).
+ */
+export function resolveAutoCompactionThresholdTokens(
+	settings: Settings,
+	model: Model | undefined,
+	hasRolloverTools: boolean,
+	fixedContextTokens: number,
+): number | undefined {
+	const compaction = resolveModelCompactionSettings(settings, model);
+	const contextWindow = model?.contextWindow ?? 0;
+	if (!compaction.enabled || !(contextWindow > 0)) return undefined;
+	if (fixedContextExceedsRecoveryBand(contextWindow, compaction, fixedContextTokens)) return undefined;
+	const notesRollover = compaction.experimentalContextManagement === true && hasRolloverTools;
+	if (!notesRollover && !hasUsableCompactionMethod("threshold", model, compaction)) return undefined;
+	return resolveThresholdTokens(contextWindow, compaction);
+}
+
 /**
  * Concrete media-limit wording in a payload-rejection error (e.g.
  * `request_too_large: too many images`, `image count exceeds the limit of
@@ -788,6 +822,16 @@ export class SessionMaintenance {
 		return (
 			this.#compactionSettings.experimentalContextManagement === true &&
 			this.#host.hasExperimentalContextRolloverTools()
+		);
+	}
+
+	/** Where threshold auto-compaction fires for the live model; see {@link resolveAutoCompactionThresholdTokens}. */
+	autoCompactionThresholdTokens(): number | undefined {
+		return resolveAutoCompactionThresholdTokens(
+			this.#host.settings,
+			this.#model,
+			this.#host.hasExperimentalContextRolloverTools(),
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision),
 		);
 	}
 
@@ -4795,14 +4839,10 @@ export class SessionMaintenance {
 	}
 
 	#fixedContextExceedsRecoveryBand(): boolean {
-		const contextWindow = this.#model?.contextWindow ?? 0;
-		if (contextWindow <= 0) return false;
-		const recoveryBand = Math.floor(
-			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
-		);
-		return (
-			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) >
-			recoveryBand
+		return fixedContextExceedsRecoveryBand(
+			this.#model?.contextWindow ?? 0,
+			this.#compactionSettings,
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision),
 		);
 	}
 
