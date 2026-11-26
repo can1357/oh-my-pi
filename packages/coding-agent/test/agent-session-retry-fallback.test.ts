@@ -3319,7 +3319,9 @@ describe("AgentSession retry fallback", () => {
 
 	it("surfaces deferred unknown chain-key warnings once, with a config_warnings_changed event", () => {
 		const warning = "retry.fallbackChains key references unknown model: nonexistent-provider/nonexistent-model";
-		const chains = { "nonexistent-provider/nonexistent-model": [MINI], [MINI]: [GPT4O] };
+		// An empty chain keeps the key out of the retired-selector migration rule,
+		// which suppresses this warning for a key whose every step resolves.
+		const chains = { "nonexistent-provider/nonexistent-model": [], [MINI]: [GPT4O] };
 		const session = chainSession(h, h.registry, chains, true);
 		const events = recordEvents(session);
 

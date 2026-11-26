@@ -153,15 +153,15 @@ import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mod
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
-	disabledProviderIds,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
 	resolveSessionModelSelector,
-	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
 } from "../config/model-resolver";
+import { sessionModelRestoreMessage } from "./model-restore-error";
+import { resolveSavedSessionModel, type SavedSessionModel } from "./retired-session-model";
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
 import {
 	type FastServiceTier,
@@ -531,7 +531,12 @@ import {
 	type SessionAdvisorsHost,
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
+import {
+	buildSessionContext,
+	getRestorableSessionModelRoles,
+	getRestorableSessionModels,
+	isTranscriptEntry,
+} from "./session-context";
 import {
 	type CacheBridgeEstimate,
 	type CacheBridgeOutcome,
@@ -15823,24 +15828,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
-			const targetModelStrings = getRestorableSessionModels(
-				sessionContext.models,
-				this.sessionManager.getLastModelChangeRole(),
-			);
+			const lastModelChangeRole = this.sessionManager.getLastModelChangeRole();
+			const targetModelStrings = getRestorableSessionModels(sessionContext.models, lastModelChangeRole);
 			let targetModel = explicitModel;
+			let migratedThinkingLevel: ConfiguredThinkingLevel | undefined;
+			let migratedRoles: Array<string | undefined> | undefined;
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
-				targetModel = await this.#resolveSessionModel(targetModelStrings);
+				const restored = await this.#resolveSessionModel(targetModelStrings);
+				if (restored.kind === "refused") throw new Error(sessionModelRestoreMessage(restored.selector, true));
+				if (restored.kind === "restored") {
+					targetModel = restored.model;
+					// Only a migration overrides the session's saved thinking level with its suffix.
+					if (restored.migrated) {
+						migratedThinkingLevel = restored.thinkingLevel;
+						migratedRoles = getRestorableSessionModelRoles(
+							sessionContext.models,
+							lastModelChangeRole,
+							restored.index,
+						);
+					}
+				}
 				if (!targetModel && switchingToDifferentSession) {
 					// Like startup resume: never hand the transcript to a model the
 					// session did not choose unless a UI can say so.
 					if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
-						throw new Error(`Could not restore model ${targetModelStrings[0]}`);
+						throw new Error(sessionModelRestoreMessage(targetModelStrings[0], false));
 					}
 					const currentModel = this.model;
 					modelFallbackWarning = currentModel
 						? `Could not restore model ${targetModelStrings[0]}. Using ${currentModel.provider}/${currentModel.id}`
-						: `Could not restore model ${targetModelStrings[0]}`;
+						: sessionModelRestoreMessage(targetModelStrings[0], false);
 				}
 			}
 			// The first build was read by the departing model; rebuild it for the
@@ -15909,6 +15927,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: undefined;
 				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
 					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
+				} else if (migratedRoles !== undefined) {
+					// Record a retired selector's new home under every role that saved it, so a later
+					// resume restores it directly and keeps any thinking level chosen after this one.
+					for (const role of migratedRoles) {
+						this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
+					}
 				}
 			}
 
@@ -15946,7 +15970,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? AUTO_THINKING
 						: (sessionContext.thinkingLevel as ThinkingLevel | undefined)
 					: defaultThinkingLevel;
-			this.#models.restoreThinkingLevel(restoredThinkingLevel);
+			this.#models.restoreThinkingLevel(migratedThinkingLevel ?? restoredThinkingLevel);
+			if (migratedThinkingLevel !== undefined) {
+				// The concrete level plus the selector, as `setThinkingLevel` writes `auto`.
+				this.sessionManager.appendThinkingLevelChange(this.#models.thinkingLevel, migratedThinkingLevel);
+			}
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
 			);
@@ -16104,29 +16132,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/**
-	 * First restorable saved session model, resolved like startup resume: when
-	 * none is in the catalog, refresh the discovery-backed providers among them
-	 * once and retry.
-	 */
-	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
-		const resolve = (): Model | undefined => {
-			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
-				if (restored) return restored.model;
-			}
-			return undefined;
-		};
-		const restored = resolve();
-		if (restored) return restored;
-		const providers = sessionModelDiscoveryProviders(
-			this.#modelRegistry,
-			selectors,
-			disabledProviderIds(this.settings),
+	/** The target session's model, resolved as startup resume resolves it. */
+	#resolveSessionModel(selectors: readonly string[]): Promise<SavedSessionModel> {
+		return resolveSavedSessionModel(this.#modelRegistry, this.settings, selectors, providers =>
+			this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached"),
 		);
-		if (providers.size === 0) return undefined;
-		await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
-		return resolve();
 	}
 
 	/**

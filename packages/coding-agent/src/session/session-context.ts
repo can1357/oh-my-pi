@@ -148,22 +148,46 @@ export interface SessionContext {
 	nextCacheMissExplained?: boolean;
 }
 
+/** The last active non-default role when it saved a model, else undefined (the default role). */
+function leadingRestorableRole(
+	models: Readonly<Record<string, string>>,
+	lastModelChangeRole: string | undefined,
+): string | undefined {
+	if (
+		!lastModelChangeRole ||
+		lastModelChangeRole === "default" ||
+		lastModelChangeRole === EPHEMERAL_MODEL_CHANGE_ROLE
+	) {
+		return undefined;
+	}
+	return models[lastModelChangeRole] ? lastModelChangeRole : undefined;
+}
+
+/**
+ * The roles that saved the selector at `index` of {@link getRestorableSessionModels},
+ * the default role (undefined) first, so recording a change under each keeps the
+ * last active role last. A non-default role leads the list only at index 0, and
+ * shares that entry with the default role when both saved the same model.
+ */
+export function getRestorableSessionModelRoles(
+	models: Readonly<Record<string, string>>,
+	lastModelChangeRole: string | undefined,
+	index: number,
+): Array<string | undefined> {
+	const role = index === 0 ? leadingRestorableRole(models, lastModelChangeRole) : undefined;
+	if (!role) return [undefined];
+	return models[role] === models.default ? [undefined, role] : [role];
+}
+
 /** Lists session model strings to try when restoring, in fallback order. */
 export function getRestorableSessionModels(
 	models: Readonly<Record<string, string>>,
 	lastModelChangeRole: string | undefined,
 ): string[] {
 	const defaultModel = models.default;
-	if (
-		!lastModelChangeRole ||
-		lastModelChangeRole === "default" ||
-		lastModelChangeRole === EPHEMERAL_MODEL_CHANGE_ROLE
-	) {
-		return defaultModel ? [defaultModel] : [];
-	}
-
-	const roleModel = models[lastModelChangeRole];
-	if (!roleModel) return defaultModel ? [defaultModel] : [];
+	const role = leadingRestorableRole(models, lastModelChangeRole);
+	if (!role) return defaultModel ? [defaultModel] : [];
+	const roleModel = models[role];
 	if (!defaultModel || roleModel === defaultModel) return [roleModel];
 	return [roleModel, defaultModel];
 }
