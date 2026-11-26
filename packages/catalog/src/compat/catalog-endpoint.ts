@@ -1,8 +1,12 @@
 import { getBundledModels, isGeneratedProvider } from "../models";
 import type { Model } from "../types";
+import { onCascadeRulesChange } from "./cascade";
 import { resolveCatalogPolicy } from "./catalog-policy";
+import { classifyModel } from "./taxonomy";
 
 const bundledHosts = new Map<string, string | null>();
+
+const bundledModelClasses = new Map<string, ReadonlySet<string>>();
 
 /** Hostname of the provider's bundled base URL; every provider bundles one origin. */
 function bundledHost(provider: string): string | null {
@@ -40,4 +44,40 @@ export function isCatalogEndpointUrl(model: Model, url: string | undefined): boo
 	// The rule compiler validates `endpoint-hosts` as an array of strings.
 	const hosts = resolveCatalogPolicy(model).endpointHosts as readonly string[] | undefined;
 	return hosts?.includes(parsed.hostname) === true;
+}
+
+const providerEndpointUrls = new Map<string, boolean>();
+// Runtime `endpoint-hosts` rules can change the answer.
+onCascadeRulesChange(() => providerEndpointUrls.clear());
+
+/** Whether {@link url} is one of {@link provider}'s catalog endpoints. */
+export function isProviderCatalogEndpointUrl(provider: string, url: string | undefined): boolean {
+	if (!url || !isGeneratedProvider(provider)) return false;
+	const key = `${provider}\u0000${url}`;
+	let isEndpoint = providerEndpointUrls.get(key);
+	if (isEndpoint === undefined) {
+		isEndpoint = getBundledModels(provider).some(model => isCatalogEndpointUrl(model, url));
+		providerEndpointUrls.set(key, isEndpoint);
+	}
+	return isEndpoint;
+}
+
+/**
+ * Whether {@link modelId} is in a model family the provider's bundled catalog
+ * serves. A redirected built-in discovery result must not turn a proxy's
+ * aggregate roster into entries under the wrong provider.
+ */
+export function providerOwnsModelId(provider: string, modelId: string): boolean {
+	if (!isGeneratedProvider(provider)) return false;
+	let classes = bundledModelClasses.get(provider);
+	if (!classes) {
+		classes = new Set(
+			getBundledModels(provider)
+				.map(model => model.identity.class)
+				.filter(modelClass => modelClass !== "unknown"),
+		);
+		bundledModelClasses.set(provider, classes);
+	}
+	const modelClass = classifyModel(provider, modelId, { lenient: true }).class;
+	return modelClass !== "unknown" && classes.has(modelClass);
 }
