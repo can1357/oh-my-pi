@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Google model discovery ignoring the provider's configured `baseUrl` and sending the key in the URL; a built-in provider pointed away from its own endpoint now keeps its discovered roster within its own model families, cached apart from the vendor endpoint's.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

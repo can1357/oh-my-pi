@@ -337,6 +337,175 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(newRegistry().find("google-vertex", templated!.id)).toBeDefined();
 	});
 
+	test("keeps redirected built-in discovery at its endpoint and filters an aggregate roster by vendor", async () => {
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+			google: { baseUrl: "https://gateway.example/v1beta", ...credentials },
+			moonshot: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const requests: Array<{ host: string; pathname: string }> = [];
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				requests.push({ host: url.host, pathname: url.pathname });
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				const headers = new Headers(init?.headers);
+				if (headers.get("x-goog-api-key") === "gateway-key") {
+					return Response.json({
+						models: [
+							{ name: "models/gemini-proxy-model", supportedGenerationMethods: ["generateContent"] },
+							{ name: "models/claude-proxy-model", supportedGenerationMethods: ["generateContent"] },
+						],
+					});
+				}
+				if (headers.get("x-api-key") === "gateway-key") {
+					return Response.json({
+						data: [{ id: "claude-proxy-model" }, { id: "gpt-proxy-model" }],
+					});
+				}
+				if (headers.get("authorization") === "Bearer gateway-key") {
+					return Response.json({
+						data: [{ id: "kimi-proxy-model" }, { id: "gemini-proxy-model" }],
+					});
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await Promise.all([
+			registry.refreshProvider("anthropic", "online"),
+			registry.refreshProvider("google", "online"),
+			registry.refreshProvider("moonshot", "online"),
+		]);
+
+		expect(
+			requests.every(request => request.host === "catalog.stencil.so" || request.host === "gateway.example"),
+		).toBe(true);
+		expect(
+			requests
+				.filter(request => request.host === "gateway.example")
+				.map(request => request.pathname)
+				.sort(),
+		).toEqual(["/v1/models", "/v1/models", "/v1beta/models"]);
+		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
+		expect(registry.find("anthropic", "gpt-proxy-model")).toBeUndefined();
+		expect(registry.find("google", "gemini-proxy-model")).toBeDefined();
+		expect(registry.find("google", "claude-proxy-model")).toBeUndefined();
+		expect(registry.find("moonshot", "kimi-proxy-model")).toBeDefined();
+		expect(registry.find("moonshot", "gemini-proxy-model")).toBeUndefined();
+	});
+
+	test("a polluted bare-id cache does not load when the built-in provider is redirected", async () => {
+		// Seed the bare 'anthropic' cache with a foreign model that a gateway
+		// roster would have added before the endpoint-scoped fix.
+		const foreignModel = {
+			...getBundledModel("anthropic", "claude-sonnet-4-5")!,
+			id: "openai/gpt-6-astra",
+			name: "openai/gpt-6-astra",
+		};
+		writeModelCache("anthropic", Date.now(), [foreignModel], true, "", cacheDbPath);
+
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => Response.json({}),
+		});
+
+		// The bare-id cache holds the foreign row, but startup must not read it
+		// because the entry's cache namespace is endpoint-scoped.
+		expect(registry.find("anthropic", "openai/gpt-6-astra")).toBeUndefined();
+	});
+
+	test("a redirected built-in provider reads its shared-catalog rows back after a restart", async () => {
+		// google-vertex has no dynamic fetch: its rows come from the shared catalog.
+		// Redirected, its startup read uses the endpoint-scoped cache id, so its
+		// manager must write under that id too, or the rows vanish on restart.
+		writeRawModelsJson({ "google-vertex": { baseUrl: "https://gateway.example/v1" } });
+		const payload = {
+			"google-vertex": {
+				models: { "gemini-restart-probe": { tool_call: true, provider: { npm: "@ai-sdk/google-vertex" } } },
+			},
+		};
+		let online = true;
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (online && url.host === "catalog.stencil.so") return Response.json(payload);
+			throw new Error(`Unexpected request: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		await registry.refreshProvider("google-vertex", "online");
+		expect(registry.find("google-vertex", "gemini-restart-probe")).toBeDefined();
+
+		online = false;
+		const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		expect(restarted.find("google-vertex", "gemini-restart-probe")).toBeDefined();
+	});
+
+	test("a redirected provider that pins its own cache id keeps its full roster", async () => {
+		// commandcode is a generated provider whose manager sets its own
+		// cacheProviderId. A redirected vendor is filtered to its families, but a
+		// provider that pins its own namespace keeps every discovered model, live
+		// and after a restart.
+		const credentials = { ["api" + "Key"]: "cc-key" };
+		writeRawModelsJson({
+			// No `/v1`: the manager normalizes its discovery URL, but the cache it
+			// writes must still be the one the startup read finds.
+			commandcode: { baseUrl: "https://cc.example", ...credentials },
+		});
+		let modelsCalls = 0;
+		const makeRegistry = () =>
+			new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "cc.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					modelsCalls += 1;
+					return Response.json({ data: [{ id: "my-finetune" }, { id: "deepseek-ai/deepseek-r1" }] });
+				},
+			});
+
+		const registry = makeRegistry();
+		await registry.refreshProvider("commandcode", "online");
+		expect(registry.find("commandcode", "my-finetune")).toBeDefined();
+		expect(registry.find("commandcode", "deepseek-ai/deepseek-r1")).toBeDefined();
+
+		// Restart: a fresh registry with no network reads the cache the first
+		// registry wrote. The models survive only if the write and the startup
+		// read agree on the cache namespace.
+		modelsCalls = 0;
+		const restarted = makeRegistry();
+		expect(restarted.find("commandcode", "my-finetune")).toBeDefined();
+		expect(modelsCalls).toBe(0);
+	});
+
+	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
+		// lm-studio is not a generated provider, so the redirect filter must skip
+		// it (the isGeneratedProvider gate). Removing the gate filters its roster
+		// to the vendor families it does not have and loses the model.
+		writeRawModelsJson({
+			"lm-studio": { baseUrl: "https://gpu.example/v1" },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gpu.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (url.pathname === "/v1/models") {
+					return Response.json({ data: [{ id: "my-finetune" }] });
+				}
+				// Native metadata endpoints: answer 404 so models pass through.
+				return new Response("not found", { status: 404 });
+			},
+		});
+
+		await registry.refreshProvider("lm-studio", "online");
+		expect(registry.find("lm-studio", "my-finetune")).toBeDefined();
+	});
+
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		const response = Promise.withResolvers<Response>();

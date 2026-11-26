@@ -1,4 +1,6 @@
+import { isProviderCatalogEndpointUrl } from "../compat/catalog-endpoint";
 import { providerEntry } from "../compat/providers";
+import { isGeneratedProvider } from "../models";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
@@ -17,6 +19,13 @@ import { OTARI_US_BASE_URL } from "../wire/otari";
 export interface ModelCacheProviderIdOptions extends AccountScope {
 	apiKey?: string;
 	baseUrl?: string;
+	/**
+	 * The endpoint an operator configured for the provider (a `baseUrl` override),
+	 * never a URL its catalog rows carry. A generated provider whose own case
+	 * does not pin a namespace is scoped by it when it is not one of the
+	 * provider's catalog endpoints.
+	 */
+	endpointBaseUrl?: string;
 }
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
@@ -341,7 +350,25 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
 			return "devin:models-v4";
-		default:
+		case "typesafe":
+			// Its rows are re-based to `TYPESAFE_BASE_URL` by design, not redirected,
+			// so one namespace serves every endpoint.
 			return providerId;
+		default: {
+			const endpointBaseUrl = options.endpointBaseUrl?.trim().replace(/\/+$/, "");
+			// Only a generated provider an operator pointed away from its own catalog
+			// endpoint gets an endpoint-scoped namespace, so a vendor entry redirected
+			// to a proxy keeps its roster out of the bare cache. A non-generated
+			// provider (a local server, an aggregator) keeps its bare id, matching the
+			// id its own manager writes.
+			if (
+				!endpointBaseUrl ||
+				!isGeneratedProvider(providerId) ||
+				isProviderCatalogEndpointUrl(providerId, endpointBaseUrl)
+			) {
+				return providerId;
+			}
+			return `${providerId}:models-v1:${Bun.hash(endpointBaseUrl).toString(36)}`;
+		}
 	}
 }

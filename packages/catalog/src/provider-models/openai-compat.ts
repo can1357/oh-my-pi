@@ -5470,9 +5470,11 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 	const discoveryBaseUrl = `${basePath}/v1`;
 	return {
 		providerId: "commandcode",
+		// Keyed by the configured URL, as the registry's startup read keys it, not
+		// the normalized `/v1` discovery URL, so a restart reads back what this wrote.
 		cacheProviderId: resolveModelCacheProviderId("commandcode", {
 			apiKey: config?.apiKey,
-			baseUrl: discoveryBaseUrl,
+			endpointBaseUrl: config?.baseUrl,
 		}),
 		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
