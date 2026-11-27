@@ -397,6 +397,181 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("moonshot", "gemini-proxy-model")).toBeUndefined();
 	});
 
+	test("drops a built-in provider's own prefix from a redirected discovery id", async () => {
+		// A gateway lists a Claude model both bare and under the `anthropic/`
+		// prefix. The redirected entry must keep only the bare id, so it never
+		// offers a doubled `anthropic/anthropic/...` selector.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					return Response.json({
+						data: [{ id: "claude-proxy-model" }, { id: "anthropic/claude-proxy-model" }],
+					});
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
+		expect(registry.find("anthropic", "anthropic/claude-proxy-model")).toBeUndefined();
+		expect(providerIds(registry, "anthropic").filter(id => id.startsWith("anthropic/"))).toEqual([]);
+	});
+
+	test("keeps the bundled catalog row when a gateway lists only the prefixed id", async () => {
+		// The gateway serves a Claude model only under the `anthropic/` prefix.
+		// The manager maps that prefixed id with its id for a name and text-only
+		// input, so a stripped row would override the bundled catalog row and
+		// take image input away. The bundled row's name and input must survive.
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		expect(bundled).toBeDefined();
+		expect(bundled?.input).toContain("image");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					return Response.json({ data: [{ id: "anthropic/claude-sonnet-4-5" }] });
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const model = registry.find("anthropic", "claude-sonnet-4-5");
+		expect(model?.name).toBe(bundled?.name);
+		expect(model?.input).toEqual(bundled?.input);
+		// Requests still carry the id the gateway listed.
+		expect(model?.requestModelId).toBe("anthropic/claude-sonnet-4-5");
+		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")).toBeUndefined();
+	});
+
+	test.each([
+		{ listing: "only the prefixed id", ids: ["sambanova/gpt-oss-120b"] },
+		{ listing: "the prefixed and the bare id", ids: ["sambanova/gpt-oss-120b", "gpt-oss-120b"] },
+	])("keeps a catalog model an authoritative redirected roster lists by $listing", async ({ ids }) => {
+		// SambaNova's roster is authoritative: a refresh prunes every model it does
+		// not list, so the prefixed row must keep the model rather than vanish.
+		const bundled = getBundledModel("sambanova", "gpt-oss-120b");
+		expect(bundled).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			sambanova: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: ids.map(id => ({ id })) });
+			},
+		});
+
+		await registry.refreshProvider("sambanova", "online");
+		const model = registry.find("sambanova", "gpt-oss-120b");
+		expect(model).toBeDefined();
+		// The prefixed row alone takes the bundled row's metadata, not its id for a name.
+		if (ids.length === 1) expect(model?.name).toBe(bundled?.name);
+		expect(providerIds(registry, "sambanova").filter(id => id.startsWith("sambanova/"))).toEqual([]);
+	});
+
+	test("keeps a provider's own-prefixed ids when its catalog names them that way", async () => {
+		// NVIDIA's catalog ids carry `nvidia/` themselves, so a redirected roster
+		// listing them is not a doubled selector and keeps the id it listed.
+		const bundled = getBundledModel("nvidia", "nvidia/llama-3.1-nemotron-70b-instruct");
+		expect(bundled).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			nvidia: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: "nvidia/llama-3.1-nemotron-70b-instruct" }] });
+			},
+		});
+
+		await registry.refreshProvider("nvidia", "online");
+		expect(registry.find("nvidia", "nvidia/llama-3.1-nemotron-70b-instruct")).toBeDefined();
+		expect(registry.find("nvidia", "llama-3.1-nemotron-70b-instruct")).toBeUndefined();
+	});
+
+	test.each([
+		{
+			listing: "only as `google/gemini-2.5-pro`",
+			names: ["models/google/gemini-2.5-pro"],
+			wire: "google/gemini-2.5-pro",
+		},
+		{ listing: "bare", names: ["models/gemini-2.5-pro"], wire: undefined },
+	])(
+		"a redirected Google roster listing a catalog model $listing keeps the wire id it listed",
+		async ({ names, wire }) => {
+			// Google requests `models/<requestModelId ?? id>`, so the listed id must survive as the wire id.
+			expect(getBundledModel("google", "gemini-2.5-pro")).toBeDefined();
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({ google: { baseUrl: "https://gateway.example/v1beta", ...credentials } });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					return Response.json({
+						models: names.map(name => ({ name, supportedGenerationMethods: ["generateContent"] })),
+					});
+				},
+			});
+
+			await registry.refreshProvider("google", "online");
+			expect(registry.find("google", "gemini-2.5-pro")?.requestModelId).toBe(wire);
+			expect(registry.find("google", "google/gemini-2.5-pro")).toBeUndefined();
+		},
+	);
+
+	test("drops the prefixed duplicate so the bundled row's image input wins", async () => {
+		// The gateway lists a catalog model both bare and under the `anthropic/`
+		// prefix. Dropping the prefixed duplicate (not the bare row) keeps the
+		// bundled row's image input; keeping the stripped prefixed row would make
+		// the model text-only.
+		const bundled = getBundledModel("anthropic", "claude-opus-5-5");
+		expect(bundled).toBeDefined();
+		expect(bundled?.input).toContain("image");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					// The prefixed id is listed before the bare one, as the gateway sorts them.
+					return Response.json({ data: [{ id: "anthropic/claude-opus-5-5" }, { id: "claude-opus-5-5" }] });
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const model = registry.find("anthropic", "claude-opus-5-5");
+		expect(model?.input).toContain("image");
+		expect(registry.find("anthropic", "anthropic/claude-opus-5-5")).toBeUndefined();
+	});
+
 	test("a polluted bare-id cache does not load when the built-in provider is redirected", async () => {
 		// Seed the bare 'anthropic' cache with a foreign model that a gateway
 		// roster would have added before the endpoint-scoped fix.
