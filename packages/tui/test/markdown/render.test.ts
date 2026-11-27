@@ -9,7 +9,7 @@ import {
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
 import { visibleWidth } from "../../src/text/width";
-import { loadThemeSync } from "../../src/theme";
+import { createTheme, loadThemeJsonSync, loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
 const render = (source: string, width: number, options: Partial<MarkdownOptions> = {}): string[] =>
@@ -132,6 +132,40 @@ describe("layout", () => {
 			"",
 		]);
 		expect(rows.every(row => visibleWidth(row) === 30)).toBe(true);
+	});
+
+	it("shows lower-level headings without syntax and aligns wrapped lines at their heading indent", () => {
+		expect(plain("## Two\n### Three\n#### Four\n##### Five\n###### Six", 20)).toEqual([
+			"Two",
+			"",
+			" Three",
+			"",
+			"  Four",
+			"",
+			"   Five",
+			"",
+			"    Six",
+		]);
+		expect(plain("#### Alpha beta gamma", 12)).toEqual(["  Alpha beta", "  gamma"]);
+		expect(plain("###### Hi", 1)).toEqual(["H", "i"]);
+		expect(plain("###### 界", 5)).toEqual(["   界"]);
+	});
+
+	it("uses the theme marker for every unordered list delimiter", () => {
+		const source = "- Hyphen\n\n* Asterisk\n\n+ Plus";
+		expect(plain(source, 30).filter(Boolean)).toEqual(["• Hyphen", "• Asterisk", "• Plus"]);
+		const ascii = loadThemeSync("dark", { symbolPreset: "ascii" });
+		expect(plain(source, 30, { theme: ascii }).filter(Boolean)).toEqual(["* Hyphen", "* Asterisk", "* Plus"]);
+	});
+
+	it("wraps a nested first item after a wide theme marker without losing text", () => {
+		const wide = createTheme({ ...loadThemeJsonSync("dark"), symbols: { overrides: { "md.bullet": ">>" } } });
+		expect(plain("-\n  - abcde", 10, { theme: wide })).toEqual([">> >> abcd", "      e"]);
+		expect(plain("<ul><li>HTML</li></ul>\n\n- Markdown", 20, { theme: wide })).toEqual([
+			">> HTML",
+			"",
+			">> Markdown",
+		]);
 	});
 
 	it("keeps numbering across lists split by unindented code blocks", () => {
