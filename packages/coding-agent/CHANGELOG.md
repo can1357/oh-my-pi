@@ -122,6 +122,7 @@
 - `ask` can show quick yes/no questions as a swipeable deck of cards (`<booldeck>`) with images, SVG or Mermaid diagrams, plus skip and undo. `ask` forms also render Mermaid diagrams, and the terminal now displays `<img>` pictures.
 - Added the `tui.codeFrame` setting (off by default), which draws terminal code blocks between dashed lines labeled with the language ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw)).
 - In Tern, the `/model` hub can assign an icon to a provider that has no logo. The icon is saved under `providerIcons` in `models.yml`. The model switcher also shows a Frontier chart that plots models by price against intelligence.
+- Added the `copy-notice.ts` extension example: on Hyprland it shows "copied N chars to clipboard" above the editor when the terminal copies text, such as with kitty's `copy_on_select` ([#20782](https://github.com/can1357/oh-my-pi/pull/20782) by [@clariantb](https://github.com/clariantb))
 
 ### Changed
 
