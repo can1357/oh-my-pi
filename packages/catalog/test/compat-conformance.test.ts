@@ -27,6 +27,9 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"arkanecloud",
 	"bifrost",
 	"modal",
+	// Public gateway discovery via straitlyModelManagerOptions: the catalog,
+	// limits, modalities, and pricing come live from /v1/models.
+	"straitly",
 	// KDL seeds served at runtime (factory-droid `bundle="never"`; the others gain rows at the next regen).
 	"factory-droid",
 	"refuseless",
