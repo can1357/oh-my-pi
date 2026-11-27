@@ -157,11 +157,26 @@ describe("layout", () => {
 		expect(narrow.every(row => visibleWidth(row) <= 10)).toBe(true);
 	});
 
-	it("shrinks table columns toward their longest word, falling back to source when a column gets no cell", () => {
+	it("shrinks table columns toward their longest word", () => {
 		const rows = plain(table, 30);
 		expect(rows.every(row => visibleWidth(row) <= 30)).toBe(true);
 		expect(rows).toContain("│ longer    │  bold  │  code │");
 		expect(rows).toContain("│ cell text │        │       │");
+	});
+
+	it("drops padding before showing raw Markdown in a narrow terminal", () => {
+		const source = "| A | B | C |\n| --- | ---: | --- |\n| 界 | 2 | **OK** |";
+		const rows = renderMarkdown(source, 10, { theme });
+		expect(plainRows(rows)).toEqual(["┌──┬──┬──┐", "│A │ B│C │", "├──┼──┼──┤", "│界│ 2│OK│", "└──┴──┴──┘"]);
+		expect(cellGrid(rows)[3]!.find(cell => cell.ch === "O")?.bold).toBe(true);
+	});
+
+	it("keeps a leading combining mark off a compact cell's border", () => {
+		const rows = plain("| A | B | C |\n| --- | --- | --- |\n| **\u0301** | e\u0301 | x |", 10);
+		expect(rows[3]).toBe("│◌\u0301 │e\u0301 │x │");
+	});
+
+	it("falls back to the source when even a compact grid cannot fit", () => {
 		expect(plain("| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |", 9)[0]).toBe("| a | b |");
 		expect(plain("| A |\n| --- |\n| x<hr>y |", 20)).toContain("│ y │");
 	});
