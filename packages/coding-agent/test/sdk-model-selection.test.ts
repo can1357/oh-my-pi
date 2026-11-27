@@ -1598,6 +1598,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(SONNET);
 	});
 
+	test("reloads the current session past a retired selector with no migration key and keeps its model", async () => {
+		const { session } = await start(switchOptions());
+		const target = await writeSession([SONNET], { message: true });
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		session.sessionManager.appendModelChange(RETIRED_MODEL);
+		// `reload()` is this switch of the current session file onto itself.
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		expect(session.sessionFile).toBe(target);
+		expect(modelKey(session.model)).toBe(SONNET);
+	});
+
 	test("restores an extension-discovered model when switching before discovery ran", async () => {
 		// UI startup defers runtime discovery until after the first paint, so
 		// `/resume` can run before the provider's models exist in the registry.

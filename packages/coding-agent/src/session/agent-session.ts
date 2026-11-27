@@ -15885,7 +15885,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run and any in-flight turn has already been aborted (the target's models are
 	 * only known once its file is loaded). A session created with `allowSessionModelFallback` (and
 	 * `retry.modelFallback` on) instead keeps its current model and reports a
-	 * warning. Reloading the current session keeps the current model.
+	 * warning, except when the saved model's provider was removed and no exact
+	 * `retry.fallbackChains` key migrates it: that switch always refuses.
+	 * Reloading the current session keeps the current model.
 	 *
 	 * A target whose recorded directory is missing or cannot be entered resumes in the
 	 * current cwd (the session manager keeps it there, runtime-only until relocated);
@@ -16066,8 +16068,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
 				const restored = await this.#resolveSessionModel(targetModelStrings);
-				if (restored.kind === "refused") throw new Error(sessionModelRestoreMessage(restored.selector, true));
-				if (restored.kind === "restored") {
+				if (restored.kind === "refused") {
+					// A removed provider with no exact migration key refuses a switch into its
+					// session even where a UI could report a fallback; reloading the current
+					// session keeps the current model, as for any unrestorable saved model.
+					if (switchingToDifferentSession) throw new Error(sessionModelRestoreMessage(restored.selector, true));
+				} else if (restored.kind === "restored") {
 					targetModel = restored.model;
 					// Only a migration overrides the session's saved thinking level with its suffix.
 					if (restored.migrated) {
