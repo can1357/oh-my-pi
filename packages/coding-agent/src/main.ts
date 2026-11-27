@@ -164,7 +164,7 @@ import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
 import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
-import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsAcpAskAll, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
@@ -1872,6 +1872,7 @@ export async function runRootCommand(
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
 		if (approvalMode) cfgToolsApprovalMode.override(settingsInstance, approvalMode);
+		if (parsedArgs.acpAskAll) cfgToolsAcpAskAll.override(settingsInstance, true);
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);

@@ -171,6 +171,9 @@ export const launchHelp = {
 			options: ["always-ask", "always-ask-cached", "write", "yolo"],
 			description: "Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)",
 		}),
+		"acp-ask-all": Flags.boolean({
+			description: "ACP: ask the client before every gated tool call, even when an allow rule matches",
+		}),
 	},
 	examples: [
 		`# Interactive mode\n  ${APP_NAME}`,

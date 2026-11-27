@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `--acp-ask-all` (`tools.acpAskAll`): in ACP mode every `bash`, `delete`, `move`, and destructive `edit` call asks the client, even under explicit yolo or a matching `allow` policy or `bash.patterns` rule ([#20296](https://github.com/can1357/oh-my-pi/pull/20296) by [@pearson-tfl](https://github.com/pearson-tfl))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
