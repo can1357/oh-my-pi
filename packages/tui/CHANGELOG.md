@@ -68,6 +68,12 @@
 - SIXEL and iTerm2 images no longer overflow their rows, scroll the terminal unexpectedly, lose their bottom row in terminals such as xterm.js, or overlap the transcript and dock as they scroll offscreen ([#20752](https://github.com/can1357/oh-my-pi/issues/20752), [#20915](https://github.com/can1357/oh-my-pi/pull/20915) by [@eggpeat](https://github.com/eggpeat)).
 - Fast Vietnamese Telex typing on Windows no longer drops or duplicates characters.
 - Streaming code blocks enter terminal scrollback as their lines move offscreen, without waiting for the block to finish.
+- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax.
+- Improved performance when editing large documents and updating or closing views with many reactive values.
+- Fixed pane resizing in Herdr to avoid repeated redraw loops.
+- Fixed SIXEL and iTerm2 images overflowing rows, scrolling the terminal unexpectedly, or rendering incorrectly when they extend beyond the visible screen.
+- Fixed fast Vietnamese Telex input on Windows so characters are no longer dropped or duplicated.
+- Streaming code blocks now enter terminal scrollback as they move off screen, rather than waiting until the block is complete.
 - Reduced idle CPU usage on Windows after `/restart`.
 - Tern recovers more reliably when a surface is lost or a TSP response is malformed.
 - Tern keeps typing responsive while the agent streams and dismisses submitted forms immediately, even when the terminal is slow to acknowledge frames.
