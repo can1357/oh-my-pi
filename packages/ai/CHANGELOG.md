@@ -4,61 +4,61 @@
 
 ### Breaking Changes
 
-- Removed the KnownProvider and OAuthProvider types; provider identifiers now use plain strings via Provider and OAuthProviderId.
-- Renamed the OpenAI prompt-cache breakpoint value latest-stable-message to message-boundaries. Explicit caching now marks each prompt boundary that subsequent requests can reuse.
+- Removed `KnownProvider` and `OAuthProvider`. Use `Provider` and `OAuthProviderId`, respectively; provider IDs are plain strings.
+- Rename OpenAI `promptCache.breakpoint` from `latest-stable-message` to `message-boundaries` in your configuration. Explicit caching now marks the leading instructions, each user message, and each consecutive group of tool outputs so later requests can reuse cached prefixes. Nested gateway cache markers are rejected ([#12880](https://github.com/can1357/oh-my-pi/pull/12880) by [@ZenAlexa](https://github.com/ZenAlexa)).
+- Import the `SPEECH_FORMATS` value from `@oh-my-pi/pi-catalog/types`. The `SpeechFormat` type is still exported by this package ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Added
 
-- Added encrypted credential storage for SqliteAuthCredentialStore using AES-256-GCM and an OS-managed master key. Encryption can be enabled or disabled per store, with automatic mode selection for local auth stores through auth.encrypt or OMP_AUTH_ENCRYPT.
-- Added omp usage reporting for Venice balances, DIEM balances and epoch resets, and bundled credits when available, including regular API-key accounts.
-- Added xAI speech-to-text transcription, including support through the authentication gateway.
-- Added priority service-tier support for Devin models, using the fast lane and corresponding pricing.
-- Added Kimi Code global-region support, including streaming with the required client configuration and quota reporting from api.kimi.ai.
-- Added upstreamModel to mock provider responses so integrations can identify the model that actually served a mocked request.
-- Added speech synthesis support for configured default voices and speech-format capability discovery.
-- Added onDiscardedAttempt stream notifications for retry attempts that produce tokens or may have incurred provider charges.
-- Added PI_ANTHROPIC_OAUTH_CALLBACK_PORT to customize the Anthropic OAuth callback port, including automatic selection with port 0.
-- GitHub Copilot responses now expose server-reported AI-credit usage through usage.aiu and indicate when billing data is unavailable.
-- Added provider sign-out hooks and OAuthApi.signOut so provider-specific secrets can be removed and grants revoked when accounts are signed out.
+- Added encryption at rest for SQLite credentials, backed by the OS credential vault. Set `encrypt: true` on `SqliteAuthCredentialStore.open()` or `.unlock()` to enable it, or `encrypt: false` to decrypt existing credentials and stop using the vault. The `"auto"` mode preserves an existing store’s mode and encrypts a new store only if the vault is available without prompting. Local `agent.db` uses `"auto"` unless overridden by `auth.encrypt` or `OMP_AUTH_ENCRYPT`. macOS builds without a Team ID signature do not access the vault.
+- `omp usage` now reports Venice USD and DIEM balances, available bundled credits, and the DIEM epoch reset with a regular API key ([#20701](https://github.com/can1357/oh-my-pi/pull/20701) by [@dagurval](https://github.com/dagurval)).
+- Added xAI speech-to-text transcription (`xai-stt`), including through the authentication gateway ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix)).
+- Mock provider responses can set `upstreamModel` to report a serving model different from the one requested ([#20466](https://github.com/can1357/oh-my-pi/pull/20466) by [@byhow](https://github.com/byhow)).
+- Devin models now support the `priority` service tier for faster inference at the corresponding priority price.
+- `synthesizeSpeech` uses the model’s configured voice when none is requested. Use `speechModelSupportsFormat` to check which audio formats a model supports via `Model.speechFormats` ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix)).
+- Added `kimi-code-global` support for streaming and quota reporting through Kimi Code’s global region ([#15889](https://github.com/can1357/oh-my-pi/pull/15889) by [@z80dev](https://github.com/z80dev), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)).
+- Added the `onDiscardedAttempt` stream callback to track attempts discarded during safe retries that may still incur charges. Attempts with neither token usage nor charges are omitted ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw)).
+- Factory Droid now supports `xhigh` thinking on Gemini models that offer it, such as Gemini 4 Neon ([#19841](https://github.com/can1357/oh-my-pi/issues/19841)).
+- Set `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` to override the Anthropic OAuth callback port. The default is `54545`; use `0` to select a free port automatically ([#14135](https://github.com/can1357/oh-my-pi/issues/14135)).
+- Added the `sign-out` provider hook and `OAuthApi.signOut`. Removing a login now runs the provider’s hook to clear secrets stored outside the credential store and revoke the OAuth grant.
 
 ### Changed
 
-- Explicit OpenAI prompt caching now covers leading instructions, user messages, and tool-output runs so each request can reuse the prefix written by the previous request; nested gateway markers are rejected.
-- Expanded xAI text-to-speech with configurable playback speed, PCM output, and inputs up to 60,000 characters.
-- Devin automatically switches to another stored login when the active account exhausts its weekly quota and has no on-demand balance.
-- Improved tool-call loop protection to detect repeated calls with drifting numeric arguments while preserving legitimate pagination, cursor movement, and file sweeps.
-- GitHub Copilot usage reporting now distinguishes AI-credit accounts from Premium Request accounts: token-billed accounts report AI Credits and no longer receive premium-request estimates, while request-billed accounts retain Premium Requests reporting.
-- GitHub Copilot Responses requests for gpt-6.2-sol now default to detailed reasoning summaries; explicitly configured summary levels still take precedence.
+- GitHub Copilot now distinguishes AI-credit billing from premium-request billing. Claude and GPT replies record server-reported AI-credit charges and their token-type breakdown in `usage.aiu`, or set `usage.aiuMissing` when no charge was reported. AI-credit accounts show “AI Credits” in quota reports and omit `usage.premiumRequests` estimates; request-billed accounts retain their existing reporting, and accounts with unknown billing still retain the estimate ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw), [#20807](https://github.com/can1357/oh-my-pi/pull/20807) by [@wapenshaw](https://github.com/wapenshaw)).
+- GitHub Copilot’s `gpt-6.2-sol` now defaults to detailed reasoning summaries to avoid blank summaries. Explicit settings still take precedence ([#20804](https://github.com/can1357/oh-my-pi/pull/20804) by [@wapenshaw](https://github.com/wapenshaw)).
+- xAI text-to-speech now supports configurable playback speed, PCM output, and inputs up to 60,000 characters.
+- The tool-call loop guard now catches repeated calls that differ only in numeric arguments when the assistant repeats its text, without interrupting pagination or work across distinct file paths ([#13426](https://github.com/can1357/oh-my-pi/pull/13426) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed
 
-- Fixed Codex accounts with only weekly quota being incorrectly blocked by the short-window quota guard.
-- Fixed after_provider_response not firing for Codex responses.
-- Fixed startup failures when an existing auth database has schema version 9 without the expected credential salt column.
-- Fixed OpenAI Responses retries after empty completions so they preserve the provider session used by the original request.
-- Fixed DeepSeek requests failing after tool results contained reserved chat-template tokens.
-- Fixed usage checks from sending private gateway credentials to public provider quota services.
-- Fixed authentication-gateway requests sending unsupported options and ensured configured authorization headers work regardless of capitalization, with API-key fallback when needed.
-- Fixed speech synthesis treating successful JSON error responses as audio.
-- Fixed Kimi Code quota reporting for API-key-only configurations.
-- Fixed re-authentication to an MCP OAuth server leaving an earlier disabled credential active.
-- Fixed GitHub Copilot Claude responses being returned as blocked placeholders for cached requests.
-- Fixed account selection races that could override a user's explicit session account choice.
-- Fixed OpenAI Responses and Codex turns ignoring input_transformations.
-- Fixed google-vertex API-key mode ignoring GOOGLE_CLOUD_PROJECT and incorrectly resolving models available in the configured region.
-- Fixed OAuth login on Android and Termux when network-interface discovery is unavailable.
-- Fixed Anthropic streaming rate-limit and overload errors being reported as dropped connections or with incorrect status codes.
-- Fixed tool-call loop detection for repeated nonexistent tools and reasoning-loop detection for unspaced writing systems, including Chinese, Japanese, and Thai, while continuing to catch genuine loops.
-- Fixed OpenCode Zen free-tier models failing with repeated key rotation; requests now fail once with guidance to select a supported model without blocking stored paid-tier keys.
-- Fixed Claude replaying unsigned reasoning as plain text after interrupted tool-call turns.
-- Fixed cancelled inference requests being sent while their request body was still being prepared.
-- Corrected Claude usage labels for Team premium seats to Team 5x.
-- Fixed OpenCode Go usage limits disappearing for models served through supported first-party paths.
+- Codex accounts with only a weekly quota are no longer deprioritized by the 85% short-window usage guard ([#20958](https://github.com/can1357/oh-my-pi/issues/20958)).
+- Codex now fires `after_provider_response` for extensions, providing SSE response metadata and one upgrade notification per WebSocket connection ([#20952](https://github.com/can1357/oh-my-pi/issues/20952)).
+- OpenAI Responses retries after an empty completion keep their original provider session without restoring it for subsequent turns after a model switch ([#20858](https://github.com/can1357/oh-my-pi/pull/20858) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Fixed DeepSeek requests failing after a tool result quoted reserved chat-template tokens ([#20832](https://github.com/can1357/oh-my-pi/pull/20832) by [@dany-on-demand](https://github.com/dany-on-demand)).
+- Usage checks no longer send private gateway credentials to a built-in provider’s public quota service.
+- Authentication-gateway (`pi-native`) requests no longer send unsupported options, including `providerOptions`, `cwd`, and fallback-credit replay bodies.
+- Speech synthesis now raises `ProviderHttpError` if a successful HTTP response contains JSON instead of audio, using the reported error status or `502` if none is provided ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix)).
+- `omp usage` now reports Kimi Code plan limits for API-key-only logins, including global-region keys ([#12405](https://github.com/can1357/oh-my-pi/pull/12405) by [@evanmaranzano](https://github.com/evanmaranzano), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)).
+- Signing back in to an MCP OAuth server now clears the disabled credential left by a failed refresh ([#20627](https://github.com/can1357/oh-my-pi/issues/20627)).
+- Fixed GitHub Copilot Claude replies being replaced by a cached-data-not-found placeholder ([#20678](https://github.com/can1357/oh-my-pi/issues/20678)).
+- `/session pin` now preserves the selected account even when automatic account selection is already in progress ([#20634](https://github.com/can1357/oh-my-pi/issues/20634), [#20638](https://github.com/can1357/oh-my-pi/pull/20638) by [@roboomp](https://github.com/roboomp)).
+- OpenAI Responses and Codex now record provider-reported `input_transformations` on the message ([#19721](https://github.com/can1357/oh-my-pi/issues/19721)).
+- Vertex AI API-key requests now honor `GOOGLE_CLOUD_PROJECT`, allowing access to models published only in the global location ([#18827](https://github.com/can1357/oh-my-pi/issues/18827)).
+- Fixed OAuth login on Android and Termux when the app cannot enumerate network interfaces ([#16127](https://github.com/can1357/oh-my-pi/issues/16127)).
+- Anthropic streaming rate limits now report HTTP `429` even after text has started streaming. Overload errors before output report `529` ([#20835](https://github.com/can1357/oh-my-pi/pull/20835) by [@sjawhar](https://github.com/sjawhar)).
+- The tool-call loop guard now stops repeated turns that call only nonexistent tools, even when the tool names or arguments vary ([#10876](https://github.com/can1357/oh-my-pi/issues/10876)).
+- OpenCode Zen free models now show an explanation and point to `/model` instead of rejecting and disabling stored keys. Those keys remain usable for paid models ([#12306](https://github.com/can1357/oh-my-pi/issues/12306)).
+- Fixed Anthropic rejecting follow-up requests after an interrupted Claude turn replayed unsigned reasoning as plain text ([#19740](https://github.com/can1357/oh-my-pi/issues/19740)).
+- Authentication-gateway requests now honor configured `Authorization` headers regardless of capitalization and fall back to the API key if the header is empty or absent ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
+- Inference requests canceled while their bodies are being prepared are no longer sent.
+- Reasoning-loop detection now handles Chinese, Japanese, Thai, and other unspaced writing systems without mistaking recurring English terms for loops ([#20096](https://github.com/can1357/oh-my-pi/issues/20096)).
+- Claude usage reports now label premium Team seats “Team 5x” rather than “Max 5x.”
+- OpenCode Go usage limits remain visible when using first-party models such as Gemini and Jev.
+- Devin sessions now switch to another stored login when the active login has exhausted its weekly quota and has no on-demand balance, instead of continuing to fail requests ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ### Removed
 
-- Removed the paused Google Antigravity provider (google-antigravity) and Gemini CLI/Cloud Code Assist transport (google-gemini-cli); Gemini remains available through the Gemini API and Vertex AI.
-- Removed the SPEECH_FORMATS value export from the package root; import it from @oh-my-pi/pi-catalog/types instead. The SpeechFormat type remains exported.
+- Removed the paused Google Antigravity provider (`google-antigravity`) and the Gemini CLI Cloud Code Assist transport (`google-gemini-cli`). Gemini remains available through a Gemini API key or Vertex AI.
 
 ## [19.2.1] - 2026-11-25
 
