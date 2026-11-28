@@ -422,12 +422,13 @@ describe("colorful", () => {
 		const fg = (source: string, colorful: boolean): string =>
 			cellGrid(renderMarkdown(source, 40, { theme, colorful }))[0]!.find(cell => cell.ch !== " " && cell.ch !== "│")!
 				.fg;
-		expect(fg("# h", true)).toBe("#bc3fbc");
-		expect(fg("## h", true)).toBe("#e5e510");
-		expect(fg("#### h", true)).toBe("#2472c8");
-		expect(fg("**b**", true)).toBe("#bc3fbc");
-		expect(fg("`c`", true)).toBe("#0dbc79");
-		expect(fg("# h", false)).toBe("#febc38");
+		const slot = (index: number): string => cellGrid([theme.palette(index, "x")])[0]![0]!.fg;
+		expect(fg("# h", true)).toBe(slot(5));
+		expect(fg("## h", true)).toBe(slot(3));
+		expect(fg("#### h", true)).toBe(slot(4));
+		expect(fg("**b**", true)).toBe(slot(5));
+		expect(fg("`c`", true)).toBe(slot(2));
+		expect(fg("# h", false)).toBe(cellGrid([theme.fg("mdHeading", "x")])[0]![0]!.fg);
 		expect(fg("**b**", false)).toBe("");
 	});
 });
