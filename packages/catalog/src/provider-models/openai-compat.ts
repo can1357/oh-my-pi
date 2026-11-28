@@ -5875,10 +5875,15 @@ function mapStraitlyModel(
 		advertisesReasoningEffort ||
 		reasoningMeta !== undefined ||
 		catalogMeta?.reasoning === true;
-	const thinking = mapStraitlyThinking(entry, defaults);
-	// An explicit empty/unknown `supported_efforts` list means "no dial": keep
-	// identity or KDL fallback from regrowing a guessed effort ladder.
-	const explicitNoDial = Array.isArray(reasoningMeta?.supported_efforts) && thinking === undefined;
+	// A reasoning row whose `supported_parameters` omits `reasoning_effort` has
+	// no effort dial: any level the picker offered would be stripped from the
+	// request, so keep the reasoning toggle and expose no ladder.
+	const effortUnsupported = reasoning && params !== undefined && !advertisesReasoningEffort;
+	const thinking = effortUnsupported ? undefined : mapStraitlyThinking(entry, defaults);
+	// An explicit empty/unknown `supported_efforts` list also means "no dial":
+	// keep identity or KDL fallback from regrowing a guessed effort ladder.
+	const explicitNoDial =
+		effortUnsupported || (Array.isArray(reasoningMeta?.supported_efforts) && thinking === undefined);
 	const supportsTools = params !== undefined ? params.includes("tools") : undefined;
 	const supportsToolChoice = params !== undefined ? params.includes("tool_choice") : true;
 	// `supportsSamplingParams` and `supportsPenaltyAndStopParams` are coarse gates
@@ -5903,7 +5908,7 @@ function mapStraitlyModel(
 		...(!supportsToolChoice && { supportsToolChoice: false }),
 		...(!supportsSamplingParams && { supportsSamplingParams: false }),
 		...(!supportsPenaltyAndStopParams && { supportsPenaltyAndStopParams: false }),
-		...(reasoning && params !== undefined && !advertisesReasoningEffort && { supportsReasoningEffort: false }),
+		...(effortUnsupported && { supportsReasoningEffort: false }),
 		...(explicitNoDial && { trustExplicitThinkingOnly: true }),
 		...(reasoningMeta?.mandatory === true && { reasoningDisableMode: "lowest-effort" }),
 		...(reasoningMeta?.default_enabled === false && {

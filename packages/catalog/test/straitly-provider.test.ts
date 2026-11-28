@@ -3,6 +3,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { straitlyModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { normalizeStraitlyBaseUrl } from "@oh-my-pi/pi-catalog/wire/straitly";
 
@@ -269,6 +270,10 @@ describe("Straitly provider", () => {
 		const reasoningOnly = models.find(model => model.id === "reasoning-object-only");
 		expect(reasoningOnly?.reasoning).toBe(true);
 		expect(reasoningOnly?.compat?.supportsReasoningEffort).toBe(false);
+		// No `reasoning_effort` advertised: keep the reasoning toggle but expose no effort dial.
+		expect(reasoningOnly?.thinking).toBeUndefined();
+		expect(reasoningOnly?.compat?.trustExplicitThinkingOnly).toBe(true);
+		expect(reasoningOnly ? getSupportedEfforts(reasoningOnly) : undefined).toEqual([]);
 
 		expect(models.find(model => model.id === "audio-transcription-model")).toBeUndefined();
 		expect(models.find(model => model.id === "image-generator-model")).toBeUndefined();
