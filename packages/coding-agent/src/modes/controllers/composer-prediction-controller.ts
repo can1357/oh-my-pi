@@ -3,6 +3,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { completionRecord } from "../../session/model-usage-journal";
@@ -43,13 +44,14 @@ const NON_WORD = /[^\p{L}\p{N}]+/gu;
 /**
  * The message a prediction is keyed on: the last one that reaches the model and is not an advisor
  * card. Silent advisor notes and rows kept out of context (an extension's stats line sent with
- * `excludeFromContext`) land after the turn without changing what the user would reply to.
+ * `excludeFromContext`) land after the turn without changing what the user would reply to. So does
+ * the eval runtime snapshot, which a resumed session appends after its transcript at startup.
  */
 function predictionAnchor(session: AgentViewSession): AgentMessage | undefined {
 	const messages = session.messages;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (isAdvisorCard(message) || isExcludedFromContext(message)) continue;
+		if (isAdvisorCard(message) || isExcludedFromContext(message) || isEvalStateContext(message)) continue;
 		return message;
 	}
 	return undefined;
@@ -168,10 +170,23 @@ export class ComposerPredictionController {
 		const branch = session.sessionManager.getBranch();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
+			// The same rows `predictionAnchor` looks past, in either persisted form.
 			if (entry.type === "message") {
-				if (!isAdvisorCard(entry.message) && !isExcludedFromContext(entry.message)) return;
+				if (
+					!isAdvisorCard(entry.message) &&
+					!isExcludedFromContext(entry.message) &&
+					!isEvalStateContext(entry.message)
+				) {
+					return;
+				}
 			} else if (entry.type === "custom_message") {
-				if (entry.customType !== "advisor" && !entry.excludeFromContext) return;
+				if (
+					entry.customType !== "advisor" &&
+					entry.customType !== EVAL_STATE_CONTEXT_TYPE &&
+					!entry.excludeFromContext
+				) {
+					return;
+				}
 			} else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") {
 				return;
 			} else if (entry.type === "model_usage" && entry.purpose === USAGE_PURPOSE) {
