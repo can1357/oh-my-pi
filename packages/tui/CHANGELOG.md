@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `MarkdownOptions.codeFrame` and `MarkdownLook.codeFrame` (off by default) to draw code blocks, fenced and indented, as a dashed hairline carrying the language above the code and a bare one below, instead of literal ``` rows; the code rows are unchanged. The terminal Markdown renderer reads it; the native view does not ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+
 ### Fixed
 
 - Theme names containing path separators now fall back like unknown themes instead of loading files outside the themes directory ([#20407](https://github.com/can1357/oh-my-pi/pull/20407) by [@JamieJ5926](https://github.com/JamieJ5926)).
