@@ -227,8 +227,12 @@ Related flags for headless runs:
 
 Print mode is single-shot by default: once its prompts are answered it disposes
 the session, which cancels background jobs the run started (`bash` or `task`
-calls the model ran asynchronously). With `--wait-async` (or
-`async.printWake: true`) it instead waits for them; each job's result is
+calls the model ran asynchronously). Because no job result could reach the
+model, slow `bash` and `eval` calls are not auto-backgrounded in this mode
+(`bash.autoBackground.enabled` and `eval.autoBackground.enabled` are forced
+off); they run in the foreground until their own timeout. With `--wait-async`
+(or `async.printWake: true`) it instead waits for them, and auto-backgrounding
+follows its settings; each job's result is
 delivered to the same session as it is in the TUI, starting another turn, and a
 turn may start further jobs (or child agents that message back). The process
 exits once the run ends — nothing streaming and nothing left that could resume
