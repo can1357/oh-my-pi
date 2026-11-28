@@ -2271,11 +2271,12 @@ export async function runRootCommand(
 		if (parsedArgs.advisor) {
 			cfgAdvisorEnabled.override(settingsInstance, true);
 		}
-		// Apply --wait-async CLI flag (ephemeral, not persisted); only print mode reads it
+		// Apply --wait-async CLI flag (ephemeral, not persisted); overrides `async.printWake: false`,
+		// and only print mode reads it
 		if (parsedArgs.waitAsync) {
 			cfgAsyncPrintWake.override(settingsInstance, true);
 		}
-		// Without `async.printWake`, print mode exits after its prompts and its disposal cancels
+		// With `async.printWake` off, print mode exits after its prompts and its disposal cancels
 		// background jobs, so no job result can reach the model. Keep long bash/eval calls in the
 		// foreground until their own timeout instead of promoting them to jobs whose promised
 		// follow-up never arrives (issue #20971). Explicit `async: true` calls still start jobs.
