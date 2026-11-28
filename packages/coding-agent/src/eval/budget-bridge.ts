@@ -5,6 +5,7 @@
  * compute remaining budget. Precedence: a `+Nk`/`+Nk!` per-turn directive (the
  * user's immediate intent) wins; otherwise an active Goal Mode budget; otherwise
  * no ceiling, with `spent` still reflecting this turn's output where available.
+ * {@link runEvalAgent} enforces the same resolved ceiling for eval `agent()`.
  */
 import type { ToolSession } from "../tools";
 import type { JsStatusEvent } from "./js/shared/types";
