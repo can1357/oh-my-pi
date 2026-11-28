@@ -416,7 +416,7 @@ describe("BashTool ACP terminal routing", () => {
 
 		expect(result.isError).toBe(true);
 		expect(result.details?.exitCode).toBe(143);
-		expect(result.content.find(block => block.type === "text")?.text).toContain("Command exited with code 143");
+		expect(result.content.find(block => block.type === "text")?.text).toContain("[exit code 143]");
 	});
 
 	it("keeps the bare 128 when the signal name is not in the OS table", async () => {
@@ -436,6 +436,6 @@ describe("BashTool ACP terminal routing", () => {
 
 		expect(result.isError).toBe(true);
 		expect(result.details?.exitCode).toBe(128);
-		expect(result.content.find(block => block.type === "text")?.text).toContain("Command exited with code 128");
+		expect(result.content.find(block => block.type === "text")?.text).toContain("[exit code 128]");
 	});
 });
