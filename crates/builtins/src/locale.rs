@@ -36,8 +36,8 @@ pub(crate) fn shell_locale<'h>(host: &'h Host, category: &str) -> Option<&'h str
 }
 
 /// Whether a `language_TERRITORY[.codeset][@modifier]` name has a UTF-8
-/// codeset (`C.UTF-8` included), or is that codeset alone (`UTF-8`, the form
-/// macOS sets).
+/// codeset (`C.UTF-8` included), or is that codeset alone (`UTF-8`), as some
+/// systems name a UTF-8 `LC_CTYPE`.
 pub(crate) fn codeset_is_utf8(name: &str) -> bool {
 	let name = name.split('@').next().unwrap_or(name);
 	let codeset = name.split_once('.').map_or(name, |(_, codeset)| codeset);
@@ -199,7 +199,7 @@ mod tests {
 	use super::codeset_is_utf8;
 
 	/// A locale name is UTF-8 by its codeset (`C.UTF-8`, `en_US.utf8@euro`),
-	/// or by being that codeset alone, the form macOS sets (`LC_CTYPE=UTF-8`).
+	/// or by being that codeset alone (`LC_CTYPE=UTF-8`).
 	/// Failure mode: a codeset-only name read as no UTF-8, so `grep` would
 	/// read bytes in a UTF-8 locale.
 	#[test]
