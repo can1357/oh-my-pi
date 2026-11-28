@@ -240,6 +240,7 @@ export class LoopGuards {
 				message: context.message,
 				toolResults: context.toolResults,
 				injectedContext: (context.additionalMessages?.length ?? 0) > 0,
+				unresolvedToolCallIds: context.unresolvedToolCallIds,
 			}) ?? cellDetection;
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
@@ -303,7 +304,11 @@ export class LoopGuards {
 	}
 
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
-		logger.warn("cross-turn tool-call loop detected", { toolName: detection.toolName, count: detection.count });
+		logger.warn("cross-turn tool-call loop detected", {
+			kind: detection.kind,
+			toolName: detection.toolName,
+			count: detection.count,
+		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);
 		const redirectMessage: CustomMessage = {
