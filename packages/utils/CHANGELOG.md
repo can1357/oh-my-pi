@@ -5,19 +5,17 @@
 ### Breaking Changes
 
 - Removed the unused `getToolsDir()` export; custom tool discovery is unchanged.
-- `@oh-my-pi/pi-utils/chalk` detects color on first use instead of at import. Use `detectColorLevel(process.env, Boolean(stream.isTTY))` in place of the `supportsColor` and `supportsColorStderr` exports.
+- Updated `@oh-my-pi/pi-utils/chalk` color detection to occur on first use. Replace the removed `supportsColor` and `supportsColorStderr` exports with `detectColorLevel(process.env, Boolean(stream.isTTY))`.
 
 ### Added
 
-- Added `getBunStubDir()` to expose the cache directory used for the `bun` executable stub in compiled applications.
+- Added `getBunStubDir()` to expose the cache directory used by the `bun` executable stub in compiled applications.
 
 ### Fixed
 
-- Startup timings now show elapsed wall time from Bun’s process clock, distinguish overlapping and unfinished spans, and report optional module reads and evaluations separately instead of attributing loader gaps to modules.
-- `PI_TIMING=full` includes sub-millisecond startup phases; custom tools report preparation, import, and factory time by file.
 - Fixed 429 retry guidance to honor quota reset timestamps in `rests until <ISO-8601>` responses.
-- Fixed `parseImageMetadata` failing to report dimensions for short lossless WebP (VP8L) headers.
-- Fixed requests using `NODE_EXTRA_CA_CERTS` (including remote MCP HTTP/SSE) dropping system CAs added by `NODE_USE_SYSTEM_CA=1`; the extra bundle now extends the runtime default trust store ([#18556](https://github.com/can1357/oh-my-pi/issues/18556))
+- Fixed `parseImageMetadata` so it reports dimensions for short lossless WebP (VP8L) images.
+- Fixed TLS trust configuration when using `NODE_EXTRA_CA_CERTS` with `NODE_USE_SYSTEM_CA=1`, including remote MCP HTTP/SSE requests; extra certificates now extend the system trust store ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
 
 ## [19.2.1] - 2026-11-25
 
