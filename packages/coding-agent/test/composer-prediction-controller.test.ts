@@ -10,6 +10,7 @@ import {
 	PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
 	ComposerPredictionController,
 	parseComposerPrediction,
@@ -508,6 +509,31 @@ describe("ComposerPredictionController resume", () => {
 		const resumed = harness({ alternatives: true, sessionManager: manager });
 		resumed.controller.restore();
 		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+		expect(resumed.turns).toEqual([]);
+	});
+
+	it("keeps a recorded prediction across the eval runtime snapshot a resumed session appends", () => {
+		const manager = savedPrediction();
+		manager.appendCustomEntry("session_exit", { reason: "SIGHUP" });
+		// What a resumed session that used eval appends at startup, before the composer is restored.
+		manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime: no kernel retained", false);
+		const resumed = harness({ alternatives: true, sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+
+		// A display-context rebuild appends a fresh snapshot to the live history afterwards.
+		resumed.messages.push({
+			role: "custom",
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "eval runtime: python kernel alive",
+			display: false,
+			timestamp: 3,
+		});
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+
+		// Any other context row still ends the turn the prediction was made for.
+		resumed.messages.push({ role: "custom", customType: "plugin", content: "context", display: false, timestamp: 4 });
+		expect(resumed.controller.choices).toBeUndefined();
 		expect(resumed.turns).toEqual([]);
 	});
 
