@@ -786,6 +786,45 @@ register({
 register(asyncWait);
 register(dropped);
 
+it("refuses a stop-hook continuation after yield while a speculative handoff runs", async () => {
+	const jobs = new AsyncJobManager({});
+	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const f = await setup(
+		[
+			reply(SEED, BAND),
+			{ content: ["Yield complete.", toolCall], stopReason: "toolUse" },
+			reply(TARGET, BAND),
+			reply(FOLLOW_UP),
+		],
+		"continue",
+		{ family: "anthropic-messages", jobs, tools: [yieldTool] },
+	);
+	const held = holdHandoff();
+	await startSpeculation(f, held);
+	await prompt(f, "Submit the result.");
+	expect(f.mock.calls).toHaveLength(2);
+	expect(f.session.agent.state.messages).toContainEqual(
+		expect.objectContaining({ role: "toolResult", toolName: "yield", isError: false }),
+	);
+	f.events.length = 0;
+
+	// An idle job delivery starts an agent turn without clearing the preceding yield.
+	const { job, result } = holdOwnedJob(jobs, false);
+	result.resolve("Background result");
+	await job.promise;
+	expect(await jobs.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+	await idle(f);
+
+	expect(held.completion("handoff")).toBeDefined();
+	expect((await held.started.promise).aborted).toBe(false);
+	expect(requestContains(f, 2, "Background result")).toBe(true);
+	expect({
+		modelCalls: f.mock.calls.length,
+		hiddenContinuation: f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN)),
+	}).toEqual({ modelCalls: 3, hiddenContinuation: false });
+	expect(f.events).toEqual([stop(TARGET), end(TARGET)]);
+});
+
 for (const suppressDelivery of [false, true]) {
 	it(`provider-aborted stop with a pending job defers the pass until ${suppressDelivery ? "the wait ends" : "the resumed loop ends"}`, async () => {
 		const jobs = new AsyncJobManager({});

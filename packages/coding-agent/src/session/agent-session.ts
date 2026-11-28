@@ -5571,8 +5571,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!speculationCompletion) {
 					if (msg.stopReason === "stop") {
 						// A marked reply delivered output. Don't retry it as an unexpected stop.
-						maintenanceRoute("skip-post-turn-maintenance");
-						await stopLoop("skip-post-turn-maintenance");
+						const route =
+							successfulYieldMessage || this.#yieldTerminationPending
+								? "successful-yield"
+								: "skip-post-turn-maintenance";
+						maintenanceRoute(route);
+						await stopLoop(route);
 						return;
 					}
 					maintenanceRoute("speculative-handoff-running");
