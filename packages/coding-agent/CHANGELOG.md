@@ -44,25 +44,6 @@
 ### Fixed
 
 - Fixed `issue://` and `pr://` reads showing pre-edit state after a Bash `gh issue` or `gh pr` command that names several numbers or puts a value flag such as `--parent` before the number; every number the command names is now reloaded on the next read ([#10626](https://github.com/can1357/oh-my-pi/issues/10626), [#19949](https://github.com/can1357/oh-my-pi/pull/19949) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed startup, restart, resume, rewind, copy, tree, compaction, and transcript-redraw issues that could leave stale output, jump unexpectedly, become unresponsive, or lose background-task status.
-- Fixed terminal and Tern interaction problems across ask forms, completion lists, settings, plan review, agent views, external editors, scrolling, copy/paste, keyboard shortcuts, and fullscreen mode.
-- Fixed image and rich-content rendering, including terminal image sizing and placement, WebP and GIF embeds, annotated pasted images, Markdown styling, and syntax-highlighted content.
-- Fixed provider and model issues affecting Copilot web search, OpenAI-compatible model pricing and reasoning metadata, Bedrock model references, OpenRouter prompt handling, model switching during streaming, and provider credential/catalog pairing.
-- Fixed browser automation issues involving relay discovery, tab concurrency, viewport emulation, invalid selectors, unsupported helpers, page-only globals, storage and cookie validation, browser reuse, and Windows hidden browser windows.
-- Fixed Bash and built-in command behavior, including GNU-compatible diagnostics and stream handling for `grep`, `sed`, `awk`, `head`, `tee`, `xargs`, `sort`, `cut`, and `tr`; also fixed command approval false positives, nested-shell cleanup, tab completion, Perl handling, and wildcard-rule freezes.
-- Fixed background jobs, services, subagents, and session lifecycle issues, including memory retention, descendant cleanup, crash recovery, cross-session isolation, resume behavior, tangent status, and model restoration.
-- Fixed SSH file safety and editing behavior, including approval timing, concurrent remote changes, symlink protection, remote notebooks, and path normalization.
-- Fixed compaction, handoff, retry, and loop-guard behavior so failed or incomplete responses recover correctly, automatic compaction does not interfere with plan review, and repetitive nonexistent-tool calls are stopped.
-- Fixed MCP and OAuth connectivity, including HTTP servers that reject discovery with 415, TLS proxy certificates, OAuth reauthentication state, project-server precedence, and configured enable/disable overrides.
-- Fixed dictation reliability, GPU fallback messaging, live transcription behavior, and completion notifications.
-- Fixed LSP watcher crashes, diagnostics timeouts, null-field rendering, and large-tree memory usage.
-- Fixed todo import/export and validation, long-turn rendering, and todo updates obscuring subsequent tool output.
-- Fixed session usage and quota reporting, including OpenCode Go windows, unauthorized usage errors, Copilot credits, retry accounting, and custom-provider credentials.
-- Fixed extension loading and runtime issues, including JSX/TSX imports, old API diagnostics, null input handling, overlay focus, custom editor behavior, and extension widget restoration.
-- Fixed Git, worktree, selective commit, and cross-worktree edit reporting, including protection against stale or conflicting remote changes.
-- Fixed filesystem and file-tool safety issues, including truncated reads used for writes, incomplete archive members, root-search protection, and absolute-path removal policies.
-- Fixed memory, skill publishing, and configuration issues, including environment-variable API keys, deterministic package integrity, config overlays, inherited configuration, and stale session notes.
-- Fixed usage and authentication messaging so canceled sign-ins, revoked credentials, missing runtime dependencies, and failed account operations report actionable errors.
 - **Sessions:** Fixed stale output after restart or resume, unexpected jumps in rewind and copy, and todo updates hiding subsequent tool output. Fixed lost background-job status, subagent cleanup, and model restoration on resume.
 - **Terminal and Tern:** Fixed focus, selection, shortcuts, and rendering across forms, pickers, overlays, plan review, and fullscreen. Images size and place correctly more often, including WebP and GIF embeds and annotated pastes. Collab hosts now show when the relay reconnects ([#20969](https://github.com/can1357/oh-my-pi/issues/20969)).
 - **Compaction and recovery:** Automatic compaction no longer gets in the way of plan review; failed or incomplete responses recover more reliably, and calls to nonexistent tools no longer loop.
