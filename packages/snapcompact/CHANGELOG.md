@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -12,10 +16,6 @@
 
 - Increased row spacing in CJK frames so vision models can better distinguish adjacent lines.
 - Claude Opus 5.5 and GPT-6.1 Terra now use the denser `8on16-bw` layout for English text.
-
-### Added
-
-- `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.1.1] - 2026-11-23
 
