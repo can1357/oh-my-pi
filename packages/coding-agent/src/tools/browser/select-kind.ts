@@ -71,7 +71,12 @@ export function selectBrowserKind(
 				? [...args, "--ignore-certificate-errors"]
 				: args;
 		// Only the caller's app.args must be carried by a reused browser: omp's own launch flags are not requested.
-		return { kind: "spawned", path: exe, args: normalizeAppArgs(exe, required, session.cwd), requestedArgs: params.argv };
+		return {
+			kind: "spawned",
+			path: exe,
+			args: normalizeAppArgs(exe, required, session.cwd),
+			requestedArgs: params.argv,
+		};
 	}
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
 	// Explicit app: "relay" wins over every setting; PI_BROWSER_RELAY stays the
