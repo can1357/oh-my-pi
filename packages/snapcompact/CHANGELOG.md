@@ -6,6 +6,15 @@
 
 - `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
+### Breaking Changes
+
+- Snapcompact uses one installed font for the entire transcript and falls back to text when no single font covers it. The `silver16-bw` shape is now `cjk16-bw`.
+
+### Changed
+
+- Increased row spacing in CJK frames so vision models can distinguish horizontal lines.
+- Switched Claude Opus 5.5 and GPT-6.1 Terra to the denser `8on16-bw` layout for English text.
+
 ## [19.1.1] - 2026-11-23
 
 ### Fixed
