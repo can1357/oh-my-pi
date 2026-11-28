@@ -174,7 +174,8 @@ const REWRITE_RESPONSE = type({
 });
 
 /** An issue or PR link, with the contributor credit that follows external PRs: `[#1](…/pull/1) by [@a](…)`. */
-const REFERENCE = /\[#\d+\]\(https:\/\/github\.com\/[^)\s]+\/(?:issues|pull)\/\d+\)(?: by \[@[^\]]+\]\(https:\/\/github\.com\/[^)\s]+\))?/g;
+const REFERENCE =
+	/\[#\d+\]\(https:\/\/github\.com\/[^)\s]+\/(?:issues|pull)\/\d+\)(?: by \[@[^\]]+\]\(https:\/\/github\.com\/[^)\s]+\))?/g;
 
 /** A parenthetical holding nothing but references: ` ([#1](…), [#2](…) by [@a](…))`. */
 const REFERENCE_GROUP = new RegExp(String.raw`\s*\((?:\s*,?\s*(?:${REFERENCE.source}))+\s*\)`, "g");
