@@ -29,7 +29,6 @@
 ### Fixed
 
 - Fixed Codex WebSocket turns staying on SSE for the rest of the session after one WebSocket failure; the WebSocket is retried after `PI_CODEX_WEBSOCKET_FALLBACK_COOLDOWN_MS` (default five minutes) ([#13102](https://github.com/can1357/oh-my-pi/issues/13102), [#20416](https://github.com/can1357/oh-my-pi/pull/20416) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Claude usage reports now label a Team premium seat as "Team 5x" instead of "Max 5x" ([#20677](https://github.com/can1357/oh-my-pi/pull/20677) by [@ndecool](https://github.com/ndecool))
 - Codex accounts with only a weekly quota are no longer demoted by the 85% short-window guard, so new sessions can use their remaining quota before it resets ([#20958](https://github.com/can1357/oh-my-pi/issues/20958)).
 - Fixed `after_provider_response` not firing for Codex responses. Extensions receive SSE response metadata and one upgrade notification per WebSocket connection ([#20952](https://github.com/can1357/oh-my-pi/issues/20952)).
 - Fixed startup failing with `no such column: salt` when `agent.db` records auth schema v9 but its credentials table has no `salt` column
