@@ -36,6 +36,9 @@
 
 pub mod vt;
 
+#[path = "../obash_support/executable.rs"]
+mod executable;
+
 use std::{
 	ffi::{CString, OsStr, OsString},
 	fs,
@@ -82,7 +85,7 @@ const ZLE_SYNC_TAG: &str = "]9999;zle-sync ";
 /// The obash binary under test.
 #[must_use]
 pub fn obash() -> &'static str {
-	env!("CARGO_BIN_EXE_obash")
+	executable::obash_path()
 }
 
 /// Whether the real zsh exists here (differential tests skip without it).
@@ -138,10 +141,11 @@ impl Spawn {
 		}
 	}
 
-	/// obash invoked as `name` (`zsh`, `bash`, `sh`).
+	/// obash invoked as `name` (`zsh`, `bash`, `sh`), without pi's extras:
+	/// its commands come from `PATH`, as the real shell's do.
 	#[must_use]
 	pub fn obash_as(name: &str) -> Self {
-		Self::new(obash()).argv0(name)
+		Self::new(obash()).argv0(name).arg("--no-extras")
 	}
 
 	/// obash invoked as `zsh`.
@@ -602,6 +606,13 @@ impl Pty {
 	/// When an answer to the program cannot be written.
 	pub fn screen(&mut self) -> &Screen {
 		self.pump().expect("answering the terminal");
+		&self.screen
+	}
+
+	/// The screen as the last wait or [`Self::screen`] left it, without the
+	/// output that came since.
+	#[must_use]
+	pub const fn last_screen(&self) -> &Screen {
 		&self.screen
 	}
 
