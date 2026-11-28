@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Breaking Changes
 
 - Removed the `getToolsDir()` export. Custom tool discovery is unchanged.

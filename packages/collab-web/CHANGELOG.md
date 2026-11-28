@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Added
 
 - Shared sessions and HTML exports now display GitLab tool activity.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Breaking Changes
 
 - Removed unused public exports from `@oh-my-pi/pi-mnemopi/config`.

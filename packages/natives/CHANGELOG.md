@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Breaking Changes
 
 - The embedded `cp`, `mv`, and `rm` no longer accept `-g` or `--progress`.
