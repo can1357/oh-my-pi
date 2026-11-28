@@ -3391,7 +3391,7 @@ function markInPlaceArgumentEdit(
 		recorded = rest;
 	}
 	// Common case: the tool runs with exactly the record, so nothing to re-derive.
-	if (sameValueTree(dispatched, recorded, [])) return;
+	if (Bun.deepEquals(dispatched, recorded, true)) return;
 	let expected: unknown;
 	try {
 		expected = validateAgentToolArguments(tool, { ...toolCall, arguments: recorded });
@@ -3400,29 +3400,7 @@ function markInPlaceArgumentEdit(
 		toolCall.argumentsDiverged = true;
 		return;
 	}
-	if (!sameValueTree(dispatched, expected, [])) toolCall.argumentsDiverged = true;
-}
-
-/**
- * Whether `a` and `b` are one value as a tool could observe it: primitives
- * equal under `Object.is`, objects sharing a prototype whose own keys (symbols,
- * array holes and extra array keys included) match with equal values. A cycle
- * reads as unequal, so the walk always ends.
- */
-function sameValueTree(a: unknown, b: unknown, ancestors: object[]): boolean {
-	if (Object.is(a, b)) return true;
-	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-	if (ancestors.includes(a) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-	const keys = Reflect.ownKeys(a);
-	if (keys.length !== Reflect.ownKeys(b).length) return false;
-	const left = a as Record<PropertyKey, unknown>;
-	const right = b as Record<PropertyKey, unknown>;
-	ancestors.push(a);
-	for (const key of keys) {
-		if (!Object.hasOwn(right, key) || !sameValueTree(left[key], right[key], ancestors)) return false;
-	}
-	ancestors.pop();
-	return true;
+	if (!Bun.deepEquals(dispatched, expected, true)) toolCall.argumentsDiverged = true;
 }
 
 /**
