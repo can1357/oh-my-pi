@@ -15,7 +15,7 @@ import {
 	formatTruncationMetaNotice,
 	type MinimizedMeta,
 	type OutputMeta,
-	RAW_OUTPUT_SELECTOR,
+	RAW_SELECTOR,
 	stripTrailingNotice,
 } from "../../tools/output-meta-format";
 import { shortenPath } from "../../utils/render-utils";
@@ -171,7 +171,8 @@ export function stripRawOutputNotice(text: string): { text: string; artifactId?:
 		const id = parseSpillUrl(url);
 		if (id === undefined) return false;
 		// Footers persisted before the selector was added name the bare spill; both forms are accepted.
-		if (url !== spillUrl(id) && url !== `${spillUrl(id)}${RAW_OUTPUT_SELECTOR}`) return false;
+		const bare = spillUrl(id);
+		if (url !== bare && url !== `${bare}${RAW_SELECTOR}`) return false;
 		artifactId = String(id);
 		return true;
 	});
