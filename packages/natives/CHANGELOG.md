@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the bash tool's built-in `xargs`, `find -exec` and `env` treating a directory as a missing command and running a script whose `#!` interpreter is missing or not executable; such a command is now refused before it runs, as `execve` refuses it
+- Fixed the bash tool's built-in `xargs`, `find -exec` and `env` treating a directory as a missing command and running a script whose `#!` interpreter is missing or not executable; such a command is now refused before it runs, as `execve` refuses it ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
