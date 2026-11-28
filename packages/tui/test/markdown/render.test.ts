@@ -1,6 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { cellGrid, firstCellDiff, plainRows } from "../../src/testing/cells";
-import { EXTENSION_LINK_ID, type MarkdownOptions, renderMarkdown, takeExtensionLinks } from "../../src/text/markdown";
+import {
+	EXTENSION_LINK_ID,
+	type MarkdownOptions,
+	renderMarkdown,
+	renderMarkdownFrame,
+	takeExtensionLinks,
+} from "../../src/text/markdown";
+import { setMarkdownLook } from "../../src/text/markdown/look";
 import { visibleWidth } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
 
@@ -203,12 +210,12 @@ describe("code fences", () => {
 		expect(plain("```ts\nlet x", 40)).toEqual(["```ts", "  let x", "```"]);
 	});
 
-	it("puts literal code rows at column zero through padding and containers", () => {
+	it("puts literal code rows and their fences at column zero through padding and containers", () => {
 		expect(plain("```sh\ncat <<'EOF'\nEOF\n```", 80, { paddingX: 1, codeIndent: 0 })).toEqual([
-			" ```sh",
+			"```sh",
 			"cat <<'EOF'",
 			"EOF",
-			" ```",
+			"```",
 		]);
 		const long = "x".repeat(24);
 		for (const source of [
@@ -272,6 +279,19 @@ describe("inline", () => {
 		expect(cells[text.indexOf(" (")]!.link).toBe("");
 	});
 
+	it("hides a named link's suffix when linkUrls is off, keeping the label linked", () => {
+		const rows = renderMarkdown("[docs](https://e.com/d)", 80, { theme, linkUrls: false, hyperlinks: true });
+		expect(plainRows(rows).map(row => row.trimEnd())).toEqual(["docs"]);
+		expect(cellGrid(rows)[0]![0]!.link).toBe("https://e.com/d");
+	});
+
+	it("keeps the suffix with linkUrls off where OSC 8 is off, without repeating bare links", () => {
+		expect(plain("[docs](https://e.com/d)", 80, { linkUrls: false })).toEqual(["docs (https://e.com/d)"]);
+		expect(plain("[a@b.co](mailto:a@b.co) and https://e.com/bare", 80, { linkUrls: false })).toEqual([
+			"a@b.co and https://e.com/bare",
+		]);
+	});
+
 	it("links through a resolved target while showing the written href", () => {
 		const rows = renderMarkdown("see [x](./a.ts)", 40, {
 			theme,
@@ -333,6 +353,30 @@ describe("inline", () => {
 	});
 });
 
+describe("host look", () => {
+	afterEach(() => setMarkdownLook({ colorful: true, mermaid: true, linkUrls: true }));
+
+	it("renders with the host's linkUrls when the caller leaves it unset", () => {
+		setMarkdownLook({ colorful: true, mermaid: true, linkUrls: false });
+		expect(plain("[docs](https://e.com/d)", 80, { hyperlinks: true })).toEqual(["docs"]);
+	});
+
+	it("lets an explicit linkUrls win over the host look", () => {
+		setMarkdownLook({ colorful: true, mermaid: true, linkUrls: false });
+		expect(plain("[docs](https://e.com/d)", 80, { hyperlinks: true, linkUrls: true })).toEqual([
+			"docs (https://e.com/d)",
+		]);
+	});
+
+	it("does not reuse cached block rows across a linkUrls toggle", () => {
+		const source = "See [the docs](https://e.com/d) online.\n\nTrailing paragraph.";
+		const shown = renderMarkdownFrame(source, 60, { theme, stream: true, hyperlinks: true, linkUrls: true });
+		const hidden = renderMarkdownFrame(source, 60, { theme, stream: true, hyperlinks: true, linkUrls: false });
+		expect(plainRows(shown.rows).some(row => row.includes("(https://e.com/d)"))).toBe(true);
+		expect(plainRows(hidden.rows).some(row => row.includes("(https://e.com/d)"))).toBe(false);
+	});
+});
+
 describe("html", () => {
 	it("shows unknown tags as written and turns <br> into a line break", () => {
 		expect(plain("Use <kbd>Ctrl</kbd> and <br> next", 40)).toEqual(["Use <kbd>Ctrl</kbd> and", "next"]);
@@ -378,12 +422,13 @@ describe("colorful", () => {
 		const fg = (source: string, colorful: boolean): string =>
 			cellGrid(renderMarkdown(source, 40, { theme, colorful }))[0]!.find(cell => cell.ch !== " " && cell.ch !== "│")!
 				.fg;
-		expect(fg("# h", true)).toBe("#bc3fbc");
-		expect(fg("## h", true)).toBe("#e5e510");
-		expect(fg("#### h", true)).toBe("#2472c8");
-		expect(fg("**b**", true)).toBe("#bc3fbc");
-		expect(fg("`c`", true)).toBe("#0dbc79");
-		expect(fg("# h", false)).toBe("#febc38");
+		const slot = (index: number): string => cellGrid([theme.palette(index, "x")])[0]![0]!.fg;
+		expect(fg("# h", true)).toBe(slot(5));
+		expect(fg("## h", true)).toBe(slot(3));
+		expect(fg("#### h", true)).toBe(slot(4));
+		expect(fg("**b**", true)).toBe(slot(5));
+		expect(fg("`c`", true)).toBe(slot(2));
+		expect(fg("# h", false)).toBe(cellGrid([theme.fg("mdHeading", "x")])[0]![0]!.fg);
 		expect(fg("**b**", false)).toBe("");
 	});
 });

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed local embedding rebuilds timing out on large memory backlogs.
+- Fixed working memory exceeding its configured limit and retaining expired memories after database recovery.
+
+### Removed
+
+- Removed unused public configuration exports from @oh-my-pi/pi-mnemopi/config.
+
 ## [19.1.0] - 2026-11-21
 
 ### Fixed
