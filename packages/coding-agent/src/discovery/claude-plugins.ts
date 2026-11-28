@@ -288,6 +288,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 					providerId: PROVIDER_ID,
 					level: root.scope,
 					includeSelf: true,
+					isWithinRoot: skillPath => isWithinPluginRoot(root.path, skillPath),
 					origin: root.origin,
 					pluginName: root.plugin,
 				});
