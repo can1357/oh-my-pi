@@ -44,6 +44,7 @@
 - Fixed native memory growth when repeatedly passing `AbortSignal` objects to native operations ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed the built-in `sed` `l` command's character escaping, newline display, and zero-width folding behavior ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed the macOS `computer` tool crashing on macOS 14 when interactions brought a background application to the foreground ([#20951](https://github.com/can1357/oh-my-pi/issues/20951)).
+- Fixed the bash tool crashing with a native allocation error on Windows when spawning a large binary failed under low system commit memory ([#20947](https://github.com/can1357/oh-my-pi/pull/20947) by [@pedropaulovc](https://github.com/pedropaulovc))
 - Reduced Snapcompact frame sizes with indexed PNGs while retaining antialiased text.
 - Improved URL reading to preserve model tables, source-code indentation, linked content cards, meaningful button labels, and sign-in instructions while removing unrelated news, footer content, and empty whitespace-only paragraphs.
 - Fixed `Process.terminate` so descendants that start their own sessions are still terminated reliably.
