@@ -2,14 +2,16 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Removed unused public exports from `@oh-my-pi/pi-mnemopi/config`.
+
 ### Fixed
 
-- Fixed local embedding rebuilds timing out on large memory backlogs.
-- Fixed working memory exceeding its configured limit and retaining expired memories after database recovery.
-
-### Removed
-
-- Removed unused public configuration exports from @oh-my-pi/pi-mnemopi/config.
+- Fixed repeated timeouts when rebuilding local embeddings for large memory backlogs ([#18559](https://github.com/can1357/oh-my-pi/issues/18559)).
+- Fixed an issue where some recovered memory databases could exceed the configured working memory limit and retain expired memories ([#20808](https://github.com/can1357/oh-my-pi/pull/20808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.1.0] - 2026-11-21
 
