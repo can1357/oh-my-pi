@@ -9,7 +9,6 @@ import { github } from "../utils/github";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 import { resolveAvailableWorktreePath } from "../worktree/paths";
 import { withRepoLock } from "../utils/repo-lock";
-import { parseGitUrl } from "../extensibility/plugins/git-url";
 import type { ToolSession } from ".";
 import type { GhPrCheckoutSummary, GhToolDetails } from "./details/github";
 import {
@@ -23,6 +22,7 @@ import {
 	normalizePrIdentifierList,
 	parsePullRequestUrl,
 	parseRepoRef,
+	repoFromUrl,
 	requireCurrentGitBranch,
 	requireNonEmpty,
 	tryResolveCurrentRepoFresh,
@@ -728,16 +728,17 @@ async function buildCrossForkHeadHint(
 		if (!repository) return undefined;
 		const originUrl = await repository.remoteUrl("origin", signal);
 		if (!originUrl) return undefined;
-		const parsed = parseGitUrl(originUrl.trim());
-		if (!parsed) return undefined;
-		const originRef = formatRepoRef(parsed.host, parsed.path);
+		const view = await github.json<{ url?: string }>(cwd, ["repo", "view", originUrl, "--json", "url"], signal);
+		const originRef = repoFromUrl(view.url);
+		if (!originRef) return undefined;
 		const effectiveTarget = targetRepo ?? (await tryResolveCurrentRepoFresh(cwd, signal));
 		if (effectiveTarget && githubRepoSlugEquals(effectiveTarget, originRef)) {
 			return undefined;
 		}
-		const owner = parsed.path.split("/")[0];
+		const { slug } = parseRepoRef(originRef);
+		const owner = slug.split("/")[0];
 		if (!owner) return undefined;
-		return `Hint: 'origin' points to '${parsed.path}'; if '${head}' was pushed to a user-owned fork, retry with head="${owner}:${head}".`;
+		return `Hint: 'origin' points to '${slug}'; if '${head}' was pushed to a user-owned fork, retry with head="${owner}:${head}".`;
 	} catch {
 		return undefined;
 	}
@@ -762,6 +763,9 @@ export async function executePrUpdate(
 	const pr = requireSinglePrIdentifier(params.pr, "pr_update");
 	const repo = normalizeOptionalString(params.repo);
 	const title = normalizeOptionalString(params.title);
+	if (params.title !== undefined && !title) {
+		throw new ToolError("pr_update title must not be empty");
+	}
 	const hasBody = params.body !== undefined;
 	const body = params.body;
 	const base = normalizeOptionalString(params.base);

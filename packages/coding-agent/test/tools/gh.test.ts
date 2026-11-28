@@ -2321,6 +2321,7 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 					"pull request create failed: GraphQL: Head sha can't be blank, Head ref must be a branch (createPullRequest)",
 				),
 			);
+			vi.spyOn(github, "json").mockResolvedValue({ url: "https://github.com/alice/widgets" });
 			const tool = new GithubTool(createSession(repoDir));
 
 			await expect(
@@ -2360,6 +2361,9 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 		);
 		await expect(tool.execute("empty-update", { op: "pr_update", pr: "42" })).rejects.toThrow(
 			"requires at least one field",
+		);
+		await expect(tool.execute("empty-title", { op: "pr_update", pr: "42", title: "   " })).rejects.toThrow(
+			"title must not be empty",
 		);
 		await expect(
 			tool.execute("conflict-repo", {
