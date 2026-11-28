@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added GitLab tool rendering for shared sessions and HTML exports, including cross-worktree edit notices when changes affect a sibling Git worktree.
+
 ## [19.1.0] - 2026-11-21
 
 ### Added
