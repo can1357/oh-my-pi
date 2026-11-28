@@ -491,7 +491,6 @@ describe("persisted subagent revival", () => {
 		expect(activeToolNames).toEqual([["read", "yield"]]);
 	});
 
-
 	it("preserves explicitly writable cold-revival contracts", async () => {
 		const cwd = makeTempDir("@pi-write-revive-");
 		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
@@ -555,6 +554,26 @@ describe("persisted subagent revival", () => {
 				/is parked and cannot be resumed: it ran isolated.*history:\/\/persisted-restricted/,
 			);
 			expect(ref.session).toBeNull();
+		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it("names the missing workspace when a parked subagent cannot be woken", async () => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		const cwd = makeTempDir("@pi-gone-workspace-revive-");
+		const written = await createPersistedSession(cwd, undefined, undefined, undefined);
+		// The transcript lives under the workspace; move it out so only the workspace is gone.
+		const sessionFile = path.join(makeTempDir("@pi-gone-transcript-"), "gone.jsonl");
+		fs.renameSync(written, sessionFile);
+		fs.rmSync(cwd, { recursive: true, force: true });
+		const ref = AgentRegistry.global().register(createRef(sessionFile));
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.setPersistedSubagentReviverFactory(createFactory(cwd), () => 0);
+		try {
+			await expect(lifecycle.ensureLive(ref.id)).rejects.toThrow(/is parked and cannot be resumed: its workspace .* no longer exists/);
 		} finally {
 			AgentLifecycleManager.resetGlobalForTests();
 			AgentRegistry.resetGlobalForTests();
