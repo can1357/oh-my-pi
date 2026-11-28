@@ -10,7 +10,14 @@ import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings, type KeybindingsManager } from "../../config/keybindings/keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import { appInterruptKeys } from "../../config/keybindings/matchers";
-import { formatKey, formatKeys, formatKeyTwice, type KeyStyle, kbdKeys, keyHintPlatform } from "./format";
+import {
+	formatKey,
+	formatKeys,
+	formatKeyTwice,
+	type KeyStyle,
+	kbdKeys,
+	keyHintPlatform,
+} from "@oh-my-pi/pi-tui/theme/keys";
 
 /** The active theme's symbol preset on the key-hint platform. */
 export function activeKeyStyle(): KeyStyle {
@@ -20,6 +27,11 @@ export function activeKeyStyle(): KeyStyle {
 /** One key as `theme`'s symbol preset draws it, for painters handed a theme (`alt+up` → `⌥↑` on macOS). */
 export function keyLabel(theme: Theme, key: string): string {
 	return formatKey(key, { preset: theme.symbols.preset, platform: keyHintPlatform() });
+}
+
+/** The primary tool expansion key in `theme`'s symbol preset. */
+export function expandKeyLabel(theme: Theme, keybindings: KeybindingsManager = getKeybindings()): string {
+	return keyLabel(theme, keybindings.keysFor("app.tools.expand")[0] ?? "ctrl+o");
 }
 
 /** One key in the active theme (`ctrl+shift+c` → `⌃⇧C` on macOS, `Ctrl+⇧C` elsewhere). */
