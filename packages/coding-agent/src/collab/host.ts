@@ -494,6 +494,11 @@ export class CollabHost {
 			if (!opened) {
 				opened = true;
 				firstOpen.resolve();
+			} else {
+				// A reconnect succeeded: replace the stale "reconnecting…" status (same
+				// key rewrites the line while it is still mutable; otherwise the new
+				// line supersedes it in the transcript).
+				this.#ctx.showStatus("Collab relay reconnected", { dim: true, key: "collab-relay" });
 			}
 		};
 		socket.onRoomRecreated = () => this.#handleRoomRecreated();
@@ -512,7 +517,10 @@ export class CollabHost {
 				return;
 			}
 			if (willReconnect) {
-				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, { dim: true });
+				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, {
+					dim: true,
+					key: "collab-relay",
+				});
 			} else {
 				void this.#teardown();
 				this.#ctx.session.emitNotice("warning", `Collab ended: ${reason}`, "collab");

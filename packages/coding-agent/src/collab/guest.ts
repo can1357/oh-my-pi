@@ -350,7 +350,7 @@ export class CollabGuestLink {
 				this.#ctx.showError(`Collab host: ${message}`);
 				return;
 			}
-			this.#ctx.showStatus(`Collab host: ${message}; rejoining…`, { dim: true });
+			this.#ctx.showStatus(`Collab host: ${message}; rejoining…`, { dim: true, key: "collab-guest" });
 			// The host no longer counts us as a recipient of its open dialogs.
 			this.#clearUiRequests();
 			introduce();
@@ -376,6 +376,11 @@ export class CollabGuestLink {
 					if (frame.t === "welcome") {
 						this.#clearWelcomeTimer();
 						this.#beginWelcome(frame, joined);
+						if (joined) {
+							// A rejoin/reconnect succeeded: supersede the stale
+							// "reconnecting…"/"rejoining…" status (same key).
+							this.#ctx.showStatus("Collab reconnected", { dim: true, key: "collab-guest" });
+						}
 						if (frame.entryCount === 0) {
 							await this.#finalizeSnapshot();
 							finishJoin();
@@ -426,7 +431,10 @@ export class CollabGuestLink {
 				return;
 			}
 			if (willReconnect) {
-				this.#ctx.showStatus(`Collab connection lost (${reason}), reconnecting…`, { dim: true });
+				this.#ctx.showStatus(`Collab connection lost (${reason}), reconnecting…`, {
+					dim: true,
+					key: "collab-guest",
+				});
 				return;
 			}
 			this.#ctx.showStatus(`Collab session ended (${reason})`);
