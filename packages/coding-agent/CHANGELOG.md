@@ -91,6 +91,7 @@
 - Fixed usage and authentication messaging so canceled sign-ins, revoked credentials, missing runtime dependencies, and failed account operations report actionable errors.
 - Collab hosts now show when the relay has reconnected instead of leaving “reconnecting…” as the latest relay status ([#20969](https://github.com/can1357/oh-my-pi/issues/20969)).
 - Documented the 13 missing `tui.*` settings in the settings reference, including boxed-prompt IME layout, Kitty OSC 66 text sizing, inline image budget placeholders, and Mermaid text diagrams ([#20863](https://github.com/can1357/oh-my-pi/issues/20863), [#20956](https://github.com/can1357/oh-my-pi/pull/20956) by [@koeria](https://github.com/koeria))
+- Documented the 14 missing `tui.*` settings in the settings reference, including boxed-prompt IME layout, Kitty OSC 66 text sizing, inline image budget placeholders, and Mermaid text diagrams ([#20863](https://github.com/can1357/oh-my-pi/issues/20863), [#20956](https://github.com/can1357/oh-my-pi/pull/20956) by [@koeria](https://github.com/koeria))
 - `ask` forms now show controls wrapped by a `<label for>` that names them ([#20945](https://github.com/can1357/oh-my-pi/issues/20945)).
 - `/restart` and a fresh launch no longer show the new screen below the previous output for a frame before clearing it
 - Long turns in `/rewind` and `/copy` no longer jump between their top and bottom when the selector redraws ([#20964](https://github.com/can1357/oh-my-pi/issues/20964)).
