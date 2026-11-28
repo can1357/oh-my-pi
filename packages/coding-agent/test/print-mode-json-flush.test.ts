@@ -54,6 +54,7 @@ function createFlushHarness(dispose: () => Promise<void> = async () => {}): Flus
 			return true;
 		},
 		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {
 			advisorDrainPrepared = true;
 		},
