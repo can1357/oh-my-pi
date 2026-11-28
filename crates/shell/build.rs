@@ -31,7 +31,8 @@ fn generate_minimizer_builtin_filters() {
 	let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR should be set"));
 	let output_path = out_dir.join("builtin_filters.toml");
 
-	// Cargo resolves this relative to the active crate and watches it recursively.
+	// Cargo resolves this relative to the active crate and watches it
+	// recursively.
 	println!("cargo:rerun-if-changed={DEFS}");
 
 	let mut concatenated =
