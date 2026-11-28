@@ -2,13 +2,16 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Breaking Changes
 
-- The `silver16-bw` shape has been renamed to `cjk16-bw`. Snapcompact now uses one installed font for the entire transcript and falls back to text when no single font supports all characters.
+- Snapcompact now renders the entire transcript with a single installed font. If no installed font covers all characters, it returns plain text instead of an image. The `silver16-bw` shape has been renamed to `cjk16-bw`.
 
 ### Changed
 
-- Improved CJK frame readability for vision models by increasing row spacing, and switched Claude Opus 5.5 and GPT-6.1 Terra English text to the denser `8on16-bw` layout.
+- Increased row spacing in CJK frames so vision models can better distinguish adjacent lines.
+- Claude Opus 5.5 and GPT-6.1 Terra now use the denser `8on16-bw` layout for English text.
 
 ### Added
 
