@@ -89,6 +89,7 @@
 - Fixed filesystem and file-tool safety issues, including truncated reads used for writes, incomplete archive members, root-search protection, and absolute-path removal policies.
 - Fixed memory, skill publishing, and configuration issues, including environment-variable API keys, deterministic package integrity, config overlays, inherited configuration, and stale session notes.
 - Fixed usage and authentication messaging so canceled sign-ins, revoked credentials, missing runtime dependencies, and failed account operations report actionable errors.
+- Collab hosts now show when the relay has reconnected instead of leaving “reconnecting…” as the latest relay status ([#20969](https://github.com/can1357/oh-my-pi/issues/20969)).
 
 ### Removed
 
