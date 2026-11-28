@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a live voice and audio level meter style with animated bars that respond to the current value.
+- Added a pill-style picker search bar with selectable scope buttons, plus support for anchoring the picker query to a text range in the editor.
+
 ## [19.2.1] - 2026-11-25
 
 ### Added
