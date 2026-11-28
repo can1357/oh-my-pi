@@ -22,7 +22,13 @@ import {
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
+import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import type {
+	AgentCostSnapshot,
+	AgentTreeSpend,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type {
 	AgentSession,
 	AgentSessionEvent,
@@ -222,8 +228,8 @@ class FakeAgentSession {
 
 	get modelRegistry(): {
 		getApiKey: (model: Model) => Promise<string>;
-		authStorage?: AuthStorage;
 		awaitBackgroundRefresh: () => Promise<void>;
+		authStorage?: AuthStorage;
 	} {
 		return {
 			getApiKey: async (_model: Model) => "test-key",
@@ -365,6 +371,21 @@ class FakeAgentSession {
 
 	async refreshMCPTools(_tools: unknown[]): Promise<void> {}
 
+	#subagentSpend = new WeakMap<object, AgentCostSnapshot>();
+	#subagentHydration: Promise<void> | undefined;
+	hydratePersistedSubagents(): Promise<void> {
+		const rootSessionFile = this.sessionManager.getSessionFile();
+		if (!rootSessionFile || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
+		this.#subagentHydration ??= registerPersistedSubagents(AgentRegistry.global(), rootSessionFile);
+		return this.#subagentHydration;
+	}
+	getSubagentTreeSpend(): AgentTreeSpend {
+		return sumSubagentTreeCost({
+			refs: AgentRegistry.global().list(),
+			rootSessionFile: this.sessionManager.getSessionFile(),
+			sessionCosts: this.#subagentSpend,
+		});
+	}
 	getContextUsage(): undefined {
 		return undefined;
 	}
@@ -470,6 +491,10 @@ class FakeAgentSession {
 
 	isUltrafastModeEnabled(): boolean {
 		return false;
+	}
+
+	getEvalPreludes(): [] {
+		return [];
 	}
 
 	setForcedToolChoice(toolName: string): void {
@@ -1440,14 +1465,14 @@ describe("ACP agent", () => {
 				speechSpeed: "speech.speed",
 			},
 			defaults: {
-				speechToTextModel: "local/parakeet-tdt-0.6b-v3",
+				speechToTextModel: "local/fluid-speech-pro",
 				textToSpeechModel: "local/phonon-31m",
 				voice: "harper",
 				speed: 1,
 			},
 			speechToText: {
 				setting: "modelRoles.dictation",
-				defaultValue: "local/parakeet-tdt-0.6b-v3",
+				defaultValue: "local/fluid-speech-pro",
 			},
 			textToSpeech: {
 				modelSetting: "modelRoles.speech",
@@ -3683,7 +3708,7 @@ describe("ACP agent", () => {
 
 		await harness.agent.prompt({
 			sessionId: created.sessionId,
-			prompt: [{ type: "text", text: "/fast status" }],
+			prompt: [{ type: "text", text: "/session info" }],
 		});
 
 		const chunks = harness.updates.filter(
@@ -3695,7 +3720,7 @@ describe("ACP agent", () => {
 				update =>
 					update.update.sessionUpdate === "agent_message_chunk" &&
 					update.update.content.type === "text" &&
-					update.update.content.text === "Fast mode is off.",
+					update.update.content.text.includes("Fast tier: off"),
 			),
 		).toBe(true);
 
