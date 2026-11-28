@@ -14,8 +14,8 @@
 //! build) appends its per-workload medians, plus the user-space instructions
 //! of one counted run per mode (Linux `perf_event_open`; `-` where the
 //! kernel refuses a counter), to
-//! `pi-shell-overhead-runs.txt` beside the benchmark executable, and prints the rows
-//! over every run in that file: the median over runs of each run's median
+//! `pi-shell-overhead-runs.txt` beside the benchmark executable, and prints the
+//! rows over every run in that file: the median over runs of each run's median
 //! ratio, the spread of those ratios (min..max), and the instruction ratio
 //! (median over runs). A row passes when the time ratio is within its
 //! target, or when the instruction ratio is within it and the time ratio
@@ -311,16 +311,18 @@ fn main() {
 		);
 		runs.push(Run { check, workload: workload.name().to_owned(), ns, instructions });
 	}
-	// Both feature builds run from the same directory, even with a custom Cargo build-dir.
+	// Both feature builds run from the same directory, even with a custom Cargo
+	// build-dir.
 	let runs_file = std::env::current_exe()
 		.expect("benchmark path")
 		.with_file_name("pi-shell-overhead-runs.txt");
-	let text = runs
-		.iter()
-		.fold(std::fs::read_to_string(&runs_file).unwrap_or_default(), |mut text, r| {
-			let _ = writeln!(text, "{}", r.line());
-			text
-		});
+	let text =
+		runs
+			.iter()
+			.fold(std::fs::read_to_string(&runs_file).unwrap_or_default(), |mut text, r| {
+				let _ = writeln!(text, "{}", r.line());
+				text
+			});
 	std::fs::write(&runs_file, &text).expect("write the runs file");
 	let all: Vec<Run> = text.lines().filter_map(Run::parse).collect();
 	for (workload, _) in WORKLOADS {
