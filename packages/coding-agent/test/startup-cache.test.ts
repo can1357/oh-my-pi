@@ -129,7 +129,11 @@ describe("interactive mode status prediction", () => {
 		});
 		const term = createModeTerminal();
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		// The prediction is written by init()'s deferred startup pass, which ends with the model-connection prewarm.
+		const startupRan = Promise.withResolvers<void>();
+		vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
 		await mode.init();
+		await startupRan.promise;
 
 		const predicted = cache.read(getProjectDir()).status;
 		expect(predicted?.facts.model?.id).toBe("claude-sonnet-4-5");
