@@ -51,6 +51,7 @@
 - Fixed the `sed` builtin rejecting labels such as `a+b` and a command right after a label (`tx p`), and accepting whitespace other than a space or tab before a `#` comment, an `s` flag or a number argument, inside or after an address and after `!`, and a space that is not ASCII between commands, which GNU sed rejects; a CR right before the newline still ends an `s` command's flags, as in a CRLF script ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin reading `R d/o` and `R d/./o` (or `R d//o`) through one handle: two `R` commands now share a file only when they spell its name the same way, as GNU sed 4.9 does; `d/./o` and `d//o` read `d/o` again from its start.
 - Fixed the builtin `grep -i` and `sed`'s `I` flag reading a bracket range and the dotless `ı` otherwise than GNU: `[a-Z]` is no longer refused, `[Z-a]` is, `[A-z]` no longer matches `_` in a UTF-8 locale, and there `I` and `[[:upper:]]` match `ı`
+- Fixed the bash tool's built-in `grep -L -m 0` listing no input, and `grep -m 0` refusing an invalid pattern it never uses; as in GNU grep, `-L -m 0` now lists each input after one read and runs no match, and every other `-m 0` search, `-L` under `-q` or with its output on `/dev/null` among them, exits 1 without compiling its pattern
 
 ## [19.2.1] - 2026-11-25
 
