@@ -31,10 +31,7 @@ fn group_members(pgid: libc::pid_t) -> Vec<String> {
 }
 
 fn repo_root() -> PathBuf {
-	Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("../../..")
-		.canonicalize()
-		.unwrap()
+	Path::new("../../..").canonicalize().unwrap()
 }
 
 fn assert_clean(seen: &[Event]) {
