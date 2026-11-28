@@ -795,10 +795,10 @@ export async function executePrUpdate(
 	// steps, cache invalidation, and summary lookup target the exact same PR.
 	if (targetNumber === undefined) {
 		const resolveArgs = ["pr", "view", pr];
-		appendRepoFlag(resolveArgs, repo, pr);
+		appendRepoFlag(resolveArgs, resolvedRepo, pr);
 		resolveArgs.push("--json", "number,url");
 		const resolved = await github.json<{ number?: number; url?: string }>(session.cwd, resolveArgs, signal, {
-			repoProvided: Boolean(repo),
+			repoProvided: Boolean(resolvedRepo),
 		});
 		if (resolved.number === undefined) {
 			throw new ToolError(`Could not resolve pull request identifier '${pr}' to a PR number`);

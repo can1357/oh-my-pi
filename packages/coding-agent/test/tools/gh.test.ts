@@ -2309,6 +2309,20 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			});
 			expect(firstText(blankRes)).toBe("1|");
 		}
+
+		// Literal filename matching a line-range suffix (e.g. `reports/test:1-2`) falls back when sliced path 404s.
+		jsonSpy.mockRejectedValueOnce(new ToolError("HTTP 404: Not Found")).mockResolvedValueOnce({
+			type: "file",
+			encoding: "base64",
+			content: Buffer.from("literal-selector-content\n", "utf-8").toString("base64"),
+			html_url: "https://github.com/acme/repo/blob/main/reports/test%3A1-2",
+		});
+		const literalRangeRes = await tool.execute("literal-range-name", {
+			op: "file_read",
+			repo: "acme/repo",
+			path: "reports/test:1-2",
+		});
+		expect(firstText(literalRangeRes)).toBe("literal-selector-content\n");
 	});
 
 	it("pr_create appends cross-fork head hint only when origin differs from target repo", async () => {
@@ -2349,9 +2363,8 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 		}
 	});
 
-	it("pr_update validates inputs, orders reopen before ready, resolves branches, and invalidates cache", async () => {
-		const cwd = `/tmp/gh-pr-update-${Date.now()}`;
-		const tool = new GithubTool(createSession(cwd));
+	it("pr_update rejects invalid identifiers, empty updates, empty titles, and conflicting repo URLs", async () => {
+		const tool = new GithubTool(createSession(`/tmp/gh-pr-update-validate-${Date.now()}`));
 
 		await expect(tool.execute("opt-inject", { op: "pr_update", pr: "--help", title: "X" })).rejects.toThrow(
 			"must not start with '-'",
@@ -2373,8 +2386,10 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 				title: "X",
 			}),
 		).rejects.toThrow("does not match the provided repo");
+	});
 
-		// Seed cache row for acme/repo#42 and verify branch-based update resolves & invalidates it.
+	it("pr_update resolves branch PRs against freshly resolved repo and orders reopen before edit and ready", async () => {
+		const tool = new GithubTool(createSession(`/tmp/gh-pr-update-order-${Date.now()}`));
 		putCached({
 			repo: "acme/repo",
 			kind: "pr",
@@ -2383,9 +2398,11 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			payload: { number: 42 },
 			rendered: "stale",
 		});
-		expect(getCached("acme/repo", "pr", 42, true)).not.toBeNull();
 
-		const textSpy = vi.spyOn(github, "text").mockResolvedValue("");
+		const textSpy = vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
+			if (args[0] === "repo" && args[1] === "view") return "https://github.com/acme/repo\n";
+			return "";
+		});
 		const jsonSpy = vi
 			.spyOn(github, "json")
 			.mockResolvedValueOnce({ number: 42, url: "https://github.com/acme/repo/pull/42" })
@@ -2401,7 +2418,6 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 
 		const res = await tool.execute("pr-update-reopen", {
 			op: "pr_update",
-			repo: "acme/repo",
 			pr: "feat/demo",
 			title: "Reopened",
 			body: "",
@@ -2418,15 +2434,17 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			"--json",
 			"number,url",
 		]);
-		expect(textSpy.mock.calls.map(call => call[1])).toEqual([
+		expect(textSpy.mock.calls.filter(call => call[1][0] === "pr").map(call => call[1])).toEqual([
 			["pr", "reopen", "https://github.com/acme/repo/pull/42"],
 			["pr", "edit", "https://github.com/acme/repo/pull/42", "--title", "Reopened", "--body", ""],
 			["pr", "ready", "https://github.com/acme/repo/pull/42"],
 		]);
 		expect(getCached("acme/repo", "pr", 42, true)).toBeNull();
 		expect(firstText(res)).toContain("# Updated Pull Request #42: Reopened");
+	});
 
-		// Partial failure still invalidates cache and reports already-applied steps.
+	it("pr_update reports completed steps and invalidates cache on partial failure", async () => {
+		const tool = new GithubTool(createSession(`/tmp/gh-pr-update-partial-${Date.now()}`));
 		putCached({
 			repo: "acme/repo",
 			kind: "pr",
@@ -2435,7 +2453,7 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			payload: { number: 42 },
 			rendered: "stale2",
 		});
-		textSpy.mockReset().mockResolvedValueOnce("").mockRejectedValueOnce(new ToolError("gh pr ready failed"));
+		vi.spyOn(github, "text").mockResolvedValueOnce("").mockRejectedValueOnce(new ToolError("gh pr ready failed"));
 
 		await expect(
 			tool.execute("pr-update-partial", {
@@ -2447,8 +2465,11 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			}),
 		).rejects.toThrow("already applied: edit");
 		expect(getCached("acme/repo", "pr", 42, true)).toBeNull();
+	});
 
-		// Numeric PR update without explicit repo resolves current checkout repo so unrelated repos stay cached.
+	it("pr_update resolves fresh checkout repo on stale cache and scopes cache invalidation", async () => {
+		const cwd = `/tmp/gh-pr-update-scoped-${Date.now()}`;
+		const tool = new GithubTool(createSession(cwd));
 		putCached({
 			repo: "acme/repo",
 			kind: "pr",
@@ -2465,9 +2486,8 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			payload: { number: 42 },
 			rendered: "unrelated",
 		});
-		// Prime process-lifetime default-repo cache with other/repo at this cwd,
-		// then switch cwd's repo to acme/repo; pr_update must resolve fresh and target acme/repo.
-		textSpy.mockReset().mockImplementation(async (_cwd, args) => {
+
+		const textSpy = vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
 			if (args[0] === "repo" && args[1] === "view") return "https://github.com/other/repo\n";
 			return "";
 		});
@@ -2476,9 +2496,12 @@ describe("github tool search_code, file_read, pr_create hint, and pr_update", ()
 			if (args[0] === "repo" && args[1] === "view") return "https://github.com/acme/repo\n";
 			return "";
 		});
-		jsonSpy
-			.mockReset()
-			.mockResolvedValue({ number: 42, title: "Scoped", url: "https://github.com/acme/repo/pull/42" });
+		vi.spyOn(github, "json").mockResolvedValue({
+			number: 42,
+			title: "Scoped",
+			url: "https://github.com/acme/repo/pull/42",
+		});
+
 		await tool.execute("pr-update-scoped", {
 			op: "pr_update",
 			pr: "42",

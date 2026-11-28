@@ -454,7 +454,7 @@ export async function dispatchToolCommand(
 			name === "github" && validated.op === "pr_create"
 				? { op: validated.op, repo: validated.repo }
 				: name === "github" && validated.op === "pr_update"
-					? { op: validated.op, repo: validated.repo, pr: validated.pr }
+					? { ...validated, body: undefined }
 					: validated;
 		dispatch = { ...dispatch, args: renderArgs, tier };
 		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) dispatch.readOnlyHint = true;

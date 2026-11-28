@@ -317,50 +317,74 @@ async function executeFileRead(
 	if (parsedPath.filePath.startsWith("/")) {
 		throw new ToolError("path must be repository-relative");
 	}
-	const filePath = parsedPath.filePath.replace(/\/+$/, "");
+	let filePath = parsedPath.filePath.replace(/\/+$/, "");
+	let lineRange = parsedPath.lineRange;
 	const branch = normalizeOptionalString(params.branch);
-	const endpointPath = filePath
-		? filePath
-				.split("/")
-				.map(segment => encodeURIComponent(segment))
-				.join("/")
-		: "";
 	const ref = parseRepoRef(repo);
-	const contentsEndpoint = endpointPath
-		? `/repos/${ref.slug}/contents/${endpointPath}`
-		: `/repos/${ref.slug}/contents`;
-	const args = [
-		"api",
-		...ghApiHostArgs(ref),
-		contentsEndpoint,
-		"--method",
-		"GET",
-		"-H",
-		"Accept: application/vnd.github+json",
-		"-H",
-		"Accept-Encoding: identity",
-	];
-	if (branch) {
-		args.push("-f", `ref=${branch}`);
-	}
-	let response: GitHubContentsResponse;
-	try {
-		response = await github.json<GitHubContentsResponse>(session.cwd, args, signal, {
+	const encodeContentsPath = (p: string) =>
+		p
+			? p
+					.split("/")
+					.map(segment => encodeURIComponent(segment))
+					.join("/")
+			: "";
+	const fetchContents = (encodedPath: string) => {
+		const contentsEndpoint = encodedPath
+			? `/repos/${ref.slug}/contents/${encodedPath}`
+			: `/repos/${ref.slug}/contents`;
+		const args = [
+			"api",
+			...ghApiHostArgs(ref),
+			contentsEndpoint,
+			"--method",
+			"GET",
+			"-H",
+			"Accept: application/vnd.github+json",
+			"-H",
+			"Accept-Encoding: identity",
+		];
+		if (branch) {
+			args.push("-f", `ref=${branch}`);
+		}
+		return github.json<GitHubContentsResponse>(session.cwd, args, signal, {
 			repoProvided: true,
 			trimOutput: false,
 		});
+	};
+	let endpointPath = encodeContentsPath(filePath);
+	let response: GitHubContentsResponse;
+	try {
+		response = await fetchContents(endpointPath);
 	} catch (error) {
 		if (!(error instanceof ToolError)) throw error;
-		// Contents API 404s conflate repository, revision, path, and access failures; identify the request without guessing.
-		const revision = branch ?? "HEAD";
-		throw new ToolError(
-			`GitHub file read failed for '${repo}@${revision}:${filePath || "/"}': ${error.message}`,
-			error.context,
-		);
+		// If a selector-like suffix (e.g. `reports/test:1-2`) failed to resolve, try the literal path once.
+		const rawPath = normalizeOptionalString(params.path)?.replace(/\/+$/, "");
+		if (lineRange && rawPath && rawPath !== filePath && !rawPath.startsWith("/")) {
+			try {
+				const literalEndpoint = encodeContentsPath(rawPath);
+				response = await fetchContents(literalEndpoint);
+				filePath = rawPath;
+				endpointPath = literalEndpoint;
+				lineRange = undefined;
+			} catch {
+				const revision = branch ?? "HEAD";
+				throw new ToolError(
+					`GitHub file read failed for '${repo}@${revision}:${filePath || "/"}': ${error.message}`,
+					error.context,
+				);
+			}
+		} else {
+			// Contents API 404s conflate repository, revision, path, and access failures; identify the request without guessing.
+			const revision = branch ?? "HEAD";
+			throw new ToolError(
+				`GitHub file read failed for '${repo}@${revision}:${filePath || "/"}': ${error.message}`,
+				error.context,
+			);
+		}
 	}
 	const fallbackHost = ref.host ?? defaultGhHost();
 	if (Array.isArray(response)) {
-		if (parsedPath.lineRange) {
+		if (lineRange) {
 			throw new ToolError(`Line range is not supported for directory '${filePath || "/"}'.`);
 		}
 		const treeUrl = `https://${fallbackHost}/${ref.slug}/tree/${encodeURIComponent(branch ?? "HEAD")}${endpointPath ? `/${endpointPath}` : ""}`;
@@ -416,7 +440,7 @@ async function executeFileRead(
 	}
 	try {
 		const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-		const text = parsedPath.lineRange ? sliceFileLines(decoded, parsedPath.lineRange) : decoded;
+		const text = lineRange ? sliceFileLines(decoded, lineRange) : decoded;
 		return buildTextResult(text, sourceUrl, { repo, branch });
 	} catch {
 		return buildBinaryFileReadResult(filePath, bytes.byteLength, sourceUrl, repo, branch);
