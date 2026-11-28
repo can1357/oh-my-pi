@@ -50,6 +50,7 @@
 - Fixed the `sed` builtin ignoring the case conversions `\U`, `\L`, `\E`, `\u` and `\l` in a replacement, which now change one character to one as GNU sed does, and writing an unknown escape such as `\q` in a replacement with its backslash, or `\b` as a backspace, where GNU sed writes `q` and `b` ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin rejecting labels such as `a+b` and a command right after a label (`tx p`), and accepting whitespace other than a space or tab before a `#` comment, an `s` flag or a number argument, inside or after an address and after `!`, and a space that is not ASCII between commands, which GNU sed rejects; a CR right before the newline still ends an `s` command's flags, as in a CRLF script ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin reading `R d/o` and `R d/./o` (or `R d//o`) through one handle: two `R` commands now share a file only when they spell its name the same way, as GNU sed 4.9 does; `d/./o` and `d//o` read `d/o` again from its start.
+- Fixed the builtin `grep -i` and `sed`'s `I` flag reading a bracket range and the dotless `ı` otherwise than GNU: `[a-Z]` is no longer refused, `[Z-a]` is, `[A-z]` no longer matches `_` in a UTF-8 locale, and there `I` and `[[:upper:]]` match `ı`
 
 ## [19.2.1] - 2026-11-25
 
