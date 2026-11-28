@@ -207,12 +207,12 @@ describe("InteractiveMode prompt-template autocomplete (#2462)", () => {
 		const providerSlot = captureAutocompleteProvider(created.mode);
 
 		await created.mode.refreshSlashCommandState(tempDir.path());
-		const offFast = (await fetchSlashItems(providerSlot.current!, "/fast")).find(item => item.value === "fast");
-		expect(offFast?.description).toBe("Fast: off");
+		const initial = (await fetchSlashItems(providerSlot.current!, "/switch")).find(item => item.value === "switch");
+		expect(initial?.description).toBe(`Model: anthropic/${model.id}`);
 
-		created.session.setFastMode(true);
-		const onFast = (await fetchSlashItems(providerSlot.current!, "/fast")).find(item => item.value === "fast");
-		expect(onFast?.description).toBe("Fast: on");
+		await created.session.setModelTemporary(modelOrThrow(registry, "claude-opus-4-5"));
+		const switched = (await fetchSlashItems(providerSlot.current!, "/switch")).find(item => item.value === "switch");
+		expect(switched?.description).toBe("Model: anthropic/claude-opus-4-5");
 	});
 
 	it("normalizes file-command hints before autocomplete renders them", async () => {

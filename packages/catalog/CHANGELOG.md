@@ -4,43 +4,30 @@
 
 ### Breaking Changes
 
-- Removed the `KnownProvider` type and the generated `compat/auth-ids` and `compat/provider-ids` modules (`AuthProviderId`, `LoginProviderId`); provider ids are plain strings
-- Moonshot no longer accepts `KIMI_API_KEY` as a fallback alias; the Open Platform provider uses `MOONSHOT_API_KEY` only, since a Moonshot key does not authenticate the Kimi Code endpoints and the shared alias made `KIMI_API_KEY` expose Moonshot models instead of Kimi Code (removes the legacy #2883 alias; [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)). Migrate Moonshot Open Platform keys from `KIMI_API_KEY` to `MOONSHOT_API_KEY`.
+- Removed the public `KnownProvider` type and generated provider/auth ID compatibility modules; provider IDs are now represented as plain strings.
+- Moonshot Open Platform authentication now accepts `MOONSHOT_API_KEY` only. Migrate existing Moonshot keys from `KIMI_API_KEY` to `MOONSHOT_API_KEY`; `KIMI_API_KEY` is reserved for Kimi Code authentication.
 
 ### Added
 
-- Added the `neutralize-deepseek-special-tokens` compat axis (`neutralizeDeepseekSpecialTokens`), enabled for the DeepSeek class on chat-completions ([#20832](https://github.com/can1357/oh-my-pi/pull/20832) by [@dany-on-demand](https://github.com/dany-on-demand))
-- Added `discoverGitHubCopilotAccount` (endpoint and `token_based_billing` mode from `copilot_internal/user`), `readCopilotTokenBilling`, `rememberCopilotTokenBilling`/`resolveCopilotTokenBilling` (billing mode learned per token for this process), and `ParsedGitHubCopilotApiKey.tokenBasedBilling` to `wire/github-copilot` ([#20807](https://github.com/can1357/oh-my-pi/pull/20807) by [@wapenshaw](https://github.com/wapenshaw))
-- Added ArkaneCloud provider: `/login arkanecloud` with `ARKANECLOUD_API_KEY`, models and prices discovered live per API key ([#20506](https://github.com/can1357/oh-my-pi/pull/20506) by [@Randyopo](https://github.com/Randyopo))
-- Added `xai-oauth/grok-voice-transcribe-2.0` (SuperGrok speech-to-text on `api.x.ai/v1/stt`, through the new `xai-stt` runner API) ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
-- Added Refuseless (`refuseless`) with abliterated and standard open-weight models, live model discovery from `https://api.refuseless.com/v1/models`, and `/login refuseless` (`REFUSELESS_API_KEY`)
-- Added `Model.voice` (default voice for speech models) and `Model.speechFormats` (the only audio containers a speech model returns), and moved `SPEECH_FORMATS`/`SpeechFormat` here from `@oh-my-pi/pi-ai` ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix))
-- Added the `reasoning-summary-default` compat axis (`reasoningSummaryDefault`): the `reasoning.summary` level a Responses host gets when the caller names none; GitHub Copilot resolves it to `detailed` for `gpt-6.2-sol` ([#20804](https://github.com/can1357/oh-my-pi/pull/20804) by [@wapenshaw](https://github.com/wapenshaw))
-- Added the ArkaneCloud provider, including `/login arkanecloud`, `ARKANECLOUD_API_KEY` authentication, and live model and pricing discovery per API key.
-- Added xAI SuperGrok speech-to-text support through `xai-oauth/grok-voice-transcribe-2.0`.
-- Added the Refuseless provider with `/login refuseless`, `REFUSELESS_API_KEY` authentication, live model discovery, and support for abliterated and standard open-weight models.
-- Added OpenAI's `gpt-transcribe` speech-to-text model, the replacement for `whisper-1`, `gpt-4o-transcribe`, and `gpt-4o-mini-transcribe`, which OpenAI shuts down on 2027-02-26.
-- Added OpenRouter speech-to-text models `openai/gpt-transcribe`, `openai/whisper-large-v3-turbo`, `nvidia/nemotron-3.5-transcribe`, `elevenlabs/scribe-v2`, `assemblyai/universal-3-6-pro`, `deepgram/nova-3`, `qwen/qwen3-asr-1.7b`, and `x-ai/grok-stt-2.0`.
-- Added DeepInfra text-to-speech models `Qwen/Qwen3-TTS` and `sesame/csm-1b`.
-- Added the `connected-name` and `active-notice` auth nodes: what a provider is called once an account is signed in, and the transcript line shown when a session starts using one of its models
-- Added `window-ms` to hook-refreshed logins (`refresh hook="…" { window-ms … }`), so their access tokens can renew earlier than the 60-second default
-- Added the `device-bound` auth node (logins that depend on a key only this machine holds stay out of the auth broker) and the `sign-out hook="…"` node (revokes a removed login upstream)
-- Added ArkaneCloud provider: `/login arkanecloud` with `ARKANECLOUD_API_KEY`, models and prices discovered live per API key ([#20506](https://github.com/can1357/oh-my-pi/pull/20506) by [@Randyopo](https://github.com/Randyopo))
-- Added `xai-oauth/grok-voice-transcribe-2.0` (SuperGrok speech-to-text on `api.x.ai/v1/stt`, through the new `xai-stt` runner API) ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
-- Added Refuseless (`refuseless`) with abliterated and standard open-weight models, live model discovery from `https://api.refuseless.com/v1/models`, and `/login refuseless` (`REFUSELESS_API_KEY`)
-- Added the `kimi-code-global` provider for the global Kimi Code deployment (`https://auth.kimi.ai` / `https://api.kimi.ai/coding/v1`); `kimi-code` is now labeled "Kimi Code (China)" ([#15889](https://github.com/can1357/oh-my-pi/pull/15889) by [@z80dev](https://github.com/z80dev), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)). The global OAuth host honors `KIMI_GLOBAL_OAUTH_HOST` and `KIMI_GLOBAL_AUTH_HOST` overrides, falling back to the shared `KIMI_CODE_OAUTH_HOST` and `KIMI_OAUTH_HOST`; `KIMI_API_KEY` authenticates `kimi-code` at provider level and `KIMI_CODE_GLOBAL_API_KEY` authenticates `kimi-code-global`.
-- Added `/login google`, which stores a Google AI Studio Gemini API key for the `google` provider without setting `GEMINI_API_KEY` ([#3784](https://github.com/can1357/oh-my-pi/issues/3784))
-- Added the `reports-aiu` catalog axis: hosts whose replies carry a server-reported AI-credit charge, so a reply without one counts as unknown spend; GitHub Copilot sets it for Messages and Responses ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw))
-- Added Factory Droid's Gemini 4 Neon (`gemini-4-neon`), listed once the account's `gemini_4_neon` feature flag enables it, with low, medium, high and xhigh thinking levels (default high), a 1,048,576-token context, Google's list price and Factory's 1.2× input credit rate ([#19841](https://github.com/can1357/oh-my-pi/issues/19841))
-- Added Factory Droid's Gemini 4 Hydrogen (`gemini-4-hydrogen`), listed once the account's `gemini_4_hydrogen` feature flag enables it, with low, medium, high and xhigh thinking levels (default high), a 1,000,000-token context, Google's list price and Factory's 0.6× input credit rate ([#19173](https://github.com/can1357/oh-my-pi/issues/19173))
+- Added ArkaneCloud provider support with `/login arkanecloud`, `ARKANECLOUD_API_KEY` authentication, and live model and pricing discovery.
+- Added the Refuseless provider with `/login refuseless`, `REFUSELESS_API_KEY` authentication, live model discovery, and abliterated and standard open-weight models.
+- Added the global Kimi Code provider (`kimi-code-global`), with configurable OAuth hosts and separate API-key authentication; the existing `kimi-code` provider is labeled Kimi Code (China).
+- Added `/login google` to store a Google AI Studio Gemini API key for the `google` provider without setting `GEMINI_API_KEY`.
+- Added speech-to-text support for xAI SuperGrok, OpenAI `gpt-transcribe`, and additional OpenRouter models including GPT Transcribe, Whisper Large V3 Turbo, Nemotron, Scribe, Universal, Nova, Qwen ASR, and Grok STT.
+- Added DeepInfra text-to-speech support for Qwen3-TTS and Sesame CSM-1B, along with speech model voice and supported-output-format metadata.
+- Added catalog support for reasoning-summary defaults and server-reported AI-credit usage, including GitHub Copilot-specific behavior.
+- Added GitHub Copilot account discovery and token-based billing detection, retaining the detected billing mode for the current process.
+- Added new authentication configuration for provider display names, session-start notices, device-bound credentials, earlier token refresh windows, and upstream sign-out hooks.
+- Added Factory Droid Gemini 4 Neon and Gemini 4 Hydrogen models, with feature-flagged availability, configurable thinking levels, large context windows, and provider-specific pricing.
 
 ### Changed
 
-- Large provider catalogs use less disk space and load faster after their next refresh; existing offline snapshots remain usable.
-- Seeded models now remain available even when their provider applies model exclusions.
-- Replaced the local `parakeet-tdt-0.6b-v3` dictation seed with `fluid-speech-pro`, now the default dictation model, and added `parakeet-tdt-0.6b-v2` (English).
-- Devin models now expose their fast lane through `/fast` instead of listing separate `-fast` model entries.
-- `KIMI_API_KEY` moved from the `kimi-code` discovery block to provider level so runtime credential resolution and usage probing resolve it as the `kimi-code` env credential; discovery still inherits it via the provider-envVars fallback ([#12405](https://github.com/can1357/oh-my-pi/pull/12405) by [@evanmaranzano](https://github.com/evanmaranzano), API-key login design from [#960](https://github.com/can1357/oh-my-pi/pull/960) by [@tsubus](https://github.com/tsubus), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)).
+- Large provider catalogs now use less disk space and load faster after refreshes, while existing offline snapshots remain usable.
+- Seeded models remain available even when their provider applies model exclusions.
+- Changed the default local dictation model to `fluid-speech-pro`; added the English `parakeet-tdt-0.6b-v2` model.
+- Devin models now expose their fast lane through `/fast` rather than separate `-fast` model entries.
+- Added DeepSeek special-token handling for compatible chat-completions models.
+- Updated the default reasoning summary behavior for hosts that do not specify a level; GitHub Copilot uses `detailed`.
 
 ### Fixed
 
@@ -54,11 +41,17 @@
 
 ### Added
 
+- Fixed QwenCloud DeepSeek V4.1 Flash models dropping attached images; they now accept image input.
+- Fixed GitHub Copilot long-context pricing estimates when cache rates are omitted or billed at a higher multiplier.
+- Fixed Antigravity model availability, vision fallback selection, pricing, and telemetry cost reporting.
+- Fixed initial requests to Google Vertex Claude Fable 5.1 and later models failing because of an unsupported adaptive-thinking field.
+- Fixed ClinePass DeepSeek V4.1 Flash model thinking controls so `low`, `high`, and `max` are exposed and sent correctly.
+- Fixed OpenRouter `typesafe/jev-router` being misclassified as a judge model, which could prevent startup for custom providers using the OpenRouter roster.
 
 ### Removed
 
 - Removed unused public compatibility, model-ID, host, and utility exports.
-- Removed Devin Fusion lead/sidekick model pairings from the model list; omp now lists the lead models directly without redundant entries.
+- Removed Devin Fusion lead/sidekick model pairings; the model list now shows the lead models directly.
 
 ## [19.2.1] - 2026-11-25
 
