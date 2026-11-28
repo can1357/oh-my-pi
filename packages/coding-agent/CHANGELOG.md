@@ -80,6 +80,8 @@
 ### Changed
 
 - Clarified in `/settings` and the settings reference that `statusLine.separator` applies to built-in `box` and `band` composer layouts (and `top-border`/`top-band` attachments) and is ignored by other layouts ([#20890](https://github.com/can1357/oh-my-pi/pull/20890) by [@5UM-4N](https://github.com/5UM-4N)).
+- MCP/extension tool mount notices (`Tool commands: added …`) are now off by default; set `tools.commandNotices: true` to show them
+- The startup `Model scope: … (Ctrl+P to cycle)` notice is now off by default; set `startup.modelScopeNotice: true` to show it
 - The model picker pins only the `default`, `smol`, `slow` and `plan` role models to the top; models holding background roles (`tiny`, `memory`, `commit`, `vision`, …) sort by recent use
 - Launches with `--config` draw the composer before startup finishes unless an overlay sets a setting that frame shows (`tui.screen`, theme, symbols, composer shape, vim mode, quiet startup); `PI_CONFIG_FILES` overlays that set one now skip it too
 - OTLP export runs on OpenTelemetry JS SDK 3; `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_BSP_*` and the span limit variables are no longer read (the documented `OTEL_*` variables work as before)
@@ -134,6 +136,9 @@
 ### Fixed
 
 - Documented the 13 missing `tui.*` settings in the settings reference, including boxed-prompt IME layout, Kitty OSC 66 text sizing, inline image budget placeholders, and Mermaid text diagrams ([#20863](https://github.com/can1357/oh-my-pi/issues/20863), [#20956](https://github.com/can1357/oh-my-pi/pull/20956) by [@koeria](https://github.com/koeria))
+- `ask` forms now show controls wrapped by a `<label for>` that names them ([#20945](https://github.com/can1357/oh-my-pi/issues/20945)).
+- `/restart` and a fresh launch no longer show the new screen below the previous output for a frame before clearing it
+- Long turns in `/rewind` and `/copy` no longer jump between their top and bottom when the selector redraws ([#20964](https://github.com/can1357/oh-my-pi/issues/20964)).
 - Background job results delivered while the agent is idle are freed once delivered, not kept in memory until the whole turn they started ends ([#20886](https://github.com/can1357/oh-my-pi/pull/20886) by [@sjawhar](https://github.com/sjawhar))
 - Kept the prompt at the bottom when `/compact` shortens a long session or a cancelled submission restores the draft and rebuilds the same transcript ([#20912](https://github.com/can1357/oh-my-pi/pull/20912) by [@thebtf](https://github.com/thebtf))
 - In fullscreen mode, the terminal can select and copy text in `/session` info, the background jobs sheet, and command reports (`/context`, `/changelog`, `/tools`, …), which there always open as a full-screen page instead of above the editor.
@@ -144,6 +149,7 @@
 - `/resume` into a session without subagents no longer keeps showing the previous session's subagents above the composer
 - Fixed stealth injection registry to preserve native function source strings across frames
 - Sign-in prompts now refer to the address or code shown in your browser instead of authorization jargon.
+- The `/settings` window and model picker footers now spell keys out (`Enter/Space`, `Tab`, `Left/Right`, `Esc`) with `symbolPreset: ascii` instead of drawing Unicode keycaps ([#20873](https://github.com/can1357/oh-my-pi/issues/20873))
 - In Tern, `/copy` and `/annotate session` share the same block picker on desktop and mobile. Clicking a side preview accepts the full item and closes the picker ([#20791](https://github.com/can1357/oh-my-pi/pull/20791) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
 - Resuming a session after its omp crashed or was killed now reminds about, and at session end reaps, the background processes that omp left running, while a second live omp on the same session still leaves them alone
 - `glob` now returns up to 200 paths instead of rejecting requests for more ([#20893](https://github.com/can1357/oh-my-pi/pull/20893) by [@JustasMasiulis](https://github.com/JustasMasiulis)).

@@ -22,7 +22,7 @@ import { editLine } from "../settings/line-edit";
 import { ActionButton, applyEdit, applyMaskedEdit } from "./common";
 import { matchesSelectCancel } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { keyHintPlatform } from "../../keys/format";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { actionKbd, actionKeyId, formatKeyHint, kbdOf } from "../../keys/hints";
 import { bindingGlyph, keyTitle } from "../../styles/panels/common";
 
@@ -375,14 +375,7 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 				else if (act === "submit" && untrack(() => state.activeField())) state.submit();
 			}}
 		>
-			<overlay
-				key="sheet"
-				role="omp.overlay.login"
-				head={state.sheetTitle}
-				anchor="center"
-				size="md"
-				modal
-			>
+			<overlay key="sheet" role="omp.overlay.login" head={state.sheetTitle} anchor="center" size="md" modal>
 				<col gap="lg">
 					<col key="body" role="omp.login.body" gap="md">
 						{() => {
