@@ -2,9 +2,18 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- The stats database now lets you query tool approval requests and their outcomes across sessions.
+- `omp stats` now shows server-reported GitHub Copilot AI credits in the overview, model and provider views, request details, and `--summary` output. Date ranges with no reported credits show a dash instead of zero ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw)).
+
 ### Fixed
 
-- Fixed the `omp stats` dashboard missing live updates when a sessions directory is unreadable or agents write continuously, and running full syncs back to back while idle. ([#20682](https://github.com/can1357/oh-my-pi/pull/20682) by [@Xytronix](https://github.com/Xytronix))
+- Fixed live updates and synchronization in the `omp stats` dashboard when session directories are inaccessible or agents are continuously writing.
+- `omp stats` now attributes copied activity and costs to the original session even when a `/tan` clone syncs first. The next sync corrects existing misattributions ([#20805](https://github.com/can1357/oh-my-pi/pull/20805) by [@wapenshaw](https://github.com/wapenshaw)).
+- Usage history now skips unreadable session files instead of failing entirely, and forked requests remain in stats when their transcripts are temporarily unreadable ([#18566](https://github.com/can1357/oh-my-pi/issues/18566)).
 
 ## [19.1.1] - 2026-11-23
 

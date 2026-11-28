@@ -2,9 +2,16 @@
 
 ## [Unreleased]
 
-### Removed
+## [19.3.0] - 2026-11-28
 
-- Removed unused `@oh-my-pi/pi-mnemopi/config` exports: `FASTEMBED_CACHE_DIR`, `MODEL_CACHE_DIR`, `DEFAULT_LLM_MODEL_REPO`, `DEFAULT_LLM_MODEL_FILE`, `HOST_LLM_TIMEOUT_SECONDS`, `beamOptimizationsEnabled`, `embeddingsViaApi`, `isApiEmbeddingModel`, `apiEmbeddingsAvailable`, `workingMemoryMaxItems`, `episodicRecallLimit`, `sleepBatchSize`, `scratchpadMaxItems`, `tier2Days`, `tier3Days`, `degradeBatchSize`, `smartCompressEnabled`, `tier3MaxChars`, `veracityWeightOverrides`, `autoMigrateEnabled`, `llmThreads`, `llmRepo`, `llmFile`, `llmModelFiles`, `hostLlmProvider`, `hostLlmModel`, `hostLlmContext` ([#20530](https://github.com/can1357/oh-my-pi/pull/20530))
+### Breaking Changes
+
+- Removed unused public exports from `@oh-my-pi/pi-mnemopi/config`.
+
+### Fixed
+
+- Fixed repeated timeouts when rebuilding local embeddings for large memory backlogs ([#18559](https://github.com/can1357/oh-my-pi/issues/18559)).
+- Fixed an issue where some recovered memory databases could exceed the configured working memory limit and retain expired memories ([#20808](https://github.com/can1357/oh-my-pi/pull/20808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.1.0] - 2026-11-21
 

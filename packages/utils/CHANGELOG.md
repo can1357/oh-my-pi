@@ -2,16 +2,23 @@
 
 ## [Unreleased]
 
-### Added
+## [19.3.0] - 2026-11-28
 
-- Added `getBunStubDir()`, the cache directory holding the `bun` stub a compiled omp appends to its JS eval kernel's PATH ([#19241](https://github.com/can1357/oh-my-pi/pull/19241) by [@mccraigmccraig](https://github.com/mccraigmccraig))
 ### Breaking Changes
 
-- Removed the unused `getToolsDir()` export. Custom tool discovery is unchanged.
+- Removed the `getToolsDir()` export. Custom tool discovery is unchanged.
+- `@oh-my-pi/pi-utils/chalk` now detects color support on first use rather than at import time. Replace `supportsColor` and `supportsColorStderr` with `detectColorLevel(process.env, Boolean(stream.isTTY))`, using the corresponding output stream.
+
+### Added
+
+- Added `getBunStubDir()` to locate the cache directory for the `bun` executable stub used by compiled applications.
+
 ### Fixed
 
-- Fixed 429 retry hints ignoring `rests until <ISO-8601>` quota reset timestamps ([#20647](https://github.com/can1357/oh-my-pi/issues/20647)).
-- Fixed `parseImageMetadata` omitting the dimensions of lossless WebP (VP8L) headers shorter than 30 bytes ([#20521](https://github.com/can1357/oh-my-pi/pull/20521) by [@shgew](https://github.com/shgew))
+- Startup diagnostics now report elapsed wall time, distinguish overlapping and unfinished phases, and separate optional module read and evaluation times without counting loader gaps. `PI_TIMING=full` includes sub-millisecond phases and reports custom tool preparation, import, and factory times by file.
+- HTTP 429 retry guidance now honors the quota reset timestamp in `rests until <ISO-8601>` responses.
+- Fixed `parseImageMetadata` not reporting dimensions for lossless WebP images with short VP8L headers.
+- `NODE_EXTRA_CA_CERTS` now extends the runtime’s default trust store without dropping system certificates enabled by `NODE_USE_SYSTEM_CA=1`, including for remote MCP requests over HTTP or SSE ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
 
 ## [19.2.1] - 2026-11-25
 
