@@ -207,7 +207,7 @@ crate.annotation(
     # CMake explicitly installs to lib; the upstream host-Linux lib64 search
     # points at a nonexistent directory even when cross-compiling for macOS.
     patches = ["//bazel/patches:opusic-sys-install-libdir.patch"],
-    version = "0.7.5",
+    version = "0.7.7",
 )
 
 # wasmtime-c-api-impl (tree-sitter's `wasm` feature) runs `cmake -P` to install
