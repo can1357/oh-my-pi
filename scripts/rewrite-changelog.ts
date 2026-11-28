@@ -8,7 +8,7 @@
  * the final shipped behavior belongs in release notes.
  *
  * For every non-empty `[Unreleased]` section this script hands the whole section
- * to a small model (default `openai-codex/gpt-5.6-luna` via `@oh-my-pi/pi-ai`),
+ * to a model (default `openai-codex/gpt-6.2-sol` via `@oh-my-pi/pi-ai`),
  * and asks for a complete replacement grouped by changelog category. The model
  * returns structured sections/items; markdown is rendered locally so only the
  * Unreleased section changes and formatting stays deterministic.
@@ -57,7 +57,7 @@ import {
 } from "./fix-changelogs";
 
 const SOURCE_LABEL = "rewrite-changelog";
-const DEFAULT_MODEL = "openai-codex/gpt-5.6-luna";
+const DEFAULT_MODEL = "openai-codex/gpt-6.2-sol";
 /** Tried in order after the primary model fails (quota exhaustion, auth, hard API errors). */
 const FALLBACK_MODELS: string[] = [];
 
@@ -448,7 +448,7 @@ function usage(): string {
 	return [
 		"Usage: bun scripts/rewrite-changelog.ts [--dry-run|--check] [-m|--model <prov/id>] [--package <substr>] [--concurrency <n>]",
 		"",
-		"Hands each non-empty [Unreleased] changelog section to a small model and rewrites the entries",
+		"Hands each non-empty [Unreleased] changelog section to a model and rewrites the entries",
 		"into user-facing release notes, dropping intermediate developer churn and implementation-only details",
 		"while preserving public contract, exports, API, config, auth, and billing behavior.",
 		"",
