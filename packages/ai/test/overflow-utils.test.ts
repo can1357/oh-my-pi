@@ -419,4 +419,25 @@ describe("isTextAmbiguousContextOverflow - dual-flag arbitration shared by fallb
 		expect(AIError.isContextOverflow(message)).toBe(true);
 		expect(AIError.isPayloadRejection(message)).toBe(false);
 	});
+
+	for (const httpStatus of [429, 402]) {
+		it(`does not read a usage limit carried by a ${httpStatus} response with an overflow code as context overflow`, async () => {
+			const error = Object.assign(new Error("You have exceeded your usage limit for this billing period"), {
+				code: "context_length_exceeded",
+			});
+			const finalized = await AIError.finalize(error, {
+				api: "openai-responses",
+				capturedErrorResponse: { status: httpStatus },
+			});
+			expect(finalized.status).toBe(httpStatus);
+			expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(false);
+		});
+	}
+
+	it("does not read a 429 wrapper whose status-less cause carries an overflow code as context overflow", () => {
+		const error = new AIError.ProviderHttpError("Too Many Requests", 429, {
+			cause: Object.assign(new Error("request failed"), { code: "context_length_exceeded" }),
+		});
+		expect(AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)).toBe(false);
+	});
 });
