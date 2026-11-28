@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Added
 
 - The stats database now lets you query tool approval requests and their outcomes across sessions.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Added
 
 - Added `Agent.inheritToolDescriptions()` and `Agent.normalizedTools()` so forked agents can reuse their parent’s prompt cache when tool descriptions differ only in wording.

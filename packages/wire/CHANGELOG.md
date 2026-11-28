@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Added
 
 - Added the TSP `meter` style `wave`, which uses animated bars to show live voice or audio levels.
