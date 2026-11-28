@@ -2224,50 +2224,70 @@ describe("Responses Lite remote compaction", () => {
 
 	test("local Codex compaction isolates and closes transient websocket sessions", async () => {
 		let responseCount = 0;
-		const webSocket = installCodexCompactionWebSocket({
-			respond: socket => {
-				responseCount += 1;
-				const responseId = `response-${responseCount}`;
-				const messageId = `message-${responseCount}`;
-				const text = responseCount === 1 ? "main response" : "local summary";
-				const events: Record<string, unknown>[] = [
-					{
-						type: "response.output_item.added",
-						item: { type: "message", id: messageId, role: "assistant", status: "in_progress", content: [] },
-					},
-					{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-					{ type: "response.output_text.delta", delta: text },
-					{
-						type: "response.output_item.done",
-						item: {
-							type: "message",
-							id: messageId,
-							role: "assistant",
-							status: "completed",
-							content: [{ type: "output_text", text }],
+		const closes: Array<PromiseWithResolvers<void>> = [];
+		const closedSockets = new Set<number>();
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				const index = closes.length;
+				const upgraded = server.upgrade(request, {
+					data: { index },
+					headers: { "x-codex-turn-state": `compaction-state-${index}` },
+				});
+				if (!upgraded) return new Response("Expected a WebSocket upgrade", { status: 400 });
+				closes.push(Promise.withResolvers<void>());
+				return undefined;
+			},
+			websocket: {
+				message(socket) {
+					responseCount += 1;
+					const responseId = `response-${responseCount}`;
+					const messageId = `message-${responseCount}`;
+					const text = responseCount === 1 ? "main response" : "local summary";
+					const events: Record<string, unknown>[] = [
+						{
+							type: "response.output_item.added",
+							item: { type: "message", id: messageId, role: "assistant", status: "in_progress", content: [] },
 						},
-					},
-					{
-						type: "response.done",
-						response: {
-							id: responseId,
-							status: "completed",
-							usage: {
-								input_tokens: 8,
-								output_tokens: 2,
-								total_tokens: 10,
-								input_tokens_details: { cached_tokens: 0 },
+						{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+						{ type: "response.output_text.delta", delta: text },
+						{
+							type: "response.output_item.done",
+							item: {
+								type: "message",
+								id: messageId,
+								role: "assistant",
+								status: "completed",
+								content: [{ type: "output_text", text }],
 							},
 						},
-					},
-				];
-				for (const event of events) socket.emit(event);
+						{
+							type: "response.done",
+							response: {
+								id: responseId,
+								status: "completed",
+								usage: {
+									input_tokens: 8,
+									output_tokens: 2,
+									total_tokens: 10,
+									input_tokens_details: { cached_tokens: 0 },
+								},
+							},
+						},
+					];
+					for (const event of events) socket.send(JSON.stringify(event));
+				},
+				close(socket) {
+					closedSockets.add(socket.data.index);
+					closes[socket.data.index]?.resolve();
+				},
 			},
 		});
 
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		try {
-			const model = makeCodexLiteModel({ preferWebsockets: true });
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl: `${server.url.origin}/backend-api` });
 			const sessionId = "agent-compaction-isolation";
 			const fetchMock: FetchImpl = async () => {
 				throw new Error("Codex websocket compaction unexpectedly used SSE");
@@ -2279,12 +2299,12 @@ describe("Responses Lite remote compaction", () => {
 						systemPrompt: ["You are a helpful assistant."],
 						messages: [{ role: "user", content: "Start the turn", timestamp: Date.now() }],
 					},
-					{ apiKey: "test-key", fetch: fetchMock, sessionId, providerSessionState },
+					// A response observer, like the session's telemetry, makes the transport read the upgrade headers.
+					{ apiKey: "test-key", fetch: fetchMock, sessionId, providerSessionState, onResponse: async () => {} },
 				)
 				.result();
 			expect(main.stopReason).toBe("stop");
-			expect(webSocket.sockets).toHaveLength(1);
-			expect(webSocket.sockets[0]?.readyState).toBe(globalThis.WebSocket.OPEN);
+			expect(closes).toHaveLength(1);
 
 			const preparation: CompactionPreparation = {
 				firstKeptEntryId: "kept-1",
@@ -2308,10 +2328,10 @@ describe("Responses Lite remote compaction", () => {
 			});
 
 			expect(result.summary).toContain("local summary");
-			expect(webSocket.sockets).toHaveLength(3);
-			expect(webSocket.sockets[0]?.readyState).toBe(globalThis.WebSocket.OPEN);
-			expect(webSocket.sockets[1]?.readyState).toBe(globalThis.WebSocket.CLOSED);
-			expect(webSocket.sockets[2]?.readyState).toBe(globalThis.WebSocket.CLOSED);
+			expect(closes).toHaveLength(3);
+			// Server-side close events: a transient socket left open hangs here until the test times out.
+			await Promise.all([closes[1]?.promise, closes[2]?.promise]);
+			expect(closedSockets.has(0)).toBe(false);
 			expect(
 				getOpenAICodexTransportDetails(model, {
 					sessionId,
@@ -2324,7 +2344,7 @@ describe("Responses Lite remote compaction", () => {
 		} finally {
 			for (const state of providerSessionState.values()) state.close();
 			providerSessionState.clear();
-			webSocket.restore();
+			await server.stop(true);
 		}
 	});
 });

@@ -5,14 +5,14 @@
 ### Added
 
 - Added queryable tracking of tool approval requests and outcomes across sessions in the stats database.
-- `omp stats` shows server-reported GitHub Copilot AI credits in the overview, models, providers, request details and `--summary` output; a range where no request reported any shows a dash rather than 0 ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw))
+- Added GitHub Copilot AI credit reporting throughout `omp stats`, including the overview, model and provider views, request details, and `--summary` output; ranges with no reported credits are shown as a dash rather than zero.
 
 ### Fixed
 
-- Fixed live updates and synchronization in the `omp stats` dashboard when session directories are inaccessible or agents are continuously writing.
-- Fixed `omp stats` dropping a session's cost when a `/tan` clone of it was synced first: the clone's copied requests, prompts, tool calls, approvals and Spotlight rows now count toward the original session, and stats databases that already credited them to the clone are repaired on the next sync ([#20805](https://github.com/can1357/oh-my-pi/pull/20805) by [@wapenshaw](https://github.com/wapenshaw))
-- Fixed forked requests disappearing from stats when a transcript was temporarily unreadable during reconciliation.
-- Fixed usage history failing entirely when one session file cannot be read (e.g. blocked by antivirus); unreadable transcripts are now skipped and logged ([#18566](https://github.com/can1357/oh-my-pi/issues/18566))
+- Improved `omp stats` synchronization and live dashboard updates when session directories are temporarily inaccessible or sessions are actively being written.
+- Fixed stats accounting for cloned (`/tan`) sessions so copied requests, prompts, tool calls, approvals, and Spotlight data are attributed to the original session, including repair of databases affected by earlier synchronization.
+- Fixed forked requests disappearing from stats after a transcript was temporarily unreadable during reconciliation.
+- Fixed usage history failing when an individual session transcript cannot be read; unreadable transcripts are now skipped so other session data remains available.
 
 ## [19.1.1] - 2026-11-23
 
