@@ -8,6 +8,7 @@ import {
 import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
+import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -571,34 +572,8 @@ export function buildBranchContext(
 			// A recorded plan pause already restored the normal tools and model.
 			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
-		} else if (entry.type === "custom" && entry.customType === "goal_usage") {
-			const goal = modeData?.goal;
-			if (goal && typeof goal === "object" && typeof entry.data === "object" && entry.data !== null) {
-				const usage = entry.data as Record<string, unknown>;
-				const currentGoal = goal as Record<string, unknown>;
-				if (
-					typeof usage.id === "string" &&
-					usage.id === currentGoal.id &&
-					typeof usage.tokensUsed === "number" &&
-					Number.isFinite(usage.tokensUsed) &&
-					usage.tokensUsed >= 0 &&
-					typeof usage.timeUsedSeconds === "number" &&
-					Number.isFinite(usage.timeUsedSeconds) &&
-					usage.timeUsedSeconds >= 0 &&
-					typeof usage.updatedAt === "number" &&
-					Number.isFinite(usage.updatedAt)
-				) {
-					modeData = {
-						...modeData,
-						goal: {
-							...currentGoal,
-							tokensUsed: usage.tokensUsed,
-							timeUsedSeconds: usage.timeUsedSeconds,
-							updatedAt: usage.updatedAt,
-						},
-					};
-				}
-			}
+		} else if (entry.type === "custom" && entry.customType === GOAL_USAGE_ENTRY_TYPE) {
+			modeData = mergeGoalUsage(modeData, entry.data);
 		}
 		previous = entry;
 	}

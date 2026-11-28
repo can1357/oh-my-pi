@@ -13,7 +13,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- `goal` usage flushes persist only counters instead of copying the full objective; reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
+- `goal` usage flushes persist only counters instead of copying the full objective. Reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Added
 
