@@ -20,6 +20,7 @@ Build side:
 - `bazel/variants/BUILD.bazel` — `baseline`/`modern` ISA constraint values
 - `bazel/toolchains/` — musl rustc disambiguation + the msvc cross cc toolchain (`msvc/NOTES.md`)
 - `bazel/clippy.bazelrc` — generated from `[workspace.lints]` in `Cargo.toml`
+- `bazel/lints/BUILD.bazel` — the same policy as a `rust_lint_config` opted-in crates attach
 - `MODULE.bazel`, `MODULE.bazel.lock`, `.bazelrc`, `.bazelversion` (Bazel 9.2.0)
 - `scripts/bazel-natives.ts` — the canonical driver (build + locate + install)
 - `crates/natives/BUILD.bazel`, `crates/natives/Cargo.toml`
@@ -128,6 +129,12 @@ Building `all` into one dest would clobber gnu addons with musl ones (shared bas
 
 The driver also supports `--source <dir>` to install prebuilt outputs arranged as `natives-<target>/<canonical>.node`, without invoking Bazel. This mode cannot take extra Bazel arguments. Installation stamps a temporary copy before atomic rename; pre-stamp artifacts can remain unstamped when accepted by that path. For a host-loadable target, the driver runs a child-process load probe with a 60-second timeout and checks the reported version when stamped.
 
+### Rebuilding with Cargo in another checkout
+
+Cargo remaps compiler-generated source paths in objects, crate metadata and diagnostics. Workspace paths remain relative to the workspace root; dependency diagnostics can name virtual `/cargo/…` paths. To reuse compilations across checkouts, use a machine-local compiler cache such as `kache` as your `rustc-wrapper`. Keep each checkout's Cargo intermediates separate: build scripts still use mtimes for `rerun-if-changed` inputs, and may run even when their contents are identical. A Cargo `Compiling` line does not distinguish a compiler-cache hit from a miss; `kache explain <crate>` does.
+
+Cargo's `*.trim-paths.json` files map sanitized debug paths back to your machine. Do not distribute them. The Mach-O debug map in an unstripped development binary may also contain linker-generated object paths.
+
 ### Typedef regeneration (napi CLI, dev-only)
 
 `native/index.js`/`index.d.ts` are **committed**, so Bazel artifact builds never need the napi CLI. To regenerate after a Rust API change explicitly (the default Cargo-backed host build also performs this step):
@@ -175,6 +182,7 @@ bazelisk --bazelrc="$rc" build --config=rustfmt //crates/...
 ```
 
 - `--config=clippy` = rules_rust clippy aspect + `-Dwarnings`; `--config=clippy-strict` layers the generated `bazel/clippy.bazelrc` for crates with `[lints] workspace = true`.
+- Opted-in crates also set `lint_config = "//bazel/lints:workspace_lints"`. The clippy aspect applies that policy before `-Dwarnings`, so `--config=clippy` enforces workspace lints on any scheduled target even when the strict query omits a crate. `bun scripts/gen-clippy-bazelrc.ts --check` fails if a `crates/*/Cargo.toml` with `[lints] workspace = true` is missing `lint_config` or defines a target (such as a `rust_binary` outside the strict list) that `.github/workflows/ci.yml` does not schedule for Clippy.
 - `--config=clippy-ported` retains zero rustc warnings while allowing the clippy groups permitted by the ported `omp-builtins` manifest.
 - `--config=rustfmt` = rustfmt aspect against the workspace `rustfmt.toml`.
 

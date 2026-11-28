@@ -4,11 +4,25 @@
 
 ### Added
 
-- Added `readDailyActivity()`, which reads the stored daily activity through its own connection that never writes, so another process holding the stats database write lock cannot fail or delay it; it returns null when no stats database exists yet ([#19896](https://github.com/can1357/oh-my-pi/pull/19896) by [@Xytronix](https://github.com/Xytronix))
+- Added queryable tracking of tool approval requests and outcomes across sessions in the stats database.
+- Added GitHub Copilot AI credit reporting throughout `omp stats`, including the overview, model and provider views, request details, and `--summary` output; ranges with no reported credits are shown as a dash rather than zero.
 
 ### Fixed
 
-- Fixed opening an already initialized stats database taking the write lock, and daily activity trusting a rollup built by an older version instead of reading the raw rows ([#19896](https://github.com/can1357/oh-my-pi/pull/19896) by [@Xytronix](https://github.com/Xytronix))
+- Improved `omp stats` synchronization and live dashboard updates when session directories are temporarily inaccessible or sessions are actively being written.
+- Fixed stats accounting for cloned (`/tan`) sessions so copied requests, prompts, tool calls, approvals, and Spotlight data are attributed to the original session, including repair of databases affected by earlier synchronization.
+- Fixed forked requests disappearing from stats after a transcript was temporarily unreadable during reconciliation.
+- Fixed usage history failing when an individual session transcript cannot be read; unreadable transcripts are now skipped so other session data remains available.
+
+## [19.1.1] - 2026-11-23
+
+### Added
+
+- Added `readDailyActivity()` for reading stored daily activity without being blocked by another process writing to the stats database; it returns `null` when no stats database exists.
+
+### Fixed
+
+- Fixed Spotlight baseline and adjusted-net calculations to use consistent result sets, improving headline and step-row accuracy.
 
 ## [19.0.1] - 2026-11-19
 
