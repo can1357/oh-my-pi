@@ -423,9 +423,18 @@ export const stateDefs = {
 			detail: "string",
 			type: "'api_key' | 'oauth'",
 			active: "boolean",
+			"connection?": doc(
+				"LogoutAccountConnection",
+				"Present when signing out can also disconnect the account at the provider.",
+			),
 		},
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),
+	LogoutAccountConnection: {
+		disconnectLabel: doc("string", "Label for the action that disconnects the account at the provider."),
+		"manage?": doc("LogoutAccountLink", "Provider page where the connection can be managed."),
+	},
+	LogoutAccountLink: { label: "string", url: "string" },
 	HandoffResult: { "savedPath?": "string" },
 	PromptAck: doc(
 		{ "agentInvoked?": "boolean" },
