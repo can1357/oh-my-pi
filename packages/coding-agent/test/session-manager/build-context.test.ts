@@ -525,12 +525,10 @@ describe("buildSessionContext", () => {
 		it("keeps the rebuilt context before a notebook write identical, so resume keeps the cached prefix", () => {
 			const writeCall = msg("2", "1", "assistant", "saving notes");
 			if (writeCall.message.role !== "assistant") throw new Error("Expected assistant");
-			writeCall.message.content.push({
-				type: "toolCall",
-				id: "n1",
-				name: "context_notes",
-				arguments: { text: "v1" },
-			});
+			writeCall.message.content.push(
+				{ type: "toolCall", id: "n1", name: "context_notes", arguments: { text: "v1" } },
+				{ type: "toolCall", id: "n2", name: "context_notes", arguments: { text: "v1" } },
+			);
 			writeCall.message.stopReason = "toolUse";
 			const notes: SessionEntry = {
 				type: "custom",
@@ -540,14 +538,14 @@ describe("buildSessionContext", () => {
 				parentId: "2",
 				timestamp: "2025-01-01T00:00:00Z",
 			};
-			const writeResult = (parentId: string): SessionMessageEntry => ({
+			const writeResult = (id: string, toolCallId: string, parentId: string): SessionMessageEntry => ({
 				type: "message",
-				id: "4",
+				id,
 				parentId,
 				timestamp: "2025-01-01T00:00:00Z",
 				message: {
 					role: "toolResult",
-					toolCallId: "n1",
+					toolCallId,
 					toolName: "context_notes",
 					content: [{ type: "text", text: "Context notes saved." }],
 					isError: false,
@@ -555,15 +553,31 @@ describe("buildSessionContext", () => {
 				},
 			});
 			const start = msg("1", null, "user", "start");
-			const reply = msg("5", "4", "assistant", "done");
-			const next = msg("6", "5", "user", "continue");
-			// The live window after the write holds the tool call and its result, never the notebook.
-			const live = buildSessionContext([start, writeCall, writeResult("2"), reply, next]);
-			const resumed = buildSessionContext([start, writeCall, notes, writeResult("3"), reply, next]);
-			expect(resumed.messages.slice(0, 3)).toEqual(live.messages.slice(0, 3));
+			const reply = msg("6", "5", "assistant", "done");
+			const next = msg("7", "6", "user", "continue");
+			// The live window after the write holds the whole tool batch and its results, never the notebook.
+			const live = buildSessionContext([
+				start,
+				writeCall,
+				writeResult("4", "n1", "2"),
+				writeResult("5", "n2", "4"),
+				reply,
+				next,
+			]);
+			const resumed = buildSessionContext([
+				start,
+				writeCall,
+				notes,
+				writeResult("4", "n1", "3"),
+				writeResult("5", "n2", "4"),
+				reply,
+				next,
+			]);
+			expect(resumed.messages.slice(0, 4)).toEqual(live.messages.slice(0, 4));
 			expect(resumed.messages.map(message => message.role)).toEqual([
 				"user",
 				"assistant",
+				"toolResult",
 				"toolResult",
 				"custom",
 				"assistant",
