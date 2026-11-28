@@ -19,8 +19,13 @@ fn run(program: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
 	(out.stdout, out.stderr, out.status.code())
 }
 
+/// obash as `zsh`, without pi's extras: its commands come from `PATH`, as
+/// zsh's do.
 fn obash(args: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-	run(env!("CARGO_BIN_EXE_obash"), args)
+	let args: Vec<&str> = std::iter::once("--no-extras")
+		.chain(args.iter().copied())
+		.collect();
+	run(pty_support::obash(), &args)
 }
 
 fn have_zsh() -> bool {
@@ -54,7 +59,7 @@ fn interactive_prompt_defaults_preserve_imported_values_and_stay_out_of_scripts(
 		(true, Some(""), "<>\n"),
 		(false, None, "<unset>\n"),
 	] {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_obash"));
+		let mut command = Command::new(pty_support::obash());
 		command
 			.arg0("bash")
 			.args(["--noprofile", "--norc"])
@@ -128,7 +133,7 @@ fn command_strings_and_exit_statuses_match_zsh() {
 /// a background job without `nohup` gets `TERM` and is gone shortly after.
 #[test]
 fn a_standalone_exit_ends_running_background_externals() {
-	let out = Command::new(env!("CARGO_BIN_EXE_obash"))
+	let out = Command::new(pty_support::obash())
 		.args(["-c", "/bin/sleep 31 >/dev/null 2>&1 </dev/null & echo $!"])
 		.output()
 		.expect("start obash");
