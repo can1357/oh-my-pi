@@ -25,12 +25,6 @@
 ### Fixed
 
 - Fixed the native addon load error printing a `curl` command for a `.node` file that no release publishes, which returned 404; it now names the release page ([#10126](https://github.com/can1357/oh-my-pi/issues/10126), [#19951](https://github.com/can1357/oh-my-pi/pull/19951) by [@JamieJ5926](https://github.com/JamieJ5926))
-- `Process.terminate` now reaches descendants that started their own session: it captures them before the first signal, so a group SIGTERM that ends the root first no longer hides them, and keeps them for the hard-kill wave ([#20597](https://github.com/can1357/oh-my-pi/pull/20597) by [@daandden](https://github.com/daandden))
-- Preserved model tables and meaningful button labels while removing unrelated news and footer content from URL reads.
-- Kept sign-in instructions next to login prompts and omitted empty whitespace-only Markdown paragraphs.
-- Preserved source-code indentation and linked content cards in URL reads.
-
-- The linux-gnu native addon no longer links against `libm.so.6` for the Perl `POSIX` builtin's `acosh` and `asinh` ([#20522](https://github.com/can1357/oh-my-pi/pull/20522) by [@pedropaulovc](https://github.com/pedropaulovc))
 - Fixed the `sed` builtin's `n` starting the script over instead of going on with the next command (`sed 'n;d'` printed every line), made `-i` edit each file on its own as GNU sed does, and made a negated or `first~step` `c` write its text on every line it runs on ([#20929](https://github.com/can1357/oh-my-pi/pull/20929) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin ignoring the case conversions `\U`, `\L`, `\E`, `\u` and `\l` in a replacement, which now change one character to one as GNU sed does, and writing an unknown escape such as `\q` in a replacement with its backslash, or `\b` as a backspace, where GNU sed writes `q` and `b` ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin rejecting labels such as `a+b` and a command right after a label (`tx p`), and accepting whitespace other than a space or tab before a `#` comment, an `s` flag or a number argument, inside or after an address and after `!`, and a space that is not ASCII between commands, which GNU sed rejects; a CR right before the newline still ends an `s` command's flags, as in a CRLF script ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar))
