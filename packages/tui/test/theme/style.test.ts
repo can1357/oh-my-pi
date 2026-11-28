@@ -1,8 +1,28 @@
 import { describe, expect, it } from "bun:test";
-import { builtinThemes, createTheme, type ThemeJson } from "@oh-my-pi/pi-tui/theme/index";
+import {
+	builtinThemes,
+	createTheme,
+	type EmojiSupport,
+	presetSymbols,
+	type ThemeJson,
+	ThemeSymbols,
+} from "@oh-my-pi/pi-tui/theme/index";
 
 const dark = createTheme(builtinThemes().dark!);
 const light = createTheme(builtinThemes().light!);
+/** One-cell slots: aligned columns where an emoji-capable glyph must stay a one-cell text glyph. */
+const ONE_CELL_SLOTS = ["status.success", "status.warning", "status.aborted", "status.done", "checkbox.checked"];
+/** Key groups drawn as icons. */
+const ICON_GROUP = /^(?:status|icon|cmd|tab|tool|lang|chip)\./;
+/** A text-default emoji-capable char (Extended_Pictographic without Emoji_Presentation). */
+const TEXT_EMOJI = /(?=\p{Extended_Pictographic})\P{Emoji_Presentation}/u;
+const TEXT_EMOJI_ALL = new RegExp(`(${TEXT_EMOJI.source})`, "gu");
+const EMOJI_COMBOS: readonly EmojiSupport[] = [
+	{ vs16Wide: false, bareFits: false },
+	{ vs16Wide: false, bareFits: true },
+	{ vs16Wide: true, bareFits: false },
+	{ vs16Wide: true, bareFits: true },
+];
 
 describe("fg / bg", () => {
 	it("keeps the outer color after a nested color ends", () => {
@@ -18,8 +38,9 @@ describe("fg / bg", () => {
 	});
 
 	it("resets only the background after a background", () => {
-		expect(dark.bg("selectedBg", "x")).toBe("\x1b[48;2;49;54;63mx\x1b[49m");
-		expect(dark.bgFill("selectedBg", "a\x1b[0mb")).toBe("\x1b[48;2;49;54;63ma\x1b[0m\x1b[48;2;49;54;63mb\x1b[49m");
+		const fill = dark.bgSgr("selectedBg");
+		expect(dark.bg("selectedBg", "x")).toBe(`${fill}x\x1b[49m`);
+		expect(dark.bgFill("selectedBg", "a\x1b[0mb")).toBe(`${fill}a\x1b[0m${fill}b\x1b[49m`);
 	});
 
 	it("throws for unknown keys", () => {
@@ -34,8 +55,9 @@ describe("fg / bg", () => {
 	});
 
 	it("paints terminal.ansi slots, or the terminal's own slot when the theme has none", () => {
-		expect(dark.palette(5, "x")).toBe("\x1b[38;2;188;63;188mx\x1b[39m");
 		const json: ThemeJson = structuredClone(builtinThemes().dark!);
+		json.terminal!.ansi![5] = "#bc3fbc";
+		expect(createTheme(json).palette(5, "x")).toBe("\x1b[38;2;188;63;188mx\x1b[39m");
 		delete json.terminal;
 		expect(createTheme(json).palette(5, "x")).toBe("\x1b[38;5;5mx\x1b[39m");
 	});
@@ -84,7 +106,9 @@ describe("style tokens", () => {
 		expect(dark.style("strong accent em", "x")).toBe(
 			`${dark.fgSgr("accent")}\x1b[1m\x1b[3mx\x1b[23m\x1b[22m\x1b[39m`,
 		);
-		expect(dark.style("selectedBg accent", "x")).toBe(`\x1b[48;2;49;54;63m${dark.fgSgr("accent")}x\x1b[39m\x1b[49m`);
+		expect(dark.style("selectedBg accent", "x")).toBe(
+			`${dark.bgSgr("selectedBg")}${dark.fgSgr("accent")}x\x1b[39m\x1b[49m`,
+		);
 	});
 
 	it("treats dim as the theme color", () => {
@@ -114,6 +138,20 @@ describe("style tokens", () => {
 		expect(dark.style("typo", "x")).toBe("\x1b[4mx\x1b[24m");
 		expect(dark.style("hide accent", "x")).toBe("");
 	});
+
+	it("curls typos in the error color where the terminal draws styled underlines", () => {
+		const truecolor = createTheme(builtinThemes().dark!, { styledUnderlines: true });
+		const rgb = truecolor
+			.hex("error")
+			.slice(1)
+			.match(/../g)!
+			.map(byte => Number.parseInt(byte, 16));
+		expect(truecolor.style("typo", "x")).toBe(`\x1b[4:3m\x1b[58:2::${rgb.join(":")}mx\x1b[24m\x1b[59m`);
+
+		const palette = createTheme(builtinThemes().dark!, { styledUnderlines: true, depth: "256" });
+		const slot = /^\x1b\[38;5;(\d+)m$/.exec(palette.fgSgr("error"))![1];
+		expect(palette.style("typo", "x")).toBe(`\x1b[4:3m\x1b[58:5:${slot}mx\x1b[24m\x1b[59m`);
+	});
 });
 
 describe("symbols", () => {
@@ -134,7 +172,7 @@ describe("symbols", () => {
 
 	it("resolves icons by key, icon name and slash-command name", () => {
 		const { symbols } = dark;
-		expect(symbols.icon("status.success")).toBe("✔");
+		expect(symbols.icon("status.success")).toBe("✓");
 		expect(symbols.icon("warning")).toBe("⚠");
 		expect(symbols.icon("jobs")).toBe(symbols.symbol("icon.job"));
 		expect(symbols.icon("gear")).toBe(symbols.symbol("cmd.gear"));
@@ -142,6 +180,60 @@ describe("symbols", () => {
 		expect(symbols.langIcon("ts")).toBe(symbols.symbol("lang.typescript"));
 		expect(symbols.langIcon("weird")).toBe("⌘");
 		expect(symbols.symbol("status.done")).toBe(symbols.symbol("status.success"));
+	});
+
+	it("picks the form of a slot and an icon from the terminal's emoji support", () => {
+		const forms = EMOJI_COMBOS.map(emoji => {
+			const symbols = new ThemeSymbols({ preset: "unicode", emoji });
+			return { emoji, warning: symbols.symbol("status.warning"), irc: symbols.symbol("tool.irc") };
+		});
+		expect(forms).toEqual([
+			{ emoji: EMOJI_COMBOS[0]!, warning: "▲", irc: "✉" },
+			{ emoji: EMOJI_COMBOS[1]!, warning: "⚠", irc: "✉" },
+			{ emoji: EMOJI_COMBOS[2]!, warning: "▲", irc: "✉\uFE0F" },
+			{ emoji: EMOJI_COMBOS[3]!, warning: "⚠", irc: "✉\uFE0F" },
+		]);
+	});
+
+	it("gives emoji-capable icons U+FE0F only where the terminal advances it two cells", () => {
+		// Stored bare; U+FE0F makes terminal and stringWidth agree on 2 cells where the terminal honors it.
+		const table = presetSymbols("unicode");
+		const icons = Object.keys(table).filter(
+			key => ICON_GROUP.test(key) && !ONE_CELL_SLOTS.includes(key) && TEXT_EMOJI.test(table[key]!),
+		);
+		expect(icons.length).toBeGreaterThan(0);
+		const wide = new ThemeSymbols({ preset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
+		const narrow = new ThemeSymbols({ preset: "unicode", emoji: { vs16Wide: false, bareFits: true } });
+		const mismatched = icons.filter(
+			key =>
+				table[key]!.includes("\uFE0F") ||
+				wide.symbol(key) !== table[key]!.replace(TEXT_EMOJI_ALL, "$1\uFE0F") ||
+				narrow.symbol(key) !== table[key],
+		);
+		expect(mismatched).toEqual([]);
+	});
+
+	it("draws one-cell slots as one-cell text glyphs that take the theme color when bare glyphs spill", () => {
+		// Emoji ignore fg color and spill past their cell; slots sit in aligned columns.
+		const table = presetSymbols("unicode");
+		const conservative = new ThemeSymbols({ preset: "unicode" });
+		const slots = ONE_CELL_SLOTS.filter(key => TEXT_EMOJI.test(table[key]!)).map(key => ({
+			key,
+			width: Bun.stringWidth(conservative.symbol(key)),
+			pictographic: /\p{Extended_Pictographic}/u.test(conservative.symbol(key)),
+		}));
+		expect(slots.length).toBe(ONE_CELL_SLOTS.length);
+		expect(slots).toEqual(slots.map(({ key }) => ({ key, width: 1, pictographic: false })));
+	});
+
+	it("draws a theme's override in a one-cell slot as written, not as the slot's fallback", () => {
+		const symbols = new ThemeSymbols({
+			preset: "unicode",
+			overrides: { "status.warning": "☢" },
+			emoji: { vs16Wide: false, bareFits: false },
+		});
+		expect(symbols.symbol("status.warning")).toBe("☢");
+		expect(symbols.symbol("status.aborted")).toBe("■");
 	});
 
 	it("switches glyphs and spinners with the preset", () => {

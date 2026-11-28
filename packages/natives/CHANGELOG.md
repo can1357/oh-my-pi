@@ -4,21 +4,36 @@
 
 ### Breaking Changes
 
-- Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline rendering or `Reader` for URL reads; interactive terminal browsing is no longer provided.
+- The embedded `cp`, `mv`, and `rm` commands no longer support the `-g` or `--progress` options.
+- Snapcompact now uses one installed font per transcript instead of bundling bitmap and Silver fonts.
+- Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline HTML rendering or `Reader` for URL reads; interactive terminal browsing is no longer available.
 
 ### Added
 
-- Added `renderHtml` for Markdown and plain-text rendering. Both `renderHtml` and `Reader` default to reader content selection (`mode: "auto"`), support `mode: "full"` to keep all visible content, and share hidden-content options.
-- Added `Reader` for step-by-step URL reading with host-provided HTTP and browser I/O.
+- Added `renderHtml` for rendering HTML as Markdown or plain text, with automatic reader-content selection, a `mode: "full"` option to retain all visible content, and configurable hidden-content handling.
+- Added `Reader` for step-by-step URL reading through host-provided HTTP and browser I/O, with reader-content selection and hidden-content controls matching `renderHtml`.
+- Added `analyzeBashApproval(command, dialect?)`, a synchronous Bash 5.3 and Zsh 5.9 AST analyzer for approving `bash` tool commands.
+- Added `spawnBreakaway(options)` to start a detached Windows process outside the caller's job objects when breakaway is permitted ([#20722](https://github.com/can1357/oh-my-pi/issues/20722)).
+
+### Changed
+
+- Embedded `ls` now separates columns with spaces regardless of `--tabsize` and, when `LS_COLORS` is unset, colors entries by file type rather than filename extension.
+- Git cherry-picks, stash applies, and three-way patch applies now report conflicts when both sides edit adjacent lines, matching `git merge-file`.
 
 ### Fixed
 
-- `Process.terminate` now reaches descendants that started their own session: it captures them before the first signal, so a group SIGTERM that ends the root first no longer hides them, and keeps them for the hard-kill wave ([#20597](https://github.com/can1357/oh-my-pi/pull/20597) by [@daandden](https://github.com/daandden))
-- Preserved model tables and meaningful button labels while removing unrelated news and footer content from URL reads.
-- Kept sign-in instructions next to login prompts and omitted empty whitespace-only Markdown paragraphs.
-- Preserved source-code indentation and linked content cards in URL reads.
-
-- The linux-gnu native addon no longer links against `libm.so.6` for the Perl `POSIX` builtin's `acosh` and `asinh` ([#20522](https://github.com/can1357/oh-my-pi/pull/20522) by [@pedropaulovc](https://github.com/pedropaulovc))
+- Reduced Snapcompact frame sizes while retaining antialiased text.
+- Improved URL reading to preserve useful tables, source-code indentation, linked content cards, meaningful button labels, and sign-in instructions while removing unrelated page content and excess whitespace.
+- Fixed `Process.terminate` so it reliably terminates descendants that start their own sessions.
+- Fixed the Linux GNU native addon so it no longer requires `libm.so.6` for Perl `POSIX` `acosh` and `asinh` builtins.
+- Fixed Wayland capture crashes caused by unreadable portal frame buffers while preserving capture from readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647)).
+- Fixed queued `Shell.run` commands so `Shell.abort()` reliably stops the command and its child processes ([#17105](https://github.com/can1357/oh-my-pi/issues/17105)).
+- Fixed the built-in `rsync` keepalive behavior during quiet periods on busy machines, preventing healthy transfers from ending with an I/O timeout ([#20763](https://github.com/can1357/oh-my-pi/pull/20763) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Mermaid flowchart edges so connections to top-rank nodes route around other nodes instead of drawing through their boxes and labels ([#20781](https://github.com/can1357/oh-my-pi/pull/20781) by [@loishi](https://github.com/loishi)).
+- Fixed the built-in `grep -s` to suppress “Is a directory” errors for directory operands, matching GNU grep behavior ([#20901](https://github.com/can1357/oh-my-pi/pull/20901) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed native memory growth when repeatedly passing `AbortSignal` objects to native operations ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `sed` `l` command's character escaping, newline display, and zero-width folding behavior ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the macOS `computer` tool crashing on macOS 14 when interactions brought a background application to the foreground ([#20951](https://github.com/can1357/oh-my-pi/issues/20951)).
 
 ## [19.2.1] - 2026-11-25
 
