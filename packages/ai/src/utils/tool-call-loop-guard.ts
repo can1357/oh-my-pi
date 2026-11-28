@@ -244,7 +244,12 @@ export class ToolCallLoopGuard {
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
-			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, toolResults);
+			return this.#detection(
+				"unresolved_tool_call",
+				toolCalls[toolCalls.length - 1]!,
+				this.#unresolvedCount,
+				toolResults,
+			);
 		}
 		if (this.#count < this.#threshold) return null;
 		const reportCall = toolCalls.find(tc => !this.#isExempt(tc)) ?? toolCalls[0]!;
