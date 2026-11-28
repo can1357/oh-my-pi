@@ -36,6 +36,9 @@
 
 pub mod vt;
 
+#[path = "../obash_support/executable.rs"]
+mod executable;
+
 use std::{
 	ffi::{CString, OsStr, OsString},
 	fs,
@@ -82,7 +85,7 @@ const ZLE_SYNC_TAG: &str = "]9999;zle-sync ";
 /// The obash binary under test.
 #[must_use]
 pub fn obash() -> &'static str {
-	env!("CARGO_BIN_EXE_obash")
+	executable::obash_path()
 }
 
 /// Whether the real zsh exists here (differential tests skip without it).
