@@ -2,26 +2,25 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed turn-end hooks being unable to tell which tool calls named no tool: `AgentTurnEndContext.unresolvedToolCallIds` now lists them ([#10876](https://github.com/can1357/oh-my-pi/issues/10876))
-- Fixed `generateHandoffFromContext` sending no output limit, so a server without its own limit could stream a handoff forever; the request is now capped at `MAX_SUMMARY_TOKENS` and ends as an incomplete-output failure ([#18031](https://github.com/can1357/oh-my-pi/issues/18031))
-- Reduced the size of authentication-gateway requests by preventing tool definitions from including internal host state.
-- Corrected OpenTelemetry chat spans to report the model that actually served the response.
-- Fixed shake replacing tool results smaller than its recovery placeholder, which grew context instead of shrinking it ([#7204](https://github.com/can1357/oh-my-pi/issues/7204))
-- Fixed the context figure that the status line and compaction read leaving out `$` Python output, `@file` mentions and a `!` command's terminal images, and counting `!!` output that no request carries ([#20834](https://github.com/can1357/oh-my-pi/pull/20834) by [@sjawhar](https://github.com/sjawhar))
-- Fixed token counting throwing on a stored custom message whose content is neither text nor blocks ([#20834](https://github.com/can1357/oh-my-pi/pull/20834) by [@sjawhar](https://github.com/sjawhar))
-- Fixed a failed split-turn compaction leaving its other summary request running after the failure was reported ([#20713](https://github.com/can1357/oh-my-pi/pull/20713) by [@sjawhar](https://github.com/sjawhar))
-- Fixed compaction of a long history continuing to send summary requests after it was cancelled or had already failed ([#20887](https://github.com/can1357/oh-my-pi/pull/20887) by [@sjawhar](https://github.com/sjawhar))
-
 ### Added
 
-- Added `Agent.inheritToolDescriptions()` and `Agent.normalizedTools()`: a fork sends its owner's tool descriptions where only the wording differs, so it shares the owner's prompt cache
-- Added `CompactionSettings.summaryMaxTokens` to set the output budget for regular compaction summaries; history that fits alongside the actual previous summary and requested output is retained ([#18688](https://github.com/can1357/oh-my-pi/issues/18688))
+- Added `Agent.inheritToolDescriptions()` and `Agent.normalizedTools()` so forked agents can reuse their owner's tool descriptions and share prompt-cache entries when only wording differs.
+- Added `CompactionSettings.summaryMaxTokens` to control the output budget for regular compaction summaries while retaining as much fitting history as possible.
 
 ### Changed
 
-- `resolveThresholdTokens()` caps the reserve-based default trigger at `DEFAULT_THRESHOLD_CEILING_TOKENS` (690,000), so 1M-class windows compact at 690K instead of 85% of the window; a configured percentage, fixed trigger, or `baseWindowTokens` is not capped
+- Capped the default reserve-based compaction threshold at 690,000 tokens for very large context windows. Explicit percentage thresholds, fixed triggers, and `baseWindowTokens` values remain unchanged.
+
+### Fixed
+
+- Fixed turn-end hooks so `AgentTurnEndContext.unresolvedToolCallIds` includes tool calls that did not resolve to a named tool.
+- Capped generated handoff summaries at `MAX_SUMMARY_TOKENS`, preventing unbounded output when the server does not provide its own limit.
+- Reduced authentication-gateway request size by excluding internal host state from tool definitions.
+- Fixed OpenTelemetry chat spans reporting the model that actually generated the response.
+- Fixed context recovery so replacing tool results with a recovery placeholder consistently reduces context size.
+- Fixed context-size reporting for status displays and compaction to account for Python output, `@file` mentions, and terminal images while excluding output that is not sent in requests.
+- Fixed token counting for stored custom messages with non-text, non-block content.
+- Fixed compaction cancellation and failure handling so outstanding summary work is stopped promptly.
 
 ## [19.2.1] - 2026-11-25
 
