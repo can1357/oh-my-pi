@@ -415,6 +415,7 @@ type ManagedSessionRecord = {
 
 type ReplayableMessage = {
 	role: string;
+	attribution?: string;
 	content?: unknown;
 	errorMessage?: string;
 	toolCallId?: string;
@@ -3028,6 +3029,9 @@ export class AcpAgent implements Agent {
 			message.role === "custom" ||
 			message.role === "hookMessage"
 		) {
+			if (message.role === "developer" && message.attribution === "agent") {
+				return [];
+			}
 			return this.#wrapReplayContent(
 				sessionId,
 				this.#extractReplayContent(message.content, undefined),
