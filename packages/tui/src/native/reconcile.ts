@@ -44,6 +44,7 @@ import {
 	type TspOp,
 	type TspOverlayAnchor,
 	type TspOverlayProps,
+	type TspPickerProps,
 } from "@oh-my-pi/pi-wire";
 import type { UiEvent } from "../events";
 import type { CanvasProps, UiNode } from "../node";
@@ -55,7 +56,8 @@ import { normalizeIconProps } from "./icons";
 import { estimateRows } from "./measure";
 
 type Props = Readonly<Record<string, unknown>>;
-type AnchorRef = Exclude<TspOverlayAnchor, string>;
+/** An anchor naming a node by keypath: an overlay's, or a picker's caret anchor with its `query` range. */
+type AnchorRef = Exclude<TspOverlayAnchor | NonNullable<TspPickerProps["anchor"]>, string>;
 
 const TEXT_KINDS: ReadonlySet<string> = new Set(TSP_TEXT_KINDS);
 const HOISTED_KINDS: Readonly<Record<string, true>> = { overlay: true, picker: true };
@@ -664,7 +666,7 @@ export class Reconciler {
 			raw = rest;
 		}
 		if (rec.canvas) {
-			const { paint: _paint, ...common } = raw as Readonly<CanvasProps>;
+			const { paint: _paint, onMouse: _onMouse, ...common } = raw as Readonly<CanvasProps>;
 			return { ...common, cols: this.#env.cols(), lines: rec.canvas() };
 		}
 		if (rec.kind === "md" && "prepared" in raw) {
@@ -677,14 +679,14 @@ export class Reconciler {
 			// A terminal lays out every row it gets: hold the table row being written, close an open link/math span.
 			return { ...raw, text: speculativeStreamingSource(holdPartialTableRow(raw.text)) };
 		}
-		if (rec.kind === "overlay") {
+		if (rec.kind === "overlay" || rec.kind === "picker") {
 			const ref = (raw as TspOverlayProps).anchor;
 			if (ref && typeof ref === "object") {
 				this.#anchors.set(rec, ref);
 				return this.#anchorProps(rec, raw, ref);
 			}
 			this.#anchors.delete(rec);
-			if (this.#filling.has(node) && raw.size !== "full") return { ...raw, size: "full" };
+			if (rec.kind === "overlay" && this.#filling.has(node) && raw.size !== "full") return { ...raw, size: "full" };
 		}
 		if (rec.kind === "list" && typeof raw.selected === "string") {
 			const selected = raw.selected;
@@ -723,8 +725,16 @@ export class Reconciler {
 			return rest;
 		}
 		if ("caret" in ref) {
-			if (typeof prev === "object" && "caret" in prev && prev.caret === id) return props;
-			return { ...props, anchor: { caret: id } };
+			// Only the keypath resolves: a picker's `query` range goes out as given.
+			const query = "query" in ref ? ref.query : undefined;
+			if (
+				typeof prev === "object" &&
+				"caret" in prev &&
+				prev.caret === id &&
+				("query" in prev ? prev.query : undefined) === query
+			)
+				return props;
+			return { ...props, anchor: query ? { caret: id, query } : { caret: id } };
 		}
 		if (typeof prev === "object" && "node" in prev && prev.node === id && prev.side === ref.side) return props;
 		return { ...props, anchor: { node: id, side: ref.side } };
@@ -897,7 +907,8 @@ export class Reconciler {
 		rec.node = node;
 		rec.rawProps = undefined;
 		rec.rawChildren = null;
-		rec.revealN = undefined;
+		// The replacement reveals when its request differs from the one this record last had: a
+		// node rebuilt with the same request (every re-render of it) leaves the scroll alone.
 		rec.scrollN = undefined;
 		this.#byNode.set(node, rec);
 		this.#watch(rec);
