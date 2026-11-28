@@ -14,7 +14,10 @@ interface ChatMessage {
  * foreground `bash` call that outlives the auto-background threshold, every later one with text.
  * Returns the bash tool result the model received.
  */
-async function runSlowBashCall(extraArgs: string[]): Promise<{ exitCode: number; toolResult: string | undefined }> {
+async function runSlowBashCall(
+	settings: object,
+	extraArgs: string[],
+): Promise<{ exitCode: number; toolResult: string | undefined }> {
 	using tempDir = TempDir.createSync("@omp-print-auto-bg-");
 	let toolResult: string | undefined;
 	const chunk = (delta: object, finish: string | null) =>
@@ -65,6 +68,7 @@ async function runSlowBashCall(extraArgs: string[]): Promise<{ exitCode: number;
 				retry: { enabled: false },
 				compaction: { enabled: false },
 				bash: { autoBackground: { enabled: true, thresholdMs: 500 } },
+				...settings,
 			}),
 		);
 		const proc = Bun.spawn(
@@ -92,15 +96,25 @@ async function runSlowBashCall(extraArgs: string[]): Promise<{ exitCode: number;
 }
 
 describe("print mode bash auto-background", () => {
-	test("keeps a slow foreground call in the foreground when no job result can wake the run", async () => {
-		const { exitCode, toolResult } = await runSlowBashCall([]);
+	test("keeps a slow foreground call in the foreground when async.printWake is off", async () => {
+		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, []);
 		expect(exitCode).toBe(0);
 		expect(toolResult).toContain("slow-finished");
 		expect(toolResult).not.toContain("backgrounded");
 	}, 60_000);
 
-	test("still auto-backgrounds under --wait-async, which delivers the job result", async () => {
-		const { exitCode, toolResult } = await runSlowBashCall(["--wait-async", "--max-time", "30s"]);
+	test("auto-backgrounds by default, since print mode waits for the job result", async () => {
+		const { exitCode, toolResult } = await runSlowBashCall({}, ["--max-time", "30s"]);
+		expect(exitCode).toBe(0);
+		expect(toolResult).toContain("[backgrounded as bg_1");
+	}, 60_000);
+
+	test("--wait-async overrides async.printWake: false", async () => {
+		const { exitCode, toolResult } = await runSlowBashCall({ async: { printWake: false } }, [
+			"--wait-async",
+			"--max-time",
+			"30s",
+		]);
 		expect(exitCode).toBe(0);
 		expect(toolResult).toContain("[backgrounded as bg_1");
 	}, 60_000);

@@ -80,6 +80,7 @@
 ### Changed
 
 - Clarified in `/settings` and the settings reference that `statusLine.separator` applies to built-in `box` and `band` composer layouts (and `top-border`/`top-band` attachments) and is ignored by other layouts ([#20890](https://github.com/can1357/oh-my-pi/pull/20890) by [@5UM-4N](https://github.com/5UM-4N)).
+- Print mode (`-p`, `--mode json`) now waits for the run's background jobs and continues the session with their results before exiting, instead of cancelling them; set `async.printWake: false` to restore single-shot runs, which also keep slow `bash`/`eval` calls in the foreground ([#20971](https://github.com/can1357/oh-my-pi/issues/20971))
 - MCP/extension tool mount notices (`Tool commands: added …`) are now off by default; set `tools.commandNotices: true` to show them
 - The startup `Model scope: … (Ctrl+P to cycle)` notice is now off by default; set `startup.modelScopeNotice: true` to show it
 - The model picker pins only the `default`, `smol`, `slow` and `plan` role models to the top; models holding background roles (`tiny`, `memory`, `commit`, `vision`, …) sort by recent use
@@ -135,7 +136,6 @@
 
 ### Fixed
 
-- Print mode (`-p`, `--mode json`) without `--wait-async`/`async.printWake` no longer auto-backgrounds slow `bash` and `eval` calls into jobs whose promised follow-up never arrives; they run in the foreground until their own timeout ([#20971](https://github.com/can1357/oh-my-pi/issues/20971)).
 - `ask` forms now show controls wrapped by a `<label for>` that names them ([#20945](https://github.com/can1357/oh-my-pi/issues/20945)).
 - `/restart` and a fresh launch no longer show the new screen below the previous output for a frame before clearing it
 - Long turns in `/rewind` and `/copy` no longer jump between their top and bottom when the selector redraws ([#20964](https://github.com/can1357/oh-my-pi/issues/20964)).
