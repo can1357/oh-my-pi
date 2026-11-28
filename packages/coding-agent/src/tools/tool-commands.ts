@@ -448,10 +448,14 @@ export async function dispatchToolCommand(
 		} catch {
 			tier = undefined;
 		}
-		// PR creation renders only its operation and repository. Keep the body
-		// in the validated execution input, not a second copy in result details.
+		// PR creation/update strips the body from result details so multi-KB markdown
+		// stays only in the validated execution input.
 		const renderArgs =
-			name === "github" && validated.op === "pr_create" ? { op: validated.op, repo: validated.repo } : validated;
+			name === "github" && validated.op === "pr_create"
+				? { op: validated.op, repo: validated.repo }
+				: name === "github" && validated.op === "pr_update"
+					? { op: validated.op, repo: validated.repo, pr: validated.pr }
+					: validated;
 		dispatch = { ...dispatch, args: renderArgs, tier };
 		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) dispatch.readOnlyHint = true;
 		const innerOnUpdate: AgentToolUpdateCallback | undefined = onUpdate

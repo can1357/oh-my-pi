@@ -91,7 +91,7 @@ const githubSchema = type({
 	"body?": type("string").describe("pr body markdown"),
 	"base?": type("string").describe("pr base branch"),
 	"head?": type("string").describe("pr head branch"),
-	"draft?": type("boolean").describe("open pr as draft"),
+	"draft?": type("boolean").describe("open pr as draft or toggle draft state on pr_update"),
 	"fill?": type("boolean").describe("auto-fill pr title/body from commits"),
 	"reviewer?": type("string[]").describe("reviewers"),
 	"assignee?": type("string[]").describe("assignees"),
@@ -130,9 +130,9 @@ interface FileLineRange {
 	tail?: number;
 }
 
-const FILE_LINE_RANGE_SUFFIX = /:(?:(\d+)(?:-(\d*))?|-(\d+))$/;
+const FILE_LINE_RANGE_SUFFIX = /:(?:(\d+)-(\d*)|-(\d+))$/;
 
-export function parseFileReadPath(rawPath: string | undefined): {
+function parseFileReadPath(rawPath: string | undefined): {
 	filePath: string;
 	lineRange?: FileLineRange;
 } {
@@ -146,21 +146,30 @@ export function parseFileReadPath(rawPath: string | undefined): {
 		if (pathPart.length > 0) {
 			if (match[3] !== undefined) {
 				const tail = Number.parseInt(match[3], 10);
-				if (tail > 0) return { filePath: pathPart, lineRange: { tail } };
-			} else if (match[1] !== undefined) {
-				const start = Number.parseInt(match[1], 10);
-				const end = match[2] ? Number.parseInt(match[2], 10) : match[2] === "" ? undefined : start;
-				if (start > 0 && (end === undefined || end >= start)) {
-					return { filePath: pathPart, lineRange: { start, end } };
+				if (tail <= 0) {
+					throw new ToolError(`Invalid line range '${match[0]}': tail line count must be positive.`);
 				}
+				return { filePath: pathPart, lineRange: { tail } };
+			}
+			if (match[1] !== undefined) {
+				const start = Number.parseInt(match[1], 10);
+				const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
+				if (start <= 0 || (end !== undefined && end < start)) {
+					throw new ToolError(`Invalid line range '${match[0]}': expected 1-indexed start <= end.`);
+				}
+				return { filePath: pathPart, lineRange: { start, end } };
 			}
 		}
 	}
 	return { filePath: trimmed };
 }
 
-export function sliceFileLines(text: string, range: FileLineRange): string {
-	const lines = text.split("\n");
+function sliceFileLines(text: string, range: FileLineRange): string {
+	if (text.length === 0) {
+		return "[File is empty.]";
+	}
+	const normalized = text.endsWith("\n") ? text.slice(0, -1) : text;
+	const lines = normalized.split("\n").map(line => (line.endsWith("\r") ? line.slice(0, -1) : line));
 	const total = lines.length;
 	let startIdx: number;
 	let endIdx: number;
@@ -185,6 +194,8 @@ export function sliceFileLines(text: string, range: FileLineRange): string {
 	return out.join("\n");
 }
 
+const GITHUB_CONTENTS_DIR_LIMIT = 1000;
+
 function formatDirectoryListing(
 	repo: string,
 	dirPath: string,
@@ -192,9 +203,10 @@ function formatDirectoryListing(
 	entries: readonly GitHubContentsEntry[],
 ): string {
 	const location = dirPath ? `${dirPath}/` : "/";
+	const truncated = entries.length >= GITHUB_CONTENTS_DIR_LIMIT;
 	const lines = [`# Directory ${location} in ${repo}`, ""];
 	pushLine(lines, "Branch", branch);
-	pushLine(lines, "Entries", entries.length);
+	pushLine(lines, "Entries", truncated ? `${entries.length}+ (may be truncated)` : entries.length);
 	lines.push("");
 	if (entries.length === 0) {
 		lines.push("_Empty directory._");
@@ -211,6 +223,12 @@ function formatDirectoryListing(
 							: "file";
 			const suffix = kind === "dir" ? "/" : "";
 			lines.push(`- [${kind}] ${name}${suffix}`);
+		}
+		if (truncated) {
+			lines.push(
+				"",
+				"_Directory listing may be incomplete (GitHub Contents API caps directory responses at 1,000 entries)._",
+			);
 		}
 	}
 	return lines.join("\n").trim();
@@ -342,6 +360,9 @@ async function executeFileRead(
 	}
 	const fallbackHost = ref.host ?? defaultGhHost();
 	if (Array.isArray(response)) {
+		if (parsedPath.lineRange) {
+			throw new ToolError(`Line range is not supported for directory '${filePath || "/"}'.`);
+		}
 		const treeUrl = `https://${fallbackHost}/${ref.slug}/tree/${encodeURIComponent(branch ?? "HEAD")}${endpointPath ? `/${endpointPath}` : ""}`;
 		return buildTextResult(formatDirectoryListing(repo, filePath, branch, response), treeUrl, { repo, branch });
 	}
