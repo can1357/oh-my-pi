@@ -6,8 +6,6 @@
 #![allow(dead_code, reason = "each test crate uses a subset")]
 
 mod executable;
-pub use executable::obash_path;
-
 use std::{
 	ffi::OsStr,
 	io::Read,
@@ -15,6 +13,8 @@ use std::{
 	thread::{self, JoinHandle},
 	time::{Duration, Instant},
 };
+
+pub use executable::obash_path;
 
 /// Variables of the caller that change what obash does: the startup files
 /// and options bash imports, the fault injector's and the fs mode.
