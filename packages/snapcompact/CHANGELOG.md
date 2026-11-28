@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
-
 ### Breaking Changes
 
 - The `silver16-bw` shape has been renamed to `cjk16-bw`. Snapcompact now uses one installed font for the entire transcript and falls back to text when no single font supports all characters.
@@ -13,6 +9,10 @@
 ### Changed
 
 - Improved CJK frame readability for vision models by increasing row spacing, and switched Claude Opus 5.5 and GPT-6.1 Terra English text to the denser `8on16-bw` layout.
+
+### Added
+
+- `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.1.1] - 2026-11-23
 
