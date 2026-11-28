@@ -62,6 +62,7 @@ function createMockSession(): { session: AgentSession; spies: RetryPrepSpies } {
 		refreshMCPTools: spies.refreshMCPTools,
 		waitForIdle: spies.waitForIdle,
 		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
