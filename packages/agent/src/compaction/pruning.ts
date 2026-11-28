@@ -488,8 +488,9 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
  * `tools/list_changed` can replace a schema after its calls ran. Nested `i`
  * keys are never harness intent. A call whose arguments JSON cannot encode
  * losslessly ({@link isLosslessJsonTree}) is never deduped, nor is one the loop
- * marked `argumentsDiverged`: a `beforeToolCall` hook edited its arguments in
- * place, so its tool ran with arguments its record does not show and two equal
+ * marked `argumentsDiverged` on the call or its result: a `beforeToolCall` hook
+ * edited its arguments in place or the host argument transform changed them,
+ * so its tool ran with arguments its record does not show and two equal
  * records may stand for different inputs.
  */
 function collectDuplicateResults(
@@ -522,7 +523,7 @@ function collectDuplicateResults(
 		const message = getToolResultMessage(entry);
 		if (!message || message.prunedAt !== undefined || message.isError === true || exclude.has(message)) continue;
 		const toolCall = toolCalls.get(message.toolCallId);
-		if (!toolCall || toolCall.argumentsDiverged === true) continue;
+		if (!toolCall || toolCall.argumentsDiverged === true || message.argumentsDiverged === true) continue;
 		const shapeKey = contentShapeKey(message);
 		let bucket = byShape.get(shapeKey);
 		if (!bucket) {

@@ -1558,6 +1558,14 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * Never set together with isError.
 	 */
 	useless?: boolean;
+	/**
+	 * Set by the agent loop when the host argument transform changed the call's
+	 * validated arguments before this tool ran, so the call's recorded
+	 * `arguments` do not show the tool's input. A transform may read live state
+	 * and runs at execution, after the call is persisted, so the result carries
+	 * this (`ToolCall.argumentsDiverged` covers divergence known before then).
+	 */
+	argumentsDiverged?: true;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 

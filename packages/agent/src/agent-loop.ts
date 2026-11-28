@@ -3590,6 +3590,7 @@ async function executeToolCalls(
 			reportedContext: [] as string[],
 			executionArgs: prepared.executionArgs,
 			transformError: prepared.transformError,
+			argumentsDiverged: false,
 		};
 	});
 
@@ -3726,6 +3727,7 @@ async function executeToolCalls(
 			providerMetadata: result.providerMetadata,
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
+			...(record.argumentsDiverged ? { argumentsDiverged: true as const } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -3842,6 +3844,12 @@ async function executeToolCalls(
 				const executionArgs =
 					record.executionArgs ??
 					(transformToolCallArguments ? transformToolCallArguments(effectiveArgs, toolCall.name) : effectiveArgs);
+				// The host transform may read live state, so equal records can run
+				// with different arguments. It runs after the call was persisted,
+				// so the divergence is recorded on the result instead.
+				if (executionArgs !== effectiveArgs && !Bun.deepEquals(executionArgs, effectiveArgs, true)) {
+					record.argumentsDiverged = true;
+				}
 				record.args = executionArgs;
 				// A transform or awaited claim can cancel the external run after
 				// a queued wake already fixed the combined signal's reason.

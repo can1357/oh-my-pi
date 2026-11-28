@@ -122,7 +122,11 @@ function agentTool(name: string, parameters: AgentTool["parameters"], output: st
 	};
 }
 
-/** Run one prompt through the agent loop with intent tracing; returns `history` plus the new messages. */
+/**
+ * Run one prompt through the agent loop with intent tracing; returns `history`
+ * plus the new messages as `message_end` emitted them, the copies a session
+ * persists, so a flag set on a message after its snapshot does not count.
+ */
 async function runLoop(
 	tools: AgentTool[],
 	history: AgentMessage[],
@@ -141,10 +145,11 @@ async function runLoop(
 		undefined,
 		mock.stream,
 	);
-	for await (const _event of stream) {
-		// drain
+	const persisted: AgentMessage[] = [];
+	for await (const event of stream) {
+		if (event.type === "message_end") persisted.push(structuredClone(event.message));
 	}
-	return [...history, ...(await stream.result())];
+	return [...history, ...persisted];
 }
 
 describe("pruneSupersededToolResults: identical-result dedupe", () => {
@@ -380,6 +385,87 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		}
 	});
 
+	describe("argument transforms", () => {
+		const bash = agentTool("bash", type({ command: "string", "timeout?": "number" }), STATUS_OUTPUT);
+		const calls = (): ToolCall[] =>
+			["first", "second"].map(id => ({
+				type: "toolCall",
+				id,
+				name: "bash",
+				arguments: { command: "git status", timeout: 300 },
+			}));
+		/** The host's timeout clamp, reading its cap per call like a live setting. */
+		const clampTo =
+			(caps: number[]): AgentLoopConfig["transformToolCallArguments"] =>
+			args => {
+				const cap = caps.shift() ?? 0;
+				return typeof args.timeout === "number" ? { ...args, timeout: Math.min(args.timeout, cap) } : args;
+			};
+
+		test("calls a live-state transform rewrote never share an identity", async () => {
+			// The cap changes between the two turns, so equal records ran with
+			// different timeouts; the record cannot say which.
+			const executed: unknown[] = [];
+			const tool: AgentTool = {
+				...bash,
+				async execute(_toolCallId, params) {
+					executed.push(structuredClone(params));
+					return { content: [{ type: "text", text: STATUS_OUTPUT }] };
+				},
+			};
+
+			const history = await runLoop([tool], [], calls(), { transformToolCallArguments: clampTo([60, 120]) });
+			const at = Date.now();
+			const entries = history.map(message => messageEntry(message, at));
+			const persisted = (role: string) => history.filter(message => message.role === role);
+			const recorded = persisted("assistant").flatMap(message =>
+				(message as AssistantMessage).content.filter(block => block.type === "toolCall"),
+			);
+
+			expect(executed).toEqual([
+				{ command: "git status", timeout: 60 },
+				{ command: "git status", timeout: 120 },
+			]);
+			expect(recorded.map(block => block.arguments)).toEqual([
+				{ command: "git status", timeout: 300 },
+				{ command: "git status", timeout: 300 },
+			]);
+			// The transform runs after the call is persisted, so its result says so.
+			expect(persisted("toolResult").map(message => (message as ToolResultMessage).argumentsDiverged)).toEqual([
+				true,
+				true,
+			]);
+			expect(dedupe(entries, { now: at }).prunedCount).toBe(0);
+		});
+
+		test("a transform that changes the arguments disables dedupe even when it was stable", async () => {
+			// Nothing at prune time can show the cap held across both calls, so a
+			// rewrite that happened to repeat is treated like one that did not.
+			const history = await runLoop([bash], [], calls(), { transformToolCallArguments: clampTo([60, 60]) });
+			const at = Date.now();
+
+			expect(
+				dedupe(
+					history.map(message => messageEntry(message, at)),
+					{ now: at },
+				).prunedCount,
+			).toBe(0);
+		});
+
+		test("a transform that leaves the arguments alone keeps dedupe", async () => {
+			// The cap is above the requested timeout: a fresh but equal object.
+			const history = await runLoop([bash], [], calls(), { transformToolCallArguments: clampTo([600, 600]) });
+			const at = Date.now();
+			const entries = history.map(message => messageEntry(message, at));
+
+			expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+			expect(entries.filter(e => e.message.role === "toolResult").map(text)).toEqual([
+				dedupedNotice("bash"),
+				STATUS_OUTPUT,
+			]);
+		});
+	});
+
 	test("a call recorded as run with other arguments is neither blanked nor a reference", () => {
 		const diverged = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0, DIVERGED);
 		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
@@ -387,6 +473,20 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 
 		expect(dedupe([...diverged, ...plain, ...divergedAgain]).prunedCount).toBe(0);
 		for (const copy of [diverged, plain, divergedAgain]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
+	});
+
+	test("a result recorded as run with transformed arguments is neither blanked nor a reference", () => {
+		const transformed = (timestamp: number) => {
+			const copy = turn("bash", GIT_STATUS, STATUS_OUTPUT, timestamp);
+			((copy[1] as SessionMessageEntry).message as ToolResultMessage).argumentsDiverged = true;
+			return copy;
+		};
+		const first = transformed(T0);
+		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
+		const last = transformed(T0 + 2_000);
+
+		expect(dedupe([...first, ...plain, ...last]).prunedCount).toBe(0);
+		for (const copy of [first, plain, last]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
 	});
 
 	test("different arguments are never deduped, even with identical output", () => {
