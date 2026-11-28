@@ -1435,3 +1435,4 @@
 - `/shake thinking` now reports and preserves reasoning blocks that the provider continues to replay, avoiding inaccurate context-reduction claims.
 
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@7d29ef5f17fa](https://github.com/can1357/oh-my-pi/blob/7d29ef5f17fae7ec7529f1fd7aa15cc93adb11f9/packages/coding-agent/CHANGELOG.md).
+PLACEHOLDER_REST_OF_FILE
