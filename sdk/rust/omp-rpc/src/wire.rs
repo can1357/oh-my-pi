@@ -3665,6 +3665,25 @@ pub struct LogoutAccount {
 	pub detail: String,
 	pub r#type: LogoutAccountType,
 	pub active: bool,
+	/// Present when signing out can also disconnect the account at the provider.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub connection: Option<LogoutAccountConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoutAccountConnection {
+	/// Label for the action that disconnects the account at the provider.
+	#[serde(rename = "disconnectLabel")]
+	pub disconnect_label: String,
+	/// Provider page where the connection can be managed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub manage: Option<LogoutAccountLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoutAccountLink {
+	pub label: String,
+	pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
