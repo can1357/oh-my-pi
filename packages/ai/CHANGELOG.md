@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Context-overflow errors whose provider error code names the context window now compact and retry even when the message wording is not one the overflow patterns recognize ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -33,29 +37,6 @@
 
 ### Fixed
 
-- Context-overflow errors whose provider error code names the context window now compact and retry even when the message wording is not one the overflow patterns recognize ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- Fixed Codex accounts with only weekly quota being incorrectly blocked by the short-window quota guard.
-- Fixed after_provider_response not firing for Codex responses.
-- Fixed startup failures when an existing auth database has schema version 9 without the expected credential salt column.
-- Fixed OpenAI Responses retries after empty completions so they preserve the provider session used by the original request.
-- Fixed DeepSeek requests failing after tool results contained reserved chat-template tokens.
-- Fixed usage checks from sending private gateway credentials to public provider quota services.
-- Fixed authentication-gateway requests sending unsupported options and ensured configured authorization headers work regardless of capitalization, with API-key fallback when needed.
-- Fixed speech synthesis treating successful JSON error responses as audio.
-- Fixed Kimi Code quota reporting for API-key-only configurations.
-- Fixed re-authentication to an MCP OAuth server leaving an earlier disabled credential active.
-- Fixed GitHub Copilot Claude responses being returned as blocked placeholders for cached requests.
-- Fixed account selection races that could override a user's explicit session account choice.
-- Fixed OpenAI Responses and Codex turns ignoring input_transformations.
-- Fixed google-vertex API-key mode ignoring GOOGLE_CLOUD_PROJECT and incorrectly resolving models available in the configured region.
-- Fixed OAuth login on Android and Termux when network-interface discovery is unavailable.
-- Fixed Anthropic streaming rate-limit and overload errors being reported as dropped connections or with incorrect status codes.
-- Fixed tool-call loop detection for repeated nonexistent tools and reasoning-loop detection for unspaced writing systems, including Chinese, Japanese, and Thai, while continuing to catch genuine loops.
-- Fixed OpenCode Zen free-tier models failing with repeated key rotation; requests now fail once with guidance to select a supported model without blocking stored paid-tier keys.
-- Fixed Claude replaying unsigned reasoning as plain text after interrupted tool-call turns.
-- Fixed cancelled inference requests being sent while their request body was still being prepared.
-- Corrected Claude usage labels for Team premium seats to Team 5x.
-- Fixed OpenCode Go usage limits disappearing for models served through supported first-party paths.
 - Codex accounts with only a weekly quota are no longer deprioritized by the 85% short-window usage guard ([#20958](https://github.com/can1357/oh-my-pi/issues/20958)).
 - Codex now fires `after_provider_response` for extensions, providing SSE response metadata and one upgrade notification per WebSocket connection ([#20952](https://github.com/can1357/oh-my-pi/issues/20952)).
 - OpenAI Responses retries after an empty completion keep their original provider session without restoring it for subsequent turns after a model switch ([#20858](https://github.com/can1357/oh-my-pi/pull/20858) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
