@@ -63,6 +63,17 @@ pub(crate) enum RangeCase {
 	FoldedAscii,
 }
 
+/// How the locale writes a character outside ASCII: as one character, in a
+/// UTF-8 locale, or as the bytes of its UTF-8, each a character, in the C
+/// locale, where GNU grep refuses a collating symbol or an equivalence class
+/// of such a character (`[[.é.]]`, `[[=é=]]`) as several collating elements.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum Encoding {
+	Utf8,
+	Bytes,
+}
+
 /// A pattern the BRE dialect cannot express.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(
@@ -150,12 +161,14 @@ impl BreError {
 /// Malformed patterns are refused with glibc's error, as GNU grep and sed do:
 /// unbalanced `\(`/`\)`, an unclosed or malformed `\{…\}`, a back-reference
 /// to a group not yet closed, a trailing `\`, and bad bracket expressions.
-/// `case` says how a bracket range reads ([`RangeCase`]).
+/// `case` controls how bracket ranges are read; `encoding` controls how
+/// non-ASCII characters are represented.
 pub(crate) fn bre_to_ere(
 	pattern: &str,
 	backrefs: Backrefs,
 	stacked: StackedRepeats,
 	case: RangeCase,
+	encoding: Encoding,
 ) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -183,7 +196,7 @@ pub(crate) fn bre_to_ere(
 	// Whether the previous token was a repetition operator, for `stacked`.
 	let mut after_repeat = false;
 	while let Some(c) = chars.next() {
-		let token_start = result.len();
+		let mut token_start = result.len();
 		let was_repeat = after_repeat;
 		let stacking = was_repeat && stacked == StackedRepeats::Refused;
 		after_repeat = false;
@@ -302,7 +315,7 @@ pub(crate) fn bre_to_ere(
 		} else {
 			match c {
 				'[' => {
-					push_bracket_expression(&mut result, &mut chars, case)?;
+					push_bracket_expression(&mut result, &mut chars, case, encoding)?;
 					has_atom = true;
 				},
 				'+' | '?' | '{' | '}' | '|' | '(' | ')' => {
@@ -363,7 +376,7 @@ pub(crate) fn bre_to_ere(
 					not_atom = true;
 				},
 				_ => {
-					result.push(c);
+					token_start = push_literal(&mut result, c, encoding);
 					has_atom = true;
 				},
 			}
@@ -387,6 +400,24 @@ fn group_stacked(result: &mut String, start: usize, stacked: bool) {
 		result.insert_str(start, "(?:");
 		result.push(')');
 	}
+}
+
+/// Appends the literal `c` and returns where its piece starts. In
+/// `Encoding::Bytes` a character outside ASCII is the `\x` escapes of its
+/// UTF-8 bytes, each a character, so a quantifier, stacked or not, repeats
+/// only the last byte, as GNU grep reads it in the C locale.
+fn push_literal(result: &mut String, c: char, encoding: Encoding) -> usize {
+	if encoding == Encoding::Utf8 || c.is_ascii() {
+		let start = result.len();
+		result.push(c);
+		return start;
+	}
+	let mut start = result.len();
+	for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+		start = result.len();
+		result.push_str(&format!(r"\x{byte:02X}"));
+	}
+	start
 }
 
 /// Append a BRE interval as an ERE `{min,max}`; the `\{` is already consumed.
@@ -462,11 +493,13 @@ fn ends_branch(chars: &Peekable<Chars<'_>>) -> bool {
 
 /// Append one POSIX bracket expression, its ranges as `case` reads them. The
 /// opening `[` is already consumed. An unterminated bracket is refused with
-/// glibc's error.
+/// glibc's error, as is a collating symbol or equivalence class with more
+/// than one element in `encoding`.
 fn push_bracket_expression(
 	result: &mut String,
 	chars: &mut Peekable<Chars<'_>>,
 	case: RangeCase,
+	encoding: Encoding,
 ) -> Result<(), BreError> {
 	let mut probe = chars.clone();
 	let start = result.len();
@@ -567,9 +600,11 @@ fn push_bracket_expression(
 				// In the default byte-order collation, a single character is
 				// its own collating symbol/equivalence class. Do not hand
 				// locale-specific multi-character elements to Rust as sets.
+				// In the C locale a character outside ASCII is several bytes,
+				// so several elements.
 				let mut body = result[body_start + 2..].chars();
 				let symbol = body.next().ok_or(BreError::InvalidCollation)?;
-				if body.next().is_some() {
+				if body.next().is_some() || (encoding == Encoding::Bytes && !symbol.is_ascii()) {
 					return Err(BreError::InvalidCollation);
 				}
 				result.truncate(body_start);
@@ -916,6 +951,7 @@ pub(crate) fn ere_to_rust(
 	pattern: &str,
 	grep: bool,
 	case: RangeCase,
+	encoding: Encoding,
 ) -> Result<Cow<'_, str>, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -953,7 +989,7 @@ pub(crate) fn ere_to_rust(
 				continue;
 			},
 			'[' => {
-				push_bracket_expression(&mut result, &mut chars, case)?;
+				push_bracket_expression(&mut result, &mut chars, case, encoding)?;
 				has_atom = true;
 				piece_start = token_start;
 				continue;
@@ -1018,8 +1054,9 @@ pub(crate) fn ere_to_rust(
 				},
 			},
 			_ => {
+				piece_start = push_literal(&mut result, c, encoding);
 				has_atom = true;
-				piece_start = token_start;
+				continue;
 			},
 		}
 		result.push(c);
@@ -1082,11 +1119,11 @@ mod tests {
 	use super::*;
 
 	fn ere(pattern: &str) -> String {
-		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact).expect("translatable")
+		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8).expect("translatable")
 	}
 
 	fn ere_err(pattern: &str) -> Option<BreError> {
-		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact).err()
+		bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8).err()
 	}
 
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
@@ -1141,7 +1178,7 @@ mod tests {
 			};
 			check(&ere(pattern));
 			#[cfg(any(feature = "util.grep", feature = "util.sed"))]
-			check(&ere_to_rust(pattern, false, RangeCase::Exact).unwrap());
+			check(&ere_to_rust(pattern, false, RangeCase::Exact, Encoding::Utf8).unwrap());
 		}
 	}
 
@@ -1159,7 +1196,7 @@ mod tests {
 		assert_eq!(ere(r"x\(ab\)*\+"), "x(?:(ab)*)+");
 		assert_eq!(ere(r"[ab]\{2\}*\?"), "(?:(?:[ab]{2})*)?");
 		assert_eq!(ere(r"^**"), r"^\**");
-		let sed = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Refused, RangeCase::Exact);
+		let sed = |pattern| bre_to_ere(pattern, Backrefs::Supported, StackedRepeats::Refused, RangeCase::Exact, Encoding::Utf8);
 		assert_eq!(sed(r"a**"), Err(BreError::RepetitionOperandMissing));
 		assert_eq!(sed(r"a\?\{2\}"), Err(BreError::RepetitionOperandMissing));
 		assert_eq!(sed(r"a*\+").as_deref(), Ok("(?:a*)+"));
@@ -1170,7 +1207,7 @@ mod tests {
 	#[test]
 	fn stacked_ere_quantifiers_group_the_piece_before_them() {
 		for (pattern, rust) in [("a*?", "(?:a*)?"), ("a+*", "(?:a+)*"), ("(ab)?+", "(?:(ab)?)+"), ("a{2}*", "(?:a{2})*")] {
-			assert_eq!(ere_to_rust(pattern, true, RangeCase::Exact).as_deref(), Ok(rust), "{pattern}");
+			assert_eq!(ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8).as_deref(), Ok(rust), "{pattern}");
 		}
 	}
 
@@ -1205,7 +1242,7 @@ mod tests {
 		// happened before this module existed. The behaviour is unchanged by
 		// the refactor; it is not an endorsement of matching `\1` literally.
 		assert_eq!(
-			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed, RangeCase::Exact)
+			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8)
 				.expect("translatable"),
 			r"(a)\1"
 		);
@@ -1305,7 +1342,7 @@ mod tests {
 	fn ere_rejects_repetition_with_no_operand() {
 		for pattern in ["^+", "^*", "^?", "^{2}", "*x", "+", "(+)", "a|+b", "(|+)"] {
 			assert_eq!(
-				ere_to_rust(pattern, true, RangeCase::Exact),
+				ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8),
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);
@@ -1339,7 +1376,7 @@ mod tests {
 			"^{}",
 			"{1a}",
 		] {
-			assert!(ere_to_rust(pattern, true, RangeCase::Exact).is_ok(), "should accept {pattern}");
+			assert!(ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8).is_ok(), "should accept {pattern}");
 		}
 	}
 
@@ -1355,9 +1392,9 @@ mod tests {
 			("{1}", BreError::RepetitionOperandMissing),
 			(r"(a)\2", BreError::InvalidBackReference),
 		] {
-			assert_eq!(ere_to_rust(pattern, false, RangeCase::Exact), Err(error), "{pattern}");
+			assert_eq!(ere_to_rust(pattern, false, RangeCase::Exact, Encoding::Utf8), Err(error), "{pattern}");
 		}
-		assert!(ere_to_rust("(a)+{1}|b**", false, RangeCase::Exact).is_ok());
+		assert!(ere_to_rust("(a)+{1}|b**", false, RangeCase::Exact, Encoding::Utf8).is_ok());
 	}
 
 	#[cfg(feature = "util.grep")]
@@ -1365,7 +1402,7 @@ mod tests {
 	fn ere_rejects_only_intervals_that_really_open() {
 		for pattern in ["{1}", "^{2}", "{3,}", "{4,5}", "(|{6})", "{,5}"] {
 			assert_eq!(
-				ere_to_rust(pattern, true, RangeCase::Exact),
+				ere_to_rust(pattern, true, RangeCase::Exact, Encoding::Utf8),
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);

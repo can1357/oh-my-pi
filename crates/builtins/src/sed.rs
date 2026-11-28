@@ -1331,9 +1331,9 @@ fn compile_regex(
 		(true, false, false) => crate::bre::RangeCase::Filtered,
 	};
 	let translated = if context.regex_extended {
-		crate::bre::ere_to_rust(pattern, false, case)
+		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
 	} else {
-		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, case)
+		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, case, crate::bre::Encoding::Utf8)
 			.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;

@@ -239,7 +239,7 @@ pub(super) fn compile(text: &str, extended: bool, case_sensitive: bool) -> Resul
 		Some(text)
 	} else {
 		translated =
-			bre::bre_to_ere(text, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, bre::RangeCase::Exact).ok();
+			bre::bre_to_ere(text, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, bre::RangeCase::Exact, bre::Encoding::Utf8).ok();
 		translated.as_deref()
 	};
 	pattern
