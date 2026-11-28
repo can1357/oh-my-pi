@@ -32,7 +32,6 @@
 ### Fixed
 
 - Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed Antigravity CLI models showing as free in the model browser: they now show as included in the Google AI plan, can be selected as the cheapest vision fallback when configured roles do not resolve, and report $0 instead of unavailable cost in OTLP telemetry. ([#20577](https://github.com/can1357/oh-my-pi/pull/20577) by [@SuperUserA](https://github.com/SuperUserA))
 - Fixed QwenCloud DeepSeek V4.1 Flash models dropping attached images; they now accept image input.
 - Fixed GitHub Copilot long-context pricing estimates when cache rates are omitted or billed at a higher multiplier.
 - Fixed Antigravity model availability, vision fallback selection, pricing, and telemetry cost reporting.
