@@ -266,6 +266,8 @@ const CAPABILITIES: TerminalCapabilities = {
 	multiplexer: null,
 	textSizing: false,
 	tsp: true,
+	emoji: { vs16Wide: false, bareFits: false },
+	styledUnderlines: false,
 };
 
 /** See the module docs. */
