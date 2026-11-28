@@ -33,6 +33,7 @@ use omp_xfs::{
 };
 use crate::bre;
 use crate::host::{AsyncUtility, Host, StdoutFile, StreamWriter, strip_errno};
+use crate::locale;
 use crate::root_guard;
 use crate::stdio;
 
@@ -740,11 +741,12 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 /// `grep-regex` at all, and escaping the TRANSLATION would make `\(a\)\1`
 /// match the text `(a)\1` rather than the bytes the user typed. The literal
 /// fallback must reproduce the user's pattern, which is what it did before the
-/// translation step existed.
+/// translation step existed. `utf8` is the locale's, as for [`for_locale`].
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
 	fallbacks: &[F],
+	utf8: bool,
 ) -> Result<RegexMatcher, String> {
 	debug_assert_eq!(patterns.len(), fallbacks.len());
 	let error = match builder.build_many(patterns) {
@@ -758,7 +760,9 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 			let pattern = pattern.as_ref();
 			match builder.build(pattern) {
 				Ok(_) => Ok(pattern.to_owned()),
-				Err(_) if has_backreference(pattern) => Ok(regex::escape(fallback.as_ref())),
+				Err(_) if has_backreference(pattern) => {
+					Ok(for_locale(regex::escape(fallback.as_ref()), utf8))
+				},
 				Err(error) => Err(engine_error_message(&error)),
 			}
 		})
@@ -795,6 +799,34 @@ fn engine_error_message(error: &grep_regex::Error) -> String {
 	}
 }
 
+/// `pattern`, written in the regex crate's syntax, for a matcher built with
+/// Unicode on where `utf8`, else off. With Unicode off (the C locale, where
+/// each byte is a character) each character outside ASCII is written as the
+/// `\x` escapes of its UTF-8 bytes, which the regex crate then reads as those
+/// bytes: `é*` repeats its last byte and `[é]` holds either byte, as GNU grep
+/// reads them. A character after a backslash is left for the regex crate to
+/// refuse, as before.
+fn for_locale(pattern: String, utf8: bool) -> String {
+	use std::fmt::Write as _;
+
+	if utf8 || pattern.is_ascii() {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() * 4);
+	let mut escaped = false;
+	for c in pattern.chars() {
+		if c.is_ascii() || escaped {
+			written.push(c);
+		} else {
+			for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+				let _ = write!(written, r"\x{byte:02X}");
+			}
+		}
+		escaped = c == '\\' && !escaped;
+	}
+	written
+}
+
 /// Compile all patterns using the last-selected matcher mode.
 fn build_matcher(
 	host: &Host,
@@ -803,14 +835,23 @@ fn build_matcher(
 	mode: MatchMode,
 	ignore_case: bool,
 ) -> Result<Engine, String> {
+	// In the C locale each byte is a character, as GNU grep reads it: `.` and
+	// a bracket expression match one byte, and the classes, word edges and
+	// case folding are ASCII. A pattern byte that is not UTF-8 reaches grep as
+	// U+FFFD (the shell's and `-f`'s lossy reading), which only the Unicode
+	// matcher reads as one character, as before.
+	let ctype_utf8 = locale::ctype_is_utf8(host);
+	let utf8 = ctype_utf8
+		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
+	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
 			.word(cli.word && !cli.line_regexp)
 			.whole_line(cli.line_regexp)
-			.utf(true)
-			.ucp(true)
+			.utf(utf8)
+			.ucp(utf8)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
 		return builder
 			.build_many(patterns)
@@ -818,16 +859,32 @@ fn build_matcher(
 			.map_err(|error| error.to_string());
 	}
 
+	// GNU reads `-i` by the locale: glibc's case rules in a UTF-8 one, its
+	// dfa's in the C locale ([`bre::RangeCase`]).
+	let utf8_fold = ignore_case && ctype_utf8;
+	let case = if utf8_fold {
+		bre::RangeCase::Folded
+	} else if ignore_case {
+		bre::RangeCase::Written
+	} else {
+		bre::RangeCase::Exact
+	};
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(ignore_case)
+		.unicode(utf8)
 		.word(cli.word && !cli.line_regexp)
 		.whole_line(cli.line_regexp);
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
 	}
 	if mode == MatchMode::Fixed {
-		let escaped: Vec<String> = patterns.iter().map(|pattern| regex::escape(pattern)).collect();
+		let escaped: Vec<String> = patterns
+			.iter()
+			.map(|pattern| {
+				for_locale(bre::fold_dotless_i(regex::escape(pattern).into(), utf8_fold).into_owned(), utf8)
+			})
+			.collect();
 		return builder
 			.build_many(&escaped)
 			.map(Engine::Rust)
@@ -847,15 +904,28 @@ fn build_matcher(
 		// this translation step existed.
 		let translated: Vec<String> = patterns
 			.iter()
-			.map(|pattern| bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed))
+			.map(|pattern| {
+				bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, case, encoding)
+					.map(|ere| for_locale(bre::fold_dotless_i(ere.into(), utf8_fold).into_owned(), utf8))
+			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
-		return build_default_matcher(&builder, &translated, patterns).map(Engine::Rust);
+		return build_default_matcher(&builder, &translated, patterns, utf8).map(Engine::Rust);
 	}
 
 	let patterns = patterns
 		.iter()
-		.map(|pattern| bre::ere_to_rust(pattern, true).map_err(|error| error.gnu_message().to_owned()))
+		.map(|pattern| {
+			bre::ere_to_rust(pattern, true, case, encoding)
+				.map(|ere| {
+					if utf8 {
+						bre::fold_dotless_i(ere, utf8_fold)
+					} else {
+						for_locale(ere.into_owned(), false).into()
+					}
+				})
+				.map_err(|error| error.gnu_message().to_owned())
+		})
 		.collect::<Result<Vec<_>, _>>()?;
 
 	builder
@@ -1152,6 +1222,10 @@ impl Drop for HaltGuard {
 /// Bytes requested per asynchronous input read.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// Bytes GNU grep 3.11 asks for in its first read of an input: `-L -m 0`
+/// reads this much of standard input before it lists it.
+const FIRST_READ: usize = 96 * 1024;
+
 fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> PathBuf {
 	let rel = path.strip_prefix(resolved).unwrap_or(path);
 	if rel.is_empty() {
@@ -1303,6 +1377,15 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 	buf: &mut [u8],
 	mut delivery: Option<RecordDelivery<'_, D>>,
 ) -> io::Result<SearchResult> {
+	if sink.opts.max_count == Some(0) {
+		// `-L -m 0`, the one search that runs at a zero limit (see
+		// `Grep::run`), selects no line: as GNU grep does, it lists the
+		// input once its first read returns, and never runs the matcher.
+		input.read(buf).await?;
+		sink.write_path_record()?;
+		deliver_scan_output(input.host(), delivery.as_mut()).await?;
+		return Ok(sink.result);
+	}
 	let terminator = bound_terminator(searcher, sink.matcher);
 	let binary = sink.binary;
 	let mode = sink.opts.binary_files;
@@ -1877,7 +1960,7 @@ async fn search_stdin<M: Matcher>(
 		Some(_) => host.stdin.file().seek_async(SeekFrom::Current(0)).await.ok(),
 		None => None,
 	};
-	let mut buf = vec![0u8; READ_CHUNK];
+	let mut buf = vec![0u8; if opts.max_count == Some(0) { FIRST_READ } else { READ_CHUNK }];
 	let result = scan(
 		&mut ScanInput::Stdin(host),
 		&mut builder.build(),
@@ -1908,9 +1991,6 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 	rules: &PathRules,
 	opts: &Options,
 ) -> i32 {
-	if opts.max_count == Some(0) {
-		return 1;
-	}
 	let builder = build_searcher(cli, opts);
 	let fs = host.vfs();
 	let (_guard, outer) = HaltGuard::new();
@@ -2105,6 +2185,14 @@ impl AsyncUtility for Grep {
 			return 2;
 		},
 	};
+	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
+	// `-m 0` selects no line, so GNU grep exits before it compiles a pattern
+	// or opens an input, save that `-L` lists each input. `-q` lists nothing,
+	// nor does a standard output on the null device, which GNU takes for
+	// `-q`.
+	if max_count == Some(0) && (!files_without_match || cli.quiet || host.stdout_is_null_device()) {
+		return 1;
+	}
 	let matcher = match build_matcher(
 		host,
 		&patterns,
@@ -2132,7 +2220,6 @@ impl AsyncUtility for Grep {
 	let selects_no_record = (zero_patterns && !cli.invert) || inverted_empty_pattern;
 	patterns.clear();
 
-	let (files_with_matches, files_without_match) = resolve_file_list_modes(&matches);
 	let suppress_context =
 		cli.count || files_with_matches || files_without_match || cli.quiet || cli.only_matching;
 	let context = resolve_context(&cli, &matches);
@@ -2368,6 +2455,82 @@ mod tests {
 		let (code, out, _) = run(&["absent"], "hit\n").await;
 		assert_eq!(code, 1);
 		assert!(out.is_empty());
+	}
+
+	/// GNU grep 3.11's `-L -m 0` selects no line, yet lists each input it
+	/// opens once its first read returns, and never runs the matcher: a `-P`
+	/// pattern that passes PCRE2's match limit on the input cannot fail it.
+	/// Every other `-m 0` search exits 1 before it compiles the pattern or
+	/// opens an input: without `-L`, under `-q`, and with a standard output
+	/// on the null device, which GNU takes for `-q`. Regressed: `-L -m 0`
+	/// listed nothing, and `-m 0` refused an invalid pattern it never used.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn files_without_match_at_a_zero_limit_lists_each_input() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("t"), "x\n").unwrap();
+		std::fs::write(tree.path().join("abc"), "a\nb\nc\n").unwrap();
+		std::fs::write(tree.path().join("bt"), format!("{}b\n", "a".repeat(40))).unwrap();
+		std::fs::create_dir_all(tree.path().join("d/sub")).unwrap();
+		std::fs::write(tree.path().join("d/t"), "x\n").unwrap();
+		std::fs::write(tree.path().join("d/sub/u"), "a\n").unwrap();
+		let tree_listing = "d/sub/u\nd/t\n".replace('/', std::path::MAIN_SEPARATOR_STR);
+		for (args, stdin, expected) in [
+			(&["-L", "-m0", "x", "t"][..], "", (1, "t\n", "")),
+			(&["-L", "-m0", "x", "t", "abc"], "", (1, "t\nabc\n", "")),
+			(&["-c", "-L", "-m0", "x", "t", "abc"], "", (1, "t\nabc\n", "")),
+			(&["-L", "-m0", "-P", "^(a|aa)+$", "bt"], "", (1, "bt\n", "")),
+			(&["-rL", "-m0", "x", "d"], "", (1, tree_listing.as_str(), "")),
+			(&["-L", "-m0", "x"], "x\n", (1, "(standard input)\n", "")),
+			(&["-q", "-L", "-m0", "x", "nosuch"], "", (1, "", "")),
+			(&["-l", "-m0", "x", "t"], "", (1, "", "")),
+			(&["-l", "-m0", "-E", "a(", "abc"], "", (1, "", "")),
+			(&["-q", "-L", "-m0", "-E", "a(", "abc"], "", (1, "", "")),
+			(&["-L", "-l", "-m0", "-E", "a(", "abc"], "", (1, "", "")),
+			(&["-L", "-m0", "-E", "a(", "abc"], "", (2, "", "grep: Unmatched ( or \\(\n")),
+		] {
+			let (code, capture) = run_async_util::<Grep>(args, stdin, tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), expected, "grep {args:?}");
+		}
+		let (code, capture) = run_async_util::<Grep>(&["-L", "-m0", "x", "t", "nosuch"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (2, "t\n"));
+		assert!(capture.err().contains("nosuch"), "{}", capture.err());
+		// Without the zero limit the matcher passes its match limit on `bt`.
+		let (code, capture) = run_async_util::<Grep>(&["-L", "-P", "^(a|aa)+$", "bt"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (2, ""), "{}", capture.err());
+
+		// A standard output on the null device: no pattern is compiled and no
+		// input is opened, so neither an invalid pattern nor a missing input
+		// draws a message.
+		let null = std::path::Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" });
+		for args in [
+			&["-L", "-m0", "x", "nosuch"][..],
+			&["-L", "-m0", "x", "t", "nosuch"],
+			&["-L", "-m0", "-E", "a(", "abc"],
+		] {
+			assert_eq!(run_with_stdout_file(args, tree.path(), null).await, (1, String::new()), "grep {args:?}");
+		}
+
+		// GNU's first read of standard input is 96 KiB: of 100,000 bytes it
+		// leaves 1,696 to the next reader.
+		let big = tree.path().join("big");
+		std::fs::write(&big, "a\n".repeat(50_000)).unwrap();
+		let stdin = Arc::new(std::fs::File::open(&big).unwrap());
+		let (mut host, capture) = Host::for_test_async("grep", "", tree.path());
+		host.set_test_stdin(openfiles::OpenFile::File(Arc::clone(&stdin)));
+		let code = run_parsed(&["-L", "-m0", "x"], &mut host).await;
+		host.sync_output().await.unwrap();
+		assert_eq!((code, capture.out().as_str()), (1, "(standard input)\n"), "{}", capture.err());
+		assert_eq!(std::io::Seek::stream_position(&mut &*stdin).unwrap(), 98_304);
+
+		// One read of an input that never ends, then the listing.
+		#[cfg(unix)]
+		{
+			let listed = run_async_util::<Grep>(&["-L", "-m0", "x", "/dev/zero"], "", tree.path());
+			let (code, capture) = tokio::time::timeout(std::time::Duration::from_secs(10), listed)
+				.await
+				.expect("grep -L -m0 read /dev/zero past its first read");
+			assert_eq!((code, capture.out().as_str()), (1, "/dev/zero\n"), "{}", capture.err());
+		}
 	}
 
 	/// `-e` exists so a pattern may start with `-` (GNU grep); clap used to
@@ -3033,6 +3196,70 @@ mod tests {
 		}
 	}
 
+	/// GNU grep 3.11's answers, measured in C.UTF-8 and in C. Under `-i` glibc
+	/// checks a range against the upper case of its ends, in the locale's
+	/// rules: `[Z-a]` runs backwards and is refused, `[a-Z]` is taken, and
+	/// `[Z-ı]` is refused only where `ı` is a letter whose upper case is `I`.
+	/// In a UTF-8 locale a character is in the range where its upper case is,
+	/// so `[a-Z]` holds `b`, and `[A-z]` and `[Z-~]` hold no `_` and no `a`; in
+	/// the C locale GNU's dfa reads the range as written, where `[a-Z]` holds
+	/// nothing, but leaves a bracket that holds an equivalence class or a
+	/// collating symbol to glibc, which reads each range in it by its
+	/// upper-cased ends, so `[[.a.]-Z]` holds `b`. In a UTF-8 locale `ı` is a
+	/// case of `I`, also in a list or a class that holds `I`; in the C locale
+	/// `-i` folds ASCII letters only. Regressed: `[a-Z]` was refused, `[Z-a]`
+	/// was taken, `[A-z]` held `_` in every locale, and `I` did not match `ı`.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn case_insensitive_ranges_and_the_dotless_i_answer_as_gnu() {
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &["-ic", "I"][..], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[^I]"], "\u{131}\n", (1, "0\n")),
+			("C.UTF-8", &["-iFc", "I"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "\u{131}"], "I\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[[:upper:]]"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[^[:upper:]]"], "\u{131}\n", (1, "0\n")),
+			("C", &["-ic", "I"], "\u{131}\n", (1, "0\n")),
+			("C", &["-ic", "\u{131}"], "I\n", (1, "0\n")),
+			("C", &["-ic", "[^[:upper:]]"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[a-Z]"], "b\n", (0, "1\n")),
+			("C.UTF-8", &["-iEc", "[a-Z]"], "b\n", (0, "1\n")),
+			("C.UTF-8", &["-ic", "[^a-Z]"], "a\n\n", (1, "0\n")),
+			("C.UTF-8", &["-ic", "[A-z]"], "_\n", (1, "0\n")),
+			("C.UTF-8", &["-ic", "[Z-~]"], "a\n", (1, "0\n")),
+			("C", &["-ic", "[a-Z]"], "a\nB\n", (1, "0\n")),
+			("C", &["-iEc", "[a-Z]"], "a\nB\n", (1, "0\n")),
+			("C", &["-ic", "[^a-Z]"], "a\n\n", (0, "1\n")),
+			("C", &["-ic", "[A-z]"], "_\n", (0, "1\n")),
+			("C", &["-ic", "[Z-~]"], "a\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "[Z-a]"], "x\n", (2, "")),
+			("C", &["-ci", "[Z-a]"], "x\n", (2, "")),
+			("C", &["-ic", "[[.a.]-Z]"], "b\n", (0, "1\n")),
+			("C", &["-ic", "[[=a=]A-z]"], "_\n", (1, "0\n")),
+			("C.UTF-8", &["-c", "[Z-a]"], "Z\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "[Z-\u{131}]"], "Z\n", (2, "")),
+			("C", &["-ci", "[Z-\u{131}]"], "Z\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "-e", "^[[:lower:]]$", "-e", r"\(y\)\1"], "A\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "-e", "^I$", "-e", r"\(y\)\1"], "\u{131}\n", (0, "1\n")),
+			("C.UTF-8", &["-ci", "-e", "[A-z]", "-e", r"\(y\)\1"], "_\n", (1, "0\n")),
+		] {
+			let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let code = run_parsed(args, &mut host).await;
+			assert_eq!(
+				(code, capture.out().as_str()),
+				expected,
+				"LC_ALL={locale} grep {args:?}: {}",
+				capture.err()
+			);
+		}
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn bracket_expressions_are_not_translated_as_bre() {
 		// Inside `[...]` the BRE operators are ordinary characters. The
@@ -3190,6 +3417,92 @@ mod tests {
 				(2, "grep: missing: No such file or directory\n"),
 				"{args:?}"
 			);
+		}
+	}
+
+	/// Runs `grep` with `args` on `stdin` in the shell locale `locale`
+	/// (`LC_ALL`), returning its exit status, the bytes of its stdout and its
+	/// stderr.
+	async fn run_in_locale(args: &[&str], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
+		let (mut host, capture) = Host::for_test_async("grep", stdin.to_vec(), "/");
+		host.set_test_var("LC_ALL", locale);
+		let code = run_parsed(args, &mut host).await;
+		host.sync_output().await.expect("output is delivered");
+		(code, capture.stdout(), capture.err())
+	}
+
+	/// In the C locale each byte is a character, so on a line that is not
+	/// UTF-8 `.`, a bracket expression, `-w`'s word edges and `-P` read the
+	/// bytes 0xE9 and 0xC3 one character each, a quantifier after a character
+	/// outside ASCII repeats its last byte, also stacked on another (`é*\+`),
+	/// and a collating symbol or an equivalence class of such a character
+	/// (`[[=é=]]`) is several collating elements, which GNU grep refuses. A
+	/// pattern byte that is not UTF-8 reaches grep as U+FFFD (the shell's and
+	/// `-f`'s lossy reading), and stays one character there. Failure mode:
+	/// such a line was read as UTF-8, where neither byte is a character, so
+	/// `f.o` skipped `f\xe9o`, `-w caf` found `caf` inside a word, `-P` matched
+	/// nothing there, and `[[=é=]]` was searched as `é`. Each expectation is
+	/// GNU grep 3.11's under `LC_ALL=C`, for a pattern byte with the byte
+	/// itself.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_c_locale_reads_a_line_that_is_not_utf8_a_byte_to_a_character() {
+		let input = b"caf\xe9 foo\nx\xc3(y foo\nplain foo bar\ncafe\nf\xe9o\n";
+		for (args, expected) in [
+			(&["-o", "f.o"][..], &b"foo\nfoo\nfoo\nf\xe9o\n"[..]),
+			(&["caf."], b"caf\xe9 foo\ncafe\n"),
+			(&["-n", "x.("], b"2:x\xc3(y foo\n"),
+			(&["-i", "X.(Y"], b"x\xc3(y foo\n"),
+			(&["-iE", "^[A-z][é]"], b"x\xc3(y foo\n"),
+			(&["-v", "[^a-z ]"], b"plain foo bar\ncafe\n"),
+			(&["-c", r"^.\{8\}$"], b"2\n"),
+			(&["-oE", "caf|x."], b"caf\nx\xc3\ncaf\n"),
+			(&["-w", "caf"], b"caf\xe9 foo\n"),
+			(&["-ow", "f.o"], b"foo\nfoo\nfoo\nf\xe9o\n"),
+			(&["-P", "caf."], b"caf\xe9 foo\ncafe\n"),
+			(&["-cP", r"x.\("], b"1\n"),
+		] {
+			let (code, out, err) = run_in_locale(args, input, "C").await;
+			assert_eq!((code, out), (0, expected.to_vec()), "grep {args:?}: {err}");
+		}
+		let input = b"e\n\xc3\n\xc3\xa9\n";
+		for args in [
+			&["-c", "[[=\u{e9}=]]"][..],
+			&["-c", "[[.\u{e9}.]]"],
+			&["-cE", "[[=\u{e9}=]]"],
+			&["-cE", "[[.\u{e9}.]]"],
+		] {
+			let refused = (2, Vec::new(), "grep: Invalid collation character\n".to_owned());
+			assert_eq!(run_in_locale(args, input, "C").await, refused, "grep {args:?}");
+		}
+		assert_eq!(run_in_locale(&["-c", "[[=e=]]"], input, "C").await, (0, b"1\n".to_vec(), String::new()));
+		// `$'ab\377*c'` and `$'[\351]'`, as the shell and `-f` hand them over.
+		let dir = tempfile::tempdir().unwrap();
+		let file = |name: &str, bytes: &[u8]| {
+			let path = dir.path().join(name);
+			std::fs::write(&path, bytes).unwrap();
+			path.to_str().unwrap().to_owned()
+		};
+		let (optional, bracket) = (file("optional", b"ab\xff?c\n"), file("bracket", b"[\xe9]\n"));
+		for (args, stdin, expected) in [
+			(&["-c", "ab\u{fffd}*c"][..], &b"abc\n"[..], (0, &b"1\n"[..])),
+			(&["-cE", "ab\u{fffd}?c"], b"abc\n", (0, b"1\n")),
+			(&["-cP", "ab\u{fffd}?c"], b"abc\n", (0, b"1\n")),
+			(&["-cEf", optional.as_str()], b"abc\n", (0, b"1\n")),
+			(&["-c", "[\u{fffd}]"], b"a\xbd\n", (1, b"0\n")),
+			(&["-cf", bracket.as_str()], b"a\xbd\n", (1, b"0\n")),
+			(&["-c", "[a-\u{fffd}]"], b"\xee\n", (1, b"0\n")),
+		] {
+			let (code, out, err) = run_in_locale(args, stdin, "C").await;
+			assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
+		}
+		for (args, stdin, expected) in [
+			(&["-c", "x\u{e9}*\\+y"][..], &b"x\xc3\xc3y\n"[..], (1, &b"0\n"[..])),
+			(&["-cE", "x\u{e9}*+y"], b"x\xc3\xc3y\n", (1, b"0\n")),
+			(&["-cx", "\u{e9}*\\+"], b"\xc3\xc3\n", (1, b"0\n")),
+			(&["-o", "\u{e9}*\\+"], b"\xc3\xc3\n", (0, b"\xc3\n\xc3\n")),
+		] {
+			let (code, out, err) = run_in_locale(args, stdin, "C").await;
+			assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
 		}
 	}
 }
