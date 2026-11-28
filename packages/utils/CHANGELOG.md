@@ -2,16 +2,20 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `getBunStubDir()`, the cache directory holding the `bun` stub a compiled omp appends to its JS eval kernel's PATH ([#19241](https://github.com/can1357/oh-my-pi/pull/19241) by [@mccraigmccraig](https://github.com/mccraigmccraig))
 ### Breaking Changes
 
-- Removed the unused `getToolsDir()` export. Custom tool discovery is unchanged.
+- Removed the unused `getToolsDir()` export; custom tool discovery is unchanged.
+- Updated `@oh-my-pi/pi-utils/chalk` color detection to occur on first use. Replace the removed `supportsColor` and `supportsColorStderr` exports with `detectColorLevel(process.env, Boolean(stream.isTTY))`.
+
+### Added
+
+- Added `getBunStubDir()` to expose the cache directory used by the `bun` executable stub in compiled applications.
+
 ### Fixed
 
-- Fixed 429 retry hints ignoring `rests until <ISO-8601>` quota reset timestamps ([#20647](https://github.com/can1357/oh-my-pi/issues/20647)).
-- Fixed `parseImageMetadata` omitting the dimensions of lossless WebP (VP8L) headers shorter than 30 bytes ([#20521](https://github.com/can1357/oh-my-pi/pull/20521) by [@shgew](https://github.com/shgew))
+- Fixed 429 retry guidance to honor quota reset timestamps in `rests until <ISO-8601>` responses.
+- Fixed `parseImageMetadata` so it reports dimensions for short lossless WebP (VP8L) images.
+- Fixed TLS trust configuration when using `NODE_EXTRA_CA_CERTS` with `NODE_USE_SYSTEM_CA=1`, including remote MCP HTTP/SSE requests; extra certificates now extend the system trust store ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
 
 ## [19.2.1] - 2026-11-25
 
