@@ -646,7 +646,7 @@ describe("pickElectronTarget", () => {
 		const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
 		const existing = await spawnDisposableExecutable([`--remote-debugging-port=${cdp.port}`, "--disable-gpu"]);
 		try {
-			const kind = resolveBrowserKind(
+			const kind = await resolveBrowserKind(
 				{ action: "open", app: existing.path, argv: ["--disable-gpu"] },
 				makeSession(),
 			);
