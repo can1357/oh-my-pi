@@ -48,7 +48,7 @@ import type {
 	ToolResultMessage,
 	Usage,
 } from "../types";
-import { getPremiumServiceTierRequests, parseServiceTier } from "../types";
+import { getPremiumServiceTierRequests, parseServiceTier, serviceTierOffersByAccount } from "../types";
 import {
 	clampOpenAIResponsesImageDetailForReplay,
 	createOpenAIResponsesHistoryPayload,
@@ -72,6 +72,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
+import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
@@ -158,6 +159,7 @@ import {
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
 	parseAssistantMessagePhase,
+	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
@@ -1210,6 +1212,20 @@ function applyCodexServiceTierPricing(
 	return resolvedTier;
 }
 
+/**
+ * Drop a tier the request's own account does not offer. The body was built
+ * against {@link Model.serviceTiers}, the union across accounts, and the
+ * backend refuses a plan-gated tier (Ultrafast) from an account without it.
+ */
+function dropUnofferedServiceTier(
+	body: Pick<RequestBody, "service_tier">,
+	model: Model<"openai-codex-responses">,
+	accountId: string | undefined,
+): void {
+	if (!body.service_tier || !accountId) return;
+	if (serviceTierOffersByAccount(model, body.service_tier)?.[accountId] === false) delete body.service_tier;
+}
+
 function resetOutputState(output: AssistantMessage): void {
 	output.content.length = 0;
 	output.usage = {
@@ -1273,6 +1289,7 @@ function createCodexRequestContext(
 
 	const accountId = getCodexAccountId(apiKey);
 	applyCodexAccessPrograms(transformedBody, model, accountId, options?.codexAccessPrograms);
+	dropUnofferedServiceTier(transformedBody, model, accountId);
 	const baseUrl = model.baseUrl || CODEX_BASE_URL;
 	const url = resolveCodexResponsesUrl(baseUrl);
 
@@ -1725,7 +1742,7 @@ async function openCodexWebSocketTransport(
 		toWebSocketUrl(requestContext.url),
 		websocketHeaders,
 		model.provider,
-		requestSetup.requestSignal,
+		{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -1755,6 +1772,8 @@ async function openCodexWebSocketTransport(
 				liveSteers.flatMap(steer => steer.items),
 			);
 			if (plan.kind === "attach") {
+				const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
+				if (notification) await notification;
 				recordCodexTurnRequestDiagnostics(websocketState, chainedBody, "websocket", canAppendBeforeRequest);
 				requestContext.rawRequestDump.body = chainedBody;
 				return {
@@ -1790,7 +1809,7 @@ async function openCodexWebSocketTransport(
 					toWebSocketUrl(requestContext.url),
 					websocketHeaders,
 					model.provider,
-					requestSetup.requestSignal,
+					{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -1852,6 +1871,8 @@ async function openCodexWebSocketTransport(
 				retry,
 				retryBudget: CODEX_WEBSOCKET_RETRY_BUDGET,
 			});
+		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
+		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
 			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
 			timeouts,
@@ -1929,6 +1950,9 @@ async function openCodexSseTransport(
 				options?.codexSseMaxAttempts,
 				event => options?.onSseEvent?.(event, model),
 				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+				options?.onResponse
+					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
+					: undefined,
 			),
 		);
 	};
@@ -2602,6 +2626,9 @@ class CodexStreamProcessor {
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
 		populateResponsesUsageFromResponse(output, usage);
+		if (response && "input_transformations" in response) {
+			recordResponsesInputTransformations(output, response.input_transformations);
+		}
 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
 		if (responseId) {
 			output.responseId = responseId;
@@ -3311,7 +3338,10 @@ export async function prewarmOpenAICodexResponses(
 		| "providerSessionState"
 		| "responsesLite"
 		| "serviceTier"
-	>,
+	> & {
+		/** Retain upgrade headers for the first turn's response observer. */
+		captureResponseHeaders?: boolean;
+	},
 ): Promise<void> {
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
@@ -3339,6 +3369,7 @@ export async function prewarmOpenAICodexResponses(
 		model: model.requestModelId ?? model.id,
 	};
 	applyOpenAIServiceTier(routedRequest, options?.serviceTier, model);
+	dropUnofferedServiceTier(routedRequest, model, accountId);
 	const headers = logger.time(
 		"prewarmCodex:createHeaders",
 		createCodexHeaders,
@@ -3382,7 +3413,7 @@ export async function prewarmOpenAICodexResponses(
 			toWebSocketUrl(url),
 			headers,
 			model.provider,
-			options?.signal,
+			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -3763,6 +3794,7 @@ interface CodexSteerWaiter {
 }
 
 interface CodexWebSocketConnectionOptions {
+	captureResponseHeaders?: boolean;
 	onHandshakeHeaders?: (headers: Headers) => void;
 	proxy?: string;
 }
@@ -3772,6 +3804,7 @@ class CodexWebSocketConnection {
 	#channel: ResponsesWebSocketConnection;
 	#headers: Record<string, string>;
 	#pendingRequests = 0;
+	#handshakeObserved = false;
 	#steerWaiters: CodexSteerWaiter[] = [];
 	#acceptedSteers = new Set<string>();
 	#failedSteers = new Set<string>();
@@ -3790,6 +3823,7 @@ class CodexWebSocketConnection {
 				intervalMs: CODEX_WEBSOCKET_PING_INTERVAL_MS,
 				pongTimeoutMs: CODEX_WEBSOCKET_PONG_TIMEOUT_MS,
 			},
+			inspectUpgradeResponse: options.captureResponseHeaders,
 			onHandshakeHeaders: options.onHandshakeHeaders,
 			controlFrames: {
 				consume: frame => {
@@ -3887,6 +3921,25 @@ class CodexWebSocketConnection {
 		} catch (error) {
 			throw translateCodexWebSocketError(error);
 		}
+	}
+
+	/** Report the physical upgrade once, including for connections opened during prewarm. */
+	notifyHandshake(
+		onResponse: StreamOptions["onResponse"],
+		model: Model<"openai-codex-responses">,
+	): void | Promise<void> {
+		if (!onResponse || this.#handshakeObserved) return;
+		this.#handshakeObserved = true;
+		const headers = this.#channel.handshakeHeaders;
+		return onResponse(
+			{
+				status: 101,
+				headers: headers ? headersToRecord(headers) : {},
+				requestId: headers?.get("x-request-id"),
+				metadata: { transport: "websocket", phase: "handshake" },
+			},
+			model,
+		);
 	}
 
 	async *streamRequest(
@@ -3997,7 +4050,9 @@ class CodexWebSocketConnection {
 function translateCodexWebSocketError(error: unknown): unknown {
 	if (!(error instanceof ResponsesWebSocketTransportError)) return error;
 	if (error.reason === "busy") return new CodexWebSocketBusyError(error.message, { cause: error });
-	return new CodexWebSocketTransportError(error.message, { cause: error.cause ?? error });
+	// Inspecting the upgrade must not turn a definite rejection into repeated handshakes.
+	const message = error.reason === "upgrade" ? `websocket error: ${error.message}` : error.message;
+	return new CodexWebSocketTransportError(message, { cause: error.cause ?? error });
 }
 
 async function getOrCreateCodexWebSocketConnection(
@@ -4006,7 +4061,7 @@ async function getOrCreateCodexWebSocketConnection(
 	url: string,
 	headers: Headers,
 	provider: string,
-	signal?: AbortSignal,
+	options: { signal?: AbortSignal; captureResponseHeaders?: boolean },
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4057,9 +4112,10 @@ async function getOrCreateCodexWebSocketConnection(
 		onHandshakeHeaders: handshakeHeaders => {
 			updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
 		},
+		captureResponseHeaders: options.captureResponseHeaders,
 		proxy,
 	});
-	await state.connection.connect(signal);
+	await state.connection.connect(options.signal);
 	return state.connection;
 }
 
@@ -4080,6 +4136,7 @@ async function openCodexSseEventStream(
 	codexSseMaxAttempts: number | undefined,
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
+	onResponse?: (response: Response) => Promise<void>,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4177,6 +4234,7 @@ async function openCodexSseEventStream(
 	if (!response.body) {
 		throw new CodexProviderStreamError("No response body", false);
 	}
+	if (onResponse) await onResponse(response);
 	// Attach the observer only when a diagnostic listener exists: any observer
 	// turns on per-line raw capture in `readSseJson`.
 	return readSseJson<Record<string, unknown>>(

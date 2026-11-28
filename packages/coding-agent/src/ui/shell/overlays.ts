@@ -5,15 +5,23 @@
  * closing it gives focus back to whatever held it before, if that node is
  * still mounted, else to the shell's default focus (the composer).
  */
-import type { Accessor, JSXNode, UiNode } from "@oh-my-pi/pi-tui";
+import { type Accessor, createRoot, type JSXNode, structuralEffect, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
 /** Options of {@link Overlays.open}. */
 export interface OverlayOptions {
-	/** Take keyboard focus: the overlay itself (default), a node inside it, or none (toasts). */
+	/**
+	 * Take keyboard focus: the overlay (default), a node inside it, or none (toasts).
+	 * A selector follows replacements of its focused target without taking focus from another view.
+	 */
 	readonly focus?: boolean | ((root: UiNode) => UiNode);
-	/** Mouse reporting while this screen is on top; omitted overlays inherit the underlying setting. */
+	/**
+	 * Mouse reporting while this screen is on top; omitted overlays inherit the underlying setting.
+	 * Read-only text screens that take no pointer input pass `off`: the terminal then selects
+	 * their text itself (fullscreen mode's drag tracking would swallow the drag) and its
+	 * alternate-scroll wheel arrives as arrow keys.
+	 */
 	readonly mouse?: MouseTracking;
 	/** Runs once when the overlay closes, however it closes. */
 	readonly onClose?: () => void;
@@ -64,6 +72,7 @@ export class Overlays {
 		const view = mountNode(factory, "An overlay");
 		const previous = this.#focus.focused();
 		let closed = false;
+		let stopFocus: (() => void) | undefined;
 		const handle: OverlayHandle = {
 			node: view.node,
 			get closed() {
@@ -74,6 +83,7 @@ export class Overlays {
 				closed = true;
 				const holder = this.#focus.focused();
 				const held = holder !== null && (holder === view.node || within(holder, view.node));
+				stopFocus?.();
 				this.#list.remove(entry);
 				if (held) this.#focus.focus(previous && !previous.disposed ? previous : this.#focus.fallback());
 				options?.onClose?.();
@@ -82,7 +92,19 @@ export class Overlays {
 		const entry: OverlayEntry = { ...view, handle, mouse: options?.mouse };
 		this.#list.push(entry);
 		const focus = options?.focus ?? true;
-		if (focus) this.#focus.focus(focus === true ? view.node : focus(view.node));
+		if (focus === true) this.#focus.focus(view.node);
+		else if (focus) {
+			stopFocus = createRoot(dispose => {
+				let target: UiNode | undefined;
+				structuralEffect(() => {
+					const next = focus(view.node);
+					const holder = untrack(this.#focus.focused);
+					if (!target || (target.disposed && holder === target)) this.#focus.focus(next);
+					target = next;
+				});
+				return dispose;
+			});
+		}
 		return handle;
 	}
 

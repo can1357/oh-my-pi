@@ -12,8 +12,9 @@
  *   (a deferred delete, a moved node) gets a `~n` suffix. A record keeps its
  *   id while its node lives, wherever it moves.
  * - Children match by node identity first; a node replacing a retired one
- *   at the same key/index with the same kind takes over its record (`set`
- *   of what differs). Matched children that left the longest stable run are
+ *   at the key/index it was last placed at with the same kind takes over its
+ *   record (`set` of what differs), whatever id the record was born with.
+ *   Matched children that left the longest stable run are
  *   `move`d before their next sibling; new ones are `add`ed whole.
  * - `set` carries changed props only (`null` removes one). A primary-text
  *   kind's `text` travels as `text append` when it extends, else `replace`.
@@ -43,6 +44,7 @@ import {
 	type TspOp,
 	type TspOverlayAnchor,
 	type TspOverlayProps,
+	type TspPickerProps,
 } from "@oh-my-pi/pi-wire";
 import type { UiEvent } from "../events";
 import type { CanvasProps, UiNode } from "../node";
@@ -54,7 +56,8 @@ import { normalizeIconProps } from "./icons";
 import { estimateRows } from "./measure";
 
 type Props = Readonly<Record<string, unknown>>;
-type AnchorRef = Exclude<TspOverlayAnchor, string>;
+/** An anchor naming a node by keypath: an overlay's, or a picker's caret anchor with its `query` range. */
+type AnchorRef = Exclude<TspOverlayAnchor | NonNullable<TspPickerProps["anchor"]>, string>;
 
 const TEXT_KINDS: ReadonlySet<string> = new Set(TSP_TEXT_KINDS);
 const HOISTED_KINDS: Readonly<Record<string, true>> = { overlay: true, picker: true };
@@ -93,6 +96,11 @@ interface Placement {
 
 interface Rec {
 	readonly id: string;
+	/**
+	 * Where it was last placed: its structural parent's id, `/`, then its key or index (`^` before
+	 * it when hoisted). Its `id` keeps where it was first placed; a node replacing it here takes it over.
+	 */
+	slot: string;
 	/** Null for the three region records. */
 	node: UiNode | null;
 	readonly kind: TspKind;
@@ -348,18 +356,26 @@ export class Reconciler {
 		this.#focusDirty = true;
 	}
 
-	/** Tern's retention budget drops settled children of `main`, including their subtrees. */
-	forget(ids: readonly string[]): void {
+	/** Forget settled `main` subtrees evicted by Tern; record lost ids and next siblings if ops are queued. */
+	forget(ids: readonly string[], gone?: Map<string, string | null>): void {
 		let lost = false;
 		for (const id of ids) {
 			const rec = this.#byId.get(id);
 			if (!rec?.node || rec.parent !== this.#main || !rec.settled) continue;
 			lost = true;
 			(this.#evicted ??= new WeakSet()).add(rec.node);
-			this.#release(rec);
+			this.#release(rec, gone);
 			this.#ids.delete(id);
 		}
 		if (!lost) return;
+		if (gone) {
+			let next: string | null = null;
+			for (let i = this.#main.kids.length - 1; i >= 0; i--) {
+				const kid = this.#main.kids[i]!;
+				if (kid.released) gone.set(kid.id, next);
+				else next = kid.id;
+			}
+		}
 		// It is already absent: do not delete it or use it as a `before` sibling.
 		this.#main.kids = this.#main.kids.filter(kid => !kid.released);
 		this.#markDirty(this.#main);
@@ -433,6 +449,7 @@ export class Reconciler {
 	#region(id: RegionId): Rec {
 		return {
 			id,
+			slot: id,
 			node: null,
 			kind: "col",
 			owner: null,
@@ -649,7 +666,7 @@ export class Reconciler {
 			raw = rest;
 		}
 		if (rec.canvas) {
-			const { paint: _paint, ...common } = raw as Readonly<CanvasProps>;
+			const { paint: _paint, onMouse: _onMouse, ...common } = raw as Readonly<CanvasProps>;
 			return { ...common, cols: this.#env.cols(), lines: rec.canvas() };
 		}
 		if (rec.kind === "md" && "prepared" in raw) {
@@ -662,14 +679,14 @@ export class Reconciler {
 			// A terminal lays out every row it gets: hold the table row being written, close an open link/math span.
 			return { ...raw, text: speculativeStreamingSource(holdPartialTableRow(raw.text)) };
 		}
-		if (rec.kind === "overlay") {
+		if (rec.kind === "overlay" || rec.kind === "picker") {
 			const ref = (raw as TspOverlayProps).anchor;
 			if (ref && typeof ref === "object") {
 				this.#anchors.set(rec, ref);
 				return this.#anchorProps(rec, raw, ref);
 			}
 			this.#anchors.delete(rec);
-			if (this.#filling.has(node) && raw.size !== "full") return { ...raw, size: "full" };
+			if (rec.kind === "overlay" && this.#filling.has(node) && raw.size !== "full") return { ...raw, size: "full" };
 		}
 		if (rec.kind === "list" && typeof raw.selected === "string") {
 			const selected = raw.selected;
@@ -708,8 +725,16 @@ export class Reconciler {
 			return rest;
 		}
 		if ("caret" in ref) {
-			if (typeof prev === "object" && "caret" in prev && prev.caret === id) return props;
-			return { ...props, anchor: { caret: id } };
+			// Only the keypath resolves: a picker's `query` range goes out as given.
+			const query = "query" in ref ? ref.query : undefined;
+			if (
+				typeof prev === "object" &&
+				"caret" in prev &&
+				prev.caret === id &&
+				("query" in prev ? prev.query : undefined) === query
+			)
+				return props;
+			return { ...props, anchor: query ? { caret: id, query } : { caret: id } };
 		}
 		if (typeof prev === "object" && "node" in prev && prev.node === id && prev.side === ref.side) return props;
 		return { ...props, anchor: { node: id, side: ref.side } };
@@ -738,7 +763,7 @@ export class Reconciler {
 		let vacant: Map<string, Rec> | undefined;
 		for (const kid of old) {
 			if (kid.node?.disposed && kid.parent === rec && !slots.includes(kid))
-				(vacant ??= new Map()).set(`${kid.kind}\0${kid.id}`, kid);
+				(vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
 		}
 		for (let i = 0; i < placements.length; i++) {
 			const placement = placements[i]!;
@@ -747,9 +772,9 @@ export class Reconciler {
 				continue;
 			}
 			let kid = slots[i];
+			const slot = this.#childId(placement, false);
 			if (!kid && vacant) {
-				const id = this.#childId(placement, false);
-				const key = `${this.#kindOf(placement.node)}\0${id}`;
+				const key = `${this.#kindOf(placement.node)}\0${slot}`;
 				const candidate = vacant.get(key);
 				if (candidate) {
 					vacant.delete(key);
@@ -765,6 +790,7 @@ export class Reconciler {
 				fresh.add(kid);
 			}
 			kid.placed = this.#frame;
+			kid.slot = slot;
 			next.push(kid);
 			structural.push(kid);
 		}
@@ -832,6 +858,7 @@ export class Reconciler {
 
 	#create(placement: Placement, parent: Rec): Rec {
 		const node = placement.node;
+		const slot = this.#childId(placement, false);
 		const id = this.#childId(placement, true);
 		// A node still described elsewhere (moved into a new subtree) gets a fresh record; the old one is deleted.
 		const previous = this.#byNode.get(node);
@@ -841,6 +868,7 @@ export class Reconciler {
 		}
 		const rec: Rec = {
 			id,
+			slot,
 			node,
 			kind: this.#kindOf(node),
 			owner: placement.owner,
@@ -879,7 +907,8 @@ export class Reconciler {
 		rec.node = node;
 		rec.rawProps = undefined;
 		rec.rawChildren = null;
-		rec.revealN = undefined;
+		// The replacement reveals when its request differs from the one this record last had: a
+		// node rebuilt with the same request (every re-render of it) leaves the scroll alone.
 		rec.scrollN = undefined;
 		this.#byNode.set(node, rec);
 		this.#watch(rec);
@@ -992,9 +1021,10 @@ export class Reconciler {
 	}
 
 	/** Forget a deleted record and its subtree (children moved elsewhere stay). */
-	#release(rec: Rec): void {
+	#release(rec: Rec, gone?: Map<string, string | null>): void {
 		if (rec.released) return;
 		rec.released = true;
+		gone?.set(rec.id, null);
 		this.#anchors.delete(rec);
 		rec.stop?.();
 		rec.stop = null;
@@ -1003,7 +1033,7 @@ export class Reconciler {
 		if (rec.node && this.#byNode.get(rec.node) === rec) this.#byNode.delete(rec.node);
 		for (const kid of rec.kids) {
 			if (kid.parent !== rec) continue;
-			this.#release(kid);
+			this.#release(kid, gone);
 			this.#ids.delete(kid.id);
 		}
 	}
