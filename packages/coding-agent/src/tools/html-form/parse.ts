@@ -185,6 +185,11 @@ function svgTitle(svg: Element): string {
 	return (title?.textContent ?? "").replace(/\s+/g, " ").trim();
 }
 
+/** A placeholder paints as one hint row: its line breaks collapse to single spaces. */
+function placeholderAttr(control: Element): string {
+	return (control.getAttribute("placeholder") ?? "").replace(/[^\S\n]*\r?\n\s*/g, " ");
+}
+
 function numberAttr(element: Element, name: string): number | undefined {
 	const raw = element.getAttribute(name);
 	if (raw === null || raw.trim() === "") return undefined;
@@ -345,10 +350,10 @@ class FormBuilder {
 	}
 
 	#label(label: Element, style: FormSpanStyle | undefined): void {
-		const target = label.getAttribute("for");
-		if (target && this.#labelFor.get(target) === label) return;
 		const controls = label.querySelectorAll(CONTROL_SELECTOR);
 		if (controls.length === 0) {
+			const target = label.getAttribute("for");
+			if (target && this.#labelFor.get(target) === label) return;
 			this.#children(label, style);
 			return;
 		}
@@ -486,7 +491,7 @@ class FormBuilder {
 				multiline: true,
 				label: label.length > 0 ? label : this.#nameLabel(name),
 				value: (control.textContent ?? "").replace(/^\r?\n/, ""),
-				placeholder: control.getAttribute("placeholder") ?? "",
+				placeholder: placeholderAttr(control),
 				required,
 				minLength: numberAttr(control, "minlength"),
 				maxLength: numberAttr(control, "maxlength"),
@@ -538,7 +543,7 @@ class FormBuilder {
 			multiline: false,
 			label: label.length > 0 ? label : this.#nameLabel(name),
 			value: value ?? "",
-			placeholder: control.getAttribute("placeholder") ?? "",
+			placeholder: placeholderAttr(control),
 			required,
 			min: numberAttr(control, "min"),
 			max: numberAttr(control, "max"),

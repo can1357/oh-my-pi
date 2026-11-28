@@ -25,6 +25,7 @@ import {
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS,
 	OPENROUTER_BASE_URL,
+	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import {
@@ -1056,8 +1057,8 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
 type AdvertisedReasoning =
 	/** The row states it does not reason. */
 	| { kind: "none" }
-	/** The row confirms reasoning without advertising a controllable ladder. */
-	| { kind: "native" }
+	/** The row confirms reasoning without advertising a controllable ladder, and may state whether thinking can be off. */
+	| { kind: "native"; requiresEffort?: boolean }
 	/** The row advertises an effort ladder, whether it accepts `none`, its aliases, and whether thinking can be off. */
 	| {
 			kind: "ladder";
@@ -1074,8 +1075,11 @@ type AdvertisedReasoning =
  * (`supported_reasoning_levels: [{ effort }]`, `default_reasoning_level`);
  * other gateways may advertise the same fields top-level, along with
  * `reasoning_effort_map` (where an unserved request lands) and
- * `reasoning_required`. Returns undefined when the row says nothing usable
- * about reasoning.
+ * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
+ * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
+ * both shapes keeps the flat ladder and ignores the object, and each default
+ * applies only to the ladder of its own shape. Returns undefined when the row
+ * says nothing usable about reasoning.
  *
  * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
  * rather than `undefined`: the caller must be able to tell "this endpoint says
@@ -1085,6 +1089,7 @@ type AdvertisedReasoning =
  */
 function extractAdvertisedReasoning(item: {
 	metadata?: unknown;
+	pricing?: unknown;
 	supported_reasoning_levels?: unknown;
 	default_reasoning_level?: unknown;
 	reasoning?: unknown;
@@ -1095,16 +1100,29 @@ function extractAdvertisedReasoning(item: {
 	// codex-lb nests every reasoning field under `metadata`; read the denial from
 	// the same place the ladder below comes from, or a nested `reasoning: false`
 	// would keep the reference dial alive.
-	if ((metadata?.reasoning ?? item.reasoning) === false) return { kind: "none" };
-	const raw = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoning = metadata?.reasoning ?? item.reasoning;
+	if (reasoning === false) return { kind: "none" };
+	const flatLevels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
+	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
+	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
+	// `false` must not veto an identity lock.
+	const requiresEffort =
+		metadata?.reasoning_required ??
+		item.reasoning_required ??
+		(reasoningObject?.mandatory === true ? true : undefined);
 	const efforts = extractReasoningLevels(raw);
 	if (efforts === undefined) {
-		return (metadata?.reasoning ?? item.reasoning) === true ? { kind: "native" } : undefined;
+		if (reasoning === true) return { kind: "native" };
+		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
+			? { kind: "native", requiresEffort }
+			: undefined;
 	}
-	const rawDefault = metadata?.default_reasoning_level ?? item.default_reasoning_level;
+	const rawDefault = reasoningObject
+		? reasoningObject.default_effort
+		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
 	const defaultLevel = advertisedReasoningEffort(rawDefault);
 	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
-	const requiresEffort = metadata?.reasoning_required ?? item.reasoning_required;
 	return {
 		kind: "ladder",
 		efforts,
@@ -1167,7 +1185,13 @@ function withAdvertisedEfforts(
 ): ModelSpec<Api> {
 	if (advertised === undefined) return spec;
 	if (advertised.kind === "none") return withoutReasoning(spec, isAnthropic);
-	if (advertised.kind === "native") return { ...spec, reasoning: true };
+	if (advertised.kind === "native") {
+		if (advertised.requiresEffort === undefined) return { ...spec, reasoning: true };
+		// Like `mapOpenRouterThinking`: keep the inherited or identity-derived ladder
+		// under the row's own lock; an explicit `false` overrides an identity lock.
+		const ladder = spec.thinking ?? resolveModelPolicy({ ...spec, reasoning: true }).thinking;
+		return { ...spec, reasoning: true, thinking: ladder && { ...ladder, requiresEffort: advertised.requiresEffort } };
+	}
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
 	// setting, so pinning it to the ladder's first tier would start every gateway
@@ -1237,11 +1261,18 @@ function withoutReasoning(spec: ModelSpec<Api>, isAnthropic: boolean): ModelSpec
 }
 
 /**
- * One `/v1/models` row's own list price, in the catalog's per-million-token
- * units (`min_prompt_price` / `min_completion_price`). A row that reports no
- * positive price stays at zero, the local-unknown value.
+ * One `/v1/models` row's own advertised price. An OpenRouter-style `pricing`
+ * object is read as `perTokenPricingCost` does; otherwise the flat
+ * `min_prompt_price` / `min_completion_price` fields count, in the catalog's
+ * per-million-token units. A row that reports neither stays at zero, the
+ * local-unknown value.
  */
-function extractOpenAIModelsListCost(item: { min_prompt_price?: unknown; min_completion_price?: unknown }) {
+function extractOpenAIModelsListCost(item: {
+	pricing?: unknown;
+	min_prompt_price?: unknown;
+	min_completion_price?: unknown;
+}) {
+	if (isRecord(item.pricing)) return perTokenPricingCost(item.pricing);
 	return {
 		input: toPositiveNumberOrUndefined(item.min_prompt_price) ?? 0,
 		output: toPositiveNumberOrUndefined(item.min_completion_price) ?? 0,
@@ -1311,6 +1342,7 @@ export async function discoverOpenAIModelsList(
 						architecture?: unknown;
 						mode?: unknown;
 						metadata?: unknown;
+						pricing?: unknown;
 						supported_reasoning_levels?: unknown;
 						default_reasoning_level?: unknown;
 						reasoning?: unknown;
@@ -1387,7 +1419,10 @@ export async function discoverOpenAIModelsList(
 				reasoning: false,
 				input,
 				supportsTools: false,
-				cost: extractOpenAIModelsListCost(item),
+				cost:
+					task.kind === "embedding"
+						? extractOpenAIModelsListCost(item)
+						: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				// Embeddings, judges, speech and transcription cap their input by
 				// context; image jobs carry no token window. None produces output tokens.
 				contextWindow: task.kind === "image" ? null : reportedContextWindow,
@@ -1423,6 +1458,9 @@ export async function discoverOpenAIModelsList(
 			thinking: inheritReferenceThinking(undefined, reference, providerConfig.provider),
 			input,
 			...(providerConfig.discovery.type === "lm-studio" ? { imageInputDecoder: "stb" as const } : {}),
+			// Proxy/gateway pricing is provider-specific and rarely matches
+			// upstream bundled catalogs, so never inherit the reference cost;
+			// only the row's own advertised rates count.
 			cost: extractOpenAIModelsListCost(item),
 			contextWindow,
 			// Cap a provider-advertised output limit or the reference's output limit at
