@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the bash tool's built-in `grep` matching only ASCII letters with `[[:alpha:]]`, `[[:alnum:]]`, `[[:upper:]]` and `[[:lower:]]` in a UTF-8 locale, where GNU grep matches every letter
+- Fixed the bash tool's built-in `grep` matching only ASCII letters with `[[:alpha:]]`, `[[:alnum:]]`, `[[:upper:]]` and `[[:lower:]]` in a UTF-8 locale, where GNU grep matches every letter ([#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
