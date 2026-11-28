@@ -59,7 +59,7 @@ export interface Args {
 	serviceTier?: ServiceTierOpenAISettingValue;
 	hideThinking?: boolean;
 	advisor?: boolean;
-	/** Print mode: wake the session with background-job results before exiting (`async.printWake`). */
+	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */
 	waitAsync?: boolean;
 	externalThinking?: boolean;
 	continue?: boolean;
