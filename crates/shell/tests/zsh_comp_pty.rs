@@ -66,7 +66,7 @@ enum Record {
 }
 
 fn snapshot_path(name: &str) -> PathBuf {
-	PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/zsh_comp_pty/{name}.txt"))
+	PathBuf::from(format!("tests/fixtures/zsh_comp_pty/{name}.txt"))
 }
 
 /// Type `keys` and wait for the output to settle.
