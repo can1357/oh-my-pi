@@ -284,6 +284,17 @@ export async function resolveSearchRepoScope(
 	return tryResolveCurrentRepo(cwd, signal);
 }
 
+function hasUnquotedPositiveRepoQualifier(query: string, slug: string): boolean {
+	const unquoted = query.replaceAll(/"(?:\\.|[^"\\])*"/g, " ");
+	const target = `repo:${slug.toLowerCase()}`;
+	for (const token of unquoted.split(/\s+/)) {
+		if (token.toLowerCase() === target) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Split a resolved scope into the `repo:` qualifier and the host to search.
  * GitHub's search qualifiers take a bare `owner/repo`, so an enterprise host
@@ -292,7 +303,7 @@ export async function resolveSearchRepoScope(
 function searchScope(repo: string | undefined, query?: string): { qualifier?: string; host?: string } {
 	if (!repo) return {};
 	const ref = parseRepoRef(repo);
-	if (query && REPO_SCOPE_QUALIFIER_PATTERN.test(query)) {
+	if (query && hasUnquotedPositiveRepoQualifier(query, ref.slug)) {
 		return { host: ref.host };
 	}
 	return { qualifier: `repo:${ref.slug}`, host: ref.host };
