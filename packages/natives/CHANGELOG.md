@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the `sed` builtin leaving different bytes than GNU sed 4.9 in a file that two of its `w` names write (`2w ./d/o` and `w d/o` on lines 1 to 3 now leave `2\n2\n3\n`); like GNU, it now also writes every `w` file when closing one of them fails or when it stops on an error
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
