@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the TSP `meter` style `wave`: bars that swing with the value, animated by the host, for a live voice or audio level.
+- Added the TSP picker `search` mode `bar`: the search is a pill beside the list with the `scopes` as round buttons after it, and a click on one sends `action {act:"scope", value}`.
+- Added `query` to the TSP picker's caret `anchor`: the `[from, to]` range of the anchor editor's text the picker's `query` is typed as, which a `bar` search shows instead of the editor.
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added the TSP `annotate` image action, including its `change` event for delivering the annotated picture.
+- Added shared collab link support for generating, formatting, parsing, and normalizing relay-based collaboration links.
+
+## [19.2.0] - 2026-11-25
+
+### Added
+
+- Added a TSP checkout event to indicate when a pane displays its checkout view.
+- Added a waiting state for agent tray cards when an agent is running but waiting on its own agents or jobs.
+- Extended the TSP toggle event to support the open state used by menus and selectable controls, including the selected item ID when available.
+
 ## [19.1.0] - 2026-11-21
 
 ### Added

@@ -370,6 +370,160 @@ class MockWebSocket {
 }
 
 describe("openai-codex streaming", () => {
+	it("notifies response observers of SSE metadata before reading the body", async () => {
+		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
+		const order: string[] = [];
+		const onResponse = vi.fn(async () => {
+			await Promise.resolve();
+			order.push("observer");
+		});
+		const body = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					order.push("body");
+					controller.enqueue(new TextEncoder().encode(createCompletedCodexSse("Hello")));
+					controller.close();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: async () =>
+				new Response(body, {
+					headers: {
+						"content-type": "text/event-stream",
+						"x-request-id": "req_sse",
+						"x-codex-primary-used-percent": "42",
+					},
+				}),
+			onResponse,
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(onResponse).toHaveBeenCalledTimes(1);
+		expect(onResponse).toHaveBeenCalledWith(
+			{
+				status: 200,
+				headers: {
+					"content-type": "text/event-stream",
+					"x-request-id": "req_sse",
+					"x-codex-primary-used-percent": "42",
+				},
+				requestId: "req_sse",
+			},
+			model,
+		);
+		expect(order).toEqual(["observer", "body"]);
+	});
+
+	it.each(["new", "prewarmed"])("notifies response observers once on a reused %s WebSocket", async opening => {
+		const order: string[] = [];
+		let upgrades = 0;
+		let requests = 0;
+		const server = Bun.serve<undefined>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				if (
+					server.upgrade(request, {
+						data: undefined,
+						headers: { "x-request-id": "req_upgrade", "x-codex-primary-used-percent": "43" },
+					})
+				) {
+					upgrades += 1;
+					return;
+				}
+				return new Response("Expected a WebSocket upgrade", { status: 400 });
+			},
+			websocket: {
+				message(socket) {
+					order.push("request");
+					const sse = createStatefulCodexSse("Hello", `resp_${++requests}`);
+					for (const frame of sse.trimEnd().split("\n\n")) socket.send(frame.slice("data: ".length));
+				},
+			},
+		});
+		const model = createCodexTestModel(server.url.href);
+		const onResponse = vi.fn(async () => {
+			await Promise.resolve();
+			order.push("observer");
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const context = createCodexTestContext();
+			const options = {
+				apiKey: createCodexTestToken(),
+				sessionId: "ws-response-observer",
+				providerSessionState,
+				onResponse,
+			};
+			if (opening === "prewarmed") {
+				await prewarmOpenAICodexResponses(model, { ...options, captureResponseHeaders: true });
+			}
+			const first = await streamOpenAICodexResponses(model, context, options).result();
+			expect(first.stopReason).toBe("stop");
+			const second = await streamOpenAICodexResponses(
+				model,
+				{ ...context, messages: [...context.messages, first, { role: "user", content: "Next", timestamp: 2 }] },
+				options,
+			).result();
+			expect(second.stopReason).toBe("stop");
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(
+				expect.objectContaining({
+					status: 101,
+					headers: expect.objectContaining({
+						"x-request-id": "req_upgrade",
+						"x-codex-primary-used-percent": "43",
+					}),
+					requestId: "req_upgrade",
+					metadata: { transport: "websocket", phase: "handshake" },
+				}),
+				model,
+			);
+			expect(upgrades).toBe(1);
+			expect(order).toEqual(["observer", "request", "request"]);
+		} finally {
+			for (const state of providerSessionState.values()) state.close();
+			await server.stop(true);
+		}
+	});
+
+	it("falls back to SSE after one rejected upgrade while a response observer inspects it", async () => {
+		let upgrades = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					upgrades += 1;
+					return new Response("Forbidden", { status: 403 });
+				}
+				return new Response(createCompletedCodexSse("Hello"), {
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_sse" },
+				});
+			},
+		});
+		const onResponse = vi.fn(async () => {});
+		try {
+			const model = createCodexTestModel(server.url.href);
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				sessionId: "ws-rejected-observer",
+				providerSessionState: new Map(),
+				onResponse,
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(upgrades).toBe(1);
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ status: 200, requestId: "req_sse" }), model);
+		} finally {
+			await server.stop(true);
+		}
+	});
+
 	it.each(["arguments.done", "output_item.done", "terminal"])(
 		"refuses truncated final JSON via %s",
 		async finalizer => {
@@ -5558,6 +5712,100 @@ describe("openai-codex streaming", () => {
 		expect(JSON.stringify(sentRequests[1]?.input)).toContain("Read the file");
 		const metadata = requireRecord(sentRequests[1]?.client_metadata, "continuation client_metadata");
 		expect(metadata["x-codex-turn-state"]).toBe("sticky-turn-state");
+	});
+
+	it("captures turn-state from codex.response.metadata for websocket append continuations", async () => {
+		using tempDir = TempDir.createSync("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		const sentRequests: Array<Record<string, unknown>> = [];
+		const fetchMock = vi.fn(async () => {
+			throw new Error("SSE fallback should not be called");
+		});
+
+		class CodexMetadataWebSocket extends MockWebSocket {
+			constructor(url: string, options?: { headers?: WsHeaders }) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+
+			override send(data: string): void {
+				const parsed: unknown = JSON.parse(data);
+				const request = requireRecord(parsed, "websocket request");
+				sentRequests.push(request);
+				if (sentRequests.length === 1) {
+					// Live server shape: sticky headers ride on `codex.response.metadata`;
+					// `response.metadata` carries only moderation metadata.
+					this.sendJson({
+						type: "codex.response.metadata",
+						headers: { "x-codex-turn-state": "codex-event-turn-state", "x-models-etag": "models-etag-1" },
+					});
+					this.sendJson({ type: "response.created", response: { id: "resp_1" } });
+					this.sendJson({ type: "response.metadata", response_id: "resp_1", metadata: {} });
+					this.sendJson({
+						type: "response.output_item.added",
+						item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" },
+					});
+					this.sendJson({
+						type: "response.output_item.done",
+						item: {
+							type: "function_call",
+							id: "fc_1",
+							call_id: "call_1",
+							name: "read_file",
+							arguments: '{"path":"README.md"}',
+						},
+					});
+					this.sendJson({
+						type: "response.completed",
+						response: { id: "resp_1", status: "completed", usage: DEFAULT_USAGE },
+					});
+					return;
+				}
+				this.emitCodexResponse({
+					messageId: "msg_2",
+					responseId: "resp_2",
+					text: "Done",
+					terminalType: "response.completed",
+					includeCreated: true,
+				});
+			}
+		}
+
+		global.WebSocket = CodexMetadataWebSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel("https://chatgpt.com/backend-api");
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
+		const options = {
+			fetch: fetchMock as FetchImpl,
+			apiKey: createCodexTestToken(),
+			sessionId: "ws-codex-metadata-session",
+			providerSessionState,
+		};
+		const context = { systemPrompt: ["Initial instructions"], messages: [firstUser] };
+		const first = await streamOpenAICodexResponses(model, context, options).result();
+		const toolCall = first.content.find(
+			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
+		);
+		const toolResult = {
+			role: "toolResult" as const,
+			toolCallId: toolCall!.id,
+			toolName: toolCall!.name,
+			content: [{ type: "text" as const, text: "file contents" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+
+		await streamOpenAICodexResponses(
+			model,
+			{ ...context, messages: [firstUser, first, toolResult] },
+			options,
+		).result();
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(sentRequests).toHaveLength(2);
+		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+		const metadata = requireRecord(sentRequests[1]?.client_metadata, "continuation client_metadata");
+		expect(metadata["x-codex-turn-state"]).toBe("codex-event-turn-state");
 	});
 
 	it("retries websocket continuations with full context when previous_response_id expires", async () => {
