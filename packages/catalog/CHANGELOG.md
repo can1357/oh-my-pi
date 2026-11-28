@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed custom providers that register the OpenRouter roster failing at startup because `typesafe/jev-router` was classified as a judge model instead of chat ([#15244](https://github.com/can1357/oh-my-pi/issues/15244), [#19953](https://github.com/can1357/oh-my-pi/pull/19953) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -39,18 +43,6 @@
 
 ### Fixed
 
-- Fixed QwenCloud DeepSeek V4.1 Flash models dropping attached images; they now accept image input.
-- Fixed GitHub Copilot long-context pricing estimates when cache rates are omitted or billed at a higher multiplier.
-- Fixed Antigravity model availability, vision fallback selection, pricing, and telemetry cost reporting.
-- Fixed initial requests to Google Vertex Claude Fable 5.1 and later models failing because of an unsupported adaptive-thinking field.
-- Fixed ClinePass DeepSeek V4.1 Flash model thinking controls so `low`, `high`, and `max` are exposed and sent correctly.
-- Fixed OpenRouter `typesafe/jev-router` being misclassified as a judge model, which could prevent startup for custom providers using the OpenRouter roster.
-- Fixed custom providers that register the OpenRouter roster failing at startup because `typesafe/jev-router` was classified as a judge model instead of chat ([#15244](https://github.com/can1357/oh-my-pi/issues/15244), [#19953](https://github.com/can1357/oh-my-pi/pull/19953) by [@JamieJ5926](https://github.com/JamieJ5926))
-
-### Removed
-
-- Removed unused public compatibility, model-ID, host, and utility exports.
-- Removed Devin Fusion lead/sidekick model pairings; the model list now shows the lead models directly.
 - Fixed QwenCloud Token Plan (`alibaba-token-plan`) models `deepseek-v4.1-flash` and `deepseek-v4.1-flash-1017` dropping attached images. Both now accept image input ([#20773](https://github.com/can1357/oh-my-pi/issues/20773)).
 - Fixed understated GitHub Copilot `-1m` cost estimates: missing cache-read prices now use the base model’s rate, with the applicable 2× input multiplier for GPT long-context tiers ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20803](https://github.com/can1357/oh-my-pi/pull/20803) by [@wapenshaw](https://github.com/wapenshaw)).
 - Antigravity models are now shown as included with the Google AI plan, can be selected as the cheapest configured vision fallback, and report zero cost in OTLP telemetry.
