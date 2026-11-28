@@ -812,6 +812,9 @@ export function classify(error: unknown, api?: Api): number {
 	// down so the terminal-4xx guard in classifyText sees it on the status-less
 	// cause.
 	let governingTerminalStatus: number | undefined;
+	// The outermost status on the chain. A 429 never becomes governingTerminalStatus, so the
+	// overflow-code guard reads this for a status-less cause: finalize puts a captured 429 on the outer link.
+	let governingStatus: number | undefined;
 	while (link !== undefined && link !== null) {
 		if (typeof link === "object") {
 			if (seen.has(link)) break;
@@ -828,7 +831,7 @@ export function classify(error: unknown, api?: Api): number {
 				}
 				if (
 					CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) &&
-					!isUsageLimitStatus(status(link) ?? governingTerminalStatus)
+					!isUsageLimitStatus(status(link) ?? governingStatus)
 				) {
 					kinds |= Flag.ContextOverflow;
 				}
@@ -908,6 +911,7 @@ export function classify(error: unknown, api?: Api): number {
 		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
 		kinds |= textId & KIND_MASK;
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
+		if (governingStatus === undefined) governingStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
