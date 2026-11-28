@@ -17,7 +17,6 @@
 
 ### Changed
 
-- Standalone release builds now link `pi-natives` into the executable rather than extracting a `.node` file into the user's native cache.
 - Embedded `ls` now separates columns with spaces regardless of `--tabsize` and, when `LS_COLORS` is unset, colors entries by file type rather than filename extension.
 - Git cherry-picks, stash applies, and three-way patch applies now report conflicts when both sides edit adjacent lines, matching `git merge-file`.
 
