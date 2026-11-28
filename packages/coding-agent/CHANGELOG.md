@@ -135,6 +135,7 @@
 
 ### Fixed
 
+- Collab hosts now show when the relay has reconnected instead of leaving “reconnecting…” as the latest relay status ([#20969](https://github.com/can1357/oh-my-pi/issues/20969)).
 - `ask` forms now show controls wrapped by a `<label for>` that names them ([#20945](https://github.com/can1357/oh-my-pi/issues/20945)).
 - `/restart` and a fresh launch no longer show the new screen below the previous output for a frame before clearing it
 - Long turns in `/rewind` and `/copy` no longer jump between their top and bottom when the selector redraws ([#20964](https://github.com/can1357/oh-my-pi/issues/20964)).
