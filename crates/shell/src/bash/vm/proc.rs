@@ -1421,7 +1421,8 @@ pub enum Probe {
 	/// Whole-file read (`source`).
 	Read { path: BString },
 	/// Bounded prefix read (shebang and binary-header inspection): at most
-	/// `max` bytes from the start of `path`.
+	/// `max` bytes from the start of `path`. An fd path (`/dev/stdin`,
+	/// `/dev/fd/N`) reads whole: it cannot be read again.
 	ReadHead { path: BString, max: usize },
 	/// `cd` target validation.
 	Chdir { path: BString },

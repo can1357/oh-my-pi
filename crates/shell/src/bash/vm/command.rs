@@ -4953,7 +4953,7 @@ fn run_script_file(
 		exec_failed(k, cx, vp);
 		return None;
 	}
-	let text = if head.len() < EXEC_HEADER_PROBE_BYTES {
+	let text = if head.len() < EXEC_HEADER_PROBE_BYTES || probe::dev_fd(&path).is_some() {
 		head
 	} else {
 		match command_probe(k, cx, vp, &Probe::Read { path: path.clone() }) {

@@ -244,4 +244,11 @@ fn binary_and_shebang_inspection_bounds_header_reads_without_truncating_scripts(
 	assert_eq!(st, 0, "{err}");
 	assert_eq!(out, "full-script-ran\n");
 	assert!(read >= long_script.len() as u64, "expected full script read, got {read}");
+
+	// 6. A long script through an fd path (`/dev/fd/N`, `/dev/stdin`) cannot be
+	//    read twice: the header probe must not consume its first bytes.
+	for cmd in [&b"bash /dev/fd/3 3< /bin/long.sh"[..], b"/dev/fd/3 3< /bin/long.sh"] {
+		let (st, out, err, _) = run_case(ModeId::Bash, 193, cmd);
+		assert_eq!((st, out.as_str(), err.as_str()), (0, "full-script-ran\n", ""));
+	}
 }
