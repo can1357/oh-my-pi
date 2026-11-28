@@ -53,6 +53,7 @@
 - Fixed the `sed` builtin reading `R d/o` and `R d/./o` (or `R d//o`) through one handle: two `R` commands now share a file only when they spell its name the same way, as GNU sed 4.9 does; `d/./o` and `d//o` read `d/o` again from its start.
 - Fixed the builtin `grep -i` and `sed`'s `I` flag reading a bracket range and the dotless `ı` otherwise than GNU: `[a-Z]` is no longer refused, `[Z-a]` is, `[A-z]` no longer matches `_` in a UTF-8 locale, and there `I` and `[[:upper:]]` match `ı`
 - Fixed the bash tool's built-in `grep -L -m 0` listing no input, and `grep -m 0` refusing an invalid pattern it never uses; as in GNU grep, `-L -m 0` now lists each input after one read and runs no match, and every other `-m 0` search, `-L` under `-q` or with its output on `/dev/null` among them, exits 1 without compiling its pattern
+- Fixed the `sed` builtin's handling of a last line that lacks its newline: a `w /dev/stdout` file keeps a missing newline of its own, `0r` under `-s` or `-i` no longer writes it before its file, and `r` (also for a file it cannot read, and after an `N` on the last line of the last file, or of each file under `-s`) and `q` write it as GNU sed does. `s///e` and `e` now strip one record delimiter (the NUL under `-z`) from the command's output and keep a carriage return.
 
 ## [19.2.1] - 2026-11-25
 
