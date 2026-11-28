@@ -4,18 +4,19 @@
 
 ### Breaking Changes
 
-- Removed the unused `getToolsDir()` export; custom tool discovery is unchanged.
-- Updated `@oh-my-pi/pi-utils/chalk` color detection to occur on first use. Replace the removed `supportsColor` and `supportsColorStderr` exports with `detectColorLevel(process.env, Boolean(stream.isTTY))`.
+- Removed the `getToolsDir()` export. Custom tool discovery is unchanged.
+- `@oh-my-pi/pi-utils/chalk` now detects color support on first use rather than at import time. Replace `supportsColor` and `supportsColorStderr` with `detectColorLevel(process.env, Boolean(stream.isTTY))`, using the corresponding output stream.
 
 ### Added
 
-- Added `getBunStubDir()` to expose the cache directory used by the `bun` executable stub in compiled applications.
+- Added `getBunStubDir()` to locate the cache directory for the `bun` executable stub used by compiled applications.
 
 ### Fixed
 
-- Fixed 429 retry guidance to honor quota reset timestamps in `rests until <ISO-8601>` responses.
-- Fixed `parseImageMetadata` so it reports dimensions for short lossless WebP (VP8L) images.
-- Fixed TLS trust configuration when using `NODE_EXTRA_CA_CERTS` with `NODE_USE_SYSTEM_CA=1`, including remote MCP HTTP/SSE requests; extra certificates now extend the system trust store ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
+- Startup diagnostics now report elapsed wall time, distinguish overlapping and unfinished phases, and separate optional module read and evaluation times without counting loader gaps. `PI_TIMING=full` includes sub-millisecond phases and reports custom tool preparation, import, and factory times by file.
+- HTTP 429 retry guidance now honors the quota reset timestamp in `rests until <ISO-8601>` responses.
+- Fixed `parseImageMetadata` not reporting dimensions for lossless WebP images with short VP8L headers.
+- `NODE_EXTRA_CA_CERTS` now extends the runtime’s default trust store without dropping system certificates enabled by `NODE_USE_SYSTEM_CA=1`, including for remote MCP requests over HTTP or SSE ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
 
 ## [19.2.1] - 2026-11-25
 
