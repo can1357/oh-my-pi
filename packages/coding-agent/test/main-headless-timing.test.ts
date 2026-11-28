@@ -59,6 +59,7 @@ describe("startup timing after a headless runner starts", () => {
 			validateRetryFallbackChains: () => {},
 			getLastAssistantMessage: () => undefined,
 			disableStopTimeTodoReminders: () => {},
+			waitForRunEnd: async () => {},
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForIdle: async () => {},
 			setTextOutputCommitted: () => {},
