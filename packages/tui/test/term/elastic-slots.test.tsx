@@ -9,8 +9,10 @@
 import { describe, expect, it } from "bun:test";
 import { For, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { FramePlan, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
+import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { createSurface, isSettled, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
+import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { type MarkdownOptions, renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
@@ -30,6 +32,8 @@ const CAPABILITIES: TerminalCapabilities = {
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,
+	emoji: { vs16Wide: false, bareFits: false },
+	styledUnderlines: false,
 };
 
 type Listener = (columns: number, rows: number) => void;
@@ -311,6 +315,106 @@ describe("exactly-once in-order ledger (ECH, Lemma 4.6, Corollary 4.14)", () => 
 		expect(driver.history.length).toBeGreaterThan(0);
 		expect(driver.history.filter(row => row.length > 12)).toEqual([]);
 		backend.stop();
+	});
+
+	it("keeps content live when only its separator overflows under preserve mode", () => {
+		const driver = new FakeDriver();
+		driver.replays = false;
+		const { surface, backend } = mount(
+			driver,
+			() => [<rows lines={["Earlier"]} />, <rows lines={lines("card", 6)} />],
+			{ separator: 1 },
+		);
+		try {
+			const [earlier, card] = surface.main();
+			settle(earlier!);
+			settle(card!);
+			backend.renderNow();
+			expect(driver.history).toEqual(["Earlier", ""]);
+			expect(driver.viewport).toEqual(lines("card", 6));
+			expect(backend.contentInHistory(card!)).toBe(false);
+
+			driver.resize(20, 5);
+			backend.renderNow();
+			expect(driver.history).toEqual(["Earlier", "", ...lines("card", 6)]);
+			expect(backend.contentInHistory(card!)).toBe(true);
+		} finally {
+			backend.stop();
+			surface.dispose();
+		}
+	});
+
+	it.each([
+		["head", 5],
+		["whole card", 7],
+	] as const)("writes the latest card output when a deferred batch held its %s", (_, laterRows) => {
+		const output = signal("sample");
+		const { driver, backend, surface } = setup(() => [
+			<rows lines={() => lines(output(), 3)} />,
+			<rows lines={lines("later", laterRows)} />,
+		]);
+		try {
+			const card = surface.main()[0]!;
+			driver.ack = false;
+			settle(card);
+			backend.renderNow();
+			expect(driver.history).toEqual([]);
+			expect(backend.contentInHistory(card)).toBe(false);
+
+			output.set("final");
+			driver.ack = true;
+			backend.renderNow();
+			expect(driver.transcript).toEqual([...lines("final", 3), ...lines("later", laterRows).slice(-6)]);
+			expect(backend.contentInHistory(card)).toBe(true);
+		} finally {
+			backend.stop();
+			surface.dispose();
+		}
+	});
+
+	it("keeps a card live when the tail pressing it goes away before a deferred batch is written", () => {
+		const later = signal(true);
+		const { driver, backend, surface } = setup(() => [
+			<rows key="card" lines={lines("card", 3)} />,
+			() => (later() ? <rows key="later" lines={lines("later", 5)} /> : null),
+		]);
+		try {
+			const card = surface.main()[0]!;
+			driver.ack = false;
+			settle(card);
+			backend.renderNow();
+
+			later.set(false);
+			driver.ack = true;
+			backend.renderNow();
+			expect(driver.history).toEqual([]);
+			expect(driver.viewport).toEqual(lines("card", 3));
+			expect(backend.contentInHistory(card)).toBe(false);
+		} finally {
+			backend.stop();
+			surface.dispose();
+		}
+	});
+
+	it("does not count an empty block committed between others as content in history", () => {
+		const { backend, surface } = setup(() => [
+			<rows key="a" lines={lines("a", 4)} />,
+			<rows key="empty" lines={[]} />,
+			<rows key="b" lines={lines("b", 4)} />,
+			<rows key="c" lines={lines("c", 5)} />,
+		]);
+		try {
+			const [a, empty, b] = surface.main();
+			for (const node of [a!, empty!, b!]) settle(node);
+			backend.renderNow();
+			expect(backend.retired(empty!)).toBe(true);
+			expect(backend.contentInHistory(a!)).toBe(true);
+			expect(backend.contentInHistory(empty!)).toBe(false);
+			expect(backend.contentInHistory(b!)).toBe(true);
+		} finally {
+			backend.stop();
+			surface.dispose();
+		}
 	});
 });
 
@@ -945,4 +1049,42 @@ describe("final look", () => {
 		expect(tokens.filter(token => /^p\d$/.test(token))).toEqual(["p1", "p2", "p3", "p4", "p5", "p6"]);
 		expect(tokens.filter(token => token === "word").length).toBe(42);
 	});
+
+	// Before the shrink the viewport holds the image's draw row intact (its first row is still on
+	// screen), or already cut (that row scrolled off): either way the pushed rows are not written twice.
+	it.each([
+		{ live: "intact", rows: 8, shrunk: 5, tail: ["t0", "t1", "t2", "t3"] },
+		{ live: "cut", rows: 6, shrunk: 4, tail: ["t0", "t1", "t2"] },
+	])(
+		"preserve: skips an image draw row a height shrink pushed when the cut image retires ($live)",
+		async ({ rows, shrunk, tail }) => {
+			defineRolePainter("rows", "test.resize-cut-image", node => {
+				const props = node.props() as { lines: readonly string[] };
+				return { rows: props.lines, stable: 3 };
+			});
+			const image = anchoredRows("\x1b]1337;File=inline=1;width=2;height=3:AA==\x07", 3);
+			const driver = new VtDriver({ rows, columns: 20, resizeScrollback: "preserve" });
+			const { surface, backend } = mount(
+				driver,
+				() => <rows key="reply" role="test.resize-cut-image" lines={["h0", "h1", ...image, ...tail]} />,
+				{ dock: () => <rows key="dock" lines={["dock"]} /> },
+			);
+			const transcript = ["h0", "h1", "", "", "", ...tail, "dock"];
+			try {
+				expect(driver.vt.transcript()).toEqual(transcript);
+				// The shrink pushes the live reserved row and draw row into native scrollback.
+				driver.resize(20, shrunk);
+				backend.renderNow();
+				await driver.vt.settle();
+				backend.renderNow();
+				// Their retirement cuts the image, but must not write the pushed rows again.
+				settle(surface.main()[0]!);
+				backend.renderNow();
+				expect(driver.vt.transcript()).toEqual(transcript);
+			} finally {
+				backend.stop();
+				await driver.stop();
+			}
+		},
+	);
 });
