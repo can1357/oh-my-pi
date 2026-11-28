@@ -278,22 +278,36 @@ export class YieldQueue {
 	}
 
 	#attachEntrySettlement(built: BuiltMessage): void {
-		let settled = false;
-		Object.defineProperties(built.message, {
+		const { message } = built;
+		// The message stays in the agent's context for the session's life, and an idle flush holds
+		// `built` until the whole turn its injection started has ended. Once the message settles, the
+		// message, `built` and these hooks must no longer reach the entries: an entry's value can hold
+		// a finished job and everything that job references.
+		let pending: StoredEntry[] | undefined = built.entries;
+		const settle = (): StoredEntry[] | undefined => {
+			const entries = pending;
+			// Settled already. A saved hook called again must leave alone the hooks a later delivery of
+			// the same message object attached.
+			if (!entries) return undefined;
+			pending = undefined;
+			built.entries = [];
+			Reflect.deleteProperty(message, ASIDE_MESSAGE_COMMIT);
+			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
+			return entries;
+		};
+		Object.defineProperties(message, {
 			[ASIDE_MESSAGE_COMMIT]: {
 				configurable: true,
 				value: () => {
-					if (settled) return;
-					settled = true;
-					this.#resolveEntries(built.entries);
+					const entries = settle();
+					if (entries) this.#resolveEntries(entries);
 				},
 			},
 			[ASIDE_MESSAGE_DISCARD]: {
 				configurable: true,
 				value: (error: Error) => {
-					if (settled) return;
-					settled = true;
-					this.#rejectEntries(built.entries, error);
+					const entries = settle();
+					if (entries) this.#rejectEntries(entries, error);
 				},
 			},
 		});
