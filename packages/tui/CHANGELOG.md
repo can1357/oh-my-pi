@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected the theme docs: markdown code fences draw plain fence lines, not `boxRound.*` frames ([#20111](https://github.com/can1357/oh-my-pi/issues/20111), [#20399](https://github.com/can1357/oh-my-pi/pull/20399) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -37,13 +41,6 @@
 - Fast Vietnamese Telex typing on Windows no longer drops or duplicates characters.
 - Streaming code blocks enter terminal scrollback as their lines move offscreen, without waiting for the block to finish.
 - Reduced idle CPU usage on Windows after `/restart`.
-- Fixed inverse-video styling at wrapped line endings and prevented Windows input records from appearing as literal composer text.
-- Fixed bracketed paste handling in Windows Terminal, including CJK text and line breaks.
-- Fixed code fences with `codeIndent: 0` so they align with the code and can be copied as valid Markdown.
-- Fixed redraw flashes while streaming in inactive tmux panes.
-- Enabled Kitty Unicode placeholder image rendering by default in Rex and improved inline-image behavior inside tmux on terminals with different image-protocol support.
-- Updated Catppuccin, Rosé Pine, GitHub Dark, and Celestial themes to use their configured palette text colors for composer and message text.
-- Corrected the theme docs: markdown code fences draw plain fence lines, not `boxRound.*` frames ([#20111](https://github.com/can1357/oh-my-pi/issues/20111), [#20399](https://github.com/can1357/oh-my-pi/pull/20399) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Tern recovers more reliably when a surface is lost or a TSP response is malformed.
 - Tern keeps typing responsive while the agent streams and dismisses submitted forms immediately, even when the terminal is slow to acknowledge frames.
 - Inverse video styling no longer spills into padding or borders at the end of wrapped lines.
