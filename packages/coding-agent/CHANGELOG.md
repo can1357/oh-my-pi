@@ -4,99 +4,62 @@
 
 ### Breaking Changes
 
-- The `/fast`, `/ultrafast`, and `/computer` commands now toggle their modes without arguments and accept explicit `on` or `off`; use `/session info` to view their status. `/fast ultra` remains supported for enabling Ultrafast.
-- Snapcompact now uses one installed font for the entire transcript. If that font cannot cover the content, automatic and default manual compaction try the next configured method; inline content remains text. The `silver16-bw` frame layout is now named `cjk16-bw`.
-- Removed the `cwd` parameter from the `bash` tool and the eval `sh` helper. Commands now start in the session working directory; use `cd <path> && …` to run them elsewhere.
-- Replaced the `providers.fetch` values `native`, `trafilatura`, and `lynx` with the single `local` value.
-- The `logout` RPC command and SDK bindings no longer accept `disconnect`; logout always revokes the provider credential when the provider supports revocation.
-- omp no longer imports other agents’ user-level configuration or project configuration beyond supported MCP servers, skills, commands, and `.claude/CLAUDE.md`. The first launch offers to migrate previously inherited user configuration into `~/.omp/agent`.
-- Removed automatic discovery of GitHub Copilot, Cursor, Windsurf, VS Code, and Cline configuration files and directories.
-- Moonshot no longer treats `KIMI_API_KEY` as an alias for `MOONSHOT_API_KEY`. Use `MOONSHOT_API_KEY` for Moonshot; `KIMI_API_KEY` is used by the mainland Kimi Code provider, while global Kimi Code accounts use `KIMI_CODE_GLOBAL_API_KEY`.
+- `/fast`, `/ultrafast`, and `/computer` now toggle with no arguments and accept `on` or `off`. Check their state with `/session info`. `/fast ultra` still enables Ultrafast.
+- Snapcompact uses one installed font for the whole transcript. If it cannot cover the content, automatic compaction and manual compaction without a specified method try the next configured method; inline content stays text. The `silver16-bw` layout is now `cjk16-bw`.
+- The `bash` tool and eval `sh` helper no longer accept `cwd`. Commands start in the session directory; use `cd <path> && …` to run them elsewhere.
+- Use `providers.fetch: local` in place of `native`, `trafilatura`, or `lynx`.
+- RPC and SDK `logout` no longer accept `disconnect`. Logout revokes the credential when the provider supports revocation.
+- omp no longer imports other agents’ user configuration automatically. The first launch offers to migrate previously inherited settings to `~/.omp/agent`. Project discovery is limited to supported MCP servers, skills, commands, and `.claude/CLAUDE.md`; Gemini CLI, Copilot, Cursor, Windsurf, VS Code, and Cline configuration discovery was removed.
+- Use `MOONSHOT_API_KEY` for Moonshot. `KIMI_API_KEY` is for mainland Kimi Code; use `KIMI_CODE_GLOBAL_API_KEY` for global Kimi Code.
+- Replace `display.hideToolActivity` with `display.toolActivity`, which supports `detailed`, `concise`, and `hidden`.
 
 ### Added
 
-- Added `--prepaint=on|off|force` to control whether the composer is drawn before startup finishes.
-- Todo backends can now validate model `todo` calls through an optional `apply` hook and block a change with a reason before the list is modified.
-- Added per-model DeepSeek compatibility control through `models.yml` `compat.neutralizeDeepseekSpecialTokens`.
-- Added `--preset <name>` to start a session with a saved model preset, including its roles and default thinking level, for that run only.
-- Added optional encryption for credentials stored in `agent.db`, using the operating system credential vault where available. Configure it with `auth.encrypt` or `OMP_AUTH_ENCRYPT`, and manage the master key with `omp auth key`.
-- Added OSC 7577 Program Resume Protocol support so compatible terminals can restore open omp sessions after a crash or restart.
-- Added concise tool activity display with `display.toolActivity: concise`; `display.toolActivity` now supports `detailed`, `concise`, and `hidden`, replacing `display.hideToolActivity`.
-- Added `wait.idleTimeout` to control how long `wait` blocks on the agent’s own background jobs and services, including duration-based and unlimited modes.
-- Added `tui.showLinkUrl` to hide URLs displayed after named Markdown links when their labels are terminal hyperlinks.
-- Added status-line model options to show the provider, choose the model name or identifier, and limit the displayed label length.
-- Added xAI speech-to-text support for dictation, including `xai-oauth/grok-voice-transcribe-2.0`.
-- Added the opt-in `gitlab` tool for GitLab projects, files, issues, merge requests, discussions, searches, worktrees, and CI pipelines, plus expanded `mr://` resources for merge-request listings, cached overviews, and diff slices.
-- Added configurable speech model formats and cloud speech output through `models.yml` `voice`/`speechFormats` and the `speech.cloud` setting.
-- Added `/annotate` syntax highlighting for source files, selected code, and diffs in ANSI terminals and Tern.
-- Learned skills now record provenance, including their source tool, dates, and the sessions and projects that taught them; inspect them with `/skills learned` and remove them with `/skills forget <name>`.
-- Added the `local/parakeet-tdt-0.6b-v2` local English dictation model and 17 new Codex live voices.
-- Press Esc to hide streamed command output above the editor without interrupting the turn.
-- Added an installer uninstaller (`--uninstall` or `-Uninstall`), with `--purge` or `-Purge` to also remove `~/.omp`.
-- Added opt-in fullscreen terminal mode through `tui.screen: fullscreen`, with scrolling, search, prompt navigation, and text selection/copy support.
-- Added the `kimi-code-global` provider for Kimi Code accounts outside mainland China, with regional login, API-key authentication, quota usage, and web search support.
-- Added Copilot AI-credit reporting across session status, usage views, RPC session statistics, and related security-scan and retry usage records.
-- Added `images.questionRouting: active` to ensure image questions are answered by the active model only.
-- Added `compaction.summaryMaxTokens` to increase the output budget for regular compaction summaries.
-- Added `find.timeoutMs` to control the `find` tool’s search time limit.
-- Added `codexResets.expirySalvage` to control whether saved Codex resets are redeemed early when credits are nearing expiry.
-- Added `ctx.cancelAsyncJob(id)` for extensions to cancel background jobs belonging to the current session.
-- Added `git.childRepoDiscovery` to disable automatic adoption of a single child checkout when starting outside a repository.
-- `omp models --json` now includes model compatibility overrides under `compat`, with sensitive `extraBody` values redacted.
-- Added an “Insert as editable text” option to the large-paste menu.
-- Added the `clear_context` RPC command and `RpcClient.clearContext()` to clear conversation context while preserving the transcript and session ID.
-- Added extension events and task result metadata for tracking the active agent and the model used by each subagent.
-- Added `completion.notify` to notify the terminal when a plan is ready for approval.
-- Added `statusLine.segmentOptions.model.showProvider`, `.display`, and `.maxLength` for more control over model labels.
+- **Startup and recovery:** Start with a saved model preset for one run using `--preset <name>`. Control early composer rendering with `--prepaint=on|off|force`. Compatible terminals can restore open sessions through OSC 7577.
+- **Terminal:** Opt in to fullscreen with `tui.screen: fullscreen` for scrollback search, prompt navigation, and text selection. Press Esc to hide streaming command output without interrupting the turn, or choose “Insert as editable text” when pasting a large block.
+- **Display:** `tui.showLinkUrl` can hide the printed URL after a named terminal hyperlink. `statusLine.segmentOptions.model` controls the provider label, model name or ID, and maximum label length. `completion.notify` alerts the terminal when a plan is ready for approval.
+- **Credentials:** Encrypt stored credentials with `auth.encrypt` or `OMP_AUTH_ENCRYPT`, using the OS credential vault where available. Manage the master key with `omp auth key`.
+- **Providers:** Added `kimi-code-global` for accounts outside mainland China, with regional login, API keys, quota reporting, and web search. Copilot AI credits now appear in session status, usage views, RPC statistics, and related scan and retry usage.
+- **Voice:** Added xAI transcription, including `xai-oauth/grok-voice-transcribe-2.0`; local English dictation with `local/parakeet-tdt-0.6b-v2`; and 17 Codex live voices. Configure speech output formats with `models.yml` `voice` and `speechFormats`, and cloud playback with `speech.cloud`.
+- **GitLab:** The opt-in `gitlab` tool covers projects, files, issues, merge requests, discussions, search, worktrees, and CI. `mr://` resources now expose listings, cached overviews, and diff slices.
+- **Annotations and skills:** `/annotate` highlights source, selections, and diffs in ANSI terminals and Tern. Use `/skills learned` to inspect where learned skills came from and `/skills forget <name>` to remove one.
+- **Routing and budgets:** Keep image questions on the active model with `images.questionRouting: active`. Set the compaction summary budget with `compaction.summaryMaxTokens`, the `find` deadline with `find.timeoutMs`, and the `wait` deadline with `wait.idleTimeout`, including unlimited waits. `codexResets.expirySalvage` controls early redemption of expiring Codex resets.
+- **Model configuration:** Set `compat.neutralizeDeepseekSpecialTokens` per model in `models.yml`. `omp models --json` reports compatibility overrides under `compat`, with sensitive `extraBody` values redacted.
+- **Extensions and RPC:** Cancel a session job with `ctx.cancelAsyncJob(id)`, validate todo updates with the backend’s `apply` hook, and track active agents and subagent models through events and task metadata. `clear_context` and `RpcClient.clearContext()` reset context without changing the transcript or session ID.
+- **Repository discovery:** Disable automatic adoption of a lone child checkout with `git.childRepoDiscovery`.
+- **Uninstall:** Use `--uninstall` (`-Uninstall` on PowerShell); add `--purge` (`-Purge`) to remove `~/.omp` too.
 
 ### Changed
 
-- Interactive startup is faster and more responsive: it loads fewer modules, avoids blocking on session and log scans, resolves the selected model earlier, and can finish cache loading after the first paint.
-- Cross-project agent messaging and mentions now support peers from any project, with folder-aware labels and scoped mention categories for models, agents, sessions, Git, pull requests, issues, MCP resources, and SSH hosts.
-- Models with million-token-class context windows now compact at 690,000 tokens by default; configure the threshold with `compaction.thresholdPercent`, `compaction.thresholdTokens`, or a model-specific compaction limit.
-- Idle waits now extend their top window according to the prompt-cache lifetime, up to 30 minutes, rather than using a fixed four-minute window.
-- The shell and search tools now refuse accidental filesystem-root searches by default, while retaining explicit shallow searches and opt-in `--allow-root`/`-allow-root` overrides.
-- `/tan` agents now treat the parent conversation as reference material and stop after completing the tangent; the main agent receives a concise result when the next message arrives.
-- Subagents may run quick, scoped checks on their own files, while full builds and test suites remain delegated to the parent agent.
-- URL reading now preserves cookies across redirects, follows meta refreshes, falls back to a browser when necessary, and uses site-specific readers for supported services; raw reads bypass that rendering.
-- Bash can load approved `.envrc` files and opt-in `.env` files without requiring `direnv`.
-- Expanded `bash.gitGuard` protection to cover more history-changing Git operations in shared checkouts.
-- Local dictation now defaults to Fluid Speech Pro, with existing Parakeet v3 roles and fallback chains migrated automatically. Live voice mode now uses Codex’s `gpt-live-1.1-codex` model.
-- LSP servers now shut down after 15 minutes of inactivity by default; set `idleTimeoutMs: 0` to keep them running.
-- Configured MCP OAuth scopes now override scopes advertised by the server during authorization and reauthorization.
-- Updated recovery, retry, and fallback messaging to show saved errors and the successful route, and improved account usage-limit messages.
-- The model picker now prioritizes the primary session roles while sorting background-role models by recent use.
-- MCP and extension tool-mount notices and the startup model-scope notice are now disabled by default; enable them with `tools.commandNotices: true` and `startup.modelScopeNotice: true`.
+- Interactive startup reaches the composer sooner. The model picker puts primary roles first and sorts background-role models by recent use. Tool-mount and model-scope notices are off by default; restore them with `tools.commandNotices` and `startup.modelScopeNotice`.
+- Find and message peer agents across projects. Mentions show folder context and separate models, agents, sessions, Git, pull requests, issues, MCP resources, and SSH hosts.
+- `/tan` uses the parent conversation as reference, stops when the tangent is done, and reports back on the next message. Subagents can run scoped checks on their own changes; the parent handles full builds and suites.
+- Million-token models compact at 690,000 tokens by default. Override the threshold with `compaction.thresholdPercent`, `compaction.thresholdTokens`, or a per-model limit. Idle waits now follow the prompt-cache lifetime up to 30 minutes, instead of using a fixed four-minute window.
+- Shell and search tools block accidental filesystem-root searches. Explicit shallow searches and `--allow-root`/`-allow-root` still work. `bash.gitGuard` covers more history-changing operations in shared checkouts, and Bash can load approved `.envrc` and opt-in `.env` files without `direnv`.
+- URL reads keep cookies across redirects, follow meta refreshes, and use browser fallback or site-specific readers where supported. Raw reads bypass rendering.
+- Local dictation defaults to Fluid Speech Pro; existing Parakeet v3 roles and fallbacks migrate automatically. Live voice uses Codex’s `gpt-live-1.1-codex`.
+- Language servers shut down after 15 minutes of inactivity by default. Set `idleTimeoutMs: 0` to keep them running. Configured MCP OAuth scopes take precedence during sign-in and reauthorization.
+- Recovery messages show what failed and which retry or fallback worked. Account usage-limit errors are clearer.
 
 ### Fixed
 
 - Attached images keep their original size when `images.autoResize` is off, instead of being resized to 1568 px ([#18196](https://github.com/can1357/oh-my-pi/issues/18196), [#20432](https://github.com/can1357/oh-my-pi/pull/20432) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed startup, restart, resume, rewind, copy, tree, compaction, and transcript-redraw issues that could leave stale output, jump unexpectedly, become unresponsive, or lose background-task status.
-- Fixed terminal and Tern interaction problems across ask forms, completion lists, settings, plan review, agent views, external editors, scrolling, copy/paste, keyboard shortcuts, and fullscreen mode.
-- Fixed image and rich-content rendering, including terminal image sizing and placement, WebP and GIF embeds, annotated pasted images, Markdown styling, and syntax-highlighted content.
-- Fixed provider and model issues affecting Copilot web search, OpenAI-compatible model pricing and reasoning metadata, Bedrock model references, OpenRouter prompt handling, model switching during streaming, and provider credential/catalog pairing.
-- Fixed browser automation issues involving relay discovery, tab concurrency, viewport emulation, invalid selectors, unsupported helpers, page-only globals, storage and cookie validation, browser reuse, and Windows hidden browser windows.
-- Fixed Bash and built-in command behavior, including GNU-compatible diagnostics and stream handling for `grep`, `sed`, `awk`, `head`, `tee`, `xargs`, `sort`, `cut`, and `tr`; also fixed command approval false positives, nested-shell cleanup, tab completion, Perl handling, and wildcard-rule freezes.
-- Fixed background jobs, services, subagents, and session lifecycle issues, including memory retention, descendant cleanup, crash recovery, cross-session isolation, resume behavior, tangent status, and model restoration.
-- Fixed SSH file safety and editing behavior, including approval timing, concurrent remote changes, symlink protection, remote notebooks, and path normalization.
-- Fixed compaction, handoff, retry, and loop-guard behavior so failed or incomplete responses recover correctly, automatic compaction does not interfere with plan review, and repetitive nonexistent-tool calls are stopped.
-- Fixed MCP and OAuth connectivity, including HTTP servers that reject discovery with 415, TLS proxy certificates, OAuth reauthentication state, project-server precedence, and configured enable/disable overrides.
-- Fixed dictation reliability, GPU fallback messaging, live transcription behavior, and completion notifications.
-- Fixed LSP watcher crashes, diagnostics timeouts, null-field rendering, and large-tree memory usage.
-- Fixed todo import/export and validation, long-turn rendering, and todo updates obscuring subsequent tool output.
-- Fixed session usage and quota reporting, including OpenCode Go windows, unauthorized usage errors, Copilot credits, retry accounting, and custom-provider credentials.
-- Fixed extension loading and runtime issues, including JSX/TSX imports, old API diagnostics, null input handling, overlay focus, custom editor behavior, and extension widget restoration.
-- Fixed Git, worktree, selective commit, and cross-worktree edit reporting, including protection against stale or conflicting remote changes.
-- Fixed filesystem and file-tool safety issues, including truncated reads used for writes, incomplete archive members, root-search protection, and absolute-path removal policies.
-- Fixed memory, skill publishing, and configuration issues, including environment-variable API keys, deterministic package integrity, config overlays, inherited configuration, and stale session notes.
-- Fixed usage and authentication messaging so canceled sign-ins, revoked credentials, missing runtime dependencies, and failed account operations report actionable errors.
+- **Sessions:** Fixed stale output after restart or resume, unexpected jumps in rewind and copy, and todo updates hiding subsequent tool output. Fixed lost background-job status, subagent cleanup, and model restoration on resume.
+- **Terminal and Tern:** Fixed focus, selection, shortcuts, and rendering across forms, pickers, overlays, plan review, and fullscreen. Images size and place correctly more often, including WebP and GIF embeds and annotated pastes. Collab hosts now show when the relay reconnects ([#20969](https://github.com/can1357/oh-my-pi/issues/20969)).
+- **Compaction and recovery:** Automatic compaction no longer gets in the way of plan review; failed or incomplete responses recover more reliably, and calls to nonexistent tools no longer loop.
+- **Providers:** Fixed Copilot web search, OpenAI-compatible pricing and reasoning metadata, Bedrock model references, OpenRouter prompts, and model switching during streaming. Usage views now handle quota windows, authorization failures, and retry accounting more reliably.
+- **Shell and file tools:** Improved GNU compatibility for Bash built-ins, including `grep`, `sed`, and `awk`. Fixed false approval prompts, nested-shell cleanup, and wildcard-rule freezes. File edits no longer treat truncated reads as complete; SSH fixes cover concurrent changes, symlinks, and remote notebooks.
+- **Browser:** Fixed relay discovery, concurrent tab use, viewport emulation, and selector and storage validation, along with browser reuse and hidden windows on Windows.
+- **MCP and sign-in:** Fixed discovery on HTTP 415 responses, proxy TLS, OAuth reauthentication, and project-server precedence. Canceled sign-ins and revoked credentials now give clearer errors.
+- **Extension and editor tooling:** Fixed JSX/TSX extension loading, custom editor behavior, widget restoration, and stale configuration overlays. Fixed LSP watcher crashes, diagnostics timeouts, and memory use in large trees.
+- **Git and worktrees:** Fixed selective commit and cross-worktree edit reporting, including handling of stale or conflicting remote changes.
+- **Dictation:** Fixed live transcription, GPU fallback messages, and completion notifications.
+- **Settings reference:** Documented 14 `tui.*` settings, including boxed-prompt IME layout, Kitty text sizing, inline image budget placeholders, and Mermaid diagrams ([#20863](https://github.com/can1357/oh-my-pi/issues/20863), [#20956](https://github.com/can1357/oh-my-pi/pull/20956) by [@koeria](https://github.com/koeria)).
 
 ### Removed
 
-- Removed experimental speculative read and eval shadow-cell execution and the `tools.speculativeExecution.enabled` and `tools.speculativeExecution.maxInFlight` settings; `task.speculativeLaunch` is unchanged.
-- Removed Gemini CLI configuration discovery, including `~/.gemini`, project `.gemini/`, and the `gemini` discovery provider ID.
-- Removed unused CLI argument/help parser exports from the public CLI configuration, grep, plugin, setup, shell, web-search, and update modules.
-- Removed obsolete cache-warming refreshes when too little time remains before cache expiry.
+- Removed speculative reads and shadow eval execution, along with `tools.speculativeExecution.enabled` and `tools.speculativeExecution.maxInFlight`. `task.speculativeLaunch` is unchanged.
+- Removed unused public CLI parser exports for configuration, grep, plugins, setup, shell, web search, and updates.
 
 ## [19.2.1] - 2026-11-25
 
