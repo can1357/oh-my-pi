@@ -15,7 +15,12 @@ and branches:
   (default 4), the issue auto-closes as `state_reason=completed`. A follow-up
   comment or external close cancels the schedule synchronously.
 - `enhancement` / `proposal` → one comment, no PR.
-- `invalid` / `duplicate` → one brief comment.
+- `invalid` → one brief comment.
+- `duplicate` → `gh_close_duplicate` posts `Duplicate of #N` (or `Fixed in
+  <sha>`) and closes the issue as `duplicate` / `completed`. The triage
+  kickoff lists the local issue index's closest text matches as candidates.
+  A maintainer reopen clears the verdict and re-triages from scratch; the bot
+  never re-closes a reopened issue.
 
 Follow-up issue comments and PR review comments resume the same omp session
 (`--continue` against the persisted JSONL transcript). On orchestrator
@@ -224,6 +229,11 @@ The integration test spawns a real `omp --mode rpc` against an
   `ROBOMP_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (25s) +
   `ROBOMP_SHUTDOWN_KILL_TIMEOUT_SECONDS` (5s); compose
   `stop_grace_period: 30s` covers both.
+- **PR checkout fallback.** If the pull ref is missing, same-repository PRs
+  can fetch their source branch only when its tip matches the webhook head SHA.
+  Direct and proxy transports accept Git-valid branch characters (including
+  `+`, embedded `@`, and Unicode), while rejecting unsafe refspecs and options.
+  Proxy PR-head requests require a positive `pr_number`.
 - **Logs.** Structured JSON on stdout, rotated to
   `/data/logs/robomp.log.jsonl`.
 - **Inspection** (localhost only): `GET /events?limit=N`,

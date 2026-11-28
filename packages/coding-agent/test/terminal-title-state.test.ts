@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as os from "node:os";
+import { DEFAULT_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/config/spinner-interval";
 import {
 	buildTerminalTitleWithState,
 	disposeTerminalTitleState,
 	setTerminalTitle,
+	setExtensionTerminalTitle,
 	initTerminalTitleState,
 	popTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
+	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -45,9 +48,9 @@ describe("buildTerminalTitleWithState", () => {
 	});
 
 	it("animates spinner frames in the separator slot while working on Windows", () => {
-		expect(buildTerminalTitleWithState(LABEL, "working", 0, true, "win32")).toBe(`${BRAND} ⠋ ${LABEL}`);
-		expect(buildTerminalTitleWithState(LABEL, "working", 1, true, "win32")).toBe(`${BRAND} ⠙ ${LABEL}`);
-		expect(buildTerminalTitleWithState(undefined, "working", 1, true, "win32")).toBe(`${BRAND} ⠙`);
+		expect(buildTerminalTitleWithState(LABEL, "working", 0, true, "win32")).toBe(`${BRAND} ⠙ ${LABEL}`);
+		expect(buildTerminalTitleWithState(LABEL, "working", 1, true, "win32")).toBe(`${BRAND} ⠸ ${LABEL}`);
+		expect(buildTerminalTitleWithState(undefined, "working", 1, true, "win32")).toBe(`${BRAND} ⠸`);
 	});
 
 	it("keeps the state visible as a trailing separator when there is no label", () => {
@@ -158,6 +161,7 @@ describe("disposeTerminalTitleState", () => {
 		// test's teardown latched it off), a fresh session base, run state idle.
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
+		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		resetObserved(writes, windowsTitleMock);
@@ -189,7 +193,7 @@ describe("disposeTerminalTitleState", () => {
 		setTerminalTitleState("working");
 
 		// Control: BEFORE dispose the interval is live — advancing the clock across
-		// several 80ms tick periods DOES emit further OSC-title writes (proves the
+		// several tick periods DOES emit further OSC-title writes (proves the
 		// timer was actually running, so the post-dispose silence is meaningful and
 		// not a headless/TTY misconfiguration masking all writes).
 		resetObserved(writes, windowsTitleMock);
@@ -204,6 +208,19 @@ describe("disposeTerminalTitleState", () => {
 		resetObserved(writes, windowsTitleMock);
 		vi.advanceTimersByTime(4000);
 		expect(observedTitles(writes, windowsTitleMock)).toEqual([]);
+	});
+
+	it("stops the clock under an extension title and resumes on either release path", () => {
+		setTerminalTitleState("working");
+		for (const release of [() => setExtensionTerminalTitle(""), () => setSessionTerminalTitle("next")]) {
+			setExtensionTerminalTitle("owned");
+			setTerminalTitleState("working");
+			expect(vi.getTimerCount()).toBe(0);
+			release();
+			resetObserved(writes, windowsTitleMock);
+			vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS);
+			expect(observedTitles(writes, windowsTitleMock)).toHaveLength(1);
+		}
 	});
 
 	it("latches: a direct setTerminalTitle after dispose cannot write the shell's tab", () => {
@@ -310,17 +327,17 @@ describe("disposeTerminalTitleState", () => {
 		}
 	});
 
-	it("falls back to braille for an unknown style", () => {
+	it("falls back to the centered default for an unknown style", () => {
 		setTerminalTitleSpinnerStyle("line");
 		setTerminalTitleSpinnerStyle("nope");
 		setTerminalTitleState("working");
 		resetObserved(writes, windowsTitleMock);
 
-		vi.advanceTimersByTime(160);
+		vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 2);
 
 		const titles = observedTitles(writes, windowsTitleMock);
 		expect(titles.length).toBeGreaterThan(0);
-		expect(titles.some(title => title?.includes("⠋") || title?.includes("⠙"))).toBe(true);
+		expect(titles.some(title => title?.includes("⠸") || title?.includes("⢰"))).toBe(true);
 	});
 
 	it("emits pulse frames on live ticks", () => {
@@ -357,6 +374,36 @@ describe("disposeTerminalTitleState", () => {
 		resetObserved(writes, windowsTitleMock);
 		vi.advanceTimersByTime(400);
 		expect(observedTitles(writes, windowsTitleMock).length).toBeGreaterThan(0);
+	});
+
+	it("ticks at the configured interval, re-arming a live spinner on change", () => {
+		setTerminalTitleState("working");
+		setTerminalTitleSpinnerInterval(1000);
+		resetObserved(writes, windowsTitleMock);
+
+		// Nothing before the new period elapses, even though the default period has passed several times.
+		vi.advanceTimersByTime(999);
+		expect(observedTitles(writes, windowsTitleMock)).toEqual([]);
+		vi.advanceTimersByTime(1);
+		expect(observedTitles(writes, windowsTitleMock)).toHaveLength(1);
+		vi.advanceTimersByTime(1000);
+		expect(observedTitles(writes, windowsTitleMock)).toHaveLength(2);
+	});
+
+	it("pins a static ':' working separator and schedules no timer at interval 0", () => {
+		setTerminalTitleSpinnerInterval(0);
+		resetObserved(writes, windowsTitleMock);
+		setTerminalTitleState("working");
+
+		expect(observedTitles(writes, windowsTitleMock)).toEqual(["π : my-project"]);
+		expect(vi.getTimerCount()).toBe(0);
+		resetObserved(writes, windowsTitleMock);
+		vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 10);
+		expect(observedTitles(writes, windowsTitleMock)).toEqual([]);
+
+		// Other states are unaffected by the static spinner.
+		setTerminalTitleState("idle");
+		expect(observedTitles(writes, windowsTitleMock)).toEqual(["π > my-project"]);
 	});
 
 	it("clears the title before popping the saved one on shutdown", () => {

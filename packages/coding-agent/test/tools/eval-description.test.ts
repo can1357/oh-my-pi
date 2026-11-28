@@ -8,7 +8,8 @@ import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { EvalTool, getEvalDocTopics, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { EvalTool, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -16,17 +17,19 @@ import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 function makeSession(opts: {
+	cwd?: string;
 	spawns?: string | null;
 	backends?: Record<string, boolean>;
+	settings?: Record<string, unknown>;
 	preludes?: () => readonly EvalPreludeDefinition[];
 	taskDepth?: number;
 	maxRecursionDepth?: number;
 	readActive?: boolean;
 }): ToolSession {
-	const settings = Settings.isolated(opts.backends);
+	const settings = Settings.isolated({ ...opts.backends, ...opts.settings });
 	if (opts.maxRecursionDepth !== undefined) cfgTaskMaxRecursionDepth.set(settings, opts.maxRecursionDepth);
 	return {
-		cwd: "/tmp/eval-test",
+		cwd: opts.cwd ?? "/tmp/eval-test",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => opts.spawns ?? "*",
@@ -69,7 +72,7 @@ describe("eval tool description", () => {
 		// wait() remains usable with completion() handles.
 		const options = { py: true, js: true, spawns: false };
 		const text = getEvalToolDescription(options);
-		expect(text).not.toContain("xd://eval/agents");
+		expect(text).not.toContain("help://eval/agents");
 		expect(text).not.toContain("workpool(");
 		expect(text).toContain("wait(handles");
 		expect(getEvalDocTopics(options).agents).toBeUndefined();
@@ -88,7 +91,7 @@ describe("eval tool description", () => {
 		expect(belowCap.docTopics().agents).toContain("agent(prompt");
 		for (const tool of [atCap, spawningDisabled]) {
 			expect(tool.docTopics().agents).toBeUndefined();
-			expect(tool.description).not.toContain("xd://eval/agents");
+			expect(tool.description).not.toContain("help://eval/agents");
 			expect(tool.description).toContain("wait(handles");
 		}
 	});
@@ -106,6 +109,37 @@ describe("eval tool description", () => {
 		expect(disabled.agents).not.toContain("tools?=None");
 	});
 
+	// Advertisement content is covered through the task tool (task-schema.test.ts); this pins the eval gate.
+	it("advertises approved agent()/workpool() selectors only while task.perCallModel is not off", () => {
+		for (const mode of ["off", "on", "eval"] as const) {
+			const tool = new EvalTool(
+				makeSession({
+					readActive: false,
+					settings: {
+						"task.perCallModel": mode,
+						modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
+						"task.perCallModelAllow": ["openai/gpt-5.5"],
+					},
+				}),
+			);
+			const texts = [tool.docTopics().agents ?? "", tool.description];
+			if (mode === "off") {
+				for (const text of texts) {
+					for (const guidance of ["model?=None", "anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) {
+						expect(text).not.toContain(guidance);
+					}
+				}
+				continue;
+			}
+			expect(texts[0].match(/model\?=None/g)).toHaveLength(2);
+			for (const text of texts) {
+				// The allowlist admits only slow's model; smol's would be refused at dispatch.
+				expect(text).toContain("`openai/gpt-5.5` (slow)");
+				expect(text).not.toContain("anthropic/claude-haiku-4-5");
+			}
+		}
+	});
+
 	it("renders helper syntax only for available runtimes", () => {
 		const jsOnly = getEvalDocTopics({ py: false, js: true });
 		expect(jsOnly.helpers).toContain("%bun add");
@@ -119,10 +153,11 @@ describe("eval tool description", () => {
 		expect(pyOnly.helpers).not.toContain("await budget.total()");
 	});
 
-	it("inlines every topic when the session cannot read xd:// URLs", () => {
-		const linked = new EvalTool(makeSession({})).description;
-		const inlined = new EvalTool(makeSession({ readActive: false })).description;
-		for (const uri of ["xd://eval/judge", "xd://eval/helpers", "xd://eval/agents"]) {
+	it("inlines every topic when the session cannot open help:// links", () => {
+		const settings = { "eval.tools.enabled": true };
+		const linked = new EvalTool(makeSession({ settings })).description;
+		const inlined = new EvalTool(makeSession({ readActive: false, settings })).description;
+		for (const uri of ["help://eval/judge", "help://eval/helpers", "help://eval/agents"]) {
 			expect(linked).toContain(uri);
 			expect(inlined).not.toContain(uri);
 		}
@@ -138,7 +173,7 @@ describe("eval tool description", () => {
 		}
 	});
 
-	it("read xd://eval topics returns the moved API documentation", async () => {
+	it("read help://eval topics returns the moved API documentation", async () => {
 		const session = makeSession({});
 		const evalTool = new EvalTool(session);
 		session.getToolByName = name => (name === "eval" ? (evalTool as unknown as AgentTool) : undefined);
@@ -148,7 +183,7 @@ describe("eval tool description", () => {
 			["helpers", "budget.total"],
 			["helpers", "%load <path>"],
 		]) {
-			const result = await readTool.execute("read-eval-topic", { path: `xd://eval/${topic}` });
+			const result = await readTool.execute("read-eval-topic", { path: `help://eval/${topic}` });
 			expect(result.content.some(part => part.type === "text" && part.text.includes(signature))).toBe(true);
 		}
 	});
@@ -167,11 +202,11 @@ describe("eval tool description", () => {
 			},
 		};
 		const tool = new EvalTool(makeSession({ preludes: () => [prelude] }));
-		expect(tool.description).toContain("`fixture`: Fixture summary line. → `xd://eval/fixture`");
+		expect(tool.description).toContain("`fixture`: Fixture summary line. → help://eval/fixture");
 		expect(tool.description).not.toContain("CURRENT PRELUDE DOCUMENTATION");
 		expect(tool.docTopics().fixture).toContain("CURRENT PRELUDE DOCUMENTATION");
 		enabled = false;
-		expect(tool.description).not.toContain("xd://eval/fixture");
+		expect(tool.description).not.toContain("help://eval/fixture");
 		expect(tool.docTopics().fixture).toBeUndefined();
 	});
 
@@ -190,12 +225,30 @@ describe("eval tool description", () => {
 		const tool = new EvalTool(makeSession({ preludes: () => [prelude] }));
 		expect(tool.description).toContain("<fixture>");
 		expect(tool.description).toContain("INLINE PRELUDE DOCUMENTATION");
-		expect(tool.description).not.toContain("xd://eval/fixture");
+		expect(tool.description).not.toContain("help://eval/fixture");
 		expect(tool.docTopics().fixture).toContain("INLINE PRELUDE DOCUMENTATION");
 		const withoutRead = new EvalTool(makeSession({ preludes: () => [prelude], readActive: false }));
 		expect(withoutRead.description.split("INLINE PRELUDE DOCUMENTATION")).toHaveLength(2);
 		expect(withoutRead.description).not.toContain("<fixture>");
-		expect(withoutRead.description).not.toContain("xd://eval/fixture");
+		expect(withoutRead.description).not.toContain("help://eval/fixture");
+	});
+
+	it("keeps first-call guides out of a session without a guide delivery channel", () => {
+		const prelude: EvalPreludeDefinition = {
+			name: "fixture",
+			documentation: "Fixture summary line.\n\nFULL PRELUDE DOCUMENTATION",
+			firstCallDocumentation: "FIRST CALL GUIDE",
+			javascript: "",
+			python: "",
+			exports: [],
+			async invoke() {
+				return { content: [] };
+			},
+		};
+		const session = makeSession({ preludes: () => [prelude] });
+		expect(new EvalTool(session).description).not.toContain("No `read` needed");
+		session.noteEvalPreludeCall = () => {};
+		expect(new EvalTool(session).description).toContain("No `read` needed");
 	});
 });
 
@@ -301,6 +354,7 @@ describe("eval tool description await markers", () => {
 						output: () => output("probe"),
 						wait: () => wait([]),
 						"tool.<name>": () => tool.read({ path: dir + "/in.txt" }),
+						sh: () => sh("true"),
 					};
 					const probe = name => {
 						if (!(name in probes)) return "no probe for " + name;
@@ -346,6 +400,7 @@ describe("eval tool description await markers", () => {
 					'    "output": lambda: output("probe"),',
 					'    "wait": lambda: wait([]),',
 					'    "tool.<name>": lambda: tool.read({"path": os.path.join(dir, "in.txt")}),',
+					'    "sh": lambda: sh("true"),',
 					"}",
 					"def probe(name):",
 					"    if name not in probes:",
@@ -371,7 +426,7 @@ describe("eval tool description await markers", () => {
 				].join("\n");
 				const result = await executePython(code, {
 					sessionId: "eval-description-await-py",
-					toolSession: makeSession({}),
+					toolSession: makeSession({ cwd: tempDir.path() }),
 					cwd: tempDir.path(),
 				});
 				expect(result.exitCode).toBe(0);
