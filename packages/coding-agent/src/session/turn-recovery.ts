@@ -464,6 +464,7 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
 	#classifierRefusalContinueCount = 0;
+	#discardActiveClassifierRefusalReminder: (() => void) | undefined;
 	/** The user cancelled a retry wait this prompt; a refusal follow-on must not undo that. */
 	#retryCancelledForPrompt = false;
 	#streamStallContinueCount = 0;
@@ -616,6 +617,7 @@ export class TurnRecovery {
 	/** Restores the classifier-refusal continuation budget for a new user-authored task. */
 	resetClassifierRefusalContinuations(): void {
 		this.#classifierRefusalContinueCount = 0;
+		this.#discardActiveClassifierRefusalReminder = undefined;
 		this.#retryCancelledForPrompt = false;
 	}
 
@@ -625,6 +627,7 @@ export class TurnRecovery {
 		this.#unexpectedStopRetryCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#classifierRefusalContinueCount = 0;
+		this.#discardActiveClassifierRefusalReminder = undefined;
 		this.#retryCancelledForPrompt = false;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
@@ -846,7 +849,10 @@ export class TurnRecovery {
 				model: message.model,
 				provider: message.provider,
 			});
-			// Stay saturated until the next prompt so another owner cannot re-arm the budget.
+			// Retire any outstanding reminder from the previous continuation attempt
+			// while keeping the counter saturated until the next prompt.
+			this.#discardActiveClassifierRefusalReminder?.();
+			this.#discardActiveClassifierRefusalReminder = undefined;
 			return false;
 		}
 
@@ -891,15 +897,19 @@ export class TurnRecovery {
 		const discardReminder = (): void => {
 			if (reminderDiscarded) return;
 			reminderDiscarded = true;
+			if (this.#discardActiveClassifierRefusalReminder === discardReminder) {
+				this.#discardActiveClassifierRefusalReminder = undefined;
+			}
 			const messages = this.#host.agent.state.messages;
 			const index = messages.lastIndexOf(reminder);
 			if (index !== -1) {
 				this.#host.agent.replaceMessages(messages.toSpliced(index, 1));
 			}
 			if (reminderEntryId) {
-				void this.#host.sessionManager.discardEntryDurably(reminderEntryId);
+				void this.#host.sessionManager.discardEntryDurably?.(reminderEntryId);
 			}
 		};
+		this.#discardActiveClassifierRefusalReminder = discardReminder;
 		this.#host.scheduleAgentContinue({
 			source: "classifier-refusal-continue",
 			generation: this.#host.promptGeneration(),

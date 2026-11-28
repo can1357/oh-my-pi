@@ -5929,11 +5929,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (classifierRefusalContinue) this.#usagePreflightSuppressedForClassifierContinuation = false;
 					}
 					const lastMessage = this.agent.state.messages.at(-1);
+					const abortedOrDisposed = signal.aborted || this.#isDisposed || this.#abortInProgress;
 					if (
 						classifierRefusalContinue &&
 						((lastMessage?.role === "assistant" && lastMessage.stopReason === "aborted") ||
-							(lastMessage?.role === "developer" &&
-								(signal.aborted || this.#isDisposed || this.#abortInProgress)))
+							(abortedOrDisposed &&
+								(lastMessage?.role === "developer" ||
+									(lastMessage?.role === "assistant" && lastMessage.stopReason === "error"))))
 					) {
 						return { status: "skipped", reason: "session-unavailable" };
 					}
