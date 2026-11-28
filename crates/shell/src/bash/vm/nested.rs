@@ -161,7 +161,7 @@ pub fn start(
 				},
 				Ok(_) => BString::default(),
 			};
-			if head.len() < max {
+			if head.len() < max || probe::dev_fd(&path).is_some() {
 				(head, false, "")
 			} else {
 				match command_probe(k, cx, vp, &Probe::Read { path }) {

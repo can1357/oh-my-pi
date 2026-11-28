@@ -237,25 +237,17 @@ pub fn perform(
 				_ => None,
 			};
 			if let Some(fd) = dev_fd(path) {
-				// `. /dev/stdin`: the engine's fd, not the host process's.
+				// `. /dev/stdin`: the engine's fd, not the host process's. Read
+				// whole even for `ReadHead`: what it consumes cannot be read again.
 				let handle = vp.fds.handle(fd);
 				let input = &mut sc.io().input;
 				loop {
-					if max.is_some_and(|m| input.len() >= m) {
-						break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
-					}
 					let mut buf = [0u8; 8192];
-					let cap = max.map_or(buf.len(), |m| (m - input.len()).min(buf.len()));
-					match handle.poll_read(&mut tcx, &mut buf[..cap]) {
+					match handle.poll_read(&mut tcx, &mut buf) {
 						Poll::Ready(Ok(0)) => {
 							break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
 						},
-						Poll::Ready(Ok(n)) => {
-							input.extend_from_slice(&buf[..n]);
-							if max.is_some_and(|m| input.len() >= m) {
-								break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
-							}
-						},
+						Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
 						Poll::Ready(Err(e)) => {
 							break ProbeResult::Bytes(Err(BString::from(diag::strerror(&e).as_bytes())));
 						},
