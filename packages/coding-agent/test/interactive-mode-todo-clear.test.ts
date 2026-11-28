@@ -15,6 +15,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { getCurrentThemeName, initTheme, setTheme } from "../src/ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { StatusHud, TodoHud } from "../src/ui/dock";
 import { createModeTerminal, type ModeTerminal, renderRows } from "./helpers/mode-terminal";
@@ -522,12 +523,14 @@ describe("InteractiveMode todo HUD anchor", () => {
 		// connector tree; the just-completed task stays as the lead row so progress
 		// is visible while the stage still has open work.
 		expect(lines.some(line => line.includes("I. Foundation") && line.includes("1/3"))).toBe(true);
+		// The test terminal knows nothing about emoji drawing, so one-cell icons render as their fallbacks.
+		const drawn = new ThemeSymbols({ preset: currentTheme().symbols.preset });
 		const secondLine = lines.find(line => line.includes("second task"));
-		expect(secondLine).toContain(currentTheme().symbols.symbol("tree.branch"));
-		expect(secondLine).toContain(currentTheme().symbols.symbol("checkbox.unchecked"));
+		expect(secondLine).toContain(drawn.symbol("tree.branch"));
+		expect(secondLine).toContain(drawn.symbol("checkbox.unchecked"));
 		expect(lines.some(line => line.includes("third task"))).toBe(true);
 		const firstLine = lines.find(line => line.includes("first task"));
-		expect(firstLine).toContain(currentTheme().symbols.symbol("checkbox.checked"));
+		expect(firstLine).toContain(drawn.symbol("checkbox.checked"));
 		// Upcoming stage: header with its own progress, but collapsed (no task rows).
 		expect(lines.some(line => line.includes("II. Verification") && line.includes("0/1"))).toBe(true);
 		expect(lines.some(line => line.includes("run tests"))).toBe(false);
