@@ -672,6 +672,12 @@ describe("agentLoop with AgentMessage", () => {
 						{ type: "toolCall", id: "untouched", name: "plain", arguments: { label: "x", i: "Look" } },
 						{ type: "toolCall", id: "revised", name: "plain", arguments: { label: "x" } },
 						{ type: "toolCall", id: "normalized", name: "json", arguments: { label: "x", note: null } },
+						{
+							type: "toolCall",
+							id: "normalizedEdited",
+							name: "json",
+							arguments: { label: "x", note: null },
+						},
 					],
 				},
 				{ content: ["done"] },
@@ -683,7 +689,7 @@ describe("agentLoop with AgentMessage", () => {
 			intentTracing: true,
 			beforeToolCall: ({ toolCall, args }) => {
 				// In place: reaches the tool but not the recorded block.
-				if (toolCall.id === "edited") args.label = "y";
+				if (toolCall.id === "edited" || toolCall.id === "normalizedEdited") args.label = "y";
 				return toolCall.id === "revised" ? { args: { label: "z" } } : undefined;
 			},
 		};
@@ -700,6 +706,7 @@ describe("agentLoop with AgentMessage", () => {
 			untouched: { label: "x" },
 			revised: { label: "z" },
 			normalized: { label: "x" },
+			normalizedEdited: { label: "y" },
 		});
 		expect(calls.map(call => [call.id, call.arguments, call.argumentsDiverged])).toEqual([
 			["edited", { label: "x", i: "Look" }, true],
@@ -707,7 +714,9 @@ describe("agentLoop with AgentMessage", () => {
 			["untouched", { label: "x", i: "Look" }, undefined],
 			// A revision is written back, so the record shows what ran.
 			["revised", { label: "z" }, undefined],
-			["normalized", { label: "x", note: null }, true],
+			// Validation normalization is a function of the record and schema alone.
+			["normalized", { label: "x", note: null }, undefined],
+			["normalizedEdited", { label: "x", note: null }, true],
 		]);
 	});
 

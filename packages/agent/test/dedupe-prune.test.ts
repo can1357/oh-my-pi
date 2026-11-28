@@ -353,6 +353,33 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
 	});
 
+	test("calls whose arguments validation normalized keep dedupe, with or without a beforeToolCall hook", async () => {
+		// Strict tool schemas (OpenAI Responses) make the model send every optional
+		// key as `null`; validation drops them, so the tool never runs with the
+		// record verbatim. Equal records under one schema still dispatch equally.
+		const bash = agentTool(
+			"bash",
+			type({ command: "string", "timeout?": "number", "pty?": "boolean" }),
+			STATUS_OUTPUT,
+		);
+		const calls = ["first", "second"].map((id): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "bash",
+			arguments: { command: "git status", timeout: null, pty: null },
+		}));
+		const hooks: Partial<AgentLoopConfig>[] = [{}, { beforeToolCall: () => undefined }];
+		for (const config of hooks) {
+			const history = await runLoop([bash], [], structuredClone(calls), config);
+			const at = Date.now();
+			const entries = history.map(message => messageEntry(message, at));
+			const results = entries.filter(e => (e.message as ToolResultMessage).role === "toolResult");
+
+			expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+			expect(results.map(text)).toEqual([dedupedNotice("bash"), STATUS_OUTPUT]);
+		}
+	});
+
 	test("a call recorded as run with other arguments is neither blanked nor a reference", () => {
 		const diverged = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0, DIVERGED);
 		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);

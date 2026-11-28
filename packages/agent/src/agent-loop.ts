@@ -3258,9 +3258,10 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
  * `message_start`/`message_end` (the streamed path) that makes the revision the
  * single source of truth — history, execution events, persistence, provider
  * replay, concurrency scheduling, and `tool.execute` all agree. Id repair in
- * {@link ensureUniqueToolCallIds} follows the same rule. Any other difference
- * between the record and the dispatched arguments (validation normalization, an
- * in-place hook edit) marks the call `argumentsDiverged`. Failures are recorded
+ * {@link ensureUniqueToolCallIds} follows the same rule. A hook that edits the
+ * arguments in place instead marks the call `argumentsDiverged` when its tool
+ * then runs with arguments its record does not validate to; validation
+ * normalization alone never does. Failures are recorded
  * per call and surfaced by `executeToolCalls` at the record's scheduled slot.
  */
 async function prepareToolCallDispatch(
@@ -3329,10 +3330,7 @@ async function prepareToolCallDispatch(
 		const effectiveArgs = validate(argsForExecution);
 		if (effectiveArgs === undefined) continue;
 		entry.args = effectiveArgs;
-		if (!beforeToolCall || !tool) {
-			markArgumentDivergence(toolCall, effectiveArgs);
-			continue;
-		}
+		if (!beforeToolCall || !tool) continue;
 		let beforeResult: BeforeToolCallResult | undefined;
 		try {
 			beforeResult = await beforeToolCall(
@@ -3365,27 +3363,44 @@ async function prepareToolCallDispatch(
 			// longer provably harness intent.
 			delete toolCall.intentStripped;
 			entry.args = revised;
+		} else {
+			markInPlaceArgumentEdit(tool, toolCall, entry.args);
 		}
-		markArgumentDivergence(toolCall, entry.args);
 	}
 	return prepared;
 }
 
 /**
- * Mark `toolCall` when the arguments its tool is dispatched with are not
- * exactly its recorded `arguments` (minus a top-level `i` intent tracing
- * stripped): validation normalized them, or a `beforeToolCall` hook edited them
- * in place, which reaches `tool.execute` but not the record when validation or
- * intent extraction handed the hook a copy. Readers that key on recorded
- * arguments (compaction dedupe) cannot see what such a call ran with.
+ * Mark `toolCall` when a `beforeToolCall` hook that returned no revision left
+ * its tool dispatched with arguments other than what its recorded `arguments`
+ * (minus a top-level `i` intent tracing stripped) validate to: the hook edited
+ * the arguments, or the record, in place, and validation or intent extraction
+ * had handed it a copy. Validation normalization alone never marks a call: it
+ * is a pure function of the record and the tool schema, so equal records under
+ * one schema dispatch equal arguments. Readers that key on recorded arguments
+ * (compaction dedupe) cannot see what a marked call ran with.
  */
-function markArgumentDivergence(toolCall: AgentToolCall, dispatched: Record<string, unknown>): void {
+function markInPlaceArgumentEdit(
+	tool: AgentTool<any>,
+	toolCall: AgentToolCall,
+	dispatched: Record<string, unknown>,
+): void {
 	let recorded = toolCall.arguments as Record<string, unknown>;
 	if (toolCall.intentStripped === true) {
 		const { [INTENT_FIELD]: _intent, ...rest } = recorded;
 		recorded = rest;
 	}
-	if (!sameValueTree(dispatched, recorded, [])) toolCall.argumentsDiverged = true;
+	// Common case: the tool runs with exactly the record, so nothing to re-derive.
+	if (sameValueTree(dispatched, recorded, [])) return;
+	let expected: unknown;
+	try {
+		expected = validateAgentToolArguments(tool, { ...toolCall, arguments: recorded });
+	} catch {
+		// The hook edited the record into a shape that no longer validates.
+		toolCall.argumentsDiverged = true;
+		return;
+	}
+	if (!sameValueTree(dispatched, expected, [])) toolCall.argumentsDiverged = true;
 }
 
 /**

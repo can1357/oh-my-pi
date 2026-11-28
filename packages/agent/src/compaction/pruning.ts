@@ -488,9 +488,9 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
  * `tools/list_changed` can replace a schema after its calls ran. Nested `i`
  * keys are never harness intent. A call whose arguments JSON cannot encode
  * losslessly ({@link isLosslessJsonTree}) is never deduped, nor is one the loop
- * marked `argumentsDiverged`: its tool ran with arguments its record does not
- * show (normalized by validation, or edited in place by a `beforeToolCall`
- * hook), so two equal records may stand for different inputs.
+ * marked `argumentsDiverged`: a `beforeToolCall` hook edited its arguments in
+ * place, so its tool ran with arguments its record does not show and two equal
+ * records may stand for different inputs.
  */
 function collectDuplicateResults(
 	entries: readonly SessionEntry[],

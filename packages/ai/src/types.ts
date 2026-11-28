@@ -1153,10 +1153,11 @@ export interface ToolCall {
 	 */
 	intentStripped?: true;
 	/**
-	 * Set by the agent loop when this call's tool was dispatched with arguments
-	 * other than the recorded `arguments` (beyond an `i` recorded as
-	 * `intentStripped`): validation normalized them, or a `beforeToolCall` hook
-	 * edited them in place. The record then does not show what the tool ran with.
+	 * Set by the agent loop when a `beforeToolCall` hook edited this call's
+	 * arguments in place, so its tool was dispatched with arguments other than
+	 * what the recorded `arguments` (beyond an `i` recorded as `intentStripped`)
+	 * validate to. The record then does not show what the tool ran with.
+	 * Validation normalization alone never sets it.
 	 */
 	argumentsDiverged?: true;
 	/**
