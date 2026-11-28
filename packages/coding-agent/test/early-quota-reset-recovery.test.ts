@@ -442,6 +442,61 @@ describe("early quota reset recovery", () => {
 		expect(await probe).toBe(true);
 	});
 
+	it("does not let a sibling quota-only cooldown invalidate an in-flight recovery probe", async () => {
+		env = await createEnv();
+		const { registry, authStorage } = env;
+		const clock = useMockClock();
+		await authStorage.credentials.set("anthropic", [
+			{
+				type: "oauth",
+				access: "depleted-access",
+				refresh: "depleted-refresh",
+				expires: clock.now() + 3_600_000,
+				accountId: "acct-depleted",
+			},
+			{
+				type: "oauth",
+				access: "healthy-access",
+				refresh: "healthy-refresh",
+				expires: clock.now() + 3_600_000,
+				accountId: "acct-healthy",
+			},
+		]);
+		scriptedReports["acct-depleted"] = { status: "exhausted" };
+		scriptedReports["acct-healthy"] = { status: "healthy" };
+		const depletedScope = new SessionAccountPoolScope(
+			authStorage,
+			{ anthropic: ["account:acct-depleted"] },
+			"depleted-session",
+		);
+		const healthyScope = new SessionAccountPoolScope(
+			authStorage,
+			{ anthropic: ["account:acct-healthy"] },
+			"healthy-session",
+		);
+		const depletedRegistry = depletedScope.registry(registry);
+		const healthyRegistry = healthyScope.registry(registry);
+		const healthyOptions = { sessionId: "healthy-session", reserveFraction: 0.1 };
+		// Session B records a quota-scoped cooldown on the shared selector while
+		// session A (a disjoint account pool) has a healthy recovery probe in
+		// flight: a quota-only update must not install a non-quota deadline or
+		// wipe A's fresh evidence.
+		depletedRegistry.suppressSelector(PRIMARY_SELECTOR, clock.now() + 30 * 60_000, clock.now());
+		clock.advance(100);
+		const started = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		fetchGate = { promise: released.promise, open: () => released.resolve(), started: () => started.resolve() };
+		const probe = healthyRegistry.isSelectorSuppressedWithRecovery(PRIMARY_SELECTOR, healthyOptions);
+		await started.promise;
+		depletedRegistry.suppressSelector(PRIMARY_SELECTOR, clock.now() + 45 * 60_000, clock.now(), "depleted-session");
+		released.resolve();
+		expect(await probe).toBe(false);
+		// An immediate repeat must not be re-suppressed by the sibling's update.
+		expect(await healthyRegistry.isSelectorSuppressedWithRecovery(PRIMARY_SELECTOR, healthyOptions)).toBe(false);
+		depletedScope.release();
+		healthyScope.release();
+	});
+
 	it("keeps an explicit account pin when recovery evidence would release a warm affinity", async () => {
 		env = await createEnv();
 		const { registry, authStorage } = env;

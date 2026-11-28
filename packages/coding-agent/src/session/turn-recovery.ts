@@ -2495,17 +2495,6 @@ export class TurnRecovery {
 						this.#activeRetryFallback = undefined;
 					}
 				}
-				// Durably discard the cancelled fallback `model_change`: moving only the
-				// in-memory leaf is lost on reload, because the loader selects the last
-				// physical journal entry and would resurrect the cancelled selection.
-				await this.#host.sessionManager.discardEntryDurably(appendedModelChangeId);
-				// The durable discard awaited: a manual `setModel()` landing in that
-				// window advances `#fallbackGeneration` and installs the user's model.
-				// The ownership check ran before the await, so recheck the generation
-				// and the active model here; a newer explicit selection owns both the
-				// model and its effort, and reinstating `previousModel` would overwrite
-				// it.
-				if (generation !== this.#fallbackGeneration || this.#host.model() !== candidate) return false;
 				// Restore the model before its thinking level: `setThinkingLevel` clamps
 				// against the active model, so restoring `currentThinkingLevel` while the
 				// candidate is still active silently drops a reasoning-capable primary's
@@ -2517,7 +2506,28 @@ export class TurnRecovery {
 				// effort; applying the cancelled turn's saved effort on top would journal
 				// an older value over the user's newer choice.
 				if (generation !== this.#fallbackGeneration || this.#host.model() !== previousModel) return false;
+				// Reapply the surviving hop's effort before the durable discard:
+				// `setThinkingLevel` appends its journal entry while the cancelled hop's
+				// `model_change` is still the branch tip, so the durable discard removes
+				// this write along with the doomed branch. Writing it after the discard
+				// left a fresh ordinary `thinking_level_change` on the surviving branch,
+				// which `buildSessionContext()` reads as a non-fallback effort selection
+				// and a later resume would restore the primary at the surviving hop's
+				// effort instead of the session's original one. The level clamps against
+				// the active model, and the previous model is already reinstated here, so
+				// the entry matches what the surviving hop journaled.
 				this.#host.setThinkingLevel(currentThinkingLevel);
+				// Durably discard the cancelled fallback `model_change`: moving only the
+				// in-memory leaf is lost on reload, because the loader selects the last
+				// physical journal entry and would resurrect the cancelled selection.
+				await this.#host.sessionManager.discardEntryDurably(appendedModelChangeId);
+				// The durable discard awaited: a manual `setModel()` landing in that
+				// window advances `#fallbackGeneration` and installs the user's model.
+				// The ownership check ran before the await, so recheck the generation and
+				// the active model here; a newer explicit selection owns both the model
+				// and its effort, and the cancelled hop's saved level must not overwrite
+				// it.
+				if (generation !== this.#fallbackGeneration || this.#host.model() !== previousModel) return false;
 				// The pre-swap synchronization may already have committed the candidate's
 				// base prompt (edit-mode or inline-descriptor change) before cancellation
 				// landed. The model restore reconciles archive/think-tool state only, so

@@ -5737,8 +5737,12 @@ export class ModelRegistry {
 		this.#suppressedSelectors.set(normalizedSelector, {
 			untilMs: Math.max(previous?.untilMs ?? 0, untilMs),
 			nonQuotaUntilMs: Math.max(previous?.nonQuotaUntilMs ?? 0, usageLimitFailureTime === undefined ? untilMs : 0),
+			// A session-scoped quota failure is evidence about that session's
+			// account pool only: it must not raise the selector-wide baseline that
+			// sessions without their own entry probe against, or a sibling's
+			// cooldown would mask this session's fresh recovery evidence.
 			usageLimitFailureTime:
-				usageLimitFailureTime === undefined
+				usageLimitFailureTime === undefined || sessionId !== undefined
 					? previous?.usageLimitFailureTime
 					: Math.max(previous?.usageLimitFailureTime ?? usageLimitFailureTime, usageLimitFailureTime),
 			usageLimitFailureTimeBySession,
@@ -5801,12 +5805,13 @@ export class ModelRegistry {
 		const model = this.find(provider, modelId);
 		if (!model) return true;
 		try {
+			const usageAfter = Math.max(failureTime, Date.now() - RECOVERY_EVIDENCE_MAX_AGE_MS);
 			const health = await this.authStorage.health.model(provider, {
 				modelId,
 				baseUrl: model.baseUrl,
 				sessionId: options.sessionId,
 				reserveFraction: options.reserveFraction,
-				usageAfter: Math.max(failureTime, Date.now() - RECOVERY_EVIDENCE_MAX_AGE_MS),
+				usageAfter,
 				signal: options.signal,
 			});
 			if (options.signal?.aborted) return true;
@@ -5826,7 +5831,24 @@ export class ModelRegistry {
 				return currentSessionUntilMs === undefined || currentSessionUntilMs > Date.now();
 			}
 			const replacement = this.#activeSuppressedRecord(normalizedSelector);
-			if (replacement !== undefined && replacement.record !== record) return true;
+			if (replacement !== undefined && replacement.record !== record) {
+				// A concurrent update landed while the probe ran. Record identity alone
+				// must not discard the fresh healthy evidence: a sibling session's
+				// quota-only cooldown merges its per-session entries into a new record
+				// object without touching this session's deadline, this session's
+				// failure baseline, or the selector-wide non-quota block. Revalidate
+				// only what this evidence cannot override: a new non-quota block, or a
+				// failure baseline for this probe that postdates the `usageAfter` the
+				// health query used (a later lookup re-probes with the newer baseline).
+				const current = replacement.record;
+				if (current.nonQuotaUntilMs > record.nonQuotaUntilMs && current.nonQuotaUntilMs > Date.now()) return true;
+				const currentSessionFailureTime =
+					options.sessionId !== undefined
+						? current.usageLimitFailureTimeBySession?.get(options.sessionId)
+						: undefined;
+				const currentFailureTime = currentSessionFailureTime ?? current.usageLimitFailureTime;
+				if (currentFailureTime !== undefined && currentFailureTime > usageAfter) return true;
+			}
 			// Fresh healthy evidence recovered this selector. If the session's pinned
 			// account only recovered into reserve while a sibling is healthy, release
 			// the warm pin (as the usage preflight does) so the restored request uses

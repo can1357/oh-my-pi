@@ -392,6 +392,99 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(emittedEvents).toEqual([]);
 	});
 
+	it("lands the effort restore on the doomed branch when a later fallback hop is cancelled", async () => {
+		const firstHop = getBundledModel("openai", "gpt-4o-mini");
+		if (!firstHop) throw new Error("Expected bundled fallback model");
+		const secondHop = getBundledModel("google", "gemini-2.5-flash");
+		if (!secondHop) throw new Error("Expected bundled second-hop model");
+		let activeModel: Model = model;
+		let thinking: string | undefined = "high";
+		const journal: string[] = [];
+		const discardedIds: string[] = [];
+		const host = createHost(model, modelRegistry);
+		host.model = () => activeModel;
+		host.thinkingLevel = () => thinking as never;
+		host.configuredThinkingLevel = () => thinking as never;
+		host.setThinkingLevel = level => {
+			journal.push(`thinking:${String(level)}`);
+			thinking = level as string | undefined;
+		};
+		host.sessionManager = {
+			appendModelChange: (selector: string) => {
+				journal.push(`model-change:${selector}`);
+				return `model-change-${journal.filter(entry => entry.startsWith("model-change:")).length}`;
+			},
+			getLeafId: () => null,
+			discardEntryDurably: async (id: string) => {
+				journal.push(`discard:${id}`);
+				discardedIds.push(id);
+			},
+			getSessionId: () => "replay-unsafe-session",
+		} as never;
+		host.setModelWithProviderSessionReset = async nextModel => {
+			activeModel = nextModel;
+		};
+		const recovery = new TurnRecovery(host);
+
+		// The first hop applies and stays active at `low`.
+		expect(
+			await recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${firstHop.provider}/${firstHop.id}:low`,
+					provider: firstHop.provider,
+					id: firstHop.id,
+					thinkingLevel: "low" as never,
+				},
+				`${model.provider}/${model.id}:high`,
+				{ apiKey: "***", cause: { trigger: "request-error" } },
+			),
+		).toBe(true);
+		expect(thinking).toBe("low");
+
+		// A second hop that changes effort is applied, then cancellation lands
+		// during its post-swap synchronization.
+		const secondSyncStarted = Promise.withResolvers<void>();
+		const releaseSecondSync = Promise.withResolvers<void>();
+		let syncCalls = 0;
+		host.syncAfterModelChange = async () => {
+			syncCalls++;
+			if (syncCalls === 1) {
+				secondSyncStarted.resolve();
+				await releaseSecondSync.promise;
+			}
+		};
+		const controller = new AbortController();
+		const applying = recovery.applyRetryFallbackCandidate(
+			"default",
+			{
+				raw: `${secondHop.provider}/${secondHop.id}:minimal`,
+				provider: secondHop.provider,
+				id: secondHop.id,
+				thinkingLevel: "minimal" as never,
+			},
+			`${firstHop.provider}/${firstHop.id}:low`,
+			{ apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+		);
+		await secondSyncStarted.promise;
+		controller.abort();
+		releaseSecondSync.resolve();
+
+		expect(await applying).toBe(false);
+		// The model and live effort roll back to the surviving first hop.
+		expect(activeModel).toBe(firstHop);
+		expect(thinking).toBe("low");
+		expect(discardedIds).toEqual(["model-change-2"]);
+		// The surviving hop's effort reapply must be journaled while the cancelled
+		// hop's `model_change` is still the branch tip, so the durable discard
+		// removes the write with the doomed branch and the first hop's fallback
+		// provenance is what persists for a later resume.
+		const restoreIndex = journal.indexOf("thinking:low", journal.indexOf("thinking:minimal"));
+		const discardIndex = journal.indexOf("discard:model-change-2");
+		expect(restoreIndex).toBeGreaterThanOrEqual(0);
+		expect(discardIndex).toBeGreaterThan(restoreIndex);
+	});
+
 	it("restores the fallback effort when cancellation lands during a primary restore", async () => {
 		const fallback = getBundledModel("openai", "gpt-4o-mini");
 		if (!fallback) throw new Error("Expected bundled fallback model");
@@ -505,6 +598,54 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const fixedContext = buildSessionContext(sessionManager.getEntries());
 		expect(fixedContext.thinkingLevel).toBe("high");
 		expect(fixedContext.models.default).toBe(primarySelector);
+		await sessionManager.close();
+	});
+
+	it("keeps first-hop effort provenance in the journal when a later hop is cancelled", async () => {
+		// Replay the persisted journal of a cancelled second fallback hop: the
+		// hop's doomed branch (its `model_change` and the effort reapply under it)
+		// must be discarded as a unit. A restore write landing after the discard
+		// appended an ordinary `thinking_level_change(low)` to the surviving
+		// branch, which `buildSessionContext()` read as a non-fallback effort
+		// selection and a later resume applied to the primary.
+		const firstHop = getBundledModel("openai", "gpt-4o-mini");
+		if (!firstHop) throw new Error("Expected bundled fallback model");
+		const secondHop = getBundledModel("google", "gemini-2.5-flash");
+		if (!secondHop) throw new Error("Expected bundled second-hop model");
+		const temp = TempDir.createSync("@omp-cancelled-second-hop-journal-");
+		const sessionManager = SessionManager.create(temp.path());
+		const primarySelector = `${model.provider}/${model.id}:high`;
+		const firstHopSelector = `${firstHop.provider}/${firstHop.id}:low`;
+		const secondHopSelector = `${secondHop.provider}/${secondHop.id}:minimal`;
+
+		// Real journal order: primary at `high`, then the first hop's
+		// fallback-tagged `model_change` and its `low` thinking entry.
+		sessionManager.appendModelChange(primarySelector);
+		sessionManager.appendThinkingLevelChange("high", "high");
+		sessionManager.appendModelChange(firstHopSelector, "fallback", {
+			fallback: { from: primarySelector, trigger: "request-error" },
+		});
+		sessionManager.appendThinkingLevelChange("low", "low");
+
+		// The cancelled second hop's branch: its fallback-tagged `model_change`,
+		// the hop's `minimal` thinking write, and the surviving hop's effort
+		// reapply (`low`) journaled on the doomed branch before the discard.
+		const secondHopChangeId = sessionManager.appendModelChange(secondHopSelector, "fallback", {
+			fallback: { from: firstHopSelector, trigger: "request-error" },
+		});
+		sessionManager.appendThinkingLevelChange("minimal", "minimal");
+		sessionManager.appendThinkingLevelChange("low", "low");
+
+		// With the branch still present, the last ordinary selection reads `low`.
+		expect(buildSessionContext(sessionManager.getEntries()).thinkingLevel).toBe("low");
+
+		await sessionManager.discardEntryDurably(secondHopChangeId);
+
+		// After the discard, only the first hop's provenance remains, so a later
+		// close/resume still restores the primary at its original effort.
+		const context = buildSessionContext(sessionManager.getEntries());
+		expect(context.thinkingLevel).toBe("high");
+		expect(context.models.default).toBe(primarySelector);
 		await sessionManager.close();
 	});
 
