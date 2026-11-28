@@ -176,7 +176,7 @@ fn face_rank(face: &FaceInfo, cjk: bool) -> (usize, bool, u16, bool, &str, &str)
 				.iter()
 				.any(|(family, _)| family.starts_with(prefix))
 		})
-		.unwrap_or(preferred.len() + usize::from(!cjk && !face.monospaced));
+		.unwrap_or_else(|| preferred.len() + usize::from(!cjk && !face.monospaced));
 	(
 		rank,
 		face.style != Style::Normal,
