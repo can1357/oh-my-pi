@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the bash tool's built-in `grep` matching only ASCII letters with `[[:alpha:]]`, `[[:alnum:]]`, `[[:upper:]]` and `[[:lower:]]` in a UTF-8 locale, where GNU grep matches every letter
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
