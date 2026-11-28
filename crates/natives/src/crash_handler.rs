@@ -357,11 +357,13 @@ fn resolve_module(addr: usize) -> Option<ResolvedModule> {
 
 #[cfg(unix)]
 fn capture_raw_frames(buf: &mut [usize; MAX_RAW_FRAMES]) -> usize {
-	#[repr(C)]
-	enum UnwindReasonCode {
-		NoReason   = 0,
-		EndOfStack = 5,
-	}
+	// `_Unwind_Reason_Code` is a C enum, but unwinders return values beyond the
+	// two used here (libgcc reports `_URC_FATAL_PHASE1_ERROR` when the callback
+	// stops the walk early), so model it as a plain `c_int` rather than a Rust
+	// enum, where an unlisted discriminant would be undefined behavior.
+	type UnwindReasonCode = std::ffi::c_int;
+	const URC_NO_REASON: UnwindReasonCode = 0;
+	const URC_END_OF_STACK: UnwindReasonCode = 5;
 	unsafe extern "C" {
 		fn _Unwind_Backtrace(
 			trace: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> UnwindReasonCode,
@@ -383,16 +385,16 @@ fn capture_raw_frames(buf: &mut [usize; MAX_RAW_FRAMES]) -> usize {
 		let ip = unsafe { _Unwind_GetIP(ctx) };
 		if state.skip > 0 {
 			state.skip -= 1;
-			return UnwindReasonCode::NoReason;
+			return URC_NO_REASON;
 		}
 		if ip != 0 {
 			if state.len >= MAX_RAW_FRAMES {
-				return UnwindReasonCode::EndOfStack;
+				return URC_END_OF_STACK;
 			}
 			state.buf[state.len] = ip;
 			state.len += 1;
 		}
-		UnwindReasonCode::NoReason
+		URC_NO_REASON
 	}
 	let mut state = WalkState { buf, len: 0, skip: 1 };
 	// SAFETY: `step` does not unwind and only mutates `state` for the duration
@@ -739,6 +741,21 @@ mod tests {
 		append_raw_frames_str(&mut expected, &[ip, 0]);
 		assert_eq!(text, expected);
 		assert!(text.contains(&format!("({}+{rva:#x})", m.name())), "unexpected output: {text}");
+	}
+
+	#[test]
+	fn raw_frame_capture_stops_at_cap_on_deep_stacks() {
+		#[inline(never)]
+		fn recurse(depth: usize, buf: &mut [usize; MAX_RAW_FRAMES]) -> usize {
+			if depth == 0 {
+				return capture_raw_frames(buf);
+			}
+			std::hint::black_box(recurse(std::hint::black_box(depth - 1), buf))
+		}
+		let mut buf = [0usize; MAX_RAW_FRAMES];
+		let len = recurse(MAX_RAW_FRAMES * 2, &mut buf);
+		assert_eq!(len, MAX_RAW_FRAMES);
+		assert!(buf.iter().all(|&ip| ip != 0), "captured a null frame: {buf:x?}");
 	}
 
 	#[test]
