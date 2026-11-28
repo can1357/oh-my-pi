@@ -344,6 +344,7 @@ export interface TurnRecoveryHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		onSkip?: (reason: string) => void;
 		onError?: (error: unknown) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -885,10 +886,25 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#host.agent.appendMessage(reminder);
-		this.#host.sessionManager.appendMessage(reminder);
+		const reminderEntryId = this.#host.sessionManager.appendMessage(reminder);
+		let reminderDiscarded = false;
+		const discardReminder = (): void => {
+			if (reminderDiscarded) return;
+			reminderDiscarded = true;
+			const messages = this.#host.agent.state.messages;
+			const index = messages.lastIndexOf(reminder);
+			if (index !== -1) {
+				this.#host.agent.replaceMessages(messages.toSpliced(index, 1));
+			}
+			if (reminderEntryId) {
+				void this.#host.sessionManager.discardEntryDurably(reminderEntryId);
+			}
+		};
 		this.#host.scheduleAgentContinue({
 			source: "classifier-refusal-continue",
 			generation: this.#host.promptGeneration(),
+			onSkip: discardReminder,
+			onError: discardReminder,
 		});
 		return true;
 	}
