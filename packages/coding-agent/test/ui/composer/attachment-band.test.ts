@@ -12,6 +12,7 @@ import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Composer, ComposerChips } from "../../../src/ui/composer";
 
@@ -51,6 +52,8 @@ describe("attachment band pictures", () => {
 			const picture = card?.c?.[0]?.p;
 			expect(picture).toMatchObject({ w: 640, h: 480, alt: composer.chipLabel("image", 1) });
 			expect(card?.c?.[1]?.p).toMatchObject({ spans: [{ t: "640x480" }] });
+			expect(card?.p?.kind).toBe("image");
+			expect(card?.p).not.toHaveProperty("expansion");
 			// The bytes are registered: the native backend uploads only blobs it can read back.
 			const blob = String(picture?.blob);
 			expect(Buffer.from(getBlob(blob)?.bytes ?? []).toString("base64")).toBe(PNG_1PX);
@@ -78,6 +81,8 @@ describe("attachment band pictures", () => {
 				multiplexer: null,
 				textSizing: false,
 				tsp: false,
+				emoji: CONSERVATIVE_EMOJI,
+				styledUnderlines: false,
 			});
 			const placeholders = signal(false);
 			const images = new TerminalImages({ capabilities: caps, placeholders });
@@ -97,6 +102,21 @@ describe("attachment band pictures", () => {
 			expect(cells).toEqual([10, 10, 10, 10]);
 			expect(interior().join("\n")).not.toContain(glyph);
 			expect(images.takeSequences()).toContain("a=t");
+			dispose();
+		});
+	});
+});
+
+describe("attachment band paste cards", () => {
+	test("a paste card names its kind and carries the full pasted text", () => {
+		createRoot(dispose => {
+			const composer = new Composer();
+			const pasted = "one\ntwo\nthree\nfour\nfive\nsix";
+			composer.insertAtom(composer.chipLabel("paste", 1), pasted, { kind: "paste" });
+			const band: JSXNode = ComposerChips({ composer });
+			if (!isUiNode(band)) throw new Error("the band is one node");
+			const [card] = (describeTree(band, staticEnvironment(currentTheme())) as NativeNode).c ?? [];
+			expect(card?.p).toMatchObject({ kind: "paste", expansion: pasted });
 			dispose();
 		});
 	});

@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
+import { formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
@@ -45,6 +46,19 @@ import {
 	cfgShellPath,
 	type ShellMinimizerSettings,
 } from "./settings";
+
+/**
+ * Environment naming the agent session a command runs for: `PI_SESSION_ID` and
+ * `PI_SESSION_FILE` (its transcript's absolute path). Every command omp runs
+ * for a session carries it (bash tool calls and their services, eval `sh()`,
+ * `!` commands, loop conditions, autoresearch runs), so programs such as
+ * `ovnfs new` can tie what they create to the session. Both keys are always
+ * set: an empty value replaces a stale one inherited from a parent omp
+ * process, since an env overlay cannot unset.
+ */
+export function sessionShellEnv(session: { id?: string | null; file?: string | null }): Record<string, string> {
+	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
+}
 
 export interface BashExecutorOptions {
 	cwd?: string;
@@ -260,7 +274,7 @@ export interface DirenvPreflightOptions {
  * variables the `.envrc` removes (skipping any the caller re-supplied).
  *
  * Returns the possibly-prefixed command plus the merged env, or the inputs
- * unchanged (`env` = `callerEnv`) when direnv is off, absent, or has no `.envrc`.
+ * unchanged (`env` = `callerEnv`) when direnv is off or no trusted environment loaded.
  * Pure transform: does NOT layer non-interactive env defaults — that stays the
  * caller's job (so interactive PTY/ACP paths keep their own env shape).
  */
@@ -276,7 +290,7 @@ export async function applyDirenvPreflight(
 	// backend routes through here, so the clamp lives in one place.
 	const loadTimeoutMs =
 		opts.callerTimeoutMs !== undefined && opts.callerTimeoutMs > 0
-			? Math.min(opts.timeoutMs ?? opts.callerTimeoutMs, opts.callerTimeoutMs)
+			? Math.min(opts.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default, opts.callerTimeoutMs)
 			: opts.timeoutMs;
 	const direnvDiff =
 		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
@@ -290,7 +304,7 @@ export async function applyDirenvPreflight(
 	// real `unset` for those — unless the caller re-supplied the same var
 	// explicitly, in which case the caller wins.
 	const direnvUnsets = direnvDiff.unset.filter(
-		name => !(opts.callerEnv && name in opts.callerEnv) && SAFE_ENV_NAME.test(name),
+		name => !(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) && SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
 	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
@@ -731,18 +745,14 @@ async function executeUserShellPty(run: {
 			exitCode: undefined,
 			cancelled: true,
 			timedOut: true,
-			...(await run.dump(
-				run.timeoutMs !== undefined
-					? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-					: "Command timed out",
-			)),
+			...(await run.dump(formatTimeoutNotice(run.timeoutMs))),
 		};
 	}
 	if (result.cancelled) {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump("Command cancelled")),
+			...(await run.dump("cancelled")),
 		};
 	}
 	return {
@@ -855,7 +865,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await dump("Command cancelled")),
+			...(await dump("cancelled")),
 		};
 	}
 
@@ -1033,16 +1043,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			if (winner.kind === "abort") {
 				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
 			}
-			let notice = "Command cancelled";
+			let notice = "cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
-				const seconds = Math.round(deadlineTimeoutMs / 1000);
 				// With an explicit timeout the native shell owns enforcement and
 				// this JS timer is only a backstop. If it still wins, the native
 				// run never returned — any output is stuck in the undrained pipe,
 				// so this is not a confirmed empty run (#10308).
-				notice = nativeOwnsTimeout
-					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
-					: `Command timed out after ${seconds} seconds`;
+				notice = formatTimeoutNotice(deadlineTimeoutMs);
+				if (nativeOwnsTimeout) notice += "; shell unresponsive, output may be incomplete";
 			}
 			return {
 				exitCode: undefined,
@@ -1059,9 +1067,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 		// Handle timeout
 		if (winner.result.timedOut) {
-			const annotation = options?.timeout
-				? `Command timed out after ${Math.round(options.timeout / 1000)} seconds`
-				: "Command timed out";
+			const annotation = formatTimeoutNotice(options?.timeout || undefined);
 			return {
 				exitCode: undefined,
 				cancelled: true,
@@ -1079,7 +1085,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cancelled: true,
 				...settleTrace(),
 				...(await settleFork()),
-				...(await dump("Command cancelled")),
+				...(await dump("cancelled")),
 			};
 		}
 

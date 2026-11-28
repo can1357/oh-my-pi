@@ -4,7 +4,34 @@
 
 ### Added
 
-- Added `Agent.continue(signal, { queuedOnly: true })` so hosts can start an idle turn with queued input without making a separate model call on the current context.
+- Added `Agent.inheritToolDescriptions()` and `Agent.normalizedTools()` so forked agents can reuse their owner's tool descriptions and share prompt-cache entries when only wording differs.
+- Added `CompactionSettings.summaryMaxTokens` to control the output budget for regular compaction summaries while retaining as much fitting history as possible.
+
+### Changed
+
+- Capped the default reserve-based compaction threshold at 690,000 tokens for very large context windows. Explicit percentage thresholds, fixed triggers, and `baseWindowTokens` values remain unchanged.
+
+### Fixed
+
+- Fixed turn-end hooks so `AgentTurnEndContext.unresolvedToolCallIds` includes tool calls that did not resolve to a named tool.
+- Capped generated handoff summaries at `MAX_SUMMARY_TOKENS`, preventing unbounded output when the server does not provide its own limit.
+- Reduced authentication-gateway request size by excluding internal host state from tool definitions.
+- Fixed OpenTelemetry chat spans reporting the model that actually generated the response.
+- Fixed context recovery so replacing tool results with a recovery placeholder consistently reduces context size.
+- Fixed context-size reporting for status displays and compaction to account for Python output, `@file` mentions, and terminal images while excluding output that is not sent in requests.
+- Fixed token counting for stored custom messages with non-text, non-block content.
+- Fixed compaction cancellation and failure handling so outstanding summary work is stopped promptly.
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added `Agent.peekDeliveringMessages(queue?)` for queued input on its way into the next request that the transcript has not recorded yet; queue listeners hear when it lands.
+- Added `Agent.continue(signal, { queuedOnly: true })` to start an idle turn using queued input without making a separate model call for the current context.
+
+### Changed
+
+- Debug logs now time the wait between dequeuing input and the model request that carries it, by phase.
 
 ## [19.2.0] - 2026-11-25
 

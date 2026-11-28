@@ -31,6 +31,7 @@ import type {
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
+import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
@@ -56,7 +57,7 @@ import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/ap
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
-import type { OverlayHandle, OverlayOptions } from "../../ui/shell";
+import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
 import { findNode } from "../../ui/styles/panels/common";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
@@ -116,11 +117,6 @@ function withTerminalLauncher(uiContext: ExtensionUIContext, hasUI: boolean): Ex
 		writable: true,
 	};
 	return Object.create(Object.getPrototypeOf(uiContext), descriptors) as ExtensionUIContext;
-}
-
-async function editDialogExternally(text: string): Promise<string | null> {
-	const command = getEditorCommand();
-	return command ? openInEditor(command, text) : null;
 }
 
 interface CollabWinner<T> {
@@ -207,6 +203,12 @@ export class ExtensionUiController {
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
+	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
+	#editDialogExternally = async (text: string): Promise<string | null> => {
+		const command = getEditorCommand();
+		return command ? this.ctx.suspend(() => openInEditor(command, text)) : null;
+	};
+
 	#syncExtensionComposerShapes(): void {
 		this.disposeComposerShapes();
 		for (const definition of this.ctx.session.extensionRunner?.getComposerShapes() ?? []) {
@@ -246,7 +248,7 @@ export class ExtensionUiController {
 	 */
 	async initHooksAndCustomTools(): Promise<void> {
 		// Create and set hook & tool UI context
-		const uiContext: ExtensionUIContext = {
+		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
@@ -263,6 +265,7 @@ export class ExtensionUiController {
 			setStatus: (key, text) => this.setHookStatus(key, text),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
+			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
 			custom: (factory, options) => this.showHookCustom(factory, options),
 			setEditorText: text => this.ctx.composer.setText(text),
@@ -487,10 +490,10 @@ export class ExtensionUiController {
 	 * Set widget `key` above or below the composer: lines as they are; a factory's output (pi-tui
 	 * nodes or a rows object) adapted, repainting rows when the factory's host asks.
 	 */
-	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void {
+	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions, owner?: string): void {
 		const placement = options?.placement ?? "aboveEditor";
 		if (content === undefined || Array.isArray(content)) {
-			this.ctx.hud.widgets.set(key, content, placement);
+			this.ctx.hud.widgets.set(key, content, placement, owner);
 			return;
 		}
 		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
@@ -504,6 +507,7 @@ export class ExtensionUiController {
 				});
 			},
 			placement,
+			owner,
 		);
 	}
 
@@ -1166,7 +1170,7 @@ export class ExtensionUiController {
 							prefill,
 							options: {
 								promptStyle: true,
-								externalEditor: editDialogExternally,
+								externalEditor: this.#editDialogExternally,
 								question: prompt.question,
 								maxHeight: this.#dialogEditorRows(),
 								...options,
@@ -1564,7 +1568,7 @@ export class ExtensionUiController {
 						prefill,
 						options: {
 							...editorOptions,
-							externalEditor: editDialogExternally,
+							externalEditor: this.#editDialogExternally,
 							maxHeight: this.#dialogEditorRows(),
 						},
 						vim: this.ctx.dialogVim(),
@@ -1653,13 +1657,21 @@ export class ExtensionUiController {
 					handle = this.ctx.shell.overlays.show(
 						() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
 						// A view that is its own sheet takes the keys on the screen inside it.
-						{ focus: root => (node && node !== root ? node : (root.children()[0] ?? root)) },
+						{
+							focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+							mouse: options.mouse,
+						},
 					);
 					options.onHandle?.({
 						get closed() {
 							return handle?.closed ?? true;
 						},
 						close: () => handle?.close(),
+						isFocused: () => {
+							if (!handle || handle.closed) return false;
+							const holder = this.ctx.shell.focused();
+							return holder !== null && (holder === handle.node || within(holder, handle.node));
+						},
 					});
 					return;
 				}

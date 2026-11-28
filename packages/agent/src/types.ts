@@ -25,6 +25,7 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
+import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { AgentTelemetryConfig } from "./telemetry";
 
@@ -101,6 +102,8 @@ export interface AgentTurnEndContext {
 	additionalMessages?: AgentMessage[];
 	/** True when the current tool-loop batch is continuing without yielding to post-turn steering. */
 	willContinue: boolean;
+	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
+	unresolvedToolCallIds?: string[];
 }
 
 export interface AgentPreModelCallStop {
@@ -287,6 +290,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
+
+	/** A fork's owner-worded tool descriptions; see {@link InheritedToolDescriptions}. */
+	inheritedToolDescriptions?: InheritedToolDescriptions;
 
 	/**
 	 * Resolves the API key or resolver for the current model before each LLM call.
@@ -1124,7 +1130,7 @@ export type ToolLoadMode = "essential" | "discoverable";
  * - object form — adds a `reason` (shown in the prompt) and/or `override: true`
  *   (force-prompt even in modes that would otherwise auto-approve this tier).
  *   `policy: "deny"` blocks the call at the approval gate.
- * - function — dynamic, given parsed args. Returns either form above.
+ * - function — dynamic, given parsed args and an optional {@link ToolApprovalQuery}. Returns either form above.
  *
  * Omitted approvals are treated as "exec" by callers that enforce approvals.
  */
@@ -1136,7 +1142,19 @@ export type ToolApprovalDecision =
 			override?: boolean;
 			policy?: "allow" | "deny" | "prompt";
 	  };
-export type ToolApproval = ToolApprovalDecision | ((args: unknown, context?: AgentToolContext) => ToolApprovalDecision);
+export type ToolApproval =
+	| ToolApprovalDecision
+	| ((args: unknown, context?: AgentToolContext, query?: ToolApprovalQuery) => ToolApprovalDecision);
+
+/** How the caller of a dynamic {@link ToolApproval} uses its decision. */
+export interface ToolApprovalQuery {
+	/**
+	 * `false` when only `tier` and an explicit `policy` can affect the outcome: the gate
+	 * auto-approves every tier (yolo), or the caller reads just the tier. The tool may then
+	 * skip work that only feeds a prompt (`override`, `reason`). Absent means it may prompt.
+	 */
+	prompts?: boolean;
+}
 
 /**
  * Context passed to tool execution.

@@ -2,15 +2,32 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed the unused `getToolsDir()` export; custom tool discovery is unchanged.
+- Updated `@oh-my-pi/pi-utils/chalk` color detection to occur on first use. Replace the removed `supportsColor` and `supportsColorStderr` exports with `detectColorLevel(process.env, Boolean(stream.isTTY))`.
+
 ### Added
 
-- Added `pathExists()`, which reports a missing path as `false` and rethrows any other filesystem error ([#20483](https://github.com/can1357/oh-my-pi/pull/20483) by [@H4vC](https://github.com/H4vC))
-- Added `pathIsWithinLexical()` for containment checks that use the platform's path comparison without resolving symlinks ([#20481](https://github.com/can1357/oh-my-pi/pull/20481) by [@H4vC](https://github.com/H4vC))
-- Added `errorMessage()` to `@oh-my-pi/pi-utils/type-guards` for the message text of a thrown value ([#20479](https://github.com/can1357/oh-my-pi/pull/20479) by [@H4vC](https://github.com/H4vC))
+- Added `getBunStubDir()` to expose the cache directory used by the `bun` executable stub in compiled applications.
 
 ### Fixed
 
-- Fixed path containment checks treating a file or directory whose name starts with `..` as outside its parent ([#20482](https://github.com/can1357/oh-my-pi/pull/20482) by [@H4vC](https://github.com/H4vC))
+- Fixed 429 retry guidance to honor quota reset timestamps in `rests until <ISO-8601>` responses.
+- Fixed `parseImageMetadata` so it reports dimensions for short lossless WebP (VP8L) images.
+- Fixed TLS trust configuration when using `NODE_EXTRA_CA_CERTS` with `NODE_USE_SYSTEM_CA=1`, including remote MCP HTTP/SSE requests; extra certificates now extend the system trust store ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added path utilities for checking whether a path exists and whether it is lexically contained within another path without resolving symlinks.
+- Added `errorMessage()` to `@oh-my-pi/pi-utils/type-guards` for retrieving message text from thrown values.
+- Added `Laps` for timing the phases of a multi-step async path as one log record.
+
+### Fixed
+
+- Fixed path containment checks for files and directories whose names begin with `..`.
 
 ## [19.2.0] - 2026-11-25
 
