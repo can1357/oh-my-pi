@@ -5928,6 +5928,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					} finally {
 						if (classifierRefusalContinue) this.#usagePreflightSuppressedForClassifierContinuation = false;
 					}
+					if (
+						classifierRefusalContinue &&
+						(signal.aborted ||
+							this.#isDisposed ||
+							this.#abortInProgress ||
+							this.getLastAssistantMessage()?.stopReason === "aborted")
+					) {
+						return { status: "skipped", reason: "session-unavailable" };
+					}
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
