@@ -7,6 +7,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
+import { GOAL_USAGE_ENTRY_TYPE, goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -174,6 +175,42 @@ describe("InteractiveMode goal mode integration", () => {
 
 		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
+	});
+
+	it("restores a goal with its objective and latest counters after repeated usage flushes", async () => {
+		const objective = "Ship without copying this objective on every flush";
+		await session.goalRuntime.createGoal({ objective });
+		const goalId = session.getGoalModeState()?.goal.id;
+		if (!goalId) throw new Error("expected active goal");
+
+		session.goalRuntime.onTurnStart("turn-1", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		await session.goalRuntime.flushUsage("suppressed", { input: 7, output: 0, cacheRead: 0, cacheWrite: 0 });
+		await session.goalRuntime.flushUsage("suppressed", { input: 15, output: 0, cacheRead: 0, cacheWrite: 0 });
+
+		const sessionFile = session.sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("expected persisted session file");
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		await session.sessionManager.close();
+
+		const reopened = await SessionManager.open(sessionFile);
+		try {
+			const context = reopened.buildSessionContext();
+			const entries = reopened.getEntries();
+			const usageData = entries.flatMap(entry =>
+				entry.type === "custom" && entry.customType === GOAL_USAGE_ENTRY_TYPE ? [entry.data] : [],
+			);
+
+			expect(context.mode).toBe("goal");
+			expect(goalFromModeData(context.modeData)).toMatchObject({ id: goalId, objective, tokensUsed: 15 });
+			expect(usageData).toEqual([
+				{ id: goalId, tokensUsed: 7, timeUsedSeconds: expect.any(Number), updatedAt: expect.any(Number) },
+				{ id: goalId, tokensUsed: 15, timeUsedSeconds: expect.any(Number), updatedAt: expect.any(Number) },
+			]);
+			expect(entries.filter(entry => entry.type === "mode_change" && entry.mode === "goal")).toHaveLength(1);
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	type DraftInput = Pick<SubmittedUserInput, "images" | "imageLinks">;

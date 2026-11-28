@@ -34,6 +34,19 @@
 - The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
 - Spotlight now shows an eval cell's output whole up to ~12k characters when the cell read the session archive (`archive.*`), like a sub-agent's report; cut, 4 in 10 of them were read straight back
+- After a fork or branch, the status line's cost starts from zero and shows the session's earlier spend in brackets, such as `$0.42 [$3.10]`.
+- The agent no longer declines work beyond the literal request as out of scope. It removes old aliases and shims only when replacing or renaming existing code. Before finishing a change, it runs each edge case the request names instead of stopping at one quick check.
+- `/resume` shows compact results with size, age and highlighted matches, opens and filters large histories faster, and ranks prompt matches better. Tab keeps your search and groups sessions by folder.
+- `@` completion: Tab picks the row you highlighted, folder completion lists every entry, and the list no longer flashes unrelated files while you type. In Tern, typed text stays in the message and the list reads upward with the best match at the bottom.
+- `timeout` in the bash tool now also kills processes its command leaves running, except `nohup` programs, self-detaching daemons and `timeout --foreground`.
+- The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
+- `/resume` shows compact results with size, age, and highlighted matching passages. Tab keeps your search and groups sessions under their folders from the first results.
+- Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
+- On a bare `@`, Tab now picks a row you highlighted with the arrow keys instead of moving to the next scope.
+- Subagents no longer spawn their own subagents by default: `task.maxRecursionDepth` now defaults to `1`. Set it to `2` or higher (or `-1` for unlimited) to restore nesting.
+- `timeout` in the bash tool now also kills what its command leaves running once the command ends, such as a server a test started and never stopped. Programs started with `nohup`, daemons that detach themselves, and everything under `timeout --foreground` keep running.
+- In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
+- `goal` usage flushes persist only counters instead of copying the full objective. Reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed
 
@@ -1337,7 +1350,6 @@
 - Clarified tool and internal-URL descriptions for `history://` concise transcripts, `proc://` job retention and parked-agent lookups, and `read` JSON query text output ([#18553](https://github.com/can1357/oh-my-pi/pull/18553) by [@xiangnan0811](https://github.com/xiangnan0811))
 - Models without a delegation rule (Claude, Gemini, …) no longer get pushed to delegate: the "map unknown code via task" rule and the "Task + scout" nudges in search tool descriptions are replaced by a light suggestion to explore unfamiliar subsystems with a scout
 - In Tern, clicking an `ask` answer and then Note now annotates the answer highlighted on the question shown instead of the one just clicked ([#18551](https://github.com/can1357/oh-my-pi/pull/18551) by [@H4vC](https://github.com/H4vC))
-- `goal` usage flushes persist only counters instead of copying the full objective; reopening a session in an older omp loses usage since its last full goal record ([#18578](https://github.com/can1357/oh-my-pi/pull/18578) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed
 

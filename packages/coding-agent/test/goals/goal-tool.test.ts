@@ -35,6 +35,7 @@ function createToolHarness(initialState?: GoalModeState) {
 		getCurrentUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
 		emit: async () => {},
 		persist: () => {},
+		persistUsage: () => {},
 		sendHiddenMessage: async () => {},
 		now: () => 0,
 	});
