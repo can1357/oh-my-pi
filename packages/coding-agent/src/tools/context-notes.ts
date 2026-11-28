@@ -135,8 +135,11 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 		const currentManager = getExperimentalContextSession(this.session);
 		// Entries appended to this branch while the disk write awaits (tool-event journal writes) keep the
 		// captured leaf on it, so the note still belongs there; only a captured leaf that left it is a switch.
-		const leafLeftBranch =
-			branchLeafId !== undefined && !manager.getBranch().some(entry => entry.id === branchLeafId);
+		const branch = manager.getBranch();
+		const leafIndex = branch.findIndex(entry => entry.id === branchLeafId);
+		const leafLeftBranch = branchLeafId !== undefined && leafIndex < 0;
+		// A /clear appends reset_boundary after the captured leaf; a notebook prepared before it must stay hidden.
+		const resetAfterLeaf = branch.slice(leafIndex + 1).some(entry => entry.type === "reset_boundary");
 		if (
 			currentManager !== manager ||
 			this.session.isDisposed?.() ||
@@ -144,7 +147,8 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 			this.session.getSessionId?.() !== ownerId ||
 			manager.getSessionId?.() !== ownerId ||
 			manager.branchNavigationRevision !== navigationRevision ||
-			leafLeftBranch
+			leafLeftBranch ||
+			resetAfterLeaf
 		) {
 			throw new ToolError("Experimental context notes were not saved because the session branch changed.");
 		}
