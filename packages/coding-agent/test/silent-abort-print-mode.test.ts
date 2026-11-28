@@ -59,6 +59,7 @@ function createMockSession(
 		subscribe: () => () => {},
 		prompt: async () => {},
 		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
