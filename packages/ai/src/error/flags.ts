@@ -829,10 +829,7 @@ export function classify(error: unknown, api?: Api): number {
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
 				}
-				if (
-					CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) &&
-					!isUsageLimitStatus(status(link) ?? governingStatus)
-				) {
+				if (CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) && !isUsageLimitStatus(status(link) ?? governingStatus)) {
 					kinds |= Flag.ContextOverflow;
 				}
 			}
