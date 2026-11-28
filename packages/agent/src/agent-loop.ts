@@ -3258,7 +3258,9 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
  * `message_start`/`message_end` (the streamed path) that makes the revision the
  * single source of truth — history, execution events, persistence, provider
  * replay, concurrency scheduling, and `tool.execute` all agree. Id repair in
- * {@link ensureUniqueToolCallIds} follows the same rule. Failures are recorded
+ * {@link ensureUniqueToolCallIds} follows the same rule. Any other difference
+ * between the record and the dispatched arguments (validation normalization, an
+ * in-place hook edit) marks the call `argumentsDiverged`. Failures are recorded
  * per call and surfaced by `executeToolCalls` at the record's scheduled slot.
  */
 async function prepareToolCallDispatch(
@@ -3327,7 +3329,10 @@ async function prepareToolCallDispatch(
 		const effectiveArgs = validate(argsForExecution);
 		if (effectiveArgs === undefined) continue;
 		entry.args = effectiveArgs;
-		if (!beforeToolCall || !tool) continue;
+		if (!beforeToolCall || !tool) {
+			markArgumentDivergence(toolCall, effectiveArgs);
+			continue;
+		}
 		let beforeResult: BeforeToolCallResult | undefined;
 		try {
 			beforeResult = await beforeToolCall(
@@ -3361,8 +3366,48 @@ async function prepareToolCallDispatch(
 			delete toolCall.intentStripped;
 			entry.args = revised;
 		}
+		markArgumentDivergence(toolCall, entry.args);
 	}
 	return prepared;
+}
+
+/**
+ * Mark `toolCall` when the arguments its tool is dispatched with are not
+ * exactly its recorded `arguments` (minus a top-level `i` intent tracing
+ * stripped): validation normalized them, or a `beforeToolCall` hook edited them
+ * in place, which reaches `tool.execute` but not the record when validation or
+ * intent extraction handed the hook a copy. Readers that key on recorded
+ * arguments (compaction dedupe) cannot see what such a call ran with.
+ */
+function markArgumentDivergence(toolCall: AgentToolCall, dispatched: Record<string, unknown>): void {
+	let recorded = toolCall.arguments as Record<string, unknown>;
+	if (toolCall.intentStripped === true) {
+		const { [INTENT_FIELD]: _intent, ...rest } = recorded;
+		recorded = rest;
+	}
+	if (!sameValueTree(dispatched, recorded, [])) toolCall.argumentsDiverged = true;
+}
+
+/**
+ * Whether `a` and `b` are one value as a tool could observe it: primitives
+ * equal under `Object.is`, objects sharing a prototype whose own keys (symbols,
+ * array holes and extra array keys included) match with equal values. A cycle
+ * reads as unequal, so the walk always ends.
+ */
+function sameValueTree(a: unknown, b: unknown, ancestors: object[]): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+	if (ancestors.includes(a) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+	const keys = Reflect.ownKeys(a);
+	if (keys.length !== Reflect.ownKeys(b).length) return false;
+	const left = a as Record<PropertyKey, unknown>;
+	const right = b as Record<PropertyKey, unknown>;
+	ancestors.push(a);
+	for (const key of keys) {
+		if (!Object.hasOwn(right, key) || !sameValueTree(left[key], right[key], ancestors)) return false;
+	}
+	ancestors.pop();
+	return true;
 }
 
 /**

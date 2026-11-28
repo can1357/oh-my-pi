@@ -639,6 +639,78 @@ describe("agentLoop with AgentMessage", () => {
 		expect(call?.type === "toolCall" && call.intentStripped).toBeUndefined();
 	});
 
+	it("records argumentsDiverged only when the tool runs with arguments other than the record", async () => {
+		const executed: Record<string, unknown> = {};
+		const execute: AgentTool["execute"] = async (toolCallId, params) => {
+			executed[toolCallId] = structuredClone(params);
+			return { content: [{ type: "text", text: "ok" }] };
+		};
+		const plain: AgentTool = {
+			name: "plain",
+			label: "Plain",
+			description: "Tool without `i`",
+			parameters: type({ label: "string" }),
+			execute,
+		};
+		const json: AgentTool = {
+			name: "json",
+			label: "Json",
+			description: "JSON-schema tool with an optional field",
+			parameters: {
+				type: "object",
+				properties: { label: { type: "string" }, note: { type: "string" } },
+				required: ["label"],
+			} as unknown as AgentTool["parameters"],
+			execute,
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [plain, json] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "edited", name: "plain", arguments: { label: "x", i: "Look" } },
+						{ type: "toolCall", id: "untouched", name: "plain", arguments: { label: "x", i: "Look" } },
+						{ type: "toolCall", id: "revised", name: "plain", arguments: { label: "x" } },
+						{ type: "toolCall", id: "normalized", name: "json", arguments: { label: "x", note: null } },
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			intentTracing: true,
+			beforeToolCall: ({ toolCall, args }) => {
+				// In place: reaches the tool but not the recorded block.
+				if (toolCall.id === "edited") args.label = "y";
+				return toolCall.id === "revised" ? { args: { label: "z" } } : undefined;
+			},
+		};
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+		const calls = messages.flatMap(message =>
+			message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
+		);
+		expect(executed).toEqual({
+			edited: { label: "y" },
+			untouched: { label: "x" },
+			revised: { label: "z" },
+			normalized: { label: "x" },
+		});
+		expect(calls.map(call => [call.id, call.arguments, call.argumentsDiverged])).toEqual([
+			["edited", { label: "x", i: "Look" }, true],
+			// Only the stripped `i` differs, and the record says so.
+			["untouched", { label: "x", i: "Look" }, undefined],
+			// A revision is written back, so the record shows what ran.
+			["revised", { label: "z" }, undefined],
+			["normalized", { label: "x", note: null }, true],
+		]);
+	});
+
 	it("dispatches a tool call appended by transformAssistantMessage on a stop turn", async () => {
 		// In-text edit recovery (coding-agent) rewrites a text-only `stop` turn into
 		// a synthetic tool call inside this hook; the loop must scan tool calls

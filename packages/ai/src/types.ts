@@ -1153,6 +1153,13 @@ export interface ToolCall {
 	 */
 	intentStripped?: true;
 	/**
+	 * Set by the agent loop when this call's tool was dispatched with arguments
+	 * other than the recorded `arguments` (beyond an `i` recorded as
+	 * `intentStripped`): validation normalized them, or a `beforeToolCall` hook
+	 * edited them in place. The record then does not show what the tool ran with.
+	 */
+	argumentsDiverged?: true;
+	/**
 	 * Verbatim in-band syntax block that produced this synthetic `ptc_*` call.
 	 * Present only for owned prompt/tool-call formats; provider-native calls omit it.
 	 */

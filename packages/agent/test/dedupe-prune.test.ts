@@ -12,7 +12,7 @@ import {
 	type SessionMessageEntry,
 	type SupersedePruneConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AgentContext, AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { AgentContext, AgentLoopConfig, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { createUserMessage } from "./helpers";
@@ -87,6 +87,8 @@ function turn(
 
 /** The agent loop's record of a call whose top-level `i` it stripped as harness intent. */
 const STRIPPED = { intentStripped: true } as const;
+/** The agent loop's record of a call whose tool ran with arguments other than the recorded ones. */
+const DIVERGED = { argumentsDiverged: true } as const;
 
 function text(entry: SessionEntry): string {
 	return (((entry as SessionMessageEntry).message as ToolResultMessage).content[0] as TextContent).text;
@@ -121,7 +123,12 @@ function agentTool(name: string, parameters: AgentTool["parameters"], output: st
 }
 
 /** Run one prompt through the agent loop with intent tracing; returns `history` plus the new messages. */
-async function runLoop(tools: AgentTool[], history: AgentMessage[], calls: ToolCall[]): Promise<AgentMessage[]> {
+async function runLoop(
+	tools: AgentTool[],
+	history: AgentMessage[],
+	calls: ToolCall[],
+	config: Partial<AgentLoopConfig> = {},
+): Promise<AgentMessage[]> {
 	const responses: MockResponse[] = [...calls.map(call => ({ content: [call] })), { content: ["done"] }];
 	const mock = createMockModel({ responses });
 	const context: AgentContext = { systemPrompt: [""], messages: [...history], tools };
@@ -130,7 +137,7 @@ async function runLoop(tools: AgentTool[], history: AgentMessage[], calls: ToolC
 	const stream = agentLoop(
 		[createUserMessage("read the guide")],
 		context,
-		{ model: mock.model, convertToLlm, intentTracing: true },
+		{ model: mock.model, convertToLlm, intentTracing: true, ...config },
 		undefined,
 		mock.stream,
 	);
@@ -296,6 +303,63 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(resultText("look")).toBe(dedupedNotice("mcp__docs__page"));
 		expect(resultText("again")).toBe(STATUS_OUTPUT);
 		expect(pruned.prunedCount).toBe(1);
+	});
+
+	test("calls a beforeToolCall hook edited in place never share an identity", async () => {
+		// Both turns send the same model arguments. The hook edits the dispatched
+		// arguments in place, not as a returned revision, so the tool runs on a
+		// different path each turn while the record keeps the model's one.
+		const executed: unknown[] = [];
+		const lookup: AgentTool = {
+			...agentTool("lookup", type({ path: "string" }), STATUS_OUTPUT),
+			async execute(_toolCallId, params) {
+				executed.push(structuredClone(params));
+				return { content: [{ type: "text", text: STATUS_OUTPUT }] };
+			},
+		};
+		const targets: Record<string, string> = { first: "src/a", second: "src/b" };
+		const beforeToolCall: AgentLoopConfig["beforeToolCall"] = ({ toolCall, args }) => {
+			args.path = targets[toolCall.id];
+			return undefined;
+		};
+		const call = (id: string): ToolCall => ({ type: "toolCall", id, name: "lookup", arguments: { path: "src" } });
+
+		const history = await runLoop([lookup], [], [call("first"), call("second")], { beforeToolCall });
+		const at = Date.now();
+		const entries = history.map(message => messageEntry(message, at));
+		const recorded = history.flatMap(message =>
+			message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
+		);
+
+		expect(executed).toEqual([{ path: "src/a" }, { path: "src/b" }]);
+		expect(recorded.map(block => block.arguments)).toEqual([{ path: "src" }, { path: "src" }]);
+		expect(dedupe(entries, { now: at }).prunedCount).toBe(0);
+		for (const id of ["first", "second"]) {
+			const res = entries.find(e => (e.message as ToolResultMessage).toolCallId === id) as SessionEntry;
+			expect(text(res)).toBe(STATUS_OUTPUT);
+		}
+	});
+
+	test("a beforeToolCall hook that leaves the arguments alone keeps dedupe", async () => {
+		const lookup = agentTool("lookup", type({ path: "string" }), STATUS_OUTPUT);
+		const call = (id: string): ToolCall => ({ type: "toolCall", id, name: "lookup", arguments: { path: "src" } });
+
+		const history = await runLoop([lookup], [], [call("first"), call("second")], {
+			beforeToolCall: ({ args }) => (typeof args.path === "string" ? undefined : { block: true }),
+		});
+		const at = Date.now();
+		const entries = history.map(message => messageEntry(message, at));
+
+		expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+	});
+
+	test("a call recorded as run with other arguments is neither blanked nor a reference", () => {
+		const diverged = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0, DIVERGED);
+		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
+		const divergedAgain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 2_000, DIVERGED);
+
+		expect(dedupe([...diverged, ...plain, ...divergedAgain]).prunedCount).toBe(0);
+		for (const copy of [diverged, plain, divergedAgain]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
 	});
 
 	test("different arguments are never deduped, even with identical output", () => {

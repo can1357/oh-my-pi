@@ -487,7 +487,10 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
  * different calls. The live tools are never consulted, since an MCP
  * `tools/list_changed` can replace a schema after its calls ran. Nested `i`
  * keys are never harness intent. A call whose arguments JSON cannot encode
- * losslessly ({@link isLosslessJsonTree}) is never deduped.
+ * losslessly ({@link isLosslessJsonTree}) is never deduped, nor is one the loop
+ * marked `argumentsDiverged`: its tool ran with arguments its record does not
+ * show (normalized by validation, or edited in place by a `beforeToolCall`
+ * hook), so two equal records may stand for different inputs.
  */
 function collectDuplicateResults(
 	entries: readonly SessionEntry[],
@@ -519,7 +522,7 @@ function collectDuplicateResults(
 		const message = getToolResultMessage(entry);
 		if (!message || message.prunedAt !== undefined || message.isError === true || exclude.has(message)) continue;
 		const toolCall = toolCalls.get(message.toolCallId);
-		if (!toolCall) continue;
+		if (!toolCall || toolCall.argumentsDiverged === true) continue;
 		const shapeKey = contentShapeKey(message);
 		let bucket = byShape.get(shapeKey);
 		if (!bucket) {
