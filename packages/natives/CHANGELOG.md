@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the native addon load error printing a `curl` command for a `.node` file that no release publishes, which returned 404; it now names the release page ([#10126](https://github.com/can1357/oh-my-pi/issues/10126), [#19951](https://github.com/can1357/oh-my-pi/pull/19951) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
@@ -27,41 +31,6 @@
 
 ### Fixed
 
-- Fixed the native addon load error printing a `curl` command for a `.node` file that no release publishes, which returned 404; it now names the release page ([#10126](https://github.com/can1357/oh-my-pi/issues/10126), [#19951](https://github.com/can1357/oh-my-pi/pull/19951) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed the `sed` builtin's `n` starting the script over instead of going on with the next command (`sed 'n;d'` printed every line), made `-i` edit each file on its own as GNU sed does, and made a negated or `first~step` `c` write its text on every line it runs on ([#20929](https://github.com/can1357/oh-my-pi/pull/20929) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin ignoring the case conversions `\U`, `\L`, `\E`, `\u` and `\l` in a replacement, which now change one character to one as GNU sed does, and writing an unknown escape such as `\q` in a replacement with its backslash, or `\b` as a backspace, where GNU sed writes `q` and `b` ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin rejecting labels such as `a+b` and a command right after a label (`tx p`), and accepting whitespace other than a space or tab before a `#` comment, an `s` flag or a number argument, inside or after an address and after `!`, and a space that is not ASCII between commands, which GNU sed rejects; a CR right before the newline still ends an `s` command's flags, as in a CRLF script ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the shell's built-in `grep` in the C locale (`LC_ALL=C`) skipping lines that are not valid UTF-8, where GNU grep reads each byte as a character: `.`, bracket expressions, `-w` and `-P` now match such bytes, and a collating symbol or equivalence class of a character outside ASCII (`[[=é=]]`) is refused as in GNU grep; the built-ins that read the locale now read a name that is the codeset alone, such as `LC_CTYPE=UTF-8`, as a UTF-8 locale where the system loads it ([#20935](https://github.com/can1357/oh-my-pi/pull/20935) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin's handling of a last line that lacks its newline: a `w /dev/stdout` file keeps a missing newline of its own, `0r` under `-s` or `-i` no longer writes it before its file, and `r` (also for a file it cannot read, and after an `N` on the last line of the last file, or of each file under `-s`) and `q` write it as GNU sed does. `s///e` and `e` now strip one record delimiter (the NUL under `-z`) from the command's output and keep a carriage return ([#20936](https://github.com/can1357/oh-my-pi/pull/20936) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin reading `R d/o` and `R d/./o` (or `R d//o`) through one handle: two `R` commands now share a file only when they spell its name the same way, as GNU sed 4.9 does; `d/./o` and `d//o` read `d/o` again from its start ([#20940](https://github.com/can1357/oh-my-pi/pull/20940) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the builtin `grep -i` and `sed`'s `I` flag reading a bracket range and the dotless `ı` otherwise than GNU: `[a-Z]` is no longer refused, `[Z-a]` is, `[A-z]` no longer matches `_` in a UTF-8 locale, and there `I` and `[[:upper:]]` match `ı` ([#20959](https://github.com/can1357/oh-my-pi/pull/20959) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the bash tool's built-in `grep -L -m 0` listing no input, and `grep -m 0` refusing an invalid pattern it never uses; as in GNU grep, `-L -m 0` now lists each input after one read and runs no match, and every other `-m 0` search, `-L` under `-q` or with its output on `/dev/null` among them, exits 1 without compiling its pattern ([#20960](https://github.com/can1357/oh-my-pi/pull/20960) by [@sjawhar](https://github.com/sjawhar))
-- Reduced Snapcompact frame sizes while retaining antialiased text.
-- Improved URL reading to preserve useful tables, source-code indentation, linked content cards, meaningful button labels, and sign-in instructions while removing unrelated page content and excess whitespace.
-- Fixed `Process.terminate` so it reliably terminates descendants that start their own sessions.
-- Fixed the Linux GNU native addon so it no longer requires `libm.so.6` for Perl `POSIX` `acosh` and `asinh` builtins.
-- Fixed Wayland capture crashes caused by unreadable portal frame buffers while preserving capture from readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647)).
-- Fixed queued `Shell.run` commands so `Shell.abort()` reliably stops the command and its child processes ([#17105](https://github.com/can1357/oh-my-pi/issues/17105)).
-- Fixed the built-in `rsync` keepalive behavior during quiet periods on busy machines, preventing healthy transfers from ending with an I/O timeout ([#20763](https://github.com/can1357/oh-my-pi/pull/20763) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed Mermaid flowchart edges so connections to top-rank nodes route around other nodes instead of drawing through their boxes and labels ([#20781](https://github.com/can1357/oh-my-pi/pull/20781) by [@loishi](https://github.com/loishi)).
-- Fixed the built-in `grep -s` to suppress “Is a directory” errors for directory operands, matching GNU grep behavior ([#20901](https://github.com/can1357/oh-my-pi/pull/20901) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed native memory growth when repeatedly passing `AbortSignal` objects to native operations ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the built-in `sed` `l` command's character escaping, newline display, and zero-width folding behavior ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the macOS `computer` tool crashing on macOS 14 when interactions brought a background application to the foreground ([#20951](https://github.com/can1357/oh-my-pi/issues/20951)).
-- Fixed the bash tool crashing with a native allocation error on Windows when spawning a large binary failed under low system commit memory ([#20947](https://github.com/can1357/oh-my-pi/pull/20947) by [@pedropaulovc](https://github.com/pedropaulovc))
-- Reduced Snapcompact frame sizes with indexed PNGs while retaining antialiased text.
-- Improved URL reading to preserve model tables, source-code indentation, linked content cards, meaningful button labels, and sign-in instructions while removing unrelated news, footer content, and empty whitespace-only paragraphs.
-- Fixed `Process.terminate` so descendants that start their own sessions are still terminated reliably.
-- Fixed the Linux GNU native addon so it no longer requires `libm.so.6` for the Perl `POSIX` `acosh` and `asinh` builtins.
-- Fixed Wayland capture crashing on unreadable portal frame buffers while preserving capture from readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647))
-- Fixed `Shell.abort()` sometimes doing nothing to a `Shell.run` that was queued behind another run on the same shell, leaving the command and its child processes running ([#17105](https://github.com/can1357/oh-my-pi/issues/17105))
-- Fixed the bash tool's built-in `rsync --timeout=N` skipping a keepalive while its sender waited on a quiet peer on a busy machine, which could end a healthy transfer with `rsync: [sender] io timeout after N seconds -- exiting` (code 30) ([#20763](https://github.com/can1357/oh-my-pi/pull/20763) by [@sjawhar](https://github.com/sjawhar))
-- Fixed Mermaid flowcharts drawing edges into a top-rank node, such as two back edges into it, as a straight line through other nodes' boxes and labels with no arrowhead; those edges now route around the nodes ([#20781](https://github.com/can1357/oh-my-pi/pull/20781) by [@loishi](https://github.com/loishi))
-- Fixed the bash tool's built-in `grep -s` printing `Is a directory` for a directory operand, which GNU grep silences as it silences other unreadable inputs ([#20901](https://github.com/can1357/oh-my-pi/pull/20901) by [@sjawhar](https://github.com/sjawhar))
-- Fixed native memory growth for each new `AbortSignal` passed to a native call (each bash tool run, and grep, glob and the other calls that take a signal) ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin's `l` listing a character such as `é` as `\u00E9` instead of the octal escape of each byte (`\303\251`), a newline of the pattern space as a line break instead of `\n`, and folding before every character with `l 0` ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the bash tool's `bash` and `sh` keeping an inherited `$PWD` that names another directory, as in a shell `find -execdir` starts in a subdirectory; as bash does, a new shell keeps `$PWD` only when it names its working directory, however spelled ([#20931](https://github.com/can1357/oh-my-pi/pull/20931) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin aborting the whole process on a script of `{` blocks nested thousands deep, or of 100,000 commands; such a script now runs, or is refused when a block is left unclosed, as in GNU sed.
 - `Process.terminate()` now reliably stops descendants that start their own sessions, and `Shell.abort()` now cancels runs queued behind another command on the same shell ([#17105](https://github.com/can1357/oh-my-pi/issues/17105)).
 - The Linux GNU native addon no longer requires `libm.so.6` to provide Perl’s `POSIX` `acosh` and `asinh` builtins.
 - Fixed Wayland capture crashes on unreadable portal frames while retaining support for readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647)).
