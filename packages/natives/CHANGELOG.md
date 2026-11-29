@@ -18,7 +18,7 @@
 - The built-in `xargs`, `find -exec`, and `env` now report directories as non-executable rather than missing, and refuse to run scripts whose shebang interpreter is missing or not executable ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar)).
 - Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
 - On macOS, completions, spelling suggestions, and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words that the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
-- The built-in `grep` now stays in the C locale when any locale category the environment names cannot be loaded, as GNU grep does. With `LANG=C.UTF-8 LC_COLLATE=xx_YY.UTF-8`, for example, `[[:alpha:]]`, `.` and `-i` no longer read `é` as a UTF-8 character.
+- The built-in `grep` now stays in the C locale when any locale category the environment names cannot be loaded, as GNU grep does. On a system that rejects the missing locale, `LANG=C.UTF-8 LC_COLLATE=xx_YY.UTF-8`, for example, no longer makes `[[:alpha:]]`, `.` and `-i` read `é` as a UTF-8 character. `sed`, `sort`, `comm` and the other locale-aware built-ins now read a locale value with a `;` as GNU does (`C.UTF-8;` loads as `C.UTF-8`), and a very long value that names several categories no longer crashes them ([#21027](https://github.com/can1357/oh-my-pi/pull/21027) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 
