@@ -227,6 +227,8 @@ export interface DiscoveryContext {
 
 type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
+	/** `/api/show` `tools` capability; `undefined` when the server reports no capabilities. */
+	supportsTools?: boolean;
 	input: ("text" | "image")[];
 	contextWindow?: number;
 };
@@ -619,6 +621,7 @@ async function discoverOllamaModelMetadata(
 			const supportsVision = normalized.has("vision") || normalized.has("image");
 			return {
 				reasoning: normalized.has("thinking"),
+				supportsTools: normalized.has("tools"),
 				input: supportsVision ? ["text", "image"] : ["text"],
 				contextWindow,
 			};
@@ -632,6 +635,7 @@ async function discoverOllamaModelMetadata(
 		const supportsVision = capabilities.vision === true || capabilities.image === true;
 		return {
 			reasoning: typeof capabilities.thinking === "boolean" ? capabilities.thinking : undefined,
+			supportsTools: typeof capabilities.tools === "boolean" ? capabilities.tools : undefined,
 			input: supportsVision ? ["text", "image"] : ["text"],
 			contextWindow,
 		};
@@ -682,6 +686,7 @@ export async function discoverOllamaModels(
 			provider: providerConfig.provider,
 			baseUrl: `${endpoint}/v1`,
 			reasoning: metadata?.reasoning,
+			supportsTools: metadata?.supportsTools,
 			input: metadata?.input ?? ["text"],
 			imageInputDecoder: "stb",
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
