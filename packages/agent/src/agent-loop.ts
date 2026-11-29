@@ -3757,7 +3757,9 @@ async function executeToolCalls(
 			providerMetadata: result.providerMetadata,
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
-			...(record.argumentsDiverged ? { argumentsDiverged: true as const } : {}),
+			// Written on every result: its absence marks a record from before the
+			// loop tracked divergence, whose effective arguments are unknown.
+			argumentsDiverged: record.argumentsDiverged,
 			timestamp: Date.now(),
 		};
 		record.result = result;

@@ -491,7 +491,10 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
  * marked `argumentsDiverged` on the call or its result: a `beforeToolCall` hook
  * edited its arguments in place or the host argument transform changed them,
  * so its tool ran with arguments its record does not show and two equal
- * records may stand for different inputs.
+ * records may stand for different inputs. Nor is a result that records no
+ * `argumentsDiverged` at all: the loop writes it on every result, so its
+ * absence marks one recorded before the loop tracked divergence (a resumed
+ * older session) or outside the loop, whose inputs nothing vouches for.
  */
 function collectDuplicateResults(
 	entries: readonly SessionEntry[],
@@ -523,7 +526,7 @@ function collectDuplicateResults(
 		const message = getToolResultMessage(entry);
 		if (!message || message.prunedAt !== undefined || message.isError === true || exclude.has(message)) continue;
 		const toolCall = toolCalls.get(message.toolCallId);
-		if (!toolCall || toolCall.argumentsDiverged === true || message.argumentsDiverged === true) continue;
+		if (!toolCall || toolCall.argumentsDiverged === true || message.argumentsDiverged !== false) continue;
 		const shapeKey = contentShapeKey(message);
 		let bucket = byShape.get(shapeKey);
 		if (!bucket) {

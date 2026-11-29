@@ -57,6 +57,7 @@ function assistant(content: AssistantMessage["content"], timestamp: number): Ses
 	);
 }
 
+/** A result as the agent loop records it, divergence tracked. */
 function result(call: ToolCall, text: string, timestamp: number): SessionMessageEntry {
 	const message: ToolResultMessage = {
 		role: "toolResult",
@@ -64,6 +65,7 @@ function result(call: ToolCall, text: string, timestamp: number): SessionMessage
 		toolName: call.name,
 		content: [{ type: "text", text }],
 		isError: false,
+		argumentsDiverged: false,
 		timestamp,
 	};
 	return messageEntry(message, timestamp);
@@ -387,8 +389,8 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 
 	describe("argument transforms", () => {
 		const bash = agentTool("bash", type({ command: "string", "timeout?": "number" }), STATUS_OUTPUT);
-		const calls = (): ToolCall[] =>
-			["first", "second"].map(id => ({
+		const calls = (ids = ["first", "second"]): ToolCall[] =>
+			ids.map(id => ({
 				type: "toolCall",
 				id,
 				name: "bash",
@@ -517,6 +519,33 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 				).prunedCount,
 			).toBe(1);
 		});
+
+		test("a resumed session never dedupes results recorded before divergence tracking", async () => {
+			// The older session ran under a transform that rewrote each call
+			// differently, but predates `argumentsDiverged`: its records show
+			// equal calls with equal output and no flag either way.
+			const older = await runLoop([bash], [], calls(["old-1", "old-2"]), {
+				transformToolCallArguments: clampTo([60, 120]),
+			});
+			const legacy = older.map(message => {
+				if (message.role !== "toolResult") return message;
+				const { argumentsDiverged: _untracked, ...record } = message;
+				return record;
+			});
+			const history = await runLoop([bash], legacy, calls(["new-1", "new-2"]));
+			const at = Date.now();
+			const entries = history.map(message => messageEntry(message, at));
+			const resultText = (id: string) =>
+				text(entries.find(e => (e.message as ToolResultMessage).toolCallId === id) as SessionEntry);
+
+			expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+			expect(["old-1", "old-2", "new-1", "new-2"].map(resultText)).toEqual([
+				STATUS_OUTPUT,
+				STATUS_OUTPUT,
+				dedupedNotice("bash"),
+				STATUS_OUTPUT,
+			]);
+		});
 	});
 
 	test("a call recorded as run with other arguments is neither blanked nor a reference", () => {
@@ -537,6 +566,22 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		const first = transformed(T0);
 		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
 		const last = transformed(T0 + 2_000);
+
+		expect(dedupe([...first, ...plain, ...last]).prunedCount).toBe(0);
+		for (const copy of [first, plain, last]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
+	});
+
+	test("a result recorded before divergence tracking is neither blanked nor a reference", () => {
+		// Without `argumentsDiverged` nothing shows whether an older transform or
+		// hook rewrote the call's inputs.
+		const untracked = (timestamp: number) => {
+			const copy = turn("bash", GIT_STATUS, STATUS_OUTPUT, timestamp);
+			delete ((copy[1] as SessionMessageEntry).message as ToolResultMessage).argumentsDiverged;
+			return copy;
+		};
+		const first = untracked(T0);
+		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
+		const last = untracked(T0 + 2_000);
 
 		expect(dedupe([...first, ...plain, ...last]).prunedCount).toBe(0);
 		for (const copy of [first, plain, last]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
