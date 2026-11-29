@@ -328,6 +328,8 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 	return {
 		tools: toolsReply,
 		openToolScope: (manager, scope, seed) => manager.openToolScope(scope, seed),
+		closeToolScope: (manager, scope) => manager.closeToolScope(scope),
+		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
 		trackToolCall: (manager, scope, toolCallId) =>
 			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
 		onToolsChanged: (manager, listener) =>
