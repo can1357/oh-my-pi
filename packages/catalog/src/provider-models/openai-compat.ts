@@ -4576,7 +4576,6 @@ export interface LmStudioModelManagerConfig {
 export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig): ModelManagerOptions<Api> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? Bun.env.LM_STUDIO_BASE_URL ?? "http://127.0.0.1:1234/v1";
-	const references = createBundledReferenceMap<"openai-completions">("lm-studio" as any);
 	return {
 		providerId: "lm-studio",
 		fetchDynamicModels: async () => {
@@ -4588,10 +4587,8 @@ export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig)
 				provider: "lm-studio",
 				baseUrl,
 				apiKey,
-				mapModel: (entry, defaults) => {
-					const reference = references.get(defaults.id);
-					return mapWithBundledReference(entry, defaults, reference);
-				},
+				// LM Studio ships no bundled rows: every id is local, so there is no reference to borrow.
+				mapModel: (entry, defaults) => mapWithBundledReference(entry, defaults, undefined),
 				fetch: config?.fetch,
 			});
 			if (!models) {
