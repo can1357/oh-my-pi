@@ -36,9 +36,8 @@ import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import { rasterLabel } from "../../transcript/figures/svg";
 import { type Active, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
-import { foldPills } from "../../overlays/panels/ask-dialog";
 import type { LineState } from "../../overlays/settings/line-edit";
-import { defineAskCardLook } from "../panels/ask-dialog";
+import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
 import { bindingGlyph, boxRows } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey, formatKeyHint } from "../../keys/hints";
@@ -347,16 +346,7 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 		lines.push(`  ${truncate(shown, inner, "…")}`);
 	} else {
 		const { pills, note } = model.foldChoice(index);
-		const { shown, hidden } = foldPills(pills);
-		const chips = shown.map(pill =>
-			pill.chosen
-				? theme.bg("toolSuccessBg", theme.fg("success", ` ✓ ${pill.cut} `))
-				: theme.bg("selectedBg", theme.fg("muted", ` ${pill.cut} `)),
-		);
-		if (hidden > 0) chips.push(theme.bg("selectedBg", theme.fg("dim", ` +${hidden} `)));
-		// The note on the answer follows its chips.
-		const noted = note && shown.some(pill => pill.chosen) ? theme.fg("dim", `  ✎ ${truncate(note, 60, "…")}`) : "";
-		lines.push(`  ${truncate(`${chips.join(" ")}${noted}`, inner, "…")}`);
+		lines.push(`  ${truncate(pillChipsLine(theme, pills, note), inner, "…")}`);
 	}
 	if (error) for (const row of wrap(theme.fg("error", error), inner)) lines.push(`  ${row}`);
 	return lines;
