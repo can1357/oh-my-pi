@@ -270,15 +270,24 @@ const POWERSHELL_TIMEOUT_MS = 8000;
  * missing, or the bridge times out.
  */
 async function readImageViaPowerShell(): Promise<ClipboardImage | null> {
+	const stdout = await runPowerShell(
+		["-NoProfile", "-NonInteractive", "-Sta", "-Command", POWERSHELL_IMAGE_SCRIPT],
+		"clipboard: powershell read failed",
+	);
+	const b64 = stdout?.trim();
+	if (!b64) return null;
+	const bytes = Buffer.from(b64, "base64");
+	if (bytes.byteLength === 0) return null;
+	return { data: bytes, mimeType: "image/png" };
+}
+
+/**
+ * Runs `powershell.exe` with `args`, killing it after {@link POWERSHELL_TIMEOUT_MS}. Resolves its stdout on
+ * exit 0, or null when the host is missing, the bridge fails or times out, or the script exits non-zero.
+ */
+async function runPowerShell(args: readonly string[], failureMessage: string): Promise<string | null> {
 	try {
-		const proc = Bun.spawn(
-			["powershell.exe", "-NoProfile", "-NonInteractive", "-Sta", "-Command", POWERSHELL_IMAGE_SCRIPT],
-			{
-				stdout: "pipe",
-				stderr: "ignore",
-				stdin: "ignore",
-			},
-		);
+		const proc = Bun.spawn(["powershell.exe", ...args], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
 		const timer = setTimeout(() => proc.kill(), POWERSHELL_TIMEOUT_MS);
 		let stdout = "";
 		try {
@@ -286,19 +295,14 @@ async function readImageViaPowerShell(): Promise<ClipboardImage | null> {
 			await proc.exited;
 		} catch (err) {
 			// powershell.exe can be a Windows process reached either natively or
-			// over WSL interop; if it doesn't reap cleanly, report no image instead
-			// of surfacing an opaque bridge failure to the prompt.
-			logger.warn("clipboard: powershell read failed", { error: String(err) });
+			// over WSL interop; if it doesn't reap cleanly, report a failed read
+			// instead of surfacing an opaque bridge failure to the prompt.
+			logger.warn(failureMessage, { error: String(err) });
 			return null;
 		} finally {
 			clearTimeout(timer);
 		}
-		if (proc.exitCode !== 0) return null;
-		const b64 = stdout.trim();
-		if (!b64) return null;
-		const bytes = Buffer.from(b64, "base64");
-		if (bytes.byteLength === 0) return null;
-		return { data: bytes, mimeType: "image/png" };
+		return proc.exitCode === 0 ? stdout : null;
 	} catch {
 		return null;
 	}
@@ -330,28 +334,11 @@ $ErrorActionPreference = 'Stop'
  * wl-paste/xclip); an empty string is a successful "no text" read.
  */
 async function readTextViaPowerShell(): Promise<string | null> {
-	try {
-		const proc = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_TEXT_SCRIPT], {
-			stdout: "pipe",
-			stderr: "ignore",
-			stdin: "ignore",
-		});
-		const timer = setTimeout(() => proc.kill(), POWERSHELL_TIMEOUT_MS);
-		let stdout = "";
-		try {
-			stdout = await new Response(proc.stdout).text();
-			await proc.exited;
-		} catch (err) {
-			logger.warn("clipboard: powershell text read failed", { error: String(err) });
-			return null;
-		} finally {
-			clearTimeout(timer);
-		}
-		if (proc.exitCode !== 0) return null;
-		return stdout.replaceAll("\r\n", "\n");
-	} catch {
-		return null;
-	}
+	const stdout = await runPowerShell(
+		["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_TEXT_SCRIPT],
+		"clipboard: powershell text read failed",
+	);
+	return stdout?.replaceAll("\r\n", "\n") ?? null;
 }
 
 // wl-paste's "nothing to paste" messages: wl-clipboard 2.2+, then the 1.0–2.1 wording.
