@@ -4,7 +4,12 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
-import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import {
+	getOrCreateClient,
+	notifyWorkspaceWatchedFiles,
+	sendRequest,
+	shutdownAll,
+} from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	type CodeAction,
@@ -300,6 +305,22 @@ it.each([true, false])("keeps one document for an edit followed by references (f
 	expect(state.notifications).toContain("textDocument/didSave");
 	expect(state.workspaceFolders).toEqual(folders ? [fileToUri(checkout)] : []);
 	if (folders) expect(state.watchedFileChanges).toContainEqual({ uri, type: FileChangeType.Changed });
+});
+
+it("announces watched-file changes in a checkout alias with the resolved URI", async () => {
+	await execute(
+		{ action: "references" },
+		{
+			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
+			responses: { "textDocument/references": [] },
+		},
+	);
+	await fs.rm(queriedFile);
+	await notifyWorkspaceWatchedFiles(cwd, [{ filePath: queriedFile, type: FileChangeType.Deleted }]);
+
+	const uri = fileToUri(path.join(checkout, "src", FILE));
+	const state = await serverState();
+	expect(state.watchedFileChanges).toEqual([{ uri, type: FileChangeType.Deleted }]);
 });
 
 it.each(["file", "directory"] as const)("uses resolved rename URIs for a %s in a checkout alias", async kind => {
