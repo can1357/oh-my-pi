@@ -1,6 +1,7 @@
 provider "verda" {
 	default-model "kimi-k3-1-pro"
 	env "VERDA_INFERENCE_API_KEY"
+	base-url "https://inference.verda.com/v1"
 	dynamic-models-authoritative #true
 	skip-cross-provider-reference-fills #true
 	discovery label="Verda"

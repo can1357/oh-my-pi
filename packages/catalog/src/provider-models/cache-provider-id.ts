@@ -109,8 +109,6 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 			return "https://opencode.ai/zen/v1";
 		case "vllm":
 			return "http://127.0.0.1:8000/v1";
-		case "verda":
-			return "https://inference.verda.com/v1";
 		default:
 			return providerEntry(providerId)?.baseUrl;
 	}
