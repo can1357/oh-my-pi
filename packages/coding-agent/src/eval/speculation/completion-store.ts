@@ -1,13 +1,10 @@
-/**
- * Speculative programmatic tool calling: launch fully-literal `completion()` calls found
- * in a still-streaming eval cell. Never load-bearing; every failure runs the real call.
- */
-
+import type * as BabelParser from "@babel/parser";
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { type EvalCompletionHandleResult, getCompletionHandle } from "../completion-bridge";
 
-/** Cell languages whose source this scanner understands. */
 export type SpeculationLanguage = "js" | "py";
 
 /**
@@ -22,28 +19,28 @@ export interface StreamedEvalCell {
 	language: SpeculationLanguage;
 }
 
-/** Recover the in-progress eval cell from a streamed assistant event, if it is one. */
+/** A source prefix cannot rule out a binding that appears later in the cell. */
 export function streamedEvalCell(event: AgentEvent): StreamedEvalCell | undefined {
 	if (event.type !== "message_update" || event.message.role !== "assistant") return undefined;
 	const assistantEvent = event.assistantMessageEvent;
-	if (
-		assistantEvent.type !== "toolcall_start" &&
-		assistantEvent.type !== "toolcall_delta" &&
-		assistantEvent.type !== "toolcall_end"
-	) {
-		return undefined;
-	}
+	if (assistantEvent.type !== "toolcall_delta" && assistantEvent.type !== "toolcall_end") return undefined;
 	const contentIndex = assistantEvent.contentIndex ?? 0;
 	const content = event.message.content;
 	if (!Array.isArray(content) || contentIndex < 0 || contentIndex >= content.length) return undefined;
 	const toolCall = content[contentIndex] as ToolCall;
 	if (toolCall?.name !== "eval") return undefined;
-	const args = toolCall.arguments;
-	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
-	const { language, code } = args as { language?: unknown; code?: unknown };
-	// Only the two runtimes whose comment and string syntax the scanner models.
-	if ((language !== "js" && language !== "py") || typeof code !== "string") return undefined;
-	return { code, language };
+	let args: unknown = toolCall.arguments;
+	if (assistantEvent.type === "toolcall_delta") {
+		const raw = getStreamingPartialJson(toolCall)?.trimEnd();
+		if (!raw?.endsWith("}")) return undefined;
+		try {
+			args = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+	}
+	if (!isRecord(args) || args.language !== "js" || typeof args.code !== "string") return undefined;
+	return { code: args.code, language: args.language };
 }
 
 /** A complete, fully-literal bridge call recovered from partial cell source. */
@@ -53,8 +50,6 @@ export interface SpeculatableCall {
 	/** Bridge args as the prelude would send them. */
 	args: Record<string, unknown>;
 }
-
-const IDENT_CHAR = /[A-Za-z0-9_$]/;
 
 /**
  * Stable identity for a speculated call. Equal-argument call sites share a key and the
@@ -66,136 +61,71 @@ export function speculationKey(name: string, args: Record<string, unknown>): str
 	return `${name}\u0000${parts.join("\u0000")}`;
 }
 
-interface StringLiteral {
-	/** Index just past the closing quote. */
-	end: number;
-	/** Literal text, present only when the source needs no unescaping. */
-	value?: string;
-}
+let babelParser: typeof BabelParser | undefined;
 
-/**
- * Read a string literal at `start`. With `value` it is safe to speculate on; without,
- * the terminator was found but needs decoding; `undefined` means the caller must stop.
- */
-function readStringLiteral(code: string, start: number, language: SpeculationLanguage): StringLiteral | undefined {
-	const quote = code[start];
-	if (quote === undefined) return undefined;
-	// Python triple-quoted strings are a distinct terminator, not a repeat of the
-	// single-quote scan: `"""a"b"""` would otherwise close at the inner quote.
-	const triple = language === "py" && (quote === '"' || quote === "'") && code.startsWith(quote.repeat(3), start);
-	const terminator = triple ? quote.repeat(3) : quote;
-	let index = start + terminator.length;
-	let reproducible = true;
-	while (index < code.length) {
-		const ch = code[index];
-		if (ch === "\\") {
-			reproducible = false;
-			index += 2;
-			continue;
-		}
-		if (language === "js" && quote === "`" && ch === "$" && code[index + 1] === "{") return undefined;
-		if (!triple && quote !== "`" && (ch === "\n" || ch === "\r")) return undefined;
-		if (code.startsWith(terminator, index)) {
-			const body = code.slice(start + terminator.length, index);
-			return { end: index + terminator.length, value: reproducible ? body : undefined };
-		}
-		index++;
-	}
-	return undefined;
-}
-
-/** Index of the first character at or after `index` that is not whitespace. */
-function skipWhitespace(code: string, index: number): number {
-	let i = index;
-	while (i < code.length && /\s/.test(code[i] as string)) i++;
-	return i;
-}
-
-/** Index just past the end of the current line. */
-function skipLineComment(code: string, index: number): number {
-	const nl = code.indexOf("\n", index);
-	return nl === -1 ? code.length : nl + 1;
-}
-
-/** Index just past a JS block comment, or end of input when unterminated. */
-function skipBlockComment(code: string, index: number): number {
-	const close = code.indexOf("*/", index + 2);
-	return close === -1 ? code.length : close + 2;
-}
-
-interface LiteralCall {
-	prompt: string;
-	end: number;
-}
-
-/**
- * Parse `("literal")` starting at `afterIdent`. A second argument yields `undefined`:
- * only a lone prompt provably reconstructs the prelude's bridge args.
- */
-function readLiteralCall(code: string, afterIdent: number, language: SpeculationLanguage): LiteralCall | undefined {
-	let index = skipWhitespace(code, afterIdent);
-	if (code[index] !== "(") return undefined;
-	index = skipWhitespace(code, index + 1);
-	const literal = readStringLiteral(code, index, language);
-	if (literal?.value === undefined) return undefined;
-	index = skipWhitespace(code, literal.end);
-	if (code[index] !== ")") return undefined;
-	return { prompt: literal.value, end: index + 1 };
-}
-
-/**
- * Scan cell source for complete, fully-literal speculatable calls, in source order.
- * Safe on a truncated prefix; `observe` re-scans the whole prefix on the next delta.
- */
+/** Scan a complete JS cell. Any other use of the helper name makes its binding ambiguous. */
 export function findSpeculatableCalls(code: string, language: SpeculationLanguage): SpeculatableCall[] {
+	if (language !== "js" || !code.includes("completion")) return [];
 	const found: SpeculatableCall[] = [];
-	let index = 0;
-	while (index < code.length) {
-		const ch = code[index] as string;
-		if (language === "js" && ch === "/" && code[index + 1] === "/") {
-			index = skipLineComment(code, index);
-			continue;
+	function visit(value: unknown): boolean {
+		if (Array.isArray(value)) return value.every(visit);
+		if (!isRecord(value) || typeof value.type !== "string") return true;
+		if (value.type === "Identifier") {
+			return value.name !== "completion" && value.name !== "eval" && value.name !== "globalThis";
 		}
-		if (language === "js" && ch === "/" && code[index + 1] === "*") {
-			index = skipBlockComment(code, index);
-			continue;
-		}
-		if (language === "py" && ch === "#") {
-			index = skipLineComment(code, index);
-			continue;
-		}
-		if (ch === '"' || ch === "'" || (language === "js" && ch === "`")) {
-			const literal = readStringLiteral(code, index, language);
-			// Stop rather than read the string body as code: a missed speculation is
-			// free, a phantom one is billed.
-			if (!literal) return found;
-			index = literal.end;
-			continue;
-		}
-		if (IDENT_CHAR.test(ch)) {
-			const start = index;
-			while (index < code.length && IDENT_CHAR.test(code[index] as string)) index++;
-			// A preceding ident char would have been consumed into this same word,
-			// so a member call is the only shadowing form left to reject.
-			if (code.slice(start, index) === "completion" && code[start - 1] !== ".") {
-				const call = readLiteralCall(code, index, language);
-				if (call) {
-					found.push({ name: SPECULATED_BRIDGE_TOOL, args: { prompt: call.prompt } });
-					index = call.end;
+		if (value.type === "ThisExpression" || value.type === "WithStatement") return false;
+		if (
+			value.type === "CallExpression" &&
+			isRecord(value.callee) &&
+			value.callee.type === "Identifier" &&
+			value.callee.name === "completion" &&
+			Array.isArray(value.arguments)
+		) {
+			const [arg] = value.arguments;
+			if (value.arguments.length === 1 && isRecord(arg)) {
+				const prompt = arg.type === "StringLiteral" ? arg.value : literalTemplateValue(arg);
+				if (
+					typeof prompt === "string" &&
+					prompt &&
+					!code.slice(Number(arg.start), Number(arg.end)).includes("\\")
+				) {
+					found.push({ name: SPECULATED_BRIDGE_TOOL, args: { prompt } });
 				}
 			}
-			continue;
+			return value.arguments.every(visit);
 		}
-		index++;
+		for (const key in value) {
+			if (!visit(value[key])) return false;
+		}
+		return true;
 	}
-	return found;
+	try {
+		const { parse } = (babelParser ??= require("@babel/parser") as typeof BabelParser);
+		const { program } = parse(code, {
+			sourceType: "module",
+			allowReturnOutsideFunction: true,
+			attachComment: false,
+		});
+		return visit(program) ? found : [];
+	} catch {
+		return [];
+	}
 }
 
-/** Runs a bridge call for real. Supplied by the owner so this module stays free of the bridge. */
-export type SpeculationRunner = (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
+function literalTemplateValue(arg: Record<string, unknown>): unknown {
+	if (arg.type !== "TemplateLiteral" || !Array.isArray(arg.quasis) || arg.quasis.length !== 1) return undefined;
+	const [quasi] = arg.quasis;
+	return isRecord(quasi) && isRecord(quasi.value) ? quasi.value.cooked : undefined;
+}
+
+export type SpeculationRunner = (
+	name: string,
+	args: Record<string, unknown>,
+	signal: AbortSignal,
+) => Promise<EvalCompletionHandleResult>;
 
 /** Outcome of claiming a speculation. `ok: false` means the caller must run the call itself. */
-export type SpeculationClaim = { ok: true; value: unknown } | { ok: false };
+export type SpeculationClaim = { ok: true; value: EvalCompletionHandleResult } | { ok: false };
 
 /** Launch/settle times for one speculation, created before the run so callbacks can close over it. */
 interface SpeculationTiming {
@@ -236,9 +166,15 @@ export class EvalSpeculationStore {
 		return this.#launched;
 	}
 
+	observeEvent(event: AgentEvent): void {
+		if (!this.#isEnabled() || this.#launched >= this.#maxPerTurn()) return;
+		const cell = streamedEvalCell(event);
+		if (cell) this.observe(cell.code, cell.language);
+	}
+
 	/**
-	 * Scan a partial cell and launch any newly complete call. Runs once per delta, so
-	 * a key already launched as often as it appears in the source is skipped.
+	 * Launch calls from a complete cell. The final delta and the end event can both contain it.
+	 * Skip a key already launched as often as it appears in the source.
 	 */
 	observe(code: string, language: SpeculationLanguage): void {
 		if (!this.#isEnabled()) return;
@@ -256,18 +192,26 @@ export class EvalSpeculationStore {
 	#launch(key: string, call: SpeculatableCall): void {
 		const controller = new AbortController();
 		const timing: SpeculationTiming = { launchedAt: performance.now() };
-		const promise = this.#run(call.name, call.args, controller.signal).then(
-			(value): SpeculationClaim => {
-				timing.settledAt = performance.now();
-				return { ok: true, value };
-			},
-			(error): SpeculationClaim => {
-				// A speculation must never become the cell's failure; the caller runs the real call.
-				timing.settledAt = performance.now();
-				logger.debug("eval speculation failed, falling back", { tool: call.name, error: String(error) });
-				return { ok: false };
-			},
-		);
+		const promise = this.#run(call.name, call.args, controller.signal)
+			.then(async handle => {
+				const entry = getCompletionHandle(handle.id);
+				if (!entry) throw new Error("Speculative completion handle was not retained");
+				await entry.promise;
+				if (!entry.result) throw new Error(entry.error ?? "Speculative completion did not produce a result");
+				return handle;
+			})
+			.then(
+				(value): SpeculationClaim => {
+					timing.settledAt = performance.now();
+					return { ok: true, value };
+				},
+				(error): SpeculationClaim => {
+					// A speculation must never become the cell's failure; the caller runs the real call.
+					timing.settledAt = performance.now();
+					logger.debug("eval speculation failed, falling back", { tool: call.name, error: String(error) });
+					return { ok: false };
+				},
+			);
 		const list = this.#entries.get(key);
 		const entry: SpeculationEntry = { promise, controller, claimed: false, timing };
 		if (list) list.push(entry);
