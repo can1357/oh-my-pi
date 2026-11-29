@@ -72,7 +72,7 @@ describe("macOS spelling", () => {
 		// contradicted each other on a Mac whose preferred English is British.
 		expect(await macOSCheckSpelling("artifacts")).toEqual([]);
 		expect(await macOSAutocorrectWord("artifacts", 0, 9)).toBeNull();
-		expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 11, 9)).toBeNull();
+		expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 12, 9)).toBeNull();
 		// A flagged word still gets its correction.
 		expect(await macOSCheckSpelling("recieved")).not.toEqual([]);
 		expect(await macOSAutocorrectWord("recieved ", 0, 8)).toBe("received");
