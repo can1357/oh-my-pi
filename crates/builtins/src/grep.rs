@@ -948,6 +948,9 @@ fn build_matcher(
 	} else {
 		bre::RangeCase::Exact
 	};
+	// Turkish case rules take `ı` as a case of `I` alone; the locale is asked
+	// for them only where the fold runs.
+	let dotless_i = bre::DotlessI::new(utf8_fold, utf8_fold && locale::ctype_is_turkic(host));
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(ignore_case)
@@ -961,7 +964,7 @@ fn build_matcher(
 		let escaped: Vec<String> = patterns
 			.iter()
 			.map(|pattern| {
-				for_locale(bre::fold_dotless_i(regex::escape(pattern).into(), utf8_fold).into_owned(), utf8)
+				for_locale(bre::fold_dotless_i(regex::escape(pattern).into(), dotless_i).into_owned(), utf8)
 			})
 			.collect();
 		return builder
@@ -989,7 +992,7 @@ fn build_matcher(
 			.iter()
 			.map(|pattern| {
 				bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, case, encoding)
-					.map(|ere| for_locale(bre::fold_dotless_i(ere.into(), utf8_fold).into_owned(), utf8))
+					.map(|ere| for_locale(bre::fold_dotless_i(ere.into(), dotless_i).into_owned(), utf8))
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
@@ -1009,7 +1012,7 @@ fn build_matcher(
 			bre::ere_to_rust(pattern, true, case, encoding)
 				.map(|ere| {
 					if utf8 {
-						bre::fold_dotless_i(ere, utf8_fold)
+						bre::fold_dotless_i(ere, dotless_i)
 					} else {
 						for_locale(ere.into_owned(), false).into()
 					}
@@ -3632,6 +3635,67 @@ mod tests {
 				"LC_ALL={locale} grep {args:?}: {}",
 				capture.err()
 			);
+		}
+	}
+
+	/// GNU grep 3.11's answers, measured in locales made with `localedef`. In
+	/// one with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8,
+	/// az_AZ.UTF-8, crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `-i` takes
+	/// the dotless `ı` as a case of `I` alone, so `i` does not match it, as a
+	/// pattern letter, a word, through `-F` or `-E`, or as a member of a list.
+	/// az_IR.UTF-8, an Azerbaijani locale without those rules, takes `ı` as a
+	/// case of `i` too, as other UTF-8 locales do. The test runs tr_TR.UTF-8
+	/// and crh_UA.UTF-8 for those rules and az_IR.UTF-8 for an Azerbaijani
+	/// locale without them, each where the system loads it. glibc's data gives
+	/// the first two Turkish case rules, so there a probe that misses them
+	/// fails the test; elsewhere such a locale is skipped. Regressed: `-i` took
+	/// `ı` as a case of `i` in every UTF-8 locale.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_dotless_i_is_no_case_of_i_under_turkish_case_rules() {
+		for (locale, turkish) in [
+			("tr_TR.UTF-8", true),
+			("crh_UA.UTF-8", true),
+			("az_IR.UTF-8", false),
+		] {
+			let (mut probe, _) = Host::for_test_async("grep", "", "/");
+			probe.set_test_var("LC_ALL", locale);
+			if !crate::locale::ctype_is_utf8(&probe) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			if turkish && !crate::locale::ctype_is_turkic(&probe) {
+				assert!(
+					!cfg!(all(target_os = "linux", target_env = "gnu")),
+					"{locale} loads here without Turkish case rules"
+				);
+				eprintln!("skipping: the {locale} locale has no Turkish case rules here");
+				continue;
+			}
+			for (args, stdin, under_turkish_rules, otherwise) in [
+				(&["-ic", "i"][..], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iwc", "i"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iFc", "i"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-iEc", "i|x"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[i]"], "\u{131}\n", (1, "0\n"), Some((0, "1\n"))),
+				(&["-ic", "[^i]"], "\u{131}\n", (0, "1\n"), Some((1, "0\n"))),
+				// Outside Turkish case rules, C.UTF-8's rows pin these.
+				(&["-ic", "I"], "\u{131}\n", (0, "1\n"), None),
+				(&["-ic", "\u{131}"], "I\n", (0, "1\n"), None),
+				(&["-ic", "[^I]"], "\u{131}\n", (1, "0\n"), None),
+			] {
+				let Some(expected) = (if turkish { Some(under_turkish_rules) } else { otherwise }) else {
+					continue;
+				};
+				let (mut host, capture) = Host::for_test_async("grep", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!(
+					(code, capture.out().as_str()),
+					expected,
+					"LC_ALL={locale} grep {args:?}: {}",
+					capture.err()
+				);
+			}
 		}
 	}
 
