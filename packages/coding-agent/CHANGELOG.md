@@ -10,6 +10,7 @@
 
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
+- `OMP_JITDUMP=1` starts the dev launcher with a JavaScriptCore jitdump in `~/.omp/jitdump`, so native profilers such as `sample` can name JIT frames. Processes omp spawns do not dump, and dumps of exited processes are deleted at startup.
 
 ### Changed
 
