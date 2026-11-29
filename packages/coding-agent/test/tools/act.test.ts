@@ -239,7 +239,7 @@ describe("tab.act screenshot check", () => {
 		return { decision, screen };
 	};
 	const onE9 = { left: 0.15, top: 0.42, right: 0.25, bottom: 0.48 };
-	const unsure = { e9: 0.6, e14: 0.3, none: 0.1 };
+	const unsure = { e9: 0.7, e14: 0.2, none: 0.1 };
 
 	it("acts on an unsure pick once the second look's box lands inside it, and refuses otherwise", async () => {
 		expect(await pick("Order again from KFC", unsure, onE9).decision).toMatchObject({ ref: "e9", confirmed: true });
