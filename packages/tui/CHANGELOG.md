@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Figures are rasterized at device pixels when a terminal answers `CSI 16 t` in points, using the tty's per-cell winsize rather than the whole window ([#20987](https://github.com/can1357/oh-my-pi/pull/20987) by [@koeria](https://github.com/koeria)).
 - Theme names containing path separators now fall back like unknown themes instead of loading files outside the themes directory ([#20407](https://github.com/can1357/oh-my-pi/pull/20407) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Fullscreen mode now preserves your reading position when resizing the terminal rewraps transcript text ([#20976](https://github.com/can1357/oh-my-pi/pull/20976) by [@camjac251](https://github.com/camjac251)).
 - Docked reports and prompts now shrink to fit the available space when the dock is taller than the terminal, keeping their top edges visible ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon)).

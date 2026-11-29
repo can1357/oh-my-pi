@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
-import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
+import { cellSizeFromWinsize, type ProcessInputOptions, ProcessTerminalInput, resolveCellAgainstWinsize } from "../../src/driver/process";
 import { FakeClock } from "./fake-clock";
 
 type Listener = (...args: never[]) => void;
@@ -998,5 +998,64 @@ describe("ProcessTerminalInput emoji presentation", () => {
 		await started;
 		h.settle();
 		expect(h.out()).not.toContain(PROBE);
+	});
+});
+
+
+describe("cellSizeFromWinsize", () => {
+	const pack = (rows: number, cols: number, xpixel: number, ypixel: number): Uint8Array => {
+		const buffer = new Uint8Array(8);
+		const view = new DataView(buffer.buffer);
+		view.setUint16(0, rows, true);
+		view.setUint16(2, cols, true);
+		view.setUint16(4, xpixel, true);
+		view.setUint16(6, ypixel, true);
+		return buffer;
+	};
+
+	it("divides the window pixel size by the cell grid, not treating xpixel/ypixel as one cell", () => {
+		// Retina iTerm2-style winsize: 2560x1600 device px over 160x50 cells.
+		// A bug that returned { w: 2560, h: 1600 } would scale figures ~94x.
+		expect(cellSizeFromWinsize(pack(50, 160, 2560, 1600))).toEqual({ w: 16, h: 32 });
+	});
+
+	it("returns null for a zeroed or short buffer", () => {
+		expect(cellSizeFromWinsize(pack(0, 160, 2560, 1600))).toBeNull();
+		expect(cellSizeFromWinsize(pack(50, 0, 2560, 1600))).toBeNull();
+		expect(cellSizeFromWinsize(pack(50, 160, 0, 1600))).toBeNull();
+		expect(cellSizeFromWinsize(new Uint8Array(4))).toBeNull();
+	});
+});
+
+describe("resolveCellAgainstWinsize", () => {
+	it("replaces a points-sized CSI 16 t reply with the device-pixel cell", () => {
+		expect(resolveCellAgainstWinsize({ w: 8, h: 16 }, { w: 16, h: 32 })).toEqual({ w: 16, h: 32 });
+	});
+
+	it("keeps the reply when both reports already use the same unit", () => {
+		expect(resolveCellAgainstWinsize({ w: 16, h: 32 }, { w: 16, h: 32 })).toEqual({ w: 16, h: 32 });
+	});
+
+	it("uses the per-cell winsize, not the raw window pixel size, when replacing a points reply", () => {
+		const buffer = new Uint8Array(8);
+		const view = new DataView(buffer.buffer);
+		view.setUint16(0, 50, true);
+		view.setUint16(2, 160, true);
+		view.setUint16(4, 2560, true);
+		view.setUint16(6, 1600, true);
+		const cell = cellSizeFromWinsize(buffer);
+		expect(cell).toEqual({ w: 16, h: 32 });
+		expect(resolveCellAgainstWinsize({ w: 8, h: 16 }, cell)).toEqual({ w: 16, h: 32 });
+	});
+});
+
+describe("ProcessTerminalInput windowSize device pixels", () => {
+	it("keeps the CSI 16 t reply when the injected stdout is not a tty fd", async () => {
+		const h = setup();
+		const started = h.input.start();
+		h.feed("\x1b[6;16;8t");
+		h.settle();
+		await started;
+		expect(h.input.capabilities.cell).toEqual({ w: 8, h: 16 });
 	});
 });

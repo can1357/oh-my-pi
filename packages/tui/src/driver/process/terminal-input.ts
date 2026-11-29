@@ -164,34 +164,91 @@ const EMOJI_PROBE_REPORTS = 2;
 const HERDR_INBAND_SETTLE_MS = 500;
 /** `TIOCGWINSZ` request number: Linux vs the BSD/macOS `_IOC` encoding. */
 const TIOCGWINSZ = process.platform === "linux" ? 0x5413 : 0x40087468;
-const STDOUT_FILENO = 1;
 
-/**
- * Device-pixel cell size from the tty's winsize pixel fields (`ws_xpixel`/`ws_ypixel`).
- * Some terminals (iTerm2) answer `CSI 16 t` in points to match xterm.js, while the
- * kernel's winsize carries device pixels; the two disagree by the display scale factor
- * until the first in-band resize, which rasterizes figures at half resolution on HiDPI.
- * Never throws: no bun:ffi, a missing libc soname, or a zeroed winsize (most Linux
- * ptys, SSH, multiplexers) degrades to null. Mirrors the libc-FFI pattern of
- * `process-name.ts` / `ttyid.ts`.
- */
-function ttyPixelCell(): { w: number; h: number } | null {
+type IoctlLibc = {
+	symbols: { ioctl: (fd: number, request: bigint, buf: number) => number };
+};
+
+/** Lazily opened libc; `null` after a failed load. Kept open for the process lifetime. */
+let ioctlLibc: IoctlLibc | null | undefined;
+
+function loadIoctlLibc(): IoctlLibc | null {
+	if (ioctlLibc !== undefined) return ioctlLibc;
 	const platform = process.platform;
-	if (platform !== "linux" && platform !== "darwin") return null;
+	if (platform !== "linux" && platform !== "darwin") {
+		ioctlLibc = null;
+		return ioctlLibc;
+	}
 	try {
-		const libc = dlopen(platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
+		ioctlLibc = dlopen(platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
 			ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
 		});
-		try {
-			const winsize = new Uint8Array(8); // struct winsize: rows, cols, xpixel, ypixel (u16 each)
-			if (libc.symbols.ioctl(STDOUT_FILENO, BigInt(TIOCGWINSZ), ptr(winsize)) !== 0) return null;
-			const view = new DataView(winsize.buffer);
-			const width = view.getUint16(4, true);
-			const height = view.getUint16(6, true);
-			return width > 0 && height > 0 ? { w: width, h: height } : null;
-		} finally {
-			libc.close();
-		}
+	} catch {
+		ioctlLibc = null;
+	}
+	return ioctlLibc;
+}
+
+/**
+ * Per-cell device-pixel size from a POSIX `struct winsize` buffer
+ * (`ws_row`, `ws_col`, `ws_xpixel`, `ws_ypixel` as little-endian u16).
+ * `ws_xpixel`/`ws_ypixel` are the window's pixel size, not one cell.
+ * Exported for tests.
+ */
+export function cellSizeFromWinsize(buffer: Uint8Array): { w: number; h: number } | null {
+	if (buffer.byteLength < 8) return null;
+	const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+	const rows = view.getUint16(0, true);
+	const cols = view.getUint16(2, true);
+	const xpixel = view.getUint16(4, true);
+	const ypixel = view.getUint16(6, true);
+	if (rows <= 0 || cols <= 0 || xpixel <= 0 || ypixel <= 0) return null;
+	const w = Math.round(xpixel / cols);
+	const h = Math.round(ypixel / rows);
+	return w > 0 && h > 0 ? { w, h } : null;
+}
+
+/**
+ * Prefer a device-pixel winsize cell when it clearly exceeds a `CSI 16 t`
+ * reply (ratio >= 1.5, i.e. the reply was in points on a scaled display).
+ * Exported for tests.
+ */
+export function resolveCellAgainstWinsize(
+	reply: { w: number; h: number },
+	winsize: { w: number; h: number } | null,
+): { w: number; h: number } {
+	if (!winsize || winsize.w < reply.w || winsize.h < reply.h) return reply;
+	if (winsize.w / reply.w < 1.5 && winsize.h / reply.h < 1.5) return reply;
+	return winsize;
+}
+
+function stdoutTtyFd(stdout: TtyOutput): number | null {
+	const stream = stdout as TtyOutput & { fd?: number; isTTY?: boolean };
+	if (stream.isTTY === false) return null;
+	if (typeof stream.fd !== "number" || stream.fd < 0) return null;
+	return stream.fd;
+}
+
+/**
+ * Device-pixel cell size from the tty's winsize. Some terminals (iTerm2)
+ * answer `CSI 16 t` in points to match xterm.js, while the kernel's winsize
+ * carries the window in device pixels; dividing by `ws_col`/`ws_row` yields
+ * the per-cell size, which disagrees with the reply by the display scale
+ * until the first in-band resize. Ioctl targets the injected stdout's fd,
+ * not a hardcoded STDOUT_FILENO, and is skipped when that stream is not a
+ * tty. Never throws: no bun:ffi, a missing libc soname, or a zeroed winsize
+ * (most Linux ptys, SSH, multiplexers) degrades to null.
+ */
+function ttyPixelCell(stdout: TtyOutput): { w: number; h: number } | null {
+	const fd = stdoutTtyFd(stdout);
+	if (fd === null) return null;
+	const libc = loadIoctlLibc();
+	if (!libc) return null;
+	try {
+		// winsize is a writable 8-byte struct winsize: ioctl fills rows, cols, xpixel, ypixel.
+		const winsize = new Uint8Array(8);
+		if (libc.symbols.ioctl(fd, BigInt(TIOCGWINSZ), ptr(winsize)) !== 0) return null;
+		return cellSizeFromWinsize(winsize);
 	} catch {
 		return null;
 	}
@@ -800,10 +857,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	 * the reply (ratio >= 1.5, i.e. a scaled display).
 	 */
 	#resolveCell(width: number, height: number): { w: number; h: number } {
-		const winsize = ttyPixelCell();
-		if (!winsize || winsize.w < width || winsize.h < height) return { w: width, h: height };
-		if (winsize.w / width < 1.5 && winsize.h / height < 1.5) return { w: width, h: height };
-		return winsize;
+		return resolveCellAgainstWinsize({ w: width, h: height }, ttyPixelCell(this.#stdout));
 	}
 
 	#update(patch: Partial<TerminalCapabilities>): void {
