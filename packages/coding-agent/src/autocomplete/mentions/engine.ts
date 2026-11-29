@@ -288,11 +288,12 @@ export class UnifiedMentionEngine {
 		const results = new Map<MentionCategoryId, MentionSourceResult>();
 		const asyncSources: MentionSource[] = [];
 		const explicitLock = query.syntaxLock;
-		const canNarrowPrevious =
-			this.#lastPrefix !== undefined &&
+		const last = this.#lastPrefix;
+		// The same query counts: `queryAsync` collects again right after `querySync` painted.
+		const continues =
+			last !== undefined &&
 			this.#lastResults !== undefined &&
-			query.prefix.length > this.#lastPrefix.length &&
-			query.prefix.startsWith(this.#lastPrefix);
+			(query.prefix.startsWith(last) || last.startsWith(query.prefix));
 
 		for (const source of this.#sources) {
 			let res: MentionSourceResult;
@@ -302,10 +303,11 @@ export class UnifiedMentionEngine {
 				res = { category: source.id, items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 			}
 
-			// Prefix-narrowing continuity: if sync returned empty while async is loading
-			// (e.g. deep file from fuzzyFind), filter previous snapshot's hits synchronously
-			// so keystrokes never flash a blank frame.
-			if (canNarrowPrevious && res.loading && res.items.length === 0) {
+			// Continuity while async refines: a query extending or trimming the last one shows the
+			// last hits that still match, in their order, rather than what the sync tier finds alone
+			// (dirty files matching anywhere in their paths, or nothing): the rows narrow and widen as
+			// you type instead of being replaced twice per keystroke.
+			if (continues && res.loading) {
 				const prev = this.#lastResults!.get(source.id);
 				if (prev && prev.items.length > 0) {
 					const qLower = query.query.toLowerCase();
