@@ -3032,6 +3032,8 @@ interface PreparedToolCall {
 	executionArgs?: Record<string, unknown>;
 	/** Transform failure retained for execution's scheduled error result. */
 	transformError?: unknown;
+	/** Whether `executionArgs` differ from `args` (see {@link applyArgumentTransform}). */
+	executionArgsDiverged?: boolean;
 	validationErrorMessage?: string;
 	blocked?: boolean;
 	blockReason?: string;
@@ -3416,15 +3418,40 @@ function transformedExecutionArgs(
 	if (prepared.transformError !== undefined) return undefined;
 	if (prepared.executionArgs !== undefined) return prepared.executionArgs;
 	try {
-		const args = transformToolCallArguments
-			? transformToolCallArguments(prepared.args, toolCall.name)
-			: prepared.args;
+		let args = prepared.args;
+		if (transformToolCallArguments) {
+			const transformed = applyArgumentTransform(transformToolCallArguments, args, toolCall.name);
+			args = transformed.args;
+			prepared.executionArgsDiverged = transformed.changed;
+		}
 		prepared.executionArgs = args;
 		return args;
 	} catch (error) {
 		prepared.transformError = error;
 		return undefined;
 	}
+}
+
+/**
+ * Apply the host argument transform to a call's validated `args`, reporting
+ * whether the arguments it returns differ from the ones it was given. A
+ * transform may rewrite its input in place and return it, so the comparison is
+ * against a snapshot taken before the call, never the input reference.
+ */
+function applyArgumentTransform(
+	transform: NonNullable<AgentLoopConfig["transformToolCallArguments"]>,
+	args: Record<string, unknown>,
+	toolName: string,
+): { args: Record<string, unknown>; changed: boolean } {
+	let snapshot: Record<string, unknown> | undefined;
+	try {
+		snapshot = structuredClone(args);
+	} catch {
+		// A value structured clone rejects (a function in a hook revision)
+		// leaves no snapshot to prove the transform kept the arguments.
+	}
+	const transformed = transform(args, toolName);
+	return { args: transformed, changed: snapshot === undefined || !Bun.deepEquals(transformed, snapshot, true) };
 }
 
 async function speculativeFinalCalls(
@@ -3461,7 +3488,10 @@ async function speculativeFinalCalls(
 		);
 		let executionArgs: Record<string, unknown> | undefined;
 		if (reused !== undefined) {
+			// Admission transformed its own validation of the raw call, so `args`
+			// is still the untransformed input to compare against.
 			prepared.executionArgs = reused;
+			prepared.executionArgsDiverged = !Bun.deepEquals(reused, prepared.args, true);
 			executionArgs = reused;
 		} else {
 			executionArgs = transformedExecutionArgs(prepared, content, transformToolCallArguments);
@@ -3590,7 +3620,7 @@ async function executeToolCalls(
 			reportedContext: [] as string[],
 			executionArgs: prepared.executionArgs,
 			transformError: prepared.transformError,
-			argumentsDiverged: false,
+			argumentsDiverged: prepared.executionArgsDiverged === true,
 		};
 	});
 
@@ -3841,14 +3871,17 @@ async function executeToolCalls(
 					throw new ToolCallBlockedError(record.blockReason);
 				}
 				if (record.transformError !== undefined) throw record.transformError;
-				const executionArgs =
-					record.executionArgs ??
-					(transformToolCallArguments ? transformToolCallArguments(effectiveArgs, toolCall.name) : effectiveArgs);
-				// The host transform may read live state, so equal records can run
-				// with different arguments. It runs after the call was persisted,
-				// so the divergence is recorded on the result instead.
-				if (executionArgs !== effectiveArgs && !Bun.deepEquals(executionArgs, effectiveArgs, true)) {
-					record.argumentsDiverged = true;
+				let executionArgs = record.executionArgs;
+				if (executionArgs === undefined) {
+					executionArgs = effectiveArgs;
+					// The host transform may read live state, so equal records can run
+					// with different arguments. It runs after the call was persisted,
+					// so the divergence is recorded on the result instead.
+					if (transformToolCallArguments) {
+						const transformed = applyArgumentTransform(transformToolCallArguments, effectiveArgs, toolCall.name);
+						executionArgs = transformed.args;
+						record.argumentsDiverged = transformed.changed;
+					}
 				}
 				record.args = executionArgs;
 				// A transform or awaited claim can cancel the external run after

@@ -401,6 +401,14 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 				const cap = caps.shift() ?? 0;
 				return typeof args.timeout === "number" ? { ...args, timeout: Math.min(args.timeout, cap) } : args;
 			};
+		/** {@link clampTo}, rewriting the validated arguments in place and returning them. */
+		const clampInPlace =
+			(caps: number[]): AgentLoopConfig["transformToolCallArguments"] =>
+			args => {
+				const cap = caps.shift() ?? 0;
+				if (typeof args.timeout === "number") args.timeout = Math.min(args.timeout, cap);
+				return args;
+			};
 
 		test("calls a live-state transform rewrote never share an identity", async () => {
 			// The cap changes between the two turns, so equal records ran with
@@ -463,6 +471,51 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 				dedupedNotice("bash"),
 				STATUS_OUTPUT,
 			]);
+		});
+
+		test("calls an in-place transform rewrote never share an identity", async () => {
+			// The transform returns the object it was given, so no new reference
+			// shows the rewrite. With a top-level `i`, intent tracing hands the
+			// transform a stripped copy and the record never sees the rewrite.
+			for (const extra of [{}, { i: "check status" }]) {
+				const executed: unknown[] = [];
+				const tool: AgentTool = {
+					...bash,
+					async execute(_toolCallId, params) {
+						executed.push(structuredClone(params));
+						return { content: [{ type: "text", text: STATUS_OUTPUT }] };
+					},
+				};
+				const turns = calls().map(call => ({ ...call, arguments: { ...call.arguments, ...extra } }));
+
+				const history = await runLoop([tool], [], turns, { transformToolCallArguments: clampInPlace([60, 120]) });
+				const at = Date.now();
+				const results = history.filter(message => message.role === "toolResult") as ToolResultMessage[];
+
+				expect(executed).toEqual([
+					{ command: "git status", timeout: 60 },
+					{ command: "git status", timeout: 120 },
+				]);
+				expect(results.map(message => message.argumentsDiverged)).toEqual([true, true]);
+				expect(
+					dedupe(
+						history.map(message => messageEntry(message, at)),
+						{ now: at },
+					).prunedCount,
+				).toBe(0);
+			}
+		});
+
+		test("an in-place transform that writes back equal values keeps dedupe", async () => {
+			const history = await runLoop([bash], [], calls(), { transformToolCallArguments: clampInPlace([600, 600]) });
+			const at = Date.now();
+
+			expect(
+				dedupe(
+					history.map(message => messageEntry(message, at)),
+					{ now: at },
+				).prunedCount,
+			).toBe(1);
 		});
 	});
 
