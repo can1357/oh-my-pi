@@ -1,19 +1,7 @@
-/**
- * Regression: column truncation in `read` is display-only. The snapshot
- * recorded for the hashline TAG returned to the model MUST contain the
- * on-disk content, not the ellipsis-truncated display content.
- *
- * Before the fix, `collectedLines` was mutated in place with `…`-terminated
- * lines and that mutated array was passed straight to the snapshot store.
- * Every subsequent edit on a file with any line wider than
- * `tools.outputMaxColumns` failed with a permanent hash-mismatch loop
- * (`Section is bound to #XYZ, but the current file hashes to #ABC`).
- */
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
@@ -22,45 +10,29 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
-const HASHLINE_HEADER_LINE = /^\[([^#\r\n]+)#([0-9A-F]{4})\]$/m;
 const COLUMN_CAP = 64;
-const LONG_LINE_LEN = COLUMN_CAP * 3;
+const LONG_LINE = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
 
-function textOutput(result: AgentToolResult<unknown>): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+function createSession(cwd: string, maxColumns = COLUMN_CAP): ToolSession {
+	return fileToolSession(cwd, {
+		settings: Settings.isolated({ "tools.outputMaxColumns": maxColumns, "read.summarize.enabled": false }),
+	});
 }
 
-function createSession(cwd: string): ToolSession {
-	const settings = Settings.isolated();
-	cfgToolsOutputMaxColumns.set(settings, COLUMN_CAP);
-	cfgReadSummarizeEnabled.set(settings, false);
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => path.join(cwd, "session.jsonl"),
-		getSessionSpawns: () => "*",
-		getArtifactsDir: () => path.join(cwd, "artifacts"),
-		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-		settings,
-		enableLsp: false,
-	};
+async function read(session: ToolSession, path: string) {
+	return textOutput(await new ReadTool(session).execute("read", { path }));
 }
 
-function extractHeader(text: string): { header: string; tag: string; relPath: string } {
-	const match = HASHLINE_HEADER_LINE.exec(text);
+function extractHeader(text: string): { header: string; tag: string } {
+	const match = /^\[[^#\r\n]+#([0-9A-F]{4})\]$/m.exec(text);
 	if (!match) throw new Error(`no hashline header in:\n${text}`);
-	const [header, relPath, tag] = match;
-	return { header: header!, tag: tag!, relPath: relPath! };
+	return { header: match[0], tag: match[1]! };
 }
 
-async function applyEditWithTag(args: { session: ToolSession; header: string; patchBody: string }): Promise<void> {
-	const patchInput = `${args.header}\n${args.patchBody}`;
-	await new EditTool(args.session, "hashline").execute("call-edit", { input: patchInput });
+async function edit(session: ToolSession, header: string, patch: string) {
+	return textOutput(await new EditTool(session, "hashline").execute("edit", { input: `${header}\n${patch}` }));
 }
 
 describe("read tool column truncation vs hashline snapshot", () => {
@@ -78,99 +50,29 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		await removeWithRetries(tmpDir);
 	});
 
-	it("snapshot keeps untruncated content for a full-file read with long lines", async () => {
-		const filePath = path.join(tmpDir, "wide.txt");
-		const longLine = "x".repeat(LONG_LINE_LEN);
-		const fullText = `first short line\n${longLine}\nthird short line\n`;
-		await fs.writeFile(filePath, fullText);
-
+	it.each(["", ":1-3", ":1-2,5-6"])("retains source text in a truncated read snapshot (%j)", async range => {
+		const file = path.join(tmpDir, "wide.txt");
+		const original = `intro\n${LONG_LINE}\nthird\nfourth\n${LONG_LINE}\nlast\n`;
+		await Bun.write(file, original);
 		const session = createSession(tmpDir);
-		const tool = new ReadTool(session);
-		const result = await tool.execute("call-1", { path: filePath });
-		const text = textOutput(result);
-
-		// Sanity: display IS column-truncated.
+		const text = await read(session, `${file}${range}`);
 		expect(text).toContain("…");
-		expect(text).not.toContain(longLine);
-
-		const { tag } = extractHeader(text);
-		const snapshot = getEditStore(session).byHashText(filePath, tag);
-		expect(snapshot).not.toBeNull();
-
-		// The snapshot MUST hold the on-disk text, not the display-truncated version.
-		expect(snapshot).toBe(fullText);
-		expect(snapshot?.split("\n")[1]).toBe(longLine);
-	});
-
-	it("range read snapshot keeps untruncated content for long lines", async () => {
-		const filePath = path.join(tmpDir, "wide-range.txt");
-		const longLine = "y".repeat(LONG_LINE_LEN);
-		const fullText = `head\n${longLine}\ntail\n`;
-		await fs.writeFile(filePath, fullText);
-
-		const session = createSession(tmpDir);
-		const tool = new ReadTool(session);
-		const result = await tool.execute("call-range", { path: `${filePath}:1-3` });
-		const text = textOutput(result);
-		expect(text).toContain("…");
-
-		const { tag } = extractHeader(text);
-		const snapshot = getEditStore(session).byHashText(filePath, tag);
-		expect(snapshot?.split("\n")[1]).toBe(longLine);
-	});
-
-	it("multi-range read snapshot keeps untruncated content for long lines", async () => {
-		const filePath = path.join(tmpDir, "wide-multi.txt");
-		const longLine = "z".repeat(LONG_LINE_LEN);
-		const fullText = ["a", longLine, "c", "d", "e", longLine, "g"].join("\n");
-		await fs.writeFile(filePath, fullText);
-
-		const session = createSession(tmpDir);
-		const tool = new ReadTool(session);
-		const result = await tool.execute("call-multi", { path: `${filePath}:1-2,6-7` });
-		const text = textOutput(result);
-		expect(text).toContain("…");
-
-		const { tag } = extractHeader(text);
-		const snapshot = getEditStore(session).byHashText(filePath, tag);
-		expect(snapshot?.split("\n")[1]).toBe(longLine);
-		expect(snapshot?.split("\n")[5]).toBe(longLine);
-	});
-
-	it("edit can apply against a file with long lines without re-reading", async () => {
-		// The bug: after reading a file with column-truncated lines, ANY follow-up
-		// hashline edit failed with "current file hashes to #XYZ" because the
-		// recorded snapshot held `…`-suffixed lines instead of the on-disk content.
-		const filePath = path.join(tmpDir, "editable-wide.txt");
-		const longLine = "w".repeat(LONG_LINE_LEN);
-		const original = `intro\n${longLine}\noutro\n`;
-		await fs.writeFile(filePath, original);
-
-		const session = createSession(tmpDir);
-		const readTool = new ReadTool(session);
-		const readResult = await readTool.execute("call-read", { path: filePath });
-		const readText = textOutput(readResult);
-		const { header } = extractHeader(readText);
-
-		// Replace line 3 ("outro") using the TAG returned by the truncating read.
-		await applyEditWithTag({
-			session,
-			header,
-			patchBody: "PUT 3-3:\n+epilogue\n",
-		});
-
-		const after = await fs.readFile(filePath, "utf8");
-		expect(after).toBe(`intro\n${longLine}\nepilogue\n`);
+		expect(text).not.toContain(LONG_LINE);
+		const { header, tag } = extractHeader(text);
+		expect(getEditStore(session).byHashText(file, tag)).toBe(original);
+		if (range === "") {
+			await edit(session, header, "PUT 3-3:\n+replacement\n");
+			expect(await Bun.file(file).text()).toBe(original.replace("third", "replacement"));
+		}
 	});
 
 	it("rejects a PUT or CUT of a column-cut line until a raw read shows its tail", async () => {
 		const filePath = path.join(tmpDir, "tail.txt");
-		const longLine = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const longLine = LONG_LINE;
 		const original = `first\n${longLine}\nlast\n`;
 		await fs.writeFile(filePath, original);
 
-		const session = createSession(tmpDir);
-		cfgToolsOutputMaxColumns.set(session.settings, 768);
+		const session = createSession(tmpDir, 768);
 		const readTool = new ReadTool(session);
 		const readText = textOutput(await readTool.execute("read-cut", { path: filePath }));
 		const { header } = extractHeader(readText);
@@ -201,11 +103,10 @@ describe("read tool column truncation vs hashline snapshot", () => {
 
 	it("rejects a cut line in a multi-range read but allows edits to the other displayed range", async () => {
 		const filePath = path.join(tmpDir, "multi-cut.txt");
-		const longLine = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const longLine = LONG_LINE;
 		const original = `first\n${longLine}\nthird\nfourth\n`;
 		await fs.writeFile(filePath, original);
-		const session = createSession(tmpDir);
-		cfgToolsOutputMaxColumns.set(session.settings, 768);
+		const session = createSession(tmpDir, 768);
 		const readText = textOutput(
 			await new ReadTool(session).execute("read-multi-cut", { path: `${filePath}:2-2,4-4` }),
 		);
@@ -224,11 +125,10 @@ describe("read tool column truncation vs hashline snapshot", () => {
 
 	it("rejects a block PUT or CUT whose interior holds a column-cut line", async () => {
 		const filePath = path.join(tmpDir, "block.ts");
-		const longLine = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const longLine = LONG_LINE;
 		const original = `function f() {\n\tconst x = "${longLine}";\n\treturn x;\n}\n`;
 		await fs.writeFile(filePath, original);
-		const session = createSession(tmpDir);
-		cfgToolsOutputMaxColumns.set(session.settings, 768);
+		const session = createSession(tmpDir, 768);
 		const readText = textOutput(await new ReadTool(session).execute("read-block", { path: filePath }));
 		const { header } = extractHeader(readText);
 		const shownLine = readText
@@ -245,10 +145,9 @@ describe("read tool column truncation vs hashline snapshot", () => {
 
 	it("marks a line seen when column capping is disabled", async () => {
 		const filePath = path.join(tmpDir, "uncapped.txt");
-		const longLine = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const longLine = LONG_LINE;
 		await fs.writeFile(filePath, `${longLine}\n`);
-		const session = createSession(tmpDir);
-		cfgToolsOutputMaxColumns.set(session.settings, 0);
+		const session = createSession(tmpDir, 0);
 		const readText = textOutput(await new ReadTool(session).execute("read-full", { path: filePath }));
 		const { header } = extractHeader(readText);
 		await new EditTool(session, "hashline").execute("edit-full", {
@@ -259,7 +158,7 @@ describe("read tool column truncation vs hashline snapshot", () => {
 
 	it("does not treat a clipped grep match as an editable full line", async () => {
 		const filePath = path.join(tmpDir, "grep-wide.txt");
-		const longLine = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const longLine = LONG_LINE;
 		const original = `${longLine}\n`;
 		await fs.writeFile(filePath, original);
 		const session = createSession(tmpDir);
@@ -289,11 +188,7 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		expect(readText).not.toContain("\n4:");
 
 		const { header } = extractHeader(readText);
-		await applyEditWithTag({
-			session,
-			header,
-			patchBody: "CUT 2\n",
-		});
+		await edit(session, header, "CUT 2\n");
 
 		expect(await fs.readFile(filePath, "utf8")).toBe("first\nlast\n");
 	});

@@ -37,24 +37,20 @@ const extensionTool: ExtensionFactory = pi => {
 		label: "ext_tool",
 		description: "Extension fixture tool.",
 		parameters: type({}),
-		async execute() {
-			return { content: [{ type: "text", text: "ext_tool" }] };
-		},
+		execute: async () => ({ content: [{ type: "text", text: "ext_tool" }] }),
 	});
 };
 
 describe("--no-tools", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
-	const sessions: AgentSession[] = [];
-
+	let session: AgentSession | undefined;
 	beforeAll(async () => {
 		tempDir = await TempDir.create("@cli-no-tools-");
 		authStorage = createInMemoryAuthStorage();
 	});
-
 	afterAll(async () => {
-		await Promise.all(sessions.map(session => session.dispose()));
+		await session?.dispose();
 		authStorage.close();
 		await tempDir.remove();
 	});
@@ -71,14 +67,9 @@ describe("--no-tools", () => {
 		});
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const options = await buildSessionOptions(
-			parseArgs(["--no-tools", "--tools", "read"]),
-			[],
-			sessionManager,
-			modelRegistry,
-			settings,
-		);
-		const { session } = await createAgentSession({
+		const args = parseArgs(["--no-tools", "--tools", "read"]);
+		const options = await buildSessionOptions(args, [], sessionManager, modelRegistry, settings);
+		({ session } = await createAgentSession({
 			...options,
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -96,14 +87,11 @@ describe("--no-tools", () => {
 			extensions: [extensionTool],
 			customTools: [fixtureTool("sdk_tool")],
 			mcpTools: [fixtureTool("mcp__fixture_ping", { mcpServerName: "fixture", mcpToolName: "ping" })],
-		});
-		sessions.push(session);
+		}));
 
 		expect(session.getEnabledToolNames()).toEqual(["read"]);
 		const prompt = session.systemPrompt.join("\n");
-		expect(prompt).not.toContain("manage_skill");
-		expect(prompt).not.toContain("long-term memory");
-		expect(prompt).not.toContain("report_issue");
+		for (const absent of ["manage_skill", "long-term memory", "report_issue"]) expect(prompt).not.toContain(absent);
 	});
 
 	it("rejects explicit extensions, which a --no-tools session would not load", () => {
