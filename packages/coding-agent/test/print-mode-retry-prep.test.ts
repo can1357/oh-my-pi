@@ -136,7 +136,8 @@ describe("print-mode dispatched builtins", () => {
 		// No dashboard launched in this one-shot process: the historic
 		// undispatched behavior prompts the model with the literal text.
 		expect(exitCode).toBe(0);
-		expect(spies.prompt).toHaveBeenCalledWith("/stats");
+		expect(spies.prompt).toHaveBeenCalledTimes(1);
+		expect(spies.prompt.mock.calls[0]?.[0]).toBe("/stats");
 		expect(spies.retry).not.toHaveBeenCalled();
 	});
 });
