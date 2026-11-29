@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,7 +12,6 @@ import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
-import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
@@ -20,7 +19,6 @@ import { SessionManager } from "../../src/session/session-manager";
 import { collectIrcPeerRoster } from "../../src/task/executor";
 import { cfgTaskAgentModelOverrides } from "../../src/task/settings";
 import type { AgentDefinition } from "../../src/task/types";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
@@ -28,21 +26,9 @@ import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
+import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 
-const cleanups: Array<() => unknown> = [];
-
-beforeEach(() => {
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-});
-
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-});
+const cleanups = useAgentGlobals();
 
 async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
 	const probe = Promise.withResolvers<AgentsProbe>();
@@ -60,28 +46,10 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	return { worker, probe: await probe.promise };
 }
 
-/**
- * Poll a condition fed by another thread (mirror patches, worker-side state).
- * There is no in-process clock to fake across a real worker; this waits on the
- * condition itself, never a guessed duration.
- */
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
 function liveRef(id: string): AgentRef {
 	const ref = AgentRegistry.global().get(id);
 	if (!ref) throw new Error(`no ref ${id}`);
 	return ref;
-}
-
-function mirrorOf(session: AgentSessionHandle | null | undefined): RemoteAgentSession {
-	if (!(session instanceof RemoteAgentSession)) throw new Error("expected a worker session mirror");
-	return session;
 }
 
 async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
