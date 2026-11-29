@@ -21,6 +21,7 @@ import {
 	macOSAutocorrectWord,
 	macOSCheckSpelling,
 	macOSSpellCheckerAvailable,
+	MessageCounter,
 	matchesKey,
 	PowerAssertion,
 	PtySession,
@@ -30,6 +31,7 @@ import {
 	type RenderHtmlOptions,
 	summarizeCode,
 	supportsLanguage,
+	ThinkingReplay,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
@@ -125,6 +127,106 @@ describe("countTokens", () => {
 			expect(typeof n).toBe("number");
 			expect(n).toBeGreaterThan(0);
 		}
+	});
+});
+
+// Contract: an agent message costs what countTokens charges the strings its
+// request carries, each counted on its own. Tool-call arguments are the
+// `JSON.stringify` text; a writer that drifts from it miscounts every turn.
+describe("MessageCounter", () => {
+	const plan = {
+		thinking: ThinkingReplay.Native,
+		signatures: true,
+		redacted: true,
+		serverTools: true,
+		reasoningTokens: 0,
+		keepsAbandonedSignatures: false,
+	};
+	const stringify = (value: unknown) =>
+		JSON.stringify(value, (_key, item) => (typeof item === "bigint" ? item.toString() : item)) ?? "null";
+
+	function counter() {
+		const exotic: unknown[] = [];
+		const instance = new MessageCounter({
+			encoding: Encoding.O200kBase,
+			image: () => 0,
+			frame: () => 0,
+			demote: () => undefined,
+			keepsThinking: () => false,
+			json: value => {
+				exotic.push(value);
+				return stringify(value);
+			},
+		});
+		const toolCall = (args: unknown) => {
+			const message = { role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: args }] };
+			return instance.count(message, plan);
+		};
+		return { instance, exotic, toolCall };
+	}
+
+	it("counts plain tool-call arguments as their JSON.stringify text without calling into JS", () => {
+		const { exotic, toolCall } = counter();
+		const nullPrototype = Object.assign(Object.create(null), { a: 1 });
+		const sparse: unknown[] = [1, undefined, () => 0, Symbol("s")];
+		sparse[5] = "x";
+		const values: unknown[] = [
+			{
+				path: "src/a.ts",
+				edits: [{ old: 'quote " slash \\ newline \n tab \t bell \u0001 del \u007f', new: "é 😀 中文" }],
+				ints: [0, -0, 42, -7, 2 ** 53 - 1],
+				floats: [0.1, -1.5e-7, 1e21, 2 ** 60, 123456789.125],
+				special: [Number.NaN, Infinity, -Infinity, true, false, null],
+				skipped: undefined,
+				method: () => 1,
+			},
+			sparse,
+			{ lone: "\ud800 high, \udc00 low, \ud83d\ude00 pair" },
+			{ b: 1, 2: "two", a: 2, 1: "one" },
+			{ nested: { deeper: [{ deepest: [[[]]] }], empty: {} } },
+			nullPrototype,
+			"a bare string",
+			17,
+			undefined,
+		];
+		for (const value of values) {
+			expect(toolCall(value)).toBe(countTokens(["edit", stringify(value)], Encoding.O200kBase));
+		}
+		expect(exotic).toEqual([]);
+	});
+
+	it("leaves values plain JSON cannot describe to the json hook", () => {
+		const { exotic, toolCall } = counter();
+		class Point {
+			x = 1;
+			y = 2;
+		}
+		const values: unknown[] = [
+			{ when: new Date(0) },
+			{ id: 10n },
+			{ point: new Point() },
+			{ custom: { toJSON: () => "replaced" } },
+			[Object(3), Object("s")],
+		];
+		for (const value of values) {
+			expect(toolCall(value)).toBe(countTokens(["edit", stringify(value)], Encoding.O200kBase));
+		}
+		expect(exotic).toEqual(values);
+
+		const cyclic: Record<string, unknown> = {};
+		cyclic.self = cyclic;
+		expect(() => toolCall(cyclic)).toThrow(TypeError);
+	});
+
+	it("reads strings past the scratch arena, repeatedly, as countTokens reads them", () => {
+		const { instance } = counter();
+		const output = "line of build output, 42 warnings\n".repeat(4000);
+		const message = { role: "toolResult", content: [{ type: "text", text: output }] };
+		const expected = countTokens(output, Encoding.O200kBase);
+		expect(instance.count(message)).toBe(expected);
+		expect(instance.count(message)).toBe(expected);
+		const longer = { role: "user", content: `${output}tail` };
+		expect(instance.count(longer)).toBe(countTokens(longer.content, Encoding.O200kBase));
 	});
 });
 
