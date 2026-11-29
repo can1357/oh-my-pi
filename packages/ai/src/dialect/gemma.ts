@@ -1,6 +1,6 @@
 import type { Message, ToolCall } from "../types";
 import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
-import { emitTextHolding, mintToolCallId } from "./coercion";
+import { mintToolCallId, scanToOpener } from "./coercion";
 import dialectPrompt from "./gemma.md" with { type: "text" };
 import { assistantTranscriptParts, collectToolResultRun, messageContentText } from "./rendering";
 import { ThinkingBlock } from "./thinking-block";
@@ -85,27 +85,19 @@ export class GemmaInbandScanner implements InbandScanner {
 	}
 
 	#consumeOutside(final: boolean, events: InbandScanEvent[]): void {
-		const call = this.#buffer.indexOf(CALL_OPEN);
-		const thought = this.#parseThinking ? this.#buffer.indexOf(THOUGHT_OPEN) : -1;
-		let start = call;
-		let isThought = false;
-		if (thought !== -1 && (start === -1 || thought < start)) {
-			start = thought;
-			isThought = true;
-		}
-		if (start === -1) {
-			const tags = this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS;
-			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
-			return;
-		}
-		if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
-		if (isThought) {
-			this.#buffer = this.#buffer.slice(start + THOUGHT_OPEN.length);
+		const { rest, opener } = scanToOpener(
+			this.#buffer,
+			this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS,
+			final,
+			events,
+		);
+		this.#buffer = rest;
+		if (opener === undefined) return;
+		if (opener === THOUGHT_OPEN) {
 			this.#thinking.start(events);
 			this.#state = "thinking";
 			return;
 		}
-		this.#buffer = this.#buffer.slice(start + CALL_OPEN.length);
 		this.#state = "tool";
 	}
 

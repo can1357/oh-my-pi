@@ -1,5 +1,5 @@
 import type { Message } from "../types";
-import { emitTextHolding, mintToolCallId, parseCompleteToolName } from "./coercion";
+import { mintToolCallId, parseCompleteToolName, scanToOpener } from "./coercion";
 import { emitHermesToolCall, renderHermesToolCall, renderHermesToolCalls } from "./hermes";
 import dialectPrompt from "./qwen3.md" with { type: "text" };
 import { renderChatMlTranscript, renderToolResponseResults } from "./rendering";
@@ -77,30 +77,20 @@ export class Qwen3InbandScanner implements InbandScanner {
 	}
 
 	#consumeOutside(final: boolean, events: InbandScanEvent[]): void {
-		const tool = this.#buffer.indexOf(TOOL_OPEN);
-		const think = this.#parseThinking ? this.#buffer.indexOf(THINK_OPEN) : -1;
-		let start = tool;
-		let isThink = false;
-		if (think !== -1 && (start === -1 || think < start)) {
-			start = think;
-			isThink = true;
-		}
-
-		if (start === -1) {
-			const tags = this.#parseThinking ? START_TAGS : TOOL_START_TAGS;
-			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
-			return;
-		}
-
-		if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
-		if (isThink) {
-			this.#buffer = this.#buffer.slice(start + THINK_OPEN.length);
+		const { rest, opener } = scanToOpener(
+			this.#buffer,
+			this.#parseThinking ? START_TAGS : TOOL_START_TAGS,
+			final,
+			events,
+		);
+		this.#buffer = rest;
+		if (opener === undefined) return;
+		if (opener === THINK_OPEN) {
 			this.#state = "thinking";
 			this.#thinking.start(events);
 			return;
 		}
 
-		this.#buffer = this.#buffer.slice(start + TOOL_OPEN.length);
 		this.#state = "tool";
 		this.#id = mintToolCallId();
 		this.#name = "";
