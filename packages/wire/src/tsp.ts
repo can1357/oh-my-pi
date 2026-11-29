@@ -987,7 +987,13 @@ export interface TspPickerProps {
 	current?: readonly string[];
 	/** Total before filtering, for the head count ("12 of 1,604"). */
 	total?: number;
-	preview?: "side" | "below" | "none";
+	/**
+	 * Where the preview children go: beside the list, below it, nowhere, or `"aside"`: a glass card of their own
+	 * beside an anchored `md` sheet, on the side with more free room, sharing the sheet's vertical edge; the card
+	 * hides (children stay mounted) when that room is too narrow, there are no children, or on a phone. Without an
+	 * `anchor`, `"aside"` behaves as `"side"`.
+	 */
+	preview?: "side" | "below" | "none" | "aside";
 	actions?: readonly TspPickerAction[];
 	/** A chip strip docked above the action bar (the model hub's role assignment). */
 	strip?: {
@@ -1245,9 +1251,29 @@ export interface TspChartMark {
 	title?: string;
 }
 
+/** One dot of a `scatter` chart. */
+export interface TspChartPoint {
+	/** Clicking a point with an id sends `{ev:"select", id:<chart id>, item:<point id>}`. */
+	id?: string;
+	/** Points with a non-finite `x`/`y`, or `x ≤ 0` under `xLog`, are skipped. */
+	x: number;
+	y: number;
+	/** ≥ 0: the dot's area grows with `size / max(size)` over the chart; absent draws the smallest dot. */
+	size?: number;
+	/** Drawn beside a frontier, tagged or selected dot (overlapping lower-priority labels drop); the tooltip's head. */
+	label?: string;
+	/** Dots of one group share a palette color (by first appearance); a legend lists the groups. */
+	group?: string;
+	/** A short word drawn above the label (`fastest`), colored by `tone`. */
+	tag?: string;
+	tone?: TspTone;
+	/** Replaces the generated tooltip (`label · x · y` with units). */
+	title?: string;
+}
+
 /** Series data drawn natively: the usage heatmap, app dashboards (§9.2). */
 export interface TspChartProps {
-	kind: "heatmap" | "bars" | "spark";
+	kind: "heatmap" | "bars" | "spark" | "scatter";
 	/** heatmap: rows × columns of 0–1 intensities (null = no data). */
 	cells?: readonly (readonly (number | null)[])[];
 	/** Column labels placed at column indexes (months). */
@@ -1269,8 +1295,25 @@ export interface TspChartProps {
 	/** Colour token of the fill (`accent`, `statusLineCost`). */
 	token?: string;
 	summary?: TspText;
-	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark. */
+	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark, plot height for scatter. */
 	size?: "sm" | "md" | "lg";
+	/** scatter: the dots. */
+	points?: readonly TspChartPoint[];
+	/**
+	 * scatter: the corner better points lie toward. The Pareto set (no other point at least as good on both axes
+	 * and strictly better on one) is joined by a line in x order and the other points dim. Absent: no line.
+	 */
+	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
+	/** scatter: log₁₀ x axis. */
+	xLog?: boolean;
+	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
+	xUnit?: string;
+	yUnit?: string;
+	/** scatter: axis names (`$/M`, `Int`). */
+	xLabel?: string;
+	yLabel?: string;
+	/** scatter: the point id drawn ringed. */
+	selected?: string;
 }
 
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
