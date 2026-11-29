@@ -15,14 +15,29 @@ import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createAgentFileCache } from "@oh-my-pi/pi-coding-agent/task/discovery-cache";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-function markdown(name: string, description: string, body: string, model?: string, tools?: string): string {
+function markdown(
+	name: string,
+	description: string,
+	body: string,
+	model?: string,
+	tools?: string,
+	restrictTools?: boolean,
+): string {
 	const fields = [`name: ${name}`, `description: ${description}`];
 	if (model) fields.push(`model: ${model}`);
 	if (tools) fields.push(`tools: ${tools}`);
+	if (restrictTools) fields.push("restrictTools: true");
 	return ["---", ...fields, "---", body].join("\n");
 }
 
-const OMP_AGENT_MD = markdown("omp-test-agent", "OMP-native test agent.", "You are an OMP task agent.");
+const OMP_AGENT_MD = markdown(
+	"omp-test-agent",
+	"OMP-native test agent.",
+	"You are an OMP task agent.",
+	undefined,
+	"read",
+	true,
+);
 const CLAUDE_AGENT_MD = markdown("cc-test-agent", "Claude Code agent.", "body", "sonnet", "Read, Grep");
 
 async function writeAgent(root: string, name: string, body: string): Promise<void> {
@@ -122,6 +137,7 @@ describe("discoverAgents", () => {
 
 		expect(names).toContain("omp-test-agent");
 		expect(names).not.toContain("cc-test-agent");
+		expect(agents.find(agent => agent.name === "omp-test-agent")?.restrictTools).toBe(true);
 		expect(projectAgentsDir).toBe(path.join(projectDir, ".omp", "agents"));
 	});
 

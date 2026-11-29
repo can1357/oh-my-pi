@@ -2,6 +2,7 @@
  * Host-side handler for the eval `agent()` helper.
  */
 import { type } from "@oh-my-pi/omptype";
+import { resolveExactModelIdentity } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
@@ -36,6 +37,8 @@ const agentArgsSchema = type({
 	"isolated?": "boolean",
 	"apply?": "boolean",
 	"merge?": "boolean",
+	/** Child runtime cap in SECONDS (JS `agent(prompt, { timeout })`); 0 disables. */
+	"timeout?": "number>=0",
 	"tools?": "string[]",
 	"+": "delete",
 });
@@ -50,6 +53,7 @@ interface EvalAgentArgs {
 	isolated?: boolean;
 	apply?: boolean;
 	merge?: boolean;
+	timeout?: number;
 	tools?: string[];
 }
 
@@ -72,7 +76,8 @@ export interface EvalAgentResult {
 	details: {
 		agent: string;
 		id: string;
-		model?: string | string[];
+		model?: string;
+		family?: string;
 		structured: boolean;
 		schemaSource?: "caller" | "agent" | "session";
 		schemaMode?: StructuredSubagentSchemaMode;
@@ -106,6 +111,11 @@ function trimToUndefined(value: string | undefined): string | undefined {
 	return trimmed ? trimmed : undefined;
 }
 
+function resolveServedModelFamily(resolvedModelIdentity: string | undefined, session: ToolSession): string | undefined {
+	if (!resolvedModelIdentity || !session.modelRegistry) return undefined;
+	return resolveExactModelIdentity(resolvedModelIdentity, session.modelRegistry)?.identity.family;
+}
+
 function buildSubagentFailureMessage(agentName: string, result: SingleResult): string {
 	const abortReason = trimToUndefined(result.abortReason);
 	if (result.aborted && abortReason) return abortReason;
@@ -117,7 +127,10 @@ function buildSubagentFailureMessage(agentName: string, result: SingleResult): s
 	);
 }
 
-async function buildEvalAgentResult(execution: StructuredSubagentResult): Promise<EvalAgentResult> {
+async function buildEvalAgentResult(
+	execution: StructuredSubagentResult,
+	session: ToolSession,
+): Promise<EvalAgentResult> {
 	const { result, policy, mergeSummary, changesApplied, artifactsDir } = execution;
 	if (result.exitCode !== 0 || result.error || result.aborted) {
 		const failureMessage = buildSubagentFailureMessage(policy.agentName, result)
@@ -149,7 +162,8 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 	const schemaSource = structuredOutput?.source === "none" ? undefined : structuredOutput?.source;
 	const schemaMode = structured ? structuredOutput?.mode : undefined;
 	const schemaStatus = structuredOutput?.status === "unavailable" ? undefined : structuredOutput?.status;
-	const model = result.resolvedModel ?? policy.modelOverride;
+	const model = result.resolvedModel;
+	const family = resolveServedModelFamily(result.resolvedModelIdentity, session);
 	const nestedPatches = result.nestedPatches?.length ? result.nestedPatches : undefined;
 	const isolationSummary = mergeSummary ? mergeSummary.trim() : undefined;
 	return {
@@ -159,6 +173,7 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 			agent: result.agent,
 			id: result.id,
 			...(model !== undefined ? { model } : {}),
+			...(family !== undefined ? { family } : {}),
 			structured,
 			...(schemaSource !== undefined ? { schemaSource } : {}),
 			...(schemaMode !== undefined ? { schemaMode } : {}),
@@ -226,6 +241,10 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
+						// `timeout` is seconds. Omitted inherits `task.maxRuntimeMs`; 0 disables the cap.
+						...(parsed.timeout !== undefined
+							? { maxRuntimeMs: parsed.timeout === 0 ? 0 : Math.max(1, Math.round(parsed.timeout * 1000)) }
+							: {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 						identity: { id, label: parsed.label },
 						...(isolation ? { isolation } : {}),
@@ -238,7 +257,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 							void reportProgress(`Running agent ${progress.id}...`, { progress: [progress] });
 						},
 					});
-					const result = await buildEvalAgentResult(execution);
+					const result = await buildEvalAgentResult(execution, options.session);
 					await reportProgress(result.text, {
 						progress: latestProgress ? [latestProgress] : [],
 						evalResult: result,

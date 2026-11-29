@@ -115,6 +115,21 @@ describe("python prelude", () => {
 		]);
 	});
 
+	it("sends model and timeout keywords and exposes the served identity after wait()", async () => {
+		const { output, requests } = await withBridge(
+			['h = agent("scout", model="p/chosen:high", timeout=5)', "print(h.wait(), h.model, h.family)"].join("\n"),
+			({ name }) =>
+				name === "__agent__"
+					? { id: "a-1", agent: "task" }
+					: { items: [{ status: "completed", text: "done", model: "p/served:high", family: "gpt" }] },
+		);
+		expect(requests[0]).toMatchObject({
+			name: "__agent__",
+			args: { prompt: "scout", model: "p/chosen:high", timeout: 5 },
+		});
+		expect(output).toBe("done p/served:high gpt\n");
+	});
+
 	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
 		// Over the 50 KB a bare `:raw` read inlines, with a line wider than any column cap and a trailing newline.
 		const largeArtifact = [

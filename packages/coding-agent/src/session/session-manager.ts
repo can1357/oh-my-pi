@@ -1079,6 +1079,7 @@ export type SessionInitInput = {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	restrictToolNames?: boolean;
+	strictToolAllowlist?: boolean;
 	spawns?: string;
 	readSummarize?: boolean;
 	advisor?: string;
@@ -5121,6 +5122,7 @@ export interface PersistedSessionInit {
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	restrictToolNames?: boolean;
+	strictToolAllowlist?: boolean;
 	spawns?: string;
 	readSummarize?: boolean;
 	advisor?: string;
@@ -5153,6 +5155,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
+			strictToolAllowlist: entry.strictToolAllowlist,
 			readSummarize: entry.readSummarize,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
