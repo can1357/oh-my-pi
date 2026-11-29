@@ -1175,7 +1175,8 @@ export interface MCPToolFollower {
 	proxyTools(): CustomTool[];
 	/**
 	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
-	 * The session's dispose closes the view and hands its grants to {@link MCPToolView.onClose}.
+	 * The session's dispose drops a rebind still queued, closes the view, and hands its grants to
+	 * {@link MCPToolView.onClose}.
 	 */
 	bind(session: MCPToolFollowerSession): void;
 	/** Drop the subscription and close the view when the session was never created; no grants are handed over. */
@@ -1273,6 +1274,9 @@ export function followMCPTools(
 		bind(next) {
 			session = next;
 			next.addDisposer(() => {
+				// A rebind already queued finds no session, so it fetches no tools for the closed view.
+				session = undefined;
+				pending = false;
 				unsubscribe();
 				const closed = mcpManager.closeToolScope(scope);
 				onClose?.(closed);
