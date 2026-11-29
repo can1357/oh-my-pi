@@ -9,6 +9,7 @@
 ### Fixed
 
 - Fixed sessions whose image blobs are missing (for example after syncing a session to another machine) failing every turn with HTTP 400; the unresolved images are now replaced by a text placeholder ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria))
+- The checkpoint tool's summary no longer says it saves a git checkpoint; it marks a conversation checkpoint that rewind collapses into a report ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.3.0] - 2026-11-28
 
