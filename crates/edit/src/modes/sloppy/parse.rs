@@ -145,15 +145,17 @@ const IGNORED_CLOSED_FIND: &str = "Ignored the last *** Find: the patch ended be
                                    also change that text, send its *** Find again with an action.";
 
 /// How a payload ends, which decides what a final `*** Find` without an
-/// action means.
+/// action or a final empty `*** Replace Block:` means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
-	/// Still streaming: the action may be on its way.
+	/// Still streaming: the action or body may be on its way.
 	Streaming,
-	/// An end marker (`*** End Patch`, …) directly follows the final Find
-	/// body: the model closed the patch, so that Find is a stray.
-	ClosedFind,
-	/// Complete: a final Find without an action is an incomplete edit.
+	/// An end marker (`*** End Patch`, …) directly follows the final Find or
+	/// Replace Block body: the model closed the patch, so that Find is a stray
+	/// and an empty Replace Block deletes its block.
+	Closed,
+	/// Complete: a final Find without an action or an empty Replace Block may
+	/// be truncated output, so the edit fails.
 	Final,
 }
 
@@ -167,9 +169,11 @@ impl Tail {
 			.rev()
 			.filter(|row| !row.trim().is_empty() && !is_fence_line(row));
 		if rows.next().is_some_and(|row| is_envelope_end(row.trim()))
-			&& matches!(rows.find_map(parse_header), Some(Header::Find { .. }))
-		{
-			Self::ClosedFind
+			&& matches!(
+				rows.find_map(parse_header),
+				Some(Header::Find { .. } | Header::Block(BlockAction::Replace, _))
+			) {
+			Self::Closed
 		} else {
 			Self::Final
 		}
@@ -549,17 +553,17 @@ fn section_ir(sections: &mut Vec<CompiledSection>) -> &mut Vec<String> {
 
 /// Compile one block operation into the current section's IR.
 ///
-/// `tail` is how the payload ends when the body runs to it; `None` means the
-/// next header closed the body. An empty Replace Block body closed by a header
-/// deletes the block, like `*** Delete Block:`. At the payload end it may be
-/// truncated output instead: a streaming preview skips it and a final payload
-/// fails rather than delete.
+/// `end` is [`Tail::Closed`] when the next header or an end marker closed the
+/// body; otherwise the body runs to the payload end. An empty Replace Block
+/// body that was closed deletes the block, like `*** Delete Block:`. Unclosed,
+/// it may be truncated output: a streaming preview skips it and a final
+/// payload fails rather than delete.
 fn compile_block(
 	sections: &mut Vec<CompiledSection>,
 	action: BlockAction,
 	selector: &str,
 	body: &[String],
-	tail: Option<Tail>,
+	end: Tail,
 ) -> Result<(), EditError> {
 	if !matches!(action, BlockAction::Replace) && body.iter().any(|line| !line.trim().is_empty()) {
 		return Err(parse_error(format!(
@@ -574,10 +578,10 @@ fn compile_block(
 		BlockAction::Replace => {
 			let text = body.join("\n");
 			if text.is_empty() {
-				match tail {
-					Some(Tail::Streaming) => return Ok(()),
-					Some(_) => return Err(parse_error(BLOCK_REPLACE_EMPTY)),
-					None => {},
+				match end {
+					Tail::Streaming => return Ok(()),
+					Tail::Final => return Err(parse_error(BLOCK_REPLACE_EMPTY)),
+					Tail::Closed => {},
 				}
 			}
 			let encoded = serde_json::to_string(&text).expect("string serialization");
@@ -697,7 +701,7 @@ fn compile_sections(
 			continue;
 		};
 		if let State::Block { action, selector, body_start } = state {
-			compile_block(&mut sections, action, selector, &lines[body_start..index], None)?;
+			compile_block(&mut sections, action, selector, &lines[body_start..index], Tail::Closed)?;
 			if let Header::Action(next) = header {
 				return Err(parse_error(format!(
 					"Invalid block edit: {} already names its action. Start a new selector before {}.",
@@ -758,10 +762,10 @@ fn compile_sections(
 	}
 	let streaming = tail == Tail::Streaming;
 	if let State::Block { action, selector, body_start } = state {
-		compile_block(&mut sections, action, selector, &lines[body_start..], Some(tail))?;
+		compile_block(&mut sections, action, selector, &lines[body_start..], tail)?;
 	} else {
 		if matches!(state, State::Find) && !finish_find(&mut find_lines, streaming) {
-			if tail != Tail::ClosedFind || !ignore_stray_find(&mut sections) {
+			if tail != Tail::Closed || !ignore_stray_find(&mut sections) {
 				return Err(missing_action(lines, finds));
 			}
 			find_lines.clear();
