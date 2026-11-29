@@ -264,6 +264,10 @@ describe("code frame", () => {
 		expect(long[0]!.includes("…")).toBe(true);
 		expect(plain("```ts\nx\n```", 5, frame)).toEqual(["╌".repeat(5), "  x", "╌".repeat(5)]);
 		expect(plain("```\nx\n```", 4, frame)).toEqual(["╌╌╌╌", "  x", "╌╌╌╌"]);
+		// A wide terminal caps the hairlines like a thematic break, so a full-width row cannot reflow in history.
+		const wide = plain("```ts\nx\n```", 120, { ...frame, codeIndent: 0 });
+		expect(wide[0]).toBe(`╌╌ ts ${"╌".repeat(74)}`);
+		expect(wide.at(-1)).toBe("╌".repeat(80));
 	});
 
 	it("measures the label as plain text, so an escape in the info string cannot overflow the hairline", () => {
