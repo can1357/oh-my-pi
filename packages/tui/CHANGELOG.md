@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fullscreen keeps your reading position when a terminal resize rewraps the transcript.
+- Fullscreen keeps your reading position when a terminal resize rewraps the transcript ([#20976](https://github.com/can1357/oh-my-pi/pull/20976) by [@camjac251](https://github.com/camjac251)).
 
 ## [19.3.0] - 2026-11-28
 
