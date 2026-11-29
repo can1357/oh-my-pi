@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tall SVG figures and charts no longer render as a blank gap on short SIXEL and iTerm2 terminals: they are sized to fit above the composer ([#20977](https://github.com/can1357/oh-my-pi/issues/20977)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
