@@ -359,8 +359,11 @@ describe("OpenRouter Responses request shape", () => {
 		};
 		const { body } = await capture("responses", pseudoModel({ id: "google/gemini-4-argon", input: ["text", "image"] }), {}, history);
 		const input = body.input as Array<Record<string, unknown>>;
+		// transformMessages folds the user turn after a tool result into that result's text
+		// (transform-messages.ts), so "continue" rides in the output and the images follow it.
 		expect(input.slice(-3)).toEqual([
-			{ type: "function_call_output", call_id: "call_read_1", output: "Read image file [image/png]" },
+			{ type: "function_call", call_id: "call_read_1", name: "read", arguments: '{"path":"shot.png"}' },
+			{ type: "function_call_output", call_id: "call_read_1", output: "Read image file [image/png]\ncontinue" },
 			{
 				role: "user",
 				content: [
@@ -368,7 +371,6 @@ describe("OpenRouter Responses request shape", () => {
 					{ type: "input_image", detail: "auto", image_url: "data:image/png;base64,AAAA" },
 				],
 			},
-			{ role: "user", content: [{ type: "input_text", text: "continue" }] },
 		]);
 	});
 });
