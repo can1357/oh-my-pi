@@ -141,7 +141,7 @@ return { body, seen };`;
 	});
 
 	test("keeps Authorization values out of the tool result for listed and detailed requests", async () => {
-		const invoke = createHost();
+		const { invoke } = browserHost();
 		const token = "synthetic-19582-token";
 		await invoke({ action: "open", name: "auth", url: `${baseUrl}/` });
 		await invoke({ action: "call", name: "auth", chain: [{ method: "clearRequests", args: [] }] });
