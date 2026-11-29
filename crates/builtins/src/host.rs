@@ -245,6 +245,43 @@ fn handle_metadata(file: &OpenFile) -> Option<Metadata> {
 	}
 }
 
+/// Whether `file` is the null device: on Unix a character device that is
+/// `/dev/null` itself (the same device and inode), on Windows a character
+/// device that is no console (`NUL`).
+#[cfg(unix)]
+fn is_null_device(file: &OpenFile) -> bool {
+	use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+	let OpenFile::File(file) = file else {
+		return false;
+	};
+	match (file.metadata(), std::fs::metadata("/dev/null")) {
+		(Ok(meta), Ok(null)) => {
+			meta.file_type().is_char_device() && meta.dev() == null.dev() && meta.ino() == null.ino()
+		},
+		_ => false,
+	}
+}
+
+#[cfg(windows)]
+fn is_null_device(file: &OpenFile) -> bool {
+	use std::{io::IsTerminal as _, os::windows::io::AsRawHandle as _};
+
+	use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+
+	let OpenFile::File(file) = file else {
+		return false;
+	};
+	// SAFETY: the handle is owned by `file`, which outlives the call.
+	let char_device = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_CHAR;
+	char_device && !file.is_terminal()
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn is_null_device(_file: &OpenFile) -> bool {
+	false
+}
+
 /// Metadata of the regular file backing a utility's stdout (see
 /// [`Host::stdout_file`]).
 #[derive(Clone, Debug)]
@@ -938,6 +975,12 @@ impl Host {
 			return false;
 		};
 		handle_metadata(self.stdin.file()).is_some_and(|stdin| stdout.matches(&stdin))
+	}
+
+	/// Whether stdout is the null device (`>/dev/null`).
+	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
+	pub fn stdout_is_null_device(&self) -> bool {
+		self.stdout_handle.as_ref().is_some_and(is_null_device)
 	}
 
 	/// Looks up an exported shell variable.
@@ -3129,7 +3172,7 @@ mod testing {
 	use parking_lot::Mutex;
 
 	use super::{
-		Arc, AsyncStreams, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
+		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
 		OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility, Write,
 		async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
 	};
@@ -3484,6 +3527,18 @@ mod testing {
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
 	) -> (i32, Vec<u8>, Vec<u8>) {
+		run_extra_cancellable(argv, stdin, cwd, env, None).await
+	}
+
+	/// [`run_extra_bytes`] that `cancel` cancels, as the shell cancels a
+	/// command it kills.
+	pub(crate) async fn run_extra_cancellable(
+		argv: &[&str],
+		stdin: &[u8],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		cancel: Option<CancellationToken>,
+	) -> (i32, Vec<u8>, Vec<u8>) {
 		use std::io::Seek;
 
 		let mut input = tempfile::tempfile().expect("stdin file");
@@ -3511,6 +3566,7 @@ mod testing {
 			crate::extras::Fd::File(error.try_clone().expect("stderr")),
 		];
 		invocation.commands = Some(Box::new(runner));
+		invocation.cancel = cancel;
 		let code = crate::extras::run(invocation).await;
 
 		let read = |mut file: std::fs::File| {
@@ -4371,7 +4427,7 @@ mod testing {
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
-	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_proc, run_util,
+	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
 };
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;

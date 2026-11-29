@@ -12,6 +12,7 @@ import type { KeyId } from "../config/keybindings/key-id";
 import type { KeybindingsManager } from "../config/keybindings/keybindings";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 import type { Settings } from "../config/settings";
+import type { AiuTotals } from "../session/aiu-billing";
 import type {
 	AutocompleteProviderFactory,
 	ExtensionCustomFactory,
@@ -38,6 +39,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
+import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
@@ -65,6 +67,7 @@ import type {
 	TrayModel,
 	WorkingSpec,
 } from "../ui/dock";
+import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
 	BlockOptions,
@@ -303,6 +306,8 @@ export interface ToolCallSpec {
 	readonly id: string;
 	/** Directory the call's relative paths resolve against. */
 	readonly cwd: string;
+	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
+	readonly timestamp?: number;
 }
 
 /**
@@ -317,8 +322,8 @@ export interface PendingTool {
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
 	readonly reply?: AssistantView;
-	/** Streamed (or final) args. */
-	updateArgs(args: unknown, toolCallId: string): void;
+	/** Streamed (or final) args; `timestamp` dates a read joining a group (wall-clock ms, default now). */
+	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
 	updateStreamPreview(preview: unknown): void;
 	/** A progress frame (`partial`) or the final result. */
@@ -355,6 +360,8 @@ export interface InteractiveModeInitOptions {
 	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
+	/** Host-owned work that can wait until the live composer has had time to handle input. */
+	startupBackgroundWork?: () => void;
 }
 
 export type InteractiveSelectorDialogOptions = ExtensionUIDialogOptions &
@@ -373,6 +380,17 @@ export interface ResumeSessionOptions {
 	 * `sessionPath` is that copy, and the notice names the file it came from.
 	 */
 	continuation?: SessionContinuation;
+}
+
+/** How {@link InteractiveModeContext.applyCwdChange} re-scopes the session and reports memory. */
+export interface CwdChangeOptions {
+	/** The session returns to a directory after a failed move; see `CwdRescopeOptions.restore`. */
+	restore?: boolean;
+	/**
+	 * Receives the memory warning for the directory the call leaves the session in, at most once per call.
+	 * A caller that applies a cwd again during a rollback shows only the last call's warning.
+	 */
+	onWarning: (warning: string) => void;
 }
 
 export interface RenderSessionContextOptions {
@@ -606,14 +624,14 @@ export interface InteractiveModeContext {
 	isBashMode: boolean;
 	/**
 	 * Ctrl+O: tool output, read groups, `!`/`$` runs and expandable messages show in full.
-	 * Reactive like every display flag below ({@link hideToolActivity}, {@link hideThinkingBlock},
+	 * Reactive like every display flag below ({@link toolActivity}, {@link hideThinkingBlock},
 	 * {@link proseOnlyThinking}, {@link expandThinkingBlocks}): assigning it repaints every live
 	 * block that reads it; blocks already in terminal scrollback keep their rows until the
 	 * scrollback is rebuilt (`shell.host?.replayHistory()`). No walking blocks to push it.
 	 */
 	toolOutputExpanded: boolean;
-	/** Tool activity hidden (reactive, see {@link toolOutputExpanded}). */
-	hideToolActivity: boolean;
+	/** How tool activity shows: `display.toolActivity` (reactive, see {@link toolOutputExpanded}). */
+	toolActivity: ToolActivityMode;
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
@@ -778,6 +796,8 @@ export interface InteractiveModeContext {
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
 	flushPendingCommandOutput(): void;
+	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
+	dismissDeferredCommandOutput(): boolean;
 	/**
 	 * Remove every transcript block (disposing their roots, so timers and subscriptions stop) and
 	 * forget the block maps. Used before a full rebuild.
@@ -787,9 +807,11 @@ export interface InteractiveModeContext {
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
 	showError(message: string): void;
-	showPinnedError(message: string): void;
+	showPinnedError(message: string, actions?: readonly ErrorBannerAction[]): void;
 	clearPinnedError(): void;
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
+	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
+	showActiveModelNotice(): void;
 	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
@@ -992,12 +1014,12 @@ export interface InteractiveModeContext {
 	refreshSlashCommandState(cwd?: string): Promise<void>;
 	/** Reload session skills and derived `/skill:<name>` commands. */
 	refreshSkillState(): Promise<void>;
-	applyCwdChange(newCwd: string): Promise<boolean>;
+	applyCwdChange(newCwd: string, options: CwdChangeOptions): Promise<boolean>;
 
 	// Selector handling
 	showSettingsSelector(): void;
 	/** Open the fullscreen `/usage` dashboard overlay for the given reports. */
-	showUsageDashboard(reports: UsageReport[]): void;
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void;
 	showAdvisorConfigure(): void;
 	showHistorySearch(): void;
 	showExtensionsDashboard(): void;
@@ -1083,16 +1105,19 @@ export interface InteractiveModeContext {
 	handleCleanseEscape(): boolean;
 	/**
 	 * Show a read-only command report outside the transcript: in the `report` slot above the
-	 * composer like `/btw` (a full-screen page when taller) in text mode, a `/usage`-style sheet
-	 * natively. `body` builds the report's content (runs once, in the report's root). Replaces the
-	 * report already shown.
+	 * composer like `/btw` (a full-screen page when taller, and always in fullscreen mode) in text
+	 * mode, a `/usage`-style sheet natively. `body` builds the report's content (runs once, in the
+	 * report's root). Replaces the report already shown.
 	 */
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void;
 	/** The jobs sheet (the jobs pill's), on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
-	/** Screen rows a report above the editor may take (all of them but the editor and the chrome under it). */
+	/**
+	 * Screen rows a report above the editor may take: all of them but the editor and the chrome
+	 * under it, none in fullscreen mode; undefined natively.
+	 */
 	commandReportRows(): number | undefined;
 	cycleThinkingLevel(): void;
 	cycleRoleModel(direction?: "forward" | "backward"): Promise<void>;
