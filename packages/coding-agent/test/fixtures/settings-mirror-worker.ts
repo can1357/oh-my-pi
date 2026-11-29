@@ -6,6 +6,7 @@ import { lookup } from "../../src/config/registry";
 import { findScopedSettings, Settings, settings, withActiveSettings } from "../../src/config/settings";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { cfgToolsApproval } from "../../src/tools/settings";
 
@@ -118,6 +119,7 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		},
 		{ name: "settings-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
+	runtimeThreadService.installWorker?.(link);
 	settingsThreadService.installWorker?.(link);
 	link.handle("boot", async globals => {
 		await settingsThreadService.boot?.(globals.settings, link);
