@@ -40,6 +40,8 @@ export type NavigationWaitUntil = "load" | "domcontentloaded" | "networkidle0" |
 const MAIN_FRAME_LIFECYCLE_EVENTS = { load: "load", domcontentloaded: "DOMContentLoaded" } as const;
 /** How often the main-frame wait re-reads the frame's lifecycle events. */
 const MAIN_FRAME_POLL_MS = 50;
+const NAVIGATED_CONTEXT_ERROR =
+	/Execution context was destroyed|Cannot find context with specified id|should belong to the same JavaScript world/;
 
 interface PageNavigationGlobal {
 	next?: { router?: { push?: (target: string) => unknown } };
@@ -89,12 +91,7 @@ export function readyStateInPage(): string {
  * it targeted: the context was destroyed, was already gone, or a handle belongs to the replaced document's world.
  */
 export function isNavigatedContextError(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		(error.message.includes("Execution context was destroyed") ||
-			error.message.includes("Cannot find context with specified id") ||
-			error.message.includes("should belong to the same JavaScript world"))
-	);
+	return error instanceof Error && NAVIGATED_CONTEXT_ERROR.test(error.message);
 }
 
 /**
@@ -179,10 +176,10 @@ export async function navigateMainFrame(
 	await untilAborted(signal, () => navigate({ waitUntil: [], timeout }));
 	const event = MAIN_FRAME_LIFECYCLE_EVENTS[waitUntil];
 	for (;;) {
-		if (page.isClosed() || !page.browser().connected) throw new Error("Navigating frame was detached");
-		const frame = page.mainFrame();
-		if (frame.detached) throw new Error("Navigating frame was detached");
-		if (frame._lifecycleEvents.has(event)) return;
+		if (page.isClosed() || !page.browser().connected || page.mainFrame().detached) {
+			throw new Error("Navigating frame was detached");
+		}
+		if (page.mainFrame()._lifecycleEvents.has(event)) return;
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw puppeteerTimeoutError(`Navigation timeout of ${timeout} ms exceeded`);
 		// The last read lands on the deadline, so an event that arrives after it is a timeout.

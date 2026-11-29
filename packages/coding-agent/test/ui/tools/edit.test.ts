@@ -2,7 +2,7 @@ import "../../../src/ui/styles/tools/edit";
 import type { EditToolDetails } from "../../../src/tools/details/edit";
 import type { ToolPresenter } from "../../../src/ui/tools/contract";
 import { type EditArgs, editToolPresenter } from "../../../src/ui/tools/edit";
-import { type ToolScreen, toolScreenSuite } from "./screens";
+import { toolScreenSuite } from "./screens";
 
 // The screen capture fed the renderer a spinner frame until "spinner stopped", even after
 // the args completed or while a result streamed; the transcript spins only while args stream.
@@ -18,10 +18,4 @@ const capturePresenter: ToolPresenter<EditArgs, EditToolDetails> = {
 	},
 };
 
-export const editScreen: ToolScreen = {
-	dir: "tools/edit",
-	name: "edit",
-	presenter: capturePresenter,
-};
-
-toolScreenSuite(editScreen);
+toolScreenSuite({ dir: "tools/edit", name: "edit", presenter: capturePresenter });

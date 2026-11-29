@@ -12,15 +12,18 @@ export function formatTaskId(id: string): string {
 	return segments.length < 2 ? sanitizedId : segments.join(">");
 }
 
+/** Compares as `localeCompare(…, undefined, { sensitivity: "accent" })` without building a collator per call. */
+const accentCollator = new Intl.Collator(undefined, { sensitivity: "accent" });
+
 /** True when a generated label is just the spawn handle, including `Name-2`. */
 export function labelEchoesHandle(handle: string | undefined, label: string): boolean {
 	if (!handle) return false;
-	if (label.localeCompare(handle, undefined, { sensitivity: "accent" }) === 0) return true;
+	if (accentCollator.compare(label, handle) === 0) return true;
 	const separator = handle.lastIndexOf("-");
 	if (separator <= 0) return false;
 	const prefix = handle.slice(0, separator);
 	const suffix = handle.slice(separator + 1);
-	return /^\d+$/.test(suffix) && prefix.localeCompare(label, undefined, { sensitivity: "accent" }) === 0;
+	return /^\d+$/.test(suffix) && accentCollator.compare(prefix, label) === 0;
 }
 
 /** Tests whether a persisted tool result carries a task snapshot. */

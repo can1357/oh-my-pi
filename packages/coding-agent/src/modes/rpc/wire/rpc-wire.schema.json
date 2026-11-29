@@ -5995,7 +5995,7 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {},
-					"description": "Submitted values by control `name`: a string, a number, or a string array."
+					"description": "Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted)."
 				}
 			},
 			"required": [

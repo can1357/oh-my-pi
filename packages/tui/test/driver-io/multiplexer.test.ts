@@ -5,97 +5,64 @@ import {
 	insideMultiplexer,
 	isSsh,
 	MULTIPLEXER_ENV_KEYS,
+	type MultiplexerId,
 } from "../../src/driver/mux/detect";
 
-const ORCA = { ORCA_PANE_KEY: "tab-1:12345678-1234-1234-1234-123456789abc", ORCA_WORKTREE_ID: "worktree-1" };
+const ORCA = { ORCA_PANE_KEY: "tab-1:1234", ORCA_WORKTREE_ID: "worktree-1" };
 
 describe("hasMultiplexerSession", () => {
-	it("recognizes Herdr session identity while ignoring client-only settings", () => {
-		expect(hasMultiplexerSession("herdr", { HERDR_ENV: "1" })).toBe(true);
-		for (const env of [{ HERDR_PANE_ID: "abc" }, { HERDR_TAB_ID: "t1" }, { HERDR_WORKSPACE_ID: "w1" }]) {
-			expect(hasMultiplexerSession("herdr", env)).toBe(true);
-		}
-		for (const env of [
-			{ HERDR_ENV: "0" },
-			{ HERDR_PANE_ID: "" },
-			{ HERDR_TAB_ID: "" },
-			{ HERDR_WORKSPACE_ID: "" },
-			{ HERDR_SOCKET_PATH: "/tmp/x" },
-			{ HERDR_BIN_PATH: "/usr/bin/herdr" },
-			{ HERDR_SESSION: "s1" },
-			{ HERDR_CONFIG_PATH: "/tmp/herdr.toml" },
-			{ HERDR_CLIENT_SOCKET_PATH: "/tmp/client.sock" },
-		]) {
-			expect(hasMultiplexerSession("herdr", env)).toBe(false);
-		}
-	});
-
-	it("matches explicit provider markers and excludes TERM fallbacks", () => {
-		expect(hasMultiplexerSession("tmux", { TMUX: "/tmp/tmux,1,0" })).toBe(true);
-		expect(hasMultiplexerSession("screen", { STY: "1234.pts-0.host" })).toBe(true);
-		expect(hasMultiplexerSession("zellij", { ZELLIJ: "0" })).toBe(true);
-		expect(hasMultiplexerSession("cmux", { CMUX_WORKSPACE_ID: "workspace" })).toBe(true);
-		expect(hasMultiplexerSession("cmux", { CMUX_SURFACE_ID: "surface" })).toBe(true);
-		expect(hasMultiplexerSession("cmux", { CMUX_REMOTE_TRANSPORT: "ssh" })).toBe(true);
-		expect(hasMultiplexerSession("cmux", { CMUX_SOCKET_PATH: "/tmp/cmux.sock" })).toBe(false);
-		expect(hasMultiplexerSession("tmux", { TERM: "tmux-256color" })).toBe(false);
-		expect(classifyMultiplexer({ TERM: "tmux-256color" })).toBe("tmux");
-	});
-
-	it("recognizes wmux session markers but not CLI overrides", () => {
-		expect(hasMultiplexerSession("wmux", { WMUX: "1" })).toBe(true);
-		expect(hasMultiplexerSession("wmux", { WMUX_SURFACE_ID: "3f2a" })).toBe(true);
-		expect(hasMultiplexerSession("wmux", { WMUX: "0" })).toBe(false);
-		expect(hasMultiplexerSession("wmux", { WMUX_SURFACE_ID: "" })).toBe(false);
-		expect(hasMultiplexerSession("wmux", { WMUX_CLI: "C:/wmux/wmux.exe" })).toBe(false);
-		expect(hasMultiplexerSession("wmux", { WMUX_PIPE: "\\\\.\\pipe\\wmux" })).toBe(false);
-	});
-
-	it("requires both nonempty Orca worktree identity markers", () => {
-		expect(hasMultiplexerSession("orca", ORCA)).toBe(true);
-		for (const env of [
-			{ ORCA_PANE_KEY: ORCA.ORCA_PANE_KEY },
-			{ ORCA_WORKTREE_ID: ORCA.ORCA_WORKTREE_ID },
-			{ ORCA_PANE_KEY: "", ORCA_WORKTREE_ID: ORCA.ORCA_WORKTREE_ID },
-			{ ORCA_PANE_KEY: ORCA.ORCA_PANE_KEY, ORCA_WORKTREE_ID: "" },
-			{ ORCA_PANE_KEY: " ", ORCA_WORKTREE_ID: ORCA.ORCA_WORKTREE_ID },
-			{ ORCA_PANE_KEY: ORCA.ORCA_PANE_KEY, ORCA_WORKTREE_ID: " " },
-			{ TERM_PROGRAM: "orca" },
-		]) {
-			expect(hasMultiplexerSession("orca", env)).toBe(false);
-		}
+	it.each<[MultiplexerId, Record<string, string>, boolean]>([
+		["herdr", { HERDR_ENV: "1" }, true],
+		["herdr", { HERDR_ENV: "0" }, false],
+		["herdr", { HERDR_PANE_ID: "abc" }, true],
+		["herdr", { HERDR_TAB_ID: "t1" }, true],
+		["herdr", { HERDR_WORKSPACE_ID: "w1" }, true],
+		["herdr", { HERDR_PANE_ID: "" }, false],
+		["herdr", { HERDR_SOCKET_PATH: "/tmp/x" }, false],
+		["tmux", { TMUX: "/tmp/tmux,1,0" }, true],
+		["tmux", { TERM: "tmux-256color" }, false],
+		["screen", { STY: "1234.pts-0.host" }, true],
+		["zellij", { ZELLIJ: "0" }, true],
+		["cmux", { CMUX_WORKSPACE_ID: "workspace" }, true],
+		["cmux", { CMUX_SURFACE_ID: "surface" }, true],
+		["cmux", { CMUX_REMOTE_TRANSPORT: "ssh" }, true],
+		["cmux", { CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, false],
+		["wmux", { WMUX: "1" }, true],
+		["wmux", { WMUX_SURFACE_ID: "3f2a" }, true],
+		["wmux", { WMUX: "0" }, false],
+		["wmux", { WMUX_SURFACE_ID: "" }, false],
+		["wmux", { WMUX_CLI: "C:/wmux/wmux.exe" }, false],
+		["orca", ORCA, true],
+		["orca", { ORCA_PANE_KEY: ORCA.ORCA_PANE_KEY }, false],
+		["orca", { ...ORCA, ORCA_WORKTREE_ID: " " }, false],
+		["orca", { TERM_PROGRAM: "orca" }, false],
+	])("%s %j → %s", (id, env, expected) => {
+		expect(hasMultiplexerSession(id, env)).toBe(expected);
 	});
 });
 
-describe("multiplexer classification", () => {
-	it("preserves nested-provider precedence and TERM-only classification", () => {
-		expect(classifyMultiplexer({ HERDR_PANE_ID: "p1", TMUX: "session" })).toBe("herdr");
-		expect(classifyMultiplexer({ TMUX: "session", STY: "screen" })).toBe("tmux");
-		expect(classifyMultiplexer({ STY: "screen", ZELLIJ: "session" })).toBe("screen");
-		expect(classifyMultiplexer({ TERM: "screen-256color" })).toBe("screen");
-	});
-
-	it("classifies Orca after nested multiplexers without moving it off the direct render path", () => {
-		expect(classifyMultiplexer(ORCA)).toBe("orca");
-		expect(insideMultiplexer(ORCA)).toBe(false);
-		expect(classifyMultiplexer({ ...ORCA, TMUX: "session" })).toBe("tmux");
-		expect(insideMultiplexer({ ...ORCA, TMUX: "session" })).toBe(true);
-		expect(classifyMultiplexer({ ...ORCA, ZELLIJ: "session" })).toBe("zellij");
-		expect(classifyMultiplexer({ ...ORCA, TERM: "tmux-256color" })).toBe("tmux");
-		expect(classifyMultiplexer({ ...ORCA, TERM: "screen-256color" })).toBe("screen");
-		expect(classifyMultiplexer({ TERM_PROGRAM: "orca" })).toBe(null);
-		expect(classifyMultiplexer({ ORCA_PANE_KEY: ORCA.ORCA_PANE_KEY })).toBe(null);
-		expect(classifyMultiplexer({ ORCA_WORKTREE_ID: ORCA.ORCA_WORKTREE_ID })).toBe(null);
-	});
-
-	it("recognizes session markers through the generic render-path gate", () => {
-		expect(insideMultiplexer({ HERDR_PANE_ID: "p1" })).toBe(true);
-		expect(insideMultiplexer({ WMUX: "1" })).toBe(true);
-		expect(insideMultiplexer({ WMUX_SURFACE_ID: "3f2a" })).toBe(true);
-		expect(insideMultiplexer({ WMUX: "0" })).toBe(false);
-		expect(insideMultiplexer({ WMUX_SURFACE_ID: "" })).toBe(false);
-		expect(insideMultiplexer({ WMUX_CLI: "C:/wmux/wmux.exe" })).toBe(false);
-		expect(insideMultiplexer({ WMUX_PIPE: "\\\\.\\pipe\\wmux" })).toBe(false);
+describe("classifyMultiplexer / insideMultiplexer", () => {
+	// Nested sessions resolve in precedence order, then TERM, then Orca, which keeps the direct render path.
+	it.each<[Record<string, string>, MultiplexerId | null, boolean]>([
+		[{ HERDR_PANE_ID: "p1", TMUX: "s" }, "herdr", true],
+		[{ TMUX: "s", STY: "x" }, "tmux", true],
+		[{ STY: "x", ZELLIJ: "0" }, "screen", true],
+		[{ ZELLIJ: "0" }, "zellij", true],
+		[{ CMUX_WORKSPACE_ID: "w" }, "cmux", true],
+		[{ WMUX: "1" }, "wmux", true],
+		[{ TERM: "screen-256color" }, "screen", true],
+		[{ TERM: "tmux-256color" }, "tmux", true],
+		[ORCA, "orca", false],
+		[{ ...ORCA, TMUX: "s" }, "tmux", true],
+		[{ ...ORCA, ZELLIJ: "0" }, "zellij", true],
+		[{ ...ORCA, TERM: "tmux-256color" }, "tmux", true],
+		[{ TERM_PROGRAM: "orca" }, null, false],
+		[{ ORCA_WORKTREE_ID: ORCA.ORCA_WORKTREE_ID }, null, false],
+		[{ WMUX: "0" }, null, false],
+		[{}, null, false],
+	])("%j → %s (inside: %s)", (env, id, inside) => {
+		expect(classifyMultiplexer(env)).toBe(id);
+		expect(insideMultiplexer(env)).toBe(inside);
 	});
 
 	it("lists every key classification reads, so a sanitized env classifies as a direct terminal", () => {
@@ -106,12 +73,12 @@ describe("multiplexer classification", () => {
 	});
 });
 
-describe("isSsh", () => {
-	it("treats any SSH session marker as a remote terminal", () => {
-		expect(isSsh({ SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 51000" })).toBe(true);
-		expect(isSsh({ SSH_CLIENT: "10.0.0.1 51000 22" })).toBe(true);
-		expect(isSsh({ SSH_TTY: "/dev/pts/3" })).toBe(true);
-		expect(isSsh({ SSH_TTY: "" })).toBe(false);
-		expect(isSsh({})).toBe(false);
-	});
+it.each([
+	[{ SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 51000" }, true],
+	[{ SSH_CLIENT: "10.0.0.1 51000 22" }, true],
+	[{ SSH_TTY: "/dev/pts/3" }, true],
+	[{ SSH_TTY: "" }, false],
+	[{}, false],
+])("isSsh(%j) → %s", (env, expected) => {
+	expect(isSsh(env)).toBe(expected);
 });

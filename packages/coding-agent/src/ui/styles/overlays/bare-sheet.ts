@@ -1,10 +1,4 @@
-/**
- * `omp.sheet.bare`: a sheet whose content draws its own look in the terminal
- * (an extension's `ctx.ui.custom` overlay, the git shortcuts). The overlay
- * adds no frame: its children stack at its width. On the whole screen a
- * single child is offered the screen's height, and the rows it leaves are
- * split above and below it.
- */
+/** `omp.sheet.bare`: a frameless sheet whose children draw their own look, centered vertically on the whole screen. */
 import { type Block, defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo } from "@oh-my-pi/pi-tui/text/width";
 

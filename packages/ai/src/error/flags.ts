@@ -282,6 +282,24 @@ export function isImmutableLatestThinkingText(text: string): boolean {
 	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text);
 }
 
+const COMPACTION_CONTENT_MISMATCH_PATTERN = /\bcompaction_content_mismatch\b/i;
+
+/**
+ * An Anthropic 400 rejecting replayed signed content as modified: latest-turn thinking that no longer
+ * verifies, or a server-compaction block (`compaction_content_mismatch`). The same request fails the
+ * same way on any credential or model and whatever its length, so nothing retries, rotates, falls back
+ * or compacts it (#15377). `api` is the API the request went to.
+ */
+export function isSignedContentRejection(
+	api: Api | undefined,
+	message: { readonly errorStatus?: number; readonly errorId?: number; readonly errorMessage?: string },
+): boolean {
+	if (api !== "anthropic-messages") return false;
+	const text = message.errorMessage ?? "";
+	if (message.errorStatus !== 400 && message.errorId !== 400 && !text.startsWith("400 ")) return false;
+	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text) || COMPACTION_CONTENT_MISMATCH_PATTERN.test(text);
+}
+
 const CODEX_CHATGPT_ACCOUNT_MODEL_POLICY_PATTERN =
 	/\bThe ['"]([^'"\r\n]+)['"] model is not supported when using Codex with a ChatGPT account\./i;
 const CODEX_CHATGPT_ACCOUNT_MODEL_MAX_LENGTH = 256;

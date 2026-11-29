@@ -135,37 +135,17 @@ describe("MathBlockScan", () => {
 	});
 });
 
-describe("mathBlockMayCloseAt", () => {
-	test("reports a $$ opener that would close once its closer line arrives", () => {
-		expect(mathBlockMayCloseAt("$$\nx^2\n")).toBe(true);
-	});
-
-	test("reports a \\[ opener that would close once its closer line arrives", () => {
-		expect(mathBlockMayCloseAt("\\[\nx^2\n")).toBe(true);
-	});
-
-	test("declines a pseudo-pair whose body is whitespace-only", () => {
-		// Same blank-body rejection as mathBlockAt: a real closer is already
-		// present, but the body between opener and closer is whitespace-only.
-		expect(mathBlockMayCloseAt("$$\n \n$$\n")).toBe(false);
-	});
-
-	test("reports a block already closed within `source`", () => {
-		// Its closer line has ended, so no append can move it.
-		expect(mathBlockMayCloseAt("$$\nx\n$$\n")).toBe(true);
-	});
-
-	test("treats a closer on the still-growing last line as unconfirmed", () => {
-		// The trailing `$$` may yet become `$$ E = mc^2 $$`, which closes
-		// nothing, so the block can still close further down.
-		expect(mathBlockMayCloseAt("$$\n\n\n$$")).toBe(true);
-	});
-
-	test("treats an opener whose own line is still being written as open", () => {
-		expect(mathBlockMayCloseAt("Intro.\n\n$$", 8)).toBe(true);
-		// Text after the opener on its line makes it no opener line at all.
-		expect(mathBlockMayCloseAt("Intro.\n\n$$ E", 8)).toBe(false);
-	});
+test.each([
+	["$$\nx^2\n", 0, true],
+	["\\[\nx^2\n", 0, true],
+	["$$\n \n$$\n", 0, false],
+	["$$\nx\n$$\n", 0, true],
+	// The last line's apparent closer can still acquire text.
+	["$$\n\n\n$$", 0, true],
+	["Intro.\n\n$$", 8, true],
+	["Intro.\n\n$$ E", 8, false],
+] as const)("math block may close for %j at %d: %p", (source, offset, expected) => {
+	expect(mathBlockMayCloseAt(source, offset)).toBe(expected);
 });
 
 describe("mathBlockCloserIndex", () => {
@@ -204,9 +184,7 @@ describe("math spans for a marked inline tokenizer", () => {
 		return paragraph && "tokens" in paragraph && paragraph.tokens ? shape(paragraph.tokens) : paragraph;
 	};
 
-	// One context stands for one inline source. A closer scan there also answers for the openers it passed, so every
-	// other offset must still find the span `mathSpanAt` finds in the rest of the source: past a `$` before a digit,
-	// and past an escaped `$` that opens nothing, or only a body of whitespace.
+	// Cached closer scans must agree with an independent scan at every offset.
 	test("finds at every offset of one source the span mathSpanAt finds in the rest of it", () => {
 		const sources = [
 			"$1*$2*$3 x\n$y$ $4 and $z$",
@@ -260,28 +238,20 @@ describe("math spans for a marked inline tokenizer", () => {
 		]);
 	});
 
-	// Generous bound: each shape takes a tokenizer that rescans for a closer at every opener several seconds. The
-	// engine runs the `\)` search (`indexOf`), so a long word follows those openers: each search runs to the end.
+	// These inputs distinguish a linear scan from re-searching for a closer per opener.
 	test.each([
-		["$ openers before digits (80 KB)", "$1*".repeat(26_667)],
-		["\\( openers before a long word (1.8 MB)", `${"\\(a ".repeat(40_000)}${"a".repeat(1_600_000)}`],
-	])("lexes a long paragraph of unclosed %s in under two seconds", (_name, src) => {
+		["inline dollars before digits", "$1*".repeat(26_667)],
+		["inline brackets before a long word", `${"\\(a ".repeat(40_000)}${"a".repeat(1_600_000)}`],
+		[
+			"dollars closed past nested emphasis",
+			`${"*a b$1 ".repeat(4_000)}${"a".repeat(200_000)}${" b*".repeat(4_000)} x$`,
+		],
+		[
+			"brackets closed past nested emphasis",
+			`${"*a \\(b ".repeat(8_000)}${"a".repeat(6_400_000)}${" b*".repeat(8_000)} \\)`,
+		],
+	])("lexes %s in under two seconds", (_label, src) => {
 		const marked = mathMarked();
-		// Compile the lexing paths first, so the bound measures the lexing.
-		marked.lexer(src.slice(0, 2_000));
-		const start = performance.now();
-		marked.lexer(src);
-		expect(performance.now() - start).toBeLessThan(2_000);
-	});
-
-	// Every nesting level opens a span that closes only past the last level, so a closer scan per level would read to
-	// the end of the paragraph. A long word inside the levels makes each such scan long.
-	test.each([
-		["$", `${"*a b$1 ".repeat(4_000)}${"a".repeat(200_000)}${" b*".repeat(4_000)} x$`],
-		["\\(", `${"*a \\(b ".repeat(8_000)}${"a".repeat(6_400_000)}${" b*".repeat(8_000)} \\)`],
-	])("lexes nested emphasis whose every level opens a %s span closed past it in under two seconds", (_name, src) => {
-		const marked = mathMarked();
-		// Compile the lexing paths first, so the bound measures the lexing.
 		marked.lexer(src.slice(0, 2_000));
 		const start = performance.now();
 		marked.lexer(src);

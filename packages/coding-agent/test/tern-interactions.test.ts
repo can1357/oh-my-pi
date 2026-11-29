@@ -27,6 +27,18 @@ type TernHarness = {
 	enterText(text: string): Promise<ControlReply>;
 };
 
+const picker = ".sf-layer > .sf-picker";
+const selectAll = process.platform === "darwin" ? "Meta+a" : "Ctrl+a";
+
+async function waitForPickerClose(ctl: TernHarness["ctl"], timeout: number): Promise<void> {
+	const deadline = performance.now() + timeout;
+	while ((await ctl("tree", picker)).nodes?.length) {
+		if (performance.now() >= deadline) throw new Error("picker did not close");
+		// The installed Tern process publishes DOM frames on the real clock.
+		await Bun.sleep(25);
+	}
+}
+
 async function withTern(
 	run: (harness: TernHarness) => Promise<void>,
 	session?: (cwd: string) => readonly unknown[],
@@ -170,10 +182,9 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			const chip = (name: string) =>
 				visible(".sf-row.sf-act", node => node.text === `Smoke ${name}`, `model chip Smoke ${name}`);
 
-			await chip("alpha");
 			await enterText("discard me");
 			await draft("discard me");
-			await ctl("key", process.platform === "darwin" ? "Meta+a" : "Ctrl+a");
+			await ctl("key", selectAll);
 			await enterText("keep @sample-no");
 			await click(
 				await visible(".pk-row", node => node.text?.includes("sample-note.txt") === true, "file suggestion"),
@@ -190,11 +201,7 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				"changed effort level",
 			);
 			await click(await chip("alpha"));
-			await visible(
-				".sf-layer > .sf-picker",
-				node => node.rect[2] > 0 && node.rect[3] > 0,
-				"visible session model picker",
-			);
+			await visible(picker, node => node.rect[2] > 0 && node.rect[3] > 0, "visible session model picker");
 			await enterText("smoke/beta");
 			// Beta is visible in the unfiltered list too, at a different coordinate. Wait until
 			// the new query is displayed and the filtered row is selected before clicking it.
@@ -204,15 +211,8 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			);
 			await chip("beta");
 			await draft(kept);
-			// The chip update and closing the native picker are separate frames.
-			const closeDeadline = performance.now() + 10_000;
-			let pickers = (await ctl("tree", ".sf-layer > .sf-picker")).nodes;
-			while (pickers?.length && performance.now() < closeDeadline) {
-				await Bun.sleep(25);
-				pickers = (await ctl("tree", ".sf-layer > .sf-picker")).nodes;
-			}
-			expect(pickers).toEqual([]);
-			await ctl("key", process.platform === "darwin" ? "Meta+a" : "Ctrl+a");
+			await waitForPickerClose(ctl, 10_000);
+			await ctl("key", selectAll);
 			await enterText("/annotate sample-source.ts");
 			await ctl("key", "Enter");
 
@@ -262,13 +262,9 @@ function annotationSession(cwd: string): readonly unknown[] {
 			[
 				"sessionWholeTurnOnly",
 				"",
-				"```ts",
-				'const sessionBlockOne = "first";',
-				"```",
-				"",
-				"```ts",
-				'const sessionBlockTwo = "second";',
-				"```",
+				...['const sessionBlockOne = "first";', 'const sessionBlockTwo = "second";'].map(
+					code => `\`\`\`ts\n${code}\n\`\`\`\n`,
+				),
 			].join("\n"),
 		),
 		userMessage("22222222", "11111111", "newerTurnWithoutBlocks"),
@@ -339,11 +335,7 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 						);
 						if (mode === "phone") continue;
 						await pressVisible('.sf-picker .pk-btn[title^="Close"]', () => true, `${context}: Close action`);
-						const deadline = performance.now() + 2_000;
-						while ((await ctl("tree", ".sf-layer > .sf-picker")).nodes?.length) {
-							if (performance.now() > deadline) throw new Error(`${context}: picker did not close`);
-							await Bun.sleep(25);
-						}
+						await waitForPickerClose(ctl, 2_000);
 						continue;
 					}
 					await pressVisible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`);

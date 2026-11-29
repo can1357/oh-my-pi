@@ -1,10 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The in-flight request limits editor (`providers.maxInFlightRequests`): a
- * provider list (each with its cap, plus "Clear all limits" once any is set)
- * and, for the picked provider, a number field. The settings page has no
- * control for a per-provider map, so the window shows this as an
- * `omp.prefs.editor` child; its keys are the program's.
+ * The in-flight request limits editor (`providers.maxInFlightRequests`): a provider list (each with its cap, plus
+ * "Clear all limits" once any is set), then a number field for the picked provider. Shown by the settings window as
+ * an `omp.prefs.editor` child (no page control fits a per-provider map); its keys are the program's.
  */
 import { type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { SettingsHost } from "../../../config/settings-defs";

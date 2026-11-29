@@ -24,6 +24,24 @@ afterEach(async () => {
 	await temp.remove();
 });
 
+/** Writes an executable shell stub at `file`. */
+async function executable(file: string): Promise<void> {
+	await Bun.write(file, "#!/bin/sh\n");
+	await fs.chmod(file, 0o755);
+}
+
+/** Runs `run` while bun runs from `host` (a link into an engine), as a live ABHost. */
+async function whileHostRuns(host: string, run: (pid: number) => Promise<void>): Promise<void> {
+	// Its sleep only keeps it alive until killed; spawn returns after exec, so pgrep sees it at once.
+	const child = Bun.spawn([host, "-e", "await Bun.sleep(30_000)"], { stdout: "ignore" });
+	try {
+		await run(child.pid);
+	} finally {
+		child.kill();
+		await child.exited;
+	}
+}
+
 /** A gzipped tar of `files` (relative path → content; every file executable), as ABKit's release workflow packs it. */
 async function archive(files: Record<string, string>): Promise<Uint8Array> {
 	const source = path.join(temp.path(), `src-${crypto.randomUUID()}`);
@@ -43,10 +61,8 @@ async function buildService(bytes: Uint8Array, requests: string[]): Promise<Fetc
 		const url = String(input);
 		requests.push(url);
 		const asked = new URL(url);
-		if (
-			asked.pathname === `/api/products/abkit/latest/${host.target}` &&
-			asked.searchParams.get("channel") === "stable"
-		) {
+		const latest = asked.pathname === `/api/products/abkit/latest/${host.target}`;
+		if (latest && asked.searchParams.get("channel") === "stable") {
 			return Response.json({
 				build: { version: LATEST },
 				file: {
@@ -109,8 +125,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		const bytes = await archive({ "abkit/ABHost": "#!/bin/sh\n", "abkit/lib/libengine.so": "new engine" });
 		const installed = async (version: string | undefined): Promise<{ engine: string; requests: number }> => {
 			const engineDir = path.join(temp.path(), crypto.randomUUID(), "abkit");
-			await Bun.write(path.join(engineDir, "ABHost"), "#!/bin/sh\n");
-			await fs.chmod(path.join(engineDir, "ABHost"), 0o755);
+			await executable(path.join(engineDir, "ABHost"));
 			await Bun.write(path.join(engineDir, "lib", "libengine.so"), "old engine");
 			if (version !== undefined) await Bun.write(path.join(engineDir, ENGINE_VERSION_FILE), `${version}\n`);
 			const requests: string[] = [];
@@ -138,8 +153,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		const running = await versionFolder(engineDir, "0.1.9");
 		await fs.symlink(running, engineDir);
 		// A host started from its version's real path, as omp and Tern start ABHost.
-		const host = Bun.spawn([path.join(running, "ABHost"), "-e", "await Bun.sleep(30_000)"], { stdout: "ignore" });
-		try {
+		await whileHostRuns(path.join(running, "ABHost"), async () => {
 			await installWebKitEngine(engineDir, { fetchImpl: await buildService(bytes, requests) });
 
 			expect(await fs.readlink(engineDir)).toBe(path.join(`${engineDir}-versions`, LATEST));
@@ -147,10 +161,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 			expect(await Bun.file(path.join(running, ENGINE_VERSION_FILE)).exists()).toBe(true);
 			expect(await Bun.file(path.join(idle, ENGINE_VERSION_FILE)).exists()).toBe(false);
 			expect((await fs.readdir(`${engineDir}-versions`)).sort()).toEqual(["0.1.9", LATEST]);
-		} finally {
-			host.kill();
-			await host.exited;
-		}
+		});
 	});
 
 	it("runs an installed engine at once while another omp holds the install lock or the build service is down", async () => {
@@ -170,9 +181,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 
 		const offlineDir = path.join(temp.path(), "offline", "abkit");
 		await fs.symlink(await versionFolder(offlineDir, "0.1.9"), offlineDir);
-		const offline: Fetch = async () => {
-			throw new TypeError("fetch failed");
-		};
+		const offline: Fetch = () => Promise.reject(new TypeError("fetch failed"));
 		expect(await installWebKitEngine(offlineDir, { fetchImpl: offline })).toBe(path.join(offlineDir, "ABHost"));
 	});
 
@@ -181,18 +190,12 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		const requests: string[] = [];
 		const engineDir = path.join(temp.path(), "lib", "ab.kit");
 		await Bun.write(path.join(engineDir, ENGINE_VERSION_FILE), "0.0.9\n");
-		// A host started from the engine: bun, by a path inside it, as omp starts ABHost. Its sleep only
-		// keeps it alive until the test kills it; spawn returns after exec, so pgrep sees it at once.
+		// A host started from the engine: bun, by a path inside it, as omp starts ABHost.
 		await fs.symlink(process.execPath, path.join(engineDir, "ABHost"));
-		const host = Bun.spawn([path.join(engineDir, "ABHost"), "-e", "await Bun.sleep(30_000)"], { stdout: "ignore" });
-		try {
-			await expect(
-				installWebKitEngine(engineDir, { fetchImpl: await buildService(bytes, requests) }),
-			).rejects.toThrow(`process ${host.pid}`);
-		} finally {
-			host.kill();
-			await host.exited;
-		}
+		await whileHostRuns(path.join(engineDir, "ABHost"), async pid => {
+			const fetchImpl = await buildService(bytes, requests);
+			await expect(installWebKitEngine(engineDir, { fetchImpl })).rejects.toThrow(`process ${pid}`);
+		});
 
 		// It learned a newer build is out, and downloaded nothing.
 		expect(requests).toHaveLength(1);
@@ -206,8 +209,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		const root = path.join(temp.path(), "tern-abkit");
 		const version = path.join(root, "versions", "0.0.9");
 		await Bun.write(path.join(root, "manager.json"), JSON.stringify({ manager: "tern", name: "Tern" }));
-		await Bun.write(path.join(version, "ABHost"), "#!/bin/sh\n");
-		await fs.chmod(path.join(version, "ABHost"), 0o755);
+		await executable(path.join(version, "ABHost"));
 		await Bun.write(path.join(version, ENGINE_VERSION_FILE), "0.0.9\n");
 		const engineDir = path.join(temp.path(), "lib", "abkit");
 		await fs.mkdir(path.dirname(engineDir), { recursive: true });

@@ -1,10 +1,4 @@
-/**
- * `card` `omp.overlay` in the terminal: the inline panel a selector draws in the composer's place.
- * A rounded frame titled by the card's head; inside it a spacer is a blank row and an `omp.select`
- * column is the option list (pointer, detail column, scrollbar past the visible rows) over its
- * search status; with nothing to list, the status stands above the list's `empty` text. A press
- * on an option row picks it.
- */
+/** `card` `omp.overlay`: the inline selector panel in a rounded frame; a press on an option row picks it. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
 import { boxBottom, boxRow, boxTop } from "@oh-my-pi/pi-tui/term/painters/picker";

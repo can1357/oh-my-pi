@@ -154,13 +154,7 @@ describe("button-like controls in Tern", () => {
 			if (typeof root !== "object" || root === null || !("children" in root)) throw new Error("no controls");
 			const kinds = root.children().map(child => `${child.kind}:${String(child.props().role ?? "")}`);
 			expect(kinds).toEqual([
-				"row:omp.btn",
-				"row:omp.btn",
-				"row:omp.btn",
-				"row:omp.btn",
-				"row:omp.btn",
-				"row:omp.btn",
-				"row:omp.btn",
+				...Array<string>(7).fill("row:omp.btn"),
 				"icon:omp.app.ibtn.set",
 				"icon:omp.app.ibtn",
 				"row:omp.app.qbtn",

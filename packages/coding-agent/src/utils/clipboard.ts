@@ -123,28 +123,65 @@ let macClipboardWrite = Promise.resolve();
  * then attempts native clipboard copy as best-effort for local sessions.
  * On Termux, tries `termux-clipboard-set` before native.
  *
- * The OSC 52 goes through `writeTerminalSequence`, so it cannot tear a TUI
- * frame; from a worker thread it is skipped and only the native copy runs.
+ * With `html`, the terminal also gets an OSC 5522 write offering the text and
+ * that HTML (kitty's clipboard protocol: Tern and kitty take it, other
+ * terminals ignore it), after the native copy: that one holds the text alone
+ * and would replace the HTML had it landed last.
+ *
+ * The terminal writes go through `writeTerminalSequence`, so they cannot tear
+ * a TUI frame; from a worker thread they are skipped and only the native copy
+ * runs.
  *
  * @param text - UTF-8 text to place on the clipboard.
  * @param options - Fullscreen selection can target the client terminal alone (SSH),
  * and request its active driver’s multiplexer envelope. Other callers keep their ordinary route.
+ * `html` is the copy's rich flavor (see `htmlWithImages`).
  */
 export async function copyToClipboard(
 	text: string,
-	options?: { terminalOnly?: boolean; passthrough?: boolean },
+	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string },
 ): Promise<void> {
-	if (process.stdout.isTTY) {
-		const osc = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
-		const driver = options?.passthrough ? activeTerminalDriver() : null;
-		const wrapped = driver?.passthrough(osc) ?? osc;
-		// tmux may accept OSC 52 into its paste buffer even when passthrough is disabled.
-		writeTerminalSequence(wrapped !== osc && driver?.capabilities.multiplexer === "tmux" ? osc + wrapped : wrapped);
-	}
-
+	const rich = options?.html !== undefined;
+	if (!rich) copyThroughTerminal(text, options);
 	// A selection made over SSH belongs to the client, never to a desktop on the server.
-	if (options?.terminalOnly) return;
+	if (!options?.terminalOnly) await copyNatively(text);
+	if (rich) copyThroughTerminal(text, options);
+}
 
+/** Raw bytes per OSC 5522 data packet: 4096 base64 characters each. */
+const OSC5522_CHUNK = 3072;
+
+/**
+ * Copy through the terminal: OSC 52 with `text`, then with `html` an OSC 5522
+ * write of the text and that HTML: a `write` packet, each type's data in
+ * `wdata` packets (the type base64 in their metadata), and the empty `wdata`
+ * that ends it.
+ */
+function copyThroughTerminal(text: string, options?: { passthrough?: boolean; html?: string }): void {
+	if (!process.stdout.isTTY) return;
+	let osc = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
+	if (options?.html !== undefined) {
+		osc += "\x1b]5522;type=write\x07";
+		for (const [mime, data] of [
+			["text/plain", text],
+			["text/html", options.html],
+		] as const) {
+			const head = `\x1b]5522;type=wdata:mime=${Buffer.from(mime).toString("base64")};`;
+			const bytes = Buffer.from(data);
+			for (let at = 0; at < bytes.length; at += OSC5522_CHUNK) {
+				osc += `${head}${bytes.subarray(at, at + OSC5522_CHUNK).toString("base64")}\x07`;
+			}
+		}
+		osc += "\x1b]5522;type=wdata\x07";
+	}
+	const driver = options?.passthrough ? activeTerminalDriver() : null;
+	const wrapped = driver?.passthrough(osc) ?? osc;
+	// tmux may accept OSC 52 into its paste buffer even when passthrough is disabled.
+	writeTerminalSequence(wrapped !== osc && driver?.capabilities.multiplexer === "tmux" ? osc + wrapped : wrapped);
+}
+
+/** The native half of {@link copyToClipboard}: best effort, for local sessions. */
+async function copyNatively(text: string): Promise<void> {
 	// Keep pbcopy, document-header writes, and native fallbacks in invocation order.
 	let releaseWrite: (() => void) | undefined;
 	if (process.platform === "darwin") {

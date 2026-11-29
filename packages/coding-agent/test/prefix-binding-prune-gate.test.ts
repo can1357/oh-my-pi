@@ -9,23 +9,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
+import { createPrefixBindingModel, createUnboundModel } from "./helpers/Ucodingagen19";
+
 const OLD_RESULT = "old file contents\n".repeat(100);
 const NEW_RESULT = "new file contents\n".repeat(100);
-
-function createPrefixBindingModel(): Model<"anthropic-messages"> {
-	return buildModel({
-		id: "claude-fable-5-1",
-		name: "Claude Fable 5.1",
-		api: "anthropic-messages",
-		provider: "anthropic",
-		baseUrl: "https://api.anthropic.com",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 64_000,
-	});
-}
 
 function createGpt62Model(): Model<"openai-codex-responses"> {
 	return buildModel({
@@ -39,21 +26,6 @@ function createGpt62Model(): Model<"openai-codex-responses"> {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 272_000,
 		maxTokens: 128_000,
-	});
-}
-
-function createModel(): Model<"openai-responses"> {
-	return buildModel({
-		id: "mock",
-		name: "mock",
-		api: "openai-responses",
-		provider: "openai",
-		baseUrl: "https://example.invalid",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 8192,
-		maxTokens: 2048,
 	});
 }
 
@@ -96,22 +68,16 @@ function newSession(model: Model): AgentSession {
 	const sessionManager = SessionManager.inMemory();
 	const now = Date.now();
 	sessionManager.appendMessage({ role: "user", content: "Read the file twice.", timestamp: now - 500 });
-	sessionManager.appendMessage(
-		assistant(
-			model,
-			[{ type: "toolCall", id: "read-old", name: "read", arguments: { path: "src/foo.ts" } }],
-			now - 400,
-		),
-	);
-	sessionManager.appendMessage(toolResult("read-old", OLD_RESULT, now - 350));
-	sessionManager.appendMessage(
-		assistant(
-			model,
-			[{ type: "toolCall", id: "read-new", name: "read", arguments: { path: "src/foo.ts" } }],
-			now - 300,
-		),
-	);
-	sessionManager.appendMessage(toolResult("read-new", NEW_RESULT, now - 250));
+	for (const [label, text, timestamp] of [
+		["old", OLD_RESULT, now - 400],
+		["new", NEW_RESULT, now - 300],
+	] as const) {
+		const id = `read-${label}`;
+		sessionManager.appendMessage(
+			assistant(model, [{ type: "toolCall", id, name: "read", arguments: { path: "src/foo.ts" } }], timestamp),
+		);
+		sessionManager.appendMessage(toolResult(id, text, timestamp + 50));
+	}
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const session = new AgentSession({
 		agent,
@@ -155,22 +121,15 @@ describe("prefix-bound stale-result pruning", () => {
 	});
 
 	it.each([
-		["Claude Fable 5.1", createPrefixBindingModel],
-		["GPT-6.2 Sol", createGpt62Model],
-	])(
-		"keeps a warm superseded read for prefix binding on %s while the control model prunes it",
-		async (_name, createBoundModel) => {
-			const prefixBindingSession = newSession(createBoundModel());
-			const controlSession = newSession(createModel());
-			sessions.push(prefixBindingSession, controlSession);
-
-			await runMaintenance(prefixBindingSession);
-			await runMaintenance(controlSession);
-
-			expect(oldResultText(prefixBindingSession)).toBe(OLD_RESULT);
-			expect(oldResultText(controlSession)).toBe(SUPERSEDED_NOTICE);
-		},
-	);
+		["Claude Fable 5.1", createPrefixBindingModel, OLD_RESULT],
+		["GPT-6.2 Sol", createGpt62Model, OLD_RESULT],
+		["unbound control", createUnboundModel, SUPERSEDED_NOTICE],
+	] as const)("prunes a superseded read only without prefix binding (%s)", async (_name, createModel, expected) => {
+		const session = newSession(createModel());
+		sessions.push(session);
+		await runMaintenance(session);
+		expect(oldResultText(session)).toBe(expected);
+	});
 });
 
 // The prefix-binding class rule is scoped to the OpenAI Responses APIs ("on-api"),

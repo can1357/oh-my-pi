@@ -1,31 +1,25 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { __resetDirsFromEnvForTests, CONFIG_DIR_NAME, getAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
-import {
-	buildSystemPrompt,
-	discoverSystemPromptOverride,
-	loadSystemPromptFiles,
-	type BuildSystemPromptOptions,
-	type BuildSystemPromptResult,
-} from "@oh-my-pi/pi-coding-agent/system-prompt";
-import eagerTasksTemplate from "./fixtures/system-prompt-template/eager-tasks.md" with { type: "text" };
-import literalDataTemplate from "./fixtures/system-prompt-template/literal-data.md" with { type: "text" };
-import liveDataTemplate from "./fixtures/system-prompt-template/live-data.md" with { type: "text" };
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgSystemPromptTemplates } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	type BuildSystemPromptOptions,
+	buildSystemPrompt,
+	discoverSystemPromptOverride,
+	loadSystemPromptFiles,
+} from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { compileModelPatterns } from "@oh-my-pi/pi-coding-agent/utils/model-patterns";
+import { __resetDirsFromEnvForTests, CONFIG_DIR_NAME, getAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
+import eagerTasksTemplate from "./fixtures/system-prompt-template/eager-tasks.md" with { type: "text" };
+import literalDataTemplate from "./fixtures/system-prompt-template/literal-data.md" with { type: "text" };
+import liveDataTemplate from "./fixtures/system-prompt-template/live-data.md" with { type: "text" };
 import { beginSettingsTest, restoreEnvValue, restoreSettingsTestState } from "./helpers/settings-test-state";
 
-const EMPTY_TREE = {
-	rootPath: "",
-	rendered: "",
-	truncated: false,
-	totalLines: 0,
-	agentsMdFiles: [],
-};
+const LITERAL = "literal prompt text";
+const MALFORMED = "{% if eagerTasks %}";
 
 interface DiscoveryPaths {
 	cwd: string;
@@ -33,134 +27,105 @@ interface DiscoveryPaths {
 	userConfig: string;
 }
 
+/** Runs `fn` with HOME, the user config dir, and a project dir isolated under a temp root. */
 async function withDiscoveryHome<T>(fn: (paths: DiscoveryPaths) => Promise<T>): Promise<T> {
 	using tempDir = TempDir.createSync("@omp-system-prompt-template-discovery-");
 	const home = tempDir.join("home");
 	const homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
-	const previousHome = process.env.HOME;
-	const previousUserProfile = process.env.USERPROFILE;
-	const previousAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+	const previous = {
+		HOME: process.env.HOME,
+		USERPROFILE: process.env.USERPROFILE,
+		PI: process.env.PI_CODING_AGENT_DIR,
+	};
 	process.env.HOME = home;
 	process.env.USERPROFILE = home;
 	restoreEnvValue("PI_CODING_AGENT_DIR", undefined);
 	__resetDirsFromEnvForTests();
 	try {
-		return await fn({
-			cwd: tempDir.join("project"),
-			projectConfig: tempDir.join("project", CONFIG_DIR_NAME),
-			userConfig: getAgentDir(),
-		});
+		const cwd = tempDir.join("project");
+		return await fn({ cwd, projectConfig: path.join(cwd, CONFIG_DIR_NAME), userConfig: getAgentDir() });
 	} finally {
 		homedirSpy.mockRestore();
-		if (previousHome === undefined) delete process.env.HOME;
-		else process.env.HOME = previousHome;
-		if (previousUserProfile === undefined) delete process.env.USERPROFILE;
-		else process.env.USERPROFILE = previousUserProfile;
-		restoreEnvValue("PI_CODING_AGENT_DIR", previousAgentDirEnv);
+		restoreEnvValue("HOME", previous.HOME);
+		restoreEnvValue("USERPROFILE", previous.USERPROFILE);
+		restoreEnvValue("PI_CODING_AGENT_DIR", previous.PI);
 		__resetDirsFromEnvForTests();
 	}
 }
 
-function options(cwd: string, overrides: Partial<BuildSystemPromptOptions> = {}): BuildSystemPromptOptions {
-	return {
+/** Builds the prompt for `cwd` with empty context and returns its joined text. */
+async function render(cwd: string, overrides: Partial<BuildSystemPromptOptions> = {}) {
+	const result = await buildSystemPrompt({
 		cwd,
 		contextFiles: [],
 		skills: [],
 		rules: [],
 		toolNames: [],
-		workspaceTree: { ...EMPTY_TREE, rootPath: cwd },
+		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		...overrides,
-	};
-}
-
-async function render(
-	cwd: string,
-	template: string,
-	overrides: Partial<BuildSystemPromptOptions> = {},
-): Promise<BuildSystemPromptResult & { text: string }> {
-	const result = await buildSystemPrompt(options(cwd, { ...overrides, systemPromptTemplate: template }));
+	});
 	return { ...result, text: result.systemPrompt.join("\n\n") };
 }
 
-describe("system prompt Handlebars templates", () => {
-	it("prefers a project SYSTEM.md over a project SYSTEM_TEMPLATE.md", async () => {
-		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
-			const templatePath = path.join(projectConfig, "SYSTEM_TEMPLATE.md");
-			const textPath = path.join(projectConfig, "SYSTEM.md");
-			await Bun.write(templatePath, eagerTasksTemplate);
-			await Bun.write(textPath, "project literal prompt");
-
-			expect(await discoverSystemPromptOverride(cwd)).toEqual({
-				kind: "text",
-				path: textPath,
-				content: "project literal prompt",
-			});
-			const result = await buildSystemPrompt(options(cwd, { eagerTasks: true }));
-			const text = result.systemPrompt.join("\n\n");
-			expect(text).toContain("project literal prompt");
-			expect(text).not.toContain("TASK_BRANCH=eager");
-		});
-	});
-
-	it("prefers a project SYSTEM.md over a user SYSTEM_TEMPLATE.md", async () => {
+describe("system prompt templates", () => {
+	type DiscoveryRow = { name: string; files: Record<string, string>; winner: string; nested: boolean };
+	const ancestorRows: DiscoveryRow[] = [CONFIG_DIR_NAME, ".agents"].flatMap(dir => [
+		{
+			name: `ancestor ${dir}/SYSTEM.md over a user template`,
+			files: { [`${dir}/SYSTEM.md`]: LITERAL, "user/SYSTEM_TEMPLATE.md": eagerTasksTemplate },
+			winner: `${dir}/SYSTEM.md`,
+			nested: true,
+		},
+		{
+			name: `ancestor ${dir}/SYSTEM_TEMPLATE.md over a user SYSTEM.md`,
+			files: { [`${dir}/SYSTEM_TEMPLATE.md`]: eagerTasksTemplate, "user/SYSTEM.md": LITERAL },
+			winner: `${dir}/SYSTEM_TEMPLATE.md`,
+			nested: true,
+		},
+	]);
+	it.each<DiscoveryRow>([
+		{
+			name: "project SYSTEM.md over project SYSTEM_TEMPLATE.md",
+			files: { "project/SYSTEM.md": LITERAL, "project/SYSTEM_TEMPLATE.md": eagerTasksTemplate },
+			winner: "project/SYSTEM.md",
+			nested: false,
+		},
+		{
+			name: "project SYSTEM.md over user SYSTEM_TEMPLATE.md",
+			files: { "project/SYSTEM.md": LITERAL, "user/SYSTEM_TEMPLATE.md": eagerTasksTemplate },
+			winner: "project/SYSTEM.md",
+			nested: false,
+		},
+		{
+			name: "user SYSTEM.md over user SYSTEM_TEMPLATE.md",
+			files: { "user/SYSTEM.md": LITERAL, "user/SYSTEM_TEMPLATE.md": eagerTasksTemplate },
+			winner: "user/SYSTEM.md",
+			nested: false,
+		},
+		...ancestorRows,
+	])("discovers $name", async ({ files, winner, nested }) => {
 		await withDiscoveryHome(async ({ cwd, projectConfig, userConfig }) => {
-			const projectPath = path.join(projectConfig, "SYSTEM.md");
-			const userTemplatePath = path.join(userConfig, "SYSTEM_TEMPLATE.md");
-			await Bun.write(projectPath, "project literal prompt");
-			await Bun.write(userTemplatePath, eagerTasksTemplate);
+			const resolve = (file: string) =>
+				file.startsWith("project/")
+					? path.join(projectConfig, file.slice(8))
+					: file.startsWith("user/")
+						? path.join(userConfig, file.slice(5))
+						: path.join(cwd, file);
+			for (const file in files) await Bun.write(resolve(file), files[file]);
+			const from = nested ? path.join(cwd, "nested") : cwd;
+			await Bun.write(path.join(from, "file.txt"), "");
+			const template = winner.endsWith("SYSTEM_TEMPLATE.md");
 
-			expect(await discoverSystemPromptOverride(cwd)).toEqual({
-				kind: "text",
-				path: projectPath,
-				content: "project literal prompt",
-			});
-		});
-	});
-
-	for (const directory of [CONFIG_DIR_NAME, ".agents"]) {
-		it(`preserves ancestor ${directory}/SYSTEM.md over a user template`, async () => {
-			await withDiscoveryHome(async ({ cwd, userConfig }) => {
-				const nestedCwd = path.join(cwd, "nested");
-				await Bun.write(path.join(nestedCwd, "file.txt"), "");
-				await Bun.write(path.join(cwd, directory, "SYSTEM.md"), literalDataTemplate);
-				expect(await loadSystemPromptFiles({ cwd: nestedCwd })).toBe(literalDataTemplate);
-
-				await Bun.write(path.join(userConfig, "SYSTEM_TEMPLATE.md"), eagerTasksTemplate);
-				const result = await buildSystemPrompt(options(nestedCwd));
-				expect(result.systemPrompt.join("\n")).toContain(literalDataTemplate.trim());
-				expect(result.systemPrompt.join("\n")).not.toContain("TASK_BRANCH=");
-			});
-		});
-	}
-	for (const directory of [CONFIG_DIR_NAME, ".agents"]) {
-		it(`discovers an ancestor ${directory}/SYSTEM_TEMPLATE.md from a nested cwd`, async () => {
-			await withDiscoveryHome(async ({ cwd, userConfig }) => {
-				const nestedCwd = path.join(cwd, "nested");
-				await Bun.write(path.join(nestedCwd, "file.txt"), "");
-				await Bun.write(path.join(cwd, directory, "SYSTEM_TEMPLATE.md"), eagerTasksTemplate);
-				await Bun.write(path.join(userConfig, "SYSTEM.md"), "user literal prompt");
-
-				const override = await discoverSystemPromptOverride(nestedCwd);
-				expect(override?.kind).toBe("template");
-				expect(override?.path).toBe(path.join(cwd, directory, "SYSTEM_TEMPLATE.md"));
-				const result = await buildSystemPrompt(options(nestedCwd, { eagerTasks: true }));
-				expect(result.systemPrompt.join("\n\n")).toContain("TASK_BRANCH=eager");
-			});
-		});
-	}
-
-	it("prefers a user SYSTEM.md over a user SYSTEM_TEMPLATE.md when no project prompt exists", async () => {
-		await withDiscoveryHome(async ({ cwd, userConfig }) => {
-			const templatePath = path.join(userConfig, "SYSTEM_TEMPLATE.md");
-			const textPath = path.join(userConfig, "SYSTEM.md");
-			await Bun.write(templatePath, eagerTasksTemplate);
-			await Bun.write(textPath, "user literal prompt");
-
-			expect(await discoverSystemPromptOverride(cwd)).toEqual({
-				kind: "text",
-				path: textPath,
-				content: "user literal prompt",
-			});
+			const override = await discoverSystemPromptOverride(from);
+			expect(override).toMatchObject({ kind: template ? "template" : "text", path: resolve(winner) });
+			if (!template) expect(override?.content).toBe(LITERAL);
+			if (nested && !template) expect(await loadSystemPromptFiles({ cwd: from })).toBe(LITERAL);
+			const { text } = await render(from, { eagerTasks: true });
+			if (template) expect(text).toContain("TASK_BRANCH=eager");
+			else {
+				expect(text).toContain(LITERAL);
+				expect(text).not.toContain("TASK_BRANCH=");
+			}
 		});
 	});
 
@@ -168,126 +133,91 @@ describe("system prompt Handlebars templates", () => {
 		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
 			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), liveDataTemplate);
 
-			const explicitTemplate = await render(cwd, eagerTasksTemplate, { eagerTasks: true });
+			const explicitTemplate = await render(cwd, { systemPromptTemplate: eagerTasksTemplate, eagerTasks: true });
 			expect(explicitTemplate.text).toContain("TASK_BRANCH=eager");
 			expect(explicitTemplate.text).not.toContain("TOOLS=");
-
-			const explicitCustom = await buildSystemPrompt(options(cwd, { customPrompt: "explicit custom prompt" }));
-			const explicitCustomText = explicitCustom.systemPrompt.join("\n\n");
-			expect(explicitCustomText).toContain("explicit custom prompt");
-			expect(explicitCustomText).not.toContain("TOOLS=");
+			const explicitCustom = await render(cwd, { customPrompt: "explicit custom prompt" });
+			expect(explicitCustom.text).toContain("explicit custom prompt");
+			expect(explicitCustom.text).not.toContain("TOOLS=");
 		});
 	});
 
-	for (const key of ["customPrompt", "resolvedCustomPrompt"] as const) {
-		it(`keeps always-apply rules when ${key} is explicitly empty`, async () => {
+	it.each(["customPrompt", "resolvedCustomPrompt"] as const)(
+		"keeps always-apply rules when %s is explicitly empty",
+		async key => {
 			await withDiscoveryHome(async ({ cwd, projectConfig }) => {
 				await Bun.write(path.join(projectConfig, "SYSTEM.md"), literalDataTemplate);
-				const result = await buildSystemPrompt(
-					options(cwd, {
-						[key]: "",
-						alwaysApplyRules: [
-							{ name: "required", path: path.join(cwd, "required.md"), content: literalDataTemplate },
-						],
-					}),
-				);
+				const alwaysApplyRules = [
+					{ name: "required", path: path.join(cwd, "required.md"), content: literalDataTemplate },
+				];
 				// Ignored SYSTEM.md content must not suppress the rule as a duplicate.
-				expect(result.systemPrompt.join("\n")).toContain(literalDataTemplate.trim());
+				expect((await render(cwd, { [key]: "", alwaysApplyRules })).text).toContain(literalDataTemplate.trim());
 			});
-		});
-	}
+		},
+	);
 
-	it("prefers the discovered literal without rendering a same-scope malformed template", async () => {
+	it.each([
+		{ name: "malformed beside a literal", template: MALFORMED, literal: true },
+		{ name: "malformed alone", template: MALFORMED, literal: false },
+		{ name: "empty beside a literal", template: " \n\t", literal: true },
+	])("falls back from a $name discovered template", async ({ template, literal }) => {
 		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
-			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), "{{#if eagerTasks}}");
-			await Bun.write(path.join(projectConfig, "SYSTEM.md"), "fallback literal prompt");
+			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), template);
+			if (literal) await Bun.write(path.join(projectConfig, "SYSTEM.md"), LITERAL);
 
-			const result = await buildSystemPrompt(options(cwd));
-			const text = result.systemPrompt.join("\n\n");
-			expect(text).toContain("fallback literal prompt");
-			expect(text).not.toContain("⁂ Tool Policy");
-		});
-	});
-
-	it("warns on a malformed discovered template and falls back to the bundled prompt", async () => {
-		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
-			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), "{{#if eagerTasks}}");
-
-			const result = await buildSystemPrompt(options(cwd));
-			const text = result.systemPrompt.join("\n\n");
+			const { text } = await render(cwd);
+			// The literal wins without the template rendering; otherwise the bundled prompt applies.
+			expect(text.includes(LITERAL)).toBe(literal);
+			expect(text.includes("⁂ Tool Policy")).toBe(!literal);
 			expect(text).not.toContain("TASK_BRANCH=");
-			expect(text).toContain("⁂ Tool Policy");
-		});
-	});
-
-	it("warns on an empty discovered template and falls back to the discovered literal", async () => {
-		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
-			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), " \n\t");
-			await Bun.write(path.join(projectConfig, "SYSTEM.md"), "fallback literal prompt");
-
-			const result = await buildSystemPrompt(options(cwd));
-			const text = result.systemPrompt.join("\n\n");
-			expect(text).toContain("fallback literal prompt");
-			expect(text).not.toContain("⁂ Tool Policy");
 		});
 	});
 
 	it("uses the current eager-task flags to select the rendered branch", async () => {
 		using tempDir = TempDir.createSync("@omp-system-prompt-template-branches-");
-		const cwd = tempDir.path();
+		const branch = async (flags: Partial<BuildSystemPromptOptions>) =>
+			(await render(tempDir.path(), { systemPromptTemplate: eagerTasksTemplate, ...flags })).text.match(
+				/TASK_BRANCH=\w+/g,
+			);
 
-		const defaultBranch = await render(cwd, eagerTasksTemplate);
-		const eagerBranch = await render(cwd, eagerTasksTemplate, { eagerTasks: true });
-		const alwaysBranch = await render(cwd, eagerTasksTemplate, { eagerTasksAlways: true });
-
-		expect(defaultBranch.text).toContain("TASK_BRANCH=default");
-		expect(defaultBranch.text).not.toContain("TASK_BRANCH=eager");
-		expect(defaultBranch.text).not.toContain("TASK_BRANCH=always");
-		expect(eagerBranch.text).toContain("TASK_BRANCH=eager");
-		expect(eagerBranch.text).not.toContain("TASK_BRANCH=default");
-		expect(alwaysBranch.text).toContain("TASK_BRANCH=always");
-		expect(alwaysBranch.text).not.toContain("TASK_BRANCH=eager");
+		expect(await branch({})).toEqual(["TASK_BRANCH=default"]);
+		expect(await branch({ eagerTasks: true })).toEqual(["TASK_BRANCH=eager"]);
+		expect(await branch({ eagerTasksAlways: true })).toEqual(["TASK_BRANCH=always"]);
 	});
 
 	it("refreshes live tools and command docs while retaining the footer and prelude guidance", async () => {
 		using tempDir = TempDir.createSync("@omp-system-prompt-template-live-");
-		const cwd = tempDir.path();
+		const live = (tool: string, command: string, summary: string, docs: string) =>
+			render(tempDir.path(), {
+				systemPromptTemplate: liveDataTemplate,
+				toolNames: [tool],
+				mountedCommands: [{ name: command, summary }],
+				toolCommandDocs: docs,
+				evalPreludes: [{ name: "computer", guidance: "COMPUTER-GUIDANCE" }],
+			});
 
-		const first = await render(cwd, liveDataTemplate, {
-			toolNames: ["read"],
-			mountedCommands: [{ name: "fetch", summary: "fetches the first source" }],
-			toolCommandDocs: "command docs v1",
-			evalPreludes: [{ name: "computer", guidance: "COMPUTER-GUIDANCE" }],
-		});
-		const second = await render(cwd, liveDataTemplate, {
-			toolNames: ["edit"],
-			mountedCommands: [{ name: "search", summary: "searches the second source" }],
-			toolCommandDocs: "command docs v2",
-			evalPreludes: [{ name: "computer", guidance: "COMPUTER-GUIDANCE" }],
-		});
+		const first = await live("read", "fetch", "fetches the first source", "command docs v1");
+		const second = await live("edit", "search", "searches the second source", "command docs v2");
 
-		expect(first.text).toContain("TOOLS=read,fetch");
-		expect(first.text).toContain("COMMANDS=fetch=fetches the first source");
-		expect(first.text).toContain("DOCS=command docs v1");
-		expect(first.text).toContain("COMPUTER=enabled");
-		expect(first.text).toContain("<workstation>");
-		expect(first.text).toContain("COMPUTER-GUIDANCE");
-		expect(first.toolCommandCatalogNames).toEqual(["fetch"]);
-
-		expect(second.text).toContain("TOOLS=edit,search");
-		expect(second.text).toContain("COMMANDS=search=searches the second source");
-		expect(second.text).toContain("DOCS=command docs v2");
+		for (const [result, tools, commands, docs, catalog] of [
+			[first, "read,fetch", "fetch=fetches the first source", "command docs v1", "fetch"],
+			[second, "edit,search", "search=searches the second source", "command docs v2", "search"],
+		] as const) {
+			expect(result.text).toContain(`TOOLS=${tools}`);
+			expect(result.text).toContain(`COMMANDS=${commands}`);
+			expect(result.text).toContain(`DOCS=${docs}`);
+			expect(result.text).toContain("COMPUTER=enabled");
+			expect(result.text).toContain("<workstation>");
+			expect(result.text).toContain("COMPUTER-GUIDANCE");
+			expect(result.toolCommandCatalogNames).toEqual([catalog]);
+		}
 		expect(second.text).not.toContain("command docs v1");
-		expect(second.text).toContain("<workstation>");
-		expect(second.text).toContain("COMPUTER-GUIDANCE");
-		expect(second.toolCommandCatalogNames).toEqual(["search"]);
 	});
 
 	it("claims the tool command catalog when a template renders the docs", async () => {
 		using tempDir = TempDir.createSync("@omp-system-prompt-template-tool-command-");
-		const cwd = tempDir.path();
-
-		const result = await render(cwd, "commands:\n{{toolCommandDocs}}\nrun fetch as a command", {
+		const result = await render(tempDir.path(), {
+			systemPromptTemplate: "commands:\n{{toolCommandDocs}}\nrun fetch as a command",
 			mountedCommands: [{ name: "fetch", summary: "fetches a source" }],
 			toolCommandDocs: "command docs",
 		});
@@ -295,68 +225,37 @@ describe("system prompt Handlebars templates", () => {
 		expect(result.toolCommandCatalogNames).toEqual(["fetch"]);
 	});
 
-	it("does not recursively render Handlebars syntax contained in inserted data", async () => {
+	it("never expands template syntax in inserted data or a literal custom prompt", async () => {
 		using tempDir = TempDir.createSync("@omp-system-prompt-template-literal-");
 		const inserted = "literal data {{eagerTasks}}";
-		const result = await render(tempDir.path(), literalDataTemplate, {
+		const templated = await render(tempDir.path(), {
+			systemPromptTemplate: literalDataTemplate,
 			eagerTasks: true,
 			toolCommandDocs: inserted,
 		});
+		expect(templated.text).toContain(`INSERTED=${inserted}`);
 
-		expect(result.text).toContain(`INSERTED=${inserted}`);
-		expect(result.text).not.toContain("INSERTED=literal data true");
-	});
-
-	it("rejects a template when customPrompt is also provided", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-conflict-");
-		await expect(
-			buildSystemPrompt(
-				options(tempDir.path(), {
-					systemPromptTemplate: eagerTasksTemplate,
-					customPrompt: "literal custom prompt",
-				}),
-			),
-		).rejects.toThrow("systemPromptTemplate cannot be combined with a literal custom system prompt");
-	});
-
-	it("rejects a template when resolvedCustomPrompt is also provided", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-resolved-conflict-");
-		await expect(
-			buildSystemPrompt(
-				options(tempDir.path(), {
-					systemPromptTemplate: eagerTasksTemplate,
-					resolvedCustomPrompt: "already loaded custom prompt",
-				}),
-			),
-		).rejects.toThrow("systemPromptTemplate cannot be combined with a literal custom system prompt");
-	});
-
-	it("surfaces malformed and empty explicit templates", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-invalid-");
-		await expect(
-			buildSystemPrompt(options(tempDir.path(), { systemPromptTemplate: "{{#if eagerTasks}}" })),
-		).rejects.toThrow("Invalid system prompt template");
-		await expect(buildSystemPrompt(options(tempDir.path(), { systemPromptTemplate: "" }))).rejects.toThrow(
-			"System prompt template must not be empty",
-		);
-		await expect(buildSystemPrompt(options(tempDir.path(), { systemPromptTemplate: " \n\t" }))).rejects.toThrow(
-			"System prompt template must not be empty",
-		);
-	});
-
-	it("keeps an existing literal custom prompt unexpanded", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-literal-custom-");
 		const literal = "legacy custom {{eagerTasks}}";
-		const result = await buildSystemPrompt(
-			options(tempDir.path(), {
-				customPrompt: literal,
-				eagerTasks: true,
-			}),
-		);
-		const text = result.systemPrompt.join("\n\n");
+		const custom = await render(tempDir.path(), { customPrompt: literal, eagerTasks: true });
+		expect(custom.text).toContain(literal);
+		expect(custom.text).not.toContain("legacy custom true");
+	});
 
-		expect(text).toContain(literal);
-		expect(text).not.toContain("legacy custom true");
+	it.each([
+		{
+			options: { systemPromptTemplate: eagerTasksTemplate, customPrompt: "x" },
+			error: "systemPromptTemplate cannot be combined with a literal custom system prompt",
+		},
+		{
+			options: { systemPromptTemplate: eagerTasksTemplate, resolvedCustomPrompt: "x" },
+			error: "systemPromptTemplate cannot be combined with a literal custom system prompt",
+		},
+		{ options: { systemPromptTemplate: MALFORMED }, error: "Invalid system prompt template" },
+		{ options: { systemPromptTemplate: "" }, error: "System prompt template must not be empty" },
+		{ options: { systemPromptTemplate: " \n\t" }, error: "System prompt template must not be empty" },
+	])("rejects an explicit template: $error", async ({ options, error }) => {
+		using tempDir = TempDir.createSync("@omp-system-prompt-template-invalid-");
+		await expect(render(tempDir.path(), options)).rejects.toThrow(error);
 	});
 });
 
@@ -371,9 +270,7 @@ describe("per-model system prompt template", () => {
 			await Bun.write(qwenPath, "QWEN TEMPLATE {{model}}");
 			// The shorter key comes first, so first-match would pick the wrong file.
 			const templates = compile({ qwen: qwenPath, "openrouter/qwen": routerPath });
-			const result = await buildSystemPrompt(
-				options(cwd, { model: "openrouter/qwen/qwen3", modelSystemPromptTemplates: templates }),
-			);
+			const result = await render(cwd, { model: "openrouter/qwen/qwen3", modelSystemPromptTemplates: templates });
 			expect(result.systemPrompt[0]).toBe("ROUTER TEMPLATE openrouter/qwen/qwen3");
 		});
 	});
@@ -382,14 +279,15 @@ describe("per-model system prompt template", () => {
 		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
 			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), "PROJECT TEMPLATE");
 			// A directory path fails to read with EISDIR, which is not swallowed: success proves no read.
-			const result = await buildSystemPrompt(
-				options(cwd, { model: "anthropic/claude-test", modelSystemPromptTemplates: compile({ claude: cwd }) }),
-			);
-			expect(result.systemPrompt.join("\n\n")).toContain("PROJECT TEMPLATE");
+			const result = await render(cwd, {
+				model: "anthropic/claude-test",
+				modelSystemPromptTemplates: compile({ claude: cwd }),
+			});
+			expect(result.text).toContain("PROJECT TEMPLATE");
 		});
 	});
 
-	const fallbackCases: Array<{ name: string; content: string | undefined; warning: string }> = [
+	it.each([
 		{
 			name: "missing",
 			content: undefined,
@@ -402,30 +300,25 @@ describe("per-model system prompt template", () => {
 		},
 		{
 			name: "malformed",
-			content: "{{#if eagerTasks}}",
+			content: MALFORMED,
 			warning: "Ignoring invalid system prompt template file; using the bundled prompt",
 		},
-	];
-	for (const { name, content, warning } of fallbackCases) {
-		it(`warns when the selected template is ${name}`, async () => {
-			await withDiscoveryHome(async ({ cwd }) => {
-				const templatePath = path.join(cwd, "templates", "claude.md");
-				if (content !== undefined) await Bun.write(templatePath, content);
-				const warn = spyOn(logger, "warn").mockImplementation(() => {});
-				try {
-					await buildSystemPrompt(
-						options(cwd, {
-							model: "anthropic/claude-test",
-							modelSystemPromptTemplates: compile({ claude: templatePath }),
-						}),
-					);
-					expect(warn.mock.calls.filter(([message]) => message === warning)).toHaveLength(1);
-				} finally {
-					warn.mockRestore();
-				}
-			});
+	])("warns when the selected template is $name", async ({ content, warning }) => {
+		await withDiscoveryHome(async ({ cwd }) => {
+			const templatePath = path.join(cwd, "templates", "claude.md");
+			if (content !== undefined) await Bun.write(templatePath, content);
+			const warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				await render(cwd, {
+					model: "anthropic/claude-test",
+					modelSystemPromptTemplates: compile({ claude: templatePath }),
+				});
+				expect(warn.mock.calls.filter(([message]) => message === warning)).toHaveLength(1);
+			} finally {
+				warn.mockRestore();
+			}
 		});
-	}
+	});
 });
 
 describe("systemPromptTemplates config validation", () => {
@@ -443,26 +336,16 @@ describe("systemPromptTemplates config validation", () => {
 	}
 
 	it("rejects a config.yml naming blank keys and non-absolute paths, and accepts valid entries", async () => {
-		const error = await loadConfig({
-			"": "/tmp/blank.md",
-			glm: "prompts/x.md",
-			qwen: null,
-			claude: "~/x.md",
-			"openrouter/gpt": "/tmp/x.md",
-		}).then(
-			() => undefined,
-			(err: unknown) => err,
-		);
-		expect(error).toBeInstanceOf(Error);
-		const message = (error as Error).message;
-		expect(message).toContain(
+		const valid = { claude: "~/x.md", "openrouter/gpt": "/tmp/x.md" };
+		const loading = loadConfig({ "": "/tmp/blank.md", glm: "prompts/x.md", qwen: null, ...valid });
+		await expect(loading).rejects.toThrow(
 			'model patterns must not be blank (use SYSTEM.md or APPEND_SYSTEM.md for every model): ""',
 		);
+		const message = await loading.catch((error: Error) => error.message);
 		expect(message).toContain("template paths must be absolute or start with ~/: glm, qwen");
 		expect(message).not.toContain("claude");
 		expect(message).not.toContain("openrouter/gpt");
 
-		const settings = await loadConfig({ claude: "~/x.md", "openrouter/gpt": "/tmp/x.md" });
-		expect(cfgSystemPromptTemplates.get(settings)).toEqual({ claude: "~/x.md", "openrouter/gpt": "/tmp/x.md" });
+		expect(cfgSystemPromptTemplates.get(await loadConfig(valid))).toEqual(valid);
 	});
 });

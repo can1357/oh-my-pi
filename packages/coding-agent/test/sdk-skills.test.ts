@@ -2,11 +2,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { cfgSkillsCustomDirectories } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import type { Skill } from "@oh-my-pi/pi-coding-agent/sdk";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession, type Skill } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -14,42 +14,38 @@ import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
-import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
-import { cfgSkillsCustomDirectories } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
-
-function createIsolatedSkillsSettings(extensions: string[] = []): Settings {
+function skillsSettings(extra: Record<string, unknown> = {}): Settings {
 	return Settings.isolated({
 		"skills.enabled": true,
 		"skills.enableClaudeProject": false,
 		"skills.enablePiUser": false,
 		"skills.enablePiProject": true,
-		extensions,
+		...extra,
 	});
 }
 
+function writeSkill(dir: string, name: string, body = "body"): void {
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} test skill\n---\n${body}\n`);
+}
+
 function createExtensionSkill(packageDir: string, skillName: string): void {
-	fs.mkdirSync(path.join(packageDir, "skills", skillName), { recursive: true });
+	writeSkill(path.join(packageDir, "skills", skillName), skillName);
 	fs.writeFileSync(
 		path.join(packageDir, "package.json"),
 		JSON.stringify({ name: path.basename(packageDir), omp: { extensions: ["./extension.ts"] } }),
 	);
 	fs.writeFileSync(path.join(packageDir, "extension.ts"), "export default function extension() {}\n");
-	fs.writeFileSync(
-		path.join(packageDir, "skills", skillName, "SKILL.md"),
-		`---\nname: ${skillName}\ndescription: SDK extension package skill\n---\nbody\n`,
-	);
 }
+
+const hasSkill = (skills: readonly Skill[], name: string) => skills.some(skill => skill.name === name);
 
 describe("createAgentSession skills option", () => {
 	let tempDir: string;
-	let skillsDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
-	// Auth storage (SQLite DB) and the model registry are immutable across these tests: skill
-	// discovery never touches models, and building them per test would make createAgentSession call
-	// modelRegistry.refreshInBackground(), whose online model discovery saturates the event loop and
-	// serializes the otherwise-parallel capability scans (~340ms/call). Supplying a prebuilt registry
-	// skips that refresh entirely (~24ms/call).
+	// A prebuilt registry skips createAgentSession's online model refresh, which would
+	// otherwise serialize the capability scans (~340ms/call vs ~24ms/call).
 	let sharedDir: string;
 	let sharedAuthStorage: AuthStorage;
 	let sharedModelRegistry: ModelRegistry;
@@ -67,95 +63,74 @@ describe("createAgentSession skills option", () => {
 
 	beforeEach(() => {
 		tempDir = path.join(os.tmpdir(), `pi-sdk-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		// Create skill in .omp/skills/ for native project-level discovery
-		skillsDir = path.join(tempDir, ".omp", "skills", "test-skill");
-		fs.mkdirSync(skillsDir, { recursive: true });
+		const projectSkills = path.join(tempDir, ".omp", "skills");
+		writeSkill(path.join(projectSkills, "test-skill"), "test-skill");
+		const externalSkillDir = path.join(tempDir, "external-symlinked-skill");
+		writeSkill(externalSkillDir, "symlinked-skill");
+		fs.symlinkSync(externalSkillDir, path.join(projectSkills, "symlinked-skill-link"), "dir");
 		originalHome = process.env.HOME;
 		tempHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sdk-home-"));
 		process.env.HOME = tempHomeDir;
-		const nativeUserSkillsDir = path.join(tempHomeDir, ".omp", "agent", "skills");
-		fs.mkdirSync(nativeUserSkillsDir, { recursive: true });
-
-		// Create a test skill in the pi skills directory
-		fs.writeFileSync(
-			path.join(skillsDir, "SKILL.md"),
-			`---
-name: test-skill
-description: A test skill for SDK tests.
----
-
-# Test Skill
-
-This is a test skill.
-`,
-		);
-
-		const externalSkillDir = path.join(tempDir, "external-symlinked-skill");
-		fs.mkdirSync(externalSkillDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(externalSkillDir, "SKILL.md"),
-			`---
-name: symlinked-skill
-description: Skill loaded through a symlink.
----
-
-# Symlinked Skill
-
-Loaded via symbolic link.
-`,
-		);
-		fs.symlinkSync(externalSkillDir, path.join(path.dirname(skillsDir), "symlinked-skill-link"), "dir");
+		fs.mkdirSync(path.join(tempHomeDir, ".omp", "agent", "skills"), { recursive: true });
 	});
 
 	// Every session binds process state (discovery toggles, effects, the shared-LSP mode) until disposed.
 	const sessions: AgentSession[] = [];
-	const createSession = async (options: Parameters<typeof createAgentSession>[0]) => {
-		const created = await createAgentSession(options);
-		sessions.push(created.session);
-		return created;
-	};
+	async function createSession(options: Partial<CreateAgentSessionOptions> = {}): Promise<AgentSession> {
+		const { session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			sessionManager: SessionManager.inMemory(tempDir),
+			modelRegistry: sharedModelRegistry,
+			settings: skillsSettings(),
+			...options,
+		});
+		sessions.push(session);
+		return session;
+	}
 	const removeTempHome = cleanupTempHome(() => ({ tempDir, tempHomeDir, originalHome }));
+	let previousAgentDir: string | undefined;
+
+	/** Points the process agent dir at the temp home, as managed skills write there. */
+	function useHomeAgentDir(): string {
+		previousAgentDir = getAgentDir();
+		const agentDir = path.join(tempHomeDir, ".omp", "agent");
+		setAgentDir(agentDir);
+		return agentDir;
+	}
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) {
 			if (!session.isDisposed) await session.dispose();
 		}
+		if (previousAgentDir) setAgentDir(previousAgentDir);
+		previousAgentDir = undefined;
 		removeTempHome();
 	});
 
-	it("should discover skills by default and expose them on session.skills", async () => {
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(),
-			modelRegistry: sharedModelRegistry,
-			settings: createIsolatedSkillsSettings(),
-		});
+	it("discovers project and symlinked skills even when the user skills directory is missing", async () => {
+		const userAgentDir = path.join(tempHomeDir, ".omp", "agent");
+		removeSyncWithRetries(path.join(userAgentDir, "skills"));
+		fs.writeFileSync(path.join(userAgentDir, "placeholder.txt"), "placeholder");
 
-		// Skills should be discovered and exposed on the session
-		expect(session.skills.length).toBeGreaterThan(0);
-		expect(session.skills.some((s: Skill) => s.name === "test-skill")).toBe(true);
+		const session = await createSession();
+		expect(hasSkill(session.skills, "test-skill")).toBe(true);
+		expect(hasSkill(session.skills, "symlinked-skill")).toBe(true);
 	});
 
 	it("SDK invocation root scope isolates disabled discovery and merges normal discovery", async () => {
 		const explicitPackage = path.join(tempDir, "sdk-explicit-extension");
 		const settingsPackage = path.join(tempDir, "sdk-settings-extension");
-		const installedPackage = path.join(tempHomeDir, ".omp", "plugins", "node_modules", "sdk-installed-extension");
+		const pluginsDir = path.join(tempHomeDir, ".omp", "plugins");
 		createExtensionSkill(explicitPackage, "sdk-explicit-skill");
 		createExtensionSkill(settingsPackage, "sdk-settings-skill");
-		createExtensionSkill(installedPackage, "sdk-installed-skill");
-		fs.mkdirSync(path.join(tempHomeDir, ".omp", "plugins"), { recursive: true });
+		createExtensionSkill(path.join(pluginsDir, "node_modules", "sdk-installed-extension"), "sdk-installed-skill");
 		fs.writeFileSync(
-			path.join(tempHomeDir, ".omp", "plugins", "package.json"),
+			path.join(pluginsDir, "package.json"),
 			JSON.stringify({ name: "omp-plugins", dependencies: { "sdk-installed-extension": "1.0.0" } }),
 		);
-
-		const previousAgentDir = getAgentDir();
-		setAgentDir(path.join(tempHomeDir, ".omp", "agent"));
-		const baseSessionOptions = {
-			cwd: tempDir,
-			agentDir: path.join(tempHomeDir, ".omp", "agent"),
-			modelRegistry: sharedModelRegistry,
+		const base: Partial<CreateAgentSessionOptions> = {
+			agentDir: useHomeAgentDir(),
 			additionalExtensionPaths: [explicitPackage],
 			enableMCP: false,
 			enableLsp: false,
@@ -164,121 +139,48 @@ Loaded via symbolic link.
 			slashCommands: [],
 			rules: [],
 		};
-		let session: AgentSession | undefined;
-		try {
-			({ session } = await createSession({
-				...baseSessionOptions,
-				sessionManager: SessionManager.inMemory(),
-				settings: createIsolatedSkillsSettings([settingsPackage]),
-				disableExtensionDiscovery: true,
-			}));
 
-			const isolatedSkillNames = session.skills.map(skill => skill.name);
-			expect(isolatedSkillNames).toContain("sdk-explicit-skill");
-			expect(isolatedSkillNames).not.toEqual(expect.arrayContaining(["sdk-settings-skill", "sdk-installed-skill"]));
-
-			await session.dispose();
-			session = undefined;
-			({ session } = await createSession({
-				...baseSessionOptions,
-				sessionManager: SessionManager.inMemory(),
-				settings: createIsolatedSkillsSettings([settingsPackage]),
-			}));
-
-			const mergedSkillNames = session.skills.map(skill => skill.name);
-			expect(mergedSkillNames).toEqual(expect.arrayContaining(["sdk-explicit-skill", "sdk-settings-skill"]));
-		} finally {
-			await session?.dispose();
-			setAgentDir(previousAgentDir);
-		}
-	});
-
-	it("should discover skills when skill directory is a symlink", async () => {
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(),
-			modelRegistry: sharedModelRegistry,
-			settings: createIsolatedSkillsSettings(),
+		const isolated = await createSession({
+			...base,
+			settings: skillsSettings({ extensions: [settingsPackage] }),
+			disableExtensionDiscovery: true,
 		});
+		const isolatedNames = isolated.skills.map(skill => skill.name);
+		expect(isolatedNames).toContain("sdk-explicit-skill");
+		expect(isolatedNames).not.toEqual(expect.arrayContaining(["sdk-settings-skill", "sdk-installed-skill"]));
+		await isolated.dispose();
 
-		expect(session.skills.some((s: Skill) => s.name === "symlinked-skill")).toBe(true);
-	});
-
-	it("should still discover project skills when user skills directory is missing", async () => {
-		const userAgentDir = path.join(tempHomeDir, ".omp", "agent");
-		removeSyncWithRetries(path.join(userAgentDir, "skills"));
-		fs.writeFileSync(path.join(userAgentDir, "placeholder.txt"), "placeholder");
-
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(),
-			modelRegistry: sharedModelRegistry,
-			settings: createIsolatedSkillsSettings(),
-		});
-
-		expect(session.skills.some((s: Skill) => s.name === "test-skill")).toBe(true);
+		const merged = await createSession({ ...base, settings: skillsSettings({ extensions: [settingsPackage] }) });
+		expect(merged.skills.map(skill => skill.name)).toEqual(
+			expect.arrayContaining(["sdk-explicit-skill", "sdk-settings-skill"]),
+		);
 	});
 
 	it("refreshSkills reloads project skills on an existing session", async () => {
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(tempDir),
-			modelRegistry: sharedModelRegistry,
-			settings: createIsolatedSkillsSettings(),
-		});
-
-		expect(session.skills.some((s: Skill) => s.name === "runtime-added-skill")).toBe(false);
-
+		const session = await createSession();
 		const runtimeSkillDir = path.join(tempDir, ".omp", "skills", "runtime-added-skill");
-		fs.mkdirSync(runtimeSkillDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(runtimeSkillDir, "SKILL.md"),
-			`---
-name: runtime-added-skill
-description: Added after the session is created.
----
-
-# Runtime Added Skill
-
-This skill is added after session creation.
-`,
-		);
+		writeSkill(runtimeSkillDir, "runtime-added-skill");
+		expect(hasSkill(session.skills, "runtime-added-skill")).toBe(false);
 
 		await session.refreshSkills();
-
-		expect(session.skills.some((s: Skill) => s.name === "runtime-added-skill")).toBe(true);
+		expect(hasSkill(session.skills, "runtime-added-skill")).toBe(true);
 
 		removeSyncWithRetries(runtimeSkillDir);
-
 		await session.refreshSkills();
-
-		expect(session.skills.some((s: Skill) => s.name === "runtime-added-skill")).toBe(false);
+		expect(hasSkill(session.skills, "runtime-added-skill")).toBe(false);
 	});
 
 	it("a live skills.customDirectories edit exposes the directory's skills without restart", async () => {
-		const settings = createIsolatedSkillsSettings();
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(tempDir),
-			modelRegistry: sharedModelRegistry,
-			settings,
-		});
+		const settings = skillsSettings();
+		const session = await createSession({ settings });
 		const customDir = path.join(tempDir, "live-custom-skills");
-		fs.mkdirSync(path.join(customDir, "live-custom-skill"), { recursive: true });
-		fs.writeFileSync(
-			path.join(customDir, "live-custom-skill", "SKILL.md"),
-			"---\nname: live-custom-skill\ndescription: Added through a live settings edit.\n---\nbody\n",
-		);
-		expect(session.skills.some((s: Skill) => s.name === "live-custom-skill")).toBe(false);
+		writeSkill(path.join(customDir, "live-custom-skill"), "live-custom-skill");
+		expect(hasSkill(session.skills, "live-custom-skill")).toBe(false);
 
 		// Command pickers (TUI autocomplete, RPC/ACP) rebuild on this notification.
 		const skillAnnounced = Promise.withResolvers<void>();
 		const unsubscribe = session.subscribeCommandMetadataChanged(() => {
-			if (session.skills.some((s: Skill) => s.name === "live-custom-skill")) skillAnnounced.resolve();
+			if (hasSkill(session.skills, "live-custom-skill")) skillAnnounced.resolve();
 		});
 		cfgSkillsCustomDirectories.set(settings, [customDir]);
 		await skillAnnounced.promise;
@@ -287,150 +189,78 @@ This skill is added after session creation.
 		expect(session.systemPrompt.join("\n")).toContain("live-custom-skill");
 	});
 
+	/** Asserts `name` is registered live, readable via skill://, and kept out of the cached prompt. */
+	async function expectHotRegistered(session: AgentSession, name: string, heading: string): Promise<void> {
+		expect(hasSkill(session.skills, name)).toBe(true);
+		expect(hasSkill(getActiveSkills(), name)).toBe(true);
+		// The prompt keeps its skill list so the cache prefix survives; the next user prompt carries a notice.
+		expect(session.agent.state.systemPrompt.join("\n")).not.toContain(name);
+		const read = await session.getToolByName("read")!.execute("read-skill", { path: `skill://${name}` });
+		expect(read.content.some(part => part.type === "text" && part.text.includes(heading))).toBe(true);
+	}
+
 	it("manage_skill hot-registers managed skills in the active session", async () => {
-		const originalAgentDir = getAgentDir();
-		const managedAgentDir = path.join(tempHomeDir, ".omp", "agent");
-		setAgentDir(managedAgentDir);
-		const settings = createIsolatedSkillsSettings();
-		cfgAutolearnEnabled.set(settings, true);
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: managedAgentDir,
-			sessionManager: SessionManager.inMemory(tempDir),
-			modelRegistry: sharedModelRegistry,
-			settings,
+		const session = await createSession({
+			agentDir: useHomeAgentDir(),
+			settings: skillsSettings({ "autolearn.enabled": true }),
 		});
-		let commandMetadataChanges = 0;
-		const unsubscribeCommandMetadata = session.subscribeCommandMetadataChanged(() => {
-			commandMetadataChanges++;
+		let metadataChanges = 0;
+		session.subscribeCommandMetadataChanged(() => {
+			metadataChanges++;
 		});
+		const manageSkill = session.getToolByName("manage_skill")!;
+		await manageSkill.execute("manage-skill-create", {
+			action: "create",
+			name: "runtime-managed-skill",
+			description: "Created by manage_skill during the session.",
+			body: "# Runtime Managed Skill\n\nUse this immediately.",
+		});
+		await expectHotRegistered(session, "runtime-managed-skill", "# Runtime Managed Skill");
+		expect(metadataChanges).toBe(1);
 
-		try {
-			const manageSkill = session.getToolByName("manage_skill");
-			expect(manageSkill).toBeDefined();
-			await manageSkill!.execute("manage-skill-create", {
-				action: "create",
-				name: "runtime-managed-skill",
-				description: "Created by manage_skill during the session.",
-				body: "# Runtime Managed Skill\n\nUse this immediately.",
-			});
-
-			expect(session.skills.some(skill => skill.name === "runtime-managed-skill")).toBe(true);
-			expect(commandMetadataChanges).toBe(1);
-			expect(getActiveSkills().some(skill => skill.name === "runtime-managed-skill")).toBe(true);
-			// The prompt keeps its skill list so the cache prefix survives; the next user prompt carries a notice.
-			expect(session.agent.state.systemPrompt.join("\n")).not.toContain("runtime-managed-skill");
-			const readSkill = session.getToolByName("read");
-			expect(readSkill).toBeDefined();
-			const readResult = await readSkill!.execute("read-managed-skill", { path: "skill://runtime-managed-skill" });
-			expect(
-				readResult.content.some(part => part.type === "text" && part.text.includes("# Runtime Managed Skill")),
-			).toBe(true);
-
-			await manageSkill!.execute("manage-skill-delete", {
-				action: "delete",
-				name: "runtime-managed-skill",
-			});
-			expect(session.skills.some(skill => skill.name === "runtime-managed-skill")).toBe(false);
-			expect(getActiveSkills().some(skill => skill.name === "runtime-managed-skill")).toBe(false);
-			expect(session.agent.state.systemPrompt.join("\n")).not.toContain("runtime-managed-skill");
-			expect(commandMetadataChanges).toBe(2);
-			await expect(
-				readSkill!.execute("read-deleted-managed-skill", { path: "skill://runtime-managed-skill" }),
-			).rejects.toThrow(/Unknown skill/);
-		} finally {
-			await session.dispose();
-			unsubscribeCommandMetadata();
-			setAgentDir(originalAgentDir);
-		}
+		await manageSkill.execute("manage-skill-delete", { action: "delete", name: "runtime-managed-skill" });
+		expect(hasSkill(session.skills, "runtime-managed-skill")).toBe(false);
+		expect(hasSkill(getActiveSkills(), "runtime-managed-skill")).toBe(false);
+		expect(metadataChanges).toBe(2);
+		await expect(
+			session.getToolByName("read")!.execute("read-deleted", { path: "skill://runtime-managed-skill" }),
+		).rejects.toThrow(/Unknown skill/);
 	});
 
 	it("learn hot-registers minted managed skills in the active session", async () => {
-		const originalAgentDir = getAgentDir();
-		const managedAgentDir = path.join(tempHomeDir, ".omp", "agent");
-		setAgentDir(managedAgentDir);
-		const settings = Settings.isolated({
-			"skills.enabled": true,
-			"skills.enableClaudeProject": false,
-			"skills.enablePiUser": false,
-			"skills.enablePiProject": true,
-			"autolearn.enabled": true,
-			"memory.backend": "local",
+		const session = await createSession({
+			agentDir: useHomeAgentDir(),
+			settings: skillsSettings({ "autolearn.enabled": true, "memory.backend": "local" }),
 		});
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: managedAgentDir,
-			sessionManager: SessionManager.inMemory(tempDir),
-			modelRegistry: sharedModelRegistry,
-			settings,
+		await session.getToolByName("learn")!.execute("learn-skill-create", {
+			memory: "Use learned-managed-skill immediately in the same session.",
+			skill: {
+				action: "create",
+				name: "learned-managed-skill",
+				description: "Minted by learn during the active session.",
+				body: "# Learned Managed Skill\n\nAvailable immediately via skill://.",
+			},
 		});
+		await expectHotRegistered(session, "learned-managed-skill", "# Learned Managed Skill");
+	});
 
-		try {
-			const learn = session.getToolByName("learn");
-			expect(learn).toBeDefined();
-			await learn!.execute("learn-skill-create", {
-				memory: "Use learned-managed-skill immediately in the same session.",
-				skill: {
-					action: "create",
-					name: "learned-managed-skill",
-					description: "Minted by learn during the active session.",
-					body: "# Learned Managed Skill\n\nAvailable immediately via skill://.",
+	it.each<[string, Skill[]]>([
+		["empty (--no-skills)", []],
+		[
+			"explicit",
+			[
+				{
+					name: "custom-skill",
+					description: "A custom skill",
+					filePath: "/fake/path/SKILL.md",
+					baseDir: "/fake/path",
+					source: "custom",
 				},
-			});
-
-			expect(session.skills.some(skill => skill.name === "learned-managed-skill")).toBe(true);
-			expect(getActiveSkills().some(skill => skill.name === "learned-managed-skill")).toBe(true);
-			// The prompt keeps its skill list so the cache prefix survives; the next user prompt carries a notice.
-			expect(session.agent.state.systemPrompt.join("\n")).not.toContain("learned-managed-skill");
-			const readSkill = session.getToolByName("read");
-			expect(readSkill).toBeDefined();
-			const readResult = await readSkill!.execute("read-learned-skill", { path: "skill://learned-managed-skill" });
-			expect(
-				readResult.content.some(part => part.type === "text" && part.text.includes("# Learned Managed Skill")),
-			).toBe(true);
-		} finally {
-			await session.dispose();
-			setAgentDir(originalAgentDir);
-		}
-	});
-
-	it("should have empty skills when options.skills is empty array (--no-skills)", async () => {
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(),
-			modelRegistry: sharedModelRegistry,
-			skills: [], // Explicitly empty - like --no-skills
-			settings: createIsolatedSkillsSettings(),
-		});
-
-		// session.skills should be empty
-		expect(session.skills).toEqual([]);
-		// No warnings since we didn't discover
-		expect(session.skillWarnings).toEqual([]);
-	});
-
-	it("should use provided skills when options.skills is explicitly set", async () => {
-		const customSkill: Skill = {
-			name: "custom-skill",
-			description: "A custom skill",
-			filePath: "/fake/path/SKILL.md",
-			baseDir: "/fake/path",
-			source: "custom" as const,
-		};
-
-		const { session } = await createSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(),
-			modelRegistry: sharedModelRegistry,
-			skills: [customSkill],
-			settings: createIsolatedSkillsSettings(),
-		});
-
-		// session.skills should contain only the provided skill
-		expect(session.skills).toEqual([customSkill]);
-		// No warnings since we didn't discover
+			],
+		],
+	])("uses %s options.skills verbatim without discovery", async (_name, skills) => {
+		const session = await createSession({ skills });
+		expect(session.skills).toEqual(skills);
 		expect(session.skillWarnings).toEqual([]);
 	});
 });

@@ -7,339 +7,195 @@ import {
 	RpcFrameEncoder,
 } from "../src/modes/rpc/rpc-frame";
 
-function decode(frame: string): Record<string, unknown> {
-	return JSON.parse(frame) as Record<string, unknown>;
+const OVERFLOW_ERROR = "RPC response exceeded the transport limit";
+const decode = (frame: string) => JSON.parse(frame) as Record<string, unknown>;
+const text = (value: string) => ({ role: "assistant", content: [{ type: "text", text: value }] });
+const oversizedHistory = (prefix: string) =>
+	Array.from({ length: 20 }, (_, index) => text(`${prefix}-${index}-${"x".repeat(64 * 1024)}`));
+
+/** An encoder in a started run that has already streamed `message_end` for each of `streamed`. */
+function streamingEncoder(version: 1 | 2, streamed: readonly object[] = []): RpcFrameEncoder {
+	const encoder = new RpcFrameEncoder();
+	encoder.setProtocolVersion(version);
+	encoder.encode({ type: "agent_start" });
+	for (const message of streamed) encoder.encode({ type: "message_end", message });
+	return encoder;
 }
 
-function oversizedMessageHistory(prefix: string) {
-	const payload = "x".repeat(64 * 1024);
-	return Array.from({ length: 20 }, (_, index) => ({
-		role: "assistant",
-		content: [{ type: "text", text: `${prefix}-${index}-${payload}` }],
-	}));
+/** Decodes a frame after asserting it fits the physical byte ceiling. */
+function decodeBounded(encoded: string): Record<string, unknown> {
+	expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
+	return decode(encoded);
+}
+
+/** Asserts a terminal frame kept (shrunk) messages instead of compacting them against streamed snapshots. */
+function expectUncompacted(encoded: string, messageCount: number): void {
+	const decoded = decode(encoded);
+	expect(decoded.messageCount).toBe(messageCount);
+	expect(Array.isArray(decoded.messages) && decoded.messages.length > 0).toBe(true);
 }
 
 describe("RPC frame encoding", () => {
-	it("preserves fitting frames and serializes stateful message frames once", () => {
-		const frame = { id: "request-1", type: "response", command: "get_state", success: true, data: { ok: true } };
-		expect(encodeRpcFrame(frame)).toBe(`${JSON.stringify(frame)}\n`);
+	it("passes fitting frames through verbatim and reads a message_end message once", () => {
+		const response = { id: "request-1", type: "response", command: "get_state", success: true, data: { ok: true } };
+		expect(encodeRpcFrame(response)).toBe(`${JSON.stringify(response)}\n`);
+		// A fitting agent_end keeps every message, including a terminal error no message_end streamed.
+		const done = text("done");
+		const aborted = { ...text(""), stopReason: "aborted", errorMessage: "Request was aborted" };
+		const end = { type: "agent_end", messages: [done, aborted] };
+		expect(streamingEncoder(1, [done]).encode(end)).toBe(`${JSON.stringify(end)}\n`);
 
 		for (const version of [1, 2] as const) {
-			let messageReads = 0;
-			const message = { role: "assistant", content: [{ type: "text", text: "done" }] };
+			let reads = 0;
 			const event = {
 				type: "message_end",
 				get message() {
-					messageReads++;
-					return message;
+					reads++;
+					return done;
 				},
 			};
-			const encoder = new RpcFrameEncoder();
-			encoder.setProtocolVersion(version);
-
-			expect(decode(encoder.encode(event))).toEqual({ type: "message_end", message });
-			expect(messageReads).toBe(1);
+			expect(decode(streamingEncoder(version).encode(event))).toEqual({ type: "message_end", message: done });
+			expect(reads).toBe(1);
 		}
 	});
 
 	it("encodes a message_update sharing its snapshot exactly like JSON.stringify", () => {
 		const tricky = "replace $& and $1 and $$ then \u2028 line \u2029 sep";
-		const snapshot = (blockCount: number) => ({
-			role: "assistant",
-			content: Array.from({ length: blockCount }, (_, index) =>
-				index % 2 === 0
-					? { type: "text", text: `${index}: ${tricky}` }
-					: {
-							type: "toolCall",
-							id: `call-${index}`,
-							name: "edit",
-							arguments: { path: tricky, skipped: undefined },
-						},
-			),
-			usage: { input: 1, output: 2 },
-			errorMessage: undefined,
-			timestamp: 1,
-		});
-
 		// 2 blocks stays on plain JSON.stringify; 32 small blocks takes the serialize-once path.
 		for (const blockCount of [2, 32]) {
-			const message = snapshot(blockCount);
+			const message = {
+				role: "assistant",
+				content: Array.from({ length: blockCount }, (_, index) =>
+					index % 2 === 0
+						? { type: "text", text: `${index}: ${tricky}` }
+						: { type: "toolCall", id: `call-${index}`, arguments: { path: tricky, skipped: undefined } },
+				),
+				usage: { input: 1, output: 2 },
+				errorMessage: undefined,
+				timestamp: 1,
+			};
 			const event = { type: "text_delta", contentIndex: 0, delta: tricky, partial: message };
-			const frames = [
+			for (const frame of [
 				{ type: "message_update", message, assistantMessageEvent: event },
 				{ assistantMessageEvent: event, type: "message_update", trailing: tricky, message },
-			];
-			for (const frame of frames) {
+			]) {
 				const expected = `${JSON.stringify(frame)}\n`;
 				expect(encodeRpcFrame(frame)).toBe(expected);
-				for (const version of [1, 2] as const) {
-					const encoder = new RpcFrameEncoder();
-					encoder.setProtocolVersion(version);
-					expect(encoder.encode(frame)).toBe(expected);
-				}
+				for (const version of [1, 2] as const) expect(streamingEncoder(version).encode(frame)).toBe(expected);
 			}
 		}
 	});
 
-	it("compacts agent_end after message events have streamed", () => {
-		const messages = Array.from({ length: 32 }, (_, index) => ({
-			role: "assistant",
-			content: [{ type: "text", text: `message-${index}-${"x".repeat(40 * 1024)}` }],
-		}));
+	it("compacts an oversized agent_end past an explicit streamed message count", () => {
+		const messages = oversizedHistory("message");
 		const encoded = encodeRpcFrame({ type: "agent_end", messages, telemetry: { stepCount: 42 } }, messages.length);
-		const decoded = decode(encoded);
-
-		expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-		expect(decoded).toEqual({ type: "agent_end", messages: [], messageCount: 32, telemetry: { stepCount: 42 } });
-	});
-
-	it("retains a terminal error emitted only by agent_end after earlier message events", () => {
-		const streamed = { role: "assistant", content: [{ type: "text", text: "done" }] };
-		const aborted = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			stopReason: "aborted",
-			errorMessage: "Request was aborted",
-		};
-		const encoder = new RpcFrameEncoder();
-		encoder.encode({ type: "agent_start" });
-		encoder.encode({ type: "message_end", message: streamed });
-		const decoded = decode(encoder.encode({ type: "agent_end", messages: [aborted] }));
-
-		expect(decoded).toEqual({
-			type: "agent_end",
-			messages: [aborted],
-		});
-	});
-
-	it("preserves terminal histories that fit for clients reading agent_end messages", () => {
-		const streamed = { role: "assistant", content: [{ type: "text", text: "done" }] };
-		const encoder = new RpcFrameEncoder();
-		encoder.encode({ type: "agent_start" });
-		encoder.encode({ type: "message_end", message: streamed });
-		const frame = { type: "agent_end", messages: [streamed] };
-
-		expect(encoder.encode(frame)).toBe(`${JSON.stringify(frame)}\n`);
-	});
-
-	it("matches oversized terminal messages in the JSON shape sent by message_end", () => {
-		const messages = oversizedMessageHistory("wire-shape");
-		const encoder = new RpcFrameEncoder();
-		encoder.encode({ type: "agent_start" });
-		for (const message of messages) {
-			encoder.encode({
-				type: "message_end",
-				message: {
-					...message,
-					disabledFeatures: undefined,
-					toolCallAbortMessages: undefined,
-				},
-			});
-		}
-		const encoded = encoder.encode({ type: "agent_end", messages });
-
-		expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-		expect(decode(encoded)).toEqual({
+		expect(decodeBounded(encoded)).toEqual({
 			type: "agent_end",
 			messages: [],
 			messageCount: messages.length,
+			telemetry: { stepCount: 42 },
 		});
 	});
 
-	it("does not let later mutation rewrite the message_end snapshot", () => {
-		const messages = oversizedMessageHistory("before");
-		const encoder = new RpcFrameEncoder();
-		encoder.encode({ type: "agent_start" });
-		for (const message of messages) encoder.encode({ type: "message_end", message });
-		messages[0].content[0].text = "after";
-		const decoded = decode(encoder.encode({ type: "agent_end", messages }));
-
-		expect(decoded.messageCount).toBe(messages.length);
-		expect(Array.isArray(decoded.messages)).toBe(true);
-		expect((decoded.messages as unknown[]).length).toBeGreaterThan(0);
-	});
-
-	it("keeps the active run snapshot when a continuing agent_end arrives late", () => {
-		const active = oversizedMessageHistory("active");
-		const stale = { role: "assistant", content: [{ type: "text", text: "stale" }] };
-		const encoder = new RpcFrameEncoder();
-		encoder.encode({ type: "agent_start" });
-		for (const message of active) encoder.encode({ type: "message_end", message });
-
-		expect(decode(encoder.encode({ type: "agent_end", messages: [stale], willContinue: true }))).toEqual({
-			type: "agent_end",
-			messages: [stale],
-			willContinue: true,
-		});
-		expect(decode(encoder.encode({ type: "agent_end", messages: active }))).toEqual({
+	it("compacts agent_end against message_end snapshots, kept across a continuing run until it ends", () => {
+		const active = oversizedHistory("active");
+		// Undefined fields drop out of the message_end JSON, so the snapshots still match the terminal messages.
+		const encoder = streamingEncoder(
+			1,
+			active.map(message => ({ ...message, disabledFeatures: undefined, toolCallAbortMessages: undefined })),
+		);
+		const stale = text("stale");
+		const continuing = { type: "agent_end", messages: [stale], willContinue: true };
+		expect(decode(encoder.encode(continuing))).toEqual(continuing);
+		expect(decodeBounded(encoder.encode({ type: "agent_end", messages: active }))).toEqual({
 			type: "agent_end",
 			messages: [],
 			messageCount: active.length,
 		});
-		const replayed = decode(encoder.encode({ type: "agent_end", messages: active }));
-		expect(replayed.messageCount).toBe(active.length);
-		expect(Array.isArray(replayed.messages)).toBe(true);
-		expect((replayed.messages as unknown[]).length).toBeGreaterThan(0);
+		// The run ended and dropped its snapshots, so a replay is shrunk instead of compacted.
+		expectUncompacted(encoder.encode({ type: "agent_end", messages: active }), active.length);
 	});
 
-	it("bounds a single multi-byte message without losing its event discriminator", () => {
-		const encoded = encodeRpcFrame({
-			type: "message_end",
-			message: { role: "assistant", content: [{ type: "text", text: "😀".repeat(300_000) }] },
-		});
-		const decoded = decode(encoded);
-
-		expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-		expect(decoded.type).toBe("message_end");
-		expect(encoded).toContain("chars elided for RPC frame");
+	it("does not let later mutation rewrite the message_end snapshot", () => {
+		const messages = oversizedHistory("before");
+		const encoder = streamingEncoder(1, messages);
+		messages[0].content[0].text = "after";
+		expectUncompacted(encoder.encode({ type: "agent_end", messages }), messages.length);
 	});
 
-	it("bounds objects with many small fields", () => {
-		const details = Object.fromEntries(
-			Array.from({ length: 12_000 }, (_, index) => [`field-${index}`, `value-${index}-${"x".repeat(64)}`]),
+	it.each([
+		{
+			name: "a multi-byte string",
+			frame: { type: "message_end", message: text("😀".repeat(300_000)) },
+			marker: "chars elided for RPC frame",
+		},
+		{
+			name: "objects with many small fields",
+			frame: {
+				type: "tool_execution_end",
+				toolCallId: "tool-1",
+				details: Object.fromEntries(
+					Array.from({ length: 12_000 }, (_, index) => [`field-${index}`, `value-${index}-${"x".repeat(64)}`]),
+				),
+			},
+			marker: "rpcFrameElidedKeys",
+		},
+	])("bounds $name without losing the event discriminator", ({ frame, marker }) => {
+		const encoded = encodeRpcFrame(frame);
+		expect(decodeBounded(encoded).type).toBe(frame.type);
+		expect(encoded).toContain(marker);
+	});
+
+	it("fails oversized responses instead of returning partial data, and bounds v2 frames above the reassembly ceiling", () => {
+		const response = { id: "request-2", type: "response", command: "get_state" };
+		const failed = { ...response, success: false, error: OVERFLOW_ERROR };
+		const tooLarge = { ...response, success: true, data: { transcript: "x".repeat(MAX_RPC_FRAME_BYTES) } };
+		expect(decodeBounded(encodeRpcFrame(tooLarge))).toEqual(failed);
+		const hugeId = decodeBounded(
+			encodeRpcFrame({ ...response, id: "😀".repeat(Math.ceil(MAX_RPC_FRAME_BYTES / 4)), success: true, data: {} }),
 		);
-		const encoded = encodeRpcFrame({ type: "tool_execution_end", toolCallId: "tool-1", details });
-		const decoded = decode(encoded);
+		expect(hugeId.success).toBe(false);
+		expect(hugeId.id).toContain("chars elided for RPC frame");
 
-		expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-		expect(decoded.type).toBe("tool_execution_end");
-		expect(encoded).toContain("rpcFrameElidedKeys");
-	});
-
-	it("fails oversized responses instead of returning partial success data", () => {
-		const encoded = encodeRpcFrame({
-			id: "request-2",
-			type: "response",
-			command: "get_state",
-			success: true,
-			data: { transcript: "x".repeat(MAX_RPC_FRAME_BYTES) },
-		});
-		const decoded = decode(encoded);
-
-		expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-		expect(decoded).toEqual({
-			id: "request-2",
-			type: "response",
-			command: "get_state",
-			success: false,
-			error: "RPC response exceeded the transport limit",
-		});
-	});
-
-	it("keeps overflow response metadata within the hard byte ceiling", () => {
-		const encoded = encodeRpcFrame({
-			id: "😀".repeat(Math.ceil(MAX_RPC_FRAME_BYTES / 4)),
-			type: "response",
-			command: "get_state",
-			success: true,
-			data: {},
-		});
-		const decoded = decode(encoded);
-
-		expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-		expect(decoded.success).toBe(false);
-		expect(decoded.id).toContain("chars elided for RPC frame");
-	});
-
-	it("losslessly chunks oversized protocol v2 responses into bounded JSONL frames", () => {
-		const frame = {
-			id: "request-v2",
-			type: "response",
-			command: "get_messages",
-			success: true,
-			data: { messages: [{ role: "assistant", content: "😀".repeat(300_000) }] },
-		};
-		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
-		const encoded = encoder.encode(frame);
-		const lines = encoded.trimEnd().split("\n");
-		const decoder = new RpcFrameDecoder();
-		let decoded: object | undefined;
-
-		expect(lines.length).toBeGreaterThan(1);
-		for (const line of lines) {
-			expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-			decoded = decoder.push(JSON.parse(line));
-		}
-		expect(decoded).toEqual(frame);
-	});
-
-	it("accepts a chunked logical frame at the exact physical-frame boundary", () => {
-		const frame = {
-			id: "request-boundary",
-			type: "response",
-			command: "get_state",
-			success: true,
-			data: { payload: "" },
-		};
-		const emptyBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
-		frame.data.payload = "x".repeat(MAX_RPC_FRAME_BYTES - emptyBytes);
-		expect(Buffer.byteLength(JSON.stringify(frame), "utf8")).toBe(MAX_RPC_FRAME_BYTES);
-
-		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
-		const decoder = new RpcFrameDecoder();
-		let decoded: object | undefined;
-		for (const line of encoder.encode(frame).trimEnd().split("\n")) decoded = decoder.push(JSON.parse(line));
-
-		expect(decoded).toEqual(frame);
-	});
-
-	it("preserves terminal message counts above the protocol v2 ceiling", () => {
-		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
-		const encoded = encoder.encode({
-			type: "agent_end",
-			messages: [{ role: "assistant", content: "😀".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 4)) }],
-		});
-
-		expect(decode(encoded)).toEqual({
+		const huge = "😀".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 4));
+		const encoder = streamingEncoder(2);
+		expect(decode(encoder.encode({ ...tooLarge, data: { transcript: huge } }))).toEqual(failed);
+		// A terminal frame keeps its message count.
+		expect(decode(encoder.encode({ type: "agent_end", messages: [{ role: "assistant", content: huge }] }))).toEqual({
 			type: "agent_end",
 			messages: [],
 			messageCount: 1,
 		});
 	});
 
-	it("rejects protocol v2 logical frames above the advertised reassembly ceiling", () => {
-		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
-		const encoded = encoder.encode({
-			id: "request-too-large",
-			type: "response",
-			command: "get_messages",
-			success: true,
-			data: { transcript: "😀".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 4)) },
-		});
+	it("losslessly chunks oversized protocol v2 frames into bounded lines, including one exactly at the boundary", () => {
+		const roundTrip = (frame: object) => {
+			const lines = streamingEncoder(2).encode(frame).trimEnd().split("\n");
+			const decoder = new RpcFrameDecoder();
+			let decoded: object | undefined;
+			for (const line of lines) {
+				expect(Buffer.byteLength(`${line}\n`, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
+				decoded = decoder.push(JSON.parse(line));
+			}
+			expect(decoded).toEqual(frame);
+			return lines.length;
+		};
+		const response = { id: "request-v2", type: "response", command: "get_messages", success: true };
+		expect(
+			roundTrip({ ...response, data: { messages: [{ role: "assistant", content: "😀".repeat(300_000) }] } }),
+		).toBeGreaterThan(1);
 
-		expect(decode(encoded)).toEqual({
-			id: "request-too-large",
-			type: "response",
-			command: "get_messages",
-			success: false,
-			error: "RPC response exceeded the transport limit",
-		});
+		const boundary = { ...response, data: { payload: "" } };
+		boundary.data.payload = "x".repeat(MAX_RPC_FRAME_BYTES - Buffer.byteLength(JSON.stringify(boundary), "utf8"));
+		roundTrip(boundary);
 	});
 
 	it("rejects interrupted protocol v2 chunk sequences", () => {
 		const decoder = new RpcFrameDecoder();
-		decoder.push({
-			type: "rpc_chunk",
-			chunkId: "chunk-1",
-			index: 0,
-			count: 2,
-			byteLength: MAX_RPC_FRAME_BYTES + 1,
-			data: "ew==",
-		});
-
-		expect(() =>
-			decoder.push({
-				type: "rpc_chunk",
-				chunkId: "chunk-2",
-				index: 1,
-				count: 2,
-				byteLength: MAX_RPC_FRAME_BYTES + 1,
-				data: "fQ==",
-			}),
-		).toThrow("rpc chunk sequence mismatch");
+		const chunk = { type: "rpc_chunk", count: 2, byteLength: MAX_RPC_FRAME_BYTES + 1 };
+		decoder.push({ ...chunk, chunkId: "chunk-1", index: 0, data: "ew==" });
+		expect(() => decoder.push({ ...chunk, chunkId: "chunk-2", index: 1, data: "fQ==" })).toThrow(
+			"rpc chunk sequence mismatch",
+		);
 	});
 });

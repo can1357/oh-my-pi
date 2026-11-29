@@ -547,6 +547,34 @@ export declare class MacOSFrontApp {
 }
 export type MacosFrontApp = MacOSFrontApp
 
+/**
+ * Prices agent messages as the requests that carry them, one message per
+ * `count` call.
+ */
+export declare class MessageCounter {
+  constructor(options: MessageCounterOptions)
+  /**
+   * Tokens a request carrying `message` is charged for it.
+   *
+   * - `user`, `developer`, `custom`, `hookMessage`, `toolResult`: string
+   *   content, or each non-empty text block plus each image block.
+   * - `assistant`: text, tool-call names and JSON arguments, and thinking,
+   *   signatures, redacted payloads and server-tool blocks as `plan` says
+   *   they replay. Required for this role.
+   * - `branchSummary`, `compactionSummary`: the summary, plus a compaction's
+   *   text blocks and frames (or its legacy images, as frames).
+   * - `bashExecution`, `pythonExecution` (`!`/`$`): command or code, output
+   *   and a bash run's images; 0 when excluded from context (`!!`/`$$`). The
+   *   rendering's framing is not counted.
+   * - `fileMention` (`@file`): each file's path, content and image.
+   * - any other role, or content of the wrong shape: 0.
+   *
+   * Errors: a missing `plan` on an assistant message, or a throwing getter
+   * or hook.
+   */
+  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null): number
+}
+
 /** A transactional, process-owned native OAuth callback receiver. */
 export declare class NativeOAuthCallback {
   /** Create a receiver without touching the filesystem or OS registration. */
@@ -711,11 +739,12 @@ export declare class PtySession {
    *
    * `true` while echo is off (a password prompt such as `sudo`'s, or a
    * full-screen program like `less`) or, on Linux, while a foreground
-   * process is blocked reading the terminal (a `[y/N]` prompt). `false` when
-   * no session runs or, on Linux, no foreground process reads the terminal.
-   * `null` when an echoing line prompt cannot be told from a busy program:
-   * always on macOS and Windows, and on Linux when a foreground process
-   * cannot be inspected (one running setuid).
+   * process is blocked reading the terminal or polling it for input (a
+   * `[y/N]` prompt). `false` when no session runs or, on Linux, no
+   * foreground process reads the terminal. `null` when an echoing line
+   * prompt cannot be told from a busy program: always on macOS and Windows,
+   * and on Linux when a foreground process cannot be inspected (one running
+   * setuid, or memory a Yama ptrace scope hides).
    */
   awaitsInput(): boolean | null
   /**
@@ -3415,6 +3444,37 @@ export interface MermaidTheme {
   junction?: string
 }
 
+/** Construction options for `MessageCounter`. */
+export interface MessageCounterOptions {
+  /**
+   * Tokenizer family every string is counted in; `o200k_base` when
+   * omitted.
+   */
+  encoding?: Encoding
+  /** Price each string at `ceil(utf8Bytes / 4)` instead of tokenizing it. */
+  estimate?: boolean
+  /**
+   * Tokens for a value a message holds as an image (a content block typed
+   * `image`, a bash run's image, an `@file` image); 0 for one no request
+   * carries.
+   */
+  image: (image: unknown) => number
+  /** Tokens for one snapcompact frame, from its base64 data. */
+  frame: (data: string) => number
+  /**
+   * The visible text a `Demoted` thinking block is sent as; `undefined`
+   * when the request drops it.
+   */
+  demote: (thinking: string) => string | undefined
+  /** Whether a `SignatureGated` thinking block replays, by its signature. */
+  keepsThinking: (signature: string | undefined) => boolean
+  /**
+   * `JSON.stringify` text of a value the native writer leaves to JS (a
+   * `toJSON` method, a class instance, a bigint, a cycle).
+   */
+  json: (value: unknown) => string
+}
+
 /** N-API opt-in handle for the minimizer. */
 export interface MinimizerOptions {
   /** Master switch. Absent / false = disabled. */
@@ -4141,6 +4201,26 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  * through it.
  */
 export declare function repairHeredocContinuations(script: string): string | null
+
+/** How one assistant turn reaches the reader, decided by pi-ai's replay rules. */
+export interface ReplayPlan {
+  thinking: ThinkingReplay
+  /** Charge a natively replayed thinking block's signature. */
+  signatures: boolean
+  /** Charge `redactedThinking` payloads. */
+  redacted: boolean
+  /** Charge native server-tool blocks as their JSON. */
+  serverTools: boolean
+  /** Replayed reasoning tokens, added as they are. */
+  reasoningTokens: number
+  /** When the turn carries signed reasoning, its count is at least this. */
+  outputFloor?: number
+  /**
+   * The turn keeps the signatures of tool calls it abandoned (the latest
+   * turn on the Claude API); otherwise they do not make it signed.
+   */
+  keepsAbandonedSignatures: boolean
+}
 
 /**
  * Select one installed face covering every supplied printable character. The
@@ -4989,6 +5069,11 @@ export interface SvgCell {
 export interface TaggedProcess {
   pid: number
   ppid: number
+  /**
+   * Session id; equal to `pid` for a session leader, `-1` when the kernel
+   * does not say.
+   */
+  sid: number
   /** ms since the epoch */
   startedAt: number
   /** full command line, args joined by spaces */
@@ -5013,6 +5098,26 @@ export interface TextPredictorOptions {
   modelDir?: string
   /** Show threshold override; omit for the engine's tuned default. */
   showThreshold?: number
+}
+
+/** What a reader receives of one assistant turn's thinking blocks. */
+export declare enum ThinkingReplay {
+  /**
+   * Replayed natively: the text, its signature when the plan charges
+   * signatures, and a signature marks the turn's reasoning as signed.
+   */
+  Native = 0,
+  /** Only the text, carried by a reasoning item the encoder rebuilds. */
+  Text = 1,
+  /** Nothing. */
+  Dropped = 2,
+  /** The visible text the `demote` hook renders. */
+  Demoted = 3,
+  /**
+   * `Native` for blocks whose signature passes `keepsThinking`, `Dropped`
+   * for the rest.
+   */
+  SignatureGated = 4,
 }
 
 /** A tool call with its result and the reasoning before it. */

@@ -667,6 +667,19 @@ describe("RPC form dialog", () => {
 		expect(pendingRequests.size).toBe(0);
 	});
 
+	it("takes a card's boolean, leaves a skipped card out and refuses any other value", async () => {
+		const html = `<form><booldeck><card name="fix"><p>Fix it?</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`;
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const answered = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { fix: false } });
+		expect(await answered).toEqual({ data: { fix: false } });
+
+		const refused = requestRpcFormDialog(pendingRequests, output, FRAME_LIMIT, html);
+		respond(pendingRequests, requireRequest(output.mock.calls[1]?.[0]).id, { data: { fix: "yes" } });
+		await expect(refused).rejects.toThrow('Form card "fix" must carry true or false');
+	});
+
 	it("gives an omitted checkbox group an empty array", async () => {
 		const pendingRequests = new Map<string, PendingExtensionRequest>();
 		const output = vi.fn<(frame: object) => void>();

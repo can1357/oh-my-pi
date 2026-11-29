@@ -7,7 +7,5 @@ screenSuite("file-mention", corpusCase => {
 		files: MentionedFile[];
 		indent: number;
 	};
-	return {
-		node: single(<FileMentions files={inputs.files} indent={inputs.indent} />),
-	};
+	return { node: single(<FileMentions files={inputs.files} indent={inputs.indent} />) };
 });

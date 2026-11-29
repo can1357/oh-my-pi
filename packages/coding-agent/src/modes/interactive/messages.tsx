@@ -53,7 +53,7 @@ import {
 	CompactionSummaryBlock,
 	HandoffSummaryBlock,
 } from "../../ui/transcript/messages/summaries";
-import { UserMessage } from "../../ui/transcript/messages/user-message";
+import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
 
 export type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
 
@@ -82,7 +82,7 @@ export interface MessageFaceEnv {
 	/** The enabled magic keywords a sent prompt glows. */
 	readonly magicKeywords: Accessor<readonly GlowingKeyword[]>;
 	/** A prompt's transcript action (`copy-message`, `edit-turn`, `rewind-turn`, …). */
-	onUserAction(act: string, text: string, timestamp: number): void;
+	onUserAction(act: string, prompt: SentPrompt): void;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -296,7 +296,7 @@ function promptFace(
 					promptZones: env.promptZones,
 					promptZoneKey: message,
 					magicKeywords: env.magicKeywords,
-					onAction: act => env.onUserAction(act, text, message.timestamp),
+					onAction: act => env.onUserAction(act, { text, images, timestamp: message.timestamp }),
 				}}
 			/>
 		),

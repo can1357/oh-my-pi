@@ -3,7 +3,7 @@ import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-open
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl, Model, TextContent } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, Model, OptionsForApi, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { waitForDelayOrAbort } from "./helpers";
@@ -44,126 +44,72 @@ function baseContext(): Context {
 	};
 }
 
-function getRequestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | undefined {
-	if (init?.signal) {
-		return init.signal;
-	}
-	if (input instanceof Request) {
-		return input.signal;
-	}
-	return undefined;
+function getRequestSignal(input: string | URL | Request, init?: RequestInit) {
+	return init?.signal ?? (input instanceof Request ? input.signal : undefined);
 }
 
-function getRequestHeader(input: string | URL | Request, init: RequestInit | undefined, name: string): string | null {
-	if (init?.headers) {
-		return new Headers(init.headers).get(name);
-	}
-	if (input instanceof Request) {
-		return input.headers.get(name);
-	}
-	return null;
+function getRequestHeader(input: string | URL | Request, init: RequestInit | undefined, name: string) {
+	const headers = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+	return new Headers(headers).get(name);
 }
-function createHangingSseResponse(signal: AbortSignal | undefined, onCancel?: (reason: unknown) => void): Response {
-	let abortListener: (() => void) | undefined;
+
+const sseHeaders = { "content-type": "text/event-stream" };
+const frame = (event: unknown) => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`;
+const createSseResponse = (events: unknown[]) => new Response(events.map(frame).join(""), { headers: sseHeaders });
+
+function openSse(
+	signal?: AbortSignal,
+	options: { initial?: unknown[]; heartbeat?: unknown; onCancel?: () => void } = {},
+) {
+	let interval: Timer | undefined;
+	let onAbort: (() => void) | undefined;
+	function cleanup() {
+		if (interval) clearInterval(interval);
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+		onAbort = undefined;
+	}
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {
-			abortListener = () => {
-				if (abortListener) {
-					signal?.removeEventListener("abort", abortListener);
-				}
-				const reason = signal?.reason;
-				if (reason instanceof Error) {
-					controller.error(reason);
-					return;
-				}
-				controller.error(new Error("request aborted"));
+			const encoder = new TextEncoder();
+			for (const event of options.initial ?? []) controller.enqueue(encoder.encode(frame(event)));
+			if (options.heartbeat) {
+				const heartbeat = encoder.encode(frame(options.heartbeat));
+				interval = setInterval(() => controller.enqueue(heartbeat), 2);
+			}
+			onAbort = () => {
+				cleanup();
+				controller.error(signal?.reason ?? new Error("request aborted"));
 			};
-			if (signal?.aborted) {
-				queueMicrotask(() => abortListener?.());
-				return;
-			}
-			signal?.addEventListener("abort", abortListener, { once: true });
-		},
-		cancel(reason) {
-			onCancel?.(reason);
-			if (abortListener) {
-				signal?.removeEventListener("abort", abortListener);
-			}
-		},
-	});
-	return new Response(stream, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
-
-function createHangingFetch(): FetchImpl {
-	async function mockFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-		return createHangingSseResponse(getRequestSignal(input, init));
-	}
-
-	return mockFetch as typeof fetch;
-}
-
-function createSseResponse(events: unknown[]): Response {
-	const payload = `${events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}`).join("\n\n")}\n\n`;
-	return new Response(payload, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
-
-function createNoProgressOpenAIResponsesStream(signal: AbortSignal | undefined): Response {
-	const encoder = new TextEncoder();
-	let interval: NodeJS.Timeout | undefined;
-	let abortListener: (() => void) | undefined;
-	const encode = (event: unknown): Uint8Array => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(encode({ type: "response.created", response: { id: "resp_stalled" } }));
-			controller.enqueue(
-				encode({
-					type: "response.output_item.added",
-					item: {
-						type: "function_call",
-						id: "fc_stalled",
-						call_id: "call_stalled",
-						name: "todo",
-						arguments: "",
-						status: "in_progress",
-					},
-				}),
-			);
-			interval = setInterval(() => {
-				controller.enqueue(
-					encode({
-						type: "response.in_progress",
-						response: { id: "resp_stalled", status: "in_progress" },
-					}),
-				);
-			}, 2);
-			abortListener = () => {
-				if (interval) clearInterval(interval);
-				if (abortListener) signal?.removeEventListener("abort", abortListener);
-				const reason = signal?.reason;
-				controller.error(reason instanceof Error ? reason : new Error("request aborted"));
-			};
-			if (signal?.aborted) {
-				queueMicrotask(() => abortListener?.());
-			} else {
-				signal?.addEventListener("abort", abortListener, { once: true });
-			}
+			if (signal?.aborted) queueMicrotask(() => onAbort?.());
+			else signal?.addEventListener("abort", onAbort, { once: true });
 		},
 		cancel() {
-			if (interval) clearInterval(interval);
-			if (abortListener) signal?.removeEventListener("abort", abortListener);
+			cleanup();
+			options.onCancel?.();
 		},
 	});
-	return new Response(stream, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
+	return new Response(stream, { headers: sseHeaders });
 }
+
+const hanging: FetchImpl = async (input, init) => openSse(getRequestSignal(input, init));
+const noProgress: FetchImpl = async (input, init) =>
+	openSse(getRequestSignal(input, init), {
+		initial: [
+			{ type: "response.created", response: { id: "resp_stalled" } },
+			{
+				type: "response.output_item.added",
+				item: {
+					type: "function_call",
+					id: "fc_stalled",
+					call_id: "call_stalled",
+					name: "todo",
+					arguments: "",
+					status: "in_progress",
+				},
+			},
+		],
+		heartbeat: { type: "response.in_progress", response: { id: "resp_stalled", status: "in_progress" } },
+	});
 
 function createDelayedFetch(
 	delayMs: number,
@@ -179,39 +125,30 @@ function createDelayedFetch(
 	return mockFetch as typeof fetch;
 }
 
-function createOpenAIResponsesSuccessResponse(): Response {
-	return createSseResponse([
+function responsesSse(terminal: "completed" | "done" | "incomplete" | "eof" = "completed"): Response {
+	const id = "msg_delayed";
+	const text = "Hello delayed";
+	const status = terminal === "incomplete" ? "incomplete" : "completed";
+	const events: unknown[] = [
 		{ type: "response.created", response: { id: "resp_delayed" } },
 		{
 			type: "response.output_item.added",
-			item: { type: "message", id: "msg_delayed", role: "assistant", status: "in_progress", content: [] },
+			item: { type: "message", id, role: "assistant", status: "in_progress", content: [] },
 		},
 		{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-		{ type: "response.output_text.delta", delta: "Hello delayed" },
+		{ type: "response.output_text.delta", delta: text },
 		{
 			type: "response.output_item.done",
-			item: {
-				type: "message",
-				id: "msg_delayed",
-				role: "assistant",
-				status: "completed",
-				content: [{ type: "output_text", text: "Hello delayed" }],
-			},
+			item: { type: "message", id, role: "assistant", status, content: [{ type: "output_text", text }] },
 		},
-		{
-			type: "response.completed",
-			response: {
-				id: "resp_delayed",
-				status: "completed",
-				usage: {
-					input_tokens: 5,
-					output_tokens: 2,
-					total_tokens: 7,
-					input_tokens_details: { cached_tokens: 0 },
-				},
-			},
-		},
-	]);
+	];
+	if (terminal !== "eof") {
+		events.push({
+			type: `response.${terminal}`,
+			response: { id: "resp_delayed", status, incomplete_details: { reason: "max_output_tokens" } },
+		});
+	}
+	return createSseResponse(events);
 }
 
 function createOpenAICompletionsSuccessResponse(modelId: string): Response {
@@ -252,393 +189,144 @@ function createOllamaChatSuccessResponse(): Response {
 	);
 }
 
-async function expectFirstEventTimeout(
-	run: (
-		streamFirstEventTimeoutMs: number,
-		fetchMock: FetchImpl,
-	) => Promise<{ stopReason: string; errorMessage?: string }>,
-	expectedMessage: string,
-): Promise<void> {
-	const fetchMock = createHangingFetch();
-	const result = await run(20, fetchMock);
+const key = { apiKey: "test-key" };
+const responses = (options: OptionsForApi<"openai-responses">) =>
+	streamOpenAIResponses(openAIResponsesModel, baseContext(), { ...key, ...options }).result();
+const completions = (options: OptionsForApi<"openai-completions">) =>
+	streamOpenAICompletions(openAICompletionsModel, baseContext(), { ...key, ...options }).result();
+const azure = (options: OptionsForApi<"azure-openai-responses">) =>
+	streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
+		...key,
+		azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+		azureApiVersion: "v1",
+		...options,
+	}).result();
+const ollama = (options: SimpleStreamOptions) =>
+	streamSimple(ollamaChatModel, baseContext(), { ...key, ...options }).result();
+const completionsSse = () => createOpenAICompletionsSuccessResponse(openAICompletionsModel.id);
+const firstTimeout = (name: string) => `${name} stream timed out while waiting for the first event`;
+const idleTimeout = (name: string) => `${name} stream stalled while waiting for the next event`;
+const openAI = "OpenAI responses";
+const azureAI = "Azure OpenAI responses";
+const providers = [
+	[openAI, responses, responsesSse],
+	["OpenAI completions", completions, completionsSse],
+	[azureAI, azure, responsesSse],
+] as const;
 
-	expect(result.stopReason).toBe("error");
-	expect(result.errorMessage).toBe(expectedMessage);
-}
-
-async function expectRequestSetupTimeout(
-	run: (
-		streamFirstEventTimeoutMs: number,
-		fetchMock: FetchImpl,
-	) => Promise<{ stopReason: string; errorMessage?: string }>,
-	expectedMessage: string,
-	responseFactory: () => Response,
-): Promise<void> {
-	const timeoutHeaders: string[] = [];
-	const fetchMock = createDelayedFetch(30, responseFactory, (input, init) => {
-		timeoutHeaders.push(getRequestHeader(input, init, "X-Stainless-Timeout") ?? "");
-	});
-
-	const result = await run(20, fetchMock);
-
-	expect(result.stopReason).toBe("error");
-	expect(result.errorMessage).toBe(expectedMessage);
-	expect(timeoutHeaders).toContain("0");
-}
-
-async function expectCallerAbort(
-	run: (
-		signal: AbortSignal,
-		streamFirstEventTimeoutMs: number,
-		fetchMock: FetchImpl,
-	) => Promise<{ stopReason: string; errorMessage?: string }>,
-	unexpectedMessage: string,
-): Promise<void> {
-	const fetchMock = createHangingFetch();
-	const controller = new AbortController();
-	setTimeout(() => controller.abort(), 5);
-
-	const result = await run(controller.signal, 50, fetchMock);
-
-	expect(result.stopReason).toBe("aborted");
-	expect(result.errorMessage).not.toBe(unexpectedMessage);
-	expect((result.errorMessage ?? "").toLowerCase()).toContain("abort");
-}
-
-function getFirstTextContent(result: { content: unknown[] }): TextContent | undefined {
-	return result.content.find((content): content is TextContent => {
-		return typeof content === "object" && content !== null && "type" in content && content.type === "text";
-	});
-}
-
-async function expectDelayedRequestSetupSucceeds(
-	run: (
-		streamFirstEventTimeoutMs: number,
-		fetchMock: FetchImpl,
-	) => Promise<{ stopReason: string; content: unknown[] }>,
-	responseFactory: () => Response,
-): Promise<void> {
-	// The watchdog must cover request setup (connection + first byte). We simulate
-	// a realistic ~30ms setup latency, but keep the budget far larger so the
-	// scheduler jitter of a loaded CI box (where this stream races dozens of other
-	// parallel test processes) can never trip the watchdog on a request that is
-	// supposed to succeed. The complementary firing tests pin the budget < latency
-	// case with their own short timeouts, so the contrast is preserved.
-	const fetchMock = createDelayedFetch(30, responseFactory);
-	const result = await run(5_000, fetchMock);
-
+function expectDelayedText(result: { stopReason: string; content: unknown[] }) {
 	expect(result.stopReason).toBe("stop");
-	expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
+	expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "Hello delayed" }));
+}
+
+async function withTimeoutEnvironment(name: string, run: () => Promise<void>) {
+	const previous = Bun.env[name];
+	const generic = "PI_STREAM_FIRST_EVENT_TIMEOUT_MS";
+	const previousGeneric = Bun.env[generic];
+	Bun.env[name] = "1500";
+	Bun.env[generic] = "20";
+	try {
+		await run();
+	} finally {
+		if (previous === undefined) delete Bun.env[name];
+		else Bun.env[name] = previous;
+		if (previousGeneric === undefined) delete Bun.env[generic];
+		else Bun.env[generic] = previousGeneric;
+	}
 }
 
 describe("OpenAI-family first-event timeouts", () => {
-	it("surfaces the OpenAI responses first-event timeout message instead of a generic abort", async () => {
-		await expectFirstEventTimeout(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"OpenAI responses stream timed out while waiting for the first event",
-		);
-	});
-	it("times out OpenAI responses before the stream opens and forwards the budget to the SDK request", async () => {
-		await expectRequestSetupTimeout(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"OpenAI responses stream timed out while waiting for the first event",
-			createOpenAIResponsesSuccessResponse,
-		);
-	});
-
-	it("lets PI_OPENAI_STREAM_IDLE_TIMEOUT_MS widen OpenAI responses first-event request setup", async () => {
-		const previousOpenAIIdleTimeout = Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS;
-		const previousGenericFirstEventTimeout = Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-		const timeoutHeaders: string[] = [];
-		Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS = "1500";
-		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "20";
-		const fetchMock = createDelayedFetch(30, createOpenAIResponsesSuccessResponse, (input, init) => {
-			timeoutHeaders.push(getRequestHeader(input, init, "X-Stainless-Timeout") ?? "");
+	for (const [name, run, response] of providers) {
+		it(`${name} reports a timeout after silent SSE headers`, async () => {
+			const result = await run({ fetch: hanging, streamFirstEventTimeoutMs: 20 });
+			expect(result).toMatchObject({ stopReason: "error", errorMessage: firstTimeout(name) });
 		});
 
-		try {
-			const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-				apiKey: "test-key",
-				fetch: fetchMock,
-			}).result();
-
-			expect(result.stopReason).toBe("stop");
-			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
-			expect(timeoutHeaders).toContain("1");
-		} finally {
-			if (previousOpenAIIdleTimeout === undefined) {
-				delete Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS;
-			} else {
-				Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS = previousOpenAIIdleTimeout;
-			}
-			if (previousGenericFirstEventTimeout === undefined) {
-				delete Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-			} else {
-				Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousGenericFirstEventTimeout;
-			}
-		}
-	});
-
-	it("lets PI_OPENAI_STREAM_IDLE_TIMEOUT_MS widen native Ollama first-event request setup", async () => {
-		const previousOpenAIIdleTimeout = Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS;
-		const previousGenericFirstEventTimeout = Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-		Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS = "1500";
-		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "20";
-		const fetchMock = createDelayedFetch(30, createOllamaChatSuccessResponse);
-
-		try {
-			const result = await streamSimple(ollamaChatModel, baseContext(), {
-				apiKey: "test-key",
-				fetch: fetchMock,
-			}).result();
-
-			expect(result.stopReason).toBe("stop");
-			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
-		} finally {
-			if (previousOpenAIIdleTimeout === undefined) {
-				delete Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS;
-			} else {
-				Bun.env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS = previousOpenAIIdleTimeout;
-			}
-			if (previousGenericFirstEventTimeout === undefined) {
-				delete Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-			} else {
-				Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousGenericFirstEventTimeout;
-			}
-		}
-	});
-
-	it("honors PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS even when caller pins streamIdleTimeoutMs", async () => {
-		const previousOpenAIFirstEventTimeout = Bun.env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-		const previousGenericFirstEventTimeout = Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-		const timeoutHeaders: string[] = [];
-		Bun.env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = "1500";
-		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "20";
-		const fetchMock = createDelayedFetch(30, createOpenAIResponsesSuccessResponse, (input, init) => {
-			timeoutHeaders.push(getRequestHeader(input, init, "X-Stainless-Timeout") ?? "");
+		it(`${name} bounds request setup and forwards the budget to the SDK`, async () => {
+			const headers: Array<string | null> = [];
+			const fetch = createDelayedFetch(30, response, (input, init) => {
+				headers.push(getRequestHeader(input, init, "X-Stainless-Timeout"));
+			});
+			const result = await run({ fetch, streamFirstEventTimeoutMs: 20 });
+			expect(result).toMatchObject({ stopReason: "error", errorMessage: firstTimeout(name) });
+			expect(headers).toContain("0");
 		});
 
-		try {
-			const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-				apiKey: "test-key",
-				streamIdleTimeoutMs: 5_000,
-				fetch: fetchMock,
-			}).result();
+		it(`${name} keeps caller cancellation distinct from the timeout`, async () => {
+			const controller = new AbortController();
+			setTimeout(() => controller.abort(), 5);
+			const result = await run({
+				fetch: hanging,
+				streamFirstEventTimeoutMs: 50,
+				signal: controller.signal,
+			});
+			expect(result).toMatchObject({ stopReason: "aborted", errorMessage: expect.stringMatching(/abort/i) });
+		});
 
-			expect(result.stopReason).toBe("stop");
-			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
-			expect(timeoutHeaders).toContain("1");
-		} finally {
-			if (previousOpenAIFirstEventTimeout === undefined) {
-				delete Bun.env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-			} else {
-				Bun.env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousOpenAIFirstEventTimeout;
-			}
-			if (previousGenericFirstEventTimeout === undefined) {
-				delete Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
-			} else {
-				Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousGenericFirstEventTimeout;
-			}
-		}
+		it(`${name} accepts delayed setup within the request budget`, async () => {
+			const fetch = createDelayedFetch(30, response);
+			expectDelayedText(await run({ fetch, streamFirstEventTimeoutMs: 5_000 }));
+		});
+	}
+
+	it.each([
+		["PI_OPENAI_STREAM_IDLE_TIMEOUT_MS", undefined],
+		["PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS", 5_000],
+	] as const)("allows %s to override the generic request setup timeout", async (name, streamIdleTimeoutMs) => {
+		await withTimeoutEnvironment(name, async () => {
+			const headers: Array<string | null> = [];
+			const fetch = createDelayedFetch(30, responsesSse, (input, init) => {
+				headers.push(getRequestHeader(input, init, "X-Stainless-Timeout"));
+			});
+			expectDelayedText(await responses({ fetch, streamIdleTimeoutMs }));
+			expect(headers).toContain("1");
+		});
 	});
 
-	it("times out OpenAI responses streams that only emit no-progress status events", async () => {
-		const fetchMock: FetchImpl = (input: string | URL | Request, init?: RequestInit) =>
-			Promise.resolve(createNoProgressOpenAIResponsesStream(getRequestSignal(input, init)));
+	it("lets PI_OPENAI_STREAM_IDLE_TIMEOUT_MS widen native Ollama request setup", async () => {
+		await withTimeoutEnvironment("PI_OPENAI_STREAM_IDLE_TIMEOUT_MS", async () => {
+			expectDelayedText(await ollama({ fetch: createDelayedFetch(30, createOllamaChatSuccessResponse) }));
+		});
+	});
 
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
+	it.each([
+		[openAI, responses],
+		[azureAI, azure],
+	] as const)("ignores no-progress events on %s", async (name, run) => {
+		const result = await run({
 			streamFirstEventTimeoutMs: 1_000,
 			streamIdleTimeoutMs: 20,
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI responses stream stalled while waiting for the next event");
-		expect(JSON.parse(JSON.stringify(result.content))).toEqual([
-			{
-				type: "toolCall",
-				id: "call_stalled|fc_stalled",
-				name: "todo",
-				arguments: {},
-			},
-		]);
-	});
-
-	it("forwards streamSimple per-call first-event timeout to OpenAI responses", async () => {
-		const fetchMock = createHangingFetch();
-		const result = await streamSimple(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			streamFirstEventTimeoutMs: 20,
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI responses stream timed out while waiting for the first event");
-	});
-
-	it("surfaces the OpenAI completions first-event timeout message", async () => {
-		await expectFirstEventTimeout(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-					apiKey: "test-key",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"OpenAI completions stream timed out while waiting for the first event",
-		);
-	});
-	it("times out OpenAI completions before the stream opens and forwards the budget to the SDK request", async () => {
-		await expectRequestSetupTimeout(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-					apiKey: "test-key",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"OpenAI completions stream timed out while waiting for the first event",
-			() => createOpenAICompletionsSuccessResponse(openAICompletionsModel.id),
-		);
-	});
-
-	it("cancels the OpenAI completions response body when the first-event watchdog fires", async () => {
-		let cancelled = false;
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(
-				createHangingSseResponse(undefined, () => {
-					cancelled = true;
-				}),
-			);
-		const result = await streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-			apiKey: "test-key",
-			streamFirstEventTimeoutMs: 20,
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI completions stream timed out while waiting for the first event");
-		expect(cancelled).toBe(true);
-	});
-	it("surfaces the Azure OpenAI responses first-event timeout message", async () => {
-		await expectFirstEventTimeout(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"Azure OpenAI responses stream timed out while waiting for the first event",
-		);
-	});
-	it("times out Azure OpenAI responses before the stream opens and forwards the budget to the SDK request", async () => {
-		await expectRequestSetupTimeout(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"Azure OpenAI responses stream timed out while waiting for the first event",
-			createOpenAIResponsesSuccessResponse,
-		);
-	});
-
-	it("times out Azure responses streams that only emit no-progress status events", async () => {
-		const fetchMock: FetchImpl = (input: string | URL | Request, init?: RequestInit) =>
-			Promise.resolve(createNoProgressOpenAIResponsesStream(getRequestSignal(input, init)));
-
-		// The stall is retryable, so the retry stalls too; skip the real backoff between attempts.
-		const result = await streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-			azureApiVersion: "v1",
-			streamFirstEventTimeoutMs: 1_000,
-			streamIdleTimeoutMs: 20,
-			fetch: fetchMock,
+			fetch: noProgress,
 			providerRetryWait: async () => {},
+		});
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: idleTimeout(name) });
+		if (name === openAI) {
+			expect(JSON.parse(JSON.stringify(result.content))).toEqual([
+				{ type: "toolCall", id: "call_stalled|fc_stalled", name: "todo", arguments: {} },
+			]);
+		}
+	});
+
+	it("forwards the per-call first-event timeout through streamSimple", async () => {
+		const result = await streamSimple(openAIResponsesModel, baseContext(), {
+			...key,
+			streamFirstEventTimeoutMs: 20,
+			fetch: hanging,
 		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("Azure OpenAI responses stream stalled while waiting for the next event");
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: firstTimeout(openAI) });
 	});
 
-	it("keeps caller aborts as aborted for OpenAI responses", async () => {
-		await expectCallerAbort(
-			(signal, streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					signal,
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"OpenAI responses stream timed out while waiting for the first event",
-		);
-	});
-
-	it("keeps caller aborts as aborted for OpenAI completions", async () => {
-		await expectCallerAbort(
-			(signal, streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-					apiKey: "test-key",
-					signal,
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"OpenAI completions stream timed out while waiting for the first event",
-		);
-	});
-
-	it("keeps caller aborts as aborted for Azure OpenAI responses", async () => {
-		await expectCallerAbort(
-			(signal, streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					signal,
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			"Azure OpenAI responses stream timed out while waiting for the first event",
-		);
-	});
-
-	it("does not arm the first-event watchdog before OpenAI responses stream setup finishes", async () => {
-		await expectDelayedRequestSetupSucceeds(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			createOpenAIResponsesSuccessResponse,
-		);
-	});
-
-	it("does not arm the first-event watchdog before OpenAI completions stream setup finishes", async () => {
-		await expectDelayedRequestSetupSucceeds(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-					apiKey: "test-key",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			() => createOpenAICompletionsSuccessResponse(openAICompletionsModel.id),
-		);
+	it("cancels the completions body when its first-event watchdog fires", async () => {
+		let cancelled = false;
+		const fetch: FetchImpl = async () =>
+			openSse(undefined, {
+				onCancel: () => {
+					cancelled = true;
+				},
+			});
+		const result = await completions({ fetch, streamFirstEventTimeoutMs: 20 });
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: firstTimeout("OpenAI completions") });
+		expect(cancelled).toBe(true);
 	});
 
 	it("disarms the completions first-event watchdog before onResponse runs", async () => {
@@ -668,242 +356,53 @@ describe("OpenAI-family first-event timeouts", () => {
 			expect(vi.getTimerCount()).toBe(0);
 			releaseHook();
 			const result = await resultPromise;
-			expect(result.stopReason).toBe("stop");
-			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
+			expectDelayedText(result);
 		} finally {
 			releaseHook?.();
 			vi.useRealTimers();
 		}
 	});
 
-	it("does not arm the first-event watchdog before Azure OpenAI responses setup finishes", async () => {
-		await expectDelayedRequestSetupSucceeds(
-			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
-			createOpenAIResponsesSuccessResponse,
-		);
+	it.each([
+		[openAI, responses],
+		[azureAI, azure],
+	] as const)("rejects premature SSE closure on %s", async (name, run) => {
+		const result = await run({ fetch: async () => responsesSse("eof") });
+		expect(result).toMatchObject({
+			stopReason: "error",
+			errorMessage: `${name} stream closed before a terminal response event was received`,
+			content: [{ type: "text", text: "Hello delayed", textSignature: '{"v":1,"id":"msg_delayed"}' }],
+		});
 	});
 
-	it("errors when OpenAI responses stream closes without a terminal response event", async () => {
-		const incompleteResponse = createSseResponse([
-			{ type: "response.created", response: { id: "resp_incomplete" } },
-			{
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_incomplete", role: "assistant", status: "in_progress", content: [] },
-			},
-			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-			{ type: "response.output_text.delta", delta: "Hello" },
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_incomplete",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			},
-			// Intentionally no response.completed/incomplete — simulates premature provider disconnect.
-		]);
-		const fetchMock: FetchImpl = () => Promise.resolve(incompleteResponse);
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI responses stream closed before a terminal response event was received");
-		expect(result.content as unknown[]).toEqual([
-			{ type: "text", text: "Hello", textSignature: '{"v":1,"id":"msg_incomplete"}' },
-		]);
-	});
-
-	it("accepts response.done with a completed response as an OpenAI responses terminal event", async () => {
-		const completedResponse = createSseResponse([
-			{ type: "response.created", response: { id: "resp_done" } },
-			{
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_done", role: "assistant", status: "in_progress", content: [] },
-			},
-			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-			{ type: "response.output_text.delta", delta: "Hello done" },
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_done",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello done" }],
-				},
-			},
-			{
-				type: "response.done",
-				response: {
-					id: "resp_done",
-					status: "completed",
-					usage: {
-						input_tokens: 3,
-						output_tokens: 2,
-						total_tokens: 5,
-					},
-				},
-			},
-		]);
-		const fetch: FetchImpl = () => Promise.resolve(completedResponse);
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch,
-		}).result();
-
+	it.each([
+		["done", "stop"],
+		["incomplete", "length"],
+	] as const)("accepts response.%s as terminal", async (event, stopReason) => {
+		const result = await responses({ fetch: async () => responsesSse(event) });
+		expect(result).toMatchObject({
+			stopReason,
+			content: [{ type: "text", text: "Hello delayed", textSignature: '{"v":1,"id":"msg_delayed"}' }],
+		});
 		expect(result.errorMessage).toBeUndefined();
-		expect(result.stopReason).toBe("stop");
-		expect(result.content as unknown[]).toContainEqual({
-			type: "text",
-			text: "Hello done",
-			textSignature: '{"v":1,"id":"msg_done"}',
-		});
 	});
 
-	it("errors when Azure OpenAI responses stream closes without a terminal response event", async () => {
-		const incompleteResponse = createSseResponse([
-			{ type: "response.created", response: { id: "resp_incomplete_azure" } },
-			{
-				type: "response.output_item.added",
-				item: {
-					type: "message",
-					id: "msg_incomplete_azure",
-					role: "assistant",
-					status: "in_progress",
-					content: [],
-				},
-			},
-			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-			{ type: "response.output_text.delta", delta: "Hello azure" },
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_incomplete_azure",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello azure" }],
-				},
-			},
-			// Intentionally no response.completed/incomplete — simulates premature provider disconnect.
-		]);
-		const fetchMock: FetchImpl = () => Promise.resolve(incompleteResponse);
-		const result = await streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-			azureApiVersion: "v1",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe(
-			"Azure OpenAI responses stream closed before a terminal response event was received",
-		);
-		expect(result.content as unknown[]).toEqual([
-			{ type: "text", text: "Hello azure", textSignature: '{"v":1,"id":"msg_incomplete_azure"}' },
-		]);
-	});
-
-	it("handles response.incomplete as a valid terminal event (not premature closure)", async () => {
-		const incompleteResponse = createSseResponse([
-			{ type: "response.created", response: { id: "resp_length_limited" } },
-			{
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_length_limited", role: "assistant", status: "in_progress", content: [] },
-			},
-			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-			{ type: "response.output_text.delta", delta: "Truncated output" },
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_length_limited",
-					role: "assistant",
-					status: "incomplete",
-					content: [{ type: "output_text", text: "Truncated output" }],
-				},
-			},
-			{
-				type: "response.incomplete",
-				response: {
-					id: "resp_length_limited",
-					status: "incomplete",
-					incomplete_details: { reason: "max_output_tokens" },
-				},
-			},
-		]);
-		const fetchMock: FetchImpl = () => Promise.resolve(incompleteResponse);
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("length");
-		expect(result.errorMessage).toBeFalsy();
-		expect(result.content as unknown[]).toEqual([
-			{ type: "text", text: "Truncated output", textSignature: '{"v":1,"id":"msg_length_limited"}' },
-		]);
-	});
-
-	it("honors streamIdleTimeoutMs from model.compat for OpenAI responses streams", async () => {
-		const customResponsesModel: Model<"openai-responses"> = buildModel({
-			id: "fugu-test",
-			name: "Fugu Test",
-			api: "openai-responses",
-			provider: "sakana",
-			baseUrl: "https://api.sakana.ai/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 16384,
-			compat: { streamIdleTimeoutMs: 20 },
-		});
-
-		const fetchMock = () => Promise.resolve(createNoProgressOpenAIResponsesStream(undefined));
-		const result = await streamOpenAIResponses(customResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock as any,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI responses stream stalled while waiting for the next event");
-	});
-
-	it("honors streamFirstEventTimeoutMs from model.compat for OpenAI responses streams", async () => {
-		const customResponsesModel: Model<"openai-responses"> = buildModel({
-			id: "slow-first-event",
-			name: "Slow First Event",
-			api: "openai-responses",
+	it.each([
+		[{ streamIdleTimeoutMs: 20 }, noProgress, idleTimeout(openAI)],
+		[
+			{ streamFirstEventTimeoutMs: 20, streamIdleTimeoutMs: 5 },
+			createDelayedFetch(30, responsesSse),
+			firstTimeout(openAI),
+		],
+	] as const)("honors model compatibility budgets %j", async (compat, fetch, errorMessage) => {
+		const model = buildModel({
+			...openAIResponsesModel,
 			provider: "custom",
 			baseUrl: "https://example.com/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 16384,
-			compat: { streamFirstEventTimeoutMs: 20, streamIdleTimeoutMs: 5 },
+			compat,
 		});
-		const fetchMock = createDelayedFetch(30, createOpenAIResponsesSuccessResponse);
-
-		const result = await streamOpenAIResponses(customResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI responses stream timed out while waiting for the first event");
+		const result = await streamOpenAIResponses(model, baseContext(), { ...key, fetch }).result();
+		expect(result).toMatchObject({ stopReason: "error", errorMessage });
 	});
 
 	it("keeps a local first-event disable after SSE headers arrive", async () => {
@@ -921,7 +420,7 @@ describe("OpenAI-family first-event timeouts", () => {
 			maxTokens: 16384,
 			compat: { streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 20 },
 		});
-		const responseBody = new Uint8Array(await createOpenAIResponsesSuccessResponse().arrayBuffer());
+		const responseBody = new Uint8Array(await responsesSse().arrayBuffer());
 		const bodyRead = Promise.withResolvers<void>();
 		const releaseBody = Promise.withResolvers<void>();
 		const fetchMock: FetchImpl = () => {
@@ -939,7 +438,7 @@ describe("OpenAI-family first-event timeouts", () => {
 			return Promise.resolve(
 				new Response(body, {
 					status: 200,
-					headers: { "content-type": "text/event-stream" },
+					headers: sseHeaders,
 				}),
 			);
 		};
@@ -955,8 +454,7 @@ describe("OpenAI-family first-event timeouts", () => {
 			expect(vi.getTimerCount()).toBe(0);
 			releaseBody.resolve();
 			const result = await resultPromise;
-			expect(result.stopReason).toBe("stop");
-			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
+			expectDelayedText(result);
 		} finally {
 			releaseBody.resolve();
 			vi.useRealTimers();

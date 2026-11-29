@@ -73,95 +73,54 @@ function startRun(corpusCase: CorpusCase): ExecRun {
 	return new ExecRun({ kind: "bash", source: command, excluded, now: () => CORPUS_NOW });
 }
 
-async function step(run: ExecRun, label: string, inputs: ExecInputs): Promise<void> {
-	switch (label) {
-		case "initial":
-			return;
-		case "first chunk":
-			run.appendOutput("hello\nwor");
-			return;
-		case "second chunk long":
-			run.appendOutput(`ld\n${LONG}`);
-			return;
-		case "expanded":
-			run.setExpanded(true);
-			return;
-		case "collapsed":
-			run.setExpanded(false);
-			return;
-		case "native fold":
-			run.toggle(true);
-			return;
-		case "native unfold":
-			run.toggle(false);
-			return;
-		case "pty chunk":
-			await run.appendPtyChunk(PTY_CHUNK);
-			return;
-		case "complete":
-			run.setComplete(...completion(inputs.completion));
-			return;
-		default:
-			throw new Error(`exec runs: unknown step ${JSON.stringify(label)}`);
-	}
-}
+const STEPS: Record<string, (run: ExecRun, inputs: ExecInputs) => unknown> = {
+	initial: () => {},
+	"first chunk": run => run.appendOutput("hello\nwor"),
+	"second chunk long": run => run.appendOutput(`ld\n${LONG}`),
+	expanded: run => run.setExpanded(true),
+	collapsed: run => run.setExpanded(false),
+	"native fold": run => run.toggle(true),
+	"native unfold": run => run.toggle(false),
+	"pty chunk": run => run.appendPtyChunk(PTY_CHUNK),
+	complete: (run, inputs) => run.setComplete(...completion(inputs.completion)),
+};
 
-export interface ExecStageResult {
-	readonly label: string;
-	readonly native: string | null;
-	readonly rows: Readonly<Record<string, string | null>>;
-}
-
-/** Drive a case and compare every stage. */
-export async function checkExecCase(corpusCase: CorpusCase): Promise<ExecStageResult[]> {
+/** Drive a case through its stages; every native or row mismatch, labelled. */
+async function caseFailures(corpusCase: CorpusCase): Promise<string[]> {
 	const env = corpusEnvironment(corpusCase.theme);
 	setCurrentTheme(loadThemeSync(corpusCase.theme));
 	const run = startRun(corpusCase);
 	const tree = createRoot(() => ExecRunBlock({ run }));
 	if (!isUiNode(tree)) throw new Error("exec runs: block must be one node");
-	const out: ExecStageResult[] = [];
-	for (let index = 0; index < corpusCase.stages.length; index++) {
-		const stage = corpusCase.stages[index]!;
-		await step(run, stage.label, corpusCase.inputs as ExecInputs);
+	const failures: string[] = [];
+	for (const [index, stage] of corpusCase.stages.entries()) {
+		const step = STEPS[stage.label];
+		if (!step) throw new Error(`exec runs: unknown step ${JSON.stringify(stage.label)}`);
+		await step(run, corpusCase.inputs as ExecInputs);
 		const native = firstDiff(stageNative(corpusCase, index), describeTree(tree, env));
-		const rows: Record<string, string | null> = {};
-		for (const width of corpusCase.widths)
-			rows[String(width)] = firstCellDiff(stage.rows[String(width)] ?? [], paintNode(env, tree, width).rows);
-		out.push({ label: stage.label, native, rows });
+		if (native) failures.push(`${stage.label} native: ${native}`);
+		for (const width of corpusCase.widths) {
+			const diff = firstCellDiff(stage.rows[String(width)] ?? [], paintNode(env, tree, width).rows);
+			if (diff) failures.push(`${stage.label} rows@${width}: ${diff}`);
+		}
 	}
-	return out;
-}
-
-/** Case files of a screen. */
-export function execCaseFiles(screen: string): string[] {
-	const dir = path.join(CORPUS_DIR, screen);
-	return fs.existsSync(dir)
-		? fs
-				.readdirSync(dir)
-				.filter(file => file.endsWith(".json"))
-				.sort()
-		: [];
-}
-
-export function loadExecCase(screen: string, file: string): CorpusCase {
-	return JSON.parse(fs.readFileSync(path.join(CORPUS_DIR, screen, file), "utf8")) as CorpusCase;
+	return failures;
 }
 
 if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 	for (const screen of ["transcript/bash-exec", "transcript/eval-exec"]) {
-		const files = execCaseFiles(screen);
+		const dir = path.join(CORPUS_DIR, screen);
+		const files = fs.existsSync(dir)
+			? fs
+					.readdirSync(dir)
+					.filter(file => file.endsWith(".json"))
+					.sort()
+			: [];
 		describe.skipIf(files.length === 0)(`${screen} corpus`, () => {
 			for (const file of files) {
 				test(file, async () => {
-					const failures: string[] = [];
-					for (const result of await checkExecCase(loadExecCase(screen, file))) {
-						if (result.native) failures.push(`${result.label} native: ${result.native}`);
-						for (const width in result.rows) {
-							const diff = result.rows[width];
-							if (diff) failures.push(`${result.label} rows@${width}: ${diff}`);
-						}
-					}
-					expect(failures).toEqual([]);
+					const corpusCase = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as CorpusCase;
+					expect(await caseFailures(corpusCase)).toEqual([]);
 				});
 			}
 		});

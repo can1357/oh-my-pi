@@ -55,21 +55,20 @@ describe("select card in terminal rows", () => {
 
 	it("moves with the list keys, wrapping at the ends and paging by the visible rows", () => {
 		const { term, pointed } = mount();
-		term.press("down");
-		expect(pointed()).toBe("Tool 2");
-		term.press("up");
-		term.press("up");
-		expect(pointed()).toBe("Tool 9");
-		term.press("down");
-		expect(pointed()).toBe("Tool 1");
-		term.press("pageDown");
-		expect(pointed()).toBe("Tool 8");
-		term.press("pageDown");
-		expect(pointed()).toBe("Tool 9");
-		term.press("home");
-		expect(pointed()).toBe("Tool 1");
-		term.press("end");
-		expect(pointed()).toBe("Tool 9");
+		const steps = [
+			["down", "Tool 2"],
+			["up", "Tool 1"],
+			["up", "Tool 9"],
+			["down", "Tool 1"],
+			["pageDown", "Tool 8"],
+			["pageDown", "Tool 9"],
+			["home", "Tool 1"],
+			["end", "Tool 9"],
+		] as const;
+		for (const [key, expected] of steps) {
+			term.press(key);
+			expect(pointed()).toBe(expected);
+		}
 		term.dispose();
 	});
 

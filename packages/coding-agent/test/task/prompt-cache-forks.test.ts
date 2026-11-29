@@ -1,14 +1,8 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type { Context, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -16,12 +10,16 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TerminalLaunchRequest } from "@oh-my-pi/pi-coding-agent/subprocess/terminal-launch";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
-const muse = getBundledModel("muse-code", "muse-spark-1.3-contributor");
-const luna = getBundledModel("openai-codex", "gpt-6-luna");
+import {
+	interactiveContext,
+	luna,
+	mockResponsesWire,
+	muse,
+	openMockSession,
+	runTanJob,
+} from "../helpers/Ucodingagen10";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -41,37 +39,9 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		state: Map<string, ProviderSessionState> | undefined;
 		context: Context;
 	}> = [];
-	const mock = createMockModel({ handler: { content: [{ type: "text", text: "Review complete." }] } });
-	const realStreamFactory = settingsStream.createSettingsAwareStreamFn;
-	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
-	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
-		realStreamFactory(
-			settings,
-			async (model, context, options) => {
-				const cacheOptions = {
-					sessionId: options?.sessionId,
-					promptCacheKey: options?.promptCacheKey,
-					providerSessionState: options?.providerSessionState,
-				};
-				const body =
-					model.api === "openai-codex-responses"
-						? await buildTransformedCodexRequestBody(
-								model as Model<"openai-codex-responses">,
-								context,
-								cacheOptions,
-							)
-						: buildParams(model as Model<"openai-responses">, context, cacheOptions, undefined).params;
-				requests.push({
-					key: body.prompt_cache_key,
-					sessionId: options?.sessionId,
-					state: options?.providerSessionState,
-					context,
-				});
-				return mock.stream(model, context, options);
-			},
-			slow,
-		),
-	);
+	mockResponsesWire("Review complete.", ({ key, options, context }) => {
+		requests.push({ key, sessionId: options?.sessionId, state: options?.providerSessionState, context });
+	});
 	const settings = Settings.isolated({
 		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
@@ -79,24 +49,12 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		"task.enableLsp": false,
 		...settingOverrides,
 	});
-	const common: sdk.CreateAgentSessionOptions = {
-		cwd: dir.path(),
-		agentDir: dir.path(),
-		authStorage: auth,
-		model: muse,
-		settings,
-		systemPrompt: ["Review the supplied code."],
-		toolNames: [],
-		disableExtensionDiscovery: true,
-		skills: [],
-		contextFiles: [],
-		promptTemplates: [],
-		rules: [],
-		enableMCP: false,
-		enableLsp: false,
-	};
 	async function create(options: sdk.CreateAgentSessionOptions = {}) {
-		const { session } = await sdk.createAgentSession({ ...common, ...options });
+		const session = await openMockSession(dir, auth, {
+			settings,
+			systemPrompt: ["Review the supplied code."],
+			...options,
+		});
 		sessions.push(session);
 		return session;
 	}
@@ -105,27 +63,12 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		await session.prompt("Continue the code review.");
 		expect(requests.at(-1)?.key).toBe(key ?? session.agent.sessionId);
 	}
-	function context(session: AgentSession): InteractiveModeContext {
-		return {
-			session,
-			sessionManager: session.sessionManager,
-			settings,
-			showError: (message: string) => {
-				throw new Error(message);
-			},
-			showWarning: () => {},
-			showStatus: () => {},
-			showHookConfirm: async () => true,
-			rebuildChatFromMessages: () => {},
-		} as unknown as InteractiveModeContext;
-	}
 	return {
 		dir,
 		sessions,
 		requests,
 		create,
 		request,
-		context,
 		async [Symbol.asyncDispose]() {
 			await Promise.all(sessions.map(session => session.dispose()));
 			auth.close();
@@ -158,7 +101,7 @@ it.each([false, true])(
 		await h.request(parent, muse, explicit ? "explicit-cache" : "parent:task");
 		const before = h.requests.at(-1)!;
 		const launches: TerminalLaunchRequest[] = [];
-		const controller = new CommandController(h.context(parent), {
+		const controller = new CommandController(interactiveContext(parent), {
 			environment: () => ({ TMUX: "server,1,0", TMUX_PANE: "%1" }),
 			resolveCliEntryCmd: () => ["omp-entry"],
 			getActiveProfile: () => undefined,
@@ -220,22 +163,7 @@ it.each([false, true])("keeps tan's copied candidate model-gated (explicit=%s)",
 		await h.request(created.session, muse, explicit ? "explicit-cache" : "parent:task");
 		return created;
 	});
-	const manager = parent.asyncJobManager;
-	if (!manager) throw new Error("Missing async job manager");
-	let runJob: (() => Promise<unknown>) | undefined;
-	vi.spyOn(manager, "register").mockImplementation((_type, _label, run) => {
-		runJob = () =>
-			run({
-				jobId: "tan-test",
-				signal: new AbortController().signal,
-				reportProgress: async () => {},
-				markRunning: () => {},
-			});
-		return "tan-test";
-	});
-	await new TanCommandController(h.context(parent)).start("Review another file");
-	if (!runJob) throw new Error("Tan did not register its job");
-	await runJob();
+	await runTanJob(parent, "Review another file");
 	expect(h.requests).toHaveLength(5);
 });
 
@@ -254,22 +182,7 @@ it("sends a tan's first request with the interactive parent's system prompt and 
 	});
 	await h.request(parent, muse, undefined);
 	const parentRequest = h.requests.at(-1)!;
-	const manager = parent.asyncJobManager;
-	if (!manager) throw new Error("Missing async job manager");
-	let runJob: (() => Promise<unknown>) | undefined;
-	vi.spyOn(manager, "register").mockImplementation((_type, _label, run) => {
-		runJob = () =>
-			run({
-				jobId: "tan-test",
-				signal: new AbortController().signal,
-				reportProgress: async () => {},
-				markRunning: () => {},
-			});
-		return "tan-test";
-	});
-	await new TanCommandController(h.context(parent)).start("Review another file");
-	if (!runJob) throw new Error("Tan did not register its job");
-	await runJob();
+	await runTanJob(parent, "Review another file");
 	const tanRequest = h.requests.at(-1)!;
 	expect(tanRequest).not.toBe(parentRequest);
 	// Any byte of drift ahead of the transcript misses the provider's prompt cache and,

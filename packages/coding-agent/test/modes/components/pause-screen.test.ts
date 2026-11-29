@@ -48,6 +48,31 @@ function startPause(session: object = idleSession()): PauseRun {
 	};
 }
 
+/** Register a running subagent whose session is `session` (null: pre-live). */
+function registerSubagent(id: string, session: object | null): void {
+	AgentRegistry.global().register({
+		id: `Main/${id}`,
+		displayName: id,
+		kind: "sub",
+		status: "running",
+		session: session as AgentSession | null,
+	});
+}
+
+/** Run `/pause` over `session`, hand `run` the screen, then resume (Enter) and tear down. */
+async function withPause(session: object, run: (pause: PauseRun) => void): Promise<void> {
+	const pause = startPause(session);
+	try {
+		run(pause);
+	} finally {
+		pause.term.press("enter");
+		await pause.done;
+		pause.term.dispose();
+	}
+}
+
+const noAdvisors = () => ({ configured: false, advisors: [] });
+
 function idleSession(): object {
 	return {
 		isStreaming: false,
@@ -74,107 +99,71 @@ describe("pause screen", () => {
 		const rootAgent = { isPaused: false };
 		const subagentAgent = { isPaused: false };
 		const advisorStatus = { name: "Review", status: "running", yielded: false, backlog: 1, isPaused: false };
-		const noAdvisors = () => ({ configured: false, advisors: [] });
-		AgentRegistry.global().register({
-			id: "Main/worker",
-			displayName: "worker",
-			kind: "sub",
-			status: "running",
-			session: {
-				isStreaming: true,
-				runStartedAt: 1,
-				agent: subagentAgent,
-				getAdvisorStatusOverview: noAdvisors,
-			} as unknown as AgentSession,
+		registerSubagent("worker", {
+			isStreaming: true,
+			runStartedAt: 1,
+			agent: subagentAgent,
+			getAdvisorStatusOverview: noAdvisors,
 		});
-		AgentRegistry.global().register({
-			id: "Main/stale-worker",
-			displayName: "stale worker",
-			kind: "sub",
-			status: "running",
-			session: {
-				isStreaming: false,
-				agent: { isPaused: false },
-				getAdvisorStatusOverview: noAdvisors,
-			} as unknown as AgentSession,
+		registerSubagent("stale-worker", {
+			isStreaming: false,
+			agent: { isPaused: false },
+			getAdvisorStatusOverview: noAdvisors,
 		});
-		const run = startPause({
+		const session = {
 			isStreaming: true,
 			agent: rootAgent,
 			getAdvisorStatusOverview: () => ({ configured: true, advisors: [advisorStatus] }),
 			getAsyncJobTree: () => null,
-		});
-		try {
+		};
+		await withPause(session, run => {
+			const after = (change: () => void) => {
+				change();
+				vi.advanceTimersByTime(1_000);
+				return run.screen();
+			};
 			const active = run.screen();
 			expect(active).toContain("Pausing — waiting for work to settle");
 			expect(active).toContain("Unsettled turns: 3");
 			expect(active).toContain("Unfinished jobs: 0");
 
-			rootAgent.isPaused = true;
-			advisorStatus.yielded = true;
-			vi.advanceTimersByTime(1_000);
-			const liveWorkerOnly = run.screen();
+			const liveWorkerOnly = after(() => {
+				rootAgent.isPaused = true;
+				advisorStatus.yielded = true;
+			});
 			expect(liveWorkerOnly).toContain("Pausing — waiting for work to settle");
 			expect(liveWorkerOnly).toContain("Unsettled turns: 1");
 
-			subagentAgent.isPaused = true;
-			vi.advanceTimersByTime(1_000);
-			const quotaHalted = run.screen();
+			const quotaHalted = after(() => (subagentAgent.isPaused = true));
 			expect(quotaHalted).toContain("Paused — ready to suspend");
 			expect(quotaHalted).not.toContain("Unsettled turns:");
 			expect(quotaHalted).not.toContain("Unfinished jobs:");
 
-			advisorStatus.yielded = false;
-			vi.advanceTimersByTime(1_000);
-			const eligible = run.screen();
+			const eligible = after(() => (advisorStatus.yielded = false));
 			expect(eligible).toContain("Pausing — waiting for work to settle");
 			expect(eligible).toContain("Unsettled turns: 1");
 
-			advisorStatus.isPaused = true;
-			vi.advanceTimersByTime(1_000);
-			const parked = run.screen();
+			const parked = after(() => (advisorStatus.isPaused = true));
 			expect(parked).toContain("Paused — ready to suspend");
 			expect(parked).not.toContain("Unsettled turns:");
-		} finally {
-			run.term.press("enter");
-			await run.done;
-			run.term.dispose();
-		}
+		});
 	});
 
 	it("keeps waiting on a parked subagent's advisor and on task jobs whose subagent is not live", async () => {
 		vi.useFakeTimers();
 		AgentRegistry.resetGlobalForTests();
 		const childAdvisor = { name: "Review", status: "running", yielded: false, backlog: 1, isPaused: false };
-		AgentRegistry.global().register({
-			id: "Main/parked",
-			displayName: "parked",
-			kind: "sub",
-			status: "running",
-			session: {
-				isStreaming: true,
-				runStartedAt: 1,
-				agent: { isPaused: true },
-				getAdvisorStatusOverview: () => ({ configured: true, advisors: [childAdvisor] }),
-			} as unknown as AgentSession,
+		registerSubagent("parked", {
+			isStreaming: true,
+			runStartedAt: 1,
+			agent: { isPaused: true },
+			getAdvisorStatusOverview: () => ({ configured: true, advisors: [childAdvisor] }),
 		});
-		// Pre-live: registered `running` before its session exists.
-		AgentRegistry.global().register({
-			id: "Main/starting",
-			displayName: "starting",
-			kind: "sub",
-			status: "running",
-			session: null,
-		});
+		registerSubagent("starting", null);
 		const taskJob = (agentId: string) => ({ type: "task", agentId });
 		const running = [taskJob("Main/parked"), taskJob("Main/starting"), { type: "bash", agentId: undefined }];
-		const run = startPause({
-			isStreaming: false,
-			agent: { isPaused: false },
-			getAdvisorStatusOverview: () => ({ configured: false, advisors: [] }),
-			getAsyncJobTree: () => ({ running }),
-		});
-		try {
+		const session = { ...idleSession(), getAsyncJobTree: () => ({ running }) };
+		await withPause(session, run => {
 			// Parked child's advisor still reviewing → 1 turn; the parked child's task job is
 			// represented by its live ref, the pre-live child's task job and the bash job are not.
 			const active = run.screen();
@@ -185,50 +174,34 @@ describe("pause screen", () => {
 			running.splice(1);
 			vi.advanceTimersByTime(1_000);
 			expect(run.screen()).toContain("Paused — ready to suspend");
-		} finally {
-			run.term.press("enter");
-			await run.done;
-			run.term.dispose();
-		}
+		});
 	});
 
-	describe("gate", () => {
-		it("engages the gate for the screen's lifetime and releases it on escape", async () => {
-			expect(agentPauseGate.paused).toBe(false);
-			const run = startPause();
-			try {
-				expect(agentPauseGate.paused).toBe(true);
-				expect(run.screen()).toContain("Paused");
-				run.term.press("escape");
-				await run.done;
-			} finally {
-				run.term.dispose();
-			}
-			expect(agentPauseGate.paused).toBe(false);
-			expect(run.statuses.some(message => message.includes("Resumed after"))).toBe(true);
-		});
+	// Ctrl+C resumes too, never abort-and-stay-paused.
+	it.each(["escape", "ctrl+c"])("engages the gate for the screen's lifetime and releases it on %s", async key => {
+		expect(agentPauseGate.paused).toBe(false);
+		const run = startPause();
+		try {
+			expect(agentPauseGate.paused).toBe(true);
+			expect(run.screen()).toContain("Paused");
+			run.term.press(key);
+			await run.done;
+		} finally {
+			run.term.dispose();
+		}
+		expect(agentPauseGate.paused).toBe(false);
+		expect(run.statuses.some(message => message.includes("Resumed after"))).toBe(true);
+	});
 
-		it("treats ctrl+c as resume, never as abort-and-stay-paused", async () => {
-			const run = startPause();
-			try {
-				run.term.press("ctrl+c");
-				await run.done;
-			} finally {
-				run.term.dispose();
-			}
-			expect(agentPauseGate.paused).toBe(false);
-		});
-
-		it("is a no-op when the gate is already engaged elsewhere", async () => {
-			agentPauseGate.pause();
-			const run = startPause();
-			try {
-				await run.done; // must resolve immediately, not park
-				expect(run.ctx.shell.overlays.open()).toBe(false);
-				expect(agentPauseGate.paused).toBe(true); // foreign pause not stolen
-			} finally {
-				run.term.dispose();
-			}
-		});
+	it("is a no-op when the gate is already engaged elsewhere", async () => {
+		agentPauseGate.pause();
+		const run = startPause();
+		try {
+			await run.done; // must resolve immediately, not park
+			expect(run.ctx.shell.overlays.open()).toBe(false);
+			expect(agentPauseGate.paused).toBe(true); // foreign pause not stolen
+		} finally {
+			run.term.dispose();
+		}
 	});
 });

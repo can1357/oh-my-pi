@@ -1,7 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -13,10 +10,10 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
 const perCallSettings = (model: Model, extra: Record<string, unknown> = {}) =>
 	Settings.isolated({
@@ -45,18 +42,19 @@ async function runWorker(options: {
 	const run = ++runs;
 	const sourceId = `executor-exact-model-${run}`;
 	const agentId = `ExactModel${run}`;
-	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-executor-exact-model-"));
+	const dir = await TempDir.create("@omp-executor-exact-model-");
+	const cwd = dir.path();
 	const authStorage = await AuthStorage.create(":memory:");
 	cleanups.push(async () => {
 		await AgentRegistry.global().get(agentId)?.session?.dispose();
 		AgentRegistry.global().unregister(agentId);
 		unregisterCustomApis(sourceId);
 		authStorage.close();
-		await fs.rm(cwd, { recursive: true, force: true });
+		await dir.remove();
 	});
 	authStorage.keys.setRuntime("mock", "test-key");
 	registerMockApi(sourceId);
-	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const find = modelRegistry.find.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
 		provider === "mock" && id === model.id ? model : find(provider, id),
@@ -64,13 +62,9 @@ async function runWorker(options: {
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
 	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
 	options.setup?.(modelRegistry);
-	vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
-		agents: [{ name: "worker", description: "test", systemPrompt: "test", source: "bundled", tools: ["read"] }],
-		projectAgentsDir: null,
-	});
-	const session = {
+	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
+	const session = taskSession(undefined, {
 		cwd,
-		hasUI: false,
 		settings: options.settings ?? perCallSettings(model),
 		authStorage,
 		modelRegistry,
@@ -78,11 +72,9 @@ async function runWorker(options: {
 		enableMCP: false,
 		enableLsp: false,
 		enableIrc: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
 		getSessionAgents: () => [],
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
-	} as unknown as ToolSession;
+	});
 	const execution = await runStructuredSubagent({
 		session,
 		invocationKind: "task",
@@ -95,6 +87,12 @@ async function runWorker(options: {
 		keepAlive: false,
 	});
 	return execution.result;
+}
+
+function reasoningModel(id: string, efforts: readonly Effort[]) {
+	return Object.assign(createMockModel({ id, reasoning: true, handler: () => ({ content: ["Answer."] }) }), {
+		thinking: { mode: "effort", efforts: [...efforts] } satisfies ThinkingConfig,
+	});
 }
 
 const failure = (result: { error?: string; stderr: string; output: string }) =>
@@ -173,10 +171,7 @@ describe("per-call exact selection after background discovery", () => {
 		{ label: "clamps a :high selector to task.maxEffort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
 		{ label: "fails a model whose lowest effort is above task.maxEffort", efforts: [Effort.High] },
 	])("$label on the running worker", async ({ efforts }) => {
-		const model = Object.assign(
-			createMockModel({ id: "laddered", reasoning: true, handler: () => ({ content: ["Capped answer."] }) }),
-			{ thinking: { mode: "effort", efforts } satisfies ThinkingConfig },
-		);
+		const model = reasoningModel("laddered", efforts);
 		const result = await runWorker({
 			model,
 			settings: perCallSettings(model, { "task.maxEffort": "low" }),
@@ -201,12 +196,7 @@ describe("per-call exact selection after background discovery", () => {
 	])(
 		"resolves caller suffix '$suffix' and effort: hi against routing hooks",
 		async ({ suffix, hookSuffix, reasoning }) => {
-			const model = Object.assign(
-				createMockModel({ id: "hinted", reasoning: true, handler: () => ({ content: ["Hinted answer."] }) }),
-				{
-					thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } satisfies ThinkingConfig,
-				},
-			);
+			const model = reasoningModel("hinted", [Effort.Low, Effort.Medium, Effort.High]);
 			const result = await runWorker({
 				model,
 				perCallModel: `mock/${model.id}${suffix}`,
