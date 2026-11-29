@@ -10,7 +10,7 @@ import {
 	postmortem,
 	readSalvageableRows,
 } from "@oh-my-pi/pi-utils";
-import { type WordQuery, wordQuery } from "./search-query";
+import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
 import { inWindow, type TimeWindow } from "./time-window";
 
@@ -174,6 +174,7 @@ export class HistoryStorage {
 	#upsertRowStmt: Statement;
 	#recentStmt: Statement;
 	#searchStmt: Statement;
+	#sessionMatchesStmt: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
 	// Cache substring-fallback prepared statements keyed by token count.
 	#substringStmts = new Map<number, Statement>();
 
@@ -219,6 +220,13 @@ END;
 		this.#searchStmt = this.#db.prepare(
 			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
 		);
+		this.#sessionMatchesStmt = this.#db.prepare(`
+			SELECT h.id, h.session_id, h.created_at
+			FROM history_fts JOIN history h ON h.id = history_fts.rowid
+			WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")}
+				AND typeof(h.session_id) = 'text' AND h.session_id != ''
+			ORDER BY h.created_at DESC, h.id DESC
+		`);
 		this.#upsertRowStmt = this.#db.prepare(`
 INSERT INTO history (prompt, created_at, cwd, session_id)
 VALUES (?, ?, ?, ?)
@@ -287,6 +295,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#upsertRowStmt.finalize();
 		this.#recentStmt.finalize();
 		this.#searchStmt.finalize();
+		this.#sessionMatchesStmt.finalize();
 		this.#db.close();
 	}
 
@@ -546,20 +555,67 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * IDs of the sessions whose stored prompts match `query`, ordered by prompt
-	 * recency and de-duplicated. Used to augment session ranking in the resume
-	 * picker with prompts that the 4KB session-list prefix never sees.
+	 * The newest distinct sessions with a prompt holding every query term as words.
+	 * The resume picker runs this on keystrokes: use the existing prefix index,
+	 * never {@link search}'s infix scan. SQLite excerpts the winning stored rows without
+	 * moving their (potentially very large) prompt bodies onto the UI thread.
 	 */
-	matchingSessionIds(query: string, limit = 500): string[] {
-		const seen = new Set<string>();
-		const ids: string[] = [];
-		for (const entry of this.search(query, limit)) {
-			const id = entry.sessionId;
-			if (!id || seen.has(id)) continue;
-			seen.add(id);
-			ids.push(id);
+	matchingSessionExcerpts(query: string, limit = 500): Map<string, string> {
+		const excerpts = new Map<string, string>();
+		const safeLimit = this.#normalizeLimit(limit);
+		if (!safeLimit) return excerpts;
+		const words = wordQuery(query);
+		if (!words) return excerpts;
+
+		const queued = this.#queued.length
+			? this.#queuedEntries()
+					.filter(entry => words.test(entry.prompt))
+					.sort((a, b) => b.created_at - a.created_at)
+			: [];
+		const overridden = queued.length ? new Set(queued.map(entry => entry.id)) : undefined;
+		// A queued passage or the rowid of the newest matching stored prompt, in rank order.
+		const winners = new Map<string, number | string>();
+		const stored: number[] = [];
+		let next = 0;
+		// Equal timestamps favor pending submissions, in reverse submission order.
+		const takeQueuedSince = (since: number) => {
+			while (next < queued.length && queued[next].created_at >= since && winners.size < safeLimit) {
+				const { sessionId, prompt } = queued[next++];
+				if (sessionId && !winners.has(sessionId)) winners.set(sessionId, matchingExcerpt(prompt, words));
+			}
+		};
+		try {
+			for (const row of this.#sessionMatchesStmt.iterate(words.match)) {
+				takeQueuedSince(row.created_at);
+				if (winners.size < safeLimit && !overridden?.has(row.id) && !winners.has(row.session_id)) {
+					winners.set(row.session_id, row.id);
+					stored.push(row.id);
+				}
+				if (winners.size === safeLimit) break;
+			}
+		} catch (error) {
+			logger.debug("HistoryStorage matching session lookup failed", { error: String(error) });
 		}
-		return ids;
+		takeQueuedSince(-Infinity);
+		const snippets = new Map<number, string>();
+		if (stored.length) {
+			try {
+				const stmt = this.#db.query<{ id: number; passage: string }, [string, string]>(
+					`SELECT rowid AS id, snippet(history_fts, 0, '', '', '…', 18) AS passage
+					 FROM history_fts WHERE history_fts MATCH ?1 AND rowid IN (SELECT value FROM json_each(?2))`,
+				);
+				for (const row of stmt.iterate(words.match, JSON.stringify(stored))) {
+					snippets.set(row.id, matchingExcerpt(row.passage, words));
+				}
+			} catch (error) {
+				logger.debug("HistoryStorage matching passage lookup failed", { error: String(error) });
+			}
+		}
+		for (const [sessionId, winner] of winners) {
+			const text = typeof winner === "string" ? winner : snippets.get(winner);
+			if (text !== undefined) excerpts.set(sessionId, text);
+		}
+		return excerpts;
 	}
 
 	#historySchemaHasColumn(column: string): boolean {

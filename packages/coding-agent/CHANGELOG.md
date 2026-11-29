@@ -14,6 +14,7 @@
 ### Changed
 
 - The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
+- `/resume` shows compact results with size, age, and highlighted matching passages. Tab keeps your search and groups sessions under their folders from the first results.
 - Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
 - On a bare `@`, Tab now picks a row you highlighted with the arrow keys instead of moving to the next scope.
 - In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
@@ -21,6 +22,7 @@
 ### Fixed
 
 - `edit`: a `*** Replace Block:` with no body, followed by another operation, now deletes the block instead of failing the whole edit.
+- `/resume` opens and filters large histories more responsively. Prompt history matches by word prefix, and recent matching prompts no longer sit below weeks-old partial title matches.
 - Daemons that bash commands launch and that detach themselves (such as `ovnfs serve` started by `ovnfs start`) are no longer reported as leftover background processes or killed when the session ends.
 - Large bursts of output from detached or adopted services no longer require loading the entire unread log into memory.
 - Detached services started by omp have their logs cleared at 25 MiB while the daemon is running. Adopted services' own log files are left untouched.
