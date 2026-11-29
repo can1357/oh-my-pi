@@ -857,6 +857,20 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	/** Present when signing out can also disconnect the account at the provider. */
+	connection?: LogoutAccountConnection;
+}
+
+export interface LogoutAccountConnection {
+	/** Label for the action that disconnects the account at the provider. */
+	disconnectLabel: string;
+	/** Provider page where the connection can be managed. */
+	manage?: LogoutAccountLink;
+}
+
+export interface LogoutAccountLink {
+	label: string;
+	url: string;
 }
 
 export interface HandoffResult {

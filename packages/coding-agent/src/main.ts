@@ -162,7 +162,8 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
-import { cfgBashReapBackground } from "./exec/settings";
+import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
+import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
 import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
@@ -174,6 +175,7 @@ import {
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
+	cfgStartupModelScopeNotice,
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
@@ -442,9 +444,9 @@ function postSetupModelFallback(
 
 export function buildModelScopeNotification(
 	scopedModelsForDisplay: readonly Pick<ScopedModel, "model" | "thinkingLevel" | "explicitThinkingLevel">[],
-	startupQuiet: boolean,
+	suppressed: boolean,
 ): InteractiveModeNotify | null {
-	if (startupQuiet || scopedModelsForDisplay.length === 0) {
+	if (suppressed || scopedModelsForDisplay.length === 0) {
 		return null;
 	}
 	const modelList = scopedModelsForDisplay
@@ -2269,9 +2271,18 @@ export async function runRootCommand(
 		if (parsedArgs.advisor) {
 			cfgAdvisorEnabled.override(settingsInstance, true);
 		}
-		// Apply --wait-async CLI flag (ephemeral, not persisted); only print mode reads it
+		// Apply --wait-async CLI flag (ephemeral, not persisted); overrides `async.printWake: false`,
+		// and only print mode reads it
 		if (parsedArgs.waitAsync) {
 			cfgAsyncPrintWake.override(settingsInstance, true);
+		}
+		// With `async.printWake` off, print mode exits after its prompts and its disposal cancels
+		// background jobs, so no job result can reach the model. Keep long bash/eval calls in the
+		// foreground until their own timeout instead of promoting them to jobs whose promised
+		// follow-up never arrives (issue #20971). Explicit `async: true` calls still start jobs.
+		if (!isInteractive && !isProtocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
+			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
+			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
 		}
 		// Apply --external-thinking CLI flag (ephemeral, not persisted)
 		if (parsedArgs.externalThinking) {
@@ -3138,7 +3149,7 @@ export async function runRootCommand(
 
 				const modelScopeNotification = buildModelScopeNotification(
 					scopedModels,
-					cfgStartupQuiet.get(settingsInstance),
+					cfgStartupQuiet.get(settingsInstance) || !cfgStartupModelScopeNotice.get(settingsInstance),
 				);
 				if (modelScopeNotification) {
 					// Routed through the TUI (not stdout): the startup capture owns the
