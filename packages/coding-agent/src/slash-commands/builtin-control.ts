@@ -92,7 +92,7 @@ async function reloadConfigIntoSession(session: AgentSession): Promise<string> {
 	const entries = allSettings();
 	const snapshot = entries.map(setting => setting.get(settings));
 	try {
-		await settings.reloadFromDisk();
+		await settings.reloadFromDisk({ includeParents: true });
 	} catch (error) {
 		return sanitizeErrorLine(`Config reload failed, previous settings kept: ${errorMessage(error)}`);
 	}

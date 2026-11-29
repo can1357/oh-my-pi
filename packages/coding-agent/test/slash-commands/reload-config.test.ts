@@ -56,7 +56,8 @@ describe("/reload-config", () => {
 	}
 
 	it("reloads an edited file into the TUI's retained settings and names the changed key", async () => {
-		const retained = await openSettings({ defaultThinkingLevel: "low" });
+		const root = await openSettings({ defaultThinkingLevel: "low" });
+		const retained = root.overlay();
 		const harness = createRuntime(retained);
 		await Bun.write(configPath, YAML.stringify({ defaultThinkingLevel: "high" }));
 

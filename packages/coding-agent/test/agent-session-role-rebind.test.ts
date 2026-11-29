@@ -183,6 +183,15 @@ describe("AgentSession default-role setting changes", () => {
 		expect(selectorOf(live.model!)).toBe(selectorOf(roleModel));
 	});
 
+	it("keeps a model selected through an agent control write when the default changes", async () => {
+		const live = createSession();
+		await live.applyAgentModelChange({ kind: "review", patterns: [selectorOf(manualModel)] });
+		settings.setModelRole("default", selectorOf(otherModel));
+		await live.prompt("keep the manual selection");
+
+		expect(selectorOf(live.model!)).toBe(selectorOf(manualModel));
+	});
+
 	it("never reacquires ownership when the default later equals a manual selection", async () => {
 		const live = createSession();
 		await live.setModel(manualModel);
