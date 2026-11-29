@@ -390,14 +390,20 @@ describe("CodexSessionStore", () => {
 
 describe("AgySessionStore", () => {
 	const id = "55555555-5555-4555-8555-555555555555";
+	const subagentId = "66666666-6666-4666-8666-666666666666";
+	const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 
 	async function createAgyFixture(): Promise<{ root: string; cwd: string }> {
 		const root = path.join(tempRoot, "antigravity-cli");
 		const cwd = path.join(tempRoot, "agy-project");
 		const logs = path.join(root, "brain", id, ".system_generated", "logs");
 		const image = path.join(logs, "media", "step_4_media_0.png");
+		const outside = path.join(tempRoot, "outside.png");
+		const linked = path.join(logs, "media", "linked.png");
 		await fs.mkdir(path.dirname(image), { recursive: true });
-		await Bun.write(image, new Uint8Array([137, 80, 78, 71]));
+		await Bun.write(image, png);
+		await Bun.write(outside, png);
+		await fs.symlink(outside, linked);
 		const database = new Database(path.join(root, "conversation_summaries.db"));
 		try {
 			database.run(
@@ -406,15 +412,7 @@ describe("AgySessionStore", () => {
 			const insert = database.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)");
 			const workspace = JSON.stringify([`file://${cwd}`]);
 			insert.run(id, "Agy Title", "Agy preview", 9, "2026-01-02 03:04:05.123456+00:00", workspace, 0);
-			insert.run(
-				"66666666-6666-4666-8666-666666666666",
-				"Subagent",
-				"",
-				1,
-				"2026-01-03 00:00:00+00:00",
-				workspace,
-				1,
-			);
+			insert.run(subagentId, "Subagent", "", 1, "2026-01-03 00:00:00+00:00", workspace, 1);
 			insert.run(
 				"77777777-7777-4777-8777-777777777777",
 				"No transcript",
@@ -427,6 +425,9 @@ describe("AgySessionStore", () => {
 		} finally {
 			database.close();
 		}
+		await writeJsonl(path.join(root, "brain", subagentId, ".system_generated", "logs", "transcript_full.jsonl"), [
+			{ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-01-03T00:00:00Z", content: "sub" },
+		]);
 		await writeJsonl(path.join(logs, "transcript_full.jsonl"), [
 			{
 				step_index: 0,
@@ -480,7 +481,11 @@ describe("AgySessionStore", () => {
 				status: "DONE",
 				created_at: "2026-01-02T03:00:05Z",
 				content: "Captured",
-				media: [{ mime_type: "image/png", uri: `file://${image}` }],
+				media: [
+					{ mime_type: "image/png", uri: `file://${image}` },
+					{ mime_type: "image/png", uri: `file://${outside}` },
+					{ mime_type: "image/png", uri: `file://${linked}` },
+				],
 			},
 			{
 				step_index: 6,
@@ -518,8 +523,26 @@ describe("AgySessionStore", () => {
 				type: "PLANNER_RESPONSE",
 				status: "ERROR",
 				created_at: "2026-01-02T03:00:11Z",
-				model: "claude-opus-5-5-low",
+				model: "claude-opus-5-5",
 				error: "stream reading error",
+			},
+			{
+				step_index: 12,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:12Z",
+				model: "claude-opus-5-5",
+				tool_calls: [
+					{ name: "run_command", args: { CommandLine: "make" } },
+					{ name: "view_file", args: { AbsolutePath: "/build.log" } },
+				],
+			},
+			{
+				step_index: 14,
+				type: "GENERIC",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:14Z",
+				content: "build.log contents",
 			},
 		]);
 		return { root, cwd };
@@ -561,9 +584,13 @@ describe("AgySessionStore", () => {
 			entries
 				.filter(entry => entry.type === "thinking_level_change")
 				.map(entry => entry.type === "thinking_level_change" && entry.thinkingLevel),
-		).toEqual(["high", "low"]);
+		).toEqual(["high", "medium"]);
 		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-		expect(messages[0]).toMatchObject({ role: "user", content: [{ type: "text", text: "Inspect the build" }] });
+		expect(messages[0]).toMatchObject({
+			role: "user",
+			content: [{ type: "text", text: "Inspect the build" }],
+			timestamp: Date.parse("2026-01-02T03:00:00Z"),
+		});
 		expect(messages[1]).toMatchObject({
 			role: "assistant",
 			provider: "antigravity-cli",
@@ -600,7 +627,7 @@ describe("AgySessionStore", () => {
 			toolCallId: "agy-4-0",
 			content: [
 				{ type: "text", text: "Captured" },
-				{ type: "image", mimeType: "image/png", data: Buffer.from([137, 80, 78, 71]).toString("base64") },
+				{ type: "image", mimeType: "image/png", data: Buffer.from(png).toString("base64") },
 			],
 		});
 		expect(messages[7]).toMatchObject({
@@ -608,17 +635,25 @@ describe("AgySessionStore", () => {
 			synthetic: true,
 			content: [{ type: "text", text: "Task task-6 finished" }],
 		});
-		expect(messages.at(-1)).toMatchObject({
-			role: "assistant",
+		expect(messages.find(message => message.role === "assistant" && message.stopReason === "error")).toMatchObject({
 			model: "claude-opus-5-5",
-			stopReason: "error",
 			errorMessage: "stream reading error",
+		});
+		// Step 13 is missing, so step 14 cannot be attributed to either call of step 12.
+		expect(
+			messages.filter(message => message.role === "toolResult" && message.toolCallId.startsWith("agy-12-")),
+		).toEqual([]);
+		// A bare model id resumes at that model's default effort, not the previous suffix's.
+		expect(buildSessionContext(entries)).toMatchObject({
+			thinkingLevel: "medium",
+			models: { default: "antigravity-cli/claude-opus-5-5" },
 		});
 
 		const compaction = entries.find(entry => entry.type === "compaction");
 		if (compaction?.type !== "compaction") throw new Error("Missing imported agy compaction");
 		expect(compaction).toMatchObject({ firstKeptEntryId: compaction.id, tokensBefore: 100 });
-		// The failed final turn has no content, so only the transcript view keeps it.
+		// The active context drops the content-less failed turn and strips step 12's unpaired calls,
+		// which leaves that turn empty too; the transcript view keeps both.
 		const active = buildSessionContext(entries);
 		expect(active.messages.map(message => message.role)).toEqual(["compactionSummary", "user"]);
 		// The interrupted `sleep 99` call has no result step; history keeps it unpaired like other importers.
@@ -634,6 +669,7 @@ describe("AgySessionStore", () => {
 			"user",
 			"compactionSummary",
 			"user",
+			"assistant",
 			"assistant",
 		]);
 	});

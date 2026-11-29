@@ -15,7 +15,8 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-input";
 import { collectForeignJsonRecords } from "./foreign-session-jsonl";
 import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
 import type {
@@ -44,9 +45,13 @@ const USER_REQUEST = /<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/;
 /** agy names a model's effort variants `<model>-<level>` (`gemini-4-neon-high`). */
 const EFFORT_SUFFIX = /^(.+)-(minimal|low|medium|high|xhigh)$/;
 
-/** Split an agy model value into the bundled `antigravity-cli` model and the effort it pins. */
+/**
+ * Split an agy model value into the bundled `antigravity-cli` model and its effort. A bare id
+ * runs at the model's default effort: agy's separate thought level is not in the transcript.
+ */
 function catalogModel(agyModel: string): { model: string; effort?: string } {
-	if (getBundledModel("antigravity-cli", agyModel)) return { model: agyModel };
+	const bare = getBundledModel("antigravity-cli", agyModel);
+	if (bare) return { model: agyModel, effort: bare.thinking?.defaultLevel };
 	const match = EFFORT_SUFFIX.exec(agyModel);
 	if (match && getBundledModel("antigravity-cli", match[1])) return { model: match[1], effort: match[2] };
 	return { model: agyModel };
@@ -72,22 +77,37 @@ function workspaceCwd(uris: string): string | undefined {
 	}
 }
 
-async function mediaContent(record: Record<string, unknown>): Promise<ImageContent[]> {
-	if (!Array.isArray(record.media)) return [];
+/**
+ * The images a step attached. A transcript only vouches for agy's own captures, so reads are
+ * limited to bounded regular image files directly inside the conversation's media directory.
+ */
+async function mediaContent(record: Record<string, unknown>, mediaDir: string | undefined): Promise<ImageContent[]> {
+	if (!mediaDir || !Array.isArray(record.media)) return [];
 	const images: ImageContent[] = [];
 	for (const item of record.media) {
 		if (!isRecord(item)) continue;
 		const uri = stringField(item, "uri");
-		const mimeType = stringField(item, "mime_type");
-		if (!uri?.startsWith("file:") || !mimeType?.startsWith("image/")) continue;
-		try {
-			const bytes = await fs.readFile(fileURLToPath(uri));
-			images.push({ type: "image", mimeType, data: bytes.toString("base64") });
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+		if (!uri?.startsWith("file:")) continue;
+		const image = await mediaImage(fileURLToPath(uri), mediaDir);
+		if (image) images.push(image);
 	}
 	return images;
+}
+
+async function mediaImage(file: string, mediaDir: string): Promise<ImageContent | undefined> {
+	let realFile: string;
+	try {
+		const stats = await fs.lstat(file);
+		if (!stats.isFile() || stats.size > MAX_IMAGE_INPUT_BYTES) return undefined;
+		realFile = await fs.realpath(file);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	if (path.dirname(realFile) !== mediaDir) return undefined;
+	const bytes = await fs.readFile(realFile);
+	const mimeType = parseImageMetadata(bytes)?.mimeType;
+	return mimeType ? { type: "image", mimeType, data: bytes.toString("base64") } : undefined;
 }
 
 function usage(record: Record<string, unknown>): Usage {
@@ -215,17 +235,30 @@ export class AgySessionStore implements ForeignSessionStore {
 			.sort((left, right) => (left.step_index as number) - (right.step_index as number));
 		if (steps.length === 0) throw new Error(`Antigravity session ${info.id} contains no readable steps`);
 
+		let mediaDir: string | undefined;
+		try {
+			mediaDir = await fs.realpath(path.join(path.dirname(info.path), "media"));
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+
 		const manager = SessionManager.inMemory(info.cwd);
 		let parentId: string | null = null;
 		let lastAgyModel: string | undefined;
 		let currentModel: string | undefined;
 		let currentEffort: string | undefined;
-		let clock = info.created.getTime();
+		// The transcript may be a later copy, so its own timestamps outrank file metadata.
+		let clock =
+			steps.map(record => Date.parse(stringField(record, "created_at") ?? "")).find(Number.isFinite) ??
+			info.created.getTime();
 		// agy writes a call's results as the GENERIC steps directly after it, in call order.
 		let pendingCalls: ToolCall[] = [];
+		let previousStep: number | undefined;
 
 		for (const record of steps) {
 			const step = record.step_index as number;
+			const follows = previousStep !== undefined && step === previousStep + 1;
+			previousStep = step;
 			const id = `agy-${step}`;
 			const created = Date.parse(stringField(record, "created_at") ?? "");
 			clock = Number.isFinite(created) ? Math.max(clock, created) : clock;
@@ -233,6 +266,8 @@ export class AgySessionStore implements ForeignSessionStore {
 			let message: UserMessage | AssistantMessage | ToolResultMessage | undefined;
 
 			if (record.type === "GENERIC") {
+				// A missing or unreadable step breaks the positional pairing; leave the remaining calls unpaired.
+				if (!follows) pendingCalls = [];
 				const call = pendingCalls.shift();
 				if (!call) continue;
 				const text = stringField(record, "content") ?? stringField(record, "error") ?? "";
@@ -240,7 +275,7 @@ export class AgySessionStore implements ForeignSessionStore {
 					role: "toolResult",
 					toolCallId: call.id,
 					toolName: call.name,
-					content: [{ type: "text", text }, ...(await mediaContent(record))],
+					content: [{ type: "text", text }, ...(await mediaContent(record, mediaDir))],
 					isError: record.status === "ERROR" || record.status === "INVALID",
 					timestamp: clock,
 				};
@@ -249,7 +284,7 @@ export class AgySessionStore implements ForeignSessionStore {
 				if (record.type === "USER_INPUT") {
 					const raw = stringField(record, "content") ?? "";
 					const text = USER_REQUEST.exec(raw)?.[1] ?? raw;
-					const images = await mediaContent(record);
+					const images = await mediaContent(record, mediaDir);
 					if (text || images.length > 0) {
 						const content: UserMessage["content"] = text ? [{ type: "text", text }, ...images] : images;
 						message = { role: "user", content, timestamp: clock };
@@ -275,7 +310,7 @@ export class AgySessionStore implements ForeignSessionStore {
 							manager.ingestReplicatedEntry(modelEntry);
 							parentId = modelEntry.id;
 						}
-						if (resolved.effort && resolved.effort !== currentEffort) {
+						if (resolved.effort !== undefined && resolved.effort !== currentEffort) {
 							currentEffort = resolved.effort;
 							const thinkingEntry: ThinkingLevelChangeEntry = {
 								type: "thinking_level_change",
