@@ -362,6 +362,7 @@ describe("history:// protocol", () => {
 					content: [
 						{ type: "thinking", thinking: "private chain of thought" },
 						{ type: "text", text: "answer text" },
+						{ type: "toolCall", id: "call-think", name: "think", arguments: { thoughts: "private scratchpad" } },
 					],
 					api: "anthropic-messages",
 					provider: "anthropic",
@@ -384,9 +385,12 @@ describe("history:// protocol", () => {
 		expect(claude.content).toContain("answer text");
 		expect(claude.content).not.toContain("private chain of thought");
 		expect(claude.content).not.toContain("<thinking>");
+		expect(claude.content).toContain("tool call: think (call-think)");
+		expect(claude.content).not.toContain("private scratchpad");
 
 		const gpt = await read(getBundledModel("openai", "gpt-4o-mini"));
 		expect(gpt.content).toContain("private chain of thought");
+		expect(gpt.content).toContain("private scratchpad");
 	});
 
 	it("renders the caller-bound branch's full pre-compaction transcript without a disk source", async () => {
@@ -445,6 +449,99 @@ describe("history:// protocol", () => {
 			}),
 		).rejects.toThrow("Invalid history://current route");
 	});
+
+	it.each([
+		{ reader: "a user (no session)", source: "live", model: null, seesReasoning: true },
+		{ reader: "GPT", source: "live", model: getBundledModel("openai", "gpt-4o-mini"), seesReasoning: true },
+		{
+			reader: "Claude",
+			source: "live",
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			seesReasoning: false,
+		},
+		{
+			reader: "Claude",
+			source: "disk",
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			seesReasoning: false,
+		},
+		{ reader: "a session without a model", source: "live", model: undefined, seesReasoning: false },
+	] as const)(
+		"history://<id> from $source shows reasoning to $reader: $seesReasoning",
+		async ({ source, model, seesReasoning }) => {
+			const transcript = [
+				{
+					role: "compactionSummary",
+					summary: "¶think:PRIVATE_SUMMARY\n¶ai:kept summary",
+					tokensBefore: 1,
+					timestamp: 0,
+				},
+				{ role: "user", content: "plan it", timestamp: 1 },
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "PRIVATE_TRACE" },
+						{ type: "redactedThinking", data: "PRIVATE_REDACTED" },
+						{ type: "text", text: "visible reply" },
+						{ type: "toolCall", id: "call-think", name: "think", arguments: { thoughts: "PRIVATE_SCRATCHPAD" } },
+					],
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-5",
+					usage: {},
+					stopReason: "toolUse",
+					timestamp: 2,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call-think",
+					toolName: "think",
+					content: [{ type: "text", text: "recorded" }],
+					isError: false,
+					timestamp: 3,
+				},
+			];
+			await withTempDir(async dir => {
+				if (source === "live") {
+					AgentRegistry.global().register({
+						id: "Worker",
+						displayName: "task",
+						kind: "sub",
+						session: fakeLiveSession(transcript),
+						status: "idle",
+					});
+				} else {
+					const [header] = sessionFixtureJsonl().split("\n");
+					const entries = transcript.map((message, index) => ({
+						type: "message",
+						id: `m${index}`,
+						parentId: index === 0 ? null : `m${index - 1}`,
+						timestamp: new Date().toISOString(),
+						message,
+					}));
+					await Bun.write(
+						path.join(dir, "Worker.jsonl"),
+						[header, ...entries.map(e => JSON.stringify(e))].join("\n"),
+					);
+					registerArtifactsDir(dir);
+				}
+				const session =
+					model === null ? undefined : makeToolSession(dir, undefined, { getActiveModel: () => model });
+				const { content } = await InternalUrlRouter.instance().resolve(
+					"history://Worker?detail=user:full,assistant:full,thinking:full,call:full,result:full",
+					{ session },
+				);
+
+				expect(content).toContain("visible reply");
+				expect(content).toContain("recorded");
+				expect(content).not.toContain("PRIVATE_REDACTED");
+				expect(content.includes("PRIVATE_TRACE")).toBe(seesReasoning);
+				expect(content.includes("PRIVATE_SCRATCHPAD")).toBe(seesReasoning);
+				expect(content).toContain("kept summary");
+				expect(content.includes("PRIVATE_SUMMARY")).toBe(seesReasoning);
+			});
+		},
+	);
 
 	it("read applies selectors to caller-bound full history", async () => {
 		const settings = Settings.isolated();

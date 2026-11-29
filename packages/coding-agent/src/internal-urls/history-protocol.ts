@@ -20,7 +20,7 @@
  *   bare history://current reads the same unless an agent is named `current`
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
@@ -48,6 +48,7 @@ import {
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
+import { THINK_TOOL_NAME } from "../tools/think";
 import { artifactsDirsFromRegistry, sessionFilesFromDisk } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -215,6 +216,38 @@ function summaryText(text: string, includeThinking: boolean): string {
 	return includeThinking ? text : textWithoutThinking(text);
 }
 
+/** Whether the caller may read assistant reasoning: user reads (no session) may; a session with no model may not. */
+function callerIncludesThinking(context: ResolveContext | undefined): boolean {
+	const session = context?.session;
+	if (!session) return true;
+	const reader = session.getActiveModel?.();
+	return reader !== undefined && readerIncludesThinking(reader);
+}
+
+/** A tool call's arguments as the reader may see them: `think` scratchpad thoughts are reasoning. */
+function readerCallArguments(block: ToolCall, includeThinking: boolean): ToolCall["arguments"] {
+	return includeThinking || block.name !== THINK_TOOL_NAME ? block.arguments : {};
+}
+
+function withoutReasoning(message: AgentMessage): AgentMessage {
+	if (message.role === "compactionSummary" || message.role === "branchSummary") {
+		return { ...message, summary: textWithoutThinking(message.summary) };
+	}
+	if (message.role !== "assistant") return message;
+	const content = message.content
+		.filter(block => block.type !== "thinking" && block.type !== "redactedThinking")
+		.map(block => (block.type === "toolCall" ? { ...block, arguments: readerCallArguments(block, false) } : block));
+	return { ...message, content };
+}
+
+/** A session transcript as the calling model may read it: reasoning goes when the caller excludes it. */
+export function transcriptForCaller(
+	messages: readonly AgentMessage[],
+	context: ResolveContext | undefined,
+): readonly AgentMessage[] {
+	return callerIncludesThinking(context) ? messages : messages.map(withoutReasoning);
+}
+
 function appendRawMessage(lines: string[], message: AgentMessage, includeThinking: boolean): void {
 	switch (message.role) {
 		case "user":
@@ -231,7 +264,7 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 					if (includeThinking) lines.push("<thinking>", block.thinking, "</thinking>");
 				} else if (block.type === "toolCall") {
 					lines.push(`#### tool call: ${block.name} (${block.id})`);
-					lines.push(jsonFence(JSON.stringify(block.arguments, null, 2) ?? "null"));
+					lines.push(jsonFence(JSON.stringify(readerCallArguments(block, includeThinking), null, 2) ?? "null"));
 				} else if (block.type === "redactedThinking") {
 					// Opaque provider-encrypted reasoning: keep a marker for the
 					// block's presence, not the undecipherable blob.
@@ -514,7 +547,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (!ref) {
 			// Registry miss — the agent may have been unregistered or lost on resume.
 			// Serve its transcript straight from disk if the session file persists.
-			const disk = await this.#resolveFromDisk(url, agentId, preferredArtifactDir);
+			const disk = await this.#resolveFromDisk(url, agentId, preferredArtifactDir, context);
 			if (disk) return { ...disk, url: url.href };
 
 			const known = visible.map(candidate => candidate.id);
@@ -533,7 +566,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		} else {
 			// No live session and no retained sessionFile — try the disk scan before
 			// giving up, in case the transcript lingers under an artifacts dir.
-			const disk = await this.#resolveFromDisk(url, ref.id, preferredArtifactDir);
+			const disk = await this.#resolveFromDisk(url, ref.id, preferredArtifactDir, context);
 			if (disk) return { ...disk, url: url.href };
 			if (ref.status === "running") {
 				// Registered before its session or JSONL exists: the worker is alive,
@@ -556,7 +589,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = renderTranscriptMessages(messages, historyViewOptions(url, `# ${ref.id} (${ref.status})`)).text;
+		const content = renderTranscriptMessages(
+			transcriptForCaller(messages, context),
+			historyViewOptions(url, `# ${ref.id} (${ref.status})`),
+		).text;
 		return {
 			url: url.href,
 			content,
@@ -578,11 +614,15 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		url: InternalUrl,
 		agentId: string,
 		preferredArtifactDir?: string,
+		context?: ResolveContext,
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findOnDisk(agentId, preferredArtifactDir);
 		if (!match) return undefined;
 		const messages = await loadSessionMessagesReadOnly(match.file);
-		const content = renderTranscriptMessages(messages, historyViewOptions(url, `# ${match.id} (on disk)`)).text;
+		const content = renderTranscriptMessages(
+			transcriptForCaller(messages, context),
+			historyViewOptions(url, `# ${match.id} (on disk)`),
+		).text;
 		return {
 			url: "",
 			content,

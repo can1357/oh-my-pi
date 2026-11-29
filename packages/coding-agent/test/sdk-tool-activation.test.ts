@@ -364,12 +364,12 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect(session.getActiveToolNames()).not.toContain("think");
 
 			await session.setModel(fable);
+			expect(session.getActiveToolNames()).not.toContain("think");
+
+			await session.setModel(responses);
 			expect(session.getToolByName("think")).toBeDefined();
 			expect(session.getActiveToolNames()).toContain("think");
 			expect(session.systemPrompt.join("\n")).toContain("other tools become callable when it completes");
-
-			await session.setModel(responses);
-			expect(session.getActiveToolNames()).toContain("think");
 			await session.setModel(gemini);
 			expect(session.getActiveToolNames()).toContain("think");
 			await session.setModel(mandatoryGemini);

@@ -1,10 +1,16 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 
-/** Whether a model transport can suppress native reasoning while private scratchpad thoughts are active. */
+export const THINK_TOOL_NAME = "think";
+
+/**
+ * Whether the scratchpad may be offered: the model must read its own reasoning back (not a
+ * `classifier-cot-extraction` reader), and its transport must suppress native reasoning meanwhile.
+ */
 export function supportsExternalThinking(model: Model | null | undefined): boolean {
-	if (!model) return false;
+	if (!model || !readerIncludesThinking(model)) return false;
 	const compat = model.compat;
 	const requiresThinking =
 		model.api === "anthropic-messages" &&
@@ -49,7 +55,7 @@ interface ThinkToolDetails {
 
 /** Records private scratchpad thoughts while native model reasoning is disabled. */
 export class ThinkTool implements AgentTool<typeof thinkSchema, ThinkToolDetails> {
-	readonly name = "think";
+	readonly name = THINK_TOOL_NAME;
 	readonly approval = "read" as const;
 	readonly label = "Think";
 	readonly summary = "Record private scratchpad thoughts";
