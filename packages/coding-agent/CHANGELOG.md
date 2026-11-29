@@ -8,7 +8,6 @@
 
 ### Fixed
 
-- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 - llama.cpp discovery now makes decision models available to the `judge` role without a custom provider entry ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - The checkpoint tool now clarifies that it marks a conversation checkpoint for rewind, not a Git checkpoint ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926)).
@@ -22,6 +21,7 @@
 - On macOS, background-process reminders and session cleanup no longer flag or terminate service processes launched through shell wrappers ([#20572](https://github.com/can1357/oh-my-pi/issues/20572), [#20828](https://github.com/can1357/oh-my-pi/pull/20828) by [@koeria](https://github.com/koeria)).
 - Timed-out model discovery no longer overwrites the cached model list and hides available models ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113)).
 - `lsp` now finds references in other checkouts reached through symlinks and reports diagnostics against the correct checkout ([#20402](https://github.com/can1357/oh-my-pi/pull/20402) by [@alphastorm](https://github.com/alphastorm)).
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Reopening a pull or merge request in `/annotate` or `/review` now checks for newer revisions before reusing a cached diff ([#20905](https://github.com/can1357/oh-my-pi/pull/20905) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
 - Cursor sessions no longer compact or hand off prematurely after tool-heavy turns. Resuming or refocusing a chat after an interrupted Cursor turn also shows completed tool output instead of the turn error ([#20510](https://github.com/can1357/oh-my-pi/issues/20510), [#20356](https://github.com/can1357/oh-my-pi/pull/20356) by [@morali](https://github.com/morali)).
 - The `/model` hub no longer offers fallback chips or lists non-chat models for fallback chains. Model-specific chains now accept any model eligible for a chat role, including `tiny` ([#20897](https://github.com/can1357/oh-my-pi/issues/20897), [#20907](https://github.com/can1357/oh-my-pi/pull/20907) by [@koeria](https://github.com/koeria)).
