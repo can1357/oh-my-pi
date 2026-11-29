@@ -245,6 +245,31 @@ describe("fitOutputTokensToContextWindow", () => {
 		expect(hostPrompt + (cap ?? 0)).toBeLessThanOrEqual(262_144);
 	});
 
+	test("does not recount results a Cursor turn's usage already holds", () => {
+		// Cursor ran the turn's tools server-side and reported 150k with their
+		// results inside; the host appends those results after the turn (#20510).
+		const call = { type: "toolCall" as const, id: "t0", name: "bash", arguments: {} };
+		const turn: AssistantMessage = {
+			...reported(150_000, 1),
+			api: "cursor-agent",
+			provider: "cursor",
+			completedAt: 10,
+			content: [call, { type: "text", text: "ok" }],
+		};
+		const toolResult: Message = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "x".repeat(200_000 * 4) }],
+			isError: false,
+			timestamp: 5,
+		};
+		const context: Context = { messages: [turn, toolResult] };
+		expect(fitOutputTokensToContextWindow({ ...deepseek, contextWindow: 300_000 }, context, 32_000, tokenizer)).toBe(
+			32_000,
+		);
+	});
+
 	test("clamps when room lands between requested and requested + headway", () => {
 		// room = 200,050 >= requested 200,000, so the old code returned the full cap —
 		// but room - headway = 199,986 < 200,000, and a host counting the headway's

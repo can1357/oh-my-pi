@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -19,7 +20,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
@@ -27,6 +28,11 @@ import {
 	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import {
+	SessionObserverRegistry,
+	type SubagentLifecyclePayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -311,6 +317,62 @@ describe("runSubprocess result acceptance", () => {
 		expect(settled?.lifecycle?.responseAt).toBeNumber();
 		expect(settled?.lifecycle?.acceptedAt).toBeNumber();
 		expect(settled?.lifecycle?.terminalAt).toBeNumber();
+	});
+
+	it("keeps a follow-up active in the observer when the wake that won its prompt race reports after going idle", async () => {
+		const harness = createHarness();
+		registerRunning(harness.session);
+		const eventBus = new EventBus();
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(eventBus, eventBus);
+		const session = harness.session as unknown as {
+			prompt: (text: string) => Promise<boolean>;
+			waitForIdle: () => Promise<void>;
+			waitForTurnObservations: () => Promise<void>;
+		};
+		const prompt = session.prompt;
+		const settled: SubagentLifecyclePayload = {
+			id: AGENT_ID,
+			index: 0,
+			agent: baseAgent.name,
+			agentSource: "bundled",
+			status: "completed",
+		};
+		// As in AgentSession: the wake's loop has ended once the session idles, but its observer
+		// settles this same id only afterwards, behind the turn's artifact write (fs I/O, a later
+		// macrotask than anything the follow-up does before it prompts again).
+		let wakeReported: Promise<void> | undefined;
+		session.waitForIdle = async () => {
+			wakeReported ??= setImmediate().then(() => eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settled));
+		};
+		session.waitForTurnObservations = async () => {
+			await wakeReported;
+		};
+		let attempts = 0;
+		let statusDuringTurn: string | undefined;
+		session.prompt = async text => {
+			attempts += 1;
+			if (attempts === 1) throw new AgentBusyError();
+			// The follow-up turn outlasts the wake's report.
+			await wakeReported;
+			statusDuringTurn = observers.getSession(AGENT_ID)?.status;
+			return prompt(text);
+		};
+
+		try {
+			const result = await runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: baseAgent,
+				message: "continue",
+				eventBus,
+			});
+
+			expect(result.exitCode).toBe(0);
+			expect(attempts).toBe(2);
+			expect(statusDuringTurn).toBe("active");
+		} finally {
+			observers.dispose();
+		}
 	});
 
 	it("terminalizes the ref when an autonomous wake turn's yield is accepted", async () => {
