@@ -488,6 +488,41 @@ describe("McpMentionSource & SshMentionSource", () => {
 });
 
 describe("UnifiedMentionEngine async streaming & composer integration", () => {
+	it("paints a continued query with the last hits that still match until the async pass refines them", async () => {
+		// The sync tier finds a dirty file whose path happens to hold the letters; the async pass finds the real matches.
+		const files: MentionSource = {
+			id: "files",
+			label: "Files",
+			querySync: () => ({
+				category: "files",
+				items: [fakeItem("files", "@crates/tern/CHANGELOG.md", "CHANGELOG.md", MATCH_TIER.Weak)],
+				bestTier: MATCH_TIER.Weak,
+				total: 1,
+				loading: true,
+				available: true,
+			}),
+			queryAsync: async () => ({
+				category: "files",
+				items: [
+					fakeItem("files", "@crates/", "crates/", MATCH_TIER.Strong),
+					fakeItem("files", "@crate/", "crate/", MATCH_TIER.Strong),
+					fakeItem("files", "@crumbs/", "crumbs/", MATCH_TIER.Medium),
+				],
+				bestTier: MATCH_TIER.Strong,
+				total: 3,
+				loading: false,
+				available: true,
+			}),
+		};
+		const engine = new UnifiedMentionEngine({ getBasePath: () => process.cwd(), sources: [files] });
+		await engine.queryAsync(["@cr"], 0, 3, undefined);
+		// Typing on narrows what showed, in its order; backspacing keeps it until the async pass widens it.
+		expect(engine.querySync(["@cra"], 0, 4)?.items.map(i => i.label)).toEqual(["crates/", "crate/"]);
+		expect(engine.querySync(["@cr"], 0, 3)?.items.map(i => i.label)).toEqual(["crates/", "crate/"]);
+		// An unrelated query has nothing to carry: the sync tier's own rows show.
+		expect(engine.querySync(["@zz"], 0, 3)?.items.map(i => i.label)).toEqual(["CHANGELOG.md"]);
+	});
+
 	it("returns Tier 0 sync results immediately while slow async source streams later", async () => {
 		const { promise: slowPromise, resolve: resolveSlow } = Promise.withResolvers<MentionSourceResult>();
 
@@ -879,7 +914,7 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
-	it("reads natively up from the bar, which completes the query with the selected row", () => {
+	it("reads natively up from the bar, which completes the query with the first row", () => {
 		const files: MentionSource = {
 			id: "files",
 			label: "Files",
@@ -899,10 +934,9 @@ describe("mention scope bar in Composer", () => {
 			const ui = mentionComposer([files]);
 			ui.type("@crat");
 			expect(ui.picker()).toMatchObject({ flow: "up", query: "crat", completion: "es/" });
-			// Up walks away from the bar, to the second row, which does not extend what is typed.
+			// Up walks away from the bar, to the second row; the bar keeps the first.
 			ui.composer.handleDraftKey({ id: "up", kind: "press", raw: "\x1b[A" });
-			expect(ui.picker()?.selected).toBe("files:@docs/crate.md");
-			expect(ui.picker()?.completion).toBeUndefined();
+			expect(ui.picker()).toMatchObject({ selected: "files:@docs/crate.md", completion: "es/" });
 		});
 	});
 

@@ -1342,8 +1342,14 @@ export class Composer {
 			// opened, late async updates never yank the highlight away from the current item.
 			const lockFocus =
 				sameQuery && (Boolean(open.chosen) || (open.openedAt !== undefined && Date.now() - open.openedAt > 120));
-			const nextSelected =
-				kept >= 0 && (lockFocus || kept === 0) ? kept : Math.max(0, kept >= 0 && sameQuery ? kept : 0);
+			// Natively the first row lives in the bar: a refresh leaves the highlight there until the user moves it.
+			const nextSelected = nativeRendering()
+				? kept >= 0 && open?.chosen
+					? kept
+					: 0
+				: kept >= 0 && (lockFocus || kept === 0)
+					? kept
+					: Math.max(0, kept >= 0 && sameQuery ? kept : 0);
 			const preservedEffort = sameQuery && kept === nextSelected ? open.effortOverride : undefined;
 			// Skip redundant reactive updates when the visible palette snapshot is unchanged.
 			if (
@@ -1398,35 +1404,18 @@ export class Composer {
 			if (regular && provider.trySyncMentionCompletion) {
 				const syncResult = provider.trySyncMentionCompletion(lines, line, col, lock);
 				if (syncResult) {
-					const alreadyOpen = this.#completion.peek()?.mention !== undefined;
-					if (!syncResult.hasAsyncPending || !provider.getMentionSuggestions) {
-						showMention(syncResult, true);
-						return;
-					}
-					// When already open and refining `@…`, hold briefly (45ms) for fast native
-					// fuzzyFind to settle so keystrokes paint once instead of flashing sync→async.
-					const shouldDeferInterim = alreadyOpen && syncResult.query.query.length > 0;
-					if (!shouldDeferInterim) {
-						showMention(syncResult, false);
-					}
-					let gotAsync = false;
-					const asyncTask = provider.getMentionSuggestions(
+					// The sync frame carries the last hits that still match (the engine's continuity), so
+					// it is shown at once: the rows narrow as you type until the async pass refines them.
+					showMention(syncResult, !syncResult.hasAsyncPending || !provider.getMentionSuggestions);
+					if (!syncResult.hasAsyncPending || !provider.getMentionSuggestions) return;
+					const final = await provider.getMentionSuggestions(
 						lines,
 						line,
 						col,
 						signal,
-						partial => {
-							gotAsync = true;
-							showMention(partial, false);
-						},
+						partial => showMention(partial, false),
 						lock,
 					);
-					if (shouldDeferInterim) {
-						const settled = await Promise.race([asyncTask.then(() => true), Bun.sleep(45).then(() => false)]);
-						if (!current()) return;
-						if (!settled && !gotAsync) showMention(syncResult, false);
-					}
-					const final = await asyncTask;
 					if (!current()) return;
 					showMention(final, true);
 					return;
@@ -2342,7 +2331,7 @@ export class Composer {
 						search="bar"
 						flow={nativeRendering() ? "up" : undefined}
 						query={typed}
-						completion={this.#mentionCompletion(open, selectedItem)}
+						completion={this.#mentionCompletion(open, nativeRendering() ? mentionItems[0] : selectedItem)}
 						placeholder={scopeLabel ?? "Search"}
 						scopes={palette.scopes}
 						scope={palette.scope}
