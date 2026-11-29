@@ -42,5 +42,5 @@ export function streamMatches(
 ): boolean {
 	if (streamInfo.extension && extensions.includes(streamInfo.extension)) return true;
 	const { mimetype } = streamInfo;
-	return mimetype !== undefined && mimetype !== "" && mimetypes.some(m => mimetype.startsWith(m));
+	return !!mimetype && mimetypes.some(m => mimetype.startsWith(m));
 }
