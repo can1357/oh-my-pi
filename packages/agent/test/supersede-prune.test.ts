@@ -3,6 +3,7 @@ import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	type BranchSummaryEntry,
 	type CacheLookbackConfig,
+	type CompactionEntry,
 	type ConvertToLlm,
 	type CustomMessageEntry,
 	DEFAULT_PRUNE_CONFIG,
@@ -19,7 +20,7 @@ import {
 	type SupersedePruneConfig,
 	USELESS_NOTICE,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { ProtectedToolContext } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
+import { PrefixToolCallCache, type ProtectedToolContext } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type { AssistantMessage, ImageContent, Message, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -459,6 +460,211 @@ describe("cache-stable boundary — warm prefix protection", () => {
 		expect(resultText(results[0]!)).toBe(F);
 		expect(resultMessage(results[0]!).prunedAt).toBeUndefined();
 		expect(resultMessage(results[1]!).prunedAt).toBeDefined();
+	});
+});
+
+/** Count reads of `entry`'s message content, as a body read back from disk would be counted. */
+function countContentReads(entry: SessionMessageEntry): { reads: number } {
+	const counter = { reads: 0 };
+	const message = entry.message;
+	if (message.role !== "assistant" && message.role !== "toolResult") {
+		throw new Error(`a ${message.role} message has no content blocks to count`);
+	}
+	let content = message.content;
+	Object.defineProperty(message, "content", {
+		get: () => {
+			counter.reads++;
+			return content;
+		},
+		set: (value: typeof content) => {
+			content = value;
+		},
+		enumerable: true,
+		configurable: true,
+	});
+	return counter;
+}
+
+/** A session's prefix cache, and the in-place rewrite that bumps the history revision it reads. */
+function sessionPrefixCache(): { cache: PrefixToolCallCache; rewrite(): void } {
+	let revision = 0;
+	return {
+		cache: new PrefixToolCallCache(() => revision),
+		rewrite: () => {
+			revision++;
+		},
+	};
+}
+
+describe("tool calls before the compaction boundary", () => {
+	test("pair a sent result with its call before the boundary, and walk that prefix again only after the session rewrites history", () => {
+		const session = sessionPrefixCache();
+		const [call1, result1] = readPair("src/foo.ts", T0);
+		const boundary = textEntry("kept from here", T0 + 500);
+		const [call2, result2] = readPair("src/foo.ts", T0 + 1_000);
+		const orphan = messageEntry(toolResult("read", "call-missing", FILE_CONTENT, T0 + 1_500), T0 + 1_500);
+		const entries: SessionEntry[] = [call1, boundary, result1, call2, result2, orphan];
+		const prefixReads = countContentReads(call1);
+		const config = { keepBoundaryId: boundary.id, now: T0 + 2_000, prefixToolCalls: session.cache };
+
+		// result1's call sits before the boundary: found there, it keys result1, which result2 supersedes.
+		expect(stalePass(entries, config).prunedCount).toBe(1);
+		expect(resultText(result1)).toBe(SUPERSEDED_NOTICE);
+		// The session persists that prune in place, though it edited only an entry after the boundary.
+		session.rewrite();
+		const readsBeforeRewrittenPass = prefixReads.reads;
+
+		// The orphan misses on the next pass, which walks the prefix again for the moved revision.
+		expect(stalePass(entries, config).prunedCount).toBe(0);
+		expect(prefixReads.reads).toBeGreaterThan(readsBeforeRewrittenPass);
+		const readsAfterReindex = prefixReads.reads;
+
+		// That pass rewrote nothing, so the orphan misses again on the next one without a walk.
+		expect(stalePass(entries, config).prunedCount).toBe(0);
+		expect(prefixReads.reads).toBe(readsAfterReindex);
+	});
+
+	test("a session's cache lets go of the prefix it holds on clear, and the next lookup indexes it again", () => {
+		const { cache } = sessionPrefixCache();
+		const [call1, result1] = readPair("src/a.ts", T0);
+		const boundary = textEntry("kept from here", T0 + 500);
+		const entries: SessionEntry[] = [call1, boundary, result1];
+		const prefixReads = countContentReads(call1);
+		const config = { keepBoundaryId: boundary.id, now: T0 + 2_000, prefixToolCalls: cache };
+
+		// The pass looks result1's call up before the boundary, so the cache indexes that prefix.
+		expect(stalePass(entries, config).prunedCount).toBe(0);
+
+		cache.clear();
+		const readsAfterClear = prefixReads.reads;
+
+		// Nothing of the dropped index is left to answer from: the next pass walks the prefix again.
+		expect(stalePass(entries, config).prunedCount).toBe(0);
+		expect(prefixReads.reads).toBeGreaterThan(readsAfterClear);
+	});
+
+	test("a pass without a session cache pairs a kept result with its call as rewritten before an unchanged boundary", () => {
+		const [call1, result1] = readPair("src/a.ts", T0);
+		const boundary = textEntry("kept from here", T0 + 500);
+		const entries: SessionEntry[] = [call1, boundary, result1];
+		const config = { keepBoundaryId: boundary.id, now: T0 + 2_000 };
+
+		// Nothing reads src/a.ts again yet: result1 stays, paired with its call before the boundary.
+		expect(stalePass(entries, config).prunedCount).toBe(0);
+
+		// The session rewrites that call in place to read src/b.ts; then src/a.ts is read again.
+		const { toolCallId } = resultMessage(result1);
+		call1.message = {
+			...createAssistantMessage([
+				{ type: "toolCall", id: toolCallId, name: "read", arguments: { path: "src/b.ts" } },
+			]),
+			timestamp: T0,
+		};
+		entries.push(...readPair("src/a.ts", T0 + 1_000));
+
+		// result1 shows src/b.ts now, so the newer read of src/a.ts leaves it in context.
+		expect(stalePass(entries, config).prunedCount).toBe(0);
+		expect(resultText(result1)).toBe(FILE_CONTENT);
+	});
+
+	test("a session's cache holds one prefix: a compaction on another root replaces it, and the first is indexed again on return", () => {
+		const { cache } = sessionPrefixCache();
+		const pass = (entries: SessionEntry[], boundary: SessionEntry): number =>
+			stalePass(entries, { keepBoundaryId: boundary.id, now: T0 + 3_000, prefixToolCalls: cache }).prunedCount;
+		// Each branch's compaction kept a read and summarized away its call. B starts at another root,
+		// as the next append after `resetLeaf()` does.
+		const [callA, resultA] = readPair("src/a.ts", T0);
+		const boundaryA = textEntry("kept from here on A", T0 + 100);
+		const branchA: SessionEntry[] = [callA, boundaryA, resultA];
+		const [callB, resultB] = readPair("src/b.ts", T0 + 1_000);
+		const boundaryB = textEntry("kept from here on B", T0 + 1_100);
+		const aPrefixReads = countContentReads(callA);
+
+		expect(pass(branchA, boundaryA)).toBe(0);
+		const readsWhileIndexed = aPrefixReads.reads;
+		expect(pass([callB, boundaryB, resultB], boundaryB)).toBe(0);
+
+		// Back on A's branch, src/a.ts is read again: A's prefix is read again, and its kept result still pairs.
+		branchA.push(...readPair("src/a.ts", T0 + 2_000));
+		expect(pass(branchA, boundaryA)).toBe(1);
+		expect(aPrefixReads.reads).toBeGreaterThan(readsWhileIndexed);
+		expect(resultText(resultA)).toBe(SUPERSEDED_NOTICE);
+	});
+});
+
+/** A compaction that kept no entry (`firstKeptEntryId: ""`), as an Anthropic native compaction that summarizes everything leaves. */
+function keptNothingCompaction(timestamp: number, providerReplayThroughEntryId?: string): CompactionEntry {
+	return {
+		type: "compaction",
+		id: nextId(),
+		parentId: null,
+		timestamp: new Date(timestamp).toISOString(),
+		summary: "summary of the turns before",
+		firstKeptEntryId: "",
+		tokensBefore: 10_000,
+		...(providerReplayThroughEntryId === undefined ? {} : { providerReplayThroughEntryId }),
+	};
+}
+
+describe("a compaction that kept no entry (keepBoundaryId is empty)", () => {
+	test("the supersede pass starts at the compaction and reads no entry before it", () => {
+		const summarized = [...readPair("src/foo.ts", T0), ...readPair("src/foo.ts", T0 + 1_000)];
+		const [call3, result3] = readPair("src/foo.ts", T0 + 3_000);
+		const [call4, result4] = readPair("src/foo.ts", T0 + 4_000);
+		const entries: SessionEntry[] = [
+			...summarized,
+			keptNothingCompaction(T0 + 2_000),
+			call3,
+			result3,
+			call4,
+			result4,
+		];
+		const reads = summarized.map(countContentReads);
+
+		const result = stalePass(entries, { keepBoundaryId: "", now: T0 + 4_000 });
+
+		// The newest read supersedes every older read of the file, but only result3 is sent.
+		expect(result.prunedCount).toBe(1);
+		expect(reads.map(({ reads }) => reads)).toEqual([0, 0, 0, 0]);
+		expect(resultText(result3)).toBe(SUPERSEDED_NOTICE);
+		expect(resultText(summarized[1])).toBe(FILE_CONTENT);
+		expect(resultText(summarized[3])).toBe(FILE_CONTENT);
+	});
+
+	test("age pruning leaves what the compaction summarized away alone", () => {
+		const [call1, result1] = readPair("src/old.ts", T0);
+		const [call2, result2] = readPair("src/new.ts", T0 + 2_000);
+		const entries: SessionEntry[] = [call1, result1, keptNothingCompaction(T0 + 1_000), call2, result2];
+
+		// protectTokens 0 -> the age path would prune both; only the compaction shields result1.
+		overflowPass(entries, { protectTokens: 0, keepBoundaryId: "", cacheWarmSuffixTokens: 1_000_000 });
+
+		expect(resultText(result1)).toBe(FILE_CONTENT);
+		expect(resultMessage(result1).prunedAt).toBeUndefined();
+		expect(resultMessage(result2).prunedAt).toBeDefined();
+	});
+
+	test("turns appended while a native compaction ran stay in the pruned region", () => {
+		const [call1, result1] = readPair("src/foo.ts", T0); // the native replay covers up to result1
+		const [call2, result2] = readPair("src/foo.ts", T0 + 1_000); // appended while it ran
+		const [call3, result3] = readPair("src/foo.ts", T0 + 3_000);
+		const entries: SessionEntry[] = [
+			call1,
+			result1,
+			call2,
+			result2,
+			keptNothingCompaction(T0 + 2_000, result1.id),
+			call3,
+			result3,
+		];
+
+		const result = stalePass(entries, { keepBoundaryId: "", now: T0 + 3_000 });
+
+		// result2 is sent and result3 supersedes it; result1 is summarized away and stays.
+		expect(result.prunedCount).toBe(1);
+		expect(resultText(result2)).toBe(SUPERSEDED_NOTICE);
+		expect(resultText(result1)).toBe(FILE_CONTENT);
+		expect(resultText(result3)).toBe(FILE_CONTENT);
 	});
 });
 
