@@ -9,7 +9,7 @@
  * timeout.
  */
 import * as path from "node:path";
-import { $env, $flag, isBunTestRuntime, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, $flag, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
 import {
@@ -21,7 +21,6 @@ import {
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
-import type { ShadowPlan } from "../speculation/types";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import {
@@ -94,21 +93,6 @@ export interface PythonPreludeSource {
 	name: string;
 	exports: string[];
 	source: string;
-}
-
-export interface PythonShadowSnapshot {
-	revision: number;
-	values: Readonly<Record<string, unknown>>;
-	digest: string;
-}
-
-export interface PythonShadowPlan extends ShadowPlan {
-	snapshot: PythonShadowSnapshot;
-}
-
-interface PythonKernelExecuteOptions extends KernelExecuteOptions {
-	expectedShadowRevision?: number;
-	expectedShadowDigest?: string;
 }
 
 // Retain definitive results for synchronous capability advertisement. Execution
@@ -215,14 +199,33 @@ async function probePythonKernelAvailability(
 	}
 }
 
+/** What {@link PythonKernel.memory} measured. */
+export interface PythonKernelMemory {
+	/** Bytes the runner holds in RAM, compressed or swapped out: macOS physical footprint, Linux resident plus swap, Windows private bytes. */
+	footprintBytes: number;
+	/** Set when the runner released memory first: caches it cleared, and its footprint afterwards. */
+	released?: { caches: number; footprintBytes: number };
+}
+
+function parseMemoryReply(reply: unknown): PythonKernelMemory | undefined {
+	if (!isRecord(reply) || typeof reply.footprint !== "number") return undefined;
+	const memory: PythonKernelMemory = { footprintBytes: reply.footprint };
+	const released = reply.released;
+	if (isRecord(released) && typeof released.caches === "number" && typeof released.footprint === "number") {
+		memory.released = { caches: released.caches, footprintBytes: released.footprint };
+	}
+	return memory;
+}
+
 /** {@link PythonKernel.start} options. */
 export interface PythonKernelStartOptions extends KernelStartOptions {
 	/** Agent session the kernel process is listed under on the daemon board. */
 	sessionId?: string;
 }
 
-export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
+export class PythonKernel extends BaseKernel {
 	#installedPreludes = new Map<string, PythonPreludeSource>();
+	#uses = 0;
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
 	private constructor(
@@ -245,14 +248,23 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 					env: opts?.env,
 					silent: opts?.silent ?? false,
 					storeHistory: opts?.storeHistory ?? !(opts?.silent ?? false),
-					expectedShadowRevision: opts?.expectedShadowRevision,
-					expectedShadowDigest: opts?.expectedShadowDigest,
 				}),
 		});
 	}
 
+	/** Cells and kernel-tool calls submitted so far; a change between two reads means the kernel was used. */
+	get uses(): number {
+		return this.#uses;
+	}
+
+	override async execute(code: string, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
+		this.#uses++;
+		return await super.execute(code, options);
+	}
+
 	/** Describe or invoke a tool defined in this retained Python kernel; cancelling it cancels an async tool's coroutine. */
 	async invokeTool(request: PythonToolRequest, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
+		this.#uses++;
 		const id = options?.id ?? Snowflake.next();
 		return await this.submitRequest(
 			id,
@@ -260,6 +272,23 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			options,
 			JSON.stringify({ type: "tool_cancel", id }),
 		);
+	}
+
+	/**
+	 * Measure the runner's memory without counting as a use. With `releaseAboveBytes`, a runner above that
+	 * footprint with no cell or tool call in flight first clears the `functools` caches of functions defined in
+	 * cells, collects garbage and trims the heap. Resolves `undefined` when the platform reports no footprint, or
+	 * the runner fails or misses `timeoutMs`; throws when the kernel is not running.
+	 */
+	async memory(options: { releaseAboveBytes?: number; timeoutMs: number }): Promise<PythonKernelMemory | undefined> {
+		const id = Snowflake.next();
+		const result = await this.submitRequest(
+			id,
+			JSON.stringify({ type: "memory", id, releaseAbove: options.releaseAboveBytes }),
+			{ timeoutMs: options.timeoutMs },
+		);
+		if (result.status !== "ok" || result.cancelled) return undefined;
+		return parseMemoryReply(result.reply);
 	}
 
 	/** Synchronize enabled capability snippets before the next user cell. */
@@ -361,6 +390,9 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on
 		// Windows, and a decode error in CPython's pipe reader thread yields `stdout=None`.
 		spawnEnv.PYTHONUTF8 = "1";
+		// macOS malloc keeps freed large blocks dirty in its large cache, so neither `del` nor a
+		// memory release would shrink the footprint; an explicit setting in the environment wins.
+		if (process.platform === "darwin") spawnEnv.MallocLargeCache ??= "0";
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
@@ -401,59 +433,6 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			await kernel.shutdown({ timeoutMs: SHUTDOWN_GRACE_MS }).catch(() => {});
 			throw err;
 		}
-	}
-
-	/**
-	 * Captures the runner's JSON-safe user namespace only when no Python cell is
-	 * executing. Ineligible or malformed responses deliberately fall back.
-	 */
-	async snapshotUserNamespace(timeoutMs?: number): Promise<PythonShadowSnapshot | null> {
-		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_snapshot", id }), id, timeoutMs);
-		if (
-			frame.type !== "shadow_snapshot" ||
-			frame.eligible !== true ||
-			typeof frame.revision !== "number" ||
-			typeof frame.digest !== "string"
-		) {
-			return null;
-		}
-		return { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) };
-	}
-
-	/** Projects a candidate against an already-running, idle Python kernel. */
-	async shadowPlan(code: string, timeoutMs?: number): Promise<PythonShadowPlan | null> {
-		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_plan", id, code }), id, timeoutMs);
-		if (
-			frame.type !== "shadow_plan" ||
-			frame.eligible !== true ||
-			typeof frame.revision !== "number" ||
-			typeof frame.digest !== "string" ||
-			!Array.isArray(frame.operations)
-		) {
-			return null;
-		}
-		return {
-			snapshot: { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) },
-			operations: frame.operations,
-			...(frame.controls && frame.controls.length > 0 ? { controls: frame.controls } : {}),
-			...(frame.barrier ? { barrier: frame.barrier } : {}),
-		};
-	}
-
-	/** Atomically starts a cell only if its retained shadow snapshot is still current. */
-	async executeIfSnapshotMatches(
-		code: string,
-		snapshot: Pick<PythonShadowSnapshot, "revision" | "digest">,
-		options?: KernelExecuteOptions,
-	): Promise<KernelExecuteResult | null> {
-		const result = await this.execute(code, {
-			...options,
-			expectedShadowRevision: snapshot.revision,
-			expectedShadowDigest: snapshot.digest,
-		});
-		return result.admissionRejected ? null : result;
 	}
 }
 
