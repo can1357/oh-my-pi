@@ -540,15 +540,13 @@ function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boo
 	return ch === "," || ch === ";" || TOP_LEVEL_WHITESPACE_RE.test(ch);
 }
 
-/**
- * Split a flattened path list at its `mode` separators outside `{…}` braces; a
- * backslash keeps the character after it. One part when nothing separates.
- */
-export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
-	const parts: string[] = [];
+/** Find the next unescaped separator outside braces, starting at a part boundary. */
+export function nextPathSeparator(entry: string, mode: DelimitedPathSplitMode, start = 0): number {
+	if ((mode === "semicolon" || mode === "comma") && entry.indexOf(mode === "semicolon" ? ";" : ",", start) < 0) {
+		return -1;
+	}
 	let braceDepth = 0;
-	let start = 0;
-	for (let i = 0; i < entry.length; i++) {
+	for (let i = start; i < entry.length; i++) {
 		const ch = entry[i];
 		if (ch === "\\" && i + 1 < entry.length) {
 			i++;
@@ -562,7 +560,16 @@ export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSpl
 			if (braceDepth > 0) braceDepth--;
 			continue;
 		}
-		if (braceDepth !== 0 || !isDelimitedPathSeparator(ch, mode)) continue;
+		if (braceDepth === 0 && isDelimitedPathSeparator(ch, mode)) return i;
+	}
+	return -1;
+}
+
+/** Split a flattened path list at its top-level separators. */
+export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	for (let i = nextPathSeparator(entry, mode); i >= 0; i = nextPathSeparator(entry, mode, start)) {
 		parts.push(entry.slice(start, i));
 		start = i + 1;
 	}
