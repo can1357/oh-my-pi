@@ -24,6 +24,7 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { Settings } from "../config/settings";
+import { type BenchOutputDeps, resolveBenchOutput } from "./bench-runtime";
 import dryBalanceBenchPrompt from "../prompts/dry-balance-bench.md" with { type: "text" };
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 
@@ -149,12 +150,9 @@ type DryBalanceStreamSimple = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
-export interface DryBalanceDependencies {
+export interface DryBalanceDependencies extends BenchOutputDeps {
 	createRuntime?: () => Promise<DryBalanceRuntime>;
 	randomSessionId?: () => string;
-	writeStdout?: (text: string) => void;
-	writeStderr?: (text: string) => void;
-	setExitCode?: (code: number) => void;
 	streamSimple?: DryBalanceStreamSimple;
 	now?: () => number;
 	stdoutIsTTY?: boolean;
@@ -783,13 +781,7 @@ export async function runDryBalanceCommand(
 		? 0
 		: Math.min(samples, normalizePositiveInteger("concurrency", command.flags.concurrency, DEFAULT_CONCURRENCY));
 	const randomSessionId = deps.randomSessionId ?? (() => Bun.randomUUIDv7());
-	const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
-	const writeStderr = deps.writeStderr ?? ((text: string) => process.stderr.write(text));
-	const setExitCode =
-		deps.setExitCode ??
-		((code: number) => {
-			process.exitCode = code;
-		});
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
 	const streamFn = deps.streamSimple ?? streamSimple;
 	const now = deps.now ?? (() => performance.now());
 	const runtime = await (deps.createRuntime?.() ?? createDefaultRuntime(command.flags.config));

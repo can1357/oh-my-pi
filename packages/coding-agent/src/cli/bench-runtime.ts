@@ -1,11 +1,12 @@
 /**
- * Shared plumbing for the benchmark-style CLI commands (`omp bench`, `omp if-bench`).
+ * Shared plumbing for the benchmark-style CLI commands (`omp bench`, `omp if-bench`, `omp dry-balance`).
  *
  * Owns the three pieces every benchmark command needs before it can talk to a
  * provider: the auth/settings/model-registry runtime, selector → model
  * resolution (including the credential fallback that keeps a bare fuzzy id from
  * landing on an unauthenticated provider), and the injectable `streamSimple`
- * signature tests substitute for a synthetic stream.
+ * signature tests substitute for a synthetic stream. The injectable process
+ * output hooks live here too.
  */
 import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -26,6 +27,26 @@ import { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+
+/** Process output hooks a benchmark command writes through; tests override them to capture output. */
+export interface BenchOutputDeps {
+	writeStdout?: (text: string) => void;
+	writeStderr?: (text: string) => void;
+	setExitCode?: (code: number) => void;
+}
+
+/** `deps`' output hooks, defaulting to the real stdout, stderr and `process.exitCode`. */
+export function resolveBenchOutput(deps: BenchOutputDeps): Required<BenchOutputDeps> {
+	return {
+		writeStdout: deps.writeStdout ?? ((text: string) => process.stdout.write(text)),
+		writeStderr: deps.writeStderr ?? ((text: string) => process.stderr.write(text)),
+		setExitCode:
+			deps.setExitCode ??
+			((code: number) => {
+				process.exitCode = code;
+			}),
+	};
+}
 
 /** Injection point for the provider call; tests pass a synthetic event stream. */
 export type StreamSimpleFn = (
