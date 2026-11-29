@@ -1561,6 +1561,62 @@ async fn uutils_exec_refuses_a_builtin_name_a_directory_has_on_path() {
 	assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// `env`, `xargs` and `find -exec` run pi's extras though `PATH` holds only a
+/// directory of their name, as they run them with none, and refuse a builtin
+/// of the shell that `PATH` holds only so (`printf`), as `execvp` does.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn uutils_exec_runs_an_extra_a_directory_has_on_path() {
+	let tmp = std::env::temp_dir().join(format!("pi-exec-extra-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&tmp);
+	for name in ["sort", "basename", "printf"] {
+		std::fs::create_dir_all(tmp.join("bin").join(name)).expect("temp dir");
+	}
+	let tmp_str = tmp.to_str().expect("utf8");
+
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(format!("cd {}", quote_arg(tmp_str)), &TestStdio::null())
+		.await
+		.expect("cwd");
+	session
+		.run_test(format!("export PATH={}", quote_arg(&format!("{tmp_str}/bin"))), &TestStdio::null())
+		.await
+		.expect("path");
+	let params = TestStdio::null();
+
+	let mut wrong = Vec::new();
+	for (script, status, stdout) in [
+		("printf 'b\\na\\n' | env sort", 0, "a\nb\n"),
+		("printf 'x/a\\n' | xargs basename", 0, "a\n"),
+		("find . -maxdepth 0 -exec basename {} \\;", 0, ".\n"),
+		("env printf x", 126, ""),
+	] {
+		let outcome = session
+			.run_test(format!("{script} > out.txt 2> err.txt"), &params)
+			.await
+			.expect(script);
+		let out = std::fs::read_to_string(tmp.join("out.txt")).unwrap_or_default();
+		let err = std::fs::read_to_string(tmp.join("err.txt")).unwrap_or_default();
+		let refused = err.to_lowercase().contains("permission denied");
+		if exit_code(&outcome) != status || out != stdout || refused != (status == 126) {
+			wrong.push(format!(
+				"{script}: exit {}, stdout {out:?}, stderr {err:?}",
+				exit_code(&outcome)
+			));
+		}
+	}
+	let _ = std::fs::remove_dir_all(&tmp);
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A program under a path past `MAX_PATH` can only be started by its verbatim
 /// `\\?\` name, which accepts no `/`: `env`, `xargs` and `find -exec` must
 /// hand that name to the spawn unchanged.

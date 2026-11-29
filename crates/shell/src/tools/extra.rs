@@ -706,6 +706,33 @@ fn executable(path: PathBuf, _cwd: &std::path::Path) -> Option<Candidate> {
 mod tests {
 	use super::*;
 
+	/// The default tools and extras, and the session command `notify`.
+	#[cfg(unix)]
+	fn config_with_a_session_command() -> ToolConfig {
+		use crate::commands::{
+			SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
+			SessionCommands,
+		};
+
+		struct Quiet;
+		impl SessionCommandHandler for Quiet {
+			fn call(&self, _request: SessionCommandRequest) -> SessionCommandFuture {
+				Box::pin(async {
+					Ok(SessionCommandResult {
+						stdout:    String::new(),
+						stderr:    String::new(),
+						exit_code: 0,
+					})
+				})
+			}
+		}
+		let config = ToolConfig::default();
+		config
+			.commands
+			.set(Some(SessionCommands::new(["notify".to_owned()], Arc::new(Quiet))));
+		config
+	}
+
 	#[test]
 	fn quoting_survives_single_quotes() {
 		let mut out = Vec::new();
@@ -1028,8 +1055,9 @@ mod tests {
 	}
 
 	/// `execvp` records the `EACCES` of a `PATH` entry it cannot search, and
-	/// answers it when no entry has an executable file of the name: for a
-	/// builtin's name and for any other.
+	/// answers it when no entry has an executable file of the name: for the
+	/// name of a builtin of the shell, and for any other that no tool, extra or
+	/// session command has.
 	#[cfg(unix)]
 	#[test]
 	fn a_path_entry_the_user_cannot_search_counts_as_denied() {
@@ -1051,6 +1079,13 @@ mod tests {
 		let mut wrong = Vec::new();
 		for (path, name, expected) in [
 			(blocked.as_os_str(), ".", Err(ErrorKind::PermissionDenied)),
+			(blocked.as_os_str(), "printf", Err(ErrorKind::PermissionDenied)),
+			// What pi adds to the shell's builtins has no program of its name
+			// to match, and runs whatever `PATH` holds.
+			(blocked.as_os_str(), "time", Ok(())),
+			(blocked.as_os_str(), "sort", Ok(())),
+			(blocked.as_os_str(), "notify", Ok(())),
+			(both.as_os_str(), "time", Ok(())),
 			(blocked.as_os_str(), "nosuchcmd", Err(ErrorKind::PermissionDenied)),
 			(both.as_os_str(), "nosuchcmd", Err(ErrorKind::PermissionDenied)),
 			(both.as_os_str(), "found", Ok(())),
@@ -1060,7 +1095,7 @@ mod tests {
 			let lookup = Lookup {
 				path:   Some(path.to_str().unwrap().to_owned()),
 				cwd:    root.to_path_buf(),
-				config: ToolConfig::default(),
+				config: config_with_a_session_command(),
 			};
 			let outcome = lookup
 				.program(&ShellCommand::new(vec![name.into()]))
@@ -1105,6 +1140,52 @@ mod tests {
 			// An executable file, or no file at all, leaves the builtin.
 			("echo", Ok(())),
 			(":", Ok(())),
+		] {
+			let outcome = lookup
+				.program(&ShellCommand::new(vec![name.into()]))
+				.map(drop)
+				.map_err(|error| error.kind());
+			if outcome != expected {
+				wrong.push(format!("{name}: {outcome:?}, not {expected:?}"));
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
+	}
+
+	/// What pi adds to the shell's builtins (a tool, an extra, a session
+	/// command) has no program of its name to match, and runs whatever `PATH`
+	/// holds under that name: a directory, or a file without an execute bit.
+	/// A builtin of the shell stays refused then.
+	#[cfg(unix)]
+	#[test]
+	fn a_tool_runs_though_path_holds_only_unexecutable_files_of_its_name() {
+		use std::io::ErrorKind;
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		for name in ["time", "sort", "find", "notify", "test", "bash"] {
+			std::fs::create_dir(root.join(name)).unwrap();
+		}
+		std::fs::write(root.join("urlmap"), "data").unwrap();
+		std::fs::write(root.join("printf"), "data").unwrap();
+		let lookup = Lookup {
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: config_with_a_session_command(),
+		};
+		let mut wrong = Vec::new();
+		for (name, expected) in [
+			// A tool: under a directory, and under a file without an execute bit.
+			("time", Ok(())),
+			("urlmap", Ok(())),
+			// An extra, an extra that runs command lines, and a session command.
+			("sort", Ok(())),
+			("find", Ok(())),
+			("notify", Ok(())),
+			// The shell's own builtins, and the shells it runs itself.
+			("test", Err(ErrorKind::PermissionDenied)),
+			("printf", Err(ErrorKind::PermissionDenied)),
+			("bash", Err(ErrorKind::PermissionDenied)),
 		] {
 			let outcome = lookup
 				.program(&ShellCommand::new(vec![name.into()]))
