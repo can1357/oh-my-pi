@@ -999,7 +999,7 @@ interface Classifier {
 }
 
 async function openClassifier(modelSpec: string): Promise<Classifier> {
-	const { provider, model } = resolveBundledModelSpec(modelSpec);
+	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	const storage = new AuthStorage(store);
 	await storage.credentials.reload();
