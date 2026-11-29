@@ -78,6 +78,20 @@ export function copyCursorExecResolved(target: CursorExecResolvedCarrier, source
 }
 
 /**
+ * Mirrors a source toolCall's streaming symbols (partial JSON, Cursor exec marker) onto a
+ * projected copy, so stream projectors that rebuild blocks keep the state symbol keys carry.
+ */
+export function syncToolCallSymbols(
+	target: StreamingPartialJsonCarrier & CursorExecResolvedCarrier,
+	source: StreamingPartialJsonCarrier & CursorExecResolvedCarrier,
+): void {
+	const partialJson = getStreamingPartialJson(source);
+	if (partialJson === undefined) clearStreamingPartialJson(target);
+	else setStreamingPartialJson(target, partialJson);
+	copyCursorExecResolved(target, source);
+}
+
+/**
  * Marks a text block synthesized by cross-model thinking demotion in
  * `transformMessages`; the value is the source thinking text before dialect
  * wrapping. Converters that flatten adjacent text blocks into one string
