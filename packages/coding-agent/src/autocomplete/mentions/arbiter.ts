@@ -36,11 +36,8 @@ const TOTAL_MIXED_CAP = 10;
 /** What the jump row of each `@<namespace>:` token says it tags. */
 const NAMESPACE_DETAILS: Readonly<Record<MentionNamespace, string>> = {
 	m: "Tag a model + thinking effort (or ^)",
-	p2p: "Tag a local agent or a peer from any project",
-	ses: "Tag a past conversation",
-	git: "Tag a diff, branch, commit, or tag",
-	pr: "Tag a GitHub pull request (or #123)",
-	iss: "Tag a GitHub issue",
+	chat: "Tag a live peer or a past conversation",
+	git: "Tag a diff, branch, commit, tag, PR, or issue (or #123)",
 	mcp: "Tag an MCP resource",
 	ssh: "Tag an SSH host",
 };
@@ -69,7 +66,7 @@ function makeNamespaceShortcutItem(scope: MentionScopeDef, namespace: MentionNam
 	const detail = NAMESPACE_DETAILS[namespace];
 	const token = `@${namespace}:`;
 	const facts: Record<string, string> = { meta: token };
-	const shown = scope.subKind ? undefined : shownCount(count);
+	const shown = shownCount(count);
 	if (shown !== undefined) facts.right = String(shown);
 	return {
 		category: scope.category,
@@ -84,7 +81,7 @@ function makeNamespaceShortcutItem(scope: MentionScopeDef, namespace: MentionNam
 		icon: currentTheme().symbols.symbol(scope.symbol),
 		iconName: scope.icon,
 		pickerItem: {
-			id: `ns:${scope.subKind ?? scope.category}`,
+			id: `ns:${scope.category}`,
 			label: scope.label,
 			detail,
 			icon: scope.icon,
@@ -164,7 +161,7 @@ export function arbitrateMentions(
 				return a.bestTier - b.bestTier || categoryOrderIndex(a.category) - categoryOrderIndex(b.category);
 			});
 
-		// Match canonical namespace prefixes (e.g. `@se` → `@ses:`).
+		// Match canonical namespace prefixes (e.g. `@ch` → `@chat:`).
 		const matchingShortcuts: MentionItem[] = [];
 		for (const scope of MENTION_SCOPES) {
 			const namespace = scope.namespace;
@@ -277,9 +274,7 @@ export function arbitrateMentions(
 	const scopes: MentionScopeView[] = [];
 	for (const def of MENTION_SCOPES) {
 		if (!metaById.has(def.category)) continue;
-		// Half a category's total (pull requests or issues) is known only while the query narrows to it.
-		const counted = def.subKind === undefined || (query.syntaxLock === def.category && query.subKind === def.subKind);
-		const count = counted ? shownCount(byId.get(def.category)?.total ?? 0) : undefined;
+		const count = shownCount(byId.get(def.category)?.total ?? 0);
 		scopes.push({ id: def.id, label: def.label, icon: def.icon, ...(count !== undefined ? { count } : {}) });
 	}
 	const scopeId = mentionScopeOf(query);
