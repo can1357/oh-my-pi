@@ -158,8 +158,8 @@ export class TrayMemory {
 	/** Card keys the user dismissed. */
 	readonly dismissed = new Set<string>();
 	readonly agents = new Map<string, AgentMemory>();
-	/** The done card's last entries and their signature, so an unchanged list keeps its array. */
-	doneEntries: { key: string; entries: readonly TrayDoneEntry[] } | undefined;
+	/** The done card's last entries, so an unchanged list keeps its array. */
+	doneEntries: readonly TrayDoneEntry[] | undefined;
 	/**
 	 * Each agent's place, pinned the first time the tray sees it: its creation
 	 * time (spawn order; an agent restored from disk by when it was made), then
@@ -174,6 +174,9 @@ export class TrayMemory {
 	 * dot into a done one. Forgotten when it runs again.
 	 */
 	readonly settled = new Map<string, "done" | "failed" | "stopped">();
+	/** Card text derived from an agent's inputs, by derivation and agent (see {@link derive}). */
+	readonly #derived = new Map<string, { deps: readonly unknown[]; value: unknown; build: number }>();
+	#build = 0;
 
 	/** Agent `id`'s pinned place (see {@link places}), pinning it at `at` on first sight. */
 	place(id: string, at: number): { at: number; seq: number } {
@@ -183,6 +186,28 @@ export class TrayMemory {
 			this.places.set(id, place);
 		}
 		return place;
+	}
+
+	/**
+	 * `derive()`, remembered under `key` while each of `deps` (every input it reads) stays the same
+	 * value or object: an agent's observer snapshot and registry facts are replaced, never edited, so
+	 * an agent nothing happened to since the last build keeps its text without deriving it again.
+	 */
+	derive<T>(key: string, deps: readonly unknown[], derive: () => T): T {
+		const known = this.#derived.get(key);
+		if (known && known.deps.length === deps.length && known.deps.every((dep, i) => Object.is(dep, deps[i]))) {
+			known.build = this.#build;
+			return known.value as T;
+		}
+		const value = derive();
+		this.#derived.set(key, { deps, value, build: this.#build });
+		return value;
+	}
+
+	/** End a build: forget what it did not derive (agents gone, or no longer shown that way). */
+	sweep(): void {
+		for (const [key, entry] of this.#derived) if (entry.build !== this.#build) this.#derived.delete(key);
+		this.#build++;
 	}
 }
 
@@ -286,6 +311,20 @@ function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLik
 	return asked ? plainTexts.get(asked) : "";
 }
 
+/** Agent `id`'s {@link outcomeLine}, derived again only once what it reads changed. */
+function agentOutcome(
+	memory: TrayMemory,
+	id: string,
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+): string {
+	return memory.derive(
+		`outcome:${id}`,
+		[session !== undefined, session?.progress, session?.description, ref?.activity],
+		() => outcomeLine(session, ref),
+	);
+}
+
 /** {@link callDetail} of a call's intent. */
 const intentDetails = new HomeTextMemo(intent =>
 	previewLine(shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))), TRUNCATE_LENGTHS.CONTENT),
@@ -366,6 +405,8 @@ function runningDoing(progress: AgentProgress | undefined, activity: string | un
 }
 
 function agentDoing(
+	memory: TrayMemory,
+	id: string,
 	status: TspTrayStatus,
 	session: ObservableSession | undefined,
 	ref: AgentRecordLike | undefined,
@@ -379,7 +420,7 @@ function agentDoing(
 			// A revived agent's observer snapshot is its previous run's; the registry's gist is current.
 			return runningDoing(session?.status === "active" ? progress : undefined, ref?.activity);
 		case "done":
-			return plainDoing(outcomeLine(session, ref) || "Done");
+			return plainDoing(agentOutcome(memory, id, session, ref) || "Done");
 		case "failed": {
 			const error = job?.errorText ?? progress?.retryFailure?.errorMessage ?? "Failed";
 			return plainDoing(line(firstLine(error)));
@@ -426,6 +467,25 @@ function servedModel(session: ObservableSession | undefined, ref: AgentRecordLik
 	const served = session?.progress?.resolvedThinkingLevel;
 	const level = served ? (served !== "off" && served !== "inherit" ? served : undefined) : chip.level;
 	return line(level ? `${chip.text} · ${level}` : chip.text, TRUNCATE_LENGTHS.TITLE);
+}
+
+/**
+ * Agent `id`'s model badge: {@link agentModel} while it is `live`, else {@link servedModel};
+ * derived again only once what those read changed.
+ */
+function cardModel(
+	memory: TrayMemory,
+	id: string,
+	live: boolean,
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+): string {
+	const handle = ref?.session;
+	return memory.derive(
+		`model:${id}`,
+		[live, session?.progress, ref?.history, handle?.model, handle?.thinkingLevel, handle?.servingModel],
+		() => (live ? agentModel(session, ref) : servedModel(session, ref)),
+	);
 }
 
 /** `22%` (context fill) when known, else `12K tok`; empty when neither is. */
@@ -533,7 +593,7 @@ function agentItem(
 	}
 	const name = agentTitle(id);
 	const type = agentType(id, session, ref, name);
-	const doing = agentDoing(status, session, ref, job);
+	const doing = agentDoing(memory, id, status, session, ref, job);
 	const tools = session?.progress?.toolCount;
 	// A revived agent's observer snapshot is its previous run's: only a live session says what it is in now.
 	const waiting = status === "running" && session?.status === "active" && isWaitingOnOwnWork(session.progress);
@@ -556,23 +616,30 @@ function agentItem(
 		unread: input.unread(id),
 		...doing,
 		type,
-		model: isLive(status) ? agentModel(session, ref) : servedModel(session, ref),
+		model: cardModel(memory, id, isLive(status), session, ref),
 		tools,
 		stats: agentStats(session?.progress),
 		start: remembered.start,
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(session, doing.text),
+		look: agentHasLook(memory, id, session, doing.text),
 	};
 }
 
 /**
- * Whether an agent's closer look adds to its card: a task line other than
- * what the card says, or operations to list.
+ * Whether an agent's closer look ({@link trayAgentDetail}) adds to its card: operations to
+ * list, or a task line other than what the card says.
  */
-function agentHasLook(session: ObservableSession | undefined, text: string): boolean {
-	const detail = trayAgentDetail(session, 0);
-	return detail.tail.length > 0 || (detail.task !== "" && detail.task !== text);
+function agentHasLook(memory: TrayMemory, id: string, session: ObservableSession | undefined, text: string): boolean {
+	const progress = session?.progress;
+	if (
+		progress &&
+		(progress.recentTools.length > 0 ||
+			(session.status === "active" && (progress.currentTool || progress.streaming?.kind === "call")))
+	)
+		return true;
+	const task = memory.derive(`task:${id}`, [session?.description, progress], () => agentTask(session));
+	return task !== "" && task !== text;
 }
 
 /** How a finished agent ended, by its observer session and its registry ref, as first seen (see {@link TrayMemory.settled}). */
@@ -612,7 +679,10 @@ function finishedAgentItem(
 	const status = finishedStatus(memory, id, session, ref, job);
 	const name = agentTitle(id);
 	const type = agentType(id, session, ref, name);
-	const text = status === "failed" ? agentDoing(status, session, ref, job).text : outcomeLine(session, ref);
+	const text =
+		status === "failed"
+			? agentDoing(memory, id, status, session, ref, job).text
+			: agentOutcome(memory, id, session, ref);
 	const progress = session?.progress;
 	const metrics = ref?.history?.metrics;
 	const duration = progress?.durationMs || metrics?.durationMs || undefined;
@@ -645,13 +715,13 @@ function finishedAgentItem(
 		unread: input.unread(id),
 		...plainDoing(text),
 		type,
-		model: servedModel(session, ref),
+		model: cardModel(memory, id, false, session, ref),
 		tools,
 		stats,
 		start: acted - (duration ?? 0),
 		duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(session, text),
+		look: agentHasLook(memory, id, session, text),
 	};
 }
 
@@ -716,27 +786,36 @@ function doneEntry(
 	session: ObservableSession | undefined,
 ): TrayDoneEntry {
 	const status = finishedStatus(memory, ref.id, session, ref, input.agentJob(ref.id));
+	const openable = input.canOpen(ref);
 	const progress = session?.progress;
-	const metrics = ref.history?.metrics;
-	const duration = progress?.durationMs || metrics?.durationMs || 0;
-	const tools = progress?.toolCount || metrics?.tools || 0;
-	const cost = progress?.cost || metrics?.cost || 0;
-	const meta = [
-		servedModel(session, ref),
-		duration > 0 ? formatDuration(duration) : "",
-		tools > 0 ? formatCount("tool", tools) : "",
-		cost > 0 ? formatCost(cost) : "",
-	]
-		.filter(Boolean)
-		.join(" · ");
-	return {
-		id: ref.id,
-		name: agentTitle(ref.id),
+	const handle = ref.session;
+	const deps = [
 		status,
-		meta,
-		line: outcomeLine(session, ref),
-		openable: input.canOpen(ref),
-	};
+		openable,
+		session !== undefined,
+		progress,
+		session?.description,
+		ref.history,
+		ref.activity,
+		handle?.model,
+		handle?.thinkingLevel,
+		handle?.servingModel,
+	];
+	return memory.derive(`done:${ref.id}`, deps, () => {
+		const metrics = ref.history?.metrics;
+		const duration = progress?.durationMs || metrics?.durationMs || 0;
+		const tools = progress?.toolCount || metrics?.tools || 0;
+		const cost = progress?.cost || metrics?.cost || 0;
+		const meta = [
+			servedModel(session, ref),
+			duration > 0 ? formatDuration(duration) : "",
+			tools > 0 ? formatCount("tool", tools) : "",
+			cost > 0 ? formatCost(cost) : "",
+		]
+			.filter(Boolean)
+			.join(" · ");
+		return { id: ref.id, name: agentTitle(ref.id), status, meta, line: outcomeLine(session, ref), openable };
+	});
 }
 
 /** Finished agents (not Main, not at work) that have no card of their own, in their pinned places. */
@@ -745,7 +824,9 @@ function finishedRefs(input: TrayInput, memory: TrayMemory, carded: ReadonlySet<
 		.filter(
 			ref => ref.id !== MAIN_AGENT_ID && ref.kind !== "main" && !registryRunning(input, ref) && !carded.has(ref.id),
 		)
-		.sort((a, b) => byPlace(memory.place(a.id, a.createdAt), memory.place(b.id, b.createdAt)));
+		.map(ref => ({ ref, place: memory.place(ref.id, ref.createdAt) }))
+		.sort((a, b) => byPlace(a.place, b.place))
+		.map(placed => placed.ref);
 }
 
 /** Pinned places in order: creation time, then first sight. */
@@ -773,8 +854,9 @@ function doneItem(
 	const entries = newest
 		.slice(0, TRAY_DONE_LIST_LIMIT)
 		.map(ref => doneEntry(input, memory, ref, sessions.get(ref.id)));
-	const key = JSON.stringify(entries);
-	if (memory.doneEntries?.key !== key) memory.doneEntries = { key, entries };
+	const previous = memory.doneEntries;
+	if (previous?.length !== entries.length || previous.some((entry, i) => !sameFace(entry, entries[i]!)))
+		memory.doneEntries = entries;
 	const names = newest.map(ref => agentTitle(ref.id));
 	const shown = names.slice(0, TRAY_DONE_NAMES).join(", ");
 	const summary = names.length > TRAY_DONE_NAMES ? `${shown} +${names.length - TRAY_DONE_NAMES}` : shown;
@@ -788,7 +870,7 @@ function doneItem(
 		aria: `${name}, finished and delivered, ${summary}`,
 		count: done.length,
 		names: summary,
-		entries: memory.doneEntries.entries,
+		entries: memory.doneEntries!,
 		look: true,
 	};
 }
@@ -818,6 +900,13 @@ export interface TrayBuild {
  * across the switch.
  */
 export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild {
+	const build = buildCards(input, memory);
+	memory.sweep();
+	return build;
+}
+
+/** {@link buildTrayItems} before it ends the build. */
+function buildCards(input: TrayInput, memory: TrayMemory): TrayBuild {
 	const agents: TrayAgentItem[] = [];
 	const jobs: TrayItem[] = [];
 	const seen = new Set<string>();
@@ -825,7 +914,7 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	const refs = new Map<string, AgentRecordLike>();
 	const sessions = new Map<string, ObservableSession>();
 	const place = (id: string): { at: number; seq: number } =>
-		memory.place(id, refs.get(id)?.createdAt ?? sessions.get(id)?.lastUpdate ?? input.now);
+		memory.places.get(id) ?? memory.place(id, refs.get(id)?.createdAt ?? sessions.get(id)?.lastUpdate ?? input.now);
 	if (input.showAgents) {
 		for (const ref of input.refs) refs.set(ref.id, ref);
 		for (const session of input.sessions) if (session.kind === "subagent") sessions.set(session.id, session);
@@ -841,7 +930,8 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 		};
 		for (const session of sessions.values()) add(session.id, session);
 		for (const ref of input.refs) if (!seen.has(ref.id) && registryRunning(input, ref)) add(ref.id, undefined);
-		agents.sort((a, b) => byPlace(place(a.ref), place(b.ref)));
+		const placed = agents.map(item => ({ item, place: place(item.ref) })).sort((a, b) => byPlace(a.place, b.place));
+		for (let i = 0; i < placed.length; i++) agents[i] = placed[i]!.item;
 	} else {
 		memory.doneEntries = undefined;
 	}
@@ -879,28 +969,50 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	return { items: [...settled, ...jobs, ...(done ? [done] : [])], quiet };
 }
 
-/** Whether two builds show the same cards, in the same order, with the same faces (flat, compared field by field). */
-function sameFaces(a: readonly TrayItem[], b: readonly TrayItem[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) {
-		const x = a[i] as unknown as Record<string, unknown>;
-		const y = b[i] as unknown as Record<string, unknown>;
-		const keys = Object.keys(x);
-		if (keys.length !== Object.keys(y).length || keys.some(key => x[key] !== y[key])) return false;
+/** Whether two flat faces (cards, done entries) show the same, compared field by field. */
+function sameFace(a: object, b: object): boolean {
+	if (a === b) return true;
+	const x = a as Record<string, unknown>;
+	const y = b as Record<string, unknown>;
+	let count = 0;
+	for (const key in x) {
+		if (x[key] !== y[key]) return false;
+		count++;
 	}
-	return true;
+	for (const _ in y) count--;
+	return count === 0;
+}
+
+/**
+ * `next` with every card whose face is unchanged since `previous` kept as the previous object, so
+ * the dock keeps that card's node; `previous` itself when nothing changed.
+ */
+function keepFaces(previous: readonly TrayItem[], next: TrayItem[]): readonly TrayItem[] {
+	const byKey = new Map<string, TrayItem>();
+	for (const item of previous) byKey.set(item.key, item);
+	let same = previous.length === next.length;
+	for (let i = 0; i < next.length; i++) {
+		const old = byKey.get(next[i]!.key);
+		if (old && sameFace(old, next[i]!)) next[i] = old;
+		same &&= next[i] === previous[i];
+	}
+	return same ? previous : next;
 }
 
 function isLive(status: TspTrayStatus): boolean {
 	return status === "queued" || status === "running";
 }
 
+/** The task line of an agent's closer look: what it was asked, as plain text. */
+function agentTask(session: ObservableSession | undefined): string {
+	const progress = session?.progress;
+	return plainTexts.get(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "");
+}
+
 /** An agent's task and last operations, from its observer session. */
 export function trayAgentDetail(session: ObservableSession | undefined, now: number): TrayAgentDetail {
 	const progress = session?.progress;
-	const task = plainTexts.get(
-		session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "",
-	);
+	const task = agentTask(session);
 	if (!progress) return { task, tail: [] };
 	const active = session?.status === "active";
 	const current = active ? progress.currentTool : undefined;
@@ -1127,10 +1239,13 @@ export class TrayFeed {
 	/** Rebuild the cards and the closer look's detail; true when anything shown changed. */
 	refresh(): boolean {
 		const input = this.#host.input();
-		const { items, quiet } = buildTrayItems(input, this.#memory);
+		const build = buildTrayItems(input, this.#memory);
 		const model = this.#model;
+		const quiet = build.quiet;
+		const previous = model.items.peek();
+		const items = keepFaces(previous, build.items);
 		let changed = false;
-		if (!sameFaces(model.items.peek(), items)) {
+		if (items !== previous) {
 			model.items.set(items);
 			changed = true;
 		}

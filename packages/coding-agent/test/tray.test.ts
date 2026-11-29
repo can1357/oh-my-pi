@@ -783,6 +783,34 @@ describe("TrayFeed", () => {
 			.filter(node => role(node) === "omp.tray.card")
 			.map(node => node.p && Reflect.get(node.p, "ref"));
 
+	it("keeps the cards nothing happened to and redraws those whose facts were replaced", () => {
+		const f = seeded();
+		const { tray } = setup(f);
+		tray.feed.refresh();
+		const before = new Map(tray.model.items.peek().map(item => [item.ref, item]));
+
+		// Nothing changed: the same list.
+		const items = tray.model.items.peek();
+		tray.feed.refresh();
+		expect(tray.model.items.peek()).toBe(items);
+
+		// A new progress frame for Scout; the registry replaces Old's history in place.
+		f.sessions[0] = observed("Scout", "active", { currentTool: "read", currentToolStartMs: 41_000, toolCount: 3 });
+		f.refs[2]!.history = {
+			resolvedModel: "anthropic/claude-haiku-4-5",
+			metrics: { tokens: 10, requests: 1, tools: 2, cost: 0, durationMs: 0 },
+		};
+		tray.feed.refresh();
+		const after = new Map(tray.model.items.peek().map(item => [item.ref, item]));
+		expect(after.get("Review")).toBe(before.get("Review"));
+		expect(after.get("bg_1")).toBe(before.get("bg_1"));
+		expect(after.get("Scout")).toMatchObject({ tools: 3 });
+		const done = after.get("done");
+		expect(done?.item === "done" && done.entries.find(entry => entry.id === "Old")?.meta).toBe(
+			"claude-haiku-4-5 · 2 tools",
+		);
+	});
+
 	it("routes each event: open, stop, dismiss and the jobs sheet; the done card and `agents.open` open nothing", () => {
 		const { host, tray } = setup(seeded());
 		tray.describe();
