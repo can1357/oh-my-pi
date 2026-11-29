@@ -51,6 +51,13 @@ describe("status line model segment", () => {
 		expect(text(facts, options)).toBe(expected);
 	});
 
+	it("marks blocked priority in the model status, then clears the icon when priority is off", () => {
+		const settings = effectiveStatusSettings({ sessionAccent: false });
+		const blocked = segmentView("model", { ...opus, fastBlocked: true }, settings);
+		expect(blocked?.spans).toContainEqual({ t: " >>", s: "error" });
+		expect(segmentView("model", opus, settings)?.spans).not.toContainEqual({ t: " >>", s: "error" });
+	});
+
 	const dirty: StatusFacts = {
 		...opus,
 		model: { id: "claude\nopus\t4-8", name: "Claude Opus 4.8", provider: "anthropic", thinking: false },
@@ -58,6 +65,7 @@ describe("status line model segment", () => {
 	const id = { display: "id", showProvider: true } as const;
 	it.each([
 		[{ ...opus, fastTier: "priority" }, {}, "Opus 4.8 >>"],
+		[{ ...opus, fastBlocked: true }, {}, "Opus 4.8 >>"],
 		[{ ...opus, fastTier: "ultrafast" }, {}, "Opus 4.8 >>>"],
 		[dirty, id, "anthropic/claude opus 4-8"],
 	] as const)("renders the model label %p on one terminal row", (facts, options, expected) => {

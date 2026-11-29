@@ -507,6 +507,12 @@ remain `true` while `fastModeActive` is `false`. An explicit `set_fast_mode`
 enable expresses retry intent and clears that fallback so the provider attempt
 is re-armed.
 
+When an activity lease supplies priority, `fastModeActive` can be `true`
+without a selected family tier. It is `false` if the provider withheld or
+refused priority, or if usage reports make the lease ineligible. The TUI
+shows a red fast-mode icon and `/fast status` reports `blocked` in those
+cases. An explicit `set_fast_mode` enable asks for priority again.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for

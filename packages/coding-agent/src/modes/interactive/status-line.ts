@@ -77,6 +77,7 @@ let shortHostname: string | undefined;
 /** Session members the facts read beyond {@link AgentViewSession}; optional so collab replicas still draw. */
 interface StatusSessionExtras {
 	readonly isStreaming?: boolean;
+	fastModeState?(): "off" | "active" | "blocked";
 	getPromptCacheStatus?(nowMs: number, nextTokens?: number): StatusFacts["promptCache"];
 	getAdvisorStatusOverview?(): {
 		configured: boolean;
@@ -736,8 +737,9 @@ export class SessionStatusLine implements StatusLineModel {
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
 		this.#syncPricingTimer(segments.includes("cost") ? model?.cost : undefined, now);
+		const fastState = session.fastModeState?.();
 		const fastTier =
-			model && session.isFastModeActive()
+			model && (fastState === undefined ? session.isFastModeActive() : fastState === "active")
 				? session.effectiveServiceTier(model) === "ultrafast"
 					? "ultrafast"
 					: "priority"
@@ -751,6 +753,7 @@ export class SessionStatusLine implements StatusLineModel {
 				? { autoResolvedLevel: session.autoResolvedThinkingLevel() }
 				: {}),
 			...(fastTier ? { fastTier } : {}),
+			...(fastState === "blocked" ? { fastBlocked: true } : {}),
 			...(advisorStatuses.length > 0
 				? {
 						advisor: {
