@@ -183,6 +183,11 @@ export interface CompletionRecord {
 	prompt?: string;
 	/** Reply text as the model produced it, before parsing. */
 	reply?: string;
+	/**
+	 * Composer predictions: whether the reply was offered as the composer's suggestion. Absent on other side
+	 * channels and on records written before it existed.
+	 */
+	offered?: boolean;
 }
 
 /** Usage from a model call that does not belong in the conversation transcript. */

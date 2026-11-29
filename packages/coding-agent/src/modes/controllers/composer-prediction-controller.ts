@@ -6,7 +6,7 @@ import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
-import { completionRecord } from "../../session/model-usage-journal";
+import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
@@ -190,8 +190,16 @@ export class ComposerPredictionController {
 			} else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") {
 				return;
 			} else if (entry.type === "model_usage" && entry.purpose === USAGE_PURPOSE) {
-				// A missing, failed or declined latest reply must not revive an older prediction.
-				if (entry.stopReason !== "stop" || entry.activeLeafId !== undefined || !entry.completion?.reply) return;
+				// A missing, failed, declined or never-offered latest reply must not revive an older prediction.
+				// Records written before `offered` existed are taken at their reply.
+				if (
+					entry.stopReason !== "stop" ||
+					entry.activeLeafId !== undefined ||
+					entry.completion?.offered === false ||
+					!entry.completion?.reply
+				) {
+					return;
+				}
 				const alternatives = cfgComposerPredictionAlternatives.get(this.#ctx.settings);
 				// Legacy records do not say whether newlines separated alternatives or wrapped one reply.
 				if (!alternatives && /[\r\n]/.test(entry.completion.reply.trim())) return;
@@ -303,6 +311,9 @@ export class ComposerPredictionController {
 		const deadline = AbortSignal.timeout(this.#deadlineMs);
 		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
+		let offeredReply: string | undefined;
+		// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
+		// offered. Attempts that did not finish are journaled as they arrive.
 		let pendingUsage: AssistantMessage | undefined;
 		try {
 			const { replyText } = await source.session.runEphemeralTurn({
@@ -314,28 +325,31 @@ export class ComposerPredictionController {
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => {
-					if (pendingUsage) this.#recordUsage(source, pendingUsage, false);
+					if (pendingUsage) this.#recordUsage(source, pendingUsage);
 					pendingUsage = undefined;
 					if (message.stopReason === "stop") pendingUsage = message;
-					else this.#recordUsage(source, message, false);
+					else this.#recordUsage(source, message);
 				},
 			});
 			const choices = parseReply(replyText, alternatives);
-			outcome = deadline.aborted ? "timeout" : this.#offer(source, abort, choices);
-			if (outcome === "offered") offered = choices?.length;
+			outcome = this.#offer(source, abort, choices);
+			if (outcome === "offered") {
+				offered = choices?.length;
+				offeredReply = replyText;
+			}
 		} catch (error) {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
-			if (pendingUsage) this.#recordUsage(source, pendingUsage, outcome === "offered");
+			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
 
 	/** Offer settled alternatives as the composer prediction when it is still wanted; returns how it settled. */
 	#offer(source: PredictionSource, abort: AbortController, choices: string[] | undefined): PredictionOutcome {
-		if (this.#abort !== abort || abort.signal.aborted) return "cancelled";
+		if (this.#abort !== abort) return "cancelled";
 		if (!this.#isCurrent(source)) return "stale";
 		if (!choices) return "skipped";
 		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
@@ -343,8 +357,20 @@ export class ComposerPredictionController {
 		return "offered";
 	}
 
-	#recordUsage(source: PredictionSource, message: AssistantMessage, keepReply: boolean): void {
+	/**
+	 * Journal one billed attempt. A finished reply records whether it was `offered`, the only kind `restore()` revives;
+	 * an offered one keeps the text that was offered, which a provider's final message can lack.
+	 */
+	#recordUsage(source: PredictionSource, message: AssistantMessage, offeredReply?: string): void {
 		try {
+			// The prompt is a static template, so only the reply is kept.
+			const completion = completionRecord(undefined, message);
+			if (message.stopReason === "stop") {
+				completion.offered = offeredReply !== undefined;
+				if (offeredReply !== undefined && offeredReply.length <= COMPLETION_TEXT_MAX_CHARS) {
+					completion.reply = offeredReply;
+				}
+			}
 			source.session.sessionManager.appendModelUsage(
 				{
 					purpose: USAGE_PURPOSE,
@@ -356,8 +382,7 @@ export class ComposerPredictionController {
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
-					// Only offered replies can be restored; cancelled requests still keep their billed usage.
-					...(keepReply ? { completion: completionRecord(undefined, message) } : {}),
+					completion,
 				},
 				{ sessionId: source.sessionId, parentId: source.leafId },
 			);
