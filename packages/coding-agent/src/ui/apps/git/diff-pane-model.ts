@@ -395,26 +395,28 @@ export class DiffPaneModel {
 		const key = `${this.#docVersion}\u0000${mode}\u0000${wrap}\u0000${width}`;
 		if (this.#layoutCache?.key === key) return this.#layoutCache.visuals;
 		const visuals: Visual[] = [];
-		const spans = (text: string, textWidth: number): (WrapSpan | undefined)[] =>
-			wrap ? wrapDiffLine(text, textWidth) : [undefined];
+		const spans = (text: string, textWidth: number, measuredWidth: number): (WrapSpan | undefined)[] =>
+			wrap ? wrapDiffLine(text, textWidth, measuredWidth) : [undefined];
 		const lines = (row: DiffRow, rowIndex: number, textWidth: number): void => {
 			if (row.kind === "change") {
-				for (const span of spans(row.oldText, textWidth))
+				for (const span of spans(row.oldText, textWidth, row.oldWidth))
 					visuals.push({ t: "line", row, side: "old", span, rowIndex });
-				for (const span of spans(row.newText, textWidth))
+				for (const span of spans(row.newText, textWidth, row.newWidth))
 					visuals.push({ t: "line", row, side: "new", span, rowIndex });
 				return;
 			}
 			const side = row.kind === "del" ? "old" : row.kind === "add" ? "new" : "both";
-			for (const span of spans(side === "old" ? row.oldText : row.newText, textWidth))
+			const text = side === "old" ? row.oldText : row.newText;
+			const measuredWidth = side === "old" ? row.oldWidth : row.newWidth;
+			for (const span of spans(text, textWidth, measuredWidth))
 				visuals.push({ t: "line", row, side, span, rowIndex });
 		};
 		switch (mode) {
 			case "split": {
 				const textWidth = this.splitTextWidth(width);
 				doc.rows.forEach((row, rowIndex) => {
-					const old = spans(row.oldText, textWidth);
-					const next = spans(row.newText, textWidth);
+					const old = spans(row.oldText, textWidth, row.oldWidth);
+					const next = row.kind === "context" ? old : spans(row.newText, textWidth, row.newWidth);
 					for (let i = 0; i < Math.max(old.length, next.length); i++)
 						visuals.push({ t: "split", row, oldSpan: old[i], newSpan: next[i], rowIndex });
 				});
@@ -438,7 +440,8 @@ export class DiffPaneModel {
 				const textWidth = this.fileTextWidth(width);
 				doc.fileLines.forEach((line, index) => {
 					const rowIndex = doc.rowIndexByNewLine[index + 1] ?? -1;
-					for (const span of spans(line.text, textWidth)) visuals.push({ t: "file", index, span, rowIndex });
+					for (const span of spans(line.text, textWidth, line.width))
+						visuals.push({ t: "file", index, span, rowIndex });
 				});
 				break;
 			}

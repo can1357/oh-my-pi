@@ -125,7 +125,7 @@ describe("git diff pane word wrap", () => {
 		expect(next[0]?.newBody).toBe(SHORT_LINE);
 		// Only the row that starts a side's text carries its number.
 		expect(old.map(row => row.oldGutter)).toEqual(["1", ""]);
-		expect(next.map(row => row.newGutter)).toEqual(["1"]);
+		expect(old.map(row => row.newGutter)).toEqual(["1", ""]);
 	});
 
 	test("keeps wide and combining clusters intact when a line wraps", () => {
@@ -230,6 +230,32 @@ describe("git diff pane word wrap", () => {
 		// The continuation row starts at the text margin: the whitespace the break
 		// consumed is dropped, not re-emitted.
 		expect(bodies[1]?.startsWith("word")).toBe(true);
+	});
+
+	test("keeps a word that fits the exact margin on the same row", () => {
+		// Regression: checking whether the trailing space fits before recording the
+		// break pushed `efghi` onto its own row even though `abcd efghi` is 10 cells.
+		const pane = new DiffPane();
+		pane.mode = "file";
+		pane.wrap = true;
+		const doc = buildDiffDocument("", "abcd efghi jklm nopqr\n", "exact.txt");
+		pane.setDocument(doc, "ready");
+		// fileTextWidth = width - gutterWidth - 5; with gutterWidth=3, width=18 -> textWidth=10.
+		const width = 10 + doc.gutterWidth + 5;
+		expect(fileRows(pane, width)).toEqual(["abcd efghi", "jklm nopqr"]);
+	});
+
+	test("moves an indented word whole when it fits an empty row", () => {
+		// Regression: leading spaces never established a break, so `    abcdefg` at
+		// 10 cells hard-split to `    abcdef` / `g` even though `abcdefg` fits whole.
+		const pane = new DiffPane();
+		pane.mode = "file";
+		pane.wrap = true;
+		const doc = buildDiffDocument("", "    abcdefg\n", "indent-fit.txt");
+		pane.setDocument(doc, "ready");
+		const width = 10 + doc.gutterWidth + 5;
+		expect(pane.layout(width)).toHaveLength(2);
+		expect(fileBodies(pane, width)).toEqual(["abcdefg"]);
 	});
 
 	test("leaves the unwrapped view as a single panned row per line", () => {
