@@ -768,10 +768,51 @@
               content.innerHTML = getTreeNodeDisplayHtml(entry, flatNode.node.label);
             }
 
+            div.tabIndex = 0;
+            div.setAttribute('role', 'button');
             div.appendChild(prefixSpan);
             div.appendChild(marker);
             div.appendChild(content);
-            div.addEventListener('click', () => navigateTo(row.navigationId || entry.id, 'target', null, row.anchorId));
+            const activateNode = (viaKeyboard) => {
+              const navId = row.navigationId || entry.id;
+              const anchorId = row.anchorId;
+              navigateTo(navId, 'target', null, anchorId);
+              if (isMobileLayout()) {
+                closeSidebar(false);
+                const targetEl = document.getElementById(anchorId || `${sessionContext.idPrefix}${navId}`);
+                if (targetEl) {
+                  if (!targetEl.hasAttribute('tabindex')) targetEl.setAttribute('tabindex', '-1');
+                  targetEl.focus?.();
+                } else {
+                  hamburger?.focus?.();
+                }
+              } else if (viaKeyboard) {
+                const nodes = container.querySelectorAll('.tree-node');
+                let targetNode = null;
+                for (const n of nodes) {
+                  if (anchorId ? n.dataset.anchorId === anchorId : (n.dataset.pathId === pathId && !n.dataset.anchorId)) {
+                    targetNode = n;
+                    break;
+                  }
+                }
+                if (!targetNode) {
+                  for (const n of nodes) {
+                    if (n.dataset.pathId === pathId) {
+                      targetNode = n;
+                      break;
+                    }
+                  }
+                }
+                targetNode?.focus?.();
+              }
+            };
+            div.addEventListener('click', () => activateNode(false));
+            div.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                activateNode(true);
+              }
+            });
 
             container.appendChild(div);
           }
@@ -875,10 +916,11 @@
               previewHighlighted = escapeHtml(previewCode);
             }
 
-            return `<div class="tool-output expandable" onclick="this.classList.toggle('expanded')">
-              <div class="output-preview"><pre><code class="hljs">${previewHighlighted}</code></pre>
-              <div class="expand-hint">... (${remaining} more lines)</div></div>
-              <div class="output-full"><pre><code class="hljs">${highlighted}</code></pre></div></div>`;
+            const expandLabel = `... (${remaining} more lines)`;
+            return `<div class="tool-output expandable">
+              <div class="output-preview"><pre><code class="hljs">${previewHighlighted}</code></pre></div>
+              <div class="output-full"><pre><code class="hljs">${highlighted}</code></pre></div>
+              <div class="expand-hint" role="button" tabindex="0" aria-expanded="false" data-collapsed-label="${escapeHtml(expandLabel)}" data-expanded-label="Show less">${escapeHtml(expandLabel)}</div></div>`;
           }
 
           return `<div class="tool-output"><pre><code class="hljs">${highlighted}</code></pre></div>`;
@@ -886,17 +928,19 @@
 
         // Plain text output
         if (remaining > 0) {
-          let out = '<div class="tool-output expandable" onclick="this.classList.toggle(\'expanded\')">';
+          const expandLabel = `... (${remaining} more lines)`;
+          let out = '<div class="tool-output expandable">';
           out += '<div class="output-preview">';
           for (const line of displayLines) {
             out += `<div>${escapeHtml(replaceTabs(line))}</div>`;
           }
-          out += `<div class="expand-hint">... (${remaining} more lines)</div></div>`;
+          out += '</div>';
           out += '<div class="output-full">';
           for (const line of lines) {
             out += `<div>${escapeHtml(replaceTabs(line))}</div>`;
           }
-          out += '</div></div>';
+          out += '</div>';
+          out += `<div class="expand-hint" role="button" tabindex="0" aria-expanded="false" data-collapsed-label="${escapeHtml(expandLabel)}" data-expanded-label="Show less">${escapeHtml(expandLabel)}</div></div>`;
           return out;
         }
 
@@ -1116,8 +1160,8 @@
        * Render the copy-link button HTML for a message.
        */
       function renderCopyLinkButton(entryId) {
-        return `<button class="copy-link-btn" data-entry-id="${entryId}" title="Copy link to this message">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        return `<button type="button" class="copy-link-btn" data-entry-id="${entryId}" title="Copy link to this message" aria-label="Copy link to this message">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
           </svg>
@@ -1143,7 +1187,7 @@
               if (images.length > 0) {
                 html += '<div class="message-images">';
                 for (const img of images) {
-                  html += `<img src="data:${img.mimeType};base64,${img.data}" class="message-image" />`;
+                  html += `<img src="data:${img.mimeType};base64,${img.data}" class="message-image" alt="User attachment" tabindex="0" role="button" />`;
                 }
                 html += '</div>';
               }
@@ -1192,7 +1236,7 @@
                   <div class="thinking-collapsed">Thinking ...</div>
                 </div>`;
               } else if (block.type === 'image') {
-                html += `<div class="message-images" id="${blockId}"><img src="data:${block.mimeType};base64,${block.data}" class="message-image" /></div>`;
+                html += `<div class="message-images" id="${blockId}"><img src="data:${block.mimeType};base64,${block.data}" class="message-image" alt="Assistant attachment" tabindex="0" role="button" /></div>`;
               } else if (block.type === 'toolCall') {
                 html += renderToolCall(block, sctx, blockId);
               }
@@ -1251,8 +1295,8 @@
 
 
         if (entry.type === 'compaction') {
-          return `<div class="compaction" id="${entryId}" onclick="this.classList.toggle('expanded')">
-            <div class="compaction-label">[compaction]</div>
+          return `<div class="compaction" id="${entryId}">
+            <div class="compaction-label" role="button" tabindex="0" aria-expanded="false">[compaction]</div>
             <div class="compaction-collapsed">Compacted from ${entry.tokensBefore.toLocaleString()} tokens</div>
             <div class="compaction-content"><strong>Compacted from ${entry.tokensBefore.toLocaleString()} tokens</strong>\n\n${escapeHtml(entry.summary)}</div>
           </div>`;
@@ -1368,8 +1412,8 @@
         if (!activeSessionKey && tools && tools.length > 0) {
           const namesHtml = tools.map(t => `<span class="tool-name-chip">${escapeHtml(t.name)}</span>`).join('');
           const fullHtml = tools.map(t => `<div class="tool-item"><span class="tool-item-name">${escapeHtml(t.name)}</span> - <span class="tool-item-desc">${escapeHtml(t.description)}</span></div>`).join('');
-          html += `<div class="tools-list collapsed" onclick="this.classList.toggle('collapsed')">
-            <div class="tools-header">Available Tools (${tools.length})</div>
+          html += `<div class="tools-list collapsed">
+            <div class="tools-header" role="button" tabindex="0" aria-expanded="false">Available Tools (${tools.length})</div>
             <div class="tools-collapsed">${namesHtml}</div>
             <div class="tools-content">${fullHtml}</div>
           </div>`;
@@ -1451,6 +1495,23 @@
             const shareUrl = buildShareUrl(entryId);
             copyToClipboard(shareUrl, btn);
           });
+        });
+
+        // Attach copy buttons to markdown code blocks
+        messagesEl.querySelectorAll('.markdown-content pre').forEach(pre => {
+          if (pre.querySelector('.code-copy-btn')) return;
+          const codeEl = pre.querySelector('code');
+          if (!codeEl) return;
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'code-copy-btn';
+          copyBtn.setAttribute('aria-label', 'Copy code');
+          copyBtn.textContent = 'Copy';
+          copyBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            copyToClipboard(codeEl.textContent || '', copyBtn);
+          });
+          pre.appendChild(copyBtn);
         });
 
         // Use setTimeout(0) to ensure DOM is fully laid out before scrolling
@@ -1535,8 +1596,11 @@
       // Filter buttons
       document.querySelectorAll('.filter-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-          document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-          btn.classList.add('active');
+          document.querySelectorAll('.filter-btn').forEach(b => {
+            const isActive = b === btn;
+            b.classList.toggle('active', isActive);
+            b.setAttribute('aria-pressed', String(isActive));
+          });
           filterMode = btn.dataset.filter;
           forceTreeRerender();
         });
@@ -1557,7 +1621,7 @@
       function getSidebarBounds() {
         const rootStyles = getComputedStyle(document.documentElement);
         const minWidth = parseFloat(rootStyles.getPropertyValue('--sidebar-min-width')) || 240;
-        const maxWidth = parseFloat(rootStyles.getPropertyValue('--sidebar-max-width')) || 720;
+        const maxWidth = parseFloat(rootStyles.getPropertyValue('--sidebar-max-width')) || 840;
         const viewportMaxWidth = window.innerWidth - MIN_CONTENT_WIDTH;
         return {
           minWidth,
@@ -1565,13 +1629,19 @@
         };
       }
 
-      function clampSidebarWidth(width) {
-        const { minWidth, maxWidth } = getSidebarBounds();
-        return Math.max(minWidth, Math.min(maxWidth, width));
+      function clampSidebarWidth(width, bounds = getSidebarBounds()) {
+        return Math.max(bounds.minWidth, Math.min(bounds.maxWidth, width));
       }
 
       function applySidebarWidth(width) {
-        document.documentElement.style.setProperty('--sidebar-width', `${Math.round(clampSidebarWidth(width))}px`);
+        const bounds = getSidebarBounds();
+        const clamped = Math.round(clampSidebarWidth(width, bounds));
+        document.documentElement.style.setProperty('--sidebar-width', `${clamped}px`);
+        if (sidebarResizer) {
+          sidebarResizer.setAttribute('aria-valuenow', String(clamped));
+          sidebarResizer.setAttribute('aria-valuemin', String(Math.round(bounds.minWidth)));
+          sidebarResizer.setAttribute('aria-valuemax', String(Math.round(bounds.maxWidth)));
+        }
       }
 
       function loadSidebarWidth() {
@@ -1646,28 +1716,234 @@
           saveSidebarWidth(280);
         });
 
-        window.addEventListener('resize', () => {
+        sidebarResizer.addEventListener('keydown', (e) => {
           if (isMobileLayout()) return;
+          const step = e.shiftKey ? 48 : 16;
+          const current = parseFloat(sidebarResizer.getAttribute('aria-valuenow')) || 280;
+          const { minWidth, maxWidth } = getSidebarBounds();
+          let next = null;
+          if (e.key === 'ArrowLeft') next = current - step;
+          else if (e.key === 'ArrowRight') next = current + step;
+          else if (e.key === 'Home') next = minWidth;
+          else if (e.key === 'End') next = maxWidth;
+          else if (e.key === 'Enter' || e.key === '0') next = 280;
+          if (next !== null) {
+            e.preventDefault();
+            applySidebarWidth(next);
+            saveSidebarWidth(next);
+          }
+        });
+
+        window.addEventListener('resize', () => {
+          if (isMobileLayout()) {
+            syncModalInert();
+            return;
+          }
+          if (sidebar.classList.contains('open')) closeSidebar(false);
+          else syncModalInert();
           applySidebarWidth(sidebar.getBoundingClientRect().width);
         });
       }
 
       setupSidebarResize();
 
-      hamburger.addEventListener('click', () => {
+      const sidebarCloseBtn = document.getElementById('sidebar-close');
+      const skipLink = document.querySelector('.skip-link');
+      const topbar = document.querySelector('.topbar');
+      const workspace = document.getElementById('workspace');
+      const imageModal = document.getElementById('image-modal');
+      const modalImage = document.getElementById('modal-image');
+      const imageModalClose = document.getElementById('image-modal-close');
+      let lastSidebarTrigger = null;
+      let lastImageTrigger = null;
+
+      const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+      function setInert(el, value) {
+        if (!el) return;
+        el.inert = value;
+        if (value) el.setAttribute('inert', '');
+        else el.removeAttribute('inert');
+      }
+
+      function syncModalInert() {
+        const modalOpen = Boolean(imageModal?.classList.contains('open'));
+        const mobileLayout = isMobileLayout();
+        const drawerOpen = sidebar.classList.contains('open') && mobileLayout;
+        const closedMobileDrawer = mobileLayout && !sidebar.classList.contains('open');
+        setInert(skipLink, modalOpen || drawerOpen);
+        setInert(topbar, modalOpen || drawerOpen);
+        setInert(sidebarResizer, modalOpen || drawerOpen);
+        setInert(workspace, modalOpen || drawerOpen);
+        setInert(sidebar, modalOpen || closedMobileDrawer);
+      }
+
+      syncModalInert();
+
+      function getFocusableElements(root) {
+        if (!root) return [];
+        return Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
+          if (el.hidden || el.closest('[hidden], [inert]')) return false;
+          const style = getComputedStyle(el);
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        });
+      }
+
+      function trapFocusInContainer(e, container) {
+        const focusables = getFocusableElements(container);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !container.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !container.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+
+      const openSidebar = () => {
+        lastSidebarTrigger = document.activeElement || hamburger;
         sidebar.classList.add('open');
         overlay.classList.add('open');
-        hamburger.style.display = 'none';
-      });
-
-      const closeSidebar = () => {
-        sidebar.classList.remove('open');
-        overlay.classList.remove('open');
-        hamburger.style.display = '';
+        sidebar.setAttribute('aria-modal', 'true');
+        hamburger.setAttribute('aria-expanded', 'true');
+        syncModalInert();
+        sidebarCloseBtn?.focus?.();
       };
 
-      overlay.addEventListener('click', closeSidebar);
-      document.getElementById('sidebar-close').addEventListener('click', closeSidebar);
+      const closeSidebar = (restoreFocus = false) => {
+        const wasOpen = sidebar.classList.contains('open');
+        sidebar.classList.remove('open');
+        overlay.classList.remove('open');
+        sidebar.removeAttribute('aria-modal');
+        hamburger.setAttribute('aria-expanded', 'false');
+        syncModalInert();
+        if (restoreFocus && wasOpen && isMobileLayout()) {
+          (lastSidebarTrigger || hamburger)?.focus?.();
+        }
+        lastSidebarTrigger = null;
+      };
+
+      hamburger.addEventListener('click', () => {
+        if (sidebar.classList.contains('open')) closeSidebar(true);
+        else openSidebar();
+      });
+
+      overlay.addEventListener('click', () => closeSidebar(true));
+      sidebarCloseBtn?.addEventListener('click', () => closeSidebar(true));
+
+      // Image modal with focus management
+      const openImageModal = (src, alt, triggerEl) => {
+        if (!imageModal || !modalImage) return;
+        lastImageTrigger = triggerEl || document.activeElement;
+        modalImage.src = src;
+        modalImage.alt = alt || 'Expanded attachment';
+        imageModal.classList.add('open');
+        imageModal.setAttribute('aria-hidden', 'false');
+        syncModalInert();
+        imageModalClose?.focus?.();
+      };
+
+      const closeImageModal = () => {
+        if (!imageModal || !imageModal.classList.contains('open')) return;
+        imageModal.classList.remove('open');
+        imageModal.setAttribute('aria-hidden', 'true');
+        if (modalImage) modalImage.src = '';
+        syncModalInert();
+        lastImageTrigger?.focus?.();
+        lastImageTrigger = null;
+      };
+
+      imageModalClose?.addEventListener('click', closeImageModal);
+      imageModal?.addEventListener('click', (e) => {
+        if (e.target === imageModal) closeImageModal();
+      });
+
+      function findDirectChild(container, className) {
+        for (const child of container.children) {
+          if (child.classList.contains(className)) return child;
+        }
+        return null;
+      }
+
+      function setDisclosureExpanded(container, expanded) {
+        if (!container) return;
+        if (container.classList.contains('tool-output') && container.classList.contains('expandable')) {
+          container.classList.toggle('expanded', expanded);
+          const hint = findDirectChild(container, 'expand-hint');
+          if (hint) {
+            hint.setAttribute('aria-expanded', String(expanded));
+            const label = expanded ? hint.dataset.expandedLabel : hint.dataset.collapsedLabel;
+            if (label) hint.textContent = label;
+          }
+        } else if (container.classList.contains('compaction')) {
+          container.classList.toggle('expanded', expanded);
+          const label = findDirectChild(container, 'compaction-label');
+          if (label) label.setAttribute('aria-expanded', String(expanded));
+        } else if (container.classList.contains('tools-list')) {
+          container.classList.toggle('collapsed', !expanded);
+          const headerEl = findDirectChild(container, 'tools-header');
+          if (headerEl) headerEl.setAttribute('aria-expanded', String(expanded));
+        }
+      }
+
+      function toggleDisclosureContainer(container) {
+        if (!container) return;
+        if (container.classList.contains('tools-list')) {
+          setDisclosureExpanded(container, container.classList.contains('collapsed'));
+        } else {
+          setDisclosureExpanded(container, !container.classList.contains('expanded'));
+        }
+      }
+
+      const contentEl = document.getElementById('content');
+      contentEl?.addEventListener('click', (e) => {
+        const img = e.target?.closest?.('.message-image');
+        if (img) {
+          openImageModal(img.src, img.alt, img);
+          return;
+        }
+        const expandHint = e.target?.closest?.('.expand-hint');
+        if (expandHint && expandHint.parentElement?.classList?.contains('expandable')) {
+          toggleDisclosureContainer(expandHint.parentElement);
+          return;
+        }
+        const compactionTrigger = e.target?.closest?.('.compaction-label, .compaction-collapsed');
+        if (compactionTrigger && compactionTrigger.parentElement?.classList?.contains('compaction')) {
+          toggleDisclosureContainer(compactionTrigger.parentElement);
+          return;
+        }
+        const toolsTrigger = e.target?.closest?.('.tools-header, .tools-collapsed');
+        if (toolsTrigger && toolsTrigger.parentElement?.classList?.contains('tools-list')) {
+          toggleDisclosureContainer(toolsTrigger.parentElement);
+        }
+      });
+      contentEl?.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const target = e.target;
+        if (!target) return;
+        if (target.classList?.contains('message-image')) {
+          e.preventDefault();
+          openImageModal(target.src, target.alt, target);
+        } else if (target.classList?.contains('expand-hint') && target.parentElement?.classList?.contains('expandable')) {
+          e.preventDefault();
+          toggleDisclosureContainer(target.parentElement);
+        } else if (target.classList?.contains('compaction-label') && target.parentElement?.classList?.contains('compaction')) {
+          e.preventDefault();
+          toggleDisclosureContainer(target.parentElement);
+        } else if (target.classList?.contains('tools-header') && target.parentElement?.classList?.contains('tools-list')) {
+          e.preventDefault();
+          toggleDisclosureContainer(target.parentElement);
+        }
+      });
 
       // Toggle states
       let thinkingExpanded = false;
@@ -1686,25 +1962,41 @@
       const toggleToolOutputs = () => {
         toolOutputsExpanded = !toolOutputsExpanded;
         document.querySelectorAll('.tool-output.expandable').forEach(el => {
-          el.classList.toggle('expanded', toolOutputsExpanded);
+          setDisclosureExpanded(el, toolOutputsExpanded);
         });
         document.querySelectorAll('.compaction').forEach(el => {
-          el.classList.toggle('expanded', toolOutputsExpanded);
+          setDisclosureExpanded(el, toolOutputsExpanded);
         });
       };
 
       // Keyboard shortcuts
       document.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') {
+          if (imageModal?.classList.contains('open')) {
+            trapFocusInContainer(e, imageModal);
+            return;
+          }
+          if (sidebar.classList.contains('open') && isMobileLayout()) {
+            trapFocusInContainer(e, sidebar);
+            return;
+          }
+        }
         if (e.key === 'Escape') {
           if (e.defaultPrevented || e.composedPath().some(node => node.tagName === 'OMP-SESSION-TRACE')) return;
+          if (imageModal?.classList.contains('open')) {
+            e.preventDefault();
+            closeImageModal();
+            return;
+          }
+          if (sidebar.classList.contains('open')) {
+            e.preventDefault();
+            closeSidebar(true);
+            return;
+          }
           if (e.target?.matches('input, textarea, [contenteditable="true"]')) return;
           if (currentView === 'trace' || timelineOpen) {
             setView('transcript');
             setTimelineOpen(false);
-            return;
-          }
-          if (sidebar.classList.contains('open')) {
-            closeSidebar();
             return;
           }
           searchInput.value = '';
