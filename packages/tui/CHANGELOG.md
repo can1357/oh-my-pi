@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fullscreen keeps your reading position when a terminal resize rewraps the transcript.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
