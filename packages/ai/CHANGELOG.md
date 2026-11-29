@@ -15,6 +15,7 @@
 - Fixed a cancelled inference request still being sent through a custom fetch that ignores the abort signal, when the cancel came while the request body was being prepared ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar))
 - OpenAI Responses requests that replay stored output items no longer fail with `400 Unknown parameter: input[N].created_by`: the `created_by` field the API sets on output items (tool calls and their outputs, compaction items, shell output entries) is now dropped from every replayed item, whatever its value, on the OpenAI, Azure, Codex and WebSocket routes ([#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar))
 - Anthropic sessions no longer rewrite their whole prompt cache when a turn of many tool calls follows a pause longer than the message-thread window (~4.5 min); agent-end advisors hit this on nearly every long turn ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98))
+- Fixed opening the credential store taking `agent.db`'s write lock on every start, which failed starts with `database is locked` while another process wrote `agent.db` ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
@@ -47,11 +48,6 @@
 
 ### Fixed
 
-- Fixed authentication-gateway requests so configured authorization headers are honored regardless of capitalization, with API-key fallback when the header is missing or empty.
-- Fixed cancelled inference requests being sent when cancellation occurs while the request body is being prepared.
-- Fixed reasoning-loop detection for unspaced writing systems such as Chinese, Japanese, and Thai, avoiding false aborts while still detecting genuine loops.
-- Corrected Claude usage reporting to label Team premium seats as “Team 5x” rather than “Max 5x”.
-- Fixed opening the credential store taking `agent.db`'s write lock on every start, which failed starts with `database is locked` while another process wrote `agent.db` ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 - Codex accounts with only a weekly quota are no longer deprioritized by the 85% short-window usage guard ([#20958](https://github.com/can1357/oh-my-pi/issues/20958)).
 - Codex now fires `after_provider_response` for extensions, providing SSE response metadata and one upgrade notification per WebSocket connection ([#20952](https://github.com/can1357/oh-my-pi/issues/20952)).
 - OpenAI Responses retries after an empty completion keep their original provider session without restoring it for subsequent turns after a model switch ([#20858](https://github.com/can1357/oh-my-pi/pull/20858) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
