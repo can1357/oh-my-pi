@@ -264,12 +264,15 @@ export function isDashscopeCompatibleModeUrl(baseUrl: string): boolean {
  * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
  * unparseable URLs do not count.
  */
-export function hasLocalLoopbackBaseUrl(baseUrl: string | undefined): boolean {
+export function hasLocalLoopbackBaseUrl(
+	baseUrl: string | undefined,
+	options?: { stripTrailingDot?: boolean },
+): boolean {
 	if (!baseUrl) return false;
 	let hostname: string;
 	try {
 		hostname = new URL(baseUrl).hostname.toLowerCase();
-		if (hostname.endsWith(".")) hostname = hostname.slice(0, -1);
+		if (options?.stripTrailingDot !== false && hostname.endsWith(".")) hostname = hostname.slice(0, -1);
 	} catch {
 		return false;
 	}
