@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import type { UsageFetchContext, UsageFetchParams } from "@oh-my-pi/pi-ai/usage";
+import type { UsageFetchParams } from "@oh-my-pi/pi-ai/usage";
 import { syntheticUsageProvider } from "@oh-my-pi/pi-ai/usage/synthetic";
 
 const PLAN_FIXTURE = {
@@ -12,40 +12,13 @@ const PLAN_FIXTURE = {
 	},
 };
 
-const SUBSCRIPTION_FIXTURE = {
-	subscription: { limit: 500, requests: 12, renewsAt: "2026-07-10T11:33:46.399Z" },
+const auth: UsageFetchParams = {
+	provider: "synthetic",
+	credential: { type: "api_key", apiKey: "key" },
+	signal: undefined,
 };
-
-function makeCredential(): UsageFetchParams["credential"] {
-	return {
-		type: "api_key",
-		apiKey: "synthetic-test-key",
-	};
-}
-
-function makeCtx(payload: unknown, status = 200): UsageFetchContext {
-	const fetch: FetchImpl = async () => {
-		return new Response(JSON.stringify(payload), {
-			status,
-			headers: { "content-type": "application/json" },
-		});
-	};
-	return { fetch };
-}
-
-function makeCtxThrow(): UsageFetchContext {
-	const fetch: FetchImpl = async () => {
-		throw new Error("Network error");
-	};
-	return { fetch };
-}
-
-async function fetchUsage(payload: unknown) {
-	return syntheticUsageProvider.fetchUsage!(
-		{ provider: "synthetic", credential: makeCredential(), signal: undefined },
-		makeCtx(payload),
-	);
-}
+const usage = (fetch: FetchImpl, params = auth) => syntheticUsageProvider.fetchUsage!(params, { fetch });
+const fetchUsage = (payload: unknown) => usage(async () => Response.json(payload));
 
 describe("synthetic usage provider", () => {
 	it("planWeeklyLimit is the whole quota surface", async () => {
@@ -86,54 +59,33 @@ describe("synthetic usage provider", () => {
 		expect(weekly.status).toBe("exhausted");
 	});
 
-	it("payloads without a usable planWeeklyLimit → null", async () => {
-		expect(await fetchUsage({})).toBeNull();
-		expect(await fetchUsage(SUBSCRIPTION_FIXTURE)).toBeNull();
-		expect(await fetchUsage({ planWeeklyLimit: { nextRegenAt: "2026-07-10T08:17:04.000Z" } })).toBeNull();
-		expect(await fetchUsage({ planWeeklyLimit: "nope" })).toBeNull();
+	it.each([
+		{},
+		{ subscription: { limit: 500 } },
+		{ planWeeklyLimit: { nextRegenAt: "2026-07-10T08:17:04.000Z" } },
+		{ planWeeklyLimit: "nope" },
+	])("rejects payload without a usable weekly limit: %j", async payload => {
+		expect(await fetchUsage(payload)).toBeNull();
 	});
 
-	it("non-synthetic provider or non-api_key credential → null", async () => {
-		const wrongProvider = await syntheticUsageProvider.fetchUsage!(
-			{ provider: "openai", credential: makeCredential(), signal: undefined },
-			makeCtx(PLAN_FIXTURE),
-		);
-		const wrongCredential = await syntheticUsageProvider.fetchUsage!(
-			{ provider: "synthetic", credential: { type: "oauth" } as UsageFetchParams["credential"], signal: undefined },
-			makeCtx(PLAN_FIXTURE),
-		);
-
-		expect(wrongProvider).toBeNull();
-		expect(wrongCredential).toBeNull();
+	it("rejects unrelated providers or credentials before probing", async () => {
+		const fetch: FetchImpl = async () => Response.json(PLAN_FIXTURE);
+		expect(await usage(fetch, { ...auth, provider: "openai" })).toBeNull();
+		expect(
+			await usage(fetch, { ...auth, credential: { type: "oauth" } as UsageFetchParams["credential"] }),
+		).toBeNull();
 	});
 
-	it("HTTP error response → null", async () => {
-		const report = await syntheticUsageProvider.fetchUsage!(
-			{ provider: "synthetic", credential: makeCredential(), signal: undefined },
-			makeCtx({ message: "Unauthorized" }, 401),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("network error / thrown fetch → null", async () => {
-		const report = await syntheticUsageProvider.fetchUsage!(
-			{ provider: "synthetic", credential: makeCredential(), signal: undefined },
-			makeCtxThrow(),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("malformed JSON payload → null", async () => {
-		const fetch: FetchImpl = async () => {
-			return new Response("not-json{{{{", {
-				status: 200,
-				headers: { "content-type": "application/json" },
-			});
-		};
-		const report = await syntheticUsageProvider.fetchUsage!(
-			{ provider: "synthetic", credential: makeCredential(), signal: undefined },
-			{ fetch },
-		);
-		expect(report).toBeNull();
+	it.each([
+		["HTTP failure", async () => Response.json(PLAN_FIXTURE, { status: 401 })],
+		[
+			"network failure",
+			async () => {
+				throw new Error("offline");
+			},
+		],
+		["malformed JSON", async () => new Response("not-json{{{{")],
+	] as const)("returns no quota data for %s", async (_case, fetch) => {
+		expect(await usage(fetch)).toBeNull();
 	});
 });
