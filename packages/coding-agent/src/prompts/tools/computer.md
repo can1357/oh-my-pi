@@ -16,7 +16,16 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   and returns a `ComputerWindow` with `id`, `app`, `title`, `pid`, `bounds`, `focused`; `await computer.focusedWindow()` returns one or null.
   - Window helpers: `screenshot({silent?})`, `zoom({x, y, width, height}, {silent?})`, `click(x, y, {button?, count?, modifiers?})`, `doubleClick`, `move`,
     `drag([[x,y],…], {modifiers?})`, `scroll(x, y, {dx?, dy?})`, `type(text)`, `press("cmd+shift+p")`, `raise`, `ax({all?, maxDepth?})`,
-    `find({role?, title?, value?, limit?})`, `ref("e5")`.
+    `find({role?, title?, value?, limit?})`, `ref("e5")`{% if act %}, `act(intent, {type?, setValue?, threshold?, dryRun?})`, `expect(condition, {threshold?})`{% endif %}.
+{% if act %}
+- `await win.act(intent)`: the judge picks the element `intent` describes (`"Wi-Fi in the sidebar"`, `"Save button in the sheet"`) from the window's AX tree in a few hundred milliseconds, then presses it, or types into it (`type`) or sets its value (`setValue`); it returns `{ref, probability, margin, acted, alternatives, …}`.
+  - Use it for tedious navigation through several known steps: settings panes, sidebars, menus, chains of links or buttons. Loop over the steps in one call instead of an `ax()` read and a turn per step:
+    `for (const step of ["Network", "Wi-Fi", "Details…"]) await win.act(step);`.
+  - Name the element and what sets it apart (its group, sheet or row); it reads the text around each element, but does not reason about positions or about which step to take next.
+  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. `dryRun` only picks.
+  - Holding a ref already, call `win.ref(ref).press()`; for controls absent from AX, use pixels.
+- `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
+{% endif %}
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
   `await file.doubleClick(); const doc = await computer.window({ app: "Preview", title: "report.pdf", wait: 3000 }); await doc.ax();`.
@@ -157,6 +166,9 @@ await win.click(120, 48, button="right")
 <rules>
 - Choose the route by the surface:
   - Use AX for exposed semantic controls (`win.ax()` → `el.press()`/`el.setValue()`). Element actions need no screenshot.
+{% if act %}
+  - Several known AX steps in a row: `win.act(intent)` in a loop, with no `ax()` read between them.
+{% endif %}
   - Use window screenshots/pixels for canvases, mirrored devices, and custom-drawn controls.
   - If the relevant controls are absent from AX, switch to pixels rather than repeatedly inspecting the same tree.
 - To type into a field you know, prefer `el.type(text)` over `win.type(text)`:
