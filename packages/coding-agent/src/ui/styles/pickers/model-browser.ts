@@ -63,18 +63,22 @@ const SEGMENT_COLORS = [
 	"syntaxVariable",
 ];
 
-/** Up to `count` segment colors that render distinctly in `theme` (at least `accent`). */
+/**
+ * Up to `count` segment colors that render distinctly in `theme`, in preference order (themes alias many
+ * candidates to one hue; unset ones are skipped); never empty. Shared by the ctrl+p track and the picker tabs.
+ */
 export function segmentPalette(theme: Theme, count: number): string[] {
 	const palette: string[] = [];
 	const seen = new Set<string>();
 	for (const color of SEGMENT_COLORS) {
+		if (!theme.has(color)) continue;
 		const sgr = theme.fgSgr(color);
 		if (seen.has(sgr)) continue;
 		seen.add(sgr);
 		palette.push(color);
 		if (palette.length >= count) break;
 	}
-	return palette;
+	return palette.length > 0 ? palette : ["accent"];
 }
 
 /**
