@@ -8,6 +8,7 @@ import { createRoot, jsx, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { Footer, type FooterFacts } from "../../../src/ui/status/footer";
 import "../../../src/ui/styles/status";
 import { stagedSuite } from "./corpus-suite";
@@ -50,6 +51,28 @@ function footerFacts(mock: FooterMock): FooterFacts {
 	};
 }
 
+function statsRow(theme: ResolvedTheme, overrides: Partial<FooterFacts>): string {
+	setCurrentTheme(theme);
+	const facts = {
+		...footerFacts({
+			model: { id: "model", contextWindow: 200_000, thinking: true },
+			auto: false,
+			sub: false,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, premiumRequests: 0, cost: 0 },
+		}),
+		...overrides,
+	};
+	return createRoot(dispose => {
+		try {
+			const [footer] = resolveChildren(jsx(Footer, { facts: () => facts }))();
+			if (!footer) throw new Error("Expected the footer");
+			return Bun.stripANSI(paintNode(staticEnvironment(theme), footer, 100).rows[1] ?? "");
+		} finally {
+			dispose();
+		}
+	});
+}
+
 describe("footer symbols", () => {
 	let restoreTheme: () => void;
 	beforeEach(() => {
@@ -59,61 +82,25 @@ describe("footer symbols", () => {
 	afterEach(() => restoreTheme());
 
 	test("draws subscription, auto-compaction and pending thinking marks with the active preset", () => {
-		const facts = footerFacts({
-			model: { id: "model", contextWindow: 200_000, thinking: true },
-			auto: true,
-			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, premiumRequests: 0, cost: 0 },
-			sub: true,
-		});
 		const theme = loadThemeSync("dark", { symbolPreset: "nerd" });
 		const { symbols } = theme;
-		setCurrentTheme(theme);
-		createRoot(dispose => {
-			try {
-				const [footer] = resolveChildren(jsx(Footer, { facts: () => facts }))();
-				if (!footer) throw new Error("Expected the footer");
-				const stats = Bun.stripANSI(paintNode(staticEnvironment(theme), footer, 100).rows[1] ?? "");
-				expect(stats).toContain(`${symbols.icon("subscription")} 0.0%/200K ${symbols.icon("auto")} `);
-				expect(stats).toEndWith(`model • ${symbols.symbol("thinking.autoPending")} auto`);
-			} finally {
-				dispose();
-			}
-		});
+		const stats = statsRow(theme, { autoThinking: true, usingSubscription: true });
+		expect(stats).toContain(`${symbols.icon("subscription")} 0.0%/200K ${symbols.icon("auto")} `);
+		expect(stats).toEndWith(`model • ${symbols.symbol("thinking.autoPending")} auto`);
 	});
 
-	test("shows session AI credits, marked as a lower bound once a call sent no billing frame", () => {
+	test.each([
+		[{ nano: 436_590_000, unknownCalls: 0 }, "0.437 cr"],
+		[{ nano: 436_590_000, unknownCalls: 1 }, "0.437+ cr"],
+		[{ nano: 0, unknownCalls: 2 }, "0.000+ cr"],
+		[undefined, undefined],
+	] as const)("shows billed AI credits and identifies lower bounds (%#)", (aiu, expected) => {
 		const theme = loadThemeSync("dark", { symbolPreset: "unicode" });
-		setCurrentTheme(theme);
-		const statsRow = (aiu?: { nano: number; unknownCalls: number }): string =>
-			createRoot(dispose => {
-				try {
-					const facts = footerFacts({
-						model: { id: "model", contextWindow: 200_000, thinking: true },
-						auto: false,
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							premiumRequests: 0,
-							cost: 0,
-							...(aiu ? { aiu } : {}),
-						},
-						sub: false,
-					});
-					const [footer] = resolveChildren(jsx(Footer, { facts: () => facts }))();
-					if (!footer) throw new Error("Expected the footer");
-					return Bun.stripANSI(paintNode(staticEnvironment(theme), footer, 100).rows[1] ?? "");
-				} finally {
-					dispose();
-				}
-			});
-
-		expect(statsRow({ nano: 436_590_000, unknownCalls: 0 })).toContain("0.437 cr");
-		expect(statsRow({ nano: 436_590_000, unknownCalls: 1 })).toContain("0.437+ cr");
-		// Every call missed its frame: the meter still shows, as a bare lower bound.
-		expect(statsRow({ nano: 0, unknownCalls: 2 })).toContain("0.000+ cr");
-		expect(statsRow()).not.toContain(" cr");
+		const stats = statsRow(theme, {
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, premiumRequests: 0, cost: 0, aiu },
+		});
+		if (expected) expect(stats).toContain(expected);
+		else expect(stats).not.toContain(" cr");
 	});
 });
 

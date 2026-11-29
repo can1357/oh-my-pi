@@ -1,8 +1,4 @@
-/**
- * The snapcompact preview's terminal look: the indented muted caption, a
- * blank row, and a dim notice where the sample would be (the terminal
- * backend does not draw images inside panels).
- */
+/** The snapcompact preview: the muted caption and a notice where the (native-only) sample image would be. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";

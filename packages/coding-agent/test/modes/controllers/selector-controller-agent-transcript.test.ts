@@ -18,6 +18,7 @@ import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { Shell } from "../../../src/ui/shell/shell";
 import { initTheme } from "../../../src/ui/theme/service";
 import { nativeShell } from "../../helpers/native-shell";
+import { assistantMessage } from "../../helpers/ucodingagen14";
 
 const AGENT_ID = "Worker";
 const TEST_CWD = path.resolve("agent-transcript-cwd");
@@ -28,50 +29,18 @@ const KEYS: Record<string, string[]> = {
 	"app.tools.expand": ["ctrl+o"],
 };
 
-const usage = {
-	input: 1_000,
-	output: 78,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 1_078,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
+const reply = assistantMessage([{ type: "text", text: "Hello from the worker." }], { timestamp: PROMPT_AT + 100 });
+reply.usage = { ...reply.usage, input: 1_000, output: 78, totalTokens: 1_078 };
 /** A subagent's session as the host serves it: its assignment (agent-attributed), then its reply. */
 const TRANSCRIPT = `${[
-	{
-		type: "message",
-		id: "u1",
-		parentId: null,
-		timestamp: new Date(PROMPT_AT).toISOString(),
-		message: { role: "user", content: "Reply with a greeting.", attribution: "agent", timestamp: PROMPT_AT },
-	},
-	{
-		type: "message",
-		id: "a1",
-		parentId: "u1",
-		timestamp: new Date(PROMPT_AT + 900).toISOString(),
-		message: {
-			role: "assistant",
-			content: [{ type: "text", text: "Hello from the worker." }],
-			api: "openai-completions",
-			provider: "parity",
-			model: "alpha",
-			usage,
-			stopReason: "stop",
-			timestamp: PROMPT_AT + 100,
-			completedAt: PROMPT_AT + 900,
-		},
-	},
+	{ role: "user", content: "Reply with a greeting.", attribution: "agent", timestamp: PROMPT_AT },
+	{ ...reply, completedAt: PROMPT_AT + 900 },
 ]
-	.map(entry => JSON.stringify(entry))
+	.map((message, index) => {
+		const timestamp = new Date(PROMPT_AT + index * 900).toISOString();
+		return JSON.stringify({ type: "message", id: `m${index}`, parentId: index ? "m0" : null, timestamp, message });
+	})
 	.join("\n")}\n`;
-
-interface Acted {
-	prompts: [act: string, text: string, timestamp: number][];
-	replies: [act: string, copyText: string | undefined][];
-	chats: [id: string, text: string][];
-}
 
 /** A collab guest's hub (its agents chat in the viewer) over a composer field, in Tern. */
 async function openHub() {
@@ -85,7 +54,11 @@ async function openHub() {
 		sessionFile: null,
 		status: "parked",
 	});
-	const acted: Acted = { prompts: [], replies: [], chats: [] };
+	const acted = {
+		prompts: [] as [act: string, text: string, timestamp: number][],
+		replies: [] as [act: string, copyText: string | undefined][],
+		chats: [] as [id: string, text: string][],
+	};
 	const loaded = Promise.withResolvers<void>();
 	const remote: AgentHubRemote = {
 		chat: (id, text) => void acted.chats.push([id, text]),
@@ -112,7 +85,7 @@ async function openHub() {
 		sessionManager: { getCwd: () => TEST_CWD, getSessionFile: () => null },
 	} as unknown as InteractiveModeContext;
 	new SelectorController(ctx).showAgentHub(new SessionObserverRegistry(), undefined, {
-		prompt: (act, text, timestamp) => void acted.prompts.push([act, text, timestamp]),
+		prompt: (act, { text, timestamp }) => void acted.prompts.push([act, text, timestamp]),
 		reply: (act, _message, copyText) => void acted.replies.push([act, copyText]),
 	});
 	/** Enter on the hub's agent: a guest's agents open in the viewer. */
@@ -120,23 +93,17 @@ async function openHub() {
 		ui.type("\r");
 		await loaded.promise;
 	};
-	return { ui, acted, openViewer };
+	return { ui, acted, openViewer, [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
 }
 
 describe("the Agent Hub's transcript viewer in Tern", () => {
-	beforeAll(() => {
-		initTheme();
-	});
+	beforeAll(() => initTheme());
+	afterEach(() => resetSettingsForTest());
 
-	afterEach(() => {
-		resetSettingsForTest();
-	});
-
-	it("opens as a page of its own: the viewer card in main, the message draft focused", async () => {
-		const { ui, openViewer } = await openHub();
-		await using _ui = ui;
+	it("opens as a page of its own whose message draft types, clears on Escape and sends on Enter", async () => {
+		await using ctx = await openHub();
+		const { ui, acted, openViewer } = ctx;
 		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-
 		await openViewer();
 
 		const page = ui.surface();
@@ -145,11 +112,23 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		expect(page.dock).toEqual([]);
 		expect(page.layer).toEqual([]);
 		expect(page.focus).toBe(ui.node("editor").id);
+
+		ui.type("hello");
+		expect(ui.node("editor").p.text).toBe("hello");
+		ui.type("\x1b");
+		expect(ui.node("editor").p.text).toBe("");
+		expect(ui.surface().mode).toBe("screen");
+
+		ui.type("steer left");
+		ui.type("\r");
+		expect(acted.chats).toEqual([[AGENT_ID, "steer left"]]);
+		expect(ui.node("editor").p.text).toBe("");
+		expect(ui.surface().mode).toBe("screen");
 	});
 
 	it("shows the session's transcript controls on the agent's turns and runs the session's handlers", async () => {
-		const { ui, acted, openViewer } = await openHub();
-		await using _ui = ui;
+		await using ctx = await openHub();
+		const { ui, acted, openViewer } = ctx;
 		await openViewer();
 
 		// The prompt: a hold menu, and Copy, Edit & resend and the time sent under it.
@@ -181,48 +160,24 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		expect(acted.replies).toEqual([["copy-answer", "Hello from the worker."]]);
 	});
 
-	it("types into the draft, clears it on Escape and sends it on Enter", async () => {
-		const { ui, acted, openViewer } = await openHub();
-		await using _ui = ui;
-		await openViewer();
-
-		ui.type("hello");
-		expect(ui.node("editor").p.text).toBe("hello");
-		ui.type("\x1b");
-		expect(ui.node("editor").p.text).toBe("");
-		expect(ui.surface().mode).toBe("screen");
-
-		ui.type("steer left");
-		ui.type("\r");
-		expect(acted.chats).toEqual([[AGENT_ID, "steer left"]]);
-		expect(ui.node("editor").p.text).toBe("");
-		expect(ui.surface().mode).toBe("screen");
-	});
-
-	it("goes back to the hub on Escape and on its close control", async () => {
-		const { ui, openViewer } = await openHub();
-		await using _ui = ui;
-
+	it("goes back to the hub on Escape and on its close control; the hub key closes both", async () => {
+		await using ctx = await openHub();
+		const { ui, openViewer } = ctx;
+		const expectHub = () => {
+			expect(ui.surface().mode).toBe("inline");
+			expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
+		};
 		await openViewer();
 		ui.type("\x1b");
-		expect(ui.surface().mode).toBe("inline");
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
+		expectHub();
 
 		ui.type("\r");
 		expect(ui.surface().mode).toBe("screen");
 		ui.click("button", "esc-close");
-		expect(ui.surface().mode).toBe("inline");
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-	});
+		expectHub();
 
-	it("closes the viewer and the hub on the hub key, back on the composer", async () => {
-		const { ui, openViewer } = await openHub();
-		await using _ui = ui;
-		await openViewer();
-
-		// Alt+A.
-		ui.type("\x1ba");
-
+		ui.type("\r");
+		ui.type("\x1ba"); // Alt+A
 		const session = ui.surface();
 		expect(session.mode).toBe("inline");
 		expect(session.layer).toEqual([]);

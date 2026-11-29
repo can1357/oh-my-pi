@@ -1,23 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { cursorModelParameters } from "@oh-my-pi/pi-catalog/compat/behavior";
 import type { AgentRunRequest } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { testModel, userMessage } from "./helpers/uai7";
 
 function cursorModel(id: string, overrides?: Partial<Model<"cursor-agent">>): Model<"cursor-agent"> {
 	return {
-		...buildModel({
+		...testModel({
 			id,
-			name: id,
 			api: "cursor-agent",
 			provider: "cursor",
-			baseUrl: "",
 			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200000,
 			maxTokens: 64000,
 		}),
 		...overrides,
@@ -49,7 +43,7 @@ function collapsedSol(overrides?: Partial<Model<"cursor-agent">>): Model<"cursor
 
 function capture(model: Model<"cursor-agent">, wireModelId?: string): Promise<AgentRunRequest> {
 	const { promise, resolve, reject } = Promise.withResolvers<AgentRunRequest>();
-	streamCursor(model, { messages: [{ role: "user", content: "pong", timestamp: 0 }] } satisfies Context, {
+	streamCursor(model, { messages: [userMessage("pong")] } satisfies Context, {
 		apiKey: "test-token",
 		wireModelId,
 		onPayload: payload => {
@@ -65,28 +59,21 @@ function capture(model: Model<"cursor-agent">, wireModelId?: string): Promise<Ag
 }
 
 describe("Cursor requestedModel wire shape", () => {
-	it("splits a GPT reasoning-sibling slug into base id + reasoning parameter", async () => {
-		const payload = await capture(cursorModel("gpt-5.4-mini-low"));
-		expect(payload.requestedModel?.modelId).toBe("gpt-5.4-mini");
-		expect(payload.requestedModel?.parameters).toEqual([expect.objectContaining({ id: "reasoning", value: "low" })]);
-		// Cursor still validates the legacy model_details field independently.
-		expect(payload.modelDetails?.modelId).toBe("gpt-5.4-mini-low");
-	});
-
-	it("handles multi-segment GPT bases and the xhigh tier", async () => {
-		const payload = await capture(cursorModel("gpt-5.6-sol-xhigh"));
-		expect(payload.requestedModel?.modelId).toBe("gpt-5.6-sol");
-		expect(payload.requestedModel?.parameters).toEqual([
-			expect.objectContaining({ id: "reasoning", value: "xhigh" }),
-		]);
-	});
-
-	it("maps the extra-high sibling to the xhigh reasoning parameter", async () => {
-		const payload = await capture(cursorModel("gpt-5.6-sol-extra-high"));
-		expect(payload.requestedModel?.modelId).toBe("gpt-5.6-sol");
-		expect(payload.requestedModel?.parameters).toEqual([
-			expect.objectContaining({ id: "reasoning", value: "xhigh" }),
-		]);
+	it.each<[string, string, Array<{ id: string; value: string }>]>([
+		["gpt-5.4-mini-low", "gpt-5.4-mini", [{ id: "reasoning", value: "low" }]],
+		["gpt-5.6-sol-xhigh", "gpt-5.6-sol", [{ id: "reasoning", value: "xhigh" }]],
+		["gpt-5.6-sol-extra-high", "gpt-5.6-sol", [{ id: "reasoning", value: "xhigh" }]],
+		["gpt-5.6-sol-none", "gpt-5.6-sol", []],
+		["gpt-5.6-sol-none-fast", "gpt-5.6-sol-fast", []],
+		["cursor-composer-2.5", "cursor-composer-2.5", []],
+		["composer-2.5", "composer-2.5", [{ id: "fast", value: "false" }]], // Standard tier (#9012).
+		["composer-2.5-fast", "composer-2.5-fast", []],
+		["claude-fable-5-low", "claude-fable-5-low", []],
+	])("maps %s to requestedModel %s without changing the legacy wire ID", async (id, modelId, params) => {
+		const payload = await capture(cursorModel(id));
+		expect(payload.requestedModel?.modelId).toBe(modelId);
+		expect(payload.requestedModel?.parameters.map(({ id, value }) => ({ id, value }))).toEqual(params);
+		expect(payload.modelDetails?.modelId).toBe(id);
 	});
 
 	it("derives max_mode per routed wire tier on a collapsed family", async () => {
@@ -94,14 +81,14 @@ describe("Cursor requestedModel wire shape", () => {
 		// a family with a max-mode `-xhigh`/`-max` tier says `true` for every
 		// tier. Sending that on `-low` is the refused request of issue #9478.
 		const model = collapsedSol({ cursorMaxMode: true });
-		const off = await capture(model, "gpt-5.6-sol-none");
-		const low = await capture(model, "gpt-5.6-sol-low");
-		const xhigh = await capture(model, "gpt-5.6-sol-xhigh");
-		const max = await capture(model, "gpt-5.6-sol-max");
-		expect(off.requestedModel?.maxMode).toBe(false);
-		expect(low.requestedModel?.maxMode).toBe(false);
-		expect(xhigh.requestedModel?.maxMode).toBe(true);
-		expect(max.requestedModel?.maxMode).toBe(true);
+		for (const [tier, maxMode] of [
+			["none", false],
+			["low", false],
+			["xhigh", true],
+			["max", true],
+		] as const) {
+			expect((await capture(model, `gpt-5.6-sol-${tier}`)).requestedModel?.maxMode).toBe(maxMode);
+		}
 	});
 
 	it("keeps the discovered max-mode marker on wire ids with no max tier suffix", async () => {
@@ -151,18 +138,15 @@ describe("Cursor requestedModel wire shape", () => {
 	it("honors an explicit false marker when a routed row puts its own id on the wire", async () => {
 		// Bundled claude-opus-4-7-max is a bare/thinking pair: its own id is
 		// still a wire id, unlike gpt-5.6-sol whose requestModelId names a sibling.
-		const cached = cursorModel("claude-opus-4-7-max", {
+		const lane = "claude-opus-4-7-max";
+		const thinking = "claude-opus-4-7-thinking-max";
+		const efforts = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
+		const cached = cursorModel(lane, {
 			cursorMaxMode: false,
 			thinking: {
 				mode: "effort",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-				effortRouting: {
-					off: "claude-opus-4-7-max",
-					[Effort.Minimal]: "claude-opus-4-7-thinking-max",
-					[Effort.Low]: "claude-opus-4-7-thinking-max",
-					[Effort.Medium]: "claude-opus-4-7-thinking-max",
-					[Effort.High]: "claude-opus-4-7-thinking-max",
-				},
+				efforts,
+				effortRouting: { off: lane, ...Object.fromEntries(efforts.map(effort => [effort, thinking])) },
 			},
 		});
 		const payload = await capture(cached);
@@ -171,7 +155,7 @@ describe("Cursor requestedModel wire shape", () => {
 		expect(payload.requestedModel?.maxMode).toBe(false);
 		expect(payload.modelDetails?.maxMode ?? false).toBe(false);
 
-		const thinkingPayload = await capture(cached, "claude-opus-4-7-thinking-max");
+		const thinkingPayload = await capture(cached, thinking);
 		expect(thinkingPayload.requestedModel?.maxMode).toBe(false);
 	});
 
@@ -184,48 +168,6 @@ describe("Cursor requestedModel wire shape", () => {
 		expect(low.requestedModel?.maxMode).toBe(false);
 		expect(max.requestedModel?.maxMode).toBe(true);
 		expect(max.modelDetails?.maxMode).toBe(true);
-	});
-
-	it("normalizes an off-tier sibling to the base id with no parameters", async () => {
-		const payload = await capture(cursorModel("gpt-5.6-sol-none"));
-		expect(payload.requestedModel?.modelId).toBe("gpt-5.6-sol");
-		expect(payload.requestedModel?.parameters).toEqual([]);
-		// modelDetails keeps the account-usable sibling; the base goes out raw.
-		expect(payload.modelDetails?.modelId).toBe("gpt-5.6-sol-none");
-	});
-
-	it("normalizes a fast-lane off-tier sibling preserving the lane", async () => {
-		const payload = await capture(cursorModel("gpt-5.6-sol-none-fast"));
-		expect(payload.requestedModel?.modelId).toBe("gpt-5.6-sol-fast");
-		expect(payload.requestedModel?.parameters).toEqual([]);
-		expect(payload.modelDetails?.modelId).toBe("gpt-5.6-sol-none-fast");
-	});
-
-	it("leaves Cursor-native ids untouched with no parameters", async () => {
-		const payload = await capture(cursorModel("cursor-composer-2.5"));
-		expect(payload.requestedModel?.modelId).toBe("cursor-composer-2.5");
-		expect(payload.requestedModel?.parameters).toEqual([]);
-	});
-
-	it("pins the Standard tier for bare composer-2.5 from the catalog rule (#9012)", async () => {
-		const payload = await capture(cursorModel("composer-2.5"));
-		expect(payload.requestedModel?.modelId).toBe("composer-2.5");
-		expect(payload.requestedModel?.parameters).toEqual([expect.objectContaining({ id: "fast", value: "false" })]);
-		expect(payload.requestedModel?.parameters.map(({ id, value }) => ({ id, value }))).toEqual(
-			cursorModelParameters("composer-2.5").map(({ id, value }) => ({ id, value })),
-		);
-	});
-
-	it("keeps explicit composer-2.5-fast on the Fast lane with no parameters", async () => {
-		const payload = await capture(cursorModel("composer-2.5-fast"));
-		expect(payload.requestedModel?.modelId).toBe("composer-2.5-fast");
-		expect(payload.requestedModel?.parameters).toEqual([]);
-	});
-
-	it("does not translate non-OpenAI siblings (Claude effort schema is undecoded)", async () => {
-		const payload = await capture(cursorModel("claude-fable-5-low"));
-		expect(payload.requestedModel?.modelId).toBe("claude-fable-5-low");
-		expect(payload.requestedModel?.parameters).toEqual([]);
 	});
 
 	it("uses authoritative rich-catalog routes after variant collapse", async () => {

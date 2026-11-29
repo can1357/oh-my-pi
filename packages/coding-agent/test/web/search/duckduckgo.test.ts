@@ -7,62 +7,48 @@ import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
 const modelRegistry = new ModelRegistry(authStorage);
-
-function requireDuckDuckGoModel() {
-	const model = modelRegistry.find("web", "duckduckgo");
-	if (!model) throw new Error("Expected bundled web/duckduckgo model");
-	return model;
-}
-
-const duckDuckGoModel = requireDuckDuckGoModel();
+const duckDuckGoModel = modelRegistry.find("web", "duckduckgo")!;
 
 afterAll(() => {
 	authStorage.close();
 });
 
 describe("localeToKl", () => {
-	it("maps standard region-qualified locales to documented DDG codes", () => {
-		expect(localeToKl("de-de")).toBe("de-de");
-		expect(localeToKl("fr-fr")).toBe("fr-fr");
-		expect(localeToKl("en-us")).toBe("us-en");
-		expect(localeToKl("pt-br")).toBe("br-pt");
-		expect(localeToKl("zh-cn")).toBe("cn-zh");
-	});
-
-	it("maps locales with provider-specific DDG codes", () => {
-		expect(localeToKl("en-gb")).toBe("uk-en");
-		expect(localeToKl("ja-jp")).toBe("jp-jp");
-		expect(localeToKl("ko-kr")).toBe("kr-kr");
-		expect(localeToKl("zh-hk")).toBe("hk-tzh");
-		expect(localeToKl("zh-tw")).toBe("tw-tzh");
-	});
-
-	it("normalizes case and underscore separators", () => {
-		expect(localeToKl("EN_US")).toBe("us-en");
-		expect(localeToKl("De-DE")).toBe("de-de");
-	});
-
-	it("returns undefined for unsupported, language-only, empty, or malformed values", () => {
-		expect(localeToKl(undefined)).toBeUndefined();
-		expect(localeToKl("de")).toBeUndefined();
-		expect(localeToKl("en")).toBeUndefined();
-		expect(localeToKl("en-jp")).toBeUndefined();
-		expect(localeToKl("zz-zz")).toBeUndefined();
-		expect(localeToKl("english")).toBeUndefined();
-		expect(localeToKl("")).toBeUndefined();
+	it.each([
+		// Standard region-qualified locales.
+		["de-de", "de-de"],
+		["fr-fr", "fr-fr"],
+		["en-us", "us-en"],
+		["pt-br", "br-pt"],
+		["zh-cn", "cn-zh"],
+		// Provider-specific DDG codes.
+		["en-gb", "uk-en"],
+		["ja-jp", "jp-jp"],
+		["ko-kr", "kr-kr"],
+		["zh-hk", "hk-tzh"],
+		["zh-tw", "tw-tzh"],
+		// Case and underscore normalization.
+		["EN_US", "us-en"],
+		["De-DE", "de-de"],
+		// Unsupported, language-only, empty, or malformed.
+		[undefined, undefined],
+		["de", undefined],
+		["en", undefined],
+		["en-jp", undefined],
+		["zz-zz", undefined],
+		["english", undefined],
+		["", undefined],
+	])("maps %p to %p", (locale, kl) => {
+		expect(localeToKl(locale)).toBe(kl);
 	});
 });
 
 describe("searchDuckDuckGo kl parameter (integration)", () => {
-	async function effectiveForm(query: string, opts: { withParsedQuery?: boolean } = {}): Promise<URLSearchParams> {
-		const withParsedQuery = opts.withParsedQuery ?? true;
+	async function effectiveForm(query: string, withParsedQuery = true): Promise<URLSearchParams> {
 		let body: string | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
+		const fetch: FetchImpl = async (_input, init) => {
 			body = init?.body as string;
-			return new Response("<html><body></body></html>", {
-				status: 200,
-				headers: { "Content-Type": "text/html" },
-			});
+			return new Response("<html><body></body></html>", { status: 200, headers: { "Content-Type": "text/html" } });
 		};
 		await searchDuckDuckGo({
 			query,
@@ -71,27 +57,21 @@ describe("searchDuckDuckGo kl parameter (integration)", () => {
 			authStorage,
 			model: duckDuckGoModel,
 			modelRegistry,
-			fetch: fetchMock,
+			fetch,
 		});
 		return new URLSearchParams(body ?? "");
 	}
 
-	it("honors the lang: directive so distinct locales produce distinct requests", async () => {
-		const de = await effectiveForm("weather lang:de-de");
-		const fr = await effectiveForm("weather lang:fr-fr");
-		expect(de.get("q")).toBe("weather");
-		expect(de.get("kl")).toBe("de-de");
-		expect(fr.get("kl")).toBe("fr-fr");
-	});
-
-	it("falls back to us-en when no lang: directive is supplied", async () => {
-		const form = await effectiveForm("weather");
-		expect(form.get("kl")).toBe("us-en");
-	});
-
-	it("parses lang: from the raw query when parsedQuery is omitted (direct call)", async () => {
-		const form = await effectiveForm("weather lang:de-de", { withParsedQuery: false });
+	it.each([
+		{ query: "weather lang:de-de", parsed: true, kl: "de-de" },
+		{ query: "weather lang:fr-fr", parsed: true, kl: "fr-fr" },
+		// No lang: directive falls back to us-en.
+		{ query: "weather", parsed: true, kl: "us-en" },
+		// A direct call without parsedQuery parses lang: from the raw query.
+		{ query: "weather lang:de-de", parsed: false, kl: "de-de" },
+	])("sends kl=$kl for $query (pre-parsed: $parsed)", async ({ query, parsed, kl }) => {
+		const form = await effectiveForm(query, parsed);
 		expect(form.get("q")).toBe("weather");
-		expect(form.get("kl")).toBe("de-de");
+		expect(form.get("kl")).toBe(kl);
 	});
 });

@@ -1,7 +1,8 @@
 /**
- * Unified mention chips for the composer draft, each led by its `mention.*` theme glyph:
- * - `agent://<id>` → `<displayName>` (local subagent)
- * - `agent://<pid>[/<id>]` → `<peerTitle>[/<id>]` (foreign mesh peer)
+ * Unified mention chips for the composer draft and the sent transcript, each led by its
+ * `mention.*` theme glyph:
+ * - `agent://<pid>[/<id>]` → `<peerTitle>[/<id>]` (mesh peer session, this one's agents)
+ * - `agent://<id>` → `<displayName>` (local subagent, tagged by hand)
  * - `session://<id>` → session title
  * - `git://diff[/<target>]`, `git://branch/<name>`, `git://commit/<sha>`, `git://tag/<name>`
  * - `pr://<N>` / `issue://<N>` → `#<N>`
@@ -21,21 +22,30 @@ import { AgentRegistry } from "../../registry/agent-registry";
 import { lookupSessionTitle } from "../../session/session-index";
 import type { DraftToken, TokenAtomizer } from "./composer";
 
+/** Every mention URL `text` draws as a chip, in text order, with the style of its kind. */
+export interface MentionUrlChip {
+	readonly from: number;
+	readonly to: number;
+	readonly matchEnd: number;
+	readonly label: string;
+	readonly url: string;
+	readonly style: string;
+}
+
+/** A mention chip drawn bold in the color of its kind (`mention.*` category). */
+function chipStyle(kind: MentionCategoryId, color: string): string {
+	return `${MENTION_STYLES[kind].color} ${color}`.trim();
+}
+
 /** Matches standalone mention URLs with trailing prose punctuation left outside the chip. */
 const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh):\/\/[^\s"'`()<>]+)/g;
 
-const AGENT_CHIP_STYLE = chipStyle("agents");
+const AGENT_CHIP_STYLE = "statusLineSubagents strong";
 const PEER_CHIP_STYLE = "customMessageLabel strong";
-const SESSION_CHIP_STYLE = chipStyle("sessions");
-const GIT_CHIP_STYLE = chipStyle("vcs");
-const FORGE_CHIP_STYLE = chipStyle("forge");
-const MCP_CHIP_STYLE = chipStyle("mcp");
-const SSH_CHIP_STYLE = chipStyle("ssh");
-
-/** A chip drawn bold in its category's color. */
-function chipStyle(category: MentionCategoryId): string {
-	return `${MENTION_STYLES[category].color} strong`;
-}
+const SESSION_CHIP_STYLE = chipStyle("chat", "strong");
+const GIT_CHIP_STYLE = chipStyle("vcs", "strong");
+const MCP_CHIP_STYLE = chipStyle("mcp", "strong");
+const SSH_CHIP_STYLE = chipStyle("ssh", "strong");
 
 export interface MentionChipHost {
 	/** Resolve a local agent display name by id; defaults to `AgentRegistry.global()`. */
@@ -142,48 +152,66 @@ function formatMentionChip(
 	if (url.startsWith("pr://")) {
 		const num = url.slice("pr://".length);
 		if (!/^[1-9]\d*$/.test(num)) return undefined;
-		return { label: `${symbols.symbol("mention.pr")} #${num}`, style: FORGE_CHIP_STYLE };
+		return { label: `${symbols.symbol("mention.pr")} #${num}`, style: GIT_CHIP_STYLE };
 	}
 	if (url.startsWith("issue://")) {
 		const num = url.slice("issue://".length);
 		if (!/^[1-9]\d*$/.test(num)) return undefined;
-		return { label: `${symbols.symbol("mention.issue")} #${num}`, style: FORGE_CHIP_STYLE };
+		return { label: `${symbols.symbol("mention.issue")} #${num}`, style: GIT_CHIP_STYLE };
 	}
 	return undefined;
 }
 
+/**
+ * The mention URLs `text` draws as chips, each with the label and style the composer shows.
+ * A label another chip in `text` already stands for is taken, so its mention stays plain.
+ */
+export function mentionUrlChips(
+	text: string,
+	host: MentionChipHost = {},
+	taken: (label: string, url: string) => boolean = () => false,
+): MentionUrlChip[] {
+	if (!text.includes("://") || isLocalExecutionDraft(text)) return [];
+	const chips: MentionUrlChip[] = [];
+	const given = new Map<string, string>();
+	const isTaken = (label: string, url: string) => {
+		const existing = given.get(label);
+		return (existing !== undefined && existing !== url) || taken(label, url);
+	};
+	for (const match of text.matchAll(MENTION_URL_RE)) {
+		const leading = match[1]!;
+		const { core, suffix } = stripTrailingPunctuation(match[2]!);
+		const chip = formatMentionChip(core, host);
+		if (!chip) continue;
+		let label = chip.label;
+		if (isTaken(label, core)) {
+			if (chip.fallbackLabel && !isTaken(chip.fallbackLabel, core)) label = chip.fallbackLabel;
+			else continue;
+		}
+		const from = match.index + leading.length;
+		const matchEnd = match.index + match[0].length;
+		given.set(label, core);
+		chips.push({
+			from,
+			to: matchEnd - suffix.length,
+			matchEnd,
+			label,
+			url: core,
+			style: chip.style,
+		});
+	}
+	return chips;
+}
+
 /** An atomizer rendering `agent://`, `git://`, `pr://`, and `issue://` mentions as inline draft chips. */
 export function mentionChipAtomizer(host: MentionChipHost = {}): TokenAtomizer {
-	return (text, taken) => {
-		if (!text.includes("://") || isLocalExecutionDraft(text)) return [];
-		const tokens: DraftToken[] = [];
-		const given = new Map<string, string>();
-		for (const match of text.matchAll(MENTION_URL_RE)) {
-			const leading = match[1]!;
-			const { core, suffix } = stripTrailingPunctuation(match[2]!);
-			const chip = formatMentionChip(core, host);
-			if (!chip) continue;
-			let label = chip.label;
-			const collision = (candidate: string) => {
-				const existing = given.get(candidate);
-				return (existing !== undefined && existing !== core) || taken(candidate, core);
-			};
-			if (collision(label)) {
-				if (chip.fallbackLabel && !collision(chip.fallbackLabel)) label = chip.fallbackLabel;
-				else continue;
-			}
-			const from = match.index + leading.length;
-			const matchEnd = match.index + match[0].length;
-			given.set(label, core);
-			tokens.push({
-				from,
-				to: matchEnd - suffix.length,
-				matchEnd,
-				label,
-				expansion: core,
-				s: chip.style,
-			});
-		}
-		return tokens;
-	};
+	return (text, taken) =>
+		mentionUrlChips(text, host, taken).map((chip): DraftToken => ({
+			from: chip.from,
+			to: chip.to,
+			matchEnd: chip.matchEnd,
+			label: chip.label,
+			expansion: chip.url,
+			s: chip.style,
+		}));
 }

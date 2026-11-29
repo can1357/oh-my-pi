@@ -1,10 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -14,27 +11,19 @@ import {
 	packSession,
 	unpackSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { setAgentDir } from "@oh-my-pi/pi-utils";
+import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
-function headerOf(entries: FileEntry[]): SessionHeader {
-	const header = entries[0];
-	if (header?.type !== "session") throw new Error("missing session header");
-	return header;
+async function userTexts(file: string): Promise<string[]> {
+	return (await loadEntriesFromFile(file)).flatMap(entry =>
+		entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string"
+			? [entry.message.content]
+			: [],
+	);
 }
 
-function userTexts(entries: FileEntry[]): string[] {
-	const texts: string[] = [];
-	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role === "user" && typeof message.content === "string") texts.push(message.content);
-	}
-	return texts;
-}
-
-async function appendTurn(sessionFile: string, text: string): Promise<void> {
-	const session = await SessionManager.open(sessionFile);
+async function appendTurn(session: SessionManager, text: string): Promise<void> {
 	session.appendMessage({ role: "user", content: text, timestamp: Date.now() });
 	session.appendMessage(makeAssistantMessage());
 	await session.flush();
@@ -42,93 +31,56 @@ async function appendTurn(sessionFile: string, text: string): Promise<void> {
 }
 
 describe("omp session unpack against a local copy", () => {
-	let root: string;
-	let laptopAgent: string;
-	let cloudAgent: string;
-	let laptopCwd: string;
-	let cloudCwd: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const dirs = useTempAgentDir("omp-session-transfer-copy-");
 
-	beforeEach(async () => {
-		root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-transfer-copy-"));
-		laptopAgent = path.join(root, "laptop-agent");
-		cloudAgent = path.join(root, "cloud-agent");
-		laptopCwd = path.join(root, "laptop", "project");
-		cloudCwd = path.join(root, "cloud", "project");
-		fs.mkdirSync(laptopCwd, { recursive: true });
-		fs.mkdirSync(cloudCwd, { recursive: true });
-		setAgentDir(laptopAgent);
-	});
-
-	afterEach(async () => {
-		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-		await fsp.rm(root, { recursive: true, force: true });
-	});
-
-	/** Laptop session with one turn, packed to `<root>/out.tar`; returns its file. */
-	async function laptopSessionPacked(): Promise<string> {
-		const session = SessionManager.create(laptopCwd);
-		session.appendMessage({ role: "user", content: "first", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const file = session.getSessionFile();
-		if (!file) throw new Error("session has no file");
-		await session.close();
-		await packSession(file, path.join(root, "out.tar"));
-		return file;
+	/** A one-turn laptop session packed to `out.tar`; returns its file and id. */
+	async function laptopSessionPacked(): Promise<{ file: string; id: string }> {
+		const session = SessionManager.create(dirs.cwd);
+		await appendTurn(session, "first");
+		const file = session.getSessionFile()!;
+		await packSession(file, path.join(dirs.dir, "out.tar"));
+		return { file, id: session.getSessionId() };
 	}
 
-	/** Unpack `<root>/out.tar` on the cloud machine, add a turn there, and pack it to `<root>/back.tar`. */
-	async function continueOnCloud(): Promise<void> {
-		setAgentDir(cloudAgent);
-		const unpacked = await unpackSession(path.join(root, "out.tar"), { cwd: cloudCwd });
-		await appendTurn(unpacked.sessionFile, "cloud work");
-		await packSession(unpacked.sessionFile, path.join(root, "back.tar"));
+	/** Unpacks `out.tar` on the cloud, adds a turn, packs it back, then unpacks that on the laptop. */
+	async function roundTripThroughCloud() {
+		const laptopAgent = dirs.dir;
+		const cloudCwd = path.join(dirs.dir, "cloud", "project");
+		fs.mkdirSync(cloudCwd, { recursive: true });
+		setAgentDir(path.join(dirs.dir, "cloud-agent"));
+		const unpacked = await unpackSession(path.join(dirs.dir, "out.tar"), { cwd: cloudCwd });
+		await appendTurn(await SessionManager.open(unpacked.sessionFile), "cloud work");
+		await packSession(unpacked.sessionFile, path.join(dirs.dir, "back.tar"));
 		setAgentDir(laptopAgent);
+		return { cloudCwd, result: await unpackSession(path.join(dirs.dir, "back.tar"), { cwd: dirs.cwd }) };
 	}
 
 	it("replaces a stale prefix copy, keeping one live copy", async () => {
-		const laptopFile = await laptopSessionPacked();
-		const id = headerOf(await loadEntriesFromFile(laptopFile)).id;
-		// The copy left behind is marked moved after packing, so only it holds that marker.
-		await markSessionMoved(laptopFile, "cloud");
-		await continueOnCloud();
+		const { file, id } = await laptopSessionPacked();
+		// Marked moved after packing, so only the copy left behind holds that marker.
+		await markSessionMoved(file, "cloud");
+		const { cloudCwd, result } = await roundTripThroughCloud();
 
-		const result = await unpackSession(path.join(root, "back.tar"), { cwd: laptopCwd });
-
-		expect(result.mode).toBe("replaced");
-		expect(result.id).toBe(id);
+		expect(result).toMatchObject({ mode: "replaced", id });
 		expect(await findSessionFiles(id)).toEqual([result.sessionFile]);
-		const entries = await loadEntriesFromFile(result.sessionFile);
-		expect(userTexts(entries)).toEqual(["first", "cloud work"]);
-		expect(lastSessionTransfer(entries)).toEqual({
+		expect(await userTexts(result.sessionFile)).toEqual(["first", "cloud work"]);
+		expect(lastSessionTransfer(await loadEntriesFromFile(result.sessionFile))).toEqual({
 			kind: "arrived",
 			fromCwd: path.resolve(cloudCwd),
-			cwd: path.resolve(laptopCwd),
+			cwd: path.resolve(dirs.cwd),
 		});
 	});
 
-	it("unpacks as a fork when the local copy diverged", async () => {
-		const laptopFile = await laptopSessionPacked();
-		const id = headerOf(await loadEntriesFromFile(laptopFile)).id;
-		await appendTurn(laptopFile, "laptop work");
-		await continueOnCloud();
-
-		const result = await unpackSession(path.join(root, "back.tar"), { cwd: laptopCwd });
+	it("unpacks as a fork when the local copy diverged, leaving the local copy untouched", async () => {
+		const { file, id } = await laptopSessionPacked();
+		await appendTurn(await SessionManager.open(file), "laptop work");
+		const { result } = await roundTripThroughCloud();
 
 		expect(result.mode).toBe("forked");
 		expect(result.id).not.toBe(id);
-		const forked = await loadEntriesFromFile(result.sessionFile);
-		expect(headerOf(forked).parentSession).toBe(id);
-		expect(headerOf(forked).cwd).toBe(path.resolve(laptopCwd));
-		expect(userTexts(forked)).toEqual(["first", "cloud work"]);
-		// The diverged local copy is untouched.
-		expect(userTexts(await loadEntriesFromFile(laptopFile))).toEqual(["first", "laptop work"]);
+		const header = (await loadEntriesFromFile(result.sessionFile))[0] as SessionHeader;
+		expect(header).toMatchObject({ parentSession: id, cwd: path.resolve(dirs.cwd) });
+		expect(await userTexts(result.sessionFile)).toEqual(["first", "cloud work"]);
+		expect(await userTexts(file)).toEqual(["first", "laptop work"]);
 	});
 });

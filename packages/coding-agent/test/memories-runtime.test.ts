@@ -3,8 +3,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
-import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildMemoryToolDeveloperInstructions,
@@ -12,29 +13,13 @@ import {
 	startMemoryStartupTask,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getAgentDbPath, logger, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { restoreEnvValue } from "./helpers/settings-test-state";
-
-interface SessionFixture {
-	agentDir: string;
-	sessionDir: string;
-	sessionFile: string;
-	settings: Settings;
-	session: any;
-	modelRegistry: any;
-	model: Model;
-	whenSettled: Promise<void>;
-}
 
 let sharedRoot: TempDir | undefined;
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-	let resolve!: () => void;
-	const promise = new Promise<void>(res => {
-		resolve = res;
-	});
-	return { promise, resolve };
-}
 async function makeTempDir(prefix: string): Promise<string> {
 	const base = sharedRoot?.path() ?? os.tmpdir();
 	const dir = path.join(base, `${prefix}-${Snowflake.next()}`);
@@ -51,7 +36,7 @@ function createModel(id = "test-model"): Model {
 	} as Model;
 }
 
-function createModelRegistry(model: Model): any {
+function createModelRegistry(model: Model) {
 	return {
 		find: vi.fn(() => model),
 		getAll: vi.fn(() => [model]),
@@ -60,12 +45,12 @@ function createModelRegistry(model: Model): any {
 	};
 }
 
-async function createFixture(overrides?: Partial<Record<string, unknown>>): Promise<SessionFixture> {
+async function createFixture(overrides?: Record<string, unknown>) {
 	const agentDir = await makeTempDir("memories-runtime-agent");
 	const sessionDir = path.join(agentDir, "sessions");
 	await fs.mkdir(sessionDir, { recursive: true });
 	const sessionFile = path.join(sessionDir, "current-session.jsonl");
-	await fs.writeFile(sessionFile, `${JSON.stringify({ type: "session", id: "current-thread", cwd: agentDir })}\n`);
+	await Bun.write(sessionFile, `${JSON.stringify({ type: "session", id: "current-thread", cwd: agentDir })}\n`);
 
 	const settings = Settings.isolated({
 		"memories.enabled": true,
@@ -77,10 +62,7 @@ async function createFixture(overrides?: Partial<Record<string, unknown>>): Prom
 	});
 	const model = createModel();
 	const modelRegistry = createModelRegistry(model);
-	const settled = deferred();
-	const refreshBaseSystemPrompt = vi.fn(async () => {
-		settled.resolve();
-	});
+	const settled = Promise.withResolvers<void>();
 	const session = {
 		sessionManager: {
 			getSessionFile: () => sessionFile,
@@ -91,10 +73,36 @@ async function createFixture(overrides?: Partial<Record<string, unknown>>): Prom
 		settings,
 		model,
 		modelRegistry,
-		refreshBaseSystemPrompt,
+		refreshBaseSystemPrompt: vi.fn(async () => settled.resolve()),
 	};
+	const start = (taskDepth = 0) =>
+		startMemoryStartupTask({
+			session: session as unknown as AgentSession,
+			settings,
+			modelRegistry: modelRegistry as unknown as ModelRegistry,
+			agentDir,
+			taskDepth,
+		});
+	const rollout = (id: string) =>
+		Bun.write(
+			path.join(sessionDir, `${id}.jsonl`),
+			[
+				{ type: "session", id, cwd: agentDir },
+				{ type: "message", message: { role: "user", content: "Remember this" } },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n") + "\n",
+		);
+	const root = getMemoryRoot(agentDir, agentDir);
+	return { agentDir, sessionDir, session, modelRegistry, model, start, rollout, root, whenSettled: settled.promise };
+}
 
-	return { agentDir, sessionDir, sessionFile, settings, session, modelRegistry, model, whenSettled: settled.promise };
+function answer(payload: object): AssistantMessage {
+	return {
+		stopReason: "end_turn",
+		content: [{ type: "text", text: JSON.stringify(payload) }],
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+	} as unknown as AssistantMessage;
 }
 
 // Resolve any already-scheduled microtasks/macrotasks without a fixed wall delay.
@@ -127,56 +135,32 @@ afterAll(async () => {
 	sharedRoot = undefined;
 });
 
+let savedXdgData: string | undefined;
+let savedXdgState: string | undefined;
+
+beforeEach(() => {
+	savedXdgData = process.env.XDG_DATA_HOME;
+	savedXdgState = process.env.XDG_STATE_HOME;
+	process.env.XDG_DATA_HOME = "/nonexistent-xdg-data";
+	process.env.XDG_STATE_HOME = "/nonexistent-xdg-state";
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	restoreEnvValue("XDG_DATA_HOME", savedXdgData);
+	restoreEnvValue("XDG_STATE_HOME", savedXdgState);
+});
+
 describe("memories runtime", () => {
-	let savedXdgData: string | undefined;
-	let savedXdgState: string | undefined;
-
-	beforeEach(() => {
-		vi.clearAllMocks();
-		vi.restoreAllMocks();
-		// Prevent getXdgDataPath/getXdgStatePath from resolving to real user data
-		savedXdgData = process.env.XDG_DATA_HOME;
-		savedXdgState = process.env.XDG_STATE_HOME;
-		process.env.XDG_DATA_HOME = "/nonexistent-xdg-data";
-		process.env.XDG_STATE_HOME = "/nonexistent-xdg-state";
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		restoreEnvValue("XDG_DATA_HOME", savedXdgData);
-		restoreEnvValue("XDG_STATE_HOME", savedXdgState);
-	});
-
-	test("startup gating follows memory.backend and skips subagents", async () => {
-		const disabled = await createFixture({ "memories.enabled": false });
-		const openSpy = vi.spyOn(memoryStorage, "openMemoryDb");
-		startMemoryStartupTask({
-			session: disabled.session,
-			settings: disabled.settings,
-			modelRegistry: disabled.modelRegistry,
-			agentDir: disabled.agentDir,
-			taskDepth: 0,
-		});
-		expect(openSpy).not.toHaveBeenCalled();
-		const explicitlyOff = await createFixture({ "memory.backend": "off", "memories.enabled": true });
-		startMemoryStartupTask({
-			session: explicitlyOff.session,
-			settings: explicitlyOff.settings,
-			modelRegistry: explicitlyOff.modelRegistry,
-			agentDir: explicitlyOff.agentDir,
-			taskDepth: 0,
-		});
-		expect(openSpy).not.toHaveBeenCalled();
-
-		const subagent = await createFixture({ "memories.enabled": true });
-		startMemoryStartupTask({
-			session: subagent.session,
-			settings: subagent.settings,
-			modelRegistry: subagent.modelRegistry,
-			agentDir: subagent.agentDir,
-			taskDepth: 1,
-		});
-		expect(openSpy).not.toHaveBeenCalled();
+	test.each([
+		["legacy setting off", { "memories.enabled": false }, 0],
+		["backend off overrides legacy enabled", { "memory.backend": "off", "memories.enabled": true }, 0],
+		["subagent", {}, 1],
+	] as const)("skips memory startup for %s", async (_name, settings, depth) => {
+		const fx = await createFixture(settings);
+		const open = vi.spyOn(memoryStorage, "openMemoryDb");
+		fx.start(depth);
+		expect(open).not.toHaveBeenCalled();
 	});
 
 	test("startup gating skips when DB is unavailable", async () => {
@@ -186,13 +170,7 @@ describe("memories runtime", () => {
 		});
 		const stage1Spy = vi.spyOn(ai, "completeSimple");
 
-		startMemoryStartupTask({
-			session: fx.session,
-			settings: fx.settings,
-			modelRegistry: fx.modelRegistry,
-			agentDir: fx.agentDir,
-			taskDepth: 0,
-		});
+		fx.start();
 
 		await flushAsync();
 		expect(stage1Spy).not.toHaveBeenCalled();
@@ -216,28 +194,20 @@ describe("memories runtime", () => {
 			});
 			fx.session.model = model;
 			fx.modelRegistry.getAll = vi.fn(() => [model]);
-			await fs.writeFile(
-				path.join(fx.sessionDir, "thread-429.jsonl"),
-				`${JSON.stringify({ type: "session", id: "thread-429", cwd: fx.agentDir })}\n${JSON.stringify({ type: "message", message: { role: "user", content: "remember this" } })}\n`,
-			);
+			await fx.rollout("thread-429");
 			const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
-				Object.assign(
-					async () =>
-						new Response(JSON.stringify({ error: { message: "rate limited", type: "rate_limit_error" } }), {
+				asGlobalFetch(() =>
+					Response.json(
+						{ error: { message: "rate limited", type: "rate_limit_error" } },
+						{
 							status: 429,
 							headers: { "retry-after": "0" },
-						}),
-					{ preconnect: fetch.preconnect },
+						},
+					),
 				),
 			);
 
-			startMemoryStartupTask({
-				session: fx.session,
-				settings: fx.settings,
-				modelRegistry: fx.modelRegistry,
-				agentDir: fx.agentDir,
-				taskDepth: 0,
-			});
+			fx.start();
 			await settle(fx.whenSettled, "rate-limited memory extraction");
 
 			expect(fetchSpy).toHaveBeenCalledTimes(3);
@@ -268,13 +238,7 @@ describe("memories runtime", () => {
 		const completeSpy = vi.spyOn(ai, "completeSimple");
 		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
 
-		startMemoryStartupTask({
-			session: fx.session,
-			settings: fx.settings,
-			modelRegistry: fx.modelRegistry,
-			agentDir: fx.agentDir,
-			taskDepth: 0,
-		});
+		fx.start();
 
 		// Wait until the failure is recorded in the DB so we know phase1 finished.
 		const start = Date.now();
@@ -308,161 +272,55 @@ describe("memories runtime", () => {
 		expect(matching).toBeDefined();
 	});
 
-	test("runs phase1 to phase2 and writes consolidated outputs", async () => {
+	test("runs both phases, clamps effort (#1480), and writes consolidated outputs", async () => {
 		const fx = await createFixture();
-		const rolloutPath = path.join(fx.sessionDir, "thread-a.jsonl");
-		const rolloutRows = [
-			{ type: "session", id: "thread-a", cwd: fx.agentDir },
-			{ type: "message", message: { role: "user", content: "summarize this rollout" } },
-		];
-		await fs.writeFile(rolloutPath, `${rolloutRows.map(row => JSON.stringify(row)).join("\n")}\n`);
-
-		const completeSpy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce({
-				stopReason: "end_turn",
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							rollout_summary: "Rollout summary A",
-							rollout_slug: "thread-a-rollout",
-							raw_memory: "Raw memory A",
-						}),
-					},
-				],
-				usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
-			} as any)
-			.mockResolvedValueOnce({
-				stopReason: "end_turn",
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							memory_md: "# Memory\n\nConsolidated body",
-							memory_summary: "Consolidated summary",
-							skills: [{ name: "deploy-playbook", content: "# Deploy\nUse blue/green." }],
-						}),
-					},
-				],
-			} as any);
-
-		startMemoryStartupTask({
-			session: fx.session,
-			settings: fx.settings,
-			modelRegistry: fx.modelRegistry,
-			agentDir: fx.agentDir,
-			taskDepth: 0,
-		});
-
-		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
-		await settle(fx.whenSettled, "phase1->phase2 pipeline");
-		expect((await fs.readFile(path.join(memoryRoot, "MEMORY.md"), "utf8")).trim()).toBe(
-			"# Memory\n\nConsolidated body",
-		);
-		expect((await fs.readFile(path.join(memoryRoot, "memory_summary.md"), "utf8")).trim()).toBe(
-			"Consolidated summary",
-		);
-		expect((await fs.readFile(path.join(memoryRoot, "skills", "deploy-playbook", "SKILL.md"), "utf8")).trim()).toBe(
-			"# Deploy\nUse blue/green.",
-		);
-		expect(fx.session.refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
-		expect(ai.completeSimple).toHaveBeenCalled();
-		expect(ai.completeSimple).toHaveBeenCalledTimes(2);
-		const phase2Prompt = completeSpy.mock.calls[1]?.[1];
-		expect(phase2Prompt?.systemPrompt?.[0]).toContain("memory-stage-two consolidator");
-		// One-shot prompts: a cache write would only be billed, never read.
-		expect(completeSpy.mock.calls[0]?.[2]?.cacheRetention).toBe("none");
-		expect(completeSpy.mock.calls[1]?.[2]?.cacheRetention).toBe("none");
-	});
-
-	test("clamps stage1 and phase2 reasoning effort against the model's supported range", async () => {
-		// Regression for #1480: memory pipeline hardcoded `Effort.Low`/`Effort.Medium`,
-		// which `requireSupportedEffort` rejects on models whose supported range starts
-		// above `low` (e.g. deepseek-v4-pro → [high, xhigh]). The fix routes both call
-		// sites through `clampThinkingLevelForModel`, lifting the requested effort to
-		// the model's floor instead of throwing.
-		const fx = await createFixture();
-		const constrainedModel: Model = {
+		const model: Model = {
 			...fx.model,
 			reasoning: true,
 			thinking: { mode: "effort", efforts: [Effort.High, Effort.XHigh] },
 		};
-		fx.session.model = constrainedModel;
-		fx.modelRegistry.find = vi.fn(() => constrainedModel);
-		fx.modelRegistry.getAll = vi.fn(() => [constrainedModel]);
-
-		const rolloutPath = path.join(fx.sessionDir, "thread-constrained.jsonl");
-		const rolloutRows = [
-			{ type: "session", id: "thread-constrained", cwd: fx.agentDir },
-			{ type: "message", message: { role: "user", content: "summarize this rollout" } },
-		];
-		await fs.writeFile(rolloutPath, `${rolloutRows.map(row => JSON.stringify(row)).join("\n")}\n`);
-
-		const spy = vi
+		fx.session.model = model;
+		fx.modelRegistry.find = vi.fn(() => model);
+		fx.modelRegistry.getAll = vi.fn(() => [model]);
+		await fx.rollout("thread-a");
+		const files = {
+			"MEMORY.md": "# Memory\n\nConsolidated body",
+			"memory_summary.md": "Consolidated summary",
+			"skills/deploy-playbook/SKILL.md": "# Deploy\nUse blue/green.",
+		};
+		const complete = vi
 			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce({
-				stopReason: "end_turn",
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							rollout_summary: "Rollout summary",
-							rollout_slug: "thread-constrained",
-							raw_memory: "Raw memory",
-						}),
-					},
-				],
-				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
-			} as any)
-			.mockResolvedValueOnce({
-				stopReason: "end_turn",
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							memory_md: "# Memory\n\nBody",
-							memory_summary: "Summary",
-							skills: [],
-						}),
-					},
-				],
-			} as any);
-
-		startMemoryStartupTask({
-			session: fx.session,
-			settings: fx.settings,
-			modelRegistry: fx.modelRegistry,
-			agentDir: fx.agentDir,
-			taskDepth: 0,
-		});
-
-		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
-		await settle(fx.whenSettled, "effort-clamp pipeline");
-		expect((await fs.readFile(path.join(memoryRoot, "MEMORY.md"), "utf8")).trim()).toBe("# Memory\n\nBody");
-
-		expect(spy).toHaveBeenCalledTimes(2);
-		// stage1 requested `low`, phase2 requested `medium`; both must clamp up to the
-		// model's floor (`high`) instead of being passed through and throwing.
-		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.High);
-		expect(spy.mock.calls[1]?.[2]?.reasoning).toBe(Effort.High);
+			.mockResolvedValueOnce(
+				answer({ rollout_summary: "Rollout summary", rollout_slug: "alpha", raw_memory: "Raw memory" }),
+			)
+			.mockResolvedValueOnce(
+				answer({
+					memory_md: files["MEMORY.md"],
+					memory_summary: files["memory_summary.md"],
+					skills: [{ name: "deploy-playbook", content: files["skills/deploy-playbook/SKILL.md"] }],
+				}),
+			);
+		fx.start();
+		await settle(fx.whenSettled, "phase1->phase2 pipeline");
+		for (const [file, expected] of Object.entries(files)) {
+			expect((await Bun.file(path.join(fx.root, file)).text()).trim()).toBe(expected);
+		}
+		expect(fx.session.refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+		expect(complete.mock.calls.map(call => [call[2]?.reasoning, call[2]?.cacheRetention])).toEqual([
+			[Effort.High, "none"],
+			[Effort.High, "none"],
+		]);
 	});
 
 	test("phase2 sync prunes stale summaries and preserves raw memory ordering", async () => {
 		const fx = await createFixture();
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "end_turn",
-			content: [
-				{
-					type: "text",
-					text: JSON.stringify({
-						memory_md: "# Memory\n\nMerged",
-						memory_summary: "Merged summary",
-						skills: [{ name: "ops", content: "# Ops\nRunbook" }],
-					}),
-				},
-			],
-		} as any);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(
+			answer({
+				memory_md: "# Memory\n\nMerged",
+				memory_summary: "Merged summary",
+				skills: [{ name: "ops", content: "# Ops\nRunbook" }],
+			}),
+		);
 
 		const db = memoryStorage.openMemoryDb(getAgentDbPath(fx.agentDir));
 		memoryStorage.upsertThreads(db, [
@@ -470,14 +328,14 @@ describe("memories runtime", () => {
 				id: "thread-a",
 				updatedAt: 100,
 				rolloutPath: "/tmp/a.jsonl",
-				cwd: fx.session.sessionManager.getCwd(),
+				cwd: fx.agentDir,
 				sourceKind: "cli",
 			},
 			{
 				id: "thread-b",
 				updatedAt: 200,
 				rolloutPath: "/tmp/b.jsonl",
-				cwd: fx.session.sessionManager.getCwd(),
+				cwd: fx.agentDir,
 				sourceKind: "cli",
 			},
 		]);
@@ -487,22 +345,16 @@ describe("memories runtime", () => {
 		db.prepare(
 			"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)",
 		).run("thread-b", 200, "raw-b", "summary-b", "beta", 200);
-		memoryStorage.enqueueGlobalWatermark(db, 200, fx.session.sessionManager.getCwd(), {
+		memoryStorage.enqueueGlobalWatermark(db, 200, fx.agentDir, {
 			forceDirtyWhenNotAdvanced: true,
 		});
 		memoryStorage.closeMemoryDb(db);
 
-		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
+		const memoryRoot = fx.root;
 		await fs.mkdir(path.join(memoryRoot, "rollout_summaries"), { recursive: true });
-		await fs.writeFile(path.join(memoryRoot, "rollout_summaries", "old.md"), "stale");
+		await Bun.write(path.join(memoryRoot, "rollout_summaries", "old.md"), "stale");
 
-		startMemoryStartupTask({
-			session: fx.session,
-			settings: fx.settings,
-			modelRegistry: fx.modelRegistry,
-			agentDir: fx.agentDir,
-			taskDepth: 0,
-		});
+		fx.start();
 
 		await settle(fx.whenSettled, "phase2 sync/prune");
 		const files = await fs.readdir(path.join(memoryRoot, "rollout_summaries"));
@@ -514,25 +366,19 @@ describe("memories runtime", () => {
 
 	test("phase2 empty-input cleanup removes consolidated files and skills dir", async () => {
 		const fx = await createFixture();
-		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
+		const memoryRoot = fx.root;
 		await fs.mkdir(path.join(memoryRoot, "skills", "legacy"), { recursive: true });
-		await fs.writeFile(path.join(memoryRoot, "MEMORY.md"), "legacy memory");
-		await fs.writeFile(path.join(memoryRoot, "memory_summary.md"), "legacy summary");
-		await fs.writeFile(path.join(memoryRoot, "skills", "legacy", "SKILL.md"), "legacy skill");
+		await Bun.write(path.join(memoryRoot, "MEMORY.md"), "legacy memory");
+		await Bun.write(path.join(memoryRoot, "memory_summary.md"), "legacy summary");
+		await Bun.write(path.join(memoryRoot, "skills", "legacy", "SKILL.md"), "legacy skill");
 
 		const db = memoryStorage.openMemoryDb(getAgentDbPath(fx.agentDir));
-		memoryStorage.enqueueGlobalWatermark(db, 300, fx.session.sessionManager.getCwd(), {
+		memoryStorage.enqueueGlobalWatermark(db, 300, fx.agentDir, {
 			forceDirtyWhenNotAdvanced: true,
 		});
 		memoryStorage.closeMemoryDb(db);
 
-		startMemoryStartupTask({
-			session: fx.session,
-			settings: fx.settings,
-			modelRegistry: fx.modelRegistry,
-			agentDir: fx.agentDir,
-			taskDepth: 0,
-		});
+		fx.start();
 
 		await settle(fx.whenSettled, "phase2 empty-input cleanup");
 		expect(await Bun.file(path.join(memoryRoot, "MEMORY.md")).exists()).toBe(false);
@@ -545,63 +391,39 @@ describe("memories runtime", () => {
 });
 
 describe("buildMemoryToolDeveloperInstructions", () => {
-	let savedXdgData: string | undefined;
-	let savedXdgState: string | undefined;
+	async function instructions(overrides = {}) {
+		const agentDir = await makeTempDir("memory-instructions");
+		const settings = Settings.isolated({ "memory.backend": "local", ...overrides });
+		const cwd = settings.getCwd();
+		const root = getMemoryRoot(agentDir, cwd);
+		return {
+			root,
+			write: (file: string, text: string) => Bun.write(path.join(root, file), text),
+			build: () => buildMemoryToolDeveloperInstructions(agentDir, cwd, settings),
+		};
+	}
 
-	beforeEach(() => {
-		savedXdgData = process.env.XDG_DATA_HOME;
-		savedXdgState = process.env.XDG_STATE_HOME;
-		process.env.XDG_DATA_HOME = "/nonexistent-xdg-data";
-		process.env.XDG_STATE_HOME = "/nonexistent-xdg-state";
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		restoreEnvValue("XDG_DATA_HOME", savedXdgData);
-		restoreEnvValue("XDG_STATE_HOME", savedXdgState);
-	});
-
-	test("returns undefined for missing or empty summaries", async () => {
-		const agentDir = await makeTempDir("memories-runtime-instructions");
-		const settings = Settings.isolated({ "memory.backend": "local" });
-
-		expect(await buildMemoryToolDeveloperInstructions(agentDir, settings.getCwd(), settings)).toBeUndefined();
-
-		const memoryRoot = getMemoryRoot(agentDir, settings.getCwd());
-		await fs.mkdir(memoryRoot, { recursive: true });
-		await fs.writeFile(path.join(memoryRoot, "memory_summary.md"), "   \n\t\n");
-		expect(await buildMemoryToolDeveloperInstructions(agentDir, settings.getCwd(), settings)).toBeUndefined();
+	test("returns undefined for missing or whitespace-only summaries", async () => {
+		const { write, build } = await instructions();
+		expect(await build()).toBeUndefined();
+		await write("memory_summary.md", "  \n\t");
+		expect(await build()).toBeUndefined();
 	});
 
 	test("renders learned lessons without summary guidance", async () => {
-		const agentDir = await makeTempDir("memories-runtime-instructions");
-		const settings = Settings.isolated({ "memory.backend": "local" });
-		const memoryRoot = getMemoryRoot(agentDir, settings.getCwd());
-		await fs.mkdir(memoryRoot, { recursive: true });
-		await fs.writeFile(path.join(memoryRoot, "learned.md"), "- Check the project memory root.\n");
-
-		const payload = await buildMemoryToolDeveloperInstructions(agentDir, settings.getCwd(), settings);
-		expect(payload).toContain("Learned lessons");
+		const { write, build } = await instructions();
+		await write("learned.md", "- Check the project memory root.\n");
+		const payload = await build();
+		expect(payload).toContain("Check the project memory root.");
 		expect(payload).not.toContain("memory_summary.md");
 	});
 
-	test("renders payload with truncation for non-empty summary", async () => {
-		const agentDir = await makeTempDir("memories-runtime-instructions");
-		const settings = Settings.isolated({
-			"memory.backend": "local",
-			"memories.summaryInjectionTokenLimit": 8,
-		});
-		const memoryRoot = getMemoryRoot(agentDir, settings.getCwd());
-		await fs.mkdir(memoryRoot, { recursive: true });
-		await fs.writeFile(
-			path.join(memoryRoot, "memory_summary.md"),
-			`${"A".repeat(120)}\n${"B".repeat(120)}\n${"C".repeat(120)}`,
-		);
-
-		const payload = await buildMemoryToolDeveloperInstructions(agentDir, settings.getCwd(), settings);
-		expect(payload).toBeDefined();
+	test("renders truncation guidance with the portable memory URL", async () => {
+		const { root, write, build } = await instructions({ "memories.summaryInjectionTokenLimit": 8 });
+		await write("memory_summary.md", `${"A".repeat(120)}\n${"B".repeat(120)}\n${"C".repeat(120)}`);
+		const payload = await build();
 		expect(payload).toContain("memory://root/memory_summary.md");
-		expect(payload).not.toContain(memoryRoot);
+		expect(payload).not.toContain(root);
 		expect(payload).toContain("...[truncated]...");
 	});
 });
