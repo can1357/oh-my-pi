@@ -76,6 +76,7 @@ export const cfgGitChildRepoDiscovery = register({
 // Theme
 export const cfgThemeDark = register({
 	id: "theme.dark",
+	prepaint: true,
 	type: "string",
 	default: "titanium",
 	ui: {
@@ -90,6 +91,7 @@ effect(cfgThemeDark, name => setThemeSlot("dark", name));
 
 export const cfgThemeLight = register({
 	id: "theme.light",
+	prepaint: true,
 	type: "string",
 	default: "light",
 	ui: {
@@ -104,6 +106,7 @@ effect(cfgThemeLight, name => setThemeSlot("light", name));
 
 export const cfgSymbolPreset = register({
 	id: "symbolPreset",
+	prepaint: true,
 	type: "enum",
 	values: ["unicode", "nerd", "ascii"] as const,
 	default: "unicode",
@@ -127,6 +130,7 @@ effect(cfgSymbolPreset, setSymbolPreset);
 
 export const cfgColorBlindMode = register({
 	id: "colorBlindMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -141,6 +145,7 @@ effect(cfgColorBlindMode, setColorBlindMode);
 // Composer
 export const cfgComposerShape = register({
 	id: "composer.shape",
+	prepaint: true,
 	type: "string",
 	default: "band",
 	ui: {
@@ -197,7 +202,8 @@ export const cfgStatusLineSeparator = register({
 		tab: "appearance",
 		group: "Status Line",
 		label: "Status Line Separator",
-		description: "Style of separators between segments",
+		description:
+			"Style of separators between segments (built-in box and band layouts, or top-border/top-band attachments)",
 		options: [
 			{ value: "powerline", label: "Powerline", description: "Solid arrows (Nerd Font)" },
 			{ value: "powerline-thin", label: "Thin chevron", description: "Thin arrows (Nerd Font)" },
@@ -377,6 +383,7 @@ export const cfgTuiMaxInlineImages = register({
 
 export const cfgTuiResizeScrollback = register({
 	id: "tui.resizeScrollback",
+	prepaint: true,
 	type: "enum",
 	values: ["append", "rebuild", "preserve"] as const,
 	default: "rebuild",
@@ -407,6 +414,7 @@ export const cfgTuiResizeScrollback = register({
 
 export const cfgTuiScreen = register({
 	id: "tui.screen",
+	prepaint: true,
 	type: "enum",
 	values: ["inline", "fullscreen"] as const,
 	default: "inline",
@@ -1020,6 +1028,7 @@ export const cfgShowHardwareCursor = register({
 
 export const cfgTuiImeSafeCursor = register({
 	id: "tui.imeSafeCursor",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1090,6 +1099,7 @@ export const cfgBtwInject = register({
 
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1287,6 +1297,7 @@ export const cfgTreeFilterMode = register({
 
 export const cfgAutocompleteMaxVisible = register({
 	id: "autocompleteMaxVisible",
+	prepaint: true,
 	type: "number",
 	default: 10,
 	ui: {
@@ -1426,6 +1437,7 @@ export const cfgPasteLargeMenuThreshold = register({
 
 export const cfgStartupQuiet = register({
 	id: "startup.quiet",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1433,6 +1445,19 @@ export const cfgStartupQuiet = register({
 		group: "Startup & Updates",
 		label: "Quiet Startup",
 		description: "Skip welcome screen and startup status messages",
+	},
+});
+
+export const cfgStartupModelScopeNotice = register({
+	id: "startup.modelScopeNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Model Scope Notice",
+		description:
+			"On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it.",
 	},
 });
 

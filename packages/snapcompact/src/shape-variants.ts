@@ -1,5 +1,5 @@
 /**
- * Eval-validated snapcompact frame variant geometries and names.
+ * Snapcompact frame variant geometries and names.
  *
  * Kept in a zero-dependency leaf module so settings/schema modules can validate
  * variant names without importing the native renderer or catalog dependencies.
@@ -7,16 +7,12 @@
 
 /** Geometry half of a snapcompact frame shape: everything except provider billing. */
 export interface ShapeGeometry {
-	/** Bundled font in the native renderer. */
-	font: "5x8" | "8x8" | "6x12" | "8x13" | "silver";
-	/** Target cell advance in pixels; differing from the font's natural cell
-	 *  renders via Lanczos stretch (anti-aliased RGB frame). */
+	/** Target cell advance in pixels. */
 	cellWidth: number;
 	/** Target cell pitch in pixels. */
 	cellHeight: number;
-	/** `false` → glyphs drawn at natural size on the cell pitch (8on16);
-	 *  `true`/`undefined` → legacy auto Lanczos stretch when cell ≠ natural. */
-	stretch?: boolean;
+	/** CJK grids use one cell per glyph; narrower grids use two for wide glyphs. */
+	wideCells?: false;
 	/** Ink: `sent` cycles six hues at sentence boundaries; `bw` is black. */
 	variant: "sent" | "bw";
 	/** Print stopwords in dim ink (research `dim`/`sent-dim` variants). */
@@ -31,31 +27,17 @@ export interface ShapeGeometry {
 	frameSize: number;
 }
 
-/**
- * Frame variants exercised by the SQuAD evals in `research/` that the native
- * renderer reproduces faithfully, keyed by their research names. Font codes:
- * `8x8u` unscii square cell, `8x8r` unscii with every line printed twice
- * (redundancy coding), `6x6u` unscii Lanczos-squeezed to 6x6 (densest
- * readable cell), `5x8` the X.org legacy font on its 2576px frame, `6x12`
- * and `8x13` the X.org misc fonts, `8on16` 8x13 glyphs on an 8x16 cell pitch
- * (no stretch, extra leading), `8on22` the same glyphs on a 22px pitch (more
- * leading), `11on16` the same glyphs on an 11px advance (more tracking),
- * `silver16` the embedded Silver TrueType font on a 16px grid for CJK and
- * other non-Latin text, and `doc-` prefixed shapes a two-column word-wrapped
- * newspaper layout. Ink: `sent` cycles six hues at sentence boundaries, `bw`
- * is plain black, `-dim` suffix prints stopwords in gray.
- */
+/** Grid variants retain their historical names; all render with one installed face. */
 export const SHAPE_VARIANTS = {
-	"8x8r-bw": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 2, frameSize: 1568 },
-	"8x8r-sent": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 2, frameSize: 1568 },
-	"8x8u-bw": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 1568 },
-	"8x8u-sent": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 1568 },
-	"6x6u-bw": { font: "8x8", cellWidth: 6, cellHeight: 6, variant: "bw", lineRepeat: 1, frameSize: 1568 },
-	"6x6u-sent": { font: "8x8", cellWidth: 6, cellHeight: 6, variant: "sent", lineRepeat: 1, frameSize: 1568 },
-	"5x8-bw": { font: "5x8", cellWidth: 5, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 2576 },
-	"5x8-sent": { font: "5x8", cellWidth: 5, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 2576 },
+	"8x8r-bw": { cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 2, frameSize: 1568 },
+	"8x8r-sent": { cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 2, frameSize: 1568 },
+	"8x8u-bw": { cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 1568 },
+	"8x8u-sent": { cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 1568 },
+	"6x6u-bw": { cellWidth: 6, cellHeight: 6, variant: "bw", lineRepeat: 1, frameSize: 1568 },
+	"6x6u-sent": { cellWidth: 6, cellHeight: 6, variant: "sent", lineRepeat: 1, frameSize: 1568 },
+	"5x8-bw": { cellWidth: 5, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 2576 },
+	"5x8-sent": { cellWidth: 5, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 2576 },
 	"6x12-dim": {
-		font: "6x12",
 		cellWidth: 6,
 		cellHeight: 12,
 		variant: "bw",
@@ -63,67 +45,56 @@ export const SHAPE_VARIANTS = {
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
-	"8x13-bw": { font: "8x13", cellWidth: 8, cellHeight: 13, variant: "bw", lineRepeat: 1, frameSize: 1568 },
+	"8x13-bw": { cellWidth: 8, cellHeight: 13, variant: "bw", lineRepeat: 1, frameSize: 1568 },
 	"8on16-bw": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"8on22-bw": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 22,
-		stretch: false,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"11on16-bw": {
-		font: "8x13",
 		cellWidth: 11,
 		cellHeight: 16,
-		stretch: false,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
-	"silver16-bw": {
-		font: "silver",
+	"cjk16-bw": {
+		wideCells: false,
 		cellWidth: 16,
-		cellHeight: 16,
+		// Extra leading makes the row direction unambiguous to vision readers.
+		cellHeight: 22,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"doc-8on16-bw": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "bw",
 		columns: 2,
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"doc-8on16-sent": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "sent",
 		columns: 2,
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"doc-8on16-sent-dim": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "sent",
 		stopwordDim: true,
 		columns: 2,

@@ -20,7 +20,7 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -144,6 +144,10 @@ export class AppFrame {
 	#barRoutes: ReadonlyMap<string, (value?: string) => void> | undefined;
 	/** Shortest gap between terminal frames, ms (`1000 / tui.maxFps`). */
 	readonly frameInterval: Signal<number> = signal(16);
+	/** Milliseconds per terminal spinner frame (`tui.motion` / `tui.spinnerInterval`); 0 draws them still. */
+	readonly spinnerInterval: Signal<number> = signal(DEFAULT_SPINNER_INTERVAL_MS);
+	/** Decorative motion off in the terminal renderer (`tui.motion` reduced or none). */
+	readonly reduceMotion: Signal<boolean> = signal(false);
 	/** `tui.hyperlinks` as an override of the terminal's capability (`undefined` under `auto`). */
 	readonly hyperlinks: Signal<boolean | undefined> = signal(undefined);
 	/** `tui.textSizing`: sized headings where the terminal supports them. */
@@ -226,7 +230,8 @@ export class AppFrame {
 
 	/**
 	 * Start rendering on the process terminal, focus resting on the composer; `clearHistory`
-	 * clears the terminal's scrollback first (a fresh screen for an inline session).
+	 * erases the terminal's screen and scrollback with the first frame (a fresh screen for an
+	 * inline session).
 	 */
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
@@ -242,6 +247,8 @@ export class AppFrame {
 				? {}
 				: { native: options.native ?? this.#terminal?.native }),
 			frameInterval: this.frameInterval,
+			spinnerInterval: this.spinnerInterval,
+			reduceMotion: this.reduceMotion,
 			hyperlinks: this.hyperlinks,
 			textSizing: this.textSizing,
 			screen: this.screen,
@@ -251,9 +258,9 @@ export class AppFrame {
 			exitTranscript: this.exitTranscript,
 			fullscreenMouse: this.fullscreenMouse,
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
+			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
+			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
-		if (options.clearHistory && this.screen.peek() === "inline") this.shell.host?.replayHistory();
 		// Tern draws omp's icons with its own Nerd Font: a native surface always uses those symbols.
 		if (this.shell.native()) await setSymbolPreset("nerd");
 	}
@@ -267,6 +274,11 @@ export class AppFrame {
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
 	setImeSafeCursor(enabled: boolean): void {
 		this.composer.setImeSafeCursor(enabled);
+	}
+
+	/** `tui.resizeScrollback` changed: resizes that settle from now on follow `mode` (start takes the initial one). */
+	setResizeScrollback(mode: ResizeScrollback): void {
+		this.shell.host?.driver.setResizeScrollback(mode);
 	}
 
 	/** Draw the bar. A startup prediction has no session routes, so it advertises no click actions. */

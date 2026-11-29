@@ -5,6 +5,16 @@
 ### Added
 
 - Exported shape variant metadata from `@oh-my-pi/snapcompact/shape-variants` so settings can read shape names without loading the snapcompact runtime engine ([#20737](https://github.com/can1357/oh-my-pi/pull/20737) by [@Quantum-Quasar](https://github.com/Quantum-Quasar))
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Snapcompact now renders the entire transcript with a single installed font. If no installed font covers all characters, it returns plain text instead of an image. The `silver16-bw` shape has been renamed to `cjk16-bw`.
+
+### Changed
+
+- Increased row spacing in CJK frames so vision models can better distinguish adjacent lines.
+- Claude Opus 5.5 and GPT-6.1 Terra now use the denser `8on16-bw` layout for English text.
 
 ## [19.1.1] - 2026-11-23
 

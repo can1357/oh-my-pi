@@ -1,8 +1,4 @@
-/**
- * Compaction method ids, their settings labels, and the default fallback order. Dependency-free:
- * the settings store (`config/settings-store.ts`), which runs in the daemon, migrates legacy
- * compaction settings with {@link DEFAULT_COMPACTION_METHOD_ORDER}.
- */
+/** Ordered automatic context-maintenance method IDs and settings metadata. */
 
 /** Choices presented by the ordered compaction-method setting. */
 export const COMPACTION_METHOD_CHOICES = [
@@ -45,3 +41,30 @@ export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
 	"shake",
 	"soft",
 ];
+
+const COMPACTION_METHODS: Record<CompactionMethod, true> = {
+	remote: true,
+	snapcompact: true,
+	handoff: true,
+	soft: true,
+	shake: true,
+};
+
+/** Whether an unknown configuration value names a supported compaction method. */
+export function isCompactionMethod(value: unknown): value is CompactionMethod {
+	return typeof value === "string" && Object.hasOwn(COMPACTION_METHODS, value);
+}
+
+/**
+ * Filter malformed entries and preserve first occurrence order from a configured
+ * compaction-method preference list.
+ */
+export function resolveCompactionMethodOrder(value: unknown): CompactionMethod[] {
+	if (!Array.isArray(value)) return [];
+
+	const methods: CompactionMethod[] = [];
+	for (const method of value) {
+		if (isCompactionMethod(method) && !methods.includes(method)) methods.push(method);
+	}
+	return methods;
+}
