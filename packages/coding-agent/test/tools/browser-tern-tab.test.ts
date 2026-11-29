@@ -571,10 +571,10 @@ describe("TernTab", () => {
 		const before = fake.requests.length;
 		// Eval passes these through unchecked: `waitFor(1500)`, `waitFor(() => …)`, a selector lost to JSON as null.
 		await expect(tab.waitFor(1500 as never, { timeout: 50 })).rejects.toThrow(
-			/tab\.waitFor\(1500\) waits for a selector string, not a number of milliseconds\..*tab\.waitForFunction\(fn\)/,
+			/Browser selector must be a string; got a number .*await Bun\.sleep\(ms\)/,
 		);
 		await expect(tab.waitFor((() => true) as never, { timeout: 50 })).rejects.toThrow(
-			/tab\.waitFor\(fn\) waits for a selector string, not a function\..*tab\.waitForFunction\(fn,/,
+			/got a function .*tab\.waitForFunction\(fn\)/,
 		);
 		await expect(tab.waitForSelector(null as never, { timeout: 50 })).rejects.toThrow(
 			/Browser selector must be a string; got no selector \(null\/undefined passed\)/,

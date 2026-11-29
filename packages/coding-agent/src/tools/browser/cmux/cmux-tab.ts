@@ -31,7 +31,6 @@ import {
 	type AriaSnapshotOptions,
 	type AriaSnapshotPayload,
 	assertSelectorString,
-	assertWaitSelector,
 	buildAriaSnapshotPayloadScript,
 } from "../aria/aria-snapshot";
 import { DEFAULT_VIEWPORT } from "../launch";
@@ -1058,14 +1057,14 @@ export class CmuxTab implements InProcessRunTab {
 	}
 
 	async waitFor(selector: string, opts?: { timeout?: number }): Promise<CmuxElementHandle> {
-		assertWaitSelector("tab.waitFor", selector);
+		assertSelectorString(selector);
 		const timeoutMs = opts?.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		await this.#waitForSelector(selector, timeoutMs);
 		return new CmuxElementHandle(this, selector);
 	}
 
 	async waitForSelector(selector: string, opts?: { timeout?: number }): Promise<CmuxElementHandle> {
-		assertWaitSelector("tab.waitForSelector", selector);
+		assertSelectorString(selector);
 		const timeoutMs = opts?.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		await this.#waitForSelector(selector, timeoutMs);
 		return new CmuxElementHandle(this, selector);

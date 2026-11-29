@@ -1,7 +1,5 @@
-import { prompt } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, Frame, JSHandle, Page } from "puppeteer-core";
 import { ToolError } from "../../tool-errors";
-import browserWaitSelectorTemplate from "../../../prompts/tools/browser-wait-selector.md" with { type: "text" };
 import {
 	type AriaHrefMap,
 	collectAriaSnapshotRefs,
@@ -89,7 +87,7 @@ function describeNonString(selector: unknown): string {
 	if (typeof selector === "number")
 		return "a number (an observe() id goes through tab.id(n); to pause for milliseconds, sleep in the cell with await Bun.sleep(ms) or call wait(ms) inside tab.run)";
 	if (typeof selector === "function")
-		return "a function (to wait for a page condition, call tab.waitForFunction(fn, { timeout }), or use tab.waitForText/tab.waitForUrl)";
+		return "a function (to wait for a page condition, call tab.waitForFunction(fn), or use tab.waitForText/tab.waitForUrl)";
 	if (typeof selector !== "object") return `a ${typeof selector}`;
 	if ("then" in selector && typeof selector.then === "function") return "a Promise (missing await?)";
 	const proto = Object.getPrototypeOf(selector);
@@ -132,21 +130,6 @@ const SELECTOR_ENGINE_PREFIXES = [
 
 /** The retired `p-<engine>/` query-handler prefixes still accepted. */
 const LEGACY_SELECTOR_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"] as const;
-
-/**
- * Guard a selector wait (`waitFor`, `waitForSelector`) by the call's name (`tab.waitFor`). A function or a
- * number there is a condition or a sleep the agent meant: name the helper that waits for that instead.
- */
-export function assertWaitSelector(call: string, selector: unknown): asserts selector is string {
-	const owner = call.slice(0, call.lastIndexOf("."));
-	if (typeof selector === "function") {
-		throw new ToolError(prompt.render(browserWaitSelectorTemplate, { call, owner, function: true }).trim());
-	}
-	if (typeof selector === "number") {
-		throw new ToolError(prompt.render(browserWaitSelectorTemplate, { call, owner, selector }).trim());
-	}
-	assertSelectorString(selector);
-}
 
 /**
  * Reject a selector no backend parses: a non-string, Playwright-only syntax outside a query-handler

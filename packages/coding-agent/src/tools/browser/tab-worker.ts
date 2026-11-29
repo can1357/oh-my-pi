@@ -44,7 +44,6 @@ import {
 	type AriaSnapshotOptions,
 	assertSelectorString,
 	assertSupportedSelector,
-	assertWaitSelector,
 	captureAriaSnapshot,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
@@ -3286,7 +3285,7 @@ export class WorkerCore {
 			},
 			drag: (from, to) => act("tab.drag()", actionOpMs, sig => this.#drag(from, to, sig)),
 			waitFor: (selector, opts) => {
-				assertWaitSelector("tab.waitFor", selector);
+				assertSelectorString(selector);
 				const w = waitMs(opts?.timeout);
 				return documentOp(
 					`tab.waitFor(${JSON.stringify(selector)})`,
@@ -3296,7 +3295,7 @@ export class WorkerCore {
 				);
 			},
 			waitForSelector: async (selector, opts) => {
-				assertWaitSelector("tab.waitForSelector", selector);
+				assertSelectorString(selector);
 				opts = selectorWaitOptions(opts);
 				const w = waitMs(opts?.timeout);
 				return documentOp(

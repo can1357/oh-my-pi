@@ -371,13 +371,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			call("waitForFunction", ["() => { window.__polls++; return false; }", { timeout: 300, polling: "raf" }]),
 		);
 		expect(await call("evaluate", ["window.__polls"])).toBeLessThan(20);
-		// A condition or a sleep handed to `waitFor` names the call and the helper that waits for it.
-		const predicateError = String(await rejectionOf(call("waitFor", [{ __omp_fn: "() => true" }])));
-		expect(predicateError).toContain("tab.waitFor(fn) waits for a selector string");
-		expect(predicateError).toContain("tab.waitForFunction(fn");
-		const sleepError = String(await rejectionOf(call("waitFor", [1000])));
-		expect(sleepError).toContain("tab.waitFor(1000) waits for a selector string, not a number of milliseconds");
-		expect(sleepError).toContain("tab.waitForSelector(selector)");
 	});
 
 	it("calls a parenthesized function expression with its predicate arguments", async () => {

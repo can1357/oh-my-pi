@@ -5,7 +5,6 @@ import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
 	assertSelectorString,
-	assertWaitSelector,
 	captureAriaSnapshot,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
@@ -236,7 +235,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 	};
 	const waitForSelector = (selector: string, options?: SelectorWaitOptions): Promise<boolean> => {
 		try {
-			assertWaitSelector("frame.waitForSelector", selector);
+			assertSelectorString(selector);
 			options = selectorWaitOptions(options);
 		} catch (error) {
 			return markHandled(Promise.reject(error));
@@ -377,14 +376,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			hooks.op("frame.evaluate()", Number.POSITIVE_INFINITY, signal =>
 				untilAborted(signal, () => frame.evaluate(fn as never, ...args)),
 			)) as BrowserFrameApi["evaluate"],
-		waitFor: (selector, options) => {
-			try {
-				assertWaitSelector("frame.waitFor", selector);
-			} catch (error) {
-				return markHandled(Promise.reject(error));
-			}
-			return waitForSelector(selector, options);
-		},
+		waitFor: waitForSelector,
 		waitForSelector,
 		waitForFunction: (predicate, options, ...args) => {
 			const deadline = hooks.waitMs(options?.timeout);
