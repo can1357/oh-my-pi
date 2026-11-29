@@ -3,13 +3,15 @@
  *
  * Speaks NDJSON with `runner.py` over stdin/stdout. One subprocess per kernel
  * instance; sessions reuse a single subprocess across executions. Cancellation
- * is `kill("SIGINT")` which raises a real `KeyboardInterrupt` inside user
- * code. Shutdown writes `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on
+ * writes `{"type":"interrupt","id":…}` naming the execution, then sends
+ * `kill("SIGINT")`, which interrupts that cell with a `KeyboardInterrupt`.
+ * Shutdown writes `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on
  * timeout.
  */
 import * as path from "node:path";
 import { $env, $flag, isBunTestRuntime, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
+import { registerOnBoard } from "../../daemon/client";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
@@ -19,7 +21,6 @@ import {
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
-import type { ShadowPlan } from "../speculation/types";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import {
@@ -94,21 +95,6 @@ export interface PythonPreludeSource {
 	source: string;
 }
 
-export interface PythonShadowSnapshot {
-	revision: number;
-	values: Readonly<Record<string, unknown>>;
-	digest: string;
-}
-
-export interface PythonShadowPlan extends ShadowPlan {
-	snapshot: PythonShadowSnapshot;
-}
-
-interface PythonKernelExecuteOptions extends KernelExecuteOptions {
-	expectedShadowRevision?: number;
-	expectedShadowDigest?: string;
-}
-
 // Retain definitive results for synchronous capability advertisement. Execution
 // reuses only successes: failed probes are retried on an explicit invocation, so
 // installing Python mid-session remains discoverable without restarting.
@@ -154,6 +140,18 @@ export async function checkPythonKernelAvailability(
 	return result;
 }
 
+/** Minimum interpreter version: the runner is UTF-8 source and the prelude uses `asyncio.to_thread`. */
+const MIN_PYTHON_MINOR = 9;
+const TOO_OLD_EXIT_BASE = 200;
+/** Exits 0 on Python 3.9+, otherwise `200 + 10*major + minor` so the host can name the rejected version. */
+const PYTHON_VERSION_PROBE = `import sys;v=sys.version_info;sys.exit(0 if v>=(3,${MIN_PYTHON_MINOR}) else ${TOO_OLD_EXIT_BASE}+min(v[0],3)*10+min(v[1],9))`;
+
+function describePythonProbeExit(exitCode: number): string | undefined {
+	const encoded = exitCode - TOO_OLD_EXIT_BASE;
+	if (encoded < 20 || encoded > 39) return undefined;
+	return `Python ${Math.floor(encoded / 10)}.${encoded % 10} is too old; 3.${MIN_PYTHON_MINOR}+ required`;
+}
+
 async function probePythonKernelAvailability(
 	cwd: string,
 	interpreter?: string,
@@ -171,9 +169,10 @@ async function probePythonKernelAvailability(
 		}
 		const result = await probeCandidates(
 			runtimes.map(runtime => ({
-				command: [runtime.pythonPath, "-c", "import sys;sys.exit(0)"],
+				command: [runtime.pythonPath, "-c", PYTHON_VERSION_PROBE],
 				env: runtime.env,
 				label: runtime.pythonPath,
+				describeExit: describePythonProbeExit,
 			})),
 			{ cwd, signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
 		);
@@ -200,7 +199,13 @@ async function probePythonKernelAvailability(
 	}
 }
 
-export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
+/** {@link PythonKernel.start} options. */
+export interface PythonKernelStartOptions extends KernelStartOptions {
+	/** Agent session the kernel process is listed under on the daemon board. */
+	sessionId?: string;
+}
+
+export class PythonKernel extends BaseKernel {
 	#installedPreludes = new Map<string, PythonPreludeSource>();
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
@@ -212,6 +217,7 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			languageName: "Python",
 			traceIpc: TRACE_IPC,
 			exitPayload: JSON.stringify({ type: "exit" }),
+			interruptPayload: msgId => JSON.stringify({ type: "interrupt", id: msgId }),
 			interruptEscalationMs: INTERRUPT_ESCALATION_MS,
 			shutdownGraceMs: SHUTDOWN_GRACE_MS,
 			buildPayload: (code, msgId, opts) =>
@@ -223,16 +229,19 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 					env: opts?.env,
 					silent: opts?.silent ?? false,
 					storeHistory: opts?.storeHistory ?? !(opts?.silent ?? false),
-					expectedShadowRevision: opts?.expectedShadowRevision,
-					expectedShadowDigest: opts?.expectedShadowDigest,
 				}),
 		});
 	}
 
-	/** Describe or invoke a tool defined in this retained Python kernel. */
+	/** Describe or invoke a tool defined in this retained Python kernel; cancelling it cancels an async tool's coroutine. */
 	async invokeTool(request: PythonToolRequest, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
 		const id = options?.id ?? Snowflake.next();
-		return await this.submitRequest(id, JSON.stringify({ type: "tool", id, ...request }), options);
+		return await this.submitRequest(
+			id,
+			JSON.stringify({ type: "tool", id, ...request }),
+			options,
+			JSON.stringify({ type: "tool_cancel", id }),
+		);
 	}
 
 	/** Synchronize enabled capability snippets before the next user cell. */
@@ -304,7 +313,7 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		}
 	}
 
-	static async start(options: KernelStartOptions): Promise<PythonKernel> {
+	static async start(options: PythonKernelStartOptions): Promise<PythonKernel> {
 		const availability = await logger.time(
 			"PythonKernel.start:availabilityCheck",
 			checkPythonKernelAvailability,
@@ -331,6 +340,9 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		}
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
+		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on
+		// Windows, and a decode error in CPython's pipe reader thread yields `stdout=None`.
+		spawnEnv.PYTHONUTF8 = "1";
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
@@ -349,6 +361,15 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		});
 
 		kernel.setProcess(proc);
+		const board = registerOnBoard({
+			kind: "external",
+			scope: { kind: "session", id: options.sessionId || `process-${process.pid}` },
+			key: `python-eval:${proc.pid}`,
+			label: `python eval (${path.basename(runtime.pythonPath)})`,
+			pid: proc.pid,
+		});
+		// Exit covers every teardown path: shutdown, kill, and crashes.
+		void proc.exited.finally(() => board.dispose());
 
 		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
 		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
@@ -362,59 +383,6 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			await kernel.shutdown({ timeoutMs: SHUTDOWN_GRACE_MS }).catch(() => {});
 			throw err;
 		}
-	}
-
-	/**
-	 * Captures the runner's JSON-safe user namespace only when no Python cell is
-	 * executing. Ineligible or malformed responses deliberately fall back.
-	 */
-	async snapshotUserNamespace(timeoutMs?: number): Promise<PythonShadowSnapshot | null> {
-		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_snapshot", id }), id, timeoutMs);
-		if (
-			frame.type !== "shadow_snapshot" ||
-			frame.eligible !== true ||
-			typeof frame.revision !== "number" ||
-			typeof frame.digest !== "string"
-		) {
-			return null;
-		}
-		return { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) };
-	}
-
-	/** Projects a candidate against an already-running, idle Python kernel. */
-	async shadowPlan(code: string, timeoutMs?: number): Promise<PythonShadowPlan | null> {
-		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_plan", id, code }), id, timeoutMs);
-		if (
-			frame.type !== "shadow_plan" ||
-			frame.eligible !== true ||
-			typeof frame.revision !== "number" ||
-			typeof frame.digest !== "string" ||
-			!Array.isArray(frame.operations)
-		) {
-			return null;
-		}
-		return {
-			snapshot: { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) },
-			operations: frame.operations,
-			...(frame.controls && frame.controls.length > 0 ? { controls: frame.controls } : {}),
-			...(frame.barrier ? { barrier: frame.barrier } : {}),
-		};
-	}
-
-	/** Atomically starts a cell only if its retained shadow snapshot is still current. */
-	async executeIfSnapshotMatches(
-		code: string,
-		snapshot: Pick<PythonShadowSnapshot, "revision" | "digest">,
-		options?: KernelExecuteOptions,
-	): Promise<KernelExecuteResult | null> {
-		const result = await this.execute(code, {
-			...options,
-			expectedShadowRevision: snapshot.revision,
-			expectedShadowDigest: snapshot.digest,
-		});
-		return result.admissionRejected ? null : result;
 	}
 }
 

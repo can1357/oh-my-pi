@@ -63,11 +63,18 @@ type BabelFunctionDeclaration = {
 /** Top-level declarations whose bindings must survive the cell (demoted and/or published). */
 type BabelPublishableDecl = BabelLexicalDecl | BabelFunctionDeclaration;
 
+type BabelCellExpression = {
+	type?: string;
+	extra?: { parenthesized?: boolean };
+	left?: { type?: string };
+	expressions?: BabelCellExpression[];
+};
+
 type BabelExpressionStatement = {
 	type: "ExpressionStatement";
 	start: number;
 	end: number;
-	expression?: { type?: string };
+	expression?: BabelCellExpression;
 	directive?: string;
 };
 
@@ -104,7 +111,9 @@ export async function loadBabelParser(): Promise<typeof BabelParser> {
 	return babelParser;
 }
 
-type ParsedProgram = { program: { body: ReadonlyArray<BabelProgramNode> } };
+type ParsedProgram = {
+	program: { body: ReadonlyArray<BabelProgramNode>; directives?: ReadonlyArray<{ start: number; end: number }> };
+};
 
 async function tryParseProgram(
 	code: string,
@@ -232,6 +241,17 @@ function walkNodes(root: unknown, visit: (node: BabelNode) => void): void {
 	}
 }
 
+const IMPORT_KEYWORD = "import";
+
+/**
+ * Source range of the `import` keyword of a dynamic `import(...)`. Babel parses it as an
+ * `ImportExpression` spanning the whole call, which always opens with the keyword.
+ */
+function dynamicImportKeywordRange(node: BabelNode): { start: number; end: number } | undefined {
+	if (node.type !== "ImportExpression") return undefined;
+	return { start: node.start, end: node.start + IMPORT_KEYWORD.length };
+}
+
 function buildOptionsLiteral(node: BabelImportDeclaration): string | undefined {
 	const attrs = node.attributes;
 	if (!attrs || attrs.length === 0) return undefined;
@@ -276,169 +296,6 @@ function rewriteImportNode(node: BabelImportDeclaration): string {
 	return `await ${importCall};`;
 }
 
-function runtimeCallKind(node: BabelNode): "read" | undefined {
-	if (node.type !== "CallExpression") return undefined;
-	const callee = node.callee;
-	if (!callee || typeof callee !== "object") return undefined;
-	const calleeNode = callee as Record<string, unknown>;
-	if (calleeNode.type !== "MemberExpression" || calleeNode.computed === true) return undefined;
-	const object = calleeNode.object;
-	const property = calleeNode.property;
-	if (!object || typeof object !== "object" || !property || typeof property !== "object") return undefined;
-	const objectNode = object as Record<string, unknown>;
-	const propertyNode = property as Record<string, unknown>;
-	return objectNode.type === "Identifier" &&
-		objectNode.name === "tool" &&
-		propertyNode.type === "Identifier" &&
-		propertyNode.name === "read"
-		? "read"
-		: undefined;
-}
-function containsCallSiteUnsafeSyntax(value: unknown, root = true): boolean {
-	if (!value || typeof value !== "object") return false;
-	if (Array.isArray(value)) return value.some(item => containsCallSiteUnsafeSyntax(item, false));
-	const node = value as Record<string, unknown>;
-	const type = node.type;
-	if (!root && typeof type === "string" && isExecutionBoundary(type)) return false;
-	if (
-		type === "CallExpression" &&
-		typeof node.callee === "object" &&
-		node.callee !== null &&
-		(node.callee as Record<string, unknown>).type === "Identifier" &&
-		(node.callee as Record<string, unknown>).name === "eval"
-	) {
-		return true;
-	}
-	if (type === "AwaitExpression" || type === "YieldExpression") return true;
-	for (const key in node) {
-		if (key === "loc" || key === "extra" || key === "range") continue;
-		if (key === "leadingComments" || key === "trailingComments" || key === "innerComments") continue;
-		if (containsCallSiteUnsafeSyntax(node[key], false)) return true;
-	}
-	return false;
-}
-
-const CALL_SITE_HELPER = "__omp_with_call_site__";
-
-function patternBindsCallSiteHelper(pattern: unknown): boolean {
-	const names: string[] = [];
-	collectBindingNames(pattern, names);
-	return names.includes(CALL_SITE_HELPER);
-}
-
-function isCallSiteHelperIdentifier(value: unknown): boolean {
-	if (!value || typeof value !== "object") return false;
-	const node = value as Record<string, unknown>;
-	return node.type === "Identifier" && node.name === CALL_SITE_HELPER;
-}
-
-// A bare textual mention of the helper (comment, string literal) must not suppress
-// instrumentation — comments never reach the walker and string contents are not
-// Identifier nodes. Only a real `__omp_with_call_site__(...)` call (already
-// instrumented code, where wrapping again would double-count the site) or a real
-// binding of the name (which would shadow the worker-injected helper, so fail
-// closed) skips instrumentation.
-export function containsCallSiteHelperSyntax(root: unknown): boolean {
-	let found = false;
-	walkNodes(root, node => {
-		if (found) return;
-		switch (node.type) {
-			case "CallExpression":
-				if (isCallSiteHelperIdentifier(node.callee)) found = true;
-				break;
-			case "VariableDeclarator":
-				if (patternBindsCallSiteHelper(node.id)) found = true;
-				break;
-			case "FunctionDeclaration":
-			case "FunctionExpression":
-			case "ArrowFunctionExpression":
-			case "ObjectMethod":
-			case "ClassMethod":
-			case "ClassPrivateMethod": {
-				if (isCallSiteHelperIdentifier(node.id)) {
-					found = true;
-				} else if (Array.isArray(node.params)) {
-					for (const param of node.params) {
-						if (patternBindsCallSiteHelper(param)) {
-							found = true;
-							break;
-						}
-					}
-				}
-				break;
-			}
-			case "ClassDeclaration":
-			case "ClassExpression":
-			case "TSEnumDeclaration":
-				if (isCallSiteHelperIdentifier(node.id)) found = true;
-				break;
-			case "ImportSpecifier":
-			case "ImportDefaultSpecifier":
-			case "ImportNamespaceSpecifier":
-				if (isCallSiteHelperIdentifier(node.local)) found = true;
-				break;
-			case "CatchClause":
-				if (patternBindsCallSiteHelper(node.param)) found = true;
-				break;
-			case "AssignmentExpression":
-				if (patternBindsCallSiteHelper(node.left)) found = true;
-				break;
-			case "UpdateExpression":
-				if (isCallSiteHelperIdentifier(node.argument)) found = true;
-				break;
-			case "ForInStatement":
-			case "ForOfStatement": {
-				const left = node.left;
-				if (left && typeof left === "object" && "type" in left && left.type === "VariableDeclaration") {
-					if ("declarations" in left && Array.isArray(left.declarations)) {
-						for (const declaration of left.declarations) {
-							if (
-								declaration &&
-								typeof declaration === "object" &&
-								"id" in declaration &&
-								patternBindsCallSiteHelper(declaration.id)
-							) {
-								found = true;
-								break;
-							}
-						}
-					}
-				} else if (patternBindsCallSiteHelper(left)) {
-					found = true;
-				}
-				break;
-			}
-			default:
-				break;
-		}
-	});
-	return found;
-}
-
-async function instrumentRuntimeCallSites(code: string): Promise<string> {
-	if (!code.includes("tool")) return code;
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-	if (code.includes(CALL_SITE_HELPER) && containsCallSiteHelperSyntax(ast)) return code;
-	const edits: Array<{ offset: number; text: string; closing: boolean }> = [];
-	walkNodes(ast, node => {
-		if (!runtimeCallKind(node)) return;
-		if (containsCallSiteUnsafeSyntax(node)) return;
-		edits.push({
-			offset: node.start,
-			text: `__omp_with_call_site__(${JSON.stringify(`js:${node.start}`)}, () => `,
-			closing: false,
-		});
-		edits.push({ offset: node.end, text: ")", closing: true });
-	});
-	edits.sort((left, right) => right.offset - left.offset || Number(right.closing) - Number(left.closing));
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.offset) + edit.text + result.slice(edit.offset);
-	}
-	return result;
-}
-
 export async function rewriteImports(code: string): Promise<string> {
 	if (!code.includes("import")) return code;
 
@@ -458,14 +315,12 @@ export async function rewriteImports(code: string): Promise<string> {
 		edits.push({ start: decl.start, end: decl.end, text: rewriteImportNode(decl) });
 	}
 
-	// Dynamic `import(...)` expressions (anywhere) get their callee swapped for `__omp_import__`
-	// so the specifier resolves against the session cwd instead of the worker module's URL.
+	// Dynamic `import(...)` expressions (anywhere) get their `import` keyword swapped for
+	// `__omp_import__` so the specifier resolves against the session cwd instead of the worker
+	// module's URL.
 	walkNodes(ast, node => {
-		if (node.type !== "CallExpression") return;
-		const call = node as unknown as { callee?: { type?: string; start?: number; end?: number } };
-		const callee = call.callee;
-		if (callee?.type !== "Import" || typeof callee.start !== "number" || typeof callee.end !== "number") return;
-		edits.push({ start: callee.start, end: callee.end, text: DYNAMIC_IMPORT_CALLEE });
+		const keyword = dynamicImportKeywordRange(node);
+		if (keyword) edits.push({ ...keyword, text: DYNAMIC_IMPORT_CALLEE });
 	});
 
 	if (edits.length === 0) return code;
@@ -537,13 +392,8 @@ export async function rewriteDynamicImports(code: string, callee = "__omp_import
 	type Edit = { start: number; end: number; text: string };
 	const edits: Edit[] = [];
 	walkNodes(ast, node => {
-		if (node.type !== "CallExpression") return;
-		const call = node as unknown as { callee?: { type?: string; start?: number; end?: number } };
-		const callCallee = call.callee;
-		if (callCallee?.type !== "Import" || typeof callCallee.start !== "number" || typeof callCallee.end !== "number") {
-			return;
-		}
-		edits.push({ start: callCallee.start, end: callCallee.end, text: callee });
+		const keyword = dynamicImportKeywordRange(node);
+		if (keyword) edits.push({ ...keyword, text: callee });
 	});
 
 	if (edits.length === 0) return code;
@@ -1068,21 +918,45 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 	return result;
 }
 
-async function returnFinalExpression(code: string): Promise<{ source: string; returned: boolean }> {
+async function returnFinalExpression(
+	code: string,
+): Promise<{ source: string; returned: boolean | null; suppressed?: boolean }> {
 	const ast = await parseProgram(code);
-	const body = ast?.program.body;
-	if (!body) return { source: code, returned: false };
+	const program = ast?.program;
+	if (!program) return { source: code, returned: null };
+	const body = program.body;
+	const asCellResult = (node: { start: number; end: number }, suppressed = false) => {
+		const statement = code.slice(node.start, node.end);
+		const semicolonMatch = statement.match(/;\s*$/);
+		const trimmedStatement = semicolonMatch ? statement.slice(0, semicolonMatch.index) : statement;
+		return {
+			source: `${code.slice(0, node.start)}__omp_set_final_expr__((${trimmedStatement}));${code.slice(node.end)}`,
+			returned: true,
+			suppressed,
+		};
+	};
 	let lastIndex = body.length - 1;
 	while (lastIndex >= 0 && body[lastIndex]?.type === "EmptyStatement") lastIndex--;
 	const last = lastIndex >= 0 ? body[lastIndex] : undefined;
+	// A cell of only string literals (`"hello"`) parses as directives with an empty body.
+	const directive = program.directives?.at(-1);
+	if (!last && directive) return asCellResult(directive);
 	if (last?.type === "ExpressionStatement") {
 		const expression = last as BabelExpressionStatement;
-		const prefix = code.slice(0, expression.start);
-		const statement = code.slice(expression.start, expression.end);
-		const suffix = code.slice(expression.end);
-		const semicolonMatch = statement.match(/;\s*$/);
-		const trimmedStatement = semicolonMatch ? statement.slice(0, semicolonMatch.index) : statement;
-		return { source: `${prefix}__omp_set_final_expr__((${trimmedStatement}));${suffix}`, returned: true };
+		// `x = value` is a statement, as in Python: only a bare or parenthesized expression is the
+		// cell's result, so a trailing `globalThis.items = items` does not print the whole array.
+		// `({ a, b } = obj)` needs its parentheses to parse, so they do not ask for the value.
+		let assigned = expression.expression;
+		while (assigned?.type === "SequenceExpression" && !assigned.extra?.parenthesized) {
+			assigned = assigned.expressions?.at(-1);
+		}
+		if (
+			assigned?.type === "AssignmentExpression" &&
+			(!assigned.extra?.parenthesized || assigned.left?.type === "ObjectPattern")
+		) {
+			return asCellResult(expression, true);
+		}
+		return asCellResult(expression);
 	}
 	if (last?.type === "ReturnStatement") {
 		// Top-level `return value;` is otherwise swallowed: it forces the cell into an async IIFE
@@ -1181,11 +1055,13 @@ export function stripTypeScriptSyntax(
 const LOOKS_LIKE_TS =
 	/(?:\bimport\s+type\b|\bexport\s+type\b|\b(?:import|export)\s*\{[^}\n]*\btype\s+\w|\binterface\s+\w|\btype\s+\w+\s*=|\b(?:as|satisfies)\s+(?:[A-Z]|\bconst\b)|:\s*(?:string|number|boolean|any|unknown|void|never|object|[A-Z]\w*)\b|<\s*[A-Z]\w*\s*[,>])/;
 
-export async function wrapCode(
-	code: string,
-): Promise<{ source: string; asyncWrapped: boolean; finalExpressionReturned: boolean }> {
-	const instrumented = await instrumentRuntimeCallSites(code);
-	const finalExpression = await returnFinalExpression(instrumented);
+export async function wrapCode(code: string): Promise<{
+	source: string;
+	asyncWrapped: boolean;
+	finalExpressionReturned: boolean | null;
+	finalExpressionSuppressed?: boolean;
+}> {
+	const finalExpression = await returnFinalExpression(code);
 	const stripped = stripTypeScript(finalExpression.source);
 	const importsRewritten = await rewriteImports(stripped);
 	const needsAsyncWrapper = await requiresAsyncWrapper(importsRewritten);
@@ -1194,11 +1070,17 @@ export async function wrapCode(
 		returned: finalExpression.returned,
 	};
 	if (!needsAsyncWrapper) {
-		return { source: rewritten.source, asyncWrapped: false, finalExpressionReturned: rewritten.returned };
+		return {
+			source: rewritten.source,
+			asyncWrapped: false,
+			finalExpressionReturned: rewritten.returned,
+			finalExpressionSuppressed: finalExpression.suppressed,
+		};
 	}
 	return {
 		source: `(async () => {\n${rewritten.source}\n})()`,
 		asyncWrapped: true,
 		finalExpressionReturned: rewritten.returned,
+		finalExpressionSuppressed: finalExpression.suppressed,
 	};
 }

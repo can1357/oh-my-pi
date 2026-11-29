@@ -1,7 +1,7 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import annotationsTemplate from "./prompts/annotations.md" with { type: "text" };
 import reviewRequestTemplate from "../../../../prompts/review-request.md" with { type: "text" };
-import type { CodeReviewAnnotation } from "@oh-my-pi/pi-tui/overlays/annotation-types";
+import type { CodeReviewAnnotation } from "../annotate/annotation-types";
 import { getRecommendedReviewAgentCount, getReviewDiffPreview, type ReviewDiffSnapshot } from "./diff";
 import type { ResolvedReviewTarget } from "./target";
 
@@ -126,6 +126,7 @@ export function buildReviewPrompt(target: ResolvedReviewTarget, additionalInstru
 	const agentCount = getRecommendedReviewAgentCount(target.snapshot);
 	return prompt.render(reviewRequestTemplate, {
 		mode: target.mode,
+		repository: target.repository,
 		files,
 		excluded: target.snapshot.excluded,
 		totalAdded: target.snapshot.totalAdded,

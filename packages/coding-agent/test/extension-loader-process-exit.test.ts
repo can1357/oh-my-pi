@@ -69,6 +69,7 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 		return runProbe(`
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+postmortem.installProcessHandlers();
 
 postmortem.register("probe-cleanup", reason => {
 	process.stdout.write(\`cleanup:\${reason}\\n\`);
@@ -178,7 +179,7 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 const dir = TempDir.createSync("@omp-deferred-quit-");
@@ -195,8 +196,6 @@ const session = new AgentSession({
 	modelRegistry: registry,
 });
 const mode = new InteractiveMode(session, "test");
-mode.ui.requestRender = () => {};
-mode.ui.terminal.drainInput = async () => {};
 postmortem.register("probe-cleanup", () => {
 	auth.close();
 	dir.removeSync();
@@ -242,13 +241,9 @@ void withHostGuard(async () => {
 	it.skipIf(process.platform === "win32")(
 		"exits cleanly on host SIGHUP when postmortem initialized inside a guard window (#7393)",
 		async () => {
-			// Mirror the shipped bundle: postmortem's exit primitive is first resolved
-			// while withHostGuard has replaced process.reallyExit with a throwing stub.
-			// A preload swaps reallyExit before the entry's static postmortem import
-			// evaluates; the entry then restores it (as the guard's finally does) and
-			// self-SIGHUPs (the TUI terminal-disconnect path). A lazily resolved exit
-			// primitive must pick up the restored native reallyExit and exit 129
-			// instead of looping on ExtensionExitError.
+			// Mirror the shipped bundle: install handlers while the preload guards
+			// process.reallyExit, then restore it before the SIGHUP exit path resolves
+			// the native primitive.
 			const preload = writeModule(
 				"guard-init-preload.ts",
 				"globalThis.__ompNativeReallyExit = process.reallyExit;\n" +
@@ -257,6 +252,7 @@ void withHostGuard(async () => {
 			const { exitCode, stdout, stderr } = await runProbe(
 				`
 import { postmortem } from "@oh-my-pi/pi-utils";
+postmortem.installProcessHandlers();
 postmortem.register("probe", reason => process.stdout.write(\`cleanup:\${reason}\\n\`));
 process.reallyExit = globalThis.__ompNativeReallyExit;
 process.stdout.write("armed\\n");
