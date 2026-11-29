@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed figures and images rendering at half resolution on Retina iTerm2 until the first window resize: the cell size is read in device pixels from `OSC 1337 ; ReportCellSize` again ([#20979](https://github.com/can1357/oh-my-pi/issues/20979)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

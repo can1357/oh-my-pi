@@ -416,6 +416,16 @@ describe("ProcessTerminalInput probe replies", () => {
 		expect(h.resizes).toHaveLength(1);
 	});
 
+	it("sizes iTerm2's cell in device pixels from ReportCellSize, not its points-based CSI 16 t answer", () => {
+		const h = setup({ env: { TERM_PROGRAM: "iTerm.app" } });
+		void h.input.start();
+		expect(h.out()).toContain("\x1b]1337;ReportCellSize\x1b\\");
+		// Retina: a 12x24-point cell at backing scale 2, whichever answer lands last.
+		h.feed("\x1b]1337;ReportCellSize=24.0;12.0;2.0\x1b\\", "\x1b[6;24;12t");
+		expect(h.input.capabilities.cell).toEqual({ w: 24, h: 48 });
+		expect(h.received).toEqual([]);
+	});
+
 	it("enables SIXEL from DA1 plus a positive XTSMGRAPHICS geometry", () => {
 		const h = setup();
 		void h.input.start();
