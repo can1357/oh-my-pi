@@ -1,2 +1,2 @@
-{% block goalContext %}{% endblock %}
-{% block todoContext %}{% endblock %}
+{% slot goalContext %}
+{% slot todoContext %}

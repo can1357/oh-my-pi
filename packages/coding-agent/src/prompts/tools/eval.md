@@ -56,11 +56,11 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 ```
 {% endif %}
 {% endif %}
-{% if toolNames %}Session tool names: {% for toolName in toolNames %}{{ toolName }}{{ ", " if not loop.last }}{% endfor %}.{% endif %}
+{% if toolNames %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}.{% endif %}
 </prelude>
 
 {% if inlineTopics %}
-{% block inlineTopics %}{% endblock %}
+{% slot inlineTopics %}
 {% else %}
 <namespaces>
 More globals; `read` the linked docs before first use:

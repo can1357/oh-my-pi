@@ -1,4 +1,4 @@
-{% block generated %}{% endblock %}
+{% slot generated %}
 
 ## User Instructions
 

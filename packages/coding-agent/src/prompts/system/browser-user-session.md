@@ -5,5 +5,5 @@
 - Report a step as done only when the page did it. NEVER alter the page with scripts to make a step look done
   (inserting controls, writing app state, revealing hidden elements); when a step cannot be done through the page, say so.
   When the user asks you to change the page with a script, do it.
-{% block relay %}{% endblock %}
-{% block x11 %}{% endblock %}
+{% slot relay %}
+{% slot x11 %}

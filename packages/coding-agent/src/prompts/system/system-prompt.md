@@ -31,7 +31,7 @@ You are omp's trusted coding assistant.
 {% endif %}
 
 # Personality
-{{ personality | default("") }}
+{{ personality ?? "" }}
 
 ⁂ Runtime
 {% if skills or alwaysApplyRules or rules %}
@@ -76,7 +76,7 @@ Most FS/bash tools resolve these; path selectors: `read` docs.{% if "read" in to
 {% if toolInfo %}
 {% if toolListMode %}
 # Tool Inventory
-{% for tool in toolInfo %}{{ tool.name }}{{ ", " if not loop.last }}{% endfor %}
+{% for tool in toolInfo sep ", " %}{{ tool.name }}{% endfor %}
 {% else %}
 {{toolInventory}}
 {% endif %}

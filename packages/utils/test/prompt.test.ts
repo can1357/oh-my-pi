@@ -131,6 +131,25 @@ describe("prompt documents", () => {
 		]);
 	});
 
+	it("leaves an unfilled slot invisible and preserves the order of contributions", () => {
+		const source = "# Host\n{% slot body %}\n# After";
+		expect(prompt.render(source)).toBe("# Host\n# After");
+
+		const document = prompt.doc(source);
+		const slot = document.block("body");
+		slot.prepend("before");
+		slot.replace(prompt.fragment("# Child"));
+		slot.append("after");
+		expect(document.render()).toBe("# Host\nbefore\n\n## Child\n\nafter\n\n# After");
+	});
+
+	it("re-levels headings on lines closed by loop separators", () => {
+		const source = '{% for title in titles sep "\\n\\n" %}\n# {{ title }}\n{% endfor %}';
+		const document = prompt.doc("# Host\n{% slot body %}");
+		document.block("body").append(prompt.fragment(source, { titles: ["First", "Second"] }));
+		expect(document.render()).toBe("# Host\n\n## First\n\n## Second");
+	});
+
 	it("does not retain anchor edits between documents sharing the same template", () => {
 		const source = "{% block body %}default{% endblock %}";
 		const document = prompt.doc(source);
@@ -165,10 +184,22 @@ describe("renderTracked", () => {
 		expect(texts(result)).toEqual([["# src\n- a.ts"], []]);
 	});
 
+	it("keeps opaque multiline content and attributes each line-separated iteration without its separator", () => {
+		const items = [{ body: "a  \n\n\nstill a" }, { body: "b" }];
+		const source = '{% for item in items sep "\\n\\n" %}\n{{ item.body }}\n{% endfor %}';
+		const result = prompt.renderTracked(source, { items }, items);
+		expect(result.text).toBe("a  \n\n\nstill a\n\nb");
+		expect(texts(result)).toEqual([["a  \n\n\nstill a"], ["b"]]);
+	});
+
 	it("reports nothing for an iteration that shares its line with other text", () => {
 		const items = [{ body: "a" }];
 		const inline = "before {% for item in items %}{{ item.body }}{% endfor %}\nafter";
 		expect(prompt.renderTracked(inline, { items }, items)).toEqual({ text: "before a\nafter", ranges: [[]] });
+
+		const joined = '{% for item in items sep "/" %}\n{{ item.body }}\n{% endfor %}';
+		const pair = [...items, { body: "b" }];
+		expect(prompt.renderTracked(joined, { items: pair }, pair)).toEqual({ text: "a/b", ranges: [[], []] });
 	});
 
 	it("closes a code fence the text leaves open, with the opening marker", () => {
