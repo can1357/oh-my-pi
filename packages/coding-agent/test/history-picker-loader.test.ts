@@ -3,7 +3,7 @@
  * terminal first presents a frame saying the history is loading, in the composer hint's place,
  * and the next frame shows the picker.
  */
-import { afterEach, beforeAll, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -50,6 +50,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	mode?.stop();
 	await mode?.shell.stop();
 	term?.dispose();
@@ -88,9 +89,14 @@ const LONG = 200;
 
 async function start(exchanges: number): Promise<void> {
 	appendExchanges(exchanges);
+	// init() defers startup work (status bar finish, prewarms) behind a quiet timer that ends with the
+	// model-connection prewarm. Let it land first, or its repaint races the frames under test.
+	const startupRan = Promise.withResolvers<void>();
+	vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
 	await mode.init({ suppressWelcomeIntro: true });
 	await mode.renderInitialMessages();
 	void mode.getUserInput();
+	await startupRan.promise;
 	await term.settle();
 }
 
