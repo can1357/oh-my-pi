@@ -60,15 +60,10 @@ import { MCPAddWizard } from "../../ui/overlays/panels/mcp-add-wizard";
 import { MCPAddWizardModel } from "../../ui/overlays/panels/mcp-add-wizard-model";
 import { findNode } from "../../ui/styles/panels/common";
 import { reportTextView } from "./command-views";
+import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";
 import type { InteractiveModeContext } from "../types";
-import {
-	groupBySource,
-	parseRemoveArgs,
-	readScopeFlag,
-	type ScopeValue,
-	showCommandMessage,
-} from "./command-controller-shared";
+import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
 import { mcpConnectingBlock, mcpNoteBlock, mcpOAuthBlock, mcpTestHintBlock } from "./mcp-blocks";
 import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
 
@@ -747,12 +742,13 @@ export class MCPCommandController {
 	}
 
 	async #handleRemove(text: string): Promise<void> {
-		const parsed = parseRemoveArgs(text.match(/^\/mcp\s+(?:remove|rm)\b\s*(.*)$/i)?.[1]?.trim() ?? "");
-		if (!parsed.ok) {
-			this.#ctx.showError(parsed.error);
+		const { name, scope, error } = parseNamedScopeArgs(
+			parseCommandArgs(text.match(/^\/mcp\s+(?:remove|rm)\b\s*(.*)$/i)?.[1]?.trim() ?? ""),
+		);
+		if (error) {
+			this.#ctx.showError(error);
 			return;
 		}
-		const { name, scope } = parsed.value;
 		if (!name) {
 			this.#ctx.showError("Server name required. Usage: /mcp remove <name> [--scope project|user]");
 			return;
