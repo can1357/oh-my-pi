@@ -90,6 +90,7 @@
 - An Anthropic `compaction_content_mismatch` rejection of server-compacted content now ends the turn with its error instead of retrying, rotating credentials, compacting or falling back to another model, none of which can succeed ([#15377](https://github.com/can1357/oh-my-pi/issues/15377)).
 - Extension transcript presenters (`registerTranscriptPresenter`) now receive TTSR notices and todo reminders as `event` blocks, so they can compact or hide them, and are asked again when a TTSR notice gains rules ([#20994](https://github.com/can1357/oh-my-pi/issues/20994)).
 - A `context` hook or extension that returns a message without valid `content` no longer makes the next request fail with `undefined is not an object`: the message is dropped and the handler's error is reported ([#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
+- Codex auto-reset no longer spends another ChatGPT Team member's saved reset: usage reports are matched to the member's own credential, not just the shared workspace account ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
 
 ## [19.3.0] - 2026-11-28
 
