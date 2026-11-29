@@ -43,6 +43,15 @@ const JEV_PREVIEW: Model<Api> = {
 	kind: "judge",
 } as Model<Api>;
 
+const JEV_VISION: Model<Api> = { ...JEV_PREVIEW, input: ["text", "image"] } as Model<Api>;
+
+/** 320x320 grayscale PNG: inside Jev's 280–1568 px per-side bounds, so it is sent as is. */
+const JEV_IMAGE: ImageContent = {
+	type: "image",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAUAAAAFACAAAAADo+/p2AAAAeklEQVR42u3BgQAAAADDoPlTH+ECVQEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMA3kU8AAamZiz8AAAAASUVORK5CYII=",
+	mimeType: "image/png",
+};
+
 const OPENAI_DECISIONS: Model<Api> = {
 	...SMOL,
 	id: "gpt-6-luna-decisions",
@@ -83,7 +92,7 @@ function makeSession(
 	const models = opts.decisions
 		? [OPENAI_DECISIONS]
 		: opts.typesafe
-			? [JEV_PREVIEW, SMOL]
+			? [opts.vision ? JEV_VISION : JEV_PREVIEW, SMOL]
 			: [opts.vision ? VISION : SMOL];
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(models);
 	return {
@@ -134,7 +143,7 @@ describe("eval judge() bridge", () => {
 		const spy = vi.spyOn(ai, "completeSimple");
 		await expect(
 			runEvalJudgment({ state: "x", questions: { q: { type: "rank", instructions: "?" } } }, { session }),
-		).rejects.toThrow('question "q" type must be "choice", "bool", or "score"');
+		).rejects.toThrow('question "q" type must be "choice", "bool", "score", or "box"');
 		await expect(
 			runEvalJudgment(
 				{ state: "x", questions: { q: { type: "score", instructions: "?", criteria: ["only"] } } },
@@ -222,6 +231,51 @@ describe("eval judge() bridge", () => {
 		expect(body?.state).toEqual(["add tests"]);
 		expect(body?.questions).toEqual({ tests: { type: "noul", instructions: QUESTIONS.tests.instructions } });
 		expect(chat).not.toHaveBeenCalled();
+	});
+
+	it("sends box questions to TypeSafe without their local image index and returns the edges", async () => {
+		let body: { questions?: unknown; assets?: Record<string, unknown> } | undefined;
+		const box = { top: 0.1, bottom: 0.3, left: 0.2, right: 0.6 };
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_url, init) => {
+				body = JSON.parse(String(init?.body));
+				return Response.json({
+					model: "jev-preview",
+					answers: { where: { type: "box", box, confidence: 0.9 } },
+					usage: { input_tokens: 10, output_tokens: 1 },
+				});
+			}),
+		);
+		const result = await runEvalJudgment(
+			{
+				state: "a checkout page",
+				questions: { where: { type: "box", instructions: "The Pay button" } },
+				images: [JEV_IMAGE],
+			},
+			{ session: makeSession({ typesafe: true, vision: true }) },
+		);
+
+		expect(result.answers.where).toEqual({ type: "box", box, confidence: 0.9 });
+		expect(body?.questions).toEqual({ where: { type: "box", instructions: "The Pay button" } });
+		expect(Object.keys(body?.assets ?? {})).toHaveLength(1);
+	});
+
+	it("rejects a box question that names no attached image before contacting a judge", async () => {
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));
+		const session = makeSession({ typesafe: true, vision: true });
+		await expect(
+			runEvalJudgment(
+				{ state: "x", questions: { where: { type: "box", instructions: "?", image: -1 } } },
+				{ session },
+			),
+		).rejects.toThrow('box question "where" image must be an index into images');
+		await expect(
+			runEvalJudgment(
+				{ state: "x", questions: { where: { type: "box", instructions: "The Pay button" } } },
+				{ session },
+			),
+		).rejects.toThrow('box question "where" names image 0, but the request has 0 images');
+		expect(fetch).not.toHaveBeenCalled();
 	});
 
 	it("passes local and embedded images to vision chat as real image blocks", async () => {
