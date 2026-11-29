@@ -1,10 +1,12 @@
+import { toolResult as replayedToolResult } from "./helpers/tai8";
+import { assistant as replayedAssistant } from "./helpers/tai7";
+import { testModel } from "./helpers/uai2";
 import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Context, Model, StreamOptions } from "@oh-my-pi/pi-ai/types";
 import {
 	AgentClientMessageSchema,
 	AgentServerMessageSchema,
@@ -100,12 +102,6 @@ function checkpointThenProviderErrorFrames(rootPromptMessagesJson: Uint8Array[],
 }
 
 /** Decode the wire conversationId from the first client frame of a request. */
-function decodeConversationId(chunk: Buffer): string | undefined {
-	const msg = fromBinary(AgentClientMessageSchema, chunk.subarray(5));
-	if (msg.message.case !== "runRequest") return undefined;
-	return msg.message.value.conversationId;
-}
-
 type WireRequest = {
 	conversationId?: string;
 	action?: string;
@@ -130,72 +126,22 @@ function resumeContext(): Context {
 	return {
 		messages: [
 			{ role: "user", content: "Use the read tool.", timestamp: 1 },
-			{
-				role: "assistant",
+			replayedAssistant([{ type: "toolCall", id: "call-read", name: "read", arguments: { path: "package.json" } }], {
 				api: "cursor-agent",
 				provider: "cursor",
 				model: "cursor-rotation-fixture",
-				content: [{ type: "toolCall", id: "call-read", name: "read", arguments: { path: "package.json" } }],
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
 				stopReason: "toolUse",
 				timestamp: 2,
-			},
-			{
-				role: "toolResult",
-				toolCallId: "call-read",
+			}),
+			replayedToolResult("call-read", "package contents", {
 				toolName: "read",
-				content: [{ type: "text", text: "package contents" }],
-				isError: false,
 				timestamp: 3,
-			},
+			}),
 		],
 	};
 }
 
 /** First request ends with a bare resource_exhausted; later ones turn normally. */
-async function startServer(seenConversationIds: string[]): Promise<string> {
-	server = http2.createServer();
-	server.on("session", session => {
-		sessions.add(session);
-		session.on("close", () => sessions.delete(session));
-	});
-	let requestCount = 0;
-	server.on("stream", (stream: http2.ServerHttp2Stream) => {
-		stream.on("data", (chunk: Buffer) => {
-			const conversationId = decodeConversationId(chunk);
-			if (conversationId !== undefined) seenConversationIds.push(conversationId);
-			requestCount++;
-			if (requestCount === 1) {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" }, { waitForTrailers: true });
-				stream.once("wantTrailers", () => {
-					stream.sendTrailers({ "grpc-status": "8", "grpc-message": "resource_exhausted" });
-				});
-				stream.end();
-			} else {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-				stream.write(textDeltaFrame("recovered"));
-				stream.write(turnEndedFrame());
-				stream.end();
-			}
-		});
-	});
-
-	const listening = Promise.withResolvers<void>();
-	server.once("error", listening.reject);
-	server.listen(0, "127.0.0.1", listening.resolve);
-	await listening.promise;
-	const address = server.address();
-	if (!address || typeof address === "string") throw new Error("expected the fixture server to bind a tcp port");
-	return `http://127.0.0.1:${address.port}`;
-}
-
 /** Scripted fixture: each entry is a clean turn, rejection, or turn followed by a rejecting trailer. */
 async function startScriptedServer(
 	seen: WireRequest[],
@@ -213,33 +159,19 @@ async function startScriptedServer(
 			if (decoded !== undefined) seen.push(decoded);
 			requestCount++;
 			const decision = script[Math.min(requestCount - 1, script.length - 1)] ?? "reject";
+			const rejects = decision === "reject" || decision === "turnEndedReject";
+			stream.respond({ ":status": 200, "content-type": "application/connect+proto" }, { waitForTrailers: rejects });
+			if (rejects)
+				stream.once("wantTrailers", () => {
+					stream.sendTrailers({ "grpc-status": "8", "grpc-message": "resource_exhausted" });
+				});
 			if (decision === "checkpointProviderError") {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
 				stream.write(checkpointThenProviderErrorFrames(decoded?.rootPromptMessagesJson ?? [], "call-read"));
-				stream.end();
-			} else if (decision === "cut") {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-				stream.write(textDeltaFrame("partial"));
-				stream.end();
-			} else if (decision === "reject") {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" }, { waitForTrailers: true });
-				stream.once("wantTrailers", () => {
-					stream.sendTrailers({ "grpc-status": "8", "grpc-message": "resource_exhausted" });
-				});
-				stream.end();
-			} else if (decision === "turnEndedReject") {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" }, { waitForTrailers: true });
-				stream.once("wantTrailers", () => {
-					stream.sendTrailers({ "grpc-status": "8", "grpc-message": "resource_exhausted" });
-				});
-				stream.write(turnEndedFrame());
-				stream.end();
-			} else {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-				stream.write(textDeltaFrame("recovered"));
-				stream.write(turnEndedFrame());
-				stream.end();
+			} else if (decision === "cut" || decision === "ok") {
+				stream.write(textDeltaFrame(decision === "cut" ? "partial" : "recovered"));
 			}
+			if (decision === "ok" || decision === "turnEndedReject") stream.write(turnEndedFrame());
+			stream.end();
 		});
 	});
 
@@ -264,15 +196,10 @@ async function stopServer(): Promise<void> {
 }
 
 function makeModel(baseUrl: string): Model<"cursor-agent"> {
-	return buildModel({
-		id: "cursor-rotation-fixture",
+	return testModel("cursor-agent", "cursor", "cursor-rotation-fixture", {
 		name: "Cursor rotation fixture",
-		api: "cursor-agent",
-		provider: "cursor",
 		baseUrl,
 		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1,
 		maxTokens: 1,
 	});
@@ -285,8 +212,9 @@ async function runToEnd(
 	baseUrl: string,
 	sessionId: string,
 	ctx: Context = context,
+	onPayload?: StreamOptions["onPayload"],
 ): Promise<{ type: "done" | "error"; message?: string; errorId?: number; errorStatus?: number }> {
-	const stream = streamCursor(makeModel(baseUrl), ctx, { apiKey: "test-token", sessionId });
+	const stream = streamCursor(makeModel(baseUrl), ctx, { apiKey: "test-token", sessionId, onPayload });
 	let terminal: { type: "done" | "error"; message?: string; errorId?: number; errorStatus?: number } = {
 		type: "done",
 	};
@@ -309,64 +237,23 @@ afterEach(async () => {
 });
 
 describe("Cursor conversationId rotation (issue #8345)", () => {
-	it("rotates the poisoned conversationId and recovers on the next attempt", async () => {
-		const seenConversationIds: string[] = [];
-		const baseUrl = await startServer(seenConversationIds);
-
-		const first = await runToEnd(baseUrl, "sess-poisoned");
-		expect(first.type).toBe("error");
-		expect(first.message).toMatch(/resource.?exhausted/i);
-
-		const second = await runToEnd(baseUrl, "sess-poisoned");
-		expect(second.type).toBe("done");
-
-		expect(seenConversationIds).toHaveLength(2);
-		expect(seenConversationIds[0]).toBe("sess-poisoned");
-		expect(seenConversationIds[1]).not.toBe(seenConversationIds[0]);
-	});
-
-	it("keeps the rotated id when the new conversation is also rejected", async () => {
-		const seenConversationIds: string[] = [];
-		// Fail every request: rotation must happen exactly once.
-		server = http2.createServer();
-		server.on("session", session => {
-			sessions.add(session);
-			session.on("close", () => sessions.delete(session));
-		});
-		server.on("stream", (stream: http2.ServerHttp2Stream) => {
-			stream.on("data", (chunk: Buffer) => {
-				const conversationId = decodeConversationId(chunk);
-				if (conversationId !== undefined) seenConversationIds.push(conversationId);
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" }, { waitForTrailers: true });
-				stream.once("wantTrailers", () => {
-					stream.sendTrailers({ "grpc-status": "8", "grpc-message": "resource_exhausted" });
-				});
-				stream.end();
-			});
-		});
-		const listening = Promise.withResolvers<void>();
-		server.once("error", listening.reject);
-		server.listen(0, "127.0.0.1", listening.resolve);
-		await listening.promise;
-		const address = server.address();
-		if (!address || typeof address === "string") throw new Error("expected the fixture server to bind a tcp port");
-		const baseUrl = `http://127.0.0.1:${address.port}`;
-
-		const r1 = await runToEnd(baseUrl, "sess-sticky");
-		const r2 = await runToEnd(baseUrl, "sess-sticky");
-		const r3 = await runToEnd(baseUrl, "sess-sticky");
-		console.log(
-			"[test] results:",
-			JSON.stringify([r1.type, r1.message, r2.type, r2.message, r3.type, r3.message]),
-			"seen:",
-			JSON.stringify(seenConversationIds),
-		);
-
-		expect(seenConversationIds).toHaveLength(3);
-		expect(seenConversationIds[0]).toBe("sess-sticky");
-		expect(seenConversationIds[1]).toBe(seenConversationIds[2]);
-		expect(seenConversationIds[1]).not.toBe("sess-sticky");
-	});
+	it.each(["reject", "turnEndedReject"] as const)(
+		"keeps the rotated id when the next request ends in %s",
+		async decision => {
+			const seen: WireRequest[] = [];
+			const baseUrl = await startScriptedServer(seen, ["reject", decision, "reject"]);
+			const session = `sess-sticky-${decision}`;
+			const first = await runToEnd(baseUrl, session);
+			expect(first.type).toBe("error");
+			expect(first.message).toMatch(/resource.?exhausted/i);
+			for (let i = 0; i < 2; i++) expect((await runToEnd(baseUrl, session)).type).toBe("error");
+			expect(seen).toHaveLength(3);
+			const [initial, rotated, next] = seen.map(request => request.conversationId);
+			expect(initial).toBe(session);
+			expect(rotated).not.toBe(initial);
+			expect(next).toBe(rotated);
+		},
+	);
 
 	it("rotated retry resumes the same completed history on the fresh id", async () => {
 		// The retry must not replay the last user message: that drops every tool
@@ -383,22 +270,9 @@ describe("Cursor conversationId rotation (issue #8345)", () => {
 			);
 			return undefined;
 		};
-		const run = async () => {
-			const stream = streamCursor(makeModel(baseUrl), resumeContext(), {
-				apiKey: "test-token",
-				sessionId: "sess-resume",
-				onPayload: capture,
-			});
-			let terminal: string | undefined;
-			for await (const event of stream) {
-				if (event.type === "done" || event.type === "error") terminal = event.type;
-			}
-			await stream.result().catch(() => {});
-			return terminal;
-		};
-
-		expect(await run()).toBe("error");
-		expect(await run()).toBe("done");
+		const run = () => runToEnd(baseUrl, "sess-resume", resumeContext(), capture);
+		expect((await run()).type).toBe("error");
+		expect((await run()).type).toBe("done");
 
 		expect(seen).toHaveLength(2);
 		expect(seen[1]?.conversationId).not.toBe(seen[0]?.conversationId);
@@ -426,20 +300,6 @@ describe("Cursor conversationId rotation (issue #8345)", () => {
 		expect(seen[2]?.conversationId).toBe(seen[1]?.conversationId);
 		expect(seen[3]?.conversationId).not.toBe(seen[1]?.conversationId);
 		expect(seen[3]?.conversationId).not.toBe(seen[0]?.conversationId);
-	});
-
-	it("does not re-rotate when turnEnded is followed by a rejecting trailer", async () => {
-		const seen: WireRequest[] = [];
-		const baseUrl = await startScriptedServer(seen, ["reject", "turnEndedReject", "reject"]);
-
-		expect((await runToEnd(baseUrl, "sess-failed-rotation")).type).toBe("error");
-		expect((await runToEnd(baseUrl, "sess-failed-rotation")).type).toBe("error");
-		expect((await runToEnd(baseUrl, "sess-failed-rotation")).type).toBe("error");
-
-		expect(seen).toHaveLength(3);
-		expect(seen[0]?.conversationId).toBe("sess-failed-rotation");
-		expect(seen[1]?.conversationId).not.toBe(seen[0]?.conversationId);
-		expect(seen[2]?.conversationId).toBe(seen[1]?.conversationId);
 	});
 
 	it("rotates after a zero-token PROVIDER_ERROR on a conversation cut mid-turn (#15830)", async () => {
