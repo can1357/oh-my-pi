@@ -149,7 +149,7 @@ export function createToolInputDigestKey(
 	return () => {
 		if (key === undefined) {
 			const placeholderKey = obfuscator()?.placeholderKey() ?? getSecretPlaceholderKeySync(keyDir);
-			key = crypto.createHmac("sha256", placeholderKey).update("omp tool-input digest").digest();
+			key = new Bun.CryptoHasher("sha256", placeholderKey).update("omp tool-input digest").digest();
 		}
 		return key;
 	};
