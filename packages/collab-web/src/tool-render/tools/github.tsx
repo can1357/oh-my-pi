@@ -3,10 +3,12 @@ import type { ReactNode } from "react";
 import { Badge, Kv, Row } from "../parts";
 import { isRecord, num, str, truncate } from "../util";
 import {
+	CiJobRows,
 	CreateSalient,
 	ciTone,
 	createForgeRenderer,
 	FailedLogTail,
+	forgeRefId,
 	formatIdList,
 	SalientPair,
 	SearchSalient,
@@ -25,14 +27,7 @@ const RUNNING_STATUSES: Record<string, true> = { in_progress: true };
 const RUN_STATUSES = { success: SUCCESS_CONCLUSIONS, failure: FAILURE_CONCLUSIONS, running: RUNNING_STATUSES };
 
 /** `123`, a PR/issue URL, or a branch name → `#123` or a truncated literal. */
-function issueId(value: string): string | null {
-	const trimmed = value.trim();
-	if (!trimmed) return null;
-	if (/^\d+$/.test(trimmed)) return `#${trimmed}`;
-	const match = trimmed.match(/\/(?:issues|pull)\/(\d+)/);
-	if (match) return `#${match[1]}`;
-	return truncate(trimmed, 40);
-}
+const issueId = (value: string): string | null => forgeRefId(value, "#", /^(\d+)$/, /\/(?:issues|pull)\/(\d+)/);
 
 function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 	const op = str(args.op) ?? "";
@@ -79,22 +74,20 @@ function RunBlock({ run }: { run: Record<string, unknown> }): ReactNode {
 				<span>{label}</span> <span className="tv-muted">{meta.join("  ")}</span>{" "}
 				{(conclusion || status) && <Badge tone={tone}>{conclusion ?? status}</Badge>}
 			</Row>
-			{jobs.length === 0 && (
-				<Row>
-					<span className="tv-faint">waiting for workflow jobs…</span>
-				</Row>
-			)}
-			{jobs.map((job, index) => {
-				if (!isRecord(job)) return null;
-				const visual = jobVisual(job);
-				const duration = num(job.durationSeconds);
-				return (
-					<Row key={num(job.id) ?? index}>
-						<span className={visual.cls}>{visual.icon}</span> <span>{str(job.name) ?? "job"}</span>
-						{duration !== null && <span className="tv-faint"> {duration}s</span>}
-					</Row>
-				);
-			})}
+			<CiJobRows
+				jobs={jobs}
+				waiting="waiting for workflow jobs…"
+				renderJob={job => {
+					const visual = jobVisual(job);
+					const duration = num(job.durationSeconds);
+					return (
+						<>
+							<span className={visual.cls}>{visual.icon}</span> <span>{str(job.name) ?? "job"}</span>
+							{duration !== null && <span className="tv-faint"> {duration}s</span>}
+						</>
+					);
+				}}
+			/>
 		</div>
 	);
 }

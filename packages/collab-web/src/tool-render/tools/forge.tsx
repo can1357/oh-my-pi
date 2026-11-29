@@ -12,6 +12,40 @@ export function shortSha(sha: string): string {
 }
 
 /** One PR/MR reference or a list of them, each shortened by `toId`; lists past three collapse to `+N more`. */
+/**
+ * A forge reference (a bare number matching `direct`, a URL matching `url`, or a branch name) as
+ * `<sigil><number>`, else the truncated literal; null when blank.
+ */
+export function forgeRefId(value: string, sigil: "#" | "!", direct: RegExp, url: RegExp): string | null {
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	const match = direct.exec(trimmed) ?? url.exec(trimmed);
+	if (match) return `${sigil}${match[1]}`;
+	return truncate(trimmed, 40);
+}
+
+/** CI job rows with a waiting placeholder while none exist yet; `renderJob` draws one job's row content. */
+export function CiJobRows({
+	jobs,
+	waiting,
+	renderJob,
+}: {
+	jobs: readonly unknown[];
+	waiting: string;
+	renderJob: (job: Args) => ReactNode;
+}): ReactNode {
+	return (
+		<>
+			{jobs.length === 0 && (
+				<Row>
+					<span className="tv-faint">{waiting}</span>
+				</Row>
+			)}
+			{jobs.map((job, index) => (isRecord(job) ? <Row key={num(job.id) ?? index}>{renderJob(job)}</Row> : null))}
+		</>
+	);
+}
+
 export function formatIdList(value: unknown, toId: (value: string) => string | null): string | null {
 	if (typeof value === "string") return toId(value);
 	if (!Array.isArray(value)) return null;

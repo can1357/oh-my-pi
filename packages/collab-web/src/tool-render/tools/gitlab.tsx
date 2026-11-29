@@ -1,12 +1,14 @@
 /** `gitlab` — glab CLI dispatch: projects, files, MRs, discussions, search, checkout/push, CI pipelines. */
 import type { ReactNode } from "react";
-import { Badge, Row } from "../parts";
+import { Badge } from "../parts";
 import { isRecord, num, str, truncate } from "../util";
 import {
+	CiJobRows,
 	CreateSalient,
 	ciTone,
 	createForgeRenderer,
 	FailedLogTail,
+	forgeRefId,
 	formatIdList,
 	SalientPair,
 	SearchSalient,
@@ -18,15 +20,7 @@ const FAILURE_STATUSES: Record<string, true> = { failed: true, canceled: true };
 const RUNNING_STATUSES: Record<string, true> = { running: true };
 const PIPELINE_STATUSES = { success: SUCCESS_STATUSES, failure: FAILURE_STATUSES, running: RUNNING_STATUSES };
 
-function mrId(value: string): string | null {
-	const trimmed = value.trim();
-	if (!trimmed) return null;
-	const direct = /^!?(\d+)$/.exec(trimmed);
-	if (direct) return `!${direct[1]}`;
-	const match = /\/merge_requests\/(\d+)/.exec(trimmed);
-	if (match) return `!${match[1]}`;
-	return truncate(trimmed, 40);
-}
+const mrId = (value: string): string | null => forgeRefId(value, "!", /^!?(\d+)$/, /\/merge_requests\/(\d+)/);
 
 function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 	const op = str(args.op) ?? "";
@@ -97,26 +91,24 @@ function WatchView({ watch }: { watch: Record<string, unknown> }): ReactNode {
 			</div>
 			{note && <div className="tv-faint">{note}</div>}
 			<div className="tv-list">
-				{jobs.length === 0 && (
-					<Row>
-						<span className="tv-faint">waiting for pipeline jobs…</span>
-					</Row>
-				)}
-				{jobs.map((job, index) => {
-					if (!isRecord(job)) return null;
-					const visual = jobVisual(job);
-					const duration = num(job.durationSeconds);
-					const stage = str(job.stage);
-					return (
-						<Row key={num(job.id) ?? index}>
-							<span className={visual.cls}>{visual.icon}</span>{" "}
-							{stage && <span className="tv-muted">{stage}: </span>}
-							<span>{str(job.name) ?? "job"}</span>
-							{job.allowFailure === true && <span className="tv-faint"> (allowed to fail)</span>}
-							{duration !== null && <span className="tv-faint"> {duration}s</span>}
-						</Row>
-					);
-				})}
+				<CiJobRows
+					jobs={jobs}
+					waiting="waiting for pipeline jobs…"
+					renderJob={job => {
+						const visual = jobVisual(job);
+						const duration = num(job.durationSeconds);
+						const stage = str(job.stage);
+						return (
+							<>
+								<span className={visual.cls}>{visual.icon}</span>{" "}
+								{stage && <span className="tv-muted">{stage}: </span>}
+								<span>{str(job.name) ?? "job"}</span>
+								{job.allowFailure === true && <span className="tv-faint"> (allowed to fail)</span>}
+								{duration !== null && <span className="tv-faint"> {duration}s</span>}
+							</>
+						);
+					}}
+				/>
 			</div>
 			{failedLogs.map((entry, index) => {
 				if (!isRecord(entry)) return null;
