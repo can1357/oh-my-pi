@@ -126,6 +126,35 @@ export function getSecretPlaceholderKeySync(keyDir?: string): string {
 	}
 }
 
+/**
+ * Key provider for the agent loop's tool-input digests
+ * (`ToolResultMessage.inputDigest`): a domain-separated child of the per-install
+ * placeholder key. The digested arguments hold the secrets deobfuscation
+ * restored, so they get the placeholders' trust boundary: the derived key is
+ * never written anywhere, and the placeholder key it comes from lives only in
+ * its own file, outside every session. Digests stay comparable across restarts
+ * on this install.
+ *
+ * Resolved on the first digest, so startup touches no file. With a live
+ * obfuscator the placeholder key resolves through it, which also starts
+ * redacting the key from provider-bound and shared output; with Hide Secrets
+ * off nothing is redacted, the key file included. A key that cannot be
+ * persisted degrades to the process-ephemeral one.
+ */
+export function createToolInputDigestKey(
+	obfuscator: () => SecretObfuscator | undefined,
+	keyDir?: string,
+): () => Uint8Array {
+	let key: Uint8Array | undefined;
+	return () => {
+		if (key === undefined) {
+			const placeholderKey = obfuscator()?.placeholderKey() ?? getSecretPlaceholderKeySync(keyDir);
+			key = crypto.createHmac("sha256", placeholderKey).update("omp tool-input digest").digest();
+		}
+		return key;
+	};
+}
+
 /** Read and validate the key file, optionally retrying briefly until a valid key lands. */
 async function readPlaceholderKeyFile(keyPath: string, retry: boolean): Promise<string | undefined> {
 	const attempts = retry ? 50 : 1;

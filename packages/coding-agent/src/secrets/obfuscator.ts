@@ -437,6 +437,16 @@ export class SecretObfuscator {
 		return key;
 	}
 
+	/**
+	 * The placeholder key, for keys derived from it (see
+	 * `createToolInputDigestKey`). Resolves a lazy key exactly like a placeholder
+	 * mint, so the key is redacted from provider-visible output as soon as
+	 * anything in this process holds it.
+	 */
+	placeholderKey(): string {
+		return this.#getKey();
+	}
+
 	/** Single write path for obfuscate mappings so every derived index stays in step. */
 	#registerObfuscateMapping(index: number, secret: string, placeholder: string): void {
 		this.#obfuscateMappings.set(index, { secret, placeholder });

@@ -205,6 +205,7 @@ import {
 } from "./registry/agent-registry";
 import {
 	buildSecretObfuscator,
+	createToolInputDigestKey,
 	deobfuscateSessionContext,
 	deobfuscateToolArguments,
 	obfuscateMessages,
@@ -5120,6 +5121,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			return result;
 		};
+		// Keys tool-input digests off the per-install placeholder key, resolved on
+		// the first tool call, so dedupe pairs results across restarts.
+		const inputDigestKey = createToolInputDigestKey(() => obfuscator, options.agentDir);
 		// Live-bound speculation config: the Agent captures this object once at
 		// construction but reads `enabled` per turn through a getter, so
 		// mid-session settings UI toggles take effect without a session recreate.
@@ -5215,6 +5219,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cursorExecHandlers,
 			getCursorTools: () => (toolSession.toolCommands ? listToolCommands(toolSession.toolCommands) : []),
 			transformToolCallArguments,
+			inputDigestKey,
 			// A stray sloppy payload in plain text becomes a real edit tool call so
 			// the normal pipeline (validation, approval, rendering) executes it.
 			transformAssistantMessage: async (message, signal) => {
@@ -6352,6 +6357,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
 					streamFn: primaryStreamFn,
 					transformToolCallArguments,
+					inputDigestKey,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused
 					// copies), and the primary's resolver could reach main-session MCP tools.
 					intentTracing: agent.intentTracing,

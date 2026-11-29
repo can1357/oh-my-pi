@@ -141,6 +141,10 @@ Entries run as `LinearRegExp` (`packages/utils/src/regex/linear-regexp.ts`): Jav
 
 Environment variables are collected first, file-defined entries follow, and the built-in credential regex runs last so configured entries see matching content before the generic detector. Duplicate environment values are collapsed within the environment scan. Environment and file entries are not deduplicated against each other, so a plain value present in both is registered twice; both placeholders restore to the same secret, so deobfuscation is unaffected.
 
+## Tool-input digests
+
+The same per-install key also keys the digests compaction dedupe compares (`ToolResultMessage.inputDigest`, see [`compaction.md`](./compaction.md)). omp derives a separate HMAC key from it (`createToolInputDigestKey`) and never writes the derived key anywhere, so a session file or share snapshot never holds what it takes to test guesses against a digest of deobfuscated arguments. The derivation runs on the first tool call and creates the key file then, even with Hide Secrets off. In that mode nothing is redacted, the key file included, and turning Hide Secrets on later keeps using the same key.
+
 ## Key files
 
 - `packages/coding-agent/src/secrets/index.ts` -- loading, merging, env var collection

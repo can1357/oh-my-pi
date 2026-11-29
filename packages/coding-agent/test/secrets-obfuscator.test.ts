@@ -26,6 +26,7 @@ import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async";
 import {
 	builtinCredentialSecretEntries,
 	collectEnvSecrets,
+	createToolInputDigestKey,
 	getExistingSecretPlaceholderKey,
 	getSecretPlaceholderKey,
 	getSecretPlaceholderKeySync,
@@ -374,6 +375,37 @@ describe("lazy placeholder key", () => {
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("derives the tool-input digest key from the placeholder key on first use, stable across restarts", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-input-digest-key-"));
+		try {
+			const digestKey = createToolInputDigestKey(() => undefined, dir);
+			// Building the provider touches no file.
+			expect(await getExistingSecretPlaceholderKey(dir)).toBeUndefined();
+			const key = digestKey();
+			const placeholderKey = await getExistingSecretPlaceholderKey(dir);
+			expect(placeholderKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+			expect(Buffer.from(key).toString("base64url")).not.toBe(placeholderKey);
+			expect(digestKey()).toBe(key);
+			// Another provider over the same file (as a later process builds) derives the same key.
+			expect(Buffer.from(createToolInputDigestKey(() => undefined, dir)())).toEqual(Buffer.from(key));
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves the digest key through a live obfuscator, which then redacts the placeholder key", () => {
+		const placeholderKey = "Q".repeat(43);
+		const obfuscator = new SecretObfuscator(builtinCredentialSecretEntries(), () => placeholderKey);
+		expect(obfuscator.obfuscate(`key=${placeholderKey}`)).toContain(placeholderKey);
+
+		const key = createToolInputDigestKey(() => obfuscator)();
+
+		expect(Buffer.from(key)).toEqual(
+			crypto.createHmac("sha256", placeholderKey).update("omp tool-input digest").digest(),
+		);
+		expect(obfuscator.obfuscate(`key=${placeholderKey}`)).not.toContain(placeholderKey);
 	});
 });
 
