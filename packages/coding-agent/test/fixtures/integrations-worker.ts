@@ -44,6 +44,8 @@ export interface IntegrationsProbe {
 	mcpScopedCall(scope: string, toolName: string, toolCallId: string, barrier: Int32Array): Promise<ToolCallOutcome>;
 	/** Open the MCP view `scope` on main, as a subagent's spawn does, and call `server`'s `toolName` as that view. */
 	mcpCallInView(scope: string, server: string, toolName: string): Promise<ToolCallOutcome>;
+	/** Open the MCP view `scope` on main and nothing more, as a subagent's MCP follower does before its session exists. */
+	mcpOpenView(scope: string): Promise<void>;
 	/**
 	 * Open a session of agent `agentId` here, as a subagent's spawn does: first its MCP view on main (the session's
 	 * id), then the session, which the agents service publishes to main. Returns the session's key and the view's scope.
@@ -188,6 +190,11 @@ function buildProbe(): IntegrationsProbe {
 			);
 			if (!tool) throw new Error(`no proxy for ${server}/${toolName}`);
 			return runTool(tool, {} as CustomToolContext, {}, undefined);
+		},
+		mcpOpenView: async scope => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			manager.openToolScope(scope);
 		},
 		openAgentSession: async (agentId, registry) => {
 			const manager = MCPManager.instance();

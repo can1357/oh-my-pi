@@ -14,7 +14,7 @@ import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
-import type { ExecutorOptions } from "../../src/task/executor";
+import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { isMainThread } from "../../src/thread/identity";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
@@ -360,6 +360,19 @@ describe("MCP tool views a worker opened on main", () => {
 		await loader.execute(`owner-load-${server}`, {}, undefined, {} as CustomToolContext);
 	}
 
+	/**
+	 * Call `server`'s loader as the session on main whose view is `scope`, through that session's MCP proxies: a view
+	 * still open then sees the tool the call adds; a closed one gets nothing.
+	 */
+	async function loadInView(scope: string, server: string): Promise<void> {
+		const loader = createMCPProxyTools(manager, scope).find(
+			tool => tool.mcpServerName === server && tool.mcpToolName === LOADER_TOOL,
+		);
+		if (!loader) throw new Error(`expected ${server}/${LOADER_TOOL} in ${scope}`);
+		const result = await loader.execute(`${scope}-load-${server}`, {}, undefined, {} as CustomToolContext);
+		if (result.details?.isError) throw new Error(`${server}/${LOADER_TOOL} failed as ${scope}`);
+	}
+
 	/** The scoped tools `scope` sees once reopened from `seed` (omitted: the owner's view; `null`: none), then closed. */
 	function reopenedFrom(scope: string, seed?: string | null): string[] {
 		manager.openToolScope(scope, seed);
@@ -446,6 +459,40 @@ describe("MCP tool views a worker opened on main", () => {
 					status: "parked",
 					mcpToolGrants: [expect.objectContaining({ server: "alpha", tool: LOADED_TOOL })],
 				},
+			});
+		},
+		EXIT_TIMEOUT_MS,
+	);
+
+	it(
+		"a worker that exits leaves open the MCP tool view of a session it did not open",
+		async () => {
+			// A session on main holds this view. A worker that asks main to open it too (the MCP follower of a launch
+			// refused because a live agent owns its id asks for that agent's view) must not close it when it exits:
+			// the session's later calls would load tools it never sees, and its dispose would keep no grants.
+			const scope = "live-session-view";
+			manager.openToolScope(scope);
+			releases.push(() => manager.closeToolScope(scope));
+			// The session's own call loads alpha's tool into its view alone.
+			await loadInView(scope, "alpha");
+			const beforeWorker = loadedTools(scope);
+			const worker = await startWorker([settingsThreadService, authService, integrationsThreadService]);
+			await worker.probe.mcpOpenView(scope);
+			await worker.stop();
+			const afterExit = loadedTools(scope);
+			// The session's next call loads beta's tool, which only a view still open takes.
+			await loadInView(scope, "beta");
+			const afterNextCall = loadedTools(scope);
+			// The session's dispose closes its view and hands its grants to the agent's record.
+			const grants = manager.closeToolScope(scope);
+			expect({ beforeWorker, afterExit, afterNextCall, grants }).toEqual({
+				beforeWorker: [ALPHA_LOADED],
+				afterExit: [ALPHA_LOADED],
+				afterNextCall: [ALPHA_LOADED, BETA_LOADED],
+				grants: [
+					{ server: "alpha", tool: LOADED_TOOL },
+					{ server: "beta", tool: LOADED_TOOL },
+				],
 			});
 		},
 		EXIT_TIMEOUT_MS,
