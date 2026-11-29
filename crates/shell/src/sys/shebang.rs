@@ -77,32 +77,46 @@ pub fn parse(head: &[u8]) -> Option<Shebang<'_>> {
 
 /// The `#!` interpreter `execve` looks up for a file starting with `head`.
 ///
-/// Linux splits the `#!` line on blanks only, so unlike [`parse`] this keeps
-/// a carriage return that ends the line right after the interpreter:
-/// `#!/bin/sh\r` names `/bin/sh\r`. A NUL ends the name as a blank does, and a
-/// NUL before any word leaves it empty (`Some("")`), which `execve` refuses
-/// with `EACCES`. The end of a `head` of fewer than 255 bytes with no newline
-/// ends the line like a NUL: on Linux 6.12, `#!` alone, or `#!` and blanks,
-/// fails with `EACCES` below 255 bytes, where a newline, or 255 bytes or
-/// more, gives `ENOEXEC`. With no newline in a `head` of [`HEAD_LEN`] bytes,
-/// the kernel takes the last byte as a terminator, never as part of a name, and
-/// trims the blanks before it: blanks alone up to a NUL there name nothing
-/// (`ENOEXEC`, `None`), where a NUL earlier leaves the name empty. `None`
-/// without `#!` or interpreter.
+/// It reads the first [`HEAD_LEN`] bytes of the file as Linux reads a script's
+/// first line, a shorter file padded with NULs. The line is what follows `#!`
+/// up to the first newline (a NUL before it hides it), or else to the end of
+/// the head. The interpreter is its first word, which a blank or a
+/// NUL ends, so unlike [`parse`] this keeps a carriage return that ends the
+/// line right after it: `#!/bin/sh\r` names `/bin/sh\r`. A NUL before any word
+/// leaves the name empty (`Some("")`), which `execve` refuses with `EACCES`.
+///
+/// `None` where the kernel refuses the file with `ENOEXEC`, and `execvp` runs
+/// it with `/bin/sh`: without `#!`, with no word before a newline, and, with
+/// no newline, with no first word that starts and ends within the head (the
+/// last byte of the head can end a word, not start one).
 pub fn exec_interpreter(head: &[u8]) -> Option<&BStr> {
-	let line = line(head)?;
-	let ended = line.find_byte(0).or_else(|| {
-		let ends_short = head.len() < HEAD_LEN - 1 && !head.contains(&b'\n');
-		ends_short.then_some(line.len())
-	});
-	let Some(end) = ended else {
-		return split(line).map(|(interp, _)| interp.as_bstr());
-	};
-	let name = split(&line[..end]);
-	if name.is_none() && end + 3 == HEAD_LEN && head.len() >= HEAD_LEN && !head.contains(&b'\n') {
+	if !head.starts_with(b"#!") {
 		return None;
 	}
-	Some(name.map_or_else(|| BStr::new(""), |(interp, _)| interp.as_bstr()))
+	let last = HEAD_LEN - 1;
+	let mut buf = [0; HEAD_LEN];
+	let len = head.len().min(HEAD_LEN);
+	buf[..len].copy_from_slice(&head[..len]);
+	let newline = buf
+		.iter()
+		.position(|&c| c == b'\n' || c == 0)
+		.filter(|&at| buf[at] == b'\n');
+	let mut end = if let Some(newline) = newline {
+		newline
+	} else {
+		// With no newline the line runs to the last byte, and a word has to
+		// end by it.
+		let word = next_non_blank(&buf, 2, last)?;
+		next_terminator(&buf, word, last)?;
+		last
+	};
+	while is_blank(buf[end - 1]) {
+		end -= 1;
+	}
+	let word = next_non_blank(&buf, 2, end).filter(|&word| word != end)?;
+	let stop = next_terminator(&buf, word, end).unwrap_or(end);
+	// The word holds no NUL, so it lies in `head`, not in the padding.
+	Some(head[word..stop].as_bstr())
 }
 
 /// The `#!` line at the start of `head`, after `#!` and up to the newline;
@@ -120,23 +134,18 @@ fn split(line: &[u8]) -> Option<(&[u8], &[u8])> {
 	(!word.is_empty()).then_some((word, rest))
 }
 
-/// Whether the Linux kernel takes the `#!` interpreter of a file starting
-/// with `head` as cut short.
-///
-/// The kernel reads the `#!` line from the first [`HEAD_LEN`] bytes of the
-/// file only (execve(2)). The interpreter is cut short when the file has at
-/// least [`HEAD_LEN`] bytes, with no newline in the first [`HEAD_LEN`], and no
-/// blank or NUL from the interpreter's first byte to the last of them.
-/// `execve` then refuses the file, and `execvp` runs it with `/bin/sh`: on
-/// Linux 6.12 such a file ran under `/bin/sh`.
-pub fn interpreter_cut(head: &[u8]) -> bool {
-	let Some(line) = head.get(2..HEAD_LEN).filter(|_| head.starts_with(b"#!")) else {
-		return false;
-	};
-	let Some(start) = line.iter().position(|&c| c != b' ' && c != b'\t') else {
-		return false;
-	};
-	!line.contains(&b'\n') && !line[start..].iter().any(|&c| matches!(c, b' ' | b'\t' | 0))
+const fn is_blank(c: u8) -> bool {
+	c == b' ' || c == b'\t'
+}
+
+/// The first index in `first..=last` of `buf` that holds no blank.
+fn next_non_blank(buf: &[u8; HEAD_LEN], first: usize, last: usize) -> Option<usize> {
+	(first..=last).find(|&at| !is_blank(buf[at]))
+}
+
+/// The first index in `first..=last` of `buf` that holds a blank or a NUL.
+fn next_terminator(buf: &[u8; HEAD_LEN], first: usize, last: usize) -> Option<usize> {
+	(first..=last).find(|&at| is_blank(buf[at]) || buf[at] == 0)
 }
 
 /// Last path component (either separator, so Windows paths work too).

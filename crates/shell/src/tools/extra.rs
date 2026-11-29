@@ -530,6 +530,12 @@ impl Lookup {
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
+		let builtin = self.builtin(name);
+		// What pi adds to the shell's builtins has no program of its name to
+		// match, so `PATH` never refuses it: it runs in-process.
+		if builtin == Some(Builtin::Added) {
+			return Ok(Program::Builtin);
+		}
 		let path = command
 			.env_changes()
 			.iter()
@@ -540,10 +546,11 @@ impl Lookup {
 				_ => path,
 			})
 			.unwrap_or(DEFAULT_PATH);
-		if self.builtin(name) {
-			// A builtin stands in for a program of its name, and runs unless
-			// `PATH` holds only files that cannot be executed under the name
-			// (`.` is a directory in each entry): `execvp` refuses it then.
+		if builtin == Some(Builtin::Shell) {
+			// A builtin of the shell stands in for a program of its name, and
+			// runs unless `PATH` holds only files that cannot be executed under
+			// the name (`.` is a directory in each entry): `execvp` refuses it
+			// then.
 			return if only_unexecutable(path, cwd, name) {
 				Err(io::ErrorKind::PermissionDenied.into())
 			} else {
@@ -566,18 +573,34 @@ impl Lookup {
 		Err(kind.into())
 	}
 
-	/// Whether `name` runs in-process: an engine intrinsic, a tool, an extra
-	/// this shell offers, a shell the engine runs itself (`env bash -c …`,
-	/// `xargs sh -c …`), or a session command of the run in flight
-	/// ([`PiHost::resolve`](crate::host::PiHost)).
-	fn builtin(&self, name: &OsStr) -> bool {
+	/// What runs `name` in-process: an engine intrinsic or a shell the engine
+	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
+	/// them, a tool, an extra this shell offers, or a session command of the
+	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+	fn builtin(&self, name: &OsStr) -> Option<Builtin> {
 		let name = os_bytes(name);
-		IntrinsicId::lookup(&name, ModeId::Bash).is_some()
-			|| self.config.lookup(name.as_bstr()).is_some()
-			|| self.config.native_extra(name.as_bstr()).is_some()
+		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
 			|| crate::sys::shebang::is_self_shell(&name)
-			|| self.config.commands.lookup(name.as_bstr()).is_some()
+		{
+			return Some(Builtin::Shell);
+		}
+		(self.config.lookup(name.as_bstr()).is_some()
+			|| self.config.native_extra(name.as_bstr()).is_some()
+			|| self.config.commands.lookup(name.as_bstr()).is_some())
+		.then_some(Builtin::Added)
 	}
+}
+
+/// What a name that runs in-process is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+	/// A builtin of the shell or a shell the engine runs itself. It stands in
+	/// for the program of its name that `execvp` finds, so `PATH` can refuse
+	/// it ([`only_unexecutable`]).
+	Shell,
+	/// A tool, an extra or a session command. No program has its name, and it
+	/// runs in-process by design, so `PATH` never refuses it.
+	Added,
 }
 
 fn has_separator(name: &OsStr) -> bool {
@@ -654,13 +677,11 @@ const fn only_unexecutable(_path: &str, _cwd: &std::path::Path, _name: &OsStr) -
 /// The executable file `path` as Linux's `execve` takes its `#!`
 /// interpreter: `None` where the interpreter is missing (`ENOENT`),
 /// [`Candidate::Denied`] where it cannot be executed or is empty (`EACCES`).
-/// The interpreter is read as the kernel reads it, with a carriage return
-/// that ends the `#!` line, and a NUL or the end of a short file that ends
-/// its name ([`crate::sys::shebang::exec_interpreter`]). A relative
-/// interpreter is looked up from `cwd`, the directory the command runs in, as
-/// the kernel looks it up. One the kernel takes as cut short (the kernel
-/// refuses it with `ENOEXEC`, and `execvp` runs it with `/bin/sh`), and any
-/// other failure are left to the run.
+/// The interpreter is read as the kernel reads it
+/// ([`crate::sys::shebang::exec_interpreter`]), and a relative one is looked
+/// up from `cwd`, the directory the command runs in, as the kernel looks it
+/// up. A file the kernel refuses with `ENOEXEC` (`execvp` runs it with
+/// `/bin/sh`), and any other failure, are left to the run.
 #[cfg(unix)]
 fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	use std::os::unix::ffi::OsStrExt as _;
@@ -671,9 +692,7 @@ fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 		return Some(Candidate::Runs(path));
 	};
 	let head = &head[..len];
-	let Some(interpreter) =
-		shebang::exec_interpreter(head).filter(|_| !shebang::interpreter_cut(head))
-	else {
+	let Some(interpreter) = shebang::exec_interpreter(head) else {
 		return Some(Candidate::Runs(path));
 	};
 	if interpreter.is_empty() {
@@ -1081,7 +1100,7 @@ mod tests {
 			(blocked.as_os_str(), ".", Err(ErrorKind::PermissionDenied)),
 			(blocked.as_os_str(), "printf", Err(ErrorKind::PermissionDenied)),
 			// What pi adds to the shell's builtins has no program of its name
-			// to match, and runs whatever `PATH` holds.
+			// to match, so `PATH` never refuses it: it runs in-process.
 			(blocked.as_os_str(), "time", Ok(())),
 			(blocked.as_os_str(), "sort", Ok(())),
 			(blocked.as_os_str(), "notify", Ok(())),
@@ -1153,9 +1172,10 @@ mod tests {
 	}
 
 	/// What pi adds to the shell's builtins (a tool, an extra, a session
-	/// command) has no program of its name to match, and runs whatever `PATH`
-	/// holds under that name: a directory, or a file without an execute bit.
-	/// A builtin of the shell stays refused then.
+	/// command) has no program of its name to match, so `PATH` never refuses
+	/// it: it runs in-process, though `PATH` holds under that name a directory
+	/// or a file without an execute bit. A builtin of the shell stays refused
+	/// then.
 	#[cfg(unix)]
 	#[test]
 	fn a_tool_runs_though_path_holds_only_unexecutable_files_of_its_name() {
