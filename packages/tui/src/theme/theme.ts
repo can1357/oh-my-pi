@@ -38,6 +38,8 @@ export interface ThemeOptions {
 	readonly emoji?: EmojiSupport;
 	/** The terminal draws styled underlines: `typo` becomes a curly underline in the `error` color (default off). */
 	readonly styledUnderlines?: boolean;
+	/** The terminal draws SGR 3 as italic rather than standout/reverse video (default true). */
+	readonly italics?: boolean;
 }
 
 /** TSP tones → the theme color that draws them. */
@@ -162,6 +164,8 @@ export class ResolvedTheme implements Theme {
 	readonly #typo: Attribute;
 	/** {@link ATTRIBUTE_ORDER} with a styled {@link #typo} innermost, so a plain underline around it outlives its close. */
 	readonly #attributeOrder: readonly Attribute[];
+	/** Whether `em` emits SGR 3 (`CSI 3 m`); false where `screen*` terminfo renders SGR 3 as reverse video. */
+	readonly #italics: boolean;
 
 	constructor(json: ThemeJson, options: ThemeOptions = {}) {
 		const depth = options.depth ?? "truecolor";
@@ -218,6 +222,7 @@ export class ResolvedTheme implements Theme {
 				}
 			: UNDERLINE;
 		this.#attributeOrder = this.#typo === UNDERLINE ? ATTRIBUTE_ORDER : [this.#typo, ...ATTRIBUTE_ORDER];
+		this.#italics = options.italics !== false;
 		this.symbols = new ThemeSymbols({
 			preset: options.symbolPreset ?? json.symbols?.preset ?? "unicode",
 			overrides: json.symbols?.overrides,
@@ -301,7 +306,14 @@ export class ResolvedTheme implements Theme {
 		for (const token of tokens.split(" ")) {
 			if (token === "") continue;
 			if (token === "hide") return "";
-			const attribute = token === "typo" ? this.#typo : ATTRIBUTE_TOKENS[token];
+			const attribute =
+				token === "typo"
+					? this.#typo
+					: token === "em"
+						? this.#italics
+							? ITALIC
+							: undefined
+						: ATTRIBUTE_TOKENS[token];
 			if (attribute !== undefined) (attributes ??= []).push(attribute);
 			else if (this.#fg[token] !== undefined) color = token;
 			else if (TONE_COLORS[token] !== undefined) color = TONE_COLORS[token];

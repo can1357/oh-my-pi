@@ -138,6 +138,19 @@ export function darkFromColorFgBg(env: Env): boolean | null {
 	return !(bg === 7 || bg >= 9);
 }
 
+/**
+ * Whether SGR 3 (`CSI 3 m`) renders as italic rather than standout (reverse video).
+ * `screen` and `screen-*` terminfo entries map `smso=\E[3m` with no `sitm`, so GNU screen
+ * and tmux/byobu panes using `screen*` paint SGR 3 as reverse video instead of italics.
+ */
+export function italicsDefault(env: Env): boolean {
+	const term = (env.TERM ?? "").toLowerCase();
+	if (/^screen([-.]|$)/.test(term)) return false;
+	const byobuTerm = (env.BYOBU_TERM ?? "").toLowerCase();
+	if (byobuTerm && /^screen([-.]|$)/.test(byobuTerm) && (env.TMUX || env.STY)) return false;
+	return true;
+}
+
 export interface EnvCapabilityContext extends ImageContext {
 	readonly id: TerminalId;
 }
@@ -168,6 +181,7 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		tsp: false,
 		emoji: emojiSupportFor(id, env),
 		styledUnderlines: TERMINAL_PROFILES[id].styledUnderlines,
+		italics: italicsDefault(env),
 	};
 }
 
