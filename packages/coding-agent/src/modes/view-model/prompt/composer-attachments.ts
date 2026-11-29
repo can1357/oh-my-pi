@@ -10,13 +10,24 @@ export function formatVisionMarker(
 	return dims ? `[${label}, ${dims.width}x${dims.height}]` : `[${label}]`;
 }
 
-/** `[from, to)` of each image/video marker in `text` that names one of the first `count` attachments. */
-export function visionMarkerRanges(text: string, count: number): { from: number; to: number }[] {
-	const ranges: { from: number; to: number }[] = [];
+/** An image or video marker in a text: its `[from, to)` and the attachment it names (`#n`, from 1). */
+export interface VisionMarkerRange {
+	readonly from: number;
+	readonly to: number;
+	readonly kind: "image" | "video";
+	readonly n: number;
+}
+
+/** Each image/video marker in `text` that names one of the first `count` attachments. */
+export function visionMarkerRanges(text: string, count: number): VisionMarkerRange[] {
+	const ranges: VisionMarkerRange[] = [];
 	if (count === 0) return ranges;
 	const scanner = new RegExp(VISION_MARKER_REGEX.source, "g");
 	for (let match = scanner.exec(text); match !== null; match = scanner.exec(text)) {
-		if (Number(match[2]) <= count) ranges.push({ from: match.index, to: match.index + match[0].length });
+		const n = Number(match[2]);
+		if (n > count) continue;
+		const kind = match[1] === "Video" ? "video" : "image";
+		ranges.push({ from: match.index, to: match.index + match[0].length, kind, n });
 	}
 	return ranges;
 }

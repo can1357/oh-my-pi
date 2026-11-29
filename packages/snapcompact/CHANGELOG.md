@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Nerd Font icons in terminal output and session titles no longer force snapcompact to fall back to text compaction ([#20999](https://github.com/can1357/oh-my-pi/issues/20999)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

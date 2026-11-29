@@ -32,7 +32,12 @@ fn cases() -> Vec<Case> {
 #[test]
 fn matches_live_counts() {
 	for case in cases() {
-		assert_eq!(Encoding::Jev.count(&case.text), case.count, "count mismatch on {:?}", case.text);
+		assert_eq!(
+			Encoding::Jev.count(case.text.as_str()),
+			case.count,
+			"count mismatch on {:?}",
+			case.text
+		);
 	}
 }
 

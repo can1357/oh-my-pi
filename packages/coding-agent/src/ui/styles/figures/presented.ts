@@ -1,9 +1,4 @@
-/**
- * The compact row of a presented transcript block (`tool` nodes built by
- * `PresentedBlock`): a dim `•`, omp's summary (title bold, target muted, a
- * run's command in its mode color) or the presenter's label, then the
- * presenter's rows two cells in. A viewport allocation keeps the first rows.
- */
+/** Compact row of a presented transcript block: a dim `•`, the summary or label, then the presenter's rows. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
