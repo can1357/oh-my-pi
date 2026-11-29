@@ -431,12 +431,12 @@ export class SpeculativeOperationCoordinator {
 	}
 
 	/** Discard every still-tracked dependent of `candidate` concurrently with one shared outcome and reason. */
-	async #discardDependents(
+	#discardDependents(
 		candidate: SpeculativeToolCandidate,
 		outcome: "discarded" | "fingerprint_mismatch" | "aborted",
 		reason: string,
-	): Promise<void> {
-		await Promise.all(
+	): Promise<void[]> {
+		return Promise.all(
 			[...candidate.dependents]
 				.map(id => this.#candidates.get(id))
 				.filter((value): value is SpeculativeToolCandidate => value !== undefined)
