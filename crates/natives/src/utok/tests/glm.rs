@@ -79,10 +79,18 @@ fn glm5_utf16_utf32_parity() {
 		let utf32: Vec<u32> = text.chars().map(|c| c as u32).collect();
 		saw_surrogate_pair |= utf16.len() > utf32.len();
 
-		assert_eq!(Encoding::Glm5.encode(&utf16).unwrap(), want, "utf16 encode mismatch on {text:?}");
-		assert_eq!(Encoding::Glm5.count(&utf16), count, "utf16 count mismatch on {text:?}");
-		assert_eq!(Encoding::Glm5.encode(&utf32).unwrap(), want, "utf32 encode mismatch on {text:?}");
-		assert_eq!(Encoding::Glm5.count(&utf32), count, "utf32 count mismatch on {text:?}");
+		assert_eq!(
+			Encoding::Glm5.encode(&utf16[..]).unwrap(),
+			want,
+			"utf16 encode mismatch on {text:?}"
+		);
+		assert_eq!(Encoding::Glm5.count(&utf16[..]), count, "utf16 count mismatch on {text:?}");
+		assert_eq!(
+			Encoding::Glm5.encode(&utf32[..]).unwrap(),
+			want,
+			"utf32 encode mismatch on {text:?}"
+		);
+		assert_eq!(Encoding::Glm5.count(&utf32[..]), count, "utf32 count mismatch on {text:?}");
 	}
 	assert!(saw_surrogate_pair, "corpus must exercise a UTF-16 surrogate pair");
 }

@@ -1,11 +1,3 @@
-/**
- * Regression test for #3680: third-party extension / hook modules that call
- * `process.exit()` at the top level must not terminate the host OMP process.
- *
- * The harness intercepts the load via `withHostGuard`; this test pins that the
- * intercepted error surfaces as a per-module load failure (so OMP keeps going)
- * instead of crashing the test runner.
- */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -15,7 +7,7 @@ import { ExtensionExitError, withHostGuard } from "@oh-my-pi/pi-coding-agent/ext
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("extension/hook loader process.exit guard (#3680)", () => {
-	let project: TempDir | undefined;
+	let project: TempDir;
 
 	beforeEach(() => {
 		project = TempDir.createSync("@omp-exit-guard-");
@@ -23,12 +15,10 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 
 	afterEach(() => {
 		project?.removeSync();
-		project = undefined;
 	});
 
 	const writeModule = (relativePath: string, source: string): string => {
-		expect(project).toBeDefined();
-		const filePath = path.join(project!.path(), relativePath);
+		const filePath = project.join(relativePath);
 		fs.mkdirSync(path.dirname(filePath), { recursive: true });
 		fs.writeFileSync(filePath, source);
 		return filePath;
@@ -84,70 +74,49 @@ void withHostGuard(async () => {
 	};
 
 	it("converts extension and hook exits into load errors without blocking siblings", async () => {
-		const topLevelExtension = writeModule("top-level-exit-extension.ts", "process.exit(0)\n");
-		const factoryExtension = writeModule(
-			"factory-exit-extension.ts",
-			"export default function(pi) { process.exit(31); }\n",
-		);
-		const reallyExitExtension = writeModule(
-			"factory-really-exit-extension.ts",
-			"export default function(pi) { process.reallyExit(33); }\n",
-		);
-		const goodExtension = writeModule(
-			"good-extension.ts",
-			"export default function(pi) { pi.registerCommand('ok', { handler: async () => {} }); }\n",
-		);
-		const topLevelHook = writeModule("top-level-exit-hook.ts", "process.exit(42)\n");
-		const factoryHook = writeModule("factory-exit-hook.ts", "export default function(pi) { process.exit(32); }\n");
-		const cwd = project!.path();
+		const paths = (kind: string, fixtures: [string, string][]) =>
+			fixtures.map(([name, source]) => writeModule(`${kind}-${name}.ts`, source));
+		const extensions = paths("extension", [
+			["top", "process.exit(0)"],
+			["factory", "export default pi => process.exit(31)"],
+			["native", "export default pi => process.reallyExit(33)"],
+			["good", "export default pi => pi.registerCommand('ok', { handler: async () => {} });"],
+		]);
+		const hooks = paths("hook", [
+			["top", "process.exit(42)"],
+			["factory", "export default pi => process.exit(32)"],
+		]);
 		const originalExit = process.exit;
 		const originalReallyExit = process.reallyExit;
-
-		const extensionResult = await loadExtensions(
-			[topLevelExtension, factoryExtension, reallyExitExtension, goodExtension],
-			cwd,
-		);
-		const hookResult = await loadHooks([topLevelHook, factoryHook], cwd);
+		const extensionResult = await loadExtensions(extensions, project.path());
+		const hookResult = await loadHooks(hooks, project.path());
 
 		expect(process.exit).toBe(originalExit);
 		expect(process.reallyExit).toBe(originalReallyExit);
-		expect(extensionResult.extensions.map(extension => path.basename(extension.path))).toEqual(["good-extension.ts"]);
-		expect(
-			extensionResult.errors.map(({ path: modulePath, error }) => [
-				modulePath,
-				error.match(/process\.(?:exit|reallyExit)\(\d+\)/)?.[0],
-			]),
-		).toEqual([
-			[topLevelExtension, "process.exit(0)"],
-			[factoryExtension, "process.exit(31)"],
-			[reallyExitExtension, "process.reallyExit(33)"],
-		]);
+		expect(extensionResult.extensions.map(extension => path.basename(extension.path))).toEqual(["extension-good.ts"]);
 		expect(hookResult.hooks).toEqual([]);
-		expect(
-			hookResult.errors.map(({ path: modulePath, error }) => [modulePath, error.match(/process\.exit\(\d+\)/)?.[0]]),
-		).toEqual([
-			[topLevelHook, "process.exit(42)"],
-			[factoryHook, "process.exit(32)"],
+		const errors = [...extensionResult.errors, ...hookResult.errors].map(({ path, error }) => [
+			path,
+			error.match(/process\.(?:exit|reallyExit)\(\d+\)/)?.[0],
+		]);
+		expect(errors).toEqual([
+			[extensions[0], "process.exit(0)"],
+			[extensions[1], "process.exit(31)"],
+			[extensions[2], "process.reallyExit(33)"],
+			[hooks[0], "process.exit(42)"],
+			[hooks[1], "process.exit(32)"],
 		]);
 	});
 
-	it("restores process.exit after a synchronous throw inside the guarded callback", async () => {
+	it("restores process.exit after plain throws and intercepted exits", async () => {
 		const originalExit = process.exit;
-
 		await expect(
 			withHostGuard(async () => {
 				throw new Error("boom");
 			}),
 		).rejects.toThrow("boom");
-
 		expect(process.exit).toBe(originalExit);
-	});
-
-	it("raises ExtensionExitError when the guarded callback calls process.exit", async () => {
-		const originalExit = process.exit;
-
 		await expect(withHostGuard(async () => process.exit(7))).rejects.toBeInstanceOf(ExtensionExitError);
-
 		expect(process.exit).toBe(originalExit);
 	});
 

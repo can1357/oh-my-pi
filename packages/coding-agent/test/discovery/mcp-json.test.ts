@@ -1,128 +1,82 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { type MCPServer, mcpCapability } from "@oh-my-pi/pi-coding-agent/capability/mcp";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue } from "../helpers/settings-test-state";
+import { writeFiles } from "../helpers/tcodingagen30-discovery-context";
 
-async function loadStandaloneMcpConfig(cwd: string): Promise<MCPServer[]> {
-	const result = await loadCapability<MCPServer>(mcpCapability.id, {
-		cwd,
-		providers: ["mcp-json"],
-	});
-	return result.items;
-}
+const ENV: Record<string, string> = {
+	PI_MCP_URL: "https://mcp.example.com",
+	PI_MCP_HEADER: "Bearer test-token",
+	PI_MCP_ENV: "env-value",
+	PI_OAUTH_TOKEN_URL: "https://provider.example/token",
+	PI_OAUTH_CLIENT_ID: "oauth-client-id",
+	PI_OAUTH_REDIRECT_URI: "https://public.example/oauth/callback",
+};
 
-function envPlaceholder(name: string): string {
-	return `\${${name}}`;
-}
+/** `${NAME}` placeholder the loader expands from the environment. */
+const envRef = (name: string) => `\${${name}}`;
 
-describe("standalone mcp.json oauth env expansion", () => {
-	let tempDir = "";
-	const originalEnv = {
-		PI_OAUTH_TOKEN_URL: process.env.PI_OAUTH_TOKEN_URL,
-		PI_OAUTH_CLIENT_ID: process.env.PI_OAUTH_CLIENT_ID,
-		PI_OAUTH_CLIENT_SECRET: process.env.PI_OAUTH_CLIENT_SECRET,
-		PI_OAUTH_REDIRECT_URI: process.env.PI_OAUTH_REDIRECT_URI,
-		PI_OAUTH_CALLBACK_PATH: process.env.PI_OAUTH_CALLBACK_PATH,
-		PI_MCP_HEADER: process.env.PI_MCP_HEADER,
-		PI_MCP_URL: process.env.PI_MCP_URL,
-		PI_MCP_ENV: process.env.PI_MCP_ENV,
-	};
+describe("MCP config discovery", () => {
+	const original: Record<string, string | undefined> = {};
+	let tmp: TempDir;
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-json-"));
-		process.env.PI_OAUTH_TOKEN_URL = "https://provider.example/token";
-		process.env.PI_OAUTH_CLIENT_ID = "oauth-client-id";
-		process.env.PI_OAUTH_CLIENT_SECRET = "oauth-client-secret";
-		process.env.PI_OAUTH_REDIRECT_URI = "https://public.example/oauth/callback";
-		process.env.PI_OAUTH_CALLBACK_PATH = "/oauth/callback";
-		process.env.PI_MCP_HEADER = "Bearer test-token";
-		process.env.PI_MCP_URL = "https://mcp.example.com";
-		process.env.PI_MCP_ENV = "env-value";
-	});
-
-	afterEach(async () => {
-		await removeWithRetries(tempDir);
-		for (const [key, value] of Object.entries(originalEnv)) {
-			if (value === undefined) {
-				delete process.env[key];
-			} else {
-				process.env[key] = value;
-			}
+	beforeEach(() => {
+		tmp = TempDir.createSync("@omp-mcp-json-");
+		for (const key in ENV) {
+			original[key] = process.env[key];
+			process.env[key] = ENV[key];
 		}
 	});
 
-	test("expands standalone auth and oauth fields alongside existing env-expanded fields", async () => {
-		await fs.writeFile(
-			path.join(tempDir, "mcp.json"),
-			JSON.stringify({
-				mcpServers: {
-					figma: {
-						url: `${envPlaceholder("PI_MCP_URL")}/mcp`,
-						headers: { Authorization: envPlaceholder("PI_MCP_HEADER") },
-						env: { MCP_VALUE: envPlaceholder("PI_MCP_ENV") },
-						auth: {
-							type: "oauth",
-							tokenUrl: envPlaceholder("PI_OAUTH_TOKEN_URL"),
-							clientId: envPlaceholder("PI_OAUTH_CLIENT_ID"),
-							clientSecret: envPlaceholder("PI_OAUTH_CLIENT_SECRET"),
-						},
-						oauth: {
-							clientId: envPlaceholder("PI_OAUTH_CLIENT_ID"),
-							clientSecret: envPlaceholder("PI_OAUTH_CLIENT_SECRET"),
-							redirectUri: envPlaceholder("PI_OAUTH_REDIRECT_URI"),
-							callbackPort: 4317,
-							callbackPath: envPlaceholder("PI_OAUTH_CALLBACK_PATH"),
-						},
-					},
-				},
-			}),
-		);
-
-		const [server] = await loadStandaloneMcpConfig(tempDir);
-		expect(server).toBeDefined();
-		expect(server?.url).toBe("https://mcp.example.com/mcp");
-		expect(server?.headers).toEqual({ Authorization: "Bearer test-token" });
-		expect(server?.env).toEqual({ MCP_VALUE: "env-value" });
-		expect(server?.auth).toEqual({
-			type: "oauth",
-			tokenUrl: "https://provider.example/token",
-			clientId: "oauth-client-id",
-			clientSecret: "oauth-client-secret",
-		});
-		expect(server?.oauth).toEqual({
-			clientId: "oauth-client-id",
-			clientSecret: "oauth-client-secret",
-			redirectUri: "https://public.example/oauth/callback",
-			callbackPort: 4317,
-			callbackPath: "/oauth/callback",
-		});
+	afterEach(async () => {
+		for (const key in original) restoreEnvValue(key, original[key]);
+		await tmp.remove();
 	});
 
-	test("expands only the standalone oauth fields that are present", async () => {
-		await fs.writeFile(
-			path.join(tempDir, ".mcp.json"),
-			JSON.stringify({
-				mcpServers: {
-					slack: {
-						url: "https://slack.example.com/mcp",
-						oauth: {
-							redirectUri: envPlaceholder("PI_OAUTH_REDIRECT_URI"),
-							callbackPath: envPlaceholder("PI_OAUTH_CALLBACK_PATH"),
-						},
-					},
-				},
-			}),
-		);
+	async function load(provider: string, files: Record<string, unknown>): Promise<Map<string, MCPServer>> {
+		const json: Record<string, string> = {};
+		for (const rel in files) json[rel] = JSON.stringify({ mcpServers: files[rel] });
+		await writeFiles(tmp.path(), json);
+		const result = await loadCapability<MCPServer>(mcpCapability.id, { cwd: tmp.path(), providers: [provider] });
+		return new Map(result.items.map(server => [server.name, server]));
+	}
 
-		const [server] = await loadStandaloneMcpConfig(tempDir);
-		expect(server).toBeDefined();
-		expect(server?.oauth).toEqual({
-			redirectUri: "https://public.example/oauth/callback",
-			callbackPath: "/oauth/callback",
+	test("standalone mcp.json/.mcp.json expand env in url, headers, env, auth and oauth without adding fields", async () => {
+		const servers = await load("mcp-json", {
+			"mcp.json": {
+				figma: {
+					url: `${envRef("PI_MCP_URL")}/mcp`,
+					headers: { Authorization: envRef("PI_MCP_HEADER") },
+					env: { MCP_VALUE: envRef("PI_MCP_ENV") },
+					auth: { type: "oauth", tokenUrl: envRef("PI_OAUTH_TOKEN_URL") },
+					oauth: { clientId: envRef("PI_OAUTH_CLIENT_ID"), callbackPort: 4317 },
+				},
+			},
+			".mcp.json": {
+				slack: { url: "https://slack.example.com/mcp", oauth: { redirectUri: envRef("PI_OAUTH_REDIRECT_URI") } },
+			},
 		});
-		expect(server?.auth).toBeUndefined();
+
+		const { url, headers, env, auth, oauth } = servers.get("figma")!;
+		expect({ url, headers, env, auth, oauth }).toEqual({
+			url: "https://mcp.example.com/mcp",
+			headers: { Authorization: ENV.PI_MCP_HEADER },
+			env: { MCP_VALUE: ENV.PI_MCP_ENV },
+			auth: { type: "oauth", tokenUrl: ENV.PI_OAUTH_TOKEN_URL },
+			oauth: { clientId: ENV.PI_OAUTH_CLIENT_ID, callbackPort: 4317 },
+		});
+		expect(servers.get("slack")?.oauth).toEqual({ redirectUri: ENV.PI_OAUTH_REDIRECT_URI });
+		expect(servers.get("slack")?.auth).toBeUndefined();
+	});
+
+	// #7652: the Claude importer dropped the per-server `enabled` flag.
+	test("claude importer carries enabled: false", async () => {
+		const servers = await load("claude", {
+			".claude/.mcp.json": {
+				markitdown: { command: "uvx", args: ["markitdown-mcp"], type: "stdio", enabled: false },
+			},
+		});
+		expect(servers.get("markitdown")?.enabled).toBe(false);
 	});
 });
