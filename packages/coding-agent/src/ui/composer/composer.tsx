@@ -1588,6 +1588,21 @@ export class Composer {
 	}
 
 	/**
+	 * What accepting `item` adds after the mention as typed now (`@crat` with `@crates/` → `es/`); undefined
+	 * when it does not extend it (a fuzzy match, a model for `@opus`).
+	 */
+	#mentionCompletion(open: Completion, item: MentionItem | undefined): string | undefined {
+		if (!item) return undefined;
+		const cursor = this.#cursor();
+		const start = open.mentionStart ?? cursor - open.prefix.length;
+		const typed = this.#text().slice(start, Math.max(start, cursor)).toLowerCase();
+		const insert = item.insertText;
+		return insert.length > typed.length && insert.slice(0, typed.length).toLowerCase() === typed
+			? insert.slice(typed.length)
+			: undefined;
+	}
+
+	/**
 	 * Delete what is typed for the open mention in one undo step, keeping its trigger character and
 	 * its scope (the token, or the Files pin). False when nothing is typed or `open` no longer
 	 * describes the draft.
@@ -1819,12 +1834,16 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
+			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
+			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (bindings.matches(key, "tui.select.up")) selected = (open.selected + count - 1) % count;
-			else if (bindings.matches(key, "tui.select.down")) selected = (open.selected + 1) % count;
-			else if (bindings.matches(key, "tui.select.pageUp"))
+			if (bindings.matches(key, up ? "tui.select.down" : "tui.select.up"))
+				selected = (open.selected + count - 1) % count;
+			else if (bindings.matches(key, up ? "tui.select.up" : "tui.select.down"))
+				selected = (open.selected + 1) % count;
+			else if (bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp"))
 				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (bindings.matches(key, "tui.select.pageDown"))
+			else if (bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown"))
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {
@@ -2321,7 +2340,9 @@ export class Composer {
 						density="snug"
 						layout="rows"
 						search="bar"
+						flow={nativeRendering() ? "up" : undefined}
 						query={typed}
+						completion={this.#mentionCompletion(open, selectedItem)}
 						placeholder={scopeLabel ?? "Search"}
 						scopes={palette.scopes}
 						scope={palette.scope}
