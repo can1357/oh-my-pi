@@ -44,6 +44,8 @@ export type * from "./lsp";
 export * from "./main";
 // Run modes for programmatic SDK usage
 export * from "./modes";
+// Deliberation panels: roster resolution and the lineup freeze extensions consume
+export * from "./panel";
 // Theme utilities for extensions (renderers receive the theme itself)
 export * from "./ui/theme/service";
 // SDK for programmatic usage
