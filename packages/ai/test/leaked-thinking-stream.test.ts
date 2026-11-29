@@ -183,6 +183,10 @@ describe("wrapLeakedThinkingStream", () => {
 			unmatchedList,
 			[["text", unmatchedList]],
 		),
+		...["|", "2."].flatMap(prefix => {
+			const quote = `Run \`a\n${prefix} <think> b\` now.`;
+			return asWholeAndChars(`keeps a ${prefix} continuation inside inline code`, quote, [["text", quote]]);
+		}),
 		...asWholeAndChars("keeps a span continuing onto a prose line as code", "Quote `a\nb <think>` here.", [
 			["text", "Quote `a\nb <think>` here."],
 		]),
@@ -199,6 +203,36 @@ describe("wrapLeakedThinkingStream", () => {
 		// around it still ends the section, so an unmatched backtick cannot swallow the answer.
 		...(
 			[
+				[
+					"does not pair an escaped backtick with the answer's inline code",
+					"<think>Explain the escaped backtick \\`.</think>Use `x` here.",
+					"Explain the escaped backtick \\`.",
+					"Use `x` here.",
+				],
+				[
+					"treats a backslash before a closing backtick as literal inside code",
+					"<think>Quote `</think>\\` here.</think>Answer.",
+					"Quote `</think>\\` here.",
+					"Answer.",
+				],
+				[
+					"does not let an answer fence close an unclosed reasoning fence",
+					"<think>Thinking:\n```bash\nx\n</think>\n```ts\nanswer\n```\n",
+					"Thinking:\n```bash\nx\n",
+					"\n```ts\nanswer\n```\n",
+				],
+				[
+					"recognizes the answer fence immediately after the reasoning delimiter",
+					"<think>Plan:\n```sh\nls\n</think>```md\nanswer\n```",
+					"Plan:\n```sh\nls\n",
+					"```md\nanswer\n```",
+				],
+				[
+					"keeps a quoted close before a shorter inner fence in reasoning",
+					"<think>Sample:\n````md\n</think>\n```ts\ncode\n```\n````\nDone.</think>Answer.",
+					"Sample:\n````md\n</think>\n```ts\ncode\n```\n````\nDone.",
+					"Answer.",
+				],
 				[
 					"keeps a close tag quoted in inline code as reasoning",
 					"<think>Qwen ends with `</think>` alone.</think>Answer.",
