@@ -86,7 +86,25 @@ export type PanelCall =
 	/** A full-control browser link for the host with `instanceId`, as `{ url: string }`. */
 	| { op: "collabLink"; instanceId: string }
 	/** Registered extension install folders, as {@link PanelInstall}s. */
-	| { op: "installs" };
+	| { op: "installs" }
+	/** The panel's past chats started in any of `cwds`, newest first, as {@link PanelPastSession}s. */
+	| { op: "pastSessions"; cwds: string[] };
+
+/** One past side-panel chat on disk; `open{resume: path}` continues it. */
+export interface PanelPastSession {
+	/** Session file. */
+	path: string;
+	/** Session id (header `id`); a running chat reports the same id. */
+	id: string;
+	/** Directory the chat ran in. */
+	cwd: string;
+	/** The session's own title; null when it never got one. */
+	title: string | null;
+	/** The first prompt as sent, tab context block included; empty when none was saved. */
+	prompt: string;
+	/** Last write, epoch ms. */
+	modified: number;
+}
 
 /** One registered extension install folder as the relay's omp sees it. */
 export interface PanelInstall {
@@ -318,12 +336,13 @@ export const NATIVE_HOST = "sh.omp.browser";
 
 /**
  * Extension → native host. The first message picks what the port is for:
- * - `open`: a chat. The host starts `omp --mode rpc` in `cwd`; then `rpc` carries its stdin lines.
+ * - `open`: a chat. The host starts `omp --mode rpc` in `cwd`, continuing the session file `resume` when given
+ *   (`--resume`); then `rpc` carries its stdin lines.
  * - `link`: the browser relay. The host serves the relay for this browser (or joins the one another browser's host
  *   serves); then `relay` carries the extension's relay protocol messages ({@link ExtToRelayMessage} JSON).
  */
 export type ToNativeHost =
-	| { t: "open"; cwd: string; extensionId: string }
+	| { t: "open"; cwd: string; extensionId: string; resume?: string }
 	| { t: "link"; extensionId: string }
 	| { t: "rpc"; line: string }
 	| { t: "relay"; line: string };

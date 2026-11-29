@@ -457,6 +457,16 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
+/** Header `origin` of a session file from its 4 KB prefix alone; undefined when it has none or cannot be read. */
+async function readSessionOrigin(file: string, storage: SessionStorage): Promise<SessionOrigin | undefined> {
+	try {
+		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
+		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
  * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
@@ -1678,6 +1688,8 @@ export interface RecentSessionsQuery {
 	files?: readonly string[];
 	/** Only sessions whose activity, from creation to last write, overlaps this window. */
 	window?: TimeWindow;
+	/** Only sessions this client started (header `origin`); see {@link isForeignSession}. */
+	origin?: SessionOrigin;
 }
 
 /**
@@ -1694,6 +1706,8 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		// Newest mtime first: every later file went quiet before the window opened.
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
+		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
+		if (query.origin !== undefined && (await readSessionOrigin(file, storage)) !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}

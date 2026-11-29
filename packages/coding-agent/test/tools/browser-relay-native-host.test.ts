@@ -8,10 +8,10 @@ import {
 	NATIVE_FRAME_LIMIT,
 	NativeFrameReader,
 	type NativeHostIo,
-	resolveSessionCwd,
 	serveNativeHost,
 	spawnRpcChild,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-host";
+import { resolveSessionCwd } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/panel-sessions";
 import { requestRelayRestart, waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { RELAY_RESTART_PATH } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
