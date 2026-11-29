@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp stats` credits a prompt to the retry that answered it when the session discarded the failed reply; the first sync after upgrading re-reads every session once to repair stored credits ([#20889](https://github.com/can1357/oh-my-pi/pull/20889) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added
