@@ -4424,7 +4424,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#pendingPlanModelSwitch = true;
 		} else if (transition.kind === "apply") {
 			try {
-				await this.session.setModelTemporary(transition.model, transition.thinkingLevel, { preserveDefaultRole: true });
+				await this.session.setModelTemporary(transition.model, transition.thinkingLevel, {
+					preserveDefaultRole: true,
+				});
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
