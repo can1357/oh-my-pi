@@ -15,7 +15,7 @@
 import { computed, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../styles/dock";
-import { segmentPalette } from "../styles/pickers/model-browser";
+import { segmentPalette } from "../styles/segment-palette";
 
 /** The track shown: role labels and the active one. */
 export interface CycleTrack {
@@ -49,7 +49,7 @@ export class ModelCycleModel {
 /** See the module docs. */
 export function ModelCycleTrack(props: { readonly model: ModelCycleModel }): JSXNode {
 	const model = props.model;
-	const palette = computed(() => segmentPalette(currentTheme(), model.track()?.segments.length ?? 0));
+	const palette = computed(() => segmentPalette(currentTheme(), model.track()?.segments.length ?? 0, "skip"));
 	return () => {
 		const track = model.track();
 		if (!track) return undefined;

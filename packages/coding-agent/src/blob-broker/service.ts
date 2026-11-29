@@ -9,7 +9,7 @@
  */
 
 import * as path from "node:path";
-import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";

@@ -34,7 +34,10 @@ import {
 	thinkingGlyph,
 } from "../../overlays/pickers/model-browser-state";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
+import { segmentPalette } from "../segment-palette";
 import { caretField } from "./common";
+
+export * from "../segment-palette";
 
 /** Rows above the list window: the search row and a blank. */
 export const MODEL_LIST_TOP = 2;
@@ -46,40 +49,6 @@ const PERF_TPS_MIN_WIDTH = 76;
 const PERF_FULL_MIN_WIDTH = 96;
 /** Narrowest id cell kept before price, then context, drop. */
 const MIN_NAME_WIDTH = 16;
-
-/** Colors that tell ctrl+p segments apart, most preferred first. */
-const SEGMENT_COLORS = [
-	"accent",
-	"success",
-	"warning",
-	"error",
-	"mdCode",
-	"mdLink",
-	"syntaxString",
-	"syntaxKeyword",
-	"syntaxFunction",
-	"syntaxNumber",
-	"syntaxOperator",
-	"syntaxVariable",
-];
-
-/**
- * Up to `count` segment colors that render distinctly in `theme`, in preference order (themes alias many
- * candidates to one hue; unset ones are skipped); never empty. Shared by the ctrl+p track and the picker tabs.
- */
-export function segmentPalette(theme: Theme, count: number): string[] {
-	const palette: string[] = [];
-	const seen = new Set<string>();
-	for (const color of SEGMENT_COLORS) {
-		if (!theme.has(color)) continue;
-		const sgr = theme.fgSgr(color);
-		if (seen.has(sgr)) continue;
-		seen.add(sgr);
-		palette.push(color);
-		if (palette.length >= count) break;
-	}
-	return palette.length > 0 ? palette : ["accent"];
-}
 
 /**
  * A segment track (the ctrl+p cycle, kind and role tabs): position-colored
