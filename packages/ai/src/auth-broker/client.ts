@@ -152,6 +152,14 @@ export class AuthBrokerClient {
 	readonly #timeoutMs: number;
 	readonly #maxRetries: number;
 	readonly #fetch: typeof fetch;
+	/**
+	 * Set when the broker URL answers an HTTP error. A reverse proxy or CDN that a stale DNS answer
+	 * routed a pooled keep-alive connection to keeps answering it after DNS and the broker recover,
+	 * and draining the error body returns that socket to the pool (#19236). The next request goes out
+	 * with `Connection: close`, so the pooled connection it rides is dropped after it; the request
+	 * after that connects anew (fresh DNS) and that connection is pooled until the next error.
+	 */
+	#dropConnection = false;
 
 	constructor(opts: AuthBrokerClientOptions) {
 		this.#baseUrl = opts.url.replace(/\/+$/, "");
@@ -227,7 +235,12 @@ export class AuthBrokerClient {
 		}
 		// No timeout: this connection is intentionally long-lived. Caller's signal
 		// is the only cancel path.
-		const response = await this.#fetch(url, { method: "GET", headers, signal: opts.signal });
+		const response = await this.#fetch(url, {
+			method: "GET",
+			headers: this.#withConnection(headers),
+			signal: opts.signal,
+		});
+		if (!response.ok) this.#dropConnection = true;
 		if (response.status === 404) {
 			// Drain the body so the socket can be reused; tiny payload.
 			const text = await response.text().catch(() => "");
@@ -468,6 +481,13 @@ export class AuthBrokerClient {
 		return validated as t;
 	}
 
+	/** `headers`, with `Connection: close` once after an error answer; see {@link #dropConnection}. */
+	#withConnection(headers: Record<string, string>): Record<string, string> {
+		if (!this.#dropConnection) return headers;
+		this.#dropConnection = false;
+		return { ...headers, Connection: "close" };
+	}
+
 	#parseJson(text: string, status: number): unknown {
 		try {
 			return text.length === 0 ? null : JSON.parse(text);
@@ -514,11 +534,12 @@ export class AuthBrokerClient {
 			try {
 				const response = await this.#fetch(url, {
 					method,
-					headers,
+					headers: this.#withConnection(headers),
 					body: payload,
 					signal,
 				});
 				if (!response.ok && response.status !== 304) {
+					this.#dropConnection = true;
 					let text = "";
 					try {
 						text = await response.text();
