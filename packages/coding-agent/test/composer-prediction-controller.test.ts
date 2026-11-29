@@ -262,9 +262,10 @@ describe("ComposerPredictionController", () => {
 				purpose: "composer-prediction",
 				parentId: firstLeafId,
 				usage: expect.objectContaining({ input: 10, output: 5 }),
+				// Kept for `omp stats`, marked so a resume does not revive it.
+				completion: { reply: "too late", offered: false },
 			}),
 		]);
-		expect(usageEntries()[0]?.completion).toBeUndefined();
 	});
 
 	it("journals provider errors before a prediction rejects", async () => {
@@ -444,6 +445,28 @@ describe("ComposerPredictionController resume", () => {
 		resumed.controller.restore();
 		expect(resumed.controller.choices).toBeUndefined();
 		expect(resumed.turns).toEqual([]);
+		// The cancelled reply stays in the journal for `omp stats`.
+		expect(resumed.usageEntries().at(-1)?.completion).toEqual({ reply: "cancelled prediction", offered: false });
+	});
+
+	it("journals the text that was offered when the provider's final message has none, and restores it", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(createAssistantMessage("The change is ready."));
+		const original = harness({ sessionManager: manager });
+		original.controller.request();
+		const turn = original.turns[0]!;
+		// The reply arrived as streamed text; the final message the usage comes with is empty.
+		const assistantMessage = createAssistantMessage("");
+		turn.options.onUsage?.(assistantMessage);
+		turn.resolve({ replyText: "run the tests", assistantMessage });
+		await turn.promise;
+		expect(original.controller.choices).toEqual(["run the tests"]);
+		expect(original.usageEntries().map(entry => entry.completion)).toEqual([
+			{ reply: "run the tests", offered: true },
+		]);
+		const resumed = harness({ sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toEqual(["run the tests"]);
 	});
 
 	it("hides a restored prediction on a metadata-only sibling branch sharing the same message", () => {
