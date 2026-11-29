@@ -388,11 +388,17 @@ export const usageResetCreditsSchema = type({
 	"credits?": usageResetCreditDetailSchema.array(),
 });
 
+export const priorityEntitlementSchema = type({
+	available: "boolean",
+	"reason?": "string",
+});
+
 export const usageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"priorityEntitlement?": priorityEntitlementSchema,
 	"notes?": "string[]",
 	"metadata?": { "[string]": "unknown" },
 	// `raw` is provider-specific and may be anything; the broker strips it before

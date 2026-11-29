@@ -496,20 +496,17 @@ export function applyOpenAIResponsesServiceTierCost(
  * channel direct Anthropic uses for a rejected fast-mode turn, so sessions have
  * one signal for "priority was asked for and not delivered".
  *
- * Scoped to `provider: "openai"`, matching
- * {@link applyOpenAIResponsesServiceTierCost}: that is the only endpoint whose
- * echo is authoritative. The Codex endpoint answers `service_tier` with a value
- * unrelated to what it served, so reading a downgrade out of it reports every
- * Codex turn as refused. An Azure/OpenRouter/Copilot relay can likewise echo an
- * unrelated tier string.
+ * Only the official OpenAI Responses endpoint reports a served tier. Codex
+ * and relays can echo a tier unrelated to the one that served the request.
  */
 export function markOpenAIPriorityDowngrade(
-	model: Pick<Model, "provider">,
+	model: Pick<Model, "api" | "compat">,
 	output: AssistantMessage,
 	responseServiceTier: unknown,
 	requestServiceTier: unknown,
 ): void {
-	if (model.provider !== "openai") return;
+	const { api, compat } = model;
+	if (api !== "openai-responses" || !compat || !("officialEndpoint" in compat) || !compat.officialEndpoint) return;
 	if (requestServiceTier !== "priority") return;
 	if (typeof responseServiceTier !== "string" || responseServiceTier === "priority") return;
 	if (output.disabledFeatures?.includes("priority")) return;
