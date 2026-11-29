@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createRoot, setNativeRenderingForTest, type UiNode } from "@oh-my-pi/pi-tui";
@@ -11,6 +12,7 @@ import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import {
 	arbitrateMentions,
 	AgentsMentionSource,
+	FilesMentionSource,
 	MATCH_TIER,
 	McpMentionSource,
 	SessionsMentionSource,
@@ -230,8 +232,8 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 		];
 
 		const out = arbitrateMentions(query, results, metas);
-		// Files alone, as deep as a locked scope lists, though nothing locks the mention to it.
-		expect(out.items.map(i => i.insertText)).toEqual(Array.from({ length: 20 }, (_, i) => `@f${i}.ts`));
+		// Files alone, every one Files listed, though nothing locks the mention to it.
+		expect(out.items.map(i => i.insertText)).toEqual(Array.from({ length: 50 }, (_, i) => `@f${i}.ts`));
 		expect(out.palette.scope).toBeUndefined();
 		expect(out.palette.lockedScope).toBeUndefined();
 		// The scope bar Tern draws: ids, labels and icons in Tab order, a count only for 1..99 matches.
@@ -332,6 +334,24 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 		expect(out.items[0]!.category).toBe("files");
 		expect(new Set(out.items.map(i => i.category))).toEqual(new Set(["files", "vcs"]));
 		expect(out.palette.lockedScope).toBeUndefined();
+	});
+});
+
+describe("FilesMentionSource", () => {
+	it("lists every entry of a directory a path names, past a search's depth", async () => {
+		const temp = TempDir.createSync("@pi-file-mentions-");
+		try {
+			const names = Array.from({ length: 40 }, (_, i) => `d${String(i).padStart(2, "0")}`);
+			for (const name of names) fs.mkdirSync(path.join(temp.path(), "crates", name), { recursive: true });
+			const query = parseMentionQuery("@crates/", { isKnownDir: head => head === "crates" });
+			if (!query) throw new Error("Expected a file mention query");
+			const source = new FilesMentionSource({ getBasePath: () => temp.path() });
+			const listed = await source.queryAsync(query, new AbortController().signal, () => {});
+			const out = arbitrateMentions(query, [listed!], [{ id: "files", label: "Files" }]);
+			expect(out.items.map(item => item.label)).toEqual(names.map(name => `${name}/`));
+		} finally {
+			await temp.remove();
+		}
 	});
 });
 
@@ -694,6 +714,16 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
+	it("picks with Tab once a row is highlighted by hand, though nothing is typed", () => {
+		createRoot(() => {
+			const ui = mentionComposer();
+			ui.type("@");
+			ui.composer.handleDraftKey({ id: "down", kind: "press", raw: "\x1b[B" });
+			ui.tab();
+			expect(ui.state()).toEqual({ text: "@src/index.ts ", scope: "closed" });
+		});
+	});
+
 	it("completes with Tab inside a scope once something is typed, stepping thinking effort first", () => {
 		createRoot(() => {
 			const ui = mentionComposer();
@@ -824,43 +854,32 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
-	it("tells the native picker which range of the draft its query is typed as", () => {
+	it("tells the native picker what is typed for the mention, which stays in the draft", () => {
 		createRoot(() => {
 			const ui = mentionComposer();
-			const typedAs = () => {
-				const { anchor, query } = ui.picker() ?? {};
-				return { anchor, query };
-			};
-			// A bare `@`: an empty range right after it, where the caret is.
+			const query = () => ui.picker()?.query;
 			ui.type("look at @");
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [9, 9] }, query: "" });
+			// No range of the draft goes to the picker's bar: the message keeps its text and caret.
+			expect(ui.picker()?.anchor).toEqual({ caret: "line/input" });
+			expect(query()).toBe("");
 			ui.type("fo");
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [9, 11] }, query: "fo" });
+			expect(query()).toBe("fo");
 			ui.backspace();
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [9, 10] }, query: "f" });
+			expect(query()).toBe("f");
 
-			// A scope's token is typed text too: the range covers it, the query is what follows it.
+			// A scope's token is not part of the query: what follows it is.
 			ui.composer.setText("");
 			ui.type("look at @m:op");
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [9, 13] }, query: "op" });
-
-			// Tab into Files leaves the `@` alone; into Models writes its token, with nothing typed yet.
-			ui.composer.setText("");
-			ui.type("@");
-			ui.tab();
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [1, 1] }, query: "" });
-			ui.tab();
-			expect(ui.composer.text()).toBe("@m:");
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [1, 3] }, query: "" });
+			expect(query()).toBe("op");
 
 			// `^` has no token: what follows it.
 			ui.composer.setText("");
 			ui.type("^cl");
-			expect(typedAs()).toEqual({ anchor: { caret: "line/input", query: [1, 3] }, query: "cl" });
+			expect(query()).toBe("cl");
 		});
 	});
 
-	it("follows a keystroke in the picker's query and range while its rows are still being looked up", () => {
+	it("follows a keystroke in the picker's query while its rows are still being looked up", () => {
 		// The lookup never settles: what the picker says comes from the draft alone.
 		const slowFiles: MentionSource = {
 			...fileSource,
@@ -876,10 +895,7 @@ describe("mention scope bar in Composer", () => {
 				["d", "ind"],
 			] as const) {
 				ui.type(char);
-				expect(ui.picker()).toMatchObject({
-					anchor: { caret: "line/input", query: [1, 1 + typed.length] },
-					query: typed,
-				});
+				expect(ui.picker()?.query).toBe(typed);
 			}
 		});
 	});
@@ -907,7 +923,6 @@ describe("mention scope bar in Composer", () => {
 			expect(ui.picker()).toMatchObject({
 				items: [],
 				query: "zz",
-				anchor: { caret: "line/input", query: [1, 3] },
 				empty: "No matching mentions",
 			});
 			expect(ui.picker()?.state).toBeUndefined();
@@ -937,7 +952,7 @@ describe("mention scope bar in Composer", () => {
 			expect(ui.picker()).toMatchObject({ items: [], query: "zzqx" });
 			ui.clear();
 			expect(ui.state()).toEqual({ text: "look at @", scope: undefined });
-			expect(ui.picker()).toMatchObject({ query: "", anchor: { caret: "line/input", query: [9, 9] } });
+			expect(ui.picker()?.query).toBe("");
 			expect(ui.picker()?.items?.map(item => item.label)).toEqual(["index.ts"]);
 			// One undo step brings the query back.
 			ui.composer.undo();
