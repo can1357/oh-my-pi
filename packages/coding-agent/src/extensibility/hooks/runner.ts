@@ -9,6 +9,7 @@ import { createNoOpUIContext } from "../utils";
 import {
 	accumulateToolCallResult,
 	buildAggregatedToolCallResult,
+	dropMalformedContextMessages,
 	mergeSessionCompactingResult,
 } from "../shared-events";
 import type {
@@ -393,7 +394,15 @@ export class HookRunner {
 					const handlerResult = await handler(event, ctx);
 
 					if (handlerResult && (handlerResult as ContextEventResult).messages) {
-						currentMessages = (handlerResult as ContextEventResult).messages!;
+						currentMessages = dropMalformedContextMessages(
+							(handlerResult as ContextEventResult).messages!,
+							count =>
+								this.emitError({
+									hookPath: hook.path,
+									event: "context",
+									error: `context handler returned ${count} message(s) without valid content; they were not sent`,
+								}),
+						);
 					}
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);

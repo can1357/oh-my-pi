@@ -49,6 +49,7 @@ import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../s
 import {
 	accumulateToolCallResult,
 	buildAggregatedToolCallResult,
+	dropMalformedContextMessages,
 	mergeSessionCompactingResult,
 } from "../shared-events";
 import { aggregateExtensionFlags } from "./flags";
@@ -2897,7 +2898,14 @@ export class ExtensionRunner {
 						setContextHistoryIndex(message, historyIndex);
 						if (!Bun.deepEquals(message, previousMessage)) clearContextHistoryIndex(message);
 					}
-					currentMessages = nextMessages;
+					// Dropped after pairing, so a dropped entry does not shift later ones off their history slot.
+					currentMessages = dropMalformedContextMessages(nextMessages, count =>
+						this.emitError({
+							extensionPath: ext.path,
+							event: "context",
+							error: `context handler returned ${count} message(s) without valid content; they were not sent`,
+						}),
+					);
 				}
 			}
 		}

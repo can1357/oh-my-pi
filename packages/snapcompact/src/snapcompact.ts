@@ -1231,6 +1231,9 @@ const CHAR_FOLD: Record<string, string> = {
  *  collapsing at a one-cell cost. */
 export const NEWLINE_GLYPH = "\u2588";
 
+/** Private-use glyphs (including Nerd Font icons) have no portable meaning. */
+const PRIVATE_USE = /\p{Co}+/gu;
+
 /** Collapsed in one pass: whitespace plus zero-width format characters (ZWSP,
  *  BOM, directional marks — JS `\s` already counts BOM as whitespace, so they
  *  must fold here, before the per-character pass). */
@@ -1304,6 +1307,7 @@ function foldToAscii(ch: string): string | undefined {
 function normalizedInputChars(text: string): string[] {
 	const stripped = text.includes("\u001b") ? Bun.stripANSI(text) : text;
 	const collapsed = stripped
+		.replace(PRIVATE_USE, "")
 		// A run of pure format chars (BOM is both \s and Cf) vanishes; only a
 		// run containing genuine whitespace separates words.
 		.replace(COLLAPSIBLE, run => (LINE_BREAK.test(run) ? NEWLINE_GLYPH : /[^\p{Cf}]/u.test(run) ? " " : ""))
@@ -1355,7 +1359,7 @@ export interface RenderabilityScan {
 	unrenderableRatio: number;
 }
 
-/** Check whether the transcript can become PNGs without losing glyphs. */
+/** Check whether the normalized transcript can become PNGs without losing glyphs. */
 export function scanRenderability(text: string): RenderabilityScan {
 	const normalized = normalize(text);
 	const isSafe = normalized.length === 0 || fontForText(normalized) != null;
@@ -1806,8 +1810,8 @@ function archiveSource(
 				[previousArchive?.textHead, previousArchive?.textTail]
 					.filter((part): part is string => typeof part === "string" && part.length > 0)
 					.join(NEWLINE_GLYPH));
-	// Older archives may contain reasoned sections or sliced data URLs.
-	const healed = elideDataUrls(previousTextRaw, "archive");
+	// Older archives may retain private-use icons, reasoned sections, or sliced data URLs.
+	const healed = elideDataUrls(previousTextRaw.replace(PRIVATE_USE, ""), "archive");
 	const previousText = excludeThinking && healed ? textWithoutThinking(healed) : healed;
 	const recent = normalize(serialized);
 	if (previousText) {
@@ -2589,7 +2593,6 @@ export async function compact<TMessage = Message>(
 	} else {
 		summary = prompt.render(snapcompactSummaryPrompt, {
 			frameCount: frames.length,
-			multipleFrames: frames.length > 1,
 			docColumns: high.columns === 2,
 			grids,
 			sentenceInk: high.variant === "sent",

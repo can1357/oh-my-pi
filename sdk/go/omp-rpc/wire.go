@@ -6552,7 +6552,7 @@ func (v AnswersUiResponse) MarshalJSON() ([]byte, error) {
 // Answers a `form` request with the submitted form data.
 type DataUiResponse struct {
 	ID string `json:"id"`
-	// Submitted values by control `name`: a string, a number, or a string array.
+	// Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).
 	Data map[string]json.RawMessage `json:"data"`
 }
 

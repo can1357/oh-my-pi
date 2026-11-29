@@ -11,7 +11,6 @@ import {
 	LiveTransport,
 	type LiveTransportOptions,
 	liveEndpointCallsUrl,
-	liveEndpointHeaders,
 	liveEndpointSidebandUrl,
 	parseLiveEndpointCallId,
 	resolveLiveEndpoint,
@@ -36,7 +35,6 @@ function realtimeServer() {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
-	const messages: string[] = [];
 	const message = Promise.withResolvers<string>();
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -56,12 +54,11 @@ function realtimeServer() {
 		},
 		websocket: {
 			message(_socket, data) {
-				messages.push(String(data));
 				message.resolve(String(data));
 			},
 		},
 	});
-	return { server, calls, offers, upgrades, messages, firstMessage: message.promise };
+	return { server, calls, offers, upgrades, firstMessage: message.promise };
 }
 
 function endpointTransport(endpoint: LiveEndpoint): LiveTransport {
@@ -120,13 +117,6 @@ describe("live endpoint URLs", () => {
 });
 
 describe("live endpoint credentials", () => {
-	test("sends only the endpoint's own bearer key", () => {
-		expect(liveEndpointHeaders({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k" })).toEqual({
-			Authorization: "Bearer k",
-		});
-		expect(liveEndpointHeaders({ baseUrl: "http://127.0.0.1:8080/v1" })).toEqual({});
-	});
-
 	test("resolves live.apiKey like other configured secrets", async () => {
 		expect(await resolveLiveEndpoint(Settings.isolated())).toBeUndefined();
 		expect(await resolveLiveEndpoint(Settings.isolated({ "live.endpoint": "  " }))).toBeUndefined();
@@ -149,38 +139,22 @@ describe("live endpoint credentials", () => {
 });
 
 describe("live transport on a custom endpoint", () => {
-	test("signals the bare SDP and configures the session over the sideband without a Codex login", async () => {
+	test.each(["local-key", undefined])("signals bare SDP and configures the sideband (key=%s)", async apiKey => {
 		const local = realtimeServer();
-		const transport = endpointTransport({
-			baseUrl: `http://127.0.0.1:${local.server.port}/v1/`,
-			apiKey: "local-key",
-		});
+		const transport = endpointTransport({ baseUrl: `http://127.0.0.1:${local.server.port}/v1/`, apiKey });
 		try {
 			await transport.connect();
 			expect(transport.sdpAnswer).toBe("v=0 answer");
 			expect(local.offers).toEqual(["v=0 offer"]);
-			const call = local.calls[0]!;
+			const [call] = local.calls;
+			const [upgrade] = local.upgrades;
 			expect(call.headers.get("content-type")).toBe("application/sdp");
-			expect(call.headers.get("authorization")).toBe("Bearer local-key");
-			expectNoCodexHeaders(call);
-			const upgrade = local.upgrades[0]!;
 			expect(new URL(upgrade.url).searchParams.get("call_id")).toBe("rtc_local");
-			expect(upgrade.headers.get("authorization")).toBe("Bearer local-key");
-			expectNoCodexHeaders(upgrade);
+			for (const request of [call, upgrade]) {
+				expect(request.headers.get("authorization")).toBe(apiKey ? `Bearer ${apiKey}` : null);
+				expectNoCodexHeaders(request);
+			}
 			expect(JSON.parse(await local.firstMessage)).toEqual(buildLiveSessionUpdate("Be brief.", "marin"));
-		} finally {
-			await transport.close();
-			local.server.stop(true);
-		}
-	});
-
-	test("sends no Authorization header without a key", async () => {
-		const local = realtimeServer();
-		const transport = endpointTransport({ baseUrl: `http://127.0.0.1:${local.server.port}/v1` });
-		try {
-			await transport.connect();
-			expect(local.calls[0]!.headers.has("authorization")).toBe(false);
-			expect(local.upgrades[0]!.headers.has("authorization")).toBe(false);
 		} finally {
 			await transport.close();
 			local.server.stop(true);

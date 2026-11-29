@@ -210,6 +210,33 @@ export interface ContextEvent {
 }
 
 /**
+ * `messages` without the ones a `context` handler returned that no provider can serialize: a user or
+ * developer message whose `content` is neither a string nor a block array, or an assistant or tool
+ * result without a block array (#20910). `onDropped` gets their count when there are any.
+ */
+export function dropMalformedContextMessages<T extends { role: string }>(
+	messages: T[],
+	onDropped: (count: number) => void,
+): T[] {
+	const valid = messages.filter(message => {
+		if (typeof message !== "object" || message === null) return false;
+		const content = "content" in message ? message.content : undefined;
+		switch (message.role) {
+			case "user":
+			case "developer":
+				return typeof content === "string" || Array.isArray(content);
+			case "assistant":
+			case "toolResult":
+				return Array.isArray(content);
+			default:
+				return true;
+		}
+	});
+	if (valid.length !== messages.length) onDropped(messages.length - valid.length);
+	return valid;
+}
+
+/**
  * Fired when an agent loop starts (once per user prompt).
  */
 export interface AgentStartEvent {
