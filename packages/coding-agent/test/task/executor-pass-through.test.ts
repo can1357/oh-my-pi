@@ -12,19 +12,45 @@ import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/c
 import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
-import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
+import {
+	SessionObserverRegistry,
+	type SubagentLifecyclePayload,
+	type SubagentProgressPayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import {
+	createMCPProxyTools,
+	type ExecutorOptions,
+	followMCPTools,
+	runSubprocess,
+} from "@oh-my-pi/pi-coding-agent/task/executor";
+import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import {
 	bundledModel,
@@ -201,7 +227,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		const mcpManager = {
 			getTools: () => [{ name: "mcp__private_read", label: "private/read" }],
 			addToolsChangedListener: () => () => {},
-			openToolScope: () => {},
+			openToolScope: () => true,
 			closeToolScope: () => [],
 			grantToolScope: () => {},
 		} as unknown as MCPManager;
@@ -526,4 +552,560 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 		expect(forwarded?.customTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
 	}, 20_000);
+});
+
+/**
+ * One entry of a directory tree: a file as its text when its bytes are UTF-8 text, else as their length and SHA-256;
+ * a symlink as its target; a directory as itself. Equal entries are equal bytes.
+ */
+type TreeEntry = { text: string } | { bytes: number; sha256: string } | { symlink: string } | { directory: true };
+
+function fileEntry(bytes: Buffer): TreeEntry {
+	const text = bytes.toString("utf8");
+	if (!text.includes("\0") && Buffer.from(text, "utf8").equals(bytes)) return { text };
+	return { bytes: bytes.length, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") };
+}
+
+/**
+ * Every entry under `dir` whose first path segment relative to `dir` passes `include`, as a {@link TreeEntry} by that
+ * relative path.
+ */
+async function treeEntries(
+	dir: string,
+	include: (topName: string) => boolean = () => true,
+): Promise<Record<string, TreeEntry>> {
+	const entries: Record<string, TreeEntry> = {};
+	for (const entry of await fs.promises.readdir(dir, { recursive: true, withFileTypes: true })) {
+		const file = path.join(entry.parentPath, entry.name);
+		const relative = path.relative(dir, file);
+		if (!include(relative.split(path.sep)[0] ?? relative)) continue;
+		if (entry.isSymbolicLink()) entries[relative] = { symlink: await fs.promises.readlink(file) };
+		else if (entry.isDirectory()) entries[relative] = { directory: true };
+		else entries[relative] = fileEntry(await fs.promises.readFile(file));
+	}
+	return entries;
+}
+
+/** Every entry named `<id>` or `<id>.<anything>` in `dir`, and everything under such a directory. */
+function filesKeyedBy(dir: string, id: string): Promise<Record<string, TreeEntry>> {
+	return treeEntries(dir, name => name === id || name.startsWith(`${id}.`));
+}
+
+/** Which file sits at `file`: its inode and modification time in nanoseconds, as strings; `null` when nothing is. */
+async function fileIdentity(file: string): Promise<{ ino: string; mtimeNs: string } | null> {
+	try {
+		const stat = await fs.promises.stat(file, { bigint: true });
+		return { ino: stat.ino.toString(), mtimeNs: stat.mtimeNs.toString() };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+/**
+ * Who holds the ownership lease of session `sessionId`, whose lock files live in `dir` (see `tryAcquireSessionLease`;
+ * a plain-token id names its lock file): whether it is held, every lock file there, and the session's lock file as
+ * bytes and identity (`null` where the platform keeps no lock file).
+ */
+async function leaseOf(dir: string, sessionId: string) {
+	const lockFile = path.join(dir, sessionId);
+	const identity = await fileIdentity(lockFile);
+	let lockFiles: string[] = [];
+	try {
+		lockFiles = (await fs.promises.readdir(dir)).sort();
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	return {
+		held: isSessionLeaseHeld(sessionId),
+		lockFiles,
+		lockFile: identity && { contents: fileEntry(await fs.promises.readFile(lockFile)), ...identity },
+	};
+}
+
+/**
+ * The MCP view `scope` names on `manager`: whether it is open (opening a view that is open changes nothing; one that
+ * is not opens seeded), the tools it shows as `server:tool`, and its grants, read by closing the view and opening it
+ * again with them, as a park and its revive do.
+ */
+function mcpViewOf(manager: MCPManager, scope: string) {
+	const open = !manager.openToolScope(scope);
+	const tools = manager.getTools(scope).map(tool => `${tool.mcpServerName ?? ""}:${tool.mcpToolName ?? ""}`);
+	const grants = manager.closeToolScope(scope);
+	manager.openToolScope(scope, null);
+	manager.grantToolScope(scope, grants);
+	return { open, tools, grants };
+}
+
+/** Every field of `ref`: its live session by reference, every other field by value. */
+function recordOf(ref: AgentRef | undefined) {
+	if (!ref) return undefined;
+	const { session, ...fields } = ref;
+	return { session, fields: structuredClone(fields) };
+}
+
+/** A frame a bus sent under an agent id. */
+interface FrameUnderId {
+	bus: string;
+	channel: string;
+	status: unknown;
+	description: unknown;
+}
+
+/**
+ * Records every frame each of `buses` sends from now on, on every channel, and returns a reader of the frames whose
+ * `id` or `progress.id` is a given id.
+ */
+function recordFrames(buses: Record<string, EventBus>): (id: string) => FrameUnderId[] {
+	const sent = Object.entries(buses).map(([bus, eventBus]) => ({ bus, emit: vi.spyOn(eventBus, "emit") }));
+	return id =>
+		sent.flatMap(({ bus, emit }) =>
+			emit.mock.calls.flatMap(([channel, data]): FrameUnderId[] => {
+				if (typeof data !== "object" || data === null) return [];
+				const frame = data as {
+					id?: unknown;
+					status?: unknown;
+					description?: unknown;
+					progress?: { id?: unknown; status?: unknown; description?: unknown };
+				};
+				if (frame.id !== id && frame.progress?.id !== id) return [];
+				return [
+					{
+						bus,
+						channel,
+						status: frame.status ?? frame.progress?.status,
+						description: frame.description ?? frame.progress?.description,
+					},
+				];
+			}),
+		);
+}
+
+describe("runSubprocess refused for an id a live agent owns", () => {
+	const OWNER_ID = "SameIdOwner";
+	/** The id of the owner's session, in its transcript's header: its lease, its MCP view. */
+	const OWNER_SESSION_ID = "owner-session";
+	const LAZY_LOADER_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "lazy-loader-mcp.ts");
+	const MOCK_API_SOURCE = "test/executor-pass-through-refused-launch";
+	const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_TEST_SESSION_OWNERS_DIR"] as const;
+	let savedEnv: Record<string, string | undefined> = {};
+	let scratch: string;
+	/** Where this test's session ownership leases keep their lock files. */
+	let ownersDir: string;
+
+	function restoreEnvValue(key: string, value: string | undefined): void {
+		if (value === undefined) {
+			delete process.env[key];
+			delete Bun.env[key];
+			return;
+		}
+		process.env[key] = value;
+		Bun.env[key] = value;
+	}
+
+	beforeEach(async () => {
+		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+		scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-refused-launch-"));
+		const home = path.join(scratch, "home");
+		await fs.promises.mkdir(home, { recursive: true });
+		restoreEnvValue("HOME", home);
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		setAgentDir(path.join(home, ".omp", "agent"));
+		ownersDir = path.join(scratch, "session-owners");
+		restoreEnvValue("PI_TEST_SESSION_OWNERS_DIR", ownersDir);
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		registerMockApi(MOCK_API_SOURCE);
+	}, 15_000);
+
+	afterEach(async () => {
+		await AgentLifecycleManager.global().dispose();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		unregisterCustomApis(MOCK_API_SOURCE);
+		vi.restoreAllMocks();
+		for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
+		__resetDirsFromEnvForTests();
+		// The refused launch opened agent.db and models.db under the scratch home.
+		AgentStorage.close();
+		closeModelCache();
+		await removeWithRetries(scratch);
+	}, 15_000);
+
+	it("a refused same-id launch leaves the owner's files and record as they were", async () => {
+		// Under the scratch home: project discovery walks up from cwd and stops at os.homedir().
+		const cwd = path.join(scratch, "home", "work");
+		const artifactsDir = path.join(scratch, "artifacts");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		const sessionFile = path.join(artifactsDir, `${OWNER_ID}.jsonl`);
+		// The owner's transcript, output and structured sidecar, each with known bytes.
+		const header = { type: "session", version: 3, id: OWNER_SESSION_ID, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+		await Bun.write(sessionFile, `${JSON.stringify(header)}\n`);
+		await Bun.write(path.join(artifactsDir, `${OWNER_ID}.md`), "The owner's report.\n");
+		await Bun.write(path.join(artifactsDir, `${OWNER_ID}.json`), '{\n  "owner": true\n}\n');
+		// The owner is live: a session is attached, and it runs a follow-up turn.
+		const registry = AgentRegistry.global();
+		const owner = registry.register({
+			id: OWNER_ID,
+			displayName: "task",
+			kind: "sub",
+			session: fakeSession().session,
+			sessionFile,
+			status: "running",
+			history: { agent: "task", outputPath: path.join(artifactsDir, `${OWNER_ID}.md`) },
+		});
+		// The owner's observer row, built from the owner's own frames: its turn started, then reported progress.
+		const eventBus = new EventBus();
+		const subagentEventBus = new EventBus();
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(eventBus, subagentEventBus);
+		subagentEventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: OWNER_ID,
+			agent: "task",
+			agentSource: "bundled",
+			description: "The owner's label",
+			status: "started",
+			sessionFile,
+			parentToolCallId: "owner-call",
+			index: 0,
+		} satisfies SubagentLifecyclePayload);
+		subagentEventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+			index: 0,
+			agent: "task",
+			agentSource: "bundled",
+			task: "The owner's task",
+			parentToolCallId: "owner-call",
+			assignment: "The owner's assignment",
+			progress: {
+				index: 0,
+				id: OWNER_ID,
+				agent: "task",
+				agentSource: "bundled",
+				status: "running",
+				task: "The owner's task",
+				assignment: "The owner's assignment",
+				description: "The owner's label",
+				recentTools: [],
+				recentOutput: [],
+				toolCount: 0,
+				requests: 1,
+				tokens: 10,
+				cost: 0,
+				durationMs: 5,
+			},
+			sessionFile,
+		} satisfies SubagentProgressPayload);
+
+		// The owner's MCP view, which its own call below grants a tool no other view shows.
+		const mcpManager = new MCPManager(cwd);
+		const ownerMcpView = followMCPTools(mcpManager, { scope: OWNER_SESSION_ID });
+		// A background job the owner started, still running.
+		const jobs = new AsyncJobManager({});
+		const ownerJobDone = Promise.withResolvers<string>();
+		const ownerJob = jobs.register("bash", "The owner's job", () => ownerJobDone.promise, { ownerId: OWNER_ID });
+		const authStorage = createInMemoryAuthStorage();
+		let releaseOwnerLease: (() => void) | null = null;
+		let stopRegistryEvents: (() => void) | undefined;
+		try {
+			// The owner holds its session's ownership lease, as a session that has written its transcript does.
+			releaseOwnerLease = new FileSessionStorage().claimSession(OWNER_SESSION_ID, sessionFile);
+			if (!releaseOwnerLease) throw new Error("The owner could not take its session lease.");
+			const alpha: MCPStdioServerConfig = { type: "stdio", command: process.execPath, args: [LAZY_LOADER_FIXTURE] };
+			await mcpManager.connectServers({ alpha }, {}, undefined, 0);
+			const loader = createMCPProxyTools(mcpManager, OWNER_SESSION_ID).find(
+				tool => tool.mcpToolName === LOADER_TOOL,
+			);
+			if (!loader?.execute) throw new Error(`The MCP fixture offers no ${LOADER_TOOL}.`);
+			await loader.execute("owner-load", {}, undefined, {} as CustomToolContext);
+			authStorage.keys.setRuntime("mock", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const mock = createMockModel({ handler: () => ({ content: ["The refused launch's reply."] }) });
+			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			// The label resolves at once, so a label frame sent before the refusal is among the frames recorded.
+			vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The refused launch's label");
+
+			const before = {
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				record: recordOf(owner),
+				observerRow: structuredClone(observers.getSession(OWNER_ID)),
+				lease: await leaseOf(ownersDir, OWNER_SESSION_ID),
+				mcpView: mcpViewOf(mcpManager, OWNER_SESSION_ID),
+				ownerJob: jobs.getJob(ownerJob)?.status,
+			};
+			const registryEvents: string[] = [];
+			stopRegistryEvents = registry.onChange(event => {
+				if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+			});
+			const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+
+			const result = await runSubprocess({
+				cwd,
+				artifactsDir,
+				agent: { ...taskAgent, tools: ["read"] },
+				task: "The refused launch's task",
+				assignment: "The refused launch's assignment",
+				index: 1,
+				id: OWNER_ID,
+				parentToolCallId: "refused-call",
+				modelOverride: "mock/mock-model",
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({
+					"async.enabled": false,
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"todo.enabled": false,
+					"todo.reminders": false,
+					"advisor.enabled": false,
+					modelRoles: { default: "mock/mock-model" },
+				}),
+				enableLsp: false,
+				enableMCP: true,
+				mcpManager,
+				asyncJobManager: jobs,
+				enableIrc: false,
+				eventBus,
+				subagentEventBus,
+			});
+
+			expect(result.exitCode).toBe(1);
+			expect(result.error).toContain(`Agent "${OWNER_ID}" is already owned by another session generation.`);
+			// Each resource keyed by the id, after the refused launch, against the same resource before it.
+			expect({
+				outputPath: result.outputPath,
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				record: recordOf(registry.get(OWNER_ID)),
+				registryEvents,
+				frames: framesUnder(OWNER_ID),
+				observerRow: observers.getSession(OWNER_ID),
+				lease: await leaseOf(ownersDir, OWNER_SESSION_ID),
+				mcpView: mcpViewOf(mcpManager, OWNER_SESSION_ID),
+				ownerJob: jobs.getJob(ownerJob)?.status,
+			}).toEqual({ outputPath: undefined, ...before, registryEvents: [], frames: [] });
+			// Once the owner lets its lease go, the lease is free: the refused launch holds no claim on it.
+			releaseOwnerLease();
+			expect(isSessionLeaseHeld(OWNER_SESSION_ID)).toBe(false);
+		} finally {
+			stopRegistryEvents?.();
+			releaseOwnerLease?.();
+			ownerJobDone.resolve("done");
+			await jobs.dispose({ timeoutMs: 5_000 });
+			ownerMcpView.dispose();
+			await mcpManager.disconnectAll();
+			observers.dispose();
+			authStorage.close();
+		}
+	}, 60_000);
+
+	it("a refused same-id launch for an owner whose transcript is elsewhere writes none under the id and takes no lease", async () => {
+		// Under the scratch home: project discovery walks up from cwd and stops at os.homedir().
+		const cwd = path.join(scratch, "home", "work");
+		const artifactsDir = path.join(scratch, "artifacts");
+		// The owner's transcript is in another directory: the launch's artifacts directory has no `<id>.jsonl`.
+		const ownerDir = path.join(scratch, "owner");
+		const ownerSessionFile = path.join(ownerDir, `${OWNER_ID}.jsonl`);
+		await fs.promises.mkdir(cwd, { recursive: true });
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		await fs.promises.mkdir(ownerDir, { recursive: true });
+		const header = { type: "session", version: 3, id: OWNER_SESSION_ID, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+		await Bun.write(ownerSessionFile, `${JSON.stringify(header)}\n`);
+		// The owner is live: a session is attached, and it runs a follow-up turn.
+		const registry = AgentRegistry.global();
+		const owner = registry.register({
+			id: OWNER_ID,
+			displayName: "task",
+			kind: "sub",
+			session: fakeSession().session,
+			sessionFile: ownerSessionFile,
+			status: "running",
+			history: { agent: "task" },
+		});
+		// The owner's observer row, built from the owner's own frame: its turn started.
+		const eventBus = new EventBus();
+		const subagentEventBus = new EventBus();
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(eventBus, subagentEventBus);
+		subagentEventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: OWNER_ID,
+			agent: "task",
+			agentSource: "bundled",
+			description: "The owner's label",
+			status: "started",
+			sessionFile: ownerSessionFile,
+			parentToolCallId: "owner-call",
+			index: 0,
+		} satisfies SubagentLifecyclePayload);
+		// A background job the owner started, still running.
+		const jobs = new AsyncJobManager({});
+		const ownerJobDone = Promise.withResolvers<string>();
+		const ownerJob = jobs.register("bash", "The owner's job", () => ownerJobDone.promise, { ownerId: OWNER_ID });
+		const authStorage = createInMemoryAuthStorage();
+		let releaseOwnerLease: (() => void) | null = null;
+		let stopRegistryEvents: (() => void) | undefined;
+		try {
+			// The owner holds its session's ownership lease, as a session that has written its transcript does.
+			releaseOwnerLease = new FileSessionStorage().claimSession(OWNER_SESSION_ID, ownerSessionFile);
+			if (!releaseOwnerLease) throw new Error("The owner could not take its session lease.");
+			authStorage.keys.setRuntime("mock", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const mock = createMockModel({ handler: () => ({ content: ["The refused launch's reply."] }) });
+			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			// The label resolves at once, so a label frame sent before the refusal is among the frames recorded.
+			vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The refused launch's label");
+
+			const before = {
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				ownerFiles: await filesKeyedBy(ownerDir, OWNER_ID),
+				record: recordOf(owner),
+				observerRow: structuredClone(observers.getSession(OWNER_ID)),
+				// Every lock file a lease ever took stays: a lease the launch took for a new session adds one.
+				lease: await leaseOf(ownersDir, OWNER_SESSION_ID),
+				ownerJob: jobs.getJob(ownerJob)?.status,
+			};
+			expect(before.files).toEqual({});
+			const registryEvents: string[] = [];
+			stopRegistryEvents = registry.onChange(event => {
+				if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+			});
+			const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+
+			const result = await runSubprocess({
+				cwd,
+				artifactsDir,
+				agent: { ...taskAgent, tools: ["read"] },
+				task: "The refused launch's task",
+				assignment: "The refused launch's assignment",
+				index: 1,
+				id: OWNER_ID,
+				parentToolCallId: "refused-call",
+				modelOverride: "mock/mock-model",
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({
+					"async.enabled": false,
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"todo.enabled": false,
+					"todo.reminders": false,
+					"advisor.enabled": false,
+					modelRoles: { default: "mock/mock-model" },
+				}),
+				enableLsp: false,
+				enableMCP: false,
+				asyncJobManager: jobs,
+				enableIrc: false,
+				eventBus,
+				subagentEventBus,
+			});
+
+			expect(result.exitCode).toBe(1);
+			expect(result.error).toContain(`Agent "${OWNER_ID}" is already owned by another session generation.`);
+			// Each resource keyed by the id, after the refused launch, against the same resource before it.
+			expect({
+				outputPath: result.outputPath,
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				ownerFiles: await filesKeyedBy(ownerDir, OWNER_ID),
+				record: recordOf(registry.get(OWNER_ID)),
+				registryEvents,
+				frames: framesUnder(OWNER_ID),
+				observerRow: observers.getSession(OWNER_ID),
+				lease: await leaseOf(ownersDir, OWNER_SESSION_ID),
+				ownerJob: jobs.getJob(ownerJob)?.status,
+			}).toEqual({ outputPath: undefined, ...before, registryEvents: [], frames: [] });
+		} finally {
+			stopRegistryEvents?.();
+			releaseOwnerLease?.();
+			ownerJobDone.resolve("done");
+			await jobs.dispose({ timeoutMs: 5_000 });
+			observers.dispose();
+			authStorage.close();
+		}
+	}, 60_000);
+
+	it("a second launch of an id whose first launch is still on its way to registering it writes nothing under the id", async () => {
+		// Under the scratch home: project discovery walks up from cwd and stops at os.homedir().
+		const cwd = path.join(scratch, "home", "work");
+		const artifactsDir = path.join(scratch, "artifacts");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		const sessionFile = path.join(artifactsDir, `${OWNER_ID}.jsonl`);
+		const registry = AgentRegistry.global();
+		const authStorage = createInMemoryAuthStorage();
+		const firstAtRegistration = Promise.withResolvers<string | undefined>();
+		const releaseFirst = Promise.withResolvers<void>();
+		let first: Promise<SingleResult> | undefined;
+		try {
+			authStorage.keys.setRuntime("mock", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const mock = createMockModel({ handler: () => ({ content: ["The launch's reply."] }) });
+			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The launch's label");
+			// The first launch stops inside session creation, past the executor's id check and before its session
+			// registers the id; every later session is created as usual.
+			const createAgentSession = sdkModule.createAgentSession;
+			let sessions = 0;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				if (sessions++ === 0) {
+					firstAtRegistration.resolve(options?.sessionManager?.getSessionId());
+					await releaseFirst.promise;
+				}
+				return createAgentSession(options);
+			});
+			const launch = (task: string) =>
+				runSubprocess({
+					cwd,
+					artifactsDir,
+					agent: { ...taskAgent, tools: ["read"] },
+					task,
+					index: 0,
+					id: OWNER_ID,
+					modelOverride: "mock/mock-model",
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({
+						"async.enabled": false,
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						"todo.enabled": false,
+						"todo.reminders": false,
+						"advisor.enabled": false,
+						modelRoles: { default: "mock/mock-model" },
+					}),
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+					keepAlive: false,
+				});
+			first = launch("The first launch's task");
+			const firstSessionId = await firstAtRegistration.promise;
+			if (!firstSessionId) throw new Error("The first launch reached session creation without a session.");
+			// What the first launch has made so far: its transcript, and its session's lease with the lock file.
+			const firstLaunchLeft = async () => ({
+				artifacts: await treeEntries(artifactsDir),
+				// The bytes do not tell a transcript written again with the same bytes from the first launch's.
+				transcript: await fileIdentity(sessionFile),
+				lease: await leaseOf(ownersDir, firstSessionId),
+				record: recordOf(registry.get(OWNER_ID)),
+			});
+			const before = await firstLaunchLeft();
+
+			const second = await launch("The second launch's task");
+
+			expect({
+				second: {
+					exitCode: second.exitCode,
+					refused: second.error?.includes(`Agent "${OWNER_ID}" is already owned by another session generation.`),
+				},
+				...(await firstLaunchLeft()),
+			}).toEqual({ second: { exitCode: 1, refused: true }, ...before });
+		} finally {
+			releaseFirst.resolve();
+			await first;
+			authStorage.close();
+		}
+	}, 60_000);
 });
