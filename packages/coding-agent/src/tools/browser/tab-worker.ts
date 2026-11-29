@@ -43,8 +43,8 @@ import { ToolError } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
 	assertSelectorString,
+	assertSupportedSelector,
 	captureAriaSnapshot,
-	PLAYWRIGHT_ONLY_SELECTOR_RE,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
 } from "./aria/aria-snapshot";
@@ -345,25 +345,6 @@ const INTERACTIVE_AX_ROLES = new Set([
 	"treeitem",
 ]);
 
-const LEGACY_SELECTOR_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"] as const;
-
-const SELECTOR_HANDLER_PREFIXES = [
-	"aria/",
-	"text/",
-	"xpath/",
-	"pierce/",
-	"label/",
-	"placeholder/",
-	"testid/",
-	"alt/",
-	"title/",
-	"role/",
-	"aria-ref=",
-	"aria-ref/",
-	"ariaref/",
-	"p-",
-] as const;
-
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
 
 /** Maximum wait for a renderer acknowledgement after a wheel event is queued. */
@@ -572,23 +553,8 @@ interface TabApi {
 }
 
 export function normalizeSelector(selector: string): string {
-	assertSelectorString(selector);
+	assertSupportedSelector(selector);
 	if (!selector) return selector;
-	if (
-		!SELECTOR_HANDLER_PREFIXES.some(prefix => selector.startsWith(prefix)) &&
-		PLAYWRIGHT_ONLY_SELECTOR_RE.test(selector)
-	) {
-		throw new ToolError(
-			`Playwright-only selector ${JSON.stringify(selector)} is not supported by the browser tool. ` +
-				`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
-		);
-	}
-	// Only an engine-shaped `p-<name>/` prefix is a retired query handler; `p-button` is a custom element (PrimeNG).
-	if (/^p-[a-z]+\//.test(selector) && !LEGACY_SELECTOR_PREFIXES.some(prefix => selector.startsWith(prefix))) {
-		throw new ToolError(
-			`Unsupported selector prefix. Use CSS or puppeteer query handlers (aria/, text/, xpath/, pierce/). Got: ${selector}`,
-		);
-	}
 	if (selector.startsWith("p-text/")) return `text/${selector.slice("p-text/".length)}`;
 	if (selector.startsWith("p-xpath/")) return `xpath/${selector.slice("p-xpath/".length)}`;
 	if (selector.startsWith("p-pierce/")) return `pierce/${selector.slice("p-pierce/".length)}`;
