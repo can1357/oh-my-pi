@@ -11,7 +11,8 @@ import { ToolError } from "./tool-errors";
 import { formatBytes, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import gitlabDescription from "../prompts/tools/gitlab.md" with { type: "text" };
 import { gitlab } from "../utils/gitlab";
-import { forgeFileContentResult, normalizeOptionalString } from "./gh-common";
+import { forgeFileContentResult } from "./forge-file-result";
+import { normalizeOptionalString } from "./gh-common";
 import * as ci from "./gl-ci";
 import {
 	buildGlTextResult,

@@ -714,7 +714,8 @@ export class UnitTable {
 		const entry = this.#resolve(operation.unit);
 		const proc = entry.proc;
 		if (!entry.procRuntime) throw new Error(`Unit ${entry.snapshot.key} is not a supervised process`);
-		await this.#assertLive(entry);
+		await this.#refreshDetached(entry);
+		this.#assertLive(entry);
 		const policy = entry.snapshot.policy;
 		if (operation.mode === "detached") {
 			if (policy.survive === "detached") {
@@ -846,7 +847,8 @@ export class UnitTable {
 		const entry = this.#resolve(operation.unit);
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} accepts no input`);
-		await this.#assertLive(entry);
+		await this.#refreshDetached(entry);
+		this.#assertLive(entry);
 		if (operation.data === undefined && operation.signal === undefined) {
 			throw new Error("send requires data or signal");
 		}
@@ -1275,9 +1277,8 @@ export class UnitTable {
 
 	// ── creation ───────────────────────────────────────────────────────────
 
-	/** Refresh a detached unit's state, then throw unless it is attached and neither stopping nor terminal. */
-	async #assertLive(entry: UnitEntry): Promise<void> {
-		await this.#refreshDetached(entry);
+	/** Throw unless the refreshed unit is attached and neither stopping nor terminal. */
+	#assertLive(entry: UnitEntry): void {
 		this.#assertNotDetached(entry);
 		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
 			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
@@ -1535,7 +1536,7 @@ export class UnitTable {
 			}
 		}
 		const entry = await this.#newProcEntry(request, policy, proc);
-		await this.#supersedeProc(entry, existing, request.replace === true);
+		await this.#supersedeProc(entry, existing, Boolean(request.replace));
 		entry.procRuntime = {
 			launch: 0,
 			log: await UnitLog.open(unitLogDir(entry.snapshot.id), true),

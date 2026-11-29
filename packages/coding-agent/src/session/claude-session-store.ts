@@ -14,7 +14,7 @@ import type {
 import { isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
-import { EMPTY_USAGE, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
+import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -235,7 +235,7 @@ function assistantContent(
 }
 
 function claudeUsage(value: unknown): Usage {
-	if (!isRecord(value)) return EMPTY_USAGE;
+	if (!isRecord(value)) return emptyForeignUsage();
 	const input = numberField(value, "input_tokens");
 	const output = numberField(value, "output_tokens");
 	const cacheRead = numberField(value, "cache_read_input_tokens");

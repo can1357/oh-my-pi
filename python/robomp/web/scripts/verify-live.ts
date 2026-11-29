@@ -7,7 +7,8 @@ async function main(): Promise<void> {
 	const outDir = path.resolve(import.meta.dir, "../verify-out/robomp-lifecycle-cards");
 	await fs.mkdir(outDir, { recursive: true });
 
-	const chrome = await resolveChrome(undefined);
+	const chromeFlag = process.argv.indexOf("--chrome", 2);
+	const chrome = await resolveChrome(chromeFlag < 0 ? undefined : process.argv[chromeFlag + 1]);
 	const browser = await puppeteer.launch({
 		headless: true,
 		executablePath: chrome,

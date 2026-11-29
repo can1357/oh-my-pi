@@ -386,7 +386,10 @@ async function fetchProjectRootNamespaceViaRest(
 	baseUrl: string,
 	projectIdOrPath: string,
 ): Promise<GitLabDuoWorkflowRestProject | null> {
-	const result = await fetchGitLabJson(config, `${baseUrl}${PROJECTS_PATH}/${encodeURIComponent(projectIdOrPath)}`);
+	const result = await fetchGitLabJson(
+		config,
+		() => `${baseUrl}${PROJECTS_PATH}/${encodeURIComponent(projectIdOrPath)}`,
+	);
 	if (!result) {
 		return null;
 	}
@@ -419,6 +422,7 @@ async function fetchTopLevelGroupNamespaceCandidates(
 	// groups, and a usable Duo namespace may live on a later page. Follow the keyset/
 	// offset pages (via the `x-next-page` header GitLab sends) until exhausted, bounded
 	// so a misbehaving server cannot loop forever.
+	const fetchImpl = discoveryFetch(config.fetch);
 	let nextPage: string | undefined = "1";
 	for (let page = 0; page < GITLAB_DUO_WORKFLOW_MAX_GROUP_PAGES && nextPage; page++) {
 		const url = new URL(`${baseUrl}${GROUPS_PATH}`);
@@ -428,7 +432,7 @@ async function fetchTopLevelGroupNamespaceCandidates(
 		url.searchParams.set("sort", "asc");
 		url.searchParams.set("page", nextPage);
 
-		const result = await fetchGitLabJson(config, url);
+		const result = await fetchGitLabJson(config, url, undefined, fetchImpl);
 		if (!result || !Array.isArray(result.payload)) {
 			break;
 		}
@@ -475,13 +479,13 @@ async function postGraphQL(
  */
 async function fetchGitLabJson(
 	config: GitLabDuoWorkflowDiscoveryConfig,
-	url: string | URL,
+	url: string | URL | (() => string),
 	body?: string,
+	fetchImpl = discoveryFetch(config.fetch),
 ): Promise<{ payload: unknown; headers: Headers } | null> {
-	const fetchImpl = discoveryFetch(config.fetch);
 	let response: Response;
 	try {
-		response = await fetchImpl(url, {
+		response = await fetchImpl(typeof url === "function" ? url() : url, {
 			method: body === undefined ? "GET" : "POST",
 			headers: buildGitLabJsonHeaders(config.apiKey),
 			...(body === undefined ? {} : { body }),

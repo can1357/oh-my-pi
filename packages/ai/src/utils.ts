@@ -340,7 +340,7 @@ function stripReasoningItemIds(
 	for (let index = 0; index < items.length; index++) {
 		const item = items[index]!;
 		const record = records[index]!;
-		if (item.type !== "reasoning" || typeof record.id !== "string" || !shouldStrip(item, record)) {
+		if (item.type !== "reasoning" || !shouldStrip(item, record)) {
 			sanitized?.push(item);
 			continue;
 		}
@@ -358,7 +358,8 @@ export function stripOpenAIResponsesComputerLinkedReasoningIdsForReplay(items: R
 	const retainedReasoningItems = collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(records);
 	return stripReasoningItemIds(
 		items,
-		(_item, record) => linkedReasoningItems.has(record) && !retainedReasoningItems.has(record),
+		(_item, record) =>
+			typeof record.id === "string" && linkedReasoningItems.has(record) && !retainedReasoningItems.has(record),
 	);
 }
 
@@ -371,7 +372,10 @@ export function stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(items:
 	const linkedReasoningItems = collectOpenAIResponsesComputerLinkedReasoningItems(records, true);
 	return stripReasoningItemIds(
 		items,
-		(item, record) => provisionalOpenAIResponsesComputerReasoningItems.has(item) && !linkedReasoningItems.has(record),
+		(item, record) =>
+			provisionalOpenAIResponsesComputerReasoningItems.has(item) &&
+			typeof record.id === "string" &&
+			!linkedReasoningItems.has(record),
 	);
 }
 

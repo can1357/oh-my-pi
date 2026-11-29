@@ -7,7 +7,7 @@ export async function fetchOkJson(
 	url: string,
 	init: RequestInit,
 ): Promise<unknown> {
-	const response = typeof source === "function" ? await source(url, init) : await source.fetch(url, init);
+	const response = "fetch" in source ? await source.fetch(url, init) : await source(url, init);
 	if (!response.ok) {
 		const text = await response.text();
 		throw new AIError.ProviderHttpError(`${response.status} ${response.statusText}: ${text}`, response.status);

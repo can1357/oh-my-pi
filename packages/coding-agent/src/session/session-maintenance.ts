@@ -4543,11 +4543,12 @@ export class SessionMaintenance {
 			result = await snapcompact.compact(preparation, { ...options, maxFrames });
 			framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		}
-		if (framePayloadBytes > frameByteBudget) {
+		const finalFrameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
+		if (framePayloadBytes > finalFrameByteBudget) {
 			logger.warn("Snapcompact exceeded the per-request frame payload budget", {
 				model: this.#model?.id,
 				framePayloadBytes,
-				budget: frameByteBudget,
+				budget: finalFrameByteBudget,
 			});
 			return undefined;
 		}

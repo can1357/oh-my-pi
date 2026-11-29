@@ -309,20 +309,26 @@ export class DapSessionManager {
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
 	): Promise<DapSessionSummary> {
-		return this.#openSession(options.adapter, options.cwd, options.program, signal, timeoutMs, session =>
-			this.#sendStartRequest(
-				session,
-				"launch",
-				{
-					...options.adapter.launchDefaults,
-					...options.extraLaunchArguments,
-					program: options.program,
-					cwd: options.cwd,
-					...(options.args !== undefined ? { args: options.args } : {}),
-				} satisfies DapLaunchArguments,
-				signal,
-				timeoutMs,
-			),
+		return this.#openSession(
+			options.adapter,
+			options.cwd,
+			() => options.program,
+			signal,
+			timeoutMs,
+			session =>
+				this.#sendStartRequest(
+					session,
+					"launch",
+					{
+						...options.adapter.launchDefaults,
+						...options.extraLaunchArguments,
+						program: options.program,
+						cwd: options.cwd,
+						...(options.args !== undefined ? { args: options.args } : {}),
+					} satisfies DapLaunchArguments,
+					signal,
+					timeoutMs,
+				),
 		);
 	}
 
@@ -359,14 +365,14 @@ export class DapSessionManager {
 	async #openSession(
 		adapter: DapResolvedAdapter,
 		cwd: string,
-		program: string | undefined,
+		getProgram: (() => string) | undefined,
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 		start: (session: DapSession) => Promise<DapSessionSummary>,
 	): Promise<DapSessionSummary> {
 		await this.#ensureLaunchSlot();
 		const client = await DapClient.spawn({ adapter, cwd });
-		const session = this.#registerSession(client, adapter, cwd, program);
+		const session = this.#registerSession(client, adapter, cwd, getProgram?.());
 		try {
 			session.capabilities = await client.initialize(this.#buildInitializeArguments(adapter), signal, timeoutMs);
 			session.needsConfigurationDone = session.capabilities.supportsConfigurationDoneRequest === true;

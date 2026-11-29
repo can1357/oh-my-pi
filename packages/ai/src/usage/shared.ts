@@ -1,5 +1,5 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
-import { ProviderHttpError } from "../error";
+import { ProviderHttpError } from "../error/classes";
 import type { UsageAmount, UsageStatus } from "../usage";
 
 /** Milliseconds in one hour. */

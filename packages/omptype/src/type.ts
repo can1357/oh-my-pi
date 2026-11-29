@@ -551,7 +551,7 @@ class Ctx implements NarrowContext {
 function predicateStepErrors(
 	result: unknown,
 	ctx: Ctx,
-	fnName: string,
+	predicate: { readonly name: string },
 	value: unknown,
 	fallbackExpectation: string,
 	errorConfig: ErrorConfig | undefined,
@@ -559,6 +559,7 @@ function predicateStepErrors(
 	if (result instanceof OmpErrors) return errorConfig === undefined ? result : result.configure(errorConfig);
 	if (ctx.errors) return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
 	if (result) return undefined;
+	const fnName = ctx.expectation === undefined ? predicate.name : undefined;
 	return OmpErrors.single(
 		[],
 		ctx.expectation ?? (fnName ? `valid according to ${fnName}` : fallbackExpectation),
@@ -1204,7 +1205,7 @@ function makeType(ir: IR, steps: Step[], meta: TypeMeta): unknown {
 						const errors = predicateStepErrors(
 							step.fn(data, ctx),
 							ctx,
-							step.fn.name,
+							step.fn,
 							data,
 							"valid (input predicate failed)",
 							errorConfig,
@@ -1220,7 +1221,7 @@ function makeType(ir: IR, steps: Step[], meta: TypeMeta): unknown {
 							const errors = predicateStepErrors(
 								step.fn(out, ctx),
 								ctx,
-								step.fn.name,
+								step.fn,
 								out,
 								"valid (narrow predicate failed)",
 								errorConfig,

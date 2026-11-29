@@ -384,7 +384,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.status === 204) {
 		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
 	}
-	if (output.kind === "blob") return renderBlob(base, output, ctx, excludeWebP);
+	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
 		const status = output.status ?? 0;
@@ -404,7 +404,7 @@ async function renderBlob(
 	base: ResultBase,
 	output: ReadOutput,
 	ctx: RenderContext,
-	excludeWebP: true | undefined,
+	{ excludeWebP }: { excludeWebP?: true },
 ): Promise<FetchRenderResult> {
 	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");

@@ -765,7 +765,7 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	async #handleServerRequest(id: string | number, method: string, params: unknown): Promise<void> {
-		const response = await answerServerRequest(this.onRequest, id, method, params);
+		const response = await answerServerRequest(this.onRequest?.bind(this), id, method, params);
 		if (!this.#connected) return;
 		const bound = this.#bound();
 		try {

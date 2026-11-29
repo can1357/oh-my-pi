@@ -493,8 +493,9 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 	let constValue: unknown;
 	for (const key in obj) {
 		if (!Object.hasOwn(obj, key)) continue;
-		if (key === "const" && (options.insideSchemaMap || !options.unsupportedFields(key))) {
-			constValue = obj[key];
+		if (key === "const") {
+			if (options.insideSchemaMap || !options.unsupportedFields(key)) constValue = obj[key];
+			else spill = pushStrippedDescriptionEntry(spill, key, obj[key], options);
 			continue;
 		}
 		spill = copySchemaKeyword(result, key, obj[key], spill, options);

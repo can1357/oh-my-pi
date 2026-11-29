@@ -164,16 +164,16 @@ function emptySnapshot(): BenchmarkSnapshot {
 	};
 }
 
-/** A job directory's parsed `result.json`, or null before the adapter writes it. */
-function readResultFile<T>(jobDir: string): T | null {
+/** A job directory's parsed `result.json`, or undefined before the adapter writes it. */
+function readResultFile<T>(jobDir: string): T | undefined {
 	const file = path.join(jobDir, "result.json");
-	if (!fs.existsSync(file)) return null;
+	if (!fs.existsSync(file)) return undefined;
 	return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
 function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
 	const result = readResultFile<EditResult>(jobDir);
-	if (!result) return emptySnapshot();
+	if (result === undefined) return emptySnapshot();
 	const traces: BenchmarkTrace[] = [];
 	let tokIn = 0;
 	let tokOut = 0;
@@ -266,7 +266,7 @@ function readSnapcompactSnapshot(jobDir: string): BenchmarkSnapshot {
 
 function readScopeSnapshot(jobDir: string): BenchmarkSnapshot {
 	const result = readResultFile<ScopeResult>(jobDir);
-	if (!result) return emptySnapshot();
+	if (result === undefined) return emptySnapshot();
 	const traces = result.runs.map((run): BenchmarkTrace => ({
 		name: `${run.task}__${run.attempt}`,
 		task: run.task,

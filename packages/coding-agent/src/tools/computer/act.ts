@@ -172,6 +172,7 @@ async function windowScreen(
 		{ method: "window", args: [id] },
 		{ method: "screenshot", args: [{ silent: true }] },
 	]);
+	if (shot && typeof shot === "object" && "covered" in shot && shot.covered === true) return undefined;
 	const path = shot && typeof shot === "object" && "path" in shot ? shot.path : undefined;
 	if (typeof path !== "string") return undefined;
 	const loaded = await loadImageInput({ path, cwd: session.cwd, autoResize: false });
@@ -217,23 +218,23 @@ export async function actInWindow(
 		if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
 		const { page, bounds } = await windowInfo(call, id);
 		const screen = bounds && seesScreens(session) ? () => windowScreen(session, call, id, bounds) : undefined;
-		const decision = await pickTarget(
-			session,
-			{
-				intent,
-				page,
-				candidates: axCandidates(tree),
-				handle: "win",
-				verb: "press",
-				...(options.threshold === undefined ? {} : { threshold: options.threshold }),
-				...(options.dryRun ? { dryRun: true } : {}),
-				...(screen ? { screen } : {}),
-			},
-			signal,
-		);
-		if (options.dryRun) return decision;
-		const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
 		try {
+			const decision = await pickTarget(
+				session,
+				{
+					intent,
+					page,
+					candidates: axCandidates(tree),
+					handle: "win",
+					verb: "press",
+					...(options.threshold === undefined ? {} : { threshold: options.threshold }),
+					...(options.dryRun ? { dryRun: true } : {}),
+					...(screen ? { screen } : {}),
+				},
+				signal,
+			);
+			if (options.dryRun) return decision;
+			const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
 			if (options.type !== undefined) {
 				await call([element, { method: "type", args: [options.type] }]);
 				return { ...decision, acted: "type" };

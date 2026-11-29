@@ -133,27 +133,17 @@ export interface KernelExecutionResult extends EvalCellResult {
  * `sessionKey` (concurrent resets coalesce: the in-flight one already yields a fresh context); without it, only
  * waits for an in-flight reset so the cell runs on the rebuilt context.
  */
-export async function settleSessionReset(
+export function settleSessionReset(
 	resettingSessions: Map<string, Promise<void>>,
 	sessionKey: string,
 	reset?: () => Promise<unknown>,
-): Promise<void> {
+): Promise<void> | undefined {
 	const inFlight = resettingSessions.get(sessionKey);
-	if (inFlight) {
-		await inFlight.catch(() => undefined);
-		return;
-	}
+	if (inFlight) return inFlight.catch(() => undefined);
 	if (!reset) return;
-	const resetPromise = reset();
-	resettingSessions.set(
-		sessionKey,
-		resetPromise.then(() => undefined),
-	);
-	try {
-		await resetPromise;
-	} finally {
-		resettingSessions.delete(sessionKey);
-	}
+	const resetPromise = reset().then(() => undefined);
+	resettingSessions.set(sessionKey, resetPromise);
+	return resetPromise.finally(() => resettingSessions.delete(sessionKey));
 }
 
 /** Project a drained output sink plus the cell's outcome onto a {@link KernelExecutionResult}. */

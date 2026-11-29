@@ -71,7 +71,7 @@ interface MarketplaceIo {
 	tui: boolean;
 	output: (text: string) => Promise<void> | void;
 	/** Reload plugin state after install, uninstall, or upgrade (ACP only). */
-	reload?: () => Promise<void>;
+	reload?: () => Promise<void> | undefined;
 }
 
 /** Run one `/marketplace` subcommand; returns false when it was rejected (the reason is already reported). */
@@ -251,7 +251,7 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				const io: MarketplaceIo = {
 					tui: false,
 					output: text => runtime.output(text),
-					reload: runtime.reloadPlugins?.bind(runtime),
+					reload: () => runtime.reloadPlugins?.(),
 				};
 				const ok = await runMarketplaceVerb(verb, rest, await createMarketplaceManager(runtime), io);
 				if (!ok) return commandConsumed({ failed: true });

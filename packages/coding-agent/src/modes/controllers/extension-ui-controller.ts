@@ -68,7 +68,7 @@ import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
-import { findNode } from "../../ui/styles/panels/common";
+import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { AnsiText } from "../../ui/transcript/ansi-text";
@@ -1404,22 +1404,23 @@ export class ExtensionUiController {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			// Left/Right report the key, then dismiss the selector.
-			const thenCancel = (handler: (() => void) | undefined) =>
-				handler &&
+			const thenCancel = (key: "onLeft" | "onRight") =>
+				dialogOptions?.[key] &&
 				(() => {
-					handler.call(dialogOptions);
+					dialogOptions[key]?.();
 					settle(undefined);
 				});
 			this.ctx.hookSelector = this.#showEditorAreaDialog(
 				() =>
 					HookSelector({
 						...dialogOptions,
+						initialIndex: dialogOptions?.initialIndex,
 						title,
 						options,
 						onSelect: option => settle(option),
 						onCancel: () => settle(undefined),
-						onLeft: thenCancel(dialogOptions?.onLeft),
-						onRight: thenCancel(dialogOptions?.onRight),
+						onLeft: thenCancel("onLeft"),
+						onRight: thenCancel("onRight"),
 						maxVisible,
 						slider: extra?.slider,
 					}),

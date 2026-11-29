@@ -219,18 +219,23 @@ function showsImage(node: ActNode): boolean {
 function shownName(node: ActNode): string {
 	const all: string[] = [];
 	const shown: string[] = [];
-	const visit = (child: ActNode, picture: boolean): void => {
+	const decorativeContext = { decorative: true };
+	const plainContext = {};
+	const visit = (child: ActNode, context: { decorative?: boolean }): void => {
 		if (child.role.startsWith("/") || POSITION_ROLES[child.role]) return;
-		const inPicture = picture || IMAGE_ROLES[child.role] === true;
+		const decorative =
+			IMAGE_ROLES[child.role] === true &&
+			/^nav(?:igation)?[\s_-]*(?:arrow|chevron)(?:[\s_-]*(?:left|right|up|down))?$/i.test(child.name.trim());
+		const inPicture = context.decorative || decorative;
 		for (const value of [child.name, child.text]) {
 			const text = value.replace(/\s+/g, " ").trim();
 			if (!text || all.at(-1) === text) continue;
 			all.push(text);
 			if (!inPicture) shown.push(text);
 		}
-		for (const grandchild of child.children) visit(grandchild, inPicture);
+		for (const grandchild of child.children) visit(grandchild, inPicture ? decorativeContext : plainContext);
 	};
-	for (const child of node.children) visit(child, false);
+	for (const child of node.children) visit(child, plainContext);
 	const squashed = (text: string) => text.replace(/\s+/g, "");
 	const fromContent = squashed(all.join("")) === squashed(node.name);
 	return fromContent && shown.length > 0 && shown.length < all.length ? shown.join(" ") : node.name;
@@ -550,7 +555,7 @@ export function unresolvedLookAlikes(
 		namesAll(text) && words(text ?? "").some(word => !label.has(word) && FILLER[word] !== true);
 	// A container reads `role "name"`; only its name is something an intent says.
 	const contexts = ({ under, near, in: scope }: ActCandidate) => [under, near, scope?.slice(scope.indexOf(" ") + 1)];
-	const pickContexts = contexts(pick).map(namesContext);
+	const namesPickContext = contexts(pick).some(namesContext);
 	const pickWords = distinctWords(pick);
 	const pickRoleWords = ROLE_WORDS[pick.role] ?? [];
 	const pickNamed = namesDestination(pick);
@@ -559,7 +564,7 @@ export function unresolvedLookAlikes(
 		if (pickNamed && !namesDestination(twin)) return false;
 		if (pictured && !twin.image) return false;
 		const twinContexts = contexts(twin);
-		if (pickContexts.some((full, index) => full && !namesAll(twinContexts[index]))) return false;
+		if (namesPickContext && !twinContexts.some(namesContext)) return false;
 		const twinWords = distinctWords(twin);
 		if (intentWords.some(word => pickWords.has(word) && !twinWords.has(word))) return false;
 		if (twin.role === pick.role) return true;

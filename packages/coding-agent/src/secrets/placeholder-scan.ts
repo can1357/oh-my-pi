@@ -238,32 +238,6 @@ export function redactWithFixedReplacementOutsidePlaceholders(
 	);
 }
 
-/** The parts of the (ascending, non-overlapping) placeholder `ranges` inside [start, end), clipped to it. */
-function* placeholderOverlaps(
-	start: number,
-	end: number,
-	ranges: ReadonlyArray<{ start: number; end: number }>,
-): Generator<{ start: number; end: number }> {
-	for (const range of ranges) {
-		if (range.end <= start || range.start >= end) continue;
-		yield { start: Math.max(range.start, start), end: Math.min(range.end, end) };
-	}
-}
-
-/** The non-empty stretches of [start, end) outside the placeholder `ranges`, in order. */
-function* outsidePlaceholderChunks(
-	start: number,
-	end: number,
-	ranges: ReadonlyArray<{ start: number; end: number }>,
-): Generator<{ start: number; end: number }> {
-	let cursor = start;
-	for (const overlap of placeholderOverlaps(start, end, ranges)) {
-		if (cursor < overlap.start) yield { start: cursor, end: overlap.start };
-		cursor = overlap.end;
-	}
-	if (cursor < end) yield { start: cursor, end };
-}
-
 export function deobfuscateGeneratedPlaceholderRanges(
 	text: string,
 	start: number,
@@ -274,13 +248,16 @@ export function deobfuscateGeneratedPlaceholderRanges(
 	let result = "";
 	let cursor = start;
 	let recursive = false;
-	for (const overlap of placeholderOverlaps(start, end, ranges)) {
-		result += text.slice(cursor, overlap.start);
-		const placeholder = text.slice(overlap.start, overlap.end);
+	for (const range of ranges) {
+		if (range.end <= start || range.start >= end) continue;
+		const overlapStart = Math.max(range.start, start);
+		const overlapEnd = Math.min(range.end, end);
+		result += text.slice(cursor, overlapStart);
+		const placeholder = text.slice(overlapStart, overlapEnd);
 		const mapping = lookupFriendlyPlaceholderAlias(deobfuscateMap, placeholder);
 		result += mapping?.secret ?? placeholder;
 		recursive ||= mapping?.recursive ?? false;
-		cursor = overlap.end;
+		cursor = overlapEnd;
 	}
 	result += text.slice(cursor, end);
 	return { text: result, recursive };
@@ -299,8 +276,11 @@ export function placeholderInnerText(
 	deobfuscateMap: ReadonlyMap<string, { secret: string; recursive: boolean }>,
 ): string {
 	let result = "";
-	for (const overlap of placeholderOverlaps(start, end, ranges)) {
-		const placeholder = text.slice(overlap.start, overlap.end);
+	for (const range of ranges) {
+		if (range.end <= start || range.start >= end) continue;
+		const overlapStart = Math.max(range.start, start);
+		const overlapEnd = Math.min(range.end, end);
+		const placeholder = text.slice(overlapStart, overlapEnd);
 		const mapping = lookupFriendlyPlaceholderAlias(deobfuscateMap, placeholder);
 		result += mapping?.secret ?? placeholder;
 	}
@@ -319,7 +299,15 @@ export function textOutsidePlaceholderRanges(
 	ranges: ReadonlyArray<{ start: number; end: number }>,
 ): string {
 	let result = "";
-	for (const chunk of outsidePlaceholderChunks(start, end, ranges)) result += text.slice(chunk.start, chunk.end);
+	let cursor = start;
+	for (const range of ranges) {
+		if (range.end <= start || range.start >= end) continue;
+		const overlapStart = Math.max(range.start, start);
+		const overlapEnd = Math.min(range.end, end);
+		result += text.slice(cursor, overlapStart);
+		cursor = overlapEnd;
+	}
+	result += text.slice(cursor, end);
 	return result;
 }
 
@@ -368,10 +356,15 @@ export function outsidePlaceholderRangesAnyIndependentlyMatch(
 		const scanSpan = toScanSpace(chunkStart, chunkEnd);
 		return scanSpan !== undefined && chunkMatchesInSourceContext(scanText, scanSpan[0], scanSpan[1], regex);
 	};
-	for (const chunk of outsidePlaceholderChunks(start, end, ranges)) {
-		if (chunkIndependentlyMatches(chunk.start, chunk.end)) return true;
+	let cursor = start;
+	for (const range of ranges) {
+		if (range.end <= start || range.start >= end) continue;
+		const overlapStart = Math.max(range.start, start);
+		const overlapEnd = Math.min(range.end, end);
+		if (cursor < overlapStart && chunkIndependentlyMatches(cursor, overlapStart)) return true;
+		cursor = overlapEnd;
 	}
-	return false;
+	return cursor < end && chunkIndependentlyMatches(cursor, end);
 }
 
 // Whether `regex` (global) has a match fully contained in [chunkStart, chunkEnd)
@@ -393,8 +386,15 @@ export function firstOutsidePlaceholderRange(
 	end: number,
 	ranges: ReadonlyArray<{ start: number; end: number }>,
 ): { start: number; end: number } | undefined {
-	for (const chunk of outsidePlaceholderChunks(start, end, ranges)) return chunk;
-	return undefined;
+	let cursor = start;
+	for (const range of ranges) {
+		if (range.end <= start || range.start >= end) continue;
+		const overlapStart = Math.max(range.start, start);
+		const overlapEnd = Math.min(range.end, end);
+		if (cursor < overlapStart) return { start: cursor, end: overlapStart };
+		cursor = overlapEnd;
+	}
+	return cursor < end ? { start: cursor, end } : undefined;
 }
 
 export function countOutsidePlaceholderRanges(
@@ -403,7 +403,15 @@ export function countOutsidePlaceholderRanges(
 	ranges: ReadonlyArray<{ start: number; end: number }>,
 ): number {
 	let count = 0;
-	for (const _chunk of outsidePlaceholderChunks(start, end, ranges)) count++;
+	let cursor = start;
+	for (const range of ranges) {
+		if (range.end <= start || range.start >= end) continue;
+		const overlapStart = Math.max(range.start, start);
+		const overlapEnd = Math.min(range.end, end);
+		if (cursor < overlapStart) count++;
+		cursor = overlapEnd;
+	}
+	if (cursor < end) count++;
 	return count;
 }
 

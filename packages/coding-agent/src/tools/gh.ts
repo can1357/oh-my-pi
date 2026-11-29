@@ -1,3 +1,4 @@
+import { forgeFileContentResult } from "./forge-file-result";
 import type { GhToolDetails } from "./details/github";
 import type {
 	AgentTool,
@@ -13,7 +14,6 @@ import type { ToolSession } from ".";
 import {
 	buildTextResult,
 	defaultGhHost,
-	forgeFileContentResult,
 	ghApiHostArgs,
 	normalizeOptionalString,
 	parseRepoRef,

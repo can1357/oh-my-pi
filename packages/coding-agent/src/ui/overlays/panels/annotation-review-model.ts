@@ -697,8 +697,7 @@ export class AnnotationReviewModel {
 	#chooserKey(id: string, text: string | undefined): void {
 		const chooser = this.chooser!;
 		if (id === this.cancelKey) this.chooser = undefined;
-		else if (id === "enter") this.#pickChosen();
-		else stepChooser(chooser, id, text);
+		else if (!stepChooser(chooser, id, text) && id === "enter") this.#pickChosen();
 	}
 
 	#pickChosen(): void {

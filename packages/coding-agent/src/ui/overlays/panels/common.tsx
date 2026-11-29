@@ -17,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { nodeState, type WidgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import type { TspMark, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import { findNode } from "../../styles/panels/common";
+import { findNode } from "../../node-tree";
 
 /** What an {@link ActionButton} takes. */
 export interface ActionButtonProps {
@@ -237,10 +237,12 @@ export function stepChooser(
 	chooser: { selected: number; readonly entries: readonly unknown[] },
 	id: string,
 	text: string | undefined,
-): void {
+): boolean {
 	const count = chooser.entries.length;
 	if (isUpKey(id, text)) chooser.selected = (chooser.selected - 1 + count) % count;
 	else if (isDownKey(id, text)) chooser.selected = (chooser.selected + 1) % count;
+	else return false;
+	return true;
 }
 
 /**

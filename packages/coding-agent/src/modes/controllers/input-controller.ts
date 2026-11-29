@@ -391,22 +391,25 @@ export class InputController {
 
 	/**
 	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
-	 * Resolves whether it was forwarded to the model; a rejection restores the draft and resolves `undefined`.
+	 * The forwarding callback shares the draft recovery path with dispatch.
 	 */
 	async #promptSteer(
 		text: string,
 		images: ImageContent[] | undefined,
 		imageLinks: readonly (string | undefined)[] | undefined,
-	): Promise<boolean | undefined> {
+		onForwarded: (forwarded: boolean) => void,
+		onError?: () => void,
+	): Promise<void> {
 		try {
-			return await this.ctx.withLocalSubmission(
+			const forwarded = await this.ctx.withLocalSubmission(
 				text,
 				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
 				{ imageCount: images?.length ?? 0 },
 			);
+			onForwarded(forwarded);
 		} catch (error) {
 			this.#restoreFailedSubmission(text, images, imageLinks, error);
-			return undefined;
+			onError?.();
 		}
 	}
 
@@ -1524,13 +1527,9 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				const forwarded = await this.#promptSteer(text, images, inputImageLinks);
-				// An inline `/loop` body arms the loop only after dispatch
-				// confirms it was forwarded: arming before the await would
-				// retain a body whose dispatch rejects, resubmitting a failed
-				// prompt after every yield. A rejection leaves prior loop
-				// state untouched, so the previous body (if any) survives.
-				if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
+				await this.#promptSteer(text, images, inputImageLinks, forwarded => {
+					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
+				});
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
@@ -1573,11 +1572,18 @@ export class InputController {
 				// semantics instead of throwing AgentBusyError.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.#setPendingImages([]);
-				const forwarded = await this.#promptSteer(text, images, inputImageLinks);
-				// The idle block above already armed this body synchronously. A
-				// locally-consumed or rejected dispatch starts no turn: park the
-				// armed loop instead of resubmitting it on next idle.
-				if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
+				const parkLoop = () => {
+					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
+				};
+				await this.#promptSteer(
+					text,
+					images,
+					inputImageLinks,
+					forwarded => {
+						if (!forwarded) parkLoop();
+					},
+					parkLoop,
+				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
 			this.ctx.composer.addToHistory(text);

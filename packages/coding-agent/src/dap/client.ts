@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import { isEnoent, logger, ptree } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
-import { encodeMessageFrame, MessageFramingError, readFramedMessages } from "../jsonrpc/message-framing";
+import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
 import { ToolAbortError } from "../tools/tool-errors";
 import type {
 	DapCapabilities,
@@ -587,36 +587,46 @@ export class DapClient {
 		this.#isReading = true;
 		const reader = this.#readable.getReader();
 
+		const framer = new MessageFramer(Buffer.alloc(0));
+
 		let closeError: Error | undefined;
 		let framingFailed = false;
 		try {
-			for await (const messageText of readFramedMessages(reader, headerText => {
-				// Non-protocol bytes (e.g. an adapter printing to stdout).
-				// Drop past the bogus terminator and resync instead of
-				// stalling on the same junk header forever.
-				logger.warn("DAP framing resync: header block without Content-Length", {
-					adapter: this.adapter.name,
-					header: headerText.slice(0, 200),
-				});
-			})) {
-				this.#lastActivity = Date.now();
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
 
-				// A malformed message must not kill the reader — later
-				// messages are still well-framed.
-				try {
-					const message = JSON.parse(messageText) as DapResponseMessage | DapEventMessage | DapRequestMessage;
-					if (message.type === "response") {
-						this.#handleResponse(message);
-					} else if (message.type === "event") {
-						await this.#dispatchEvent(message);
-					} else {
-						await this.#handleAdapterRequest(message);
-					}
-				} catch (error) {
-					logger.warn("DAP message handling failed", {
+				framer.push(value);
+
+				// Drain every complete message currently buffered.
+				for (const messageText of framer.drain(headerText => {
+					// Non-protocol bytes (e.g. an adapter printing to stdout).
+					// Drop past the bogus terminator and resync instead of
+					// stalling on the same junk header forever.
+					logger.warn("DAP framing resync: header block without Content-Length", {
 						adapter: this.adapter.name,
-						error: toErrorMessage(error),
+						header: headerText.slice(0, 200),
 					});
+				})) {
+					this.#lastActivity = Date.now();
+
+					// A malformed message must not kill the reader — later
+					// messages are still well-framed.
+					try {
+						const message = JSON.parse(messageText) as DapResponseMessage | DapEventMessage | DapRequestMessage;
+						if (message.type === "response") {
+							this.#handleResponse(message);
+						} else if (message.type === "event") {
+							await this.#dispatchEvent(message);
+						} else {
+							await this.#handleAdapterRequest(message);
+						}
+					} catch (error) {
+						logger.warn("DAP message handling failed", {
+							adapter: this.adapter.name,
+							error: toErrorMessage(error),
+						});
+					}
 				}
 			}
 		} catch (error) {

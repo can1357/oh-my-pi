@@ -1,4 +1,4 @@
-import { ToolError } from "../../tools/tool-errors";
+import { ToolError, toWorkerErrorPayload } from "../../tools/tool-errors";
 import type { EvalDisplayOutput } from "../types";
 
 export interface EvalPreludeSource {
@@ -30,6 +30,11 @@ export interface RunErrorPayload {
 	stack?: string;
 	isAbort?: boolean;
 	isToolError?: boolean;
+}
+
+/** Encode a thrown value for eval IPC; primitive throws carry only their message. */
+export function evalErrorPayload(error: unknown): RunErrorPayload {
+	return error instanceof Error ? toWorkerErrorPayload(error) : { message: String(error) };
 }
 
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };

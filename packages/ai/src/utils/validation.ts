@@ -667,10 +667,11 @@ function normalizeAllOf(
 function normalizeArrayItems(
 	items: unknown[],
 	normalize: (item: unknown, index: number) => { value: unknown; changed: boolean },
+	limit = items.length,
 ): { value: unknown; changed: boolean } {
 	let changed = false;
 	let next = items;
-	for (let i = 0; i < items.length; i += 1) {
+	for (let i = 0; i < limit; i += 1) {
 		const normalized = normalize(items[i], i);
 		if (!normalized.changed) continue;
 		if (!changed) {
@@ -983,11 +984,15 @@ function normalizeEnumStringWhitespace(
 		const prefixItems = Array.isArray(schemaObject.prefixItems) ? schemaObject.prefixItems : [];
 		const items = schemaObject.items;
 		const itemSchema = items !== null && typeof items === "object" && !Array.isArray(items) ? items : undefined;
-		return normalizeArrayItems(value, (item, i) => {
-			const schemaAt = i < prefixItems.length ? prefixItems[i] : itemSchema;
-			if (schemaAt === undefined) return { value: item, changed: false };
-			return normalizeEnumStringWhitespace(schemaAt, item, root, refs);
-		});
+		return normalizeArrayItems(
+			value,
+			(item, i) => {
+				const schemaAt = i < prefixItems.length ? prefixItems[i] : itemSchema;
+				if (schemaAt === undefined) return { value: item, changed: false };
+				return normalizeEnumStringWhitespace(schemaAt, item, root, refs);
+			},
+			itemSchema === undefined ? Math.min(value.length, prefixItems.length) : value.length,
+		);
 	}
 
 	if (typeof value !== "object") return { value, changed: false };

@@ -266,7 +266,7 @@ export function restoreOriginStorageInPage(state: StorageStateOrigin): void {
 export function readStorageInPage(
 	area: StorageKind,
 	key: string | undefined | null,
-	options?: { pageBindings?: boolean },
+	options?: { pageBindings?: boolean; keyProvided?: boolean },
 ): Record<string, string> | string | null {
 	const scope = globalThis as unknown as { localStorage: BrowserStorageArea; sessionStorage: BrowserStorageArea };
 	const store = options?.pageBindings
@@ -276,7 +276,7 @@ export function readStorageInPage(
 		: area === "local"
 			? scope.localStorage
 			: scope.sessionStorage;
-	if (key != null) return store.getItem(key);
+	if (key != null || options?.keyProvided) return store.getItem(String(key));
 	const result: Record<string, string> = {};
 	for (let index = 0; index < store.length; index++) {
 		const name = store.key(index);

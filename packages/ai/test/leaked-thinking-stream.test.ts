@@ -199,6 +199,11 @@ describe("wrapLeakedThinkingStream", () => {
 				["text", "Answer."],
 			],
 		),
+		...asWholeAndChars(
+			"keeps table-cell code visible after a stray backtick",
+			"A stray ` here.\n| Name | Example |\n| --- | --- |\n| tag | `<think>` |\nActual answer.",
+			[["text", "A stray ` here.\n| Name | Example |\n| --- | --- |\n| tag | `<think>` |\nActual answer."]],
+		),
 		// Reasoning ends only at a close tag outside quoted code; a close tag in code that never closes
 		// around it still ends the section, so an unmatched backtick cannot swallow the answer.
 		...(
@@ -220,6 +225,18 @@ describe("wrapLeakedThinkingStream", () => {
 					"<think>Thinking:\n```bash\nx\n</think>\n```ts\nanswer\n```\n",
 					"Thinking:\n```bash\nx\n",
 					"\n```ts\nanswer\n```\n",
+				],
+				[
+					"does not let an unlabeled answer fence close unclosed reasoning",
+					"<think>```txt\nunfinished\n</think>\n```\nAnswer\n```",
+					"```txt\nunfinished\n",
+					"\n```\nAnswer\n```",
+				],
+				[
+					"does not expose a quoted close followed by an info line inside a fence",
+					"<think>```md\nexample </think>\n```js\nlet x;\n```\nprivate</think>Answer",
+					"```md\nexample </think>\n```js\nlet x;\n```\nprivate",
+					"Answer",
 				],
 				[
 					"recognizes the answer fence immediately after the reasoning delimiter",
