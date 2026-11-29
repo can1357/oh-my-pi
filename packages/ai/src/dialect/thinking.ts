@@ -70,9 +70,11 @@ export class ThinkingInbandScanner implements InbandScanner {
 	/** True when {@link #codeTicks} opened a fenced block (closes on a fence line), not an inline span. */
 	#codeFenced = false;
 	/**
-	 * Leading-space count on the current output line, or -1 once a non-space
-	 * character has appeared. Starts at 0 (line start) so a fence opening the
-	 * stream — or one indented ≤3 spaces, as CommonMark allows — is recognized.
+	 * Leading-space count on the current line of the open channel (visible text,
+	 * or reasoning inside a section), or -1 once a non-space character has
+	 * appeared. Starts at 0 (line start) so a fence opening the stream — or one
+	 * indented ≤3 spaces, as CommonMark allows — is recognized; every section
+	 * boundary resets it, as the text on either side renders as its own block.
 	 */
 	#lineIndent = 0;
 
@@ -91,12 +93,11 @@ export class ThinkingInbandScanner implements InbandScanner {
 		if (this.#buffer.length === 0) return events;
 		if (this.#closeTag) {
 			this.#emitThinking(this.#buffer, events);
-			events.push({ type: "thinkingEnd", thinking: this.#thinking });
+			this.#endThinking(events);
 		} else {
 			events.push({ type: "text", text: this.#buffer });
 		}
 		this.#buffer = "";
-		this.#closeTag = "";
 		return events;
 	}
 
@@ -109,114 +110,189 @@ export class ThinkingInbandScanner implements InbandScanner {
 				this.#buffer = result.closed ? result.rest : "";
 				this.#emitThinking(result.thinking, events);
 				if (result.closed || final) {
-					events.push({ type: "thinkingEnd", thinking: this.#thinking });
-					this.#thinking = "";
-					this.#closeTag = "";
 					this.#fenced = undefined;
+					this.#endThinking(events);
+					continue;
 				}
-				if (this.#fenced) break;
-				continue;
+				break;
 			}
 			if (this.#buffer.length === 0) break;
-			if (this.#closeTag) {
-				const close = this.#buffer.indexOf(this.#closeTag);
-				if (close === -1) {
-					const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, [this.#closeTag]);
-					this.#emitThinking(this.#buffer.slice(0, this.#buffer.length - hold), events);
-					this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-					break;
-				}
-				this.#emitThinking(this.#buffer.slice(0, close), events);
-				this.#buffer = this.#buffer.slice(close + this.#closeTag.length);
-				events.push({ type: "thinkingEnd", thinking: this.#thinking });
-				this.#thinking = "";
-				this.#closeTag = "";
-				continue;
-			}
 			if (this.#codeTicks > 0) {
 				if (this.#emitCode(final, events)) continue;
 				break;
 			}
+			if (this.#closeTag) {
+				const hit = scanThinking(this.#buffer, this.#closeTag, final);
+				if (hit.kind === "close") {
+					this.#closeThinking(hit.index, events);
+					continue;
+				}
+				if (this.#advance(hit, events)) continue;
+				break;
+			}
 
 			const hit = scanVisible(this.#buffer, final, this.#impliedOpen);
-			if (hit.kind === "none") {
-				this.#emitText(this.#buffer, events);
-				this.#buffer = "";
-				break;
-			}
-			if (hit.index > 0) this.#emitText(this.#buffer.slice(0, hit.index), events);
-			if (hit.kind === "hold") {
-				this.#buffer = this.#buffer.slice(hit.index);
-				break;
-			}
 			if (hit.kind === "impliedClose") {
+				this.#emitText(this.#buffer.slice(0, hit.index), events);
 				this.#buffer = this.#buffer.slice(hit.index + hit.tag.close.length);
+				this.#lineIndent = 0;
 				events.push({ type: "impliedThinkingEnd" });
 				continue;
 			}
-			if (hit.kind === "code") {
-				const fenced = hit.ticks >= 3 && this.#lineIndent >= 0 && this.#lineIndent <= 3;
-				this.#emitText(this.#buffer.slice(hit.index, hit.index + hit.ticks), events);
-				this.#buffer = this.#buffer.slice(hit.index + hit.ticks);
-				this.#codeTicks = hit.ticks;
-				this.#codeFenced = fenced;
+			if (hit.kind === "tag") {
+				this.#emitText(this.#buffer.slice(0, hit.index), events);
+				this.#buffer = this.#buffer.slice(hit.index + hit.tag.open.length);
+				this.#closeTag = hit.tag.close;
+				this.#thinking = "";
+				this.#lineIndent = 0;
+				if (hit.tag.fenced) this.#fenced = new FencedThinkingScanner();
+				events.push({ type: "thinkingStart" });
 				continue;
 			}
-			this.#buffer = this.#buffer.slice(hit.index + hit.tag.open.length);
-			this.#closeTag = hit.tag.close;
-			this.#thinking = "";
-			if (hit.tag.fenced) this.#fenced = new FencedThinkingScanner();
-			events.push({ type: "thinkingStart" });
+			if (this.#advance(hit, events)) continue;
+			break;
 		}
 		return events;
 	}
 
 	/**
-	 * Emit buffered content while inside a Markdown code region, suppressing
-	 * reasoning-tag detection. A fenced block closes only on a fence line (a line
-	 * of backticks ≥ the opener); an inline span closes on the first backtick run
-	 * of exactly the opener length. Returns true when the region closed and the
-	 * loop should continue, false when it held back and should break.
+	 * Emit the open channel up to `hit`: all of it for `none`, the text before a
+	 * held tail, or through a code opener, entering code mode. True when code
+	 * opened and scanning goes on, false when it waits for more input.
+	 */
+	#advance(hit: SharedHit, events: InbandScanEvent[]): boolean {
+		if (hit.kind === "none") {
+			this.#emit(this.#buffer, events);
+			this.#buffer = "";
+			return false;
+		}
+		this.#emit(this.#buffer.slice(0, hit.index), events);
+		if (hit.kind === "hold") {
+			this.#buffer = this.#buffer.slice(hit.index);
+			return false;
+		}
+		const fenced = hit.ticks >= 3 && this.#lineIndent >= 0 && this.#lineIndent <= 3;
+		this.#emit(this.#buffer.slice(hit.index, hit.index + hit.ticks), events);
+		this.#buffer = this.#buffer.slice(hit.index + hit.ticks);
+		this.#codeTicks = hit.ticks;
+		this.#codeFenced = fenced;
+		return true;
+	}
+
+	/**
+	 * Emit the open channel's buffered content while inside a Markdown code
+	 * region, suppressing reasoning-tag detection. A fenced block closes only on
+	 * a fence line (a line of backticks ≥ the opener); an inline span closes on
+	 * the first backtick run of exactly the opener length, or ends unmatched with
+	 * its paragraph ({@link paragraphEnd}).
+	 *
+	 * Inside a reasoning section, the section's close tag in the region is
+	 * literal only once the region closes around it. Ending at it otherwise keeps
+	 * an unmatched backtick in the reasoning from swallowing the answer: inline,
+	 * a quoted tag must close its span on its own line and not start the line.
+	 * Returns true when the region or section ended and the loop should
+	 * continue, false when it held back and should break.
 	 */
 	#emitCode(final: boolean, events: InbandScanEvent[]): boolean {
+		const tag = this.#closeTag ? this.#buffer.indexOf(this.#closeTag) : -1;
 		if (this.#codeFenced) {
+			// A close tag before the closing fence line is code.
 			const end = findFenceCloseEnd(this.#buffer, this.#codeTicks, final);
-			if (end !== -1) {
-				this.#emitText(this.#buffer.slice(0, end), events);
-				this.#buffer = this.#buffer.slice(end);
-				this.#codeTicks = 0;
-				this.#codeFenced = false;
-				return true;
-			}
-			if (final) {
-				this.#emitText(this.#buffer, events);
-				this.#buffer = "";
-				this.#codeTicks = 0;
-				this.#codeFenced = false;
-				return false;
-			}
+			if (end !== -1) return this.#leaveCode(end, events);
+			if (tag !== -1) return this.#holdTag(tag, final, events);
+			if (final) return this.#leaveCode(this.#buffer.length, events);
 			// Stream committed lines; hold only the last (possibly partial) fence line.
 			const lastNl = this.#buffer.lastIndexOf("\n");
 			if (lastNl !== -1) {
-				this.#emitText(this.#buffer.slice(0, lastNl + 1), events);
+				this.#emit(this.#buffer.slice(0, lastNl + 1), events);
 				this.#buffer = this.#buffer.slice(lastNl + 1);
 			}
 			return false;
 		}
 		const close = findBacktickRun(this.#buffer, 0, this.#codeTicks);
-		if (close !== -1 && (final || close + this.#codeTicks < this.#buffer.length)) {
-			this.#emitText(this.#buffer.slice(0, close + this.#codeTicks), events);
-			this.#buffer = this.#buffer.slice(close + this.#codeTicks);
-			this.#codeTicks = 0;
-			return true;
+		const closed = close !== -1 && (final || close + this.#codeTicks < this.#buffer.length);
+		const end = paragraphEnd(this.#buffer, close === -1 ? this.#buffer.length : close, final);
+		const spanEnd = end.kind !== "none" ? end.index : close === -1 ? this.#buffer.length : close;
+		if (tag !== -1 && tag < spanEnd) {
+			const eol = this.#buffer.indexOf("\n", tag);
+			if (this.#startsLine(tag) || (eol !== -1 && (close === -1 || close > eol))) {
+				return this.#closeThinking(tag, events);
+			}
+			if (!closed) return this.#holdTag(tag, final, events);
 		}
+		// Markdown renders an opener left unmatched in its paragraph as literal
+		// backticks, so the text after the paragraph is prose again; staying in code
+		// would pair later runs off by one and expose a quoted reasoning tag.
+		if (end.kind === "end") return this.#leaveCode(end.index, events);
+		if (end.kind === "hold") {
+			this.#emit(this.#buffer.slice(0, end.index), events);
+			this.#buffer = this.#buffer.slice(end.index);
+			return false;
+		}
+		if (closed) return this.#leaveCode(close + this.#codeTicks, events);
 		// No committed close yet: emit text, holding a trailing backtick run that
-		// may still grow into — or past — the closing delimiter.
-		const hold = final ? 0 : trailingBacktickRun(this.#buffer);
-		this.#emitText(this.#buffer.slice(0, this.#buffer.length - hold), events);
+		// may still grow into — or past — the closing delimiter, and a partial close tag.
+		const partialTag = this.#closeTag ? partialSuffixOverlapAny(this.#buffer, [this.#closeTag]) : 0;
+		const hold = final ? 0 : Math.max(trailingBacktickRun(this.#buffer), partialTag);
+		this.#emit(this.#buffer.slice(0, this.#buffer.length - hold), events);
 		this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
 		if (final) this.#codeTicks = 0;
 		return false;
+	}
+
+	/** Emit the code region through `end` and scan the open channel again. */
+	#leaveCode(end: number, events: InbandScanEvent[]): true {
+		this.#emit(this.#buffer.slice(0, end), events);
+		this.#buffer = this.#buffer.slice(end);
+		this.#codeTicks = 0;
+		this.#codeFenced = false;
+		return true;
+	}
+
+	/**
+	 * The section's close tag at `tag` sits in code that has not closed yet:
+	 * hold from it until the code decides, or end the section there once the
+	 * stream ends with the code still open.
+	 */
+	#holdTag(tag: number, final: boolean, events: InbandScanEvent[]): boolean {
+		if (final) return this.#closeThinking(tag, events);
+		this.#emitThinking(this.#buffer.slice(0, tag), events);
+		this.#buffer = this.#buffer.slice(tag);
+		return false;
+	}
+
+	/** Whether only spaces precede buffer index `at` on its line, counting text already emitted. */
+	#startsLine(at: number): boolean {
+		for (let i = at - 1; i >= 0; i--) {
+			const c = this.#buffer[i];
+			if (c === "\n") return true;
+			if (c !== " ") return false;
+		}
+		return this.#lineIndent >= 0;
+	}
+
+	/** End the reasoning section at its close tag, at buffer index `at`. */
+	#closeThinking(at: number, events: InbandScanEvent[]): true {
+		this.#emitThinking(this.#buffer.slice(0, at), events);
+		this.#buffer = this.#buffer.slice(at + this.#closeTag.length);
+		this.#endThinking(events);
+		return true;
+	}
+
+	/** Close the open reasoning section; the text after it starts a new block. */
+	#endThinking(events: InbandScanEvent[]): void {
+		events.push({ type: "thinkingEnd", thinking: this.#thinking });
+		this.#thinking = "";
+		this.#closeTag = "";
+		this.#codeTicks = 0;
+		this.#codeFenced = false;
+		this.#lineIndent = 0;
+	}
+
+	/** Emit to the open channel: reasoning inside a section, else visible text. */
+	#emit(text: string, events: InbandScanEvent[]): void {
+		if (this.#closeTag) this.#emitThinking(text, events);
+		else this.#emitText(text, events);
 	}
 
 	#emitText(text: string, events: InbandScanEvent[]): void {
@@ -229,6 +305,7 @@ export class ThinkingInbandScanner implements InbandScanner {
 		if (delta.length === 0) return;
 		this.#thinking += delta;
 		events.push({ type: "thinkingDelta", delta });
+		this.#lineIndent = trailingLineIndent(delta, this.#lineIndent);
 	}
 }
 
@@ -239,6 +316,31 @@ type VisibleHit =
 	| { readonly kind: "code"; readonly index: number; readonly ticks: number }
 	| { readonly kind: "hold"; readonly index: number }
 	| { readonly kind: "none" };
+
+/** A boundary both channels' scans share: a code opener, a held tail, or none. */
+type SharedHit = Extract<VisibleHit, { readonly kind: "code" | "hold" | "none" }>;
+
+/** Outcome of scanning reasoning outside code for its section's close tag or a code boundary. */
+type ThinkingHit = { readonly kind: "close"; readonly index: number } | SharedHit;
+
+/**
+ * Walk reasoning outside code for the earliest boundary: the section's `close`
+ * tag, a Markdown code-span/fence opener (a backtick run, so a quoted close
+ * stays reasoning), or — when more chunks may follow — a held partial close or
+ * backtick run at the buffer tail.
+ */
+function scanThinking(buffer: string, close: string, final: boolean): ThinkingHit {
+	const tag = buffer.indexOf(close);
+	const tick = buffer.indexOf("`");
+	if (tick !== -1 && (tag === -1 || tick < tag)) {
+		const ticks = backtickRun(buffer, tick);
+		if (!final && tick + ticks === buffer.length) return { kind: "hold", index: tick };
+		return { kind: "code", index: tick, ticks };
+	}
+	if (tag !== -1) return { kind: "close", index: tag };
+	const hold = final ? 0 : partialSuffixOverlapAny(buffer, [close]);
+	return hold === 0 ? { kind: "none" } : { kind: "hold", index: buffer.length - hold };
+}
 
 /**
  * Walk idle visible text for the earliest boundary: a leaked reasoning-tag open,
@@ -295,6 +397,41 @@ function findBacktickRun(buffer: string, from: number, ticks: number): number {
 		i += run;
 	}
 	return -1;
+}
+
+/**
+ * Sticky, tried at a line start: a line that ends the paragraph before it —
+ * blank, or opening a list item, ATX heading, block quote, fence or table row.
+ */
+const BLOCK_START = /[ \t]*(?:\r?\n|[-+*][ \t]|\d{1,9}[.)][ \t]|#{1,6}[ \t]|>|\||```|~~~)/y;
+/** Sticky, tried at a line start: the rest of the buffer, which more input could still make a {@link BLOCK_START}. */
+const PARTIAL_BLOCK_START = /[ \t]*(?:\r|[-+*]|\d{1,9}[.)]?|#{1,6}|`{1,2}|~{1,2})?$/y;
+
+/** Where the paragraph holding an open inline span ends ({@link paragraphEnd}). */
+type ParagraphEnd =
+	| { readonly kind: "end"; readonly index: number }
+	| { readonly kind: "hold"; readonly index: number }
+	| { readonly kind: "none" };
+const NO_PARAGRAPH_END: ParagraphEnd = { kind: "none" };
+
+/**
+ * The first line break before `limit` that ends the paragraph an inline code
+ * span is open in: `end` when the next line is blank or a {@link BLOCK_START},
+ * `hold` when that line is still too short to tell and more input may follow
+ * (not `final`), `none` when the paragraph runs on past `limit`.
+ */
+function paragraphEnd(buffer: string, limit: number, final: boolean): ParagraphEnd {
+	for (let nl = buffer.indexOf("\n"); nl !== -1 && nl < limit; nl = buffer.indexOf("\n", nl + 1)) {
+		if (matchesAt(BLOCK_START, buffer, nl + 1)) return { kind: "end", index: nl };
+		if (!final && matchesAt(PARTIAL_BLOCK_START, buffer, nl + 1)) return { kind: "hold", index: nl };
+	}
+	return NO_PARAGRAPH_END;
+}
+
+/** Whether the sticky `re` matches `text` at `at`. */
+function matchesAt(re: RegExp, text: string, at: number): boolean {
+	re.lastIndex = at;
+	return re.test(text);
 }
 
 /** Length of a backtick run that ends at the buffer tail; 0 when the tail is not a backtick. */

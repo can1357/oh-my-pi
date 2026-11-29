@@ -1,5 +1,5 @@
-{{#if files}}
-{{#xml "files"}}
-{{files}}
-{{/xml}}
-{{/if}}
+{% if files %}
+<files>
+{{ files }}
+</files>
+{% endif %}

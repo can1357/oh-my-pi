@@ -1,14 +1,4 @@
-/**
- * `omp.app.probe`: the protocol probe in the terminal. A border-colored rule
- * above and below (the hidden first and last columns); every text indented
- * one cell and word-wrapped, its rows filled to the width (an open style,
- * like the inverse sample's, runs to the edge); spacers as blank rows; the
- * OSC 66 samples as written (never wrapped or cut); the image as itself.
- * The styling sample (`term.sample`) shows what TSP spans cannot carry: its
- * `underline` word underlined, its `del`/`mark` samples as plain strike and
- * inverse, and the blank run after `truecolor:` as a
- * 24-bit hue sweep.
- */
+/** `omp.app.probe`: the protocol probe, ruled text rows plus a styling sample showing what TSP spans cannot carry. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { hyperlink } from "@oh-my-pi/pi-tui/text/osc";

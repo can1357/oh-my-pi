@@ -72,7 +72,7 @@ import { displaceableBy } from "../utils/displaceable";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { recapBlock, todoReminderBlock, ttsrBlock, usageRowBlock } from "./event-blocks";
+import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -278,7 +278,11 @@ export class EventController {
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
 	#renderedCustomMessages = new Set<string>();
-	#lastIntent: string | undefined = undefined;
+	// Start order belongs to the call, not to its provisional ID.
+	#runningToolIntents = new Map<string, { label: string; order: number }>();
+	#nextToolIntentOrder = 0;
+	#workingIntentCallId: string | undefined;
+	#workingIntent: string | undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
 	/**
@@ -617,45 +621,40 @@ export class EventController {
 	}
 
 	/**
-	 * Freeze foreground tool cards once no live agent turn can complete them.
-	 * With `keepInFlight`, a call whose execution started and has not ended keeps
-	 * its card, started flag and reply blocks: the turn boundary does not finish it.
+	 * Freeze foreground tool cards once no live agent turn can complete them. `keepExecuting` spares calls
+	 * whose execution started and has not ended: their `tool_execution_end` can still arrive (#11136).
 	 */
-	#sealAbandonedForegroundTools({ keepInFlight = false }: { keepInFlight?: boolean } = {}): void {
-		const retained = new Set<PendingTool>();
-		for (const toolCallId of this.#backgroundCallIds) {
+	#sealAbandonedForegroundTools(keepExecuting = false): void {
+		const keptIds = new Set(this.#backgroundCallIds);
+		if (keepExecuting) for (const toolCallId of this.#executionStartedCallIds) keptIds.add(toolCallId);
+		const kept = new Set<PendingTool>();
+		for (const toolCallId of keptIds) {
 			const tool = this.ctx.pendingTools.get(toolCallId);
-			if (tool) retained.add(tool);
-		}
-		if (keepInFlight) {
-			for (const toolCallId of this.#executionStartedCallIds) {
-				const tool = this.ctx.pendingTools.get(toolCallId);
-				if (tool) retained.add(tool);
-			}
+			if (tool) kept.add(tool);
 		}
 		for (const tool of this.#toolTimelineComponents.values()) {
-			if ((tool.call || tool.group) && !retained.has(tool)) tool.seal();
+			if ((tool.call || tool.group) && !kept.has(tool)) tool.seal();
 		}
 		for (const [toolCallId, tool] of this.ctx.pendingTools) {
-			if (this.#backgroundCallIds.has(toolCallId)) continue;
-			if (keepInFlight && this.#executionStartedCallIds.has(toolCallId)) continue;
-			tool.seal();
+			if (keptIds.has(toolCallId)) continue;
+			// A read group shared with a kept call stays live; only this call leaves it.
+			if (!kept.has(tool)) tool.seal();
 			this.ctx.pendingTools.delete(toolCallId);
 			this.#resolvePreview(toolCallId);
 		}
 		this.#backgroundCallIds = new Set(
 			Array.from(this.#backgroundCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
 		);
-		if (keepInFlight) {
+		if (keepExecuting) {
 			this.#executionStartedCallIds = new Set(
 				Array.from(this.#executionStartedCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
 			);
 			for (const toolCallId of this.#toolReplyBlocks.keys()) {
 				if (!this.#executionStartedCallIds.has(toolCallId)) this.#toolReplyBlocks.delete(toolCallId);
 			}
-			// A retained read group keeps its closed marker: its in-flight read settles it.
+			// A read group shared with a kept call stays live: its in-flight read settles it.
 			for (const group of this.#closedReadGroups) {
-				if (!retained.has(group)) this.#closedReadGroups.delete(group);
+				if (!kept.has(group)) this.#closedReadGroups.delete(group);
 			}
 		} else {
 			this.#closedReadGroups.clear();
@@ -696,6 +695,7 @@ export class EventController {
 				this.#toolArgsReveal.finish(id);
 				this.ctx.pendingTools.delete(id);
 				this.#resolvePreview(id);
+				this.#forgetToolIntent(id);
 			}
 			card.seal();
 		}
@@ -858,6 +858,7 @@ export class EventController {
 			this.#settleClosedReadGroup(tool);
 		}
 		this.#toolTimelineComponents.delete(toolCallId);
+		this.#forgetToolIntent(toolCallId);
 		this.#clearReadToolCall(toolCallId);
 	}
 
@@ -897,6 +898,12 @@ export class EventController {
 		if (this.#executionStartedCallIds.delete(oldId)) {
 			this.#executionStartedCallIds.add(newId);
 		}
+		const intent = this.#runningToolIntents.get(oldId);
+		if (intent !== undefined) {
+			this.#runningToolIntents.delete(oldId);
+			this.#runningToolIntents.set(newId, intent);
+		}
+		if (this.#workingIntentCallId === oldId) this.#workingIntentCallId = newId;
 		const readArgs = this.#readToolCallArgs.get(oldId);
 		if (readArgs !== undefined) {
 			this.#readToolCallArgs.delete(oldId);
@@ -1073,11 +1080,41 @@ export class EventController {
 		return card;
 	}
 
-	#updateWorkingMessageFromIntent(trimmed: string | undefined): void {
-		if (this.ctx.session.isAborting) return;
-		if (!trimmed || trimmed === this.#lastIntent) return;
-		this.#lastIntent = trimmed;
-		this.ctx.setWorkingMessage(trimmed);
+	#setWorkingToolIntent(toolCallId: string | undefined, intent: string | undefined): void {
+		this.#workingIntentCallId = toolCallId;
+		if (intent === this.#workingIntent) return;
+		this.#workingIntent = intent;
+		if (!this.ctx.session.isAborting && !this.#showingAsyncWait) this.ctx.setWorkingMessage(intent);
+	}
+
+	#forgetToolIntent(toolCallId: string): void {
+		this.#runningToolIntents.delete(toolCallId);
+		if (this.#workingIntentCallId !== toolCallId) return;
+		let nextId: string | undefined;
+		let nextIntent: string | undefined;
+		let newestOrder = -1;
+		for (const [id, intent] of this.#runningToolIntents) {
+			if (intent.order <= newestOrder) continue;
+			newestOrder = intent.order;
+			nextId = id;
+			nextIntent = intent.label;
+		}
+		this.#setWorkingToolIntent(nextId, nextIntent);
+	}
+
+	#resetToolIntents(): void {
+		this.#runningToolIntents.clear();
+		this.#nextToolIntentOrder = 0;
+		this.#workingIntentCallId = undefined;
+		this.#workingIntent = undefined;
+	}
+
+	#hasToolCompletion(toolCallId: string): boolean {
+		return (
+			this.#orphanedToolCompletions.has(toolCallId) ||
+			this.#backgroundCallIds.has(toolCallId) ||
+			(this.#toolTimelineComponents.has(toolCallId) && !this.ctx.pendingTools.has(toolCallId))
+		);
 	}
 
 	subscribeToAgent(): void {
@@ -1258,7 +1295,7 @@ export class EventController {
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
-		this.#lastIntent = undefined;
+		this.#resetToolIntents();
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
 		this.#pendingStreamPreviews.clear();
@@ -1403,26 +1440,27 @@ export class EventController {
 		this.#clearApprovalPreviewGates();
 		// A session that started on a plan model has had no switch to announce it.
 		this.ctx.showActiveModelNotice();
-		// A new turn cannot inherit an abandoned foreground tool card. A dropped
-		// agent_end (for example after a renderer exception) otherwise leaves a
-		// live-only tool card without a persisted result; ordered transcript
-		// retirement then remains pinned behind that invisible stale card. A call
-		// still executing is not abandoned: its tool_execution_end has not come.
-		this.#sealAbandonedForegroundTools({ keepInFlight: true });
+		// A new turn cannot inherit a foreground tool card that never started
+		// executing. A dropped agent_end (for example after a renderer exception)
+		// otherwise leaves a live-only tool card without a persisted result;
+		// ordered transcript retirement then remains pinned behind that invisible
+		// stale card. A call still executing keeps its card until its end arrives
+		// or the next agent_end seals it.
+		this.#sealAbandonedForegroundTools(true);
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
 		this.#pendingStreamPreviews.clear();
 		this.#retractedToolCallIds.clear();
+		for (const toolCallId of this.#executionStartedCallIds) {
+			if (!this.ctx.pendingTools.has(toolCallId)) this.#executionStartedCallIds.delete(toolCallId);
+		}
 		this.#syntheticFailureCards.clear();
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
-		this.#lastIntent = undefined;
-		// Something outside woke the run: the row stops naming the wait and
-		// follows this loop's intents again.
-		if (this.#showingAsyncWait) {
-			this.#showingAsyncWait = false;
-			this.ctx.setWorkingMessage();
-		}
+		// A new loop must not inherit a tool intent or an outside-work label.
+		if (this.#workingIntentCallId !== undefined || this.#showingAsyncWait) this.ctx.setWorkingMessage();
+		this.#showingAsyncWait = false;
+		this.#resetToolIntents();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#resetReadGroup();
@@ -1766,8 +1804,8 @@ export class EventController {
 	 * while the provider is still thinking.
 	 */
 	#handleTurnStart(): void {
-		if (this.#lastIntent === undefined || this.#showingAsyncWait) return;
-		this.#lastIntent = undefined;
+		if (this.#workingIntent === undefined || this.#showingAsyncWait) return;
+		this.#resetToolIntents();
 		this.ctx.setWorkingMessage();
 	}
 
@@ -1978,7 +2016,7 @@ export class EventController {
 			const blocks = this.ctx.streamingMessage.content;
 			for (let index = blocks.length - 1; index >= 0; index--) {
 				const block = blocks[index];
-				if (block?.type !== "toolCall") continue;
+				if (block?.type !== "toolCall" || this.#hasToolCompletion(block.id)) continue;
 				const args = block.arguments;
 				if (!args || typeof args !== "object") continue;
 				let intent: string | undefined;
@@ -1994,7 +2032,7 @@ export class EventController {
 					}
 				}
 				if (!intent) continue;
-				this.#updateWorkingMessageFromIntent(intent);
+				this.#setWorkingToolIntent(block.id, intent);
 				break;
 			}
 		}
@@ -2219,9 +2257,17 @@ export class EventController {
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		if (this.#retractedToolCallIds.has(event.toolCallId)) return;
 		this.#ensureWorkingLoaderWhileStreaming();
-		this.#updateWorkingMessageFromIntent(
-			workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined)),
-		);
+		if (!this.ctx.session.isAborting && !this.#hasToolCompletion(event.toolCallId)) {
+			const intent =
+				workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined)) ??
+				(this.#workingIntentCallId === event.toolCallId ? this.#workingIntent : undefined);
+			if (intent !== undefined) {
+				const running = this.#runningToolIntents.get(event.toolCallId);
+				if (running) running.label = intent;
+				else this.#runningToolIntents.set(event.toolCallId, { label: intent, order: this.#nextToolIntentOrder++ });
+				this.#setWorkingToolIntent(event.toolCallId, intent);
+			}
+		}
 		const tool = this.ctx.viewSession.getToolByName(event.toolName);
 		const renderToolName = toolRenderName(event.toolName, tool);
 		this.#resolveDisplaceablePoll(renderToolName);
@@ -2348,6 +2394,7 @@ export class EventController {
 	): void {
 		if (event.toolName === "read") this.#inlineReadToolImages(event.toolCallId, event.result);
 		this.#applyToolCompletion(component, event);
+		this.#forgetToolIntent(event.toolCallId);
 		if (event.toolName === "read") this.#clearReadToolCall(event.toolCallId);
 		// Mirrors the displacement bookkeeping in `#handleToolExecutionEnd`:
 		// a successful snapshot supersedes the previous live panel.
@@ -2428,6 +2475,7 @@ export class EventController {
 		// which only fire `tool_execution_end`, never `_update` — do not leave
 		// the UI looking idle while the session keeps streaming (#3857).
 		this.#ensureWorkingLoaderWhileStreaming();
+		this.#forgetToolIntent(event.toolCallId);
 		if (event.toolName === "read") {
 			if (this.#inlineReadToolImages(event.toolCallId, event.result)) {
 				const component = this.ctx.pendingTools.get(event.toolCallId);
@@ -2678,6 +2726,7 @@ export class EventController {
 		this.#pendingStreamPreviews.clear();
 		this.#retractedToolCallIds.clear();
 		this.#executionStartedCallIds.clear();
+		this.#resetToolIntents();
 		this.#syntheticFailureCards.clear();
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
@@ -2970,19 +3019,12 @@ export class EventController {
 			return;
 		}
 		const rules = signal<readonly NotificationRule[]>(mergeRules([], event.rules));
-		const block = this.ctx.present(() =>
-			ttsrBlock(
-				rules,
-				() => this.ctx.toolOutputExpanded,
-				() => this.ctx.toolActivity !== "hidden",
-			),
-		);
+		const block = this.ctx.presentEvent(() => ({ type: "ttsr_triggered", rules: rules() }));
 		this.#lastTtsrNotification = { block, rules };
 	}
 
 	async #handleTodoReminder(event: Extract<AgentSessionEvent, { type: "todo_reminder" }>): Promise<void> {
-		const { todos, attempt, maxAttempts } = event;
-		this.ctx.present(() => todoReminderBlock(todos, attempt, maxAttempts, () => this.ctx.toolActivity !== "hidden"));
+		this.ctx.presentEvent(() => event);
 	}
 	async #handleTodoAutoClear(_event: Extract<AgentSessionEvent, { type: "todo_auto_clear" }>): Promise<void> {
 		await this.ctx.reloadTodos();

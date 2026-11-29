@@ -75,97 +75,97 @@ function storageFor(store: SqliteAuthCredentialStore, fetchImpl: typeof fetch): 
 	});
 }
 
-/** The billing mode carried by the request key the auth layer resolves right now. */
-async function requestBilling(storage: AuthStorage): Promise<boolean | undefined> {
-	return parseGitHubCopilotApiKey((await storage.keys.get("github-copilot", "billing-session")) ?? "")
-		.tokenBasedBilling;
-}
-
-async function requestKeyAfterQuotaFetch(tokenBasedBilling: boolean | undefined): Promise<boolean | undefined> {
-	const store = await storeWithLogin(`ghu_quota_${tokenBasedBilling}`);
-	const storage = storageFor(store, githubFetch(tokenBasedBilling).fetchImpl);
+/** Runs `fn` against a reloaded storage over `store`, closing both afterwards. */
+async function withStorage<T>(
+	store: SqliteAuthCredentialStore,
+	fetchImpl: typeof fetch,
+	fn: (storage: AuthStorage) => Promise<T>,
+): Promise<T> {
+	const storage = storageFor(store, fetchImpl);
 	try {
 		await storage.credentials.reload();
-		await storage.usage.reports();
-		return await requestBilling(storage);
+		return await fn(storage);
 	} finally {
 		storage.close();
 		store.close();
 	}
 }
 
+/** The billing mode carried by the request key the auth layer resolves right now. */
+async function requestBilling(storage: AuthStorage): Promise<boolean | undefined> {
+	return parseGitHubCopilotApiKey((await storage.keys.get("github-copilot", "billing-session")) ?? "")
+		.tokenBasedBilling;
+}
+
+async function withTempDb(fn: (dbPath: string) => Promise<void>): Promise<void> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-copilot-billing-"));
+	try {
+		await fn(path.join(dir, "auth.db"));
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+}
+
+const reopen = (dbPath: string) => new SqliteAuthCredentialStore(new Database(dbPath));
+
 describe("GitHub Copilot billing mode on the stored login", () => {
 	it("records the account's billing mode from a quota fetch so request keys carry it", async () => {
-		expect(await requestKeyAfterQuotaFetch(true)).toBe(true);
-		expect(await requestKeyAfterQuotaFetch(false)).toBe(false);
+		const afterQuotaFetch = async (tokenBasedBilling: boolean | undefined) =>
+			withStorage(
+				await storeWithLogin(`ghu_quota_${tokenBasedBilling}`),
+				githubFetch(tokenBasedBilling).fetchImpl,
+				async storage => {
+					await storage.usage.reports();
+					return requestBilling(storage);
+				},
+			);
+		expect(await afterQuotaFetch(true)).toBe(true);
+		expect(await afterQuotaFetch(false)).toBe(false);
 		// GitHub omitted the flag: the mode stays unknown, so requests keep the premium estimate.
-		expect(await requestKeyAfterQuotaFetch(undefined)).toBeUndefined();
+		expect(await afterQuotaFetch(undefined)).toBeUndefined();
 	});
 
 	it("keeps a learned mode across a credential store reload", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-copilot-billing-"));
-		const dbPath = path.join(dir, "auth.db");
-		const store = await storeWithLogin("ghu_reload", undefined, dbPath);
-		const first = storageFor(store, githubFetch(true).fetchImpl);
-		try {
-			await first.credentials.reload();
-			await first.usage.reports();
-		} finally {
-			first.close();
-		}
-		const { fetchImpl, calls } = githubFetch(true);
-		const reopened = storageFor(new SqliteAuthCredentialStore(new Database(dbPath)), fetchImpl);
-		try {
-			await reopened.credentials.reload();
-			expect(await requestBilling(reopened)).toBe(true);
-			// Already known: resolving a request key starts no probe.
-			expect(calls.internal).toBe(0);
-		} finally {
-			reopened.close();
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		await withTempDb(async dbPath => {
+			await withStorage(
+				await storeWithLogin("ghu_reload", undefined, dbPath),
+				githubFetch(true).fetchImpl,
+				storage => storage.usage.reports(),
+			);
+			const { fetchImpl, calls } = githubFetch(true);
+			await withStorage(reopen(dbPath), fetchImpl, async storage => {
+				expect(await requestBilling(storage)).toBe(true);
+				// Already known: resolving a request key starts no probe.
+				expect(calls.internal).toBe(0);
+			});
+		});
 	});
 
 	it("probes an older login's unknown mode once in the background and persists it", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-copilot-billing-"));
-		const dbPath = path.join(dir, "auth.db");
-		const store = await storeWithLogin("ghu_lazy_probe", undefined, dbPath);
-		const { fetchImpl, calls } = githubFetch(true);
-		const storage = storageFor(store, fetchImpl);
-		try {
-			await storage.credentials.reload();
-			// The request that starts the probe is not held for it.
-			expect(await requestBilling(storage)).toBeUndefined();
-			await store.rewritten.promise;
-			expect(await requestBilling(storage)).toBe(true);
-			expect(calls.internal).toBe(1);
-		} finally {
-			storage.close();
-		}
-		const reopened = storageFor(new SqliteAuthCredentialStore(new Database(dbPath)), githubFetch(true).fetchImpl);
-		try {
-			await reopened.credentials.reload();
-			expect(await requestBilling(reopened)).toBe(true);
-		} finally {
-			reopened.close();
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		await withTempDb(async dbPath => {
+			const store = await storeWithLogin("ghu_lazy_probe", undefined, dbPath);
+			const { fetchImpl, calls } = githubFetch(true);
+			await withStorage(store, fetchImpl, async storage => {
+				// The request that starts the probe is not held for it.
+				expect(await requestBilling(storage)).toBeUndefined();
+				await store.rewritten.promise;
+				expect(await requestBilling(storage)).toBe(true);
+				expect(calls.internal).toBe(1);
+			});
+			await withStorage(reopen(dbPath), githubFetch(true).fetchImpl, async storage => {
+				expect(await requestBilling(storage)).toBe(true);
+			});
+		});
 	});
 
 	it("serves requests through a failed probe and does not retry it", async () => {
-		const store = await storeWithLogin("ghu_probe_fails");
 		const { fetchImpl, calls } = githubFetch(true, 500);
-		const storage = storageFor(store, fetchImpl);
-		try {
-			await storage.credentials.reload();
+		await withStorage(await storeWithLogin("ghu_probe_fails"), fetchImpl, async storage => {
 			expect(await storage.keys.get("github-copilot", "billing-session")).toBeDefined();
 			expect(calls.internal).toBe(1);
 			expect(await requestBilling(storage)).toBeUndefined();
 			expect(calls.internal).toBe(1);
-		} finally {
-			storage.close();
-			store.close();
-		}
+		});
 	});
 
 	it("probes a GitHub Enterprise login on its own API host, never on public github.com", async () => {
@@ -178,30 +178,18 @@ describe("GitHub Copilot billing mode on the stored login", () => {
 			enterpriseUrl: "ghe.example.com",
 		});
 		const { fetchImpl, calls } = githubFetch(true);
-		const storage = storageFor(store, fetchImpl);
-		try {
-			await storage.credentials.reload();
-			await storage.keys.get("github-copilot", "billing-session");
-			expect(calls.urls).toEqual(["https://api.ghe.example.com/copilot_internal/user"]);
-		} finally {
-			storage.close();
-			store.close();
-		}
+		await withStorage(store, fetchImpl, storage => storage.keys.get("github-copilot", "billing-session"));
+		expect(calls.urls).toEqual(["https://api.ghe.example.com/copilot_internal/user"]);
 	});
 
 	it("probes a runtime or environment token, which has no stored row, once", async () => {
-		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 		const { fetchImpl, calls } = githubFetch(true);
-		const storage = storageFor(store, fetchImpl);
-		try {
+		await withStorage(reopen(":memory:"), fetchImpl, async storage => {
 			storage.keys.setRuntime("github-copilot", "ghu_runtime_token");
 			expect(await storage.keys.get("github-copilot")).toBe("ghu_runtime_token");
 			await storage.keys.get("github-copilot");
 			expect(calls.internal).toBe(1);
-		} finally {
-			storage.close();
-			store.close();
-		}
+		});
 	});
 
 	it("remembers a bare token's mode from the account probe for this process", async () => {
@@ -212,17 +200,13 @@ describe("GitHub Copilot billing mode on the stored login", () => {
 	});
 
 	it("keeps the model-discovery cache namespace when the mode is learned", async () => {
-		const namespace = async (tokenBasedBilling: boolean | undefined) => {
-			const store = await storeWithLogin("ghu_discovery", tokenBasedBilling);
-			const storage = storageFor(store, githubFetch(undefined).fetchImpl);
-			try {
-				await storage.credentials.reload();
-				return resolveModelCacheProviderId("github-copilot", { apiKey: await storage.keys.peek("github-copilot") });
-			} finally {
-				storage.close();
-				store.close();
-			}
-		};
+		const namespace = async (tokenBasedBilling: boolean | undefined) =>
+			withStorage(
+				await storeWithLogin("ghu_discovery", tokenBasedBilling),
+				githubFetch(undefined).fetchImpl,
+				async storage =>
+					resolveModelCacheProviderId("github-copilot", { apiKey: await storage.keys.peek("github-copilot") }),
+			);
 		expect(await namespace(true)).toBe(await namespace(undefined));
 	});
 });
