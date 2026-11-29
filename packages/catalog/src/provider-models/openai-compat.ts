@@ -1,4 +1,4 @@
-import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
+import { USER_AGENT, getInstallId, untilAborted } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
@@ -68,6 +68,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
+import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -6105,39 +6106,39 @@ function getLiteLLMEffortLevels(entry: LiteLLMRichModelEntry): LiteLLMEffortLeve
 }
 
 /**
- * Make a deployment's declared effort levels the model's whole effort surface.
+ * Make a deployment's declared effort levels the model's whole effort surface,
+ * through the same advertised-ladder contract as `/v1/models` discovery.
  *
  * The declaration outranks the bundled reference (whose ladder and wire map
  * describe another host) and `supported_openai_params` (LiteLLM forwards
  * `reasoning_effort` to any deployment declaring levels). `none` is LiteLLM's
  * thinking-off value, never rounded, so it backs thinking-off rather than a
- * tier and makes reasoning optional. Nothing here sets a default effort:
- * LiteLLM publishes none, so the lineage default or the user's global applies.
+ * tier and makes reasoning optional. Messages routes keep their Anthropic
+ * thinking mode and take only the tiers.
  */
 function applyLiteLLMEffortLevels<TApi extends Api>(
 	model: ModelSpec<TApi>,
 	levels: LiteLLMEffortLevels,
 ): ModelSpec<TApi> {
-	const {
-		reasoningEffortMap: _referenceMap,
-		omitReasoningEffort: _referenceOmit,
-		...compat
-	} = (model.compat ?? {}) as OpenAICompat;
-	const hasTiers = levels.efforts.length > 0;
+	const isAnthropic = model.api === "anthropic-messages";
+	if (levels.efforts.length > 0) {
+		const advertised: AdvertisedReasoning = {
+			kind: "ladder",
+			efforts: [...levels.efforts],
+			acceptsNone: levels.acceptsNone,
+			...(levels.acceptsNone && { requiresEffort: false }),
+		};
+		return withAdvertisedEfforts(model, advertised, isAnthropic) as ModelSpec<TApi>;
+	}
+	// No OMP tier was declared (or the group's deployments share none): keep no
+	// dial rather than regrowing one from the reference, identity, or KDL.
+	if (isAnthropic) {
+		return { ...model, thinking: undefined };
+	}
 	return {
 		...model,
-		reasoning: hasTiers || model.reasoning,
-		thinking: hasTiers
-			? { mode: "effort", efforts: levels.efforts, ...(levels.acceptsNone && { requiresEffort: false }) }
-			: undefined,
-		compat: {
-			...compat,
-			supportsReasoningEffort: true,
-			// A reasoning model whose vocabulary has no OMP tier keeps no dial
-			// rather than regrowing one from identity or KDL.
-			trustExplicitThinkingOnly: true,
-			...(levels.acceptsNone && { reasoningDisableMode: "none-effort" }),
-		} as ModelSpec<TApi>["compat"],
+		thinking: undefined,
+		compat: { ...stripBorrowedEffortCompat(model), trustExplicitThinkingOnly: true } as ModelSpec<TApi>["compat"],
 	};
 }
 /** Per-million USD cost from a positive `*_per_token` LiteLLM field. */
@@ -6376,7 +6377,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		...(supportsVision === true ? { stripImageInput: false } : {}),
 	};
 	const api = options.resolveApi?.(entry, id) ?? options.api;
-	const model: ModelSpec<TApi> = {
+	return {
 		id,
 		name: toLiteLLMDisplayName(modelName, reference?.name, id),
 		api,
@@ -6397,8 +6398,6 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		...(supportsTools !== undefined ? { supportsTools } : {}),
 		compat: compat as ModelSpec<TApi>["compat"],
 	};
-	const effortLevels = getLiteLLMEffortLevels(entry);
-	return effortLevels ? applyLiteLLMEffortLevels(model, effortLevels) : model;
 }
 
 /**
@@ -6470,14 +6469,11 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 	if (next.hasToolMetadata) {
 		model.supportsTools = next.model.supportsTools;
 	}
-	// The axis-wise merge above can reintroduce reference effort fields or a
-	// params-list `supportsReasoningEffort: false`; the declaration owns them.
-	const effortLevels = next.effortLevels ?? existing.effortLevels;
 	return {
 		...next,
 		apiRoute,
-		model: effortLevels ? applyLiteLLMEffortLevels(model, effortLevels) : model,
-		effortLevels,
+		model,
+		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 		reportedCost: { ...existing.reportedCost, ...next.reportedCost },
 		hasContextWindow: existing.hasContextWindow || next.hasContextWindow,
@@ -6516,11 +6512,9 @@ function mergeLiteLLMEffortLevels<TApi extends Api>(
 	existing: LiteLLMRichEndpointModel<TApi>,
 	next: LiteLLMRichEndpointModel<TApi>,
 ): LiteLLMRichEndpointModel<TApi> {
-	const effortLevels = next.effortLevels ?? existing.effortLevels;
 	return {
 		...existing,
-		model: effortLevels ? applyLiteLLMEffortLevels(existing.model, effortLevels) : existing.model,
-		effortLevels,
+		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 	};
 }
@@ -6659,6 +6653,15 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 				reportedCost: getLiteLLMReportedCost(entry),
 			};
 			const existing = deduped.get(model.id);
+			if (existing?.effortLevels && next.effortLevels) {
+				// LiteLLM routes each call to any deployment of the group, so only
+				// levels every declaring deployment accepts are safe to offer.
+				const declared = existing.effortLevels;
+				next.effortLevels = {
+					efforts: next.effortLevels.efforts.filter(effort => declared.efforts.includes(effort)),
+					acceptsNone: next.effortLevels.acceptsNone && declared.acceptsNone,
+				};
+			}
 			deduped.set(model.id, existing ? mergeLiteLLMRichEndpointModels(existing, next) : next);
 		}
 	}
@@ -6688,7 +6691,19 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 		const excludedModelIds = new Set<string>();
 		let metadataFailure: LiteLLMRichEndpointFailure | undefined;
 		for (const endpoint of LITELLM_RICH_ENDPOINTS) {
-			const result = await fetchLiteLLMRichEndpoint(endpoint, options, managementBaseUrl, runtimeBaseUrl, signal);
+			let result: LiteLLMRichEndpointResult<TApi> | null;
+			try {
+				// A hard deadline: a transport that ignores abort must not hold
+				// discovery, or the metadata already gathered, past it.
+				result = await untilAborted(
+					signal,
+					fetchLiteLLMRichEndpoint(endpoint, options, managementBaseUrl, runtimeBaseUrl, signal),
+				);
+			} catch (error) {
+				if (!signal?.aborted) throw error;
+				metadataFailure ??= { endpoint, reason: "network-error", error };
+				break;
+			}
 			if (!result) {
 				continue;
 			}
@@ -6764,7 +6779,11 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 		}
 		return {
 			models: Array.from(deduped.values())
-				.map(entry => entry.model)
+				// Applied once, after every endpoint merged: the declaration owns the
+				// effort surface over the reference and the params-list verdict.
+				.map(entry =>
+					entry.effortLevels ? applyLiteLLMEffortLevels(entry.model, entry.effortLevels) : entry.model,
+				)
 				.sort((left, right) => left.id.localeCompare(right.id)),
 			excludedModelIds,
 		};
