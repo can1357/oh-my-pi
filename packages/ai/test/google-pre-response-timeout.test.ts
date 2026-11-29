@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 /**
  * Issue #16991: the native Google transport (`google-generative-ai`, shared with
@@ -12,20 +12,16 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
  * deadline instead. Fake timers advance the deadline from inside the fetch stub.
  */
 
-const model: Model<"google-generative-ai"> = buildModel({
+const model: Model<"google-generative-ai"> = modelFixture({
 	id: "gemini-3-flash",
 	name: "Gemini 3 Flash",
 	api: "google-generative-ai",
 	provider: "google",
 	baseUrl: "https://generativelanguage.example/v1beta",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 32_000,
 });
 
-const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+const context: Context = userContext("hi", 1);
 
 const okChunk = `data: ${JSON.stringify({
 	candidates: [{ content: { role: "model", parts: [{ text: "OK" }] }, finishReason: "STOP" }],

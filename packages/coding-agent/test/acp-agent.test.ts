@@ -4185,6 +4185,27 @@ describe("ACP agent", () => {
 			expect(result?.data).toMatchObject({ target: "canary", checks: ["lint", "smoke"] });
 		});
 
+		it("asks each booldeck card as an optional boolean and keeps only the cards answered", async () => {
+			const { connection, calls } = createElicitConnection(async () => ({
+				action: "accept",
+				content: { fix: true, ship: "yes" },
+			}));
+			const ctx = createAcpExtensionUiContext(connection, () => "session-form-deck", FORM_CAPABILITIES);
+
+			const result = await ctx.formDialog!(
+				`<form><booldeck><card name="fix"><p>Fix it?</p><p>12 queries per page.</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`,
+			);
+
+			const request = calls[0]!;
+			if (!isFormElicitation(request)) throw new Error("expected form-mode elicitation");
+			expect(request.requestedSchema.required).toBeUndefined();
+			expect(request.requestedSchema.properties).toEqual({
+				fix: { type: "boolean", title: "Fix it?", description: "12 queries per page." },
+				ship: { type: "boolean", title: "Ship it?" },
+			});
+			expect(result).toEqual({ data: { fix: true } });
+		});
+
 		it("returns undefined when a form elicitation is cancelled", async () => {
 			const { connection } = createElicitConnection(async () => ({ action: "cancel" }));
 			const ctx = createAcpExtensionUiContext(connection, () => "session-form-cancel", FORM_CAPABILITIES);

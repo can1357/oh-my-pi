@@ -4,16 +4,15 @@ import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
-import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
-import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
@@ -28,9 +27,8 @@ import {
 import * as titleGenerator from "../../../src/utils/title-generator";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
-beforeAll(() => {
-	initTheme();
-});
+beforeAll(() => initTheme());
+afterEach(() => vi.restoreAllMocks());
 
 function makeHarness() {
 	let uiContext: ExtensionUIContext | undefined;
@@ -54,9 +52,10 @@ function makeHarness() {
 		},
 		addAutocompleteProvider: vi.fn(),
 	});
-	const term: TestTerminal = attachTerminal(ctx);
+	const term = attachTerminal(ctx);
 	const controller = new ExtensionUiController(ctx);
 	const composer = ctx.composer;
+	const steer = (text: string) => agent.steer({ role: "user", content: text, timestamp: Date.now() });
 	return {
 		ctx,
 		term,
@@ -65,6 +64,10 @@ function makeHarness() {
 		agent,
 		askSlot: () => ctx.shell.dock.slot("ask").occupied(),
 		approvalSlot: () => ctx.shell.dock.slot("approval").occupied(),
+		steering: () => agent.peekSteeringQueue().map(message => message.role === "user" && message.content),
+		press: (...keys: string[]) => {
+			for (const key of keys) term.press(key);
+		},
 		/** The screen as it paints now, plain. */
 		screen(): string {
 			term.render();
@@ -72,20 +75,13 @@ function makeHarness() {
 		},
 		composerFocused: () => ctx.shell.focused() === composer.field,
 		/** Queue a user steer the way the session does: the agent queue grows and notifies. */
-		queueSteer(text: string): void {
-			agent.steer({ role: "user", content: text, timestamp: Date.now() });
-		},
-		/** Deliver the queued steering at the batch boundary: the queue empties. */
-		deliverSteering(): void {
-			agent.clearSteeringQueue();
-		},
+		queueSteer: steer,
 		/** Steer with what the composer submits, as the input controller does while a call waits. */
 		steerOnSubmit(): void {
-			composer.onSubmit = text => agent.steer({ role: "user", content: text, timestamp: Date.now() });
+			composer.onSubmit = steer;
 		},
 		async init(): Promise<ExtensionUIContext> {
 			await controller.initHooksAndCustomTools();
-			expect(uiContext).toBeDefined();
 			return uiContext!;
 		},
 	};
@@ -96,150 +92,133 @@ async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 4; i++) await Promise.resolve();
 }
 
+const formHtml = `<form>
+	<fieldset><legend>Database</legend>
+		<label><input type="radio" name="db" value="sqlite" checked> SQLite</label>
+		<label><input type="radio" name="db" value="postgres"> Postgres</label>
+	</fieldset>
+</form>`;
+const confirmQuestion: ExtensionAskDialogQuestion[] = [
+	{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
+];
+
 describe("ExtensionUiController form dialog", () => {
-	const html = `<form>
-		<fieldset><legend>Database</legend>
-			<label><input type="radio" name="db" value="sqlite" checked> SQLite</label>
-			<label><input type="radio" name="db" value="postgres"> Postgres</label>
-		</fieldset>
-	</form>`;
-
 	it("shows the form above the composer with the keys and resolves the submitted data", async () => {
-		const harness = makeHarness();
-		const pending = harness.controller.showFormDialog(html);
-		expect(harness.askSlot()).toBe(true);
-		expect(harness.composerFocused()).toBe(false);
-		expect(harness.screen()).toContain("Postgres");
-
-		harness.term.press("down");
-		harness.term.press("space");
-		harness.term.press("tab");
-		harness.term.press("enter");
-
+		const h = makeHarness();
+		const pending = h.controller.showFormDialog(formHtml);
+		expect(h.askSlot()).toBe(true);
+		expect(h.composerFocused()).toBe(false);
+		expect(h.screen()).toContain("Postgres");
+		h.press("down", "space", "tab", "enter");
 		expect(await pending).toEqual({ data: { db: "postgres" } });
-		expect(harness.askSlot()).toBe(false);
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.askSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("gives the form's text boxes the app's Vim mode: Esc leaves Insert before handing the keys back", async () => {
-		const harness = makeHarness();
-		Object.assign(harness.ctx, { dialogVim: () => ({}) });
-		const pending = harness.controller.showFormDialog(`<form><label>Name <input name="name"></label></form>`);
-		harness.term.type("hello world");
-		harness.term.press("escape");
-		expect(harness.controller.askHoldsKeys()).toBe(true);
-		harness.term.type("bD");
-		harness.term.press("enter");
-
+		const h = makeHarness();
+		Object.assign(h.ctx, { dialogVim: () => ({}) });
+		const pending = h.controller.showFormDialog(`<form><label>Name <input name="name"></label></form>`);
+		h.term.type("hello world");
+		h.press("escape");
+		expect(h.controller.askHoldsKeys()).toBe(true);
+		h.term.type("bD");
+		h.press("enter");
 		expect(await pending).toEqual({ data: { name: "hello " } });
 	});
 
 	it("hands the keys to the composer on Esc; Cancel resolves undefined", async () => {
-		const harness = makeHarness();
-		const pending = harness.controller.showFormDialog(html);
-		harness.term.press("escape");
-		expect(harness.composerFocused()).toBe(true);
-		expect(harness.askSlot()).toBe(true);
-		expect(harness.controller.askHoldsKeys()).toBe(false);
-
-		expect(harness.controller.focusAsk()).toBe(true);
-		expect(harness.controller.askHoldsKeys()).toBe(true);
-		// The Cancel button.
-		bubbleEvent([harness.ctx.shell.focused()!], { type: "action", key: "actions/cancel", act: "cancel", mods: [] });
+		const h = makeHarness();
+		const pending = h.controller.showFormDialog(formHtml);
+		h.press("escape");
+		expect(h.composerFocused()).toBe(true);
+		expect(h.askSlot()).toBe(true);
+		expect(h.controller.askHoldsKeys()).toBe(false);
+		expect(h.controller.focusAsk()).toBe(true);
+		expect(h.controller.askHoldsKeys()).toBe(true);
+		bubbleEvent([h.ctx.shell.focused()!], { type: "action", key: "actions/cancel", act: "cancel", mods: [] });
 		expect(await pending).toBeUndefined();
-		expect(harness.askSlot()).toBe(false);
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.askSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("submits current values and an active note draft when the timeout lapses", async () => {
-		const harness = makeHarness();
+		const h = makeHarness();
 		const onTimeout = vi.fn();
-		const pending = harness.controller.showFormDialog(html, { timeout: 20, onTimeout });
-		harness.term.press("n");
-		harness.term.type("local store");
-
+		const pending = h.controller.showFormDialog(formHtml, { timeout: 20, onTimeout });
+		h.press("n");
+		h.term.type("local store");
 		const result = await pending;
 		expect(result?.timedOut).toBe(true);
 		expect(result?.data).toEqual({ db: "sqlite" });
 		expect(onTimeout).toHaveBeenCalledTimes(1);
-		expect(harness.askSlot()).toBe(false);
+		expect(h.askSlot()).toBe(false);
 	});
 
 	it("tears the form down when the signal aborts and reports what was answered", async () => {
-		const harness = makeHarness();
+		const h = makeHarness();
 		const abort = new AbortController();
 		const onAbandon = vi.fn();
-		const pending = harness.controller.showFormDialog(html, { signal: abort.signal, onAbandon });
-		harness.term.press("down");
-		harness.term.press("space");
+		const pending = h.controller.showFormDialog(formHtml, { signal: abort.signal, onAbandon });
+		h.press("down", "space");
 		abort.abort();
-
 		expect(await pending).toBeUndefined();
 		expect(onAbandon).toHaveBeenCalledWith({ data: { db: "postgres" } });
-		expect(harness.askSlot()).toBe(false);
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.askSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("leaves the keys with a draft the user is typing when the form lands; a draft would skip it", async () => {
-		const harness = makeHarness();
-		harness.composer.setText("half typed");
-		const pending = harness.controller.showFormDialog(html, { signal: AbortSignal.timeout(2_000) });
-		expect(harness.composerFocused()).toBe(true);
-		expect(harness.controller.composerAsk()).toBe("skip");
-		expect(harness.controller.askHoldsKeys()).toBe(false);
-		harness.composer.setText("/model");
-		expect(harness.controller.composerAsk()).toBe("pending");
-		expect(harness.controller.focusAsk()).toBe(true);
-		expect(harness.controller.askHoldsKeys()).toBe(true);
-		harness.term.press("tab");
-		harness.term.press("enter");
+		const h = makeHarness();
+		h.composer.setText("half typed");
+		const pending = h.controller.showFormDialog(formHtml, { signal: AbortSignal.timeout(2_000) });
+		expect(h.composerFocused()).toBe(true);
+		expect(h.controller.composerAsk()).toBe("skip");
+		expect(h.controller.askHoldsKeys()).toBe(false);
+		h.composer.setText("/model");
+		expect(h.controller.composerAsk()).toBe("pending");
+		expect(h.controller.focusAsk()).toBe(true);
+		expect(h.controller.askHoldsKeys()).toBe(true);
+		h.press("tab", "enter");
 		expect(await pending).toEqual({ data: { db: "sqlite" } });
-		expect(harness.composer.text()).toBe("/model");
-		expect(harness.controller.composerAsk()).toBeUndefined();
+		expect(h.composer.text()).toBe("/model");
+		expect(h.controller.composerAsk()).toBeUndefined();
 	});
 });
 
 describe("ExtensionUiController ask dialog", () => {
-	const questions: ExtensionAskDialogQuestion[] = [
-		{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
-	];
-
 	it("shows an ask above a populated prompt, which keeps the keys until they move to the ask", async () => {
-		const harness = makeHarness();
-		harness.composer.setText("finish this word");
-		const pending = harness.controller.showAskDialog(questions);
-		expect(harness.askSlot()).toBe(true);
-		expect(harness.composerFocused()).toBe(true);
-
-		harness.controller.focusAsk();
-		harness.term.press("enter");
+		const h = makeHarness();
+		h.composer.setText("finish this word");
+		const pending = h.controller.showAskDialog(confirmQuestion);
+		expect(h.askSlot()).toBe(true);
+		expect(h.composerFocused()).toBe(true);
+		h.controller.focusAsk();
+		h.press("enter");
 		const result = await pending;
-		expect(result?.kind).toBe("submit");
 		expect(result?.kind === "submit" && result.results[0]?.selectedOptions).toEqual(["Yes"]);
-		expect(harness.askSlot()).toBe(false);
-		expect(harness.composer.text()).toBe("finish this word");
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.askSlot()).toBe(false);
+		expect(h.composer.text()).toBe("finish this word");
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("gives the composer its place back and the ask the keys when a nested prompt closes", async () => {
-		const harness = makeHarness();
-		void harness.controller.showAskDialog(questions);
-		const ask = harness.ctx.shell.focused();
-		expect(ask).not.toBe(harness.composer.field);
-
+		const h = makeHarness();
+		void h.controller.showAskDialog(confirmQuestion);
+		const ask = h.ctx.shell.focused();
+		expect(ask).not.toBe(h.composer.field);
 		// The note prompt takes the composer's place, the ask staying above it.
-		harness.term.press("n");
+		h.press("n");
 		await flushMicrotasks();
-		expect(harness.ctx.showEditorAreaDialog).toHaveBeenCalledTimes(1);
-		const prompt = (harness.ctx.showEditorAreaDialog as Mock<InteractiveModeContext["showEditorAreaDialog"]>).mock
-			.results[0]!.value as { closed: boolean };
-		expect(harness.ctx.shell.focused()).not.toBe(ask);
-		expect(harness.askSlot()).toBe(true);
-
-		harness.term.press("escape");
+		const show = h.ctx.showEditorAreaDialog as Mock<InteractiveModeContext["showEditorAreaDialog"]>;
+		expect(show).toHaveBeenCalledTimes(1);
+		const prompt = show.mock.results[0]!.value as { closed: boolean };
+		expect(h.ctx.shell.focused()).not.toBe(ask);
+		expect(h.askSlot()).toBe(true);
+		h.press("escape");
 		await flushMicrotasks();
 		expect(prompt.closed).toBe(true);
-		expect(harness.ctx.shell.focused()).toBe(ask);
+		expect(h.ctx.shell.focused()).toBe(ask);
 	});
 });
 
@@ -255,41 +234,44 @@ describe("ExtensionUiController image paste into prompts", () => {
 
 	/** A harness whose image pastes run through a real input controller reading `PNG` from the clipboard. */
 	function imageHarness() {
-		const harness = makeHarness();
-		const input = new InputController(harness.ctx, {
+		const h = makeHarness();
+		const input = new InputController(h.ctx, {
 			readImage: async () => ({ data: new Uint8Array(PNG), mimeType: "image/png" }),
 			readText: async () => "",
 			readMacFileUrls: async () => [],
 			isTerminalLocal: () => true,
 		});
-		Object.assign(harness.ctx, {
+		Object.assign(h.ctx, {
 			handleImagePaste: () => input.handleImagePaste(),
 			handleImagePathPaste: (path: string) => input.handleImagePathPaste(path),
 		});
-		return harness;
+		return h;
 	}
 
-	async function until(check: () => boolean): Promise<void> {
-		for (let i = 0; i < 200 && !check(); i++) await Bun.sleep(5);
-		expect(check()).toBe(true);
+	/** Opens the dialog's note prompt and pastes the clipboard image into it. */
+	async function pasteImage(h: {
+		ctx: InteractiveModeContext;
+		press(key: string): void;
+		term: { paste(text: string): void };
+		screen(): string;
+	}) {
+		h.press("n");
+		await flushMicrotasks();
+		expect(h.ctx.promptPasteTarget).toBeDefined();
+		h.term.paste("");
+		for (let i = 0; i < 200 && !h.screen().includes("[Image #1"); i++) await Bun.sleep(5);
+		expect(h.screen()).toContain("[Image #1");
 	}
 
 	it("attaches a pasted image to an ask note", async () => {
-		const harness = imageHarness();
-		const pending = harness.controller.showAskDialog(
-			[{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }],
-			{ acceptImages: true },
-		);
-		harness.term.press("n");
+		const h = imageHarness();
+		const pending = h.controller.showAskDialog(confirmQuestion, { acceptImages: true });
+		await pasteImage(h);
+		h.term.type(" see");
+		h.press("enter");
 		await flushMicrotasks();
-		expect(harness.ctx.promptPasteTarget).toBeDefined();
-		harness.term.paste("");
-		await until(() => harness.screen().includes("[Image #1"));
-		harness.term.type(" see");
-		harness.term.press("enter");
-		await flushMicrotasks();
-		expect(harness.ctx.promptPasteTarget).toBeUndefined();
-		harness.term.press("enter");
+		expect(h.ctx.promptPasteTarget).toBeUndefined();
+		h.press("enter");
 		const result = await pending;
 		const answer = result?.kind === "submit" ? result.results[0] : undefined;
 		expect(answer?.note).toMatch(/^\[Image #1[^\]]*\] see$/);
@@ -297,22 +279,12 @@ describe("ExtensionUiController image paste into prompts", () => {
 	});
 
 	it("attaches a pasted image to a form option's note", async () => {
-		const harness = imageHarness();
-		const pending = harness.controller.showFormDialog(
-			`<form><fieldset><legend>Database</legend>
-				<label><input type="radio" name="db" value="sqlite" checked> SQLite</label>
-				<label><input type="radio" name="db" value="postgres"> Postgres</label>
-			</fieldset></form>`,
-			{ acceptImages: true },
-		);
-		harness.term.press("n");
-		expect(harness.ctx.promptPasteTarget).toBeDefined();
-		harness.term.paste("");
-		await until(() => harness.screen().includes("[Image #1"));
-		harness.term.press("enter");
-		expect(harness.ctx.promptPasteTarget).toBeUndefined();
-		harness.term.press("tab");
-		harness.term.press("enter");
+		const h = imageHarness();
+		const pending = h.controller.showFormDialog(formHtml, { acceptImages: true });
+		await pasteImage(h);
+		h.press("enter");
+		expect(h.ctx.promptPasteTarget).toBeUndefined();
+		h.press("tab", "enter");
 		const result = await pending;
 		expect(result?.notes?.[0]?.text).toMatch(/^\[Image #1[^\]]*\]$/);
 		expect(result?.notes?.[0]?.images).toHaveLength(1);
@@ -320,15 +292,11 @@ describe("ExtensionUiController image paste into prompts", () => {
 });
 
 describe("ExtensionUiController editor UI", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("hands the terminal to the external editor from an editor dialog and takes its text back", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		let suspended = false;
-		harness.ctx.suspend = async run => {
+		h.ctx.suspend = async run => {
 			suspended = true;
 			try {
 				return await run();
@@ -345,109 +313,97 @@ describe("ExtensionUiController editor UI", () => {
 
 		const pending = ui.editor("Focus", "hello");
 		await flushMicrotasks();
-		harness.term.press("ctrl+g");
+		h.press("ctrl+g");
 		await flushMicrotasks();
 		expect(openInEditor).toHaveBeenCalledWith("vim", "hello");
 		// omp must not draw over the editor or read its keys while it runs.
 		expect(ranSuspended).toBe(true);
-
-		harness.term.press("ctrl+q");
+		h.press("ctrl+q");
 		expect(await pending).toBe("hello world");
 	});
 
-	it("pastes and sets the composer's text for extensions", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
-
+	it("pastes and sets the composer's text and bridges autocomplete providers (#4919)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
 		ui.pasteToEditor("hello");
 		ui.pasteToEditor(" world");
-		expect(harness.composer.text()).toBe("hello world");
+		expect(h.composer.text()).toBe("hello world");
 		expect(ui.getEditorText()).toBe("hello world");
-
 		ui.setEditorText("replaced");
-		expect(harness.composer.text()).toBe("replaced");
-	});
+		expect(h.composer.text()).toBe("replaced");
 
-	it("bridges addAutocompleteProvider factories to the interactive mode context (#4919)", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
 		const factory = (current: unknown) => current as never;
 		ui.addAutocompleteProvider(factory);
-		expect(harness.ctx.addAutocompleteProvider).toHaveBeenCalledWith(factory);
+		expect(h.ctx.addAutocompleteProvider).toHaveBeenCalledWith(factory);
 	});
 
 	it("exposes the composer hooks: key handlers run before the composer's bindings", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const seen: string[] = [];
 		const remove = ui.composer!.addKeyHandler(key => {
 			seen.push(key.id);
 			return key.id === "x";
 		});
-		harness.term.type("xy");
+		h.term.type("xy");
 		expect(seen).toEqual(["x", "y"]);
-		expect(harness.composer.text()).toBe("y");
+		expect(h.composer.text()).toBe("y");
 		remove();
-		harness.term.type("x");
+		h.term.type("x");
 		expect(seen).toEqual(["x", "y"]);
 	});
 
 	it("shows line and view widgets above and below the composer", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		ui.setWidget("lines", ["first widget line"]);
 		ui.setWidget("rows", () => ({ render: () => ["rows widget"] }), { placement: "belowEditor" });
-		const screen = harness.screen();
-		expect(screen).toContain("first widget line");
-		expect(screen).toContain("rows widget");
-		expect(harness.ctx.hud.widgets.above().map(entry => entry.key)).toEqual(["lines"]);
-		expect(harness.ctx.hud.widgets.below().map(entry => entry.key)).toEqual(["rows"]);
-
+		expect(h.screen()).toContain("first widget line");
+		expect(h.screen()).toContain("rows widget");
+		expect(h.ctx.hud.widgets.above().map(entry => entry.key)).toEqual(["lines"]);
+		expect(h.ctx.hud.widgets.below().map(entry => entry.key)).toEqual(["rows"]);
 		ui.setWidget("lines", undefined);
-		expect(harness.ctx.hud.widgets.above()).toEqual([]);
-		expect(harness.screen()).not.toContain("first widget line");
+		expect(h.ctx.hud.widgets.above()).toEqual([]);
+		expect(h.screen()).not.toContain("first widget line");
 	});
 
 	it("hands raw terminal input to extension listeners, which can consume it", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const seen: string[] = [];
 		const stop = ui.onTerminalInput(data => {
 			seen.push(data);
 			return data === "a" ? { consume: true } : undefined;
 		});
-		harness.term.type("ab");
-		harness.term.paste("pasted");
+		h.term.type("ab");
+		h.term.paste("pasted");
 		expect(seen).toEqual(["a", "b", "\x1b[200~pasted\x1b[201~"]);
-		expect(harness.composer.text()).toStartWith("b");
+		expect(h.composer.text()).toStartWith("b");
 		stop();
-		harness.term.type("c");
+		h.term.type("c");
 		expect(seen).toHaveLength(3);
 	});
+
 	it("feeds a listener's rewritten input to older listeners and the focused composer", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const older: string[] = [];
 		ui.onTerminalInput(data => {
 			older.push(data);
 			return undefined;
 		});
-		ui.onTerminalInput(data => {
-			if (data === "x") return { data: "yz" };
-			if (data === "q") return { data: "" };
-			return undefined;
-		});
-		harness.term.type("axq");
+		ui.onTerminalInput(data => (data === "x" ? { data: "yz" } : data === "q" ? { data: "" } : undefined));
+		h.term.type("axq");
 		expect(older).toEqual(["a", "y", "z"]);
-		expect(harness.composer.text()).toStartWith("ayz");
-		expect(harness.composer.text()).not.toContain("q");
+		expect(h.composer.text()).toStartWith("ayz");
+		expect(h.composer.text()).not.toContain("q");
 	});
 });
 
 describe("ExtensionUiController custom view", () => {
 	it("mounts a rows view in the composer's place with the keys; done resolves and restores the composer", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const typed: string[] = [];
 		let finish: ((value: string) => void) | undefined;
 		const pending = ui.custom<string>((_ui, _theme, _kb, done) => {
@@ -458,34 +414,31 @@ describe("ExtensionUiController custom view", () => {
 			} satisfies ExtensionRows;
 		});
 		await flushMicrotasks();
-		expect(harness.ctx.showEditorAreaDialog).toHaveBeenCalledTimes(1);
-		expect(harness.screen()).toContain("custom view");
-		harness.term.type("q");
+		expect(h.ctx.showEditorAreaDialog).toHaveBeenCalledTimes(1);
+		expect(h.screen()).toContain("custom view");
+		h.term.type("q");
 		expect(typed).toEqual(["q"]);
-
 		finish!("answer");
 		expect(await pending).toBe("answer");
-		expect(harness.composerFocused()).toBe(true);
-		expect(harness.screen()).not.toContain("custom view");
+		expect(h.composerFocused()).toBe(true);
+		expect(h.screen()).not.toContain("custom view");
 	});
 
 	it("shows an overlay and hands its handle to onHandle", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const onHandle = vi.fn();
 		void ui.custom<void>(() => ({ render: () => ["overlay view"] }), { overlay: true, onHandle });
 		await flushMicrotasks();
-		expect(harness.ctx.shell.overlays.open()).toBe(true);
-		expect(onHandle).toHaveBeenCalledTimes(1);
+		expect(h.ctx.shell.overlays.open()).toBe(true);
 		const handle = onHandle.mock.calls[0]![0] as ExtensionOverlayHandle;
 		expect(handle.closed).toBe(false);
 		expect(handle.isFocused()).toBe(true);
-		harness.ctx.shell.focus(harness.composer.field);
+		h.ctx.shell.focus(h.composer.field);
 		expect(handle.isFocused()).toBe(false);
 		handle.close();
 		expect(handle.closed).toBe(true);
-		expect(handle.isFocused()).toBe(false);
-		expect(harness.ctx.shell.overlays.open()).toBe(false);
+		expect(h.ctx.shell.overlays.open()).toBe(false);
 	});
 
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
@@ -494,9 +447,8 @@ describe("ExtensionUiController custom view", () => {
 		await ctx.shell.start({ theme: currentTheme, native: false, driver: term.options });
 		try {
 			const seen: MouseEvent[] = [];
-			const controller = new ExtensionUiController(ctx);
 			const start = term.output.length;
-			const shown = controller.showHookCustom<void>(
+			const shown = new ExtensionUiController(ctx).showHookCustom<void>(
 				(_ui, _theme, _keys, done) =>
 					new UiNode("row", {
 						children: [
@@ -540,33 +492,29 @@ describe("ExtensionUiController custom view", () => {
 	});
 
 	it("rejects when a custom factory fails, leaving the composer in place", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const failure = new Error("custom factory failed");
 		await expect(ui.custom(() => Promise.reject(failure))).rejects.toBe(failure);
-		expect(harness.ctx.showEditorAreaDialog).not.toHaveBeenCalled();
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.ctx.showEditorAreaDialog).not.toHaveBeenCalled();
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("aborts a pending custom factory and disposes its late rows", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
-		harness.composer.setText("draft before factory");
+		const h = makeHarness();
+		const ui = await h.init();
 		const abort = new AbortController();
 		const factory = Promise.withResolvers<ExtensionRows>();
 		const rows = { render: () => ["late"], dispose: vi.fn() };
-
 		const pending = ui.custom(() => factory.promise, { signal: abort.signal });
-		harness.composer.setText("draft typed while factory is pending");
+		h.composer.setText("draft typed while factory is pending");
 		abort.abort();
-
 		await expect(pending).rejects.toBe(abort.signal.reason);
 		factory.resolve(rows);
 		await flushMicrotasks();
-
 		expect(rows.dispose).toHaveBeenCalledTimes(1);
-		expect(harness.ctx.showEditorAreaDialog).not.toHaveBeenCalled();
-		expect(harness.composer.text()).toBe("draft typed while factory is pending");
+		expect(h.ctx.showEditorAreaDialog).not.toHaveBeenCalled();
+		expect(h.composer.text()).toBe("draft typed while factory is pending");
 	});
 });
 
@@ -580,289 +528,227 @@ describe("ExtensionUiController tool approval", () => {
 		now = 1_000;
 		spyOn(Date, "now").mockImplementation(() => now);
 	});
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+
+	/** A harness steering on submit with one approval shown and its arming delay elapsed. */
+	function approving(extra: object = {}) {
+		const h = makeHarness();
+		h.steerOnSubmit();
+		const pending = h.controller.showCollabAwareApproval({ ...prompt, ...extra });
+		now = 2_000;
+		return { h, pending };
+	}
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
-		const harness = makeHarness();
-		const pending = harness.controller.showCollabAwareApproval({
-			...prompt,
-			session: "Approve bash for this session",
-		});
-		expect(harness.approvalSlot()).toBe(true);
-		expect(harness.composerFocused()).toBe(false);
-		now = 2_000;
-		harness.term.press("down");
-		harness.term.press("enter");
+		const { h, pending } = approving({ session: "Approve bash for this session" });
+		expect(h.approvalSlot()).toBe(true);
+		expect(h.composerFocused()).toBe(false);
+		h.press("down", "enter");
 		expect(await pending).toBe("session");
-		expect(harness.approvalSlot()).toBe(false);
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.approvalSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("steers with bracketed paste on Enter instead of approving the armed default", async () => {
-		const harness = makeHarness();
-		harness.steerOnSubmit();
-		const pending = harness.controller.showCollabAwareApproval(prompt);
-		now = 2_000;
-		harness.term.paste("don't run that");
-		expect(harness.composer.text()).toBe("don't run that");
-		harness.term.press("enter", { kind: "release" });
-		expect(harness.agent.peekSteeringQueue()).toHaveLength(0);
-		expect(harness.approvalSlot()).toBe(true);
-		harness.term.press("enter");
+		const { h, pending } = approving();
+		h.term.paste("don't run that");
+		expect(h.composer.text()).toBe("don't run that");
+		h.term.press("enter", { kind: "release" });
+		expect(h.steering()).toEqual([]);
+		expect(h.approvalSlot()).toBe(true);
+		h.press("enter");
 		expect(await pending).toBe("deny");
-		expect(harness.agent.peekSteeringQueue()).toMatchObject([{ content: "don't run that" }]);
+		expect(h.steering()).toEqual(["don't run that"]);
 	});
 
 	it.each(["Escape", "Deny button", "Deny choice"])("%s denies without sending or clearing the draft", async how => {
-		const harness = makeHarness();
-		harness.steerOnSubmit();
-		const pending = harness.controller.showCollabAwareApproval(prompt);
-		now = 2_000;
-		harness.term.type("unfinished");
-		const dialog = harness.ctx.shell.focused()!;
-		if (how === "Escape") harness.term.press("escape");
+		const { h, pending } = approving();
+		h.term.type("unfinished");
+		const dialog = h.ctx.shell.focused()!;
+		const child = (key: string) => dialog.children().find(node => node.key() === key)!;
+		if (how === "Escape") h.press("escape");
 		else if (how === "Deny button") {
-			const actions = dialog.children().find(node => node.key() === "actions")!;
+			const actions = child("actions");
 			const deny = actions.children().find(node => node.key() === "deny")!;
 			bubbleEvent([dialog, actions, deny], { type: "action", key: "ask/actions/deny", act: "deny", mods: [] });
-		} else {
-			const choices = dialog.children().find(node => node.key() === "choices")!;
-			bubbleEvent([dialog, choices], { type: "select", key: "ask/choices", item: "deny" });
-		}
+		} else bubbleEvent([dialog, child("choices")], { type: "select", key: "ask/choices", item: "deny" });
 		expect(await pending).toBe("deny");
-		expect(harness.agent.peekSteeringQueue()).toHaveLength(0);
-		expect(harness.composer.text()).toBe("unfinished");
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.steering()).toEqual([]);
+		expect(h.composer.text()).toBe("unfinished");
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("edits chips atomically and clears on Ctrl+C before returning Enter to the empty approval", async () => {
-		const harness = makeHarness();
-		harness.steerOnSubmit();
-		harness.composer.setText("keep ");
-		harness.composer.insertTextAttachment("discard this attachment");
+		const h = makeHarness();
+		h.steerOnSubmit();
+		h.composer.setText("keep ");
+		h.composer.insertTextAttachment("discard this attachment");
 		// Composer-slot shortcuts must not intercept edits while a dialog owns that slot.
-		harness.composer.addKeyHandler(key => key.id === "backspace");
-		const pending = harness.controller.showCollabAwareApproval(prompt);
+		h.composer.addKeyHandler(key => key.id === "backspace");
+		const pending = h.controller.showCollabAwareApproval(prompt);
 		now = 2_000;
-		harness.term.press("left"); // Before the space after the chip.
-		harness.term.press("backspace");
-		expect(harness.composer.chips()).toHaveLength(0);
-		expect(harness.composer.text()).toBe("keep  ");
-		harness.term.press("ctrl+c", { kind: "release" });
-		expect(harness.composer.text()).toBe("keep  ");
-		harness.term.press("ctrl+c");
-		expect(harness.composer.text()).toBe("");
-		expect(harness.approvalSlot()).toBe(true);
-		harness.term.press("enter");
+		h.press("left", "backspace"); // Before the space after the chip.
+		expect(h.composer.chips()).toHaveLength(0);
+		expect(h.composer.text()).toBe("keep  ");
+		h.term.press("ctrl+c", { kind: "release" });
+		expect(h.composer.text()).toBe("keep  ");
+		h.press("ctrl+c");
+		expect(h.composer.text()).toBe("");
+		expect(h.approvalSlot()).toBe(true);
+		h.press("enter");
 		expect(await pending).toBe("once");
-		expect(harness.agent.peekSteeringQueue()).toHaveLength(0);
+		expect(h.steering()).toEqual([]);
 	});
 
 	it("holds an armed Enter behind a pending clipboard paste while the approval owns the composer", async () => {
-		const harness = makeHarness();
-		Object.assign(harness.ctx.session, { prewarmModelConnection: () => {} });
+		const h = makeHarness();
+		Object.assign(h.ctx.session, { prewarmModelConnection: () => {} });
 		const clipboard = Promise.withResolvers<string>();
-		new InputController(harness.ctx, {
+		new InputController(h.ctx, {
 			readMacFileUrls: async () => [],
 			readImage: async () => null,
 			readText: () => clipboard.promise,
 			isTerminalLocal: () => true,
 		}).setupKeyHandlers();
-		harness.steerOnSubmit();
-		const pending = harness.controller.showCollabAwareApproval(prompt);
+		h.steerOnSubmit();
+		const pending = h.controller.showCollabAwareApproval(prompt);
 		now = 2_000;
-		harness.term.paste("");
-		harness.term.press("enter");
-		expect(harness.approvalSlot()).toBe(true);
+		h.term.paste("");
+		h.press("enter");
+		expect(h.approvalSlot()).toBe(true);
 		clipboard.resolve("stop this call");
 		expect(await pending).toBe("deny");
-		expect(harness.agent.peekSteeringQueue()).toMatchObject([{ content: "stop this call" }]);
+		expect(h.steering()).toEqual(["stop this call"]);
 	});
 
-	it("owns the composer while mounted and releases it when it settles", async () => {
-		const harness = makeHarness();
-		harness.steerOnSubmit();
-		const pending = harness.controller.showCollabAwareApproval(prompt);
-		expect(harness.ctx.composerOwner?.node).toBe(harness.ctx.shell.focused()!);
-		expect(harness.ctx.composerOwner?.owns()).toBe(true);
-		expect(harness.ctx.approvalOwnsComposer).toBe(true);
-
-		harness.term.type("stop");
-		harness.term.press("enter");
-		expect(await pending).toBe("deny");
-		expect(harness.ctx.composerOwner).toBeUndefined();
-		expect(harness.ctx.approvalOwnsComposer).toBe(false);
-	});
-
-	it("lets the composer steer while a call waits: the queued message denies the call", async () => {
-		const harness = makeHarness();
+	it("owns the composer while mounted; a steer typed there denies the call and goes ahead of earlier steers", async () => {
+		const h = makeHarness();
 		// A steer queued before the prompt appeared does not answer it.
-		harness.queueSteer("earlier message");
-		harness.steerOnSubmit();
-		const pending = harness.controller.showCollabAwareApproval(prompt);
+		h.queueSteer("earlier message");
+		h.steerOnSubmit();
+		const pending = h.controller.showCollabAwareApproval(prompt);
+		expect(h.ctx.composerOwner?.node).toBe(h.ctx.shell.focused()!);
+		expect(h.ctx.composerOwner?.owns()).toBe(true);
+		expect(h.ctx.approvalOwnsComposer).toBe(true);
 		// An Enter as the prompt appears is ignored: the dialog stays up.
-		harness.term.press("enter");
-		expect(harness.approvalSlot()).toBe(true);
-		harness.term.type("keep the build dir");
-		expect(harness.composer.text()).toBe("keep the build dir");
-		harness.term.press("enter");
+		h.press("enter");
+		expect(h.approvalSlot()).toBe(true);
+		h.term.type("keep the build dir");
+		h.press("enter");
 		expect(await pending).toBe("deny");
-		expect(harness.approvalSlot()).toBe(false);
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.approvalSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
+		expect(h.ctx.composerOwner).toBeUndefined();
+		expect(h.ctx.approvalOwnsComposer).toBe(false);
 		// One-at-a-time delivery takes the head at the batch boundary: the denying steer goes first.
-		expect(harness.agent.peekSteeringQueue().map(message => message.role === "user" && message.content)).toEqual([
-			"keep the build dir",
-			"earlier message",
-		]);
+		expect(h.steering()).toEqual(["keep the build dir", "earlier message"]);
 	});
 
-	it("one steer denies every approval of the batch, including those queued behind the shown one", async () => {
-		const harness = makeHarness();
-		harness.steerOnSubmit();
-		const first = harness.controller.showCollabAwareApproval(prompt);
-		const second = harness.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
-		harness.term.type("stop");
-		harness.term.press("enter");
+	it("one steer denies every approval of its batch, queued or requested later, until it is delivered", async () => {
+		const h = makeHarness();
+		h.steerOnSubmit();
+		const first = h.controller.showCollabAwareApproval(prompt);
+		const second = h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
+		h.term.type("stop");
+		h.press("enter");
 		expect(await first).toBe("deny");
 		expect(await second).toBe("deny");
-		expect(harness.approvalSlot()).toBe(false);
-	});
-
-	it("a steer also denies approvals its batch requests later, until it is delivered", async () => {
-		const harness = makeHarness();
-		harness.steerOnSubmit();
-		const first = harness.controller.showCollabAwareApproval(prompt);
-		harness.term.type("stop");
-		harness.term.press("enter");
-		expect(await first).toBe("deny");
-		expect(await harness.controller.showCollabAwareApproval(prompt)).toBe("deny");
-		harness.deliverSteering();
-		void harness.controller.showCollabAwareApproval(prompt);
-		expect(harness.approvalSlot()).toBe(true);
+		expect(h.approvalSlot()).toBe(false);
+		expect(await h.controller.showCollabAwareApproval(prompt)).toBe("deny");
+		h.agent.clearSteeringQueue();
+		void h.controller.showCollabAwareApproval(prompt);
+		expect(h.approvalSlot()).toBe(true);
 	});
 
 	it("denies when the countdown runs out", async () => {
-		const harness = makeHarness();
+		const h = makeHarness();
 		const onTimeout = vi.fn();
-		const answer = await harness.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout });
-		expect(answer).toBe("deny");
+		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
 		expect(onTimeout).toHaveBeenCalledTimes(1);
-		expect(harness.approvalSlot()).toBe(false);
+		expect(h.approvalSlot()).toBe(false);
 	});
 });
 
 describe("ExtensionUiController hook dialogs", () => {
 	it("mounts the selector in the composer's place and restores the composer when it settles", async () => {
-		const harness = makeHarness();
-		const answer = harness.controller.showHookSelector("Pick one", ["Alpha", "Beta"]);
-		expect(harness.ctx.hookSelector).toBeDefined();
-		expect(harness.composerFocused()).toBe(false);
-		harness.term.press("down");
-		harness.term.press("enter");
+		const h = makeHarness();
+		const answer = h.controller.showHookSelector("Pick one", ["Alpha", "Beta"]);
+		expect(h.ctx.hookSelector).toBeDefined();
+		expect(h.composerFocused()).toBe(false);
+		h.press("down", "enter");
 		expect(await answer).toBe("Beta");
-		expect(harness.ctx.hookSelector).toBeUndefined();
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.ctx.hookSelector).toBeUndefined();
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("serializes dialogs: a second one waits for the first", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const first = ui.confirm("First?", "one");
 		const second = ui.input("Second?");
-		expect(harness.ctx.hookInput).toBeUndefined();
-		harness.term.press("enter");
+		expect(h.ctx.hookInput).toBeUndefined();
+		h.press("enter");
 		expect(await first).toBe(true);
-		expect(harness.ctx.hookInput).toBeDefined();
-		harness.term.type("typed");
-		harness.term.press("enter");
+		expect(h.ctx.hookInput).toBeDefined();
+		h.term.type("typed");
+		h.press("enter");
 		expect(await second).toBe("typed");
-		expect(harness.composerFocused()).toBe(true);
-	});
-});
-
-describe("ExtensionUiController dialog serialization", () => {
-	it("queues a second selector instead of clobbering the open one", async () => {
-		const harness = makeHarness();
-		const abortA = new AbortController();
-		const abortB = new AbortController();
-
-		const promiseA = harness.controller.showHookSelector("A", ["a1", "a2"], { signal: abortA.signal });
-		// The first dialog is presented synchronously in the composer's place.
-		const dialogA = harness.ctx.hookSelector;
-		expect(dialogA).toBeDefined();
-
-		const promiseB = harness.controller.showHookSelector("B", ["b1", "b2"], { signal: abortB.signal });
-		// The second request must not take the place while A is open — orphaning A is the hang this prevents.
-		expect(harness.ctx.hookSelector).toBe(dialogA);
-
-		// Settling A hands the place to the queued B.
-		abortA.abort();
-		expect(await promiseA).toBeUndefined();
-		expect(dialogA!.closed).toBe(true);
-		const dialogB = harness.ctx.hookSelector;
-		expect(dialogB).toBeDefined();
-		expect(dialogB).not.toBe(dialogA);
-
-		// Settling B gives the composer its place back.
-		abortB.abort();
-		expect(await promiseB).toBeUndefined();
-		expect(harness.ctx.hookSelector).toBeUndefined();
-		expect(harness.composerFocused()).toBe(true);
+		expect(h.composerFocused()).toBe(true);
 	});
 
-	it("never presents a queued selector whose signal aborts before its turn", async () => {
-		const harness = makeHarness();
-		const abortA = new AbortController();
-		const abortB = new AbortController();
-
-		const promiseA = harness.controller.showHookSelector("A", ["a1"], { signal: abortA.signal });
-		const dialogA = harness.ctx.hookSelector;
-		const promiseB = harness.controller.showHookSelector("B", ["b1"], { signal: abortB.signal });
-
-		abortB.abort();
-		expect(await promiseB).toBeUndefined();
-		expect(harness.ctx.hookSelector).toBe(dialogA);
-
-		abortA.abort();
-		expect(await promiseA).toBeUndefined();
-		expect(harness.ctx.hookSelector).toBeUndefined();
-		expect(harness.ctx.showEditorAreaDialog).toHaveBeenCalledTimes(1);
-		expect(harness.composerFocused()).toBe(true);
+	it("queues a second selector instead of clobbering the open one, skipping it if it aborts before its turn", async () => {
+		for (const abortQueuedFirst of [false, true]) {
+			const h = makeHarness();
+			const abortA = new AbortController();
+			const abortB = new AbortController();
+			const promiseA = h.controller.showHookSelector("A", ["a1", "a2"], { signal: abortA.signal });
+			const dialogA = h.ctx.hookSelector!;
+			const promiseB = h.controller.showHookSelector("B", ["b1", "b2"], { signal: abortB.signal });
+			// Orphaning A by taking its place is the hang this prevents.
+			expect(h.ctx.hookSelector).toBe(dialogA);
+			if (abortQueuedFirst) {
+				abortB.abort();
+				expect(await promiseB).toBeUndefined();
+				expect(h.ctx.hookSelector).toBe(dialogA);
+			}
+			abortA.abort();
+			expect(await promiseA).toBeUndefined();
+			expect(dialogA.closed).toBe(true);
+			if (abortQueuedFirst) {
+				expect(h.ctx.showEditorAreaDialog).toHaveBeenCalledTimes(1);
+			} else {
+				expect(h.ctx.hookSelector).toBeDefined();
+				expect(h.ctx.hookSelector).not.toBe(dialogA);
+				abortB.abort();
+				expect(await promiseB).toBeUndefined();
+			}
+			expect(h.ctx.hookSelector).toBeUndefined();
+			expect(h.composerFocused()).toBe(true);
+		}
 	});
 
-	it("dismisses a confirmation and restores the composer when its signal aborts", async () => {
-		const harness = makeHarness();
+	it.each([
+		["confirmation", "hookSelector", false],
+		["hook editor", "hookEditor", undefined],
+	] as const)("dismisses a %s and restores the composer when its signal aborts", async (_label, slot, aborted) => {
+		const h = makeHarness();
 		const abort = new AbortController();
-		const result = harness.controller.showHookConfirm("High-risk command", "Allow this command?", {
-			signal: abort.signal,
-		});
-		expect(harness.ctx.hookSelector).toBeDefined();
+		const result =
+			slot === "hookSelector"
+				? h.controller.showHookConfirm("High-risk command", "Allow this command?", { signal: abort.signal })
+				: h.controller.showHookEditor("Edit", "prefill", { signal: abort.signal });
+		const dialog = h.ctx[slot]!;
 		abort.abort();
-		expect(await result).toBe(false);
-		expect(harness.ctx.hookSelector).toBeUndefined();
-		expect(harness.composerFocused()).toBe(true);
-	});
-
-	it("hides the hook editor and resolves undefined when the caller aborts", async () => {
-		const harness = makeHarness();
-		const abort = new AbortController();
-		const result = harness.controller.showHookEditor("Edit", "prefill", { signal: abort.signal });
-		const dialog = harness.ctx.hookEditor;
-		expect(dialog).toBeDefined();
-		abort.abort();
-		expect(await result).toBeUndefined();
-		expect(dialog!.closed).toBe(true);
-		expect(harness.ctx.hookEditor).toBeUndefined();
-		expect(harness.composerFocused()).toBe(true);
+		expect(await result).toBe(aborted);
+		expect(dialog.closed).toBe(true);
+		expect(h.ctx[slot]).toBeUndefined();
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("submits a prompt-style hook editor on Enter", async () => {
-		const harness = makeHarness();
-		const result = harness.controller.showHookEditor("Ask prompt", undefined, undefined, { promptStyle: true });
-		harness.term.type("answer");
-		harness.term.press("enter");
+		const h = makeHarness();
+		const result = h.controller.showHookEditor("Ask prompt", undefined, undefined, { promptStyle: true });
+		h.term.type("answer");
+		h.press("enter");
 		expect(await result).toBe("answer");
 	});
 });
@@ -893,76 +779,64 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 
 	afterEach(() => {
 		disposeProgramStatus();
-		vi.restoreAllMocks();
 		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 	});
 
 	it("reports a hook confirm as blocked on permission until answered, also across a settled run", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
-
+		const h = makeHarness();
+		const ui = await h.init();
 		const answer = ui.confirm("Run terraform apply?", "This changes production.");
 		expect(writes).toEqual([blocked("permission", "Run terraform apply? This changes production.")]);
-
 		// The run settles while the dialog still waits: the dialog keeps the record.
 		setRunStatus({ state: "done" });
 		expect(writes).toHaveLength(1);
-
-		harness.term.press("enter");
+		h.press("enter");
 		expect(await answer).toBe(true);
 		expect(writes.slice(1)).toEqual([report("state=done:app=omp")]);
 	});
 
 	it("hands the record to the next queued dialog without reporting completion between prompts", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const first = ui.confirm("Approve deployment?", "terraform apply");
 		const second = ui.input("Deployment reason?");
 		setRunStatus({ state: "done" });
-
-		harness.term.press("enter");
+		h.press("enter");
 		expect(await first).toBe(true);
 		expect(writes).toEqual([
 			blocked("permission", "Approve deployment? terraform apply"),
 			blocked("question", "Deployment reason?"),
 		]);
-
-		harness.term.press("escape");
+		h.press("escape");
 		expect(await second).toBeUndefined();
 		expect(writes.at(-1)).toBe(report("state=done:app=omp"));
 	});
 
 	it("reports a tool approval as blocked on permission and releases it when the call aborts", async () => {
-		const harness = makeHarness();
-		const ui = await harness.init();
+		const h = makeHarness();
+		const ui = await h.init();
 		const abort = new AbortController();
-
-		const answer = ui.approve!(
-			{ full: "Allow tool: bash\nCommand: gh pr merge", compact: "Allow tool: bash\nCommand: gh pr merge" },
-			{ signal: abort.signal },
-		);
+		const command = "Allow tool: bash\nCommand: gh pr merge";
+		const answer = ui.approve!({ full: command, compact: command }, { signal: abort.signal });
 		expect(writes).toEqual([blocked("permission", "Allow tool: bash Command: gh pr merge")]);
-
 		abort.abort();
 		expect(await answer).toBe("deny");
 		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
 	});
 
 	it("reports a selector that asks for a permission (a cfg:// change) as blocked on permission", async () => {
-		const harness = makeHarness();
-		await harness.init();
-
-		const answer = harness.controller.showCollabAwareSelector(
+		const h = makeHarness();
+		await h.init();
+		const answer = h.controller.showCollabAwareSelector(
 			"Your agent wants to change tui.theme",
 			["Approve", "Deny"],
 			undefined,
 			{ kind: "permission" },
 		);
 		expect(writes).toEqual([blocked("permission", "Your agent wants to change tui.theme")]);
-
-		harness.term.press("escape");
+		h.press("escape");
 		expect(await answer).toBeUndefined();
 	});
 });

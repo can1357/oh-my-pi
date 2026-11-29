@@ -1,22 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { ChangeJournal, type ChangeRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { cleanupTempDirs, tempDir as artifactsDir } from "./helpers/tcodingagen38";
 
 const FILE = "/repo/src/a.ts";
-const tempDirs: string[] = [];
 
-afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => removeWithRetries(dir)));
-});
-
-async function artifactsDir(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-journal-"));
-	tempDirs.push(dir);
-	return dir;
-}
+afterEach(cleanupTempDirs);
 
 function record(journal: ChangeJournal, before: string | null, after: string | null): void {
 	journal.recordChange({ agent: "Main", tool: "edit", path: FILE, before, after });

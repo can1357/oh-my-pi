@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import { type CompactionPreparation, compact, DEFAULT_COMPACTION_SETTINGS } from "@oh-my-pi/pi-agent-core/compaction";
+import { type CompactionPreparation, compact } from "@oh-my-pi/pi-agent-core/compaction";
 import { getCompactionV2PreserveData } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import type { AssistantMessage, FetchImpl, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import * as snapcompact from "@oh-my-pi/snapcompact";
+import { createAssistantMessage } from "./helpers";
+import { makePreparation } from "./helpers/tagent2";
 
 // The Responses API sets `created_by` on its output items and refuses any input
 // item that holds it: `400 Unknown parameter: 'input[7].created_by'`.
@@ -70,23 +71,16 @@ function preserveData(route: Route, provider: string, replacementHistory: Array<
 /** A turn whose stored `providerPayload` holds its output item whole, and the turn's tool result. */
 function storedTurn(model: Model, createdBy: CreatedBy): [AssistantMessage, ToolResultMessage] {
 	const call = { type: "function_call", id: "fc_live", call_id: "call_live", name: "read", arguments: "{}" };
+	const turn = createAssistantMessage(
+		[{ type: "toolCall", id: "call_live|fc_live", name: "read", arguments: {} }],
+		"toolUse",
+	);
 	return [
 		{
-			role: "assistant",
-			content: [{ type: "toolCall", id: "call_live|fc_live", name: "read", arguments: {} }],
-			timestamp: 2,
+			...turn,
 			provider: model.provider,
 			model: model.id,
 			api: model.api,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "toolUse",
 			providerPayload: {
 				type: "openaiResponsesHistory",
 				provider: model.provider,
@@ -105,23 +99,17 @@ function storedTurn(model: Model, createdBy: CreatedBy): [AssistantMessage, Tool
 	];
 }
 
-function makePreparation(
+const preparationFor = (
 	route: Route,
 	messagesToSummarize: CompactionPreparation["messagesToSummarize"],
 	previousPreserveData?: Record<string, unknown>,
-): CompactionPreparation {
-	return {
-		firstKeptEntryId: "kept-1",
-		messagesToSummarize,
-		turnPrefixMessages: [],
-		recentMessages: [{ role: "user", content: "recent", timestamp: 4 }],
-		isSplitTurn: false,
-		tokensBefore: 100_000,
-		fileOps: snapcompact.createFileOps(),
-		settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteStreamingV2Enabled: route !== "v1" },
-		previousPreserveData,
-	};
-}
+): CompactionPreparation =>
+	makePreparation(
+		{ messagesToSummarize, tokensBefore: 100_000, previousPreserveData },
+		{ remoteEnabled: true, remoteStreamingV2Enabled: route !== "v1" },
+	);
+
+const LONG_HISTORY = { role: "user" as const, content: "long history", timestamp: 1 };
 
 /** Capture each compaction request; each answers with a compaction item stamped `created_by: null`, as seen live. */
 function stubCompaction(route: Route) {
@@ -163,8 +151,8 @@ function createdByPaths(items: ReadonlyArray<Record<string, unknown>>): string[]
 async function compactionInput(route: Route, createdBy: CreatedBy): Promise<Array<Record<string, unknown>>> {
 	const model = routeModel(route);
 	const { fetch, requests } = stubCompaction(route);
-	const messages = [{ role: "user" as const, content: "long history", timestamp: 1 }, ...storedTurn(model, createdBy)];
-	const preparation = makePreparation(route, messages, preserveData(route, model.provider, storedHistory(createdBy)));
+	const messages = [LONG_HISTORY, ...storedTurn(model, createdBy)];
+	const preparation = preparationFor(route, messages, preserveData(route, model.provider, storedHistory(createdBy)));
 	await compact(preparation, model, "not-a-secret", undefined, undefined, { fetch });
 	expect(requests).toHaveLength(1);
 	expect(requests[0]!.url).toEndWith(ENDPOINT[route]);
@@ -209,8 +197,7 @@ describe("remote compaction replays stored output items without created_by", () 
 			const history = [
 				{ type: "shell_call_output", call_id: "call_shell", output: [{ ...entry, created_by: null }] },
 			];
-			const messages = [{ role: "user" as const, content: "long history", timestamp: 1 }];
-			const preparation = makePreparation(route, messages, preserveData(route, model.provider, history));
+			const preparation = preparationFor(route, [LONG_HISTORY], preserveData(route, model.provider, history));
 			await compact(preparation, model, "not-a-secret", undefined, undefined, { fetch });
 			expect(requests).toHaveLength(1);
 			expect(requests[0]!.input.filter(item => item.type === "shell_call_output")).toStrictEqual([
@@ -224,7 +211,7 @@ describe("remote compaction replays stored output items without created_by", () 
 		async route => {
 			const model = routeModel(route);
 			const { fetch, requests } = stubCompaction(route);
-			const preparation = makePreparation(route, [{ role: "user", content: "long history", timestamp: 1 }]);
+			const preparation = preparationFor(route, [LONG_HISTORY]);
 			const first = await compact(preparation, model, "not-a-secret", undefined, undefined, { fetch });
 			// The output item is stored as the API sent it.
 			expect(getCompactionV2PreserveData(first.preserveData)?.replacementHistory.at(-1)).toStrictEqual({

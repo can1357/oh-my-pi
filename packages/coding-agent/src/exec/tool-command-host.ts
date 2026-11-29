@@ -1,6 +1,10 @@
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
 import { specialToolCommands } from "../tools/resolve";
 import {
@@ -12,6 +16,41 @@ import {
 import { throwIfAborted } from "../tools/tool-errors";
 import { encodeTerminalImage } from "../utils/terminal-graphics";
 import { runToolCli, type ToolCliHost } from "./tool-cli";
+
+/** Argument names whose values are filesystem paths (`path`, `paths`, `file_path`, `filePath`, `cwd`, …). */
+const PATH_ARGUMENT = /(?:^|_)(?:paths?|files?|dirs?|directory|cwd)$|[a-z](?:Paths?|Files?|Dirs?|Directory|Cwd)$/;
+
+/**
+ * The first path argument a tool would resolve against the session cwd: a relative value, or a
+ * path parameter of `schema` left out (tools default it to the cwd). Values with a scheme or
+ * `host:` prefix (URLs, URNs, `localhost:8080/`) are not filesystem paths.
+ */
+function cwdRelativePathArgument(
+	args: Record<string, unknown>,
+	schema: unknown,
+): { key: string; value?: string } | undefined {
+	const declared = isRecord(schema) && isRecord(schema.properties) ? Object.keys(schema.properties) : [];
+	for (const key of new Set([...declared, ...Object.keys(args)])) {
+		if (!PATH_ARGUMENT.test(key)) continue;
+		const value = args[key];
+		if (value === undefined) return { key };
+		for (const item of Array.isArray(value) ? value : [value]) {
+			if (typeof item !== "string" || item === "" || path.isAbsolute(item) || item.startsWith("~")) continue;
+			if (/^[^/\\]*:/.test(item) || InternalUrlRouter.instance().canHandle(item)) continue;
+			return { key, value: item };
+		}
+	}
+	return undefined;
+}
+
+/** Whether the shell's directory differs from the session's, aliases (symlinks, macOS `/tmp`) resolved. */
+async function shellCwdDiffers(shellCwd: string, sessionCwd: string): Promise<boolean> {
+	const router = InternalUrlRouter.instance();
+	if (shellCwd === sessionCwd || router.canHandle(shellCwd) || router.canHandle(sessionCwd)) return false;
+	const real = (dir: string) => fs.realpath(dir).catch(() => dir);
+	const [shell, session] = await Promise.all([real(shellCwd), real(sessionCwd)]);
+	return shell !== session;
+}
 
 /** Whether the session runs tool commands: tool-command state exists and the `bash` tool is active. */
 function commandTransportActive(session: ToolSession): boolean {
@@ -106,6 +145,16 @@ export function createToolCommandHandler(options: {
 			},
 			async call(_name, args) {
 				throwIfAborted(signal);
+				// Tools resolve relative paths against the session cwd, not the shell's after a `cd` (#20271).
+				const found = cwdRelativePathArgument(args, toolWireSchema(tool));
+				if (found !== undefined && (await shellCwdDiffers(request.cwd, session.cwd))) {
+					const what = found.value === undefined ? `--${found.key} (omitted)` : `--${found.key} ${found.value}`;
+					return {
+						stdout: "",
+						stderr: `${name}: \`${what}\` would resolve against the session directory \`${session.cwd}\`, not the shell's \`${request.cwd}\`; pass an absolute path or cd back first\n`,
+						exitCode: 2,
+					};
+				}
 				const outcome = await dispatchToolCommand(
 					dispatchState,
 					tool.name,

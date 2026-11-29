@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MessageChannel } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -14,12 +13,10 @@ import type { MnemopiBackendConfig } from "../../src/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "../../src/mnemopi/state";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
-import type { MainThreadLink } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
-import type { WorkerPeer } from "../../src/thread/services";
 import { memoryThreadService } from "../../src/thread/services/memory";
-import type { MemoryProbe, MemoryTestGlobals } from "../fixtures/memory-bridge-worker";
+import type { MemoryProbe } from "../fixtures/memory-bridge-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 function mnemopiConfig(dbPath: string): MnemopiBackendConfig {
 	return {
@@ -44,8 +41,7 @@ function mnemopiConfig(dbPath: string): MnemopiBackendConfig {
 describe("memory thread service", () => {
 	let tempDir = "";
 	let parentSession: AgentSession;
-	let worker: Worker | undefined;
-	let link: MainThreadLink | undefined;
+	let fixture: ServiceWorker<MemoryProbe>;
 	let probe: MemoryProbe;
 
 	beforeEach(async () => {
@@ -59,48 +55,14 @@ describe("memory thread service", () => {
 			modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
 		});
 
-		const spawned = new Worker(new URL("../fixtures/memory-bridge-worker.ts", import.meta.url).href, {
-			type: "module",
-		});
-		worker = spawned;
-		const channel = new MessageChannel();
-		const counter = new SharedArrayBuffer(4);
-		const { promise: ready, resolve: onReady } = Promise.withResolvers<void>();
-		const readyListener = (event: MessageEvent): void => {
-			if (event.data?.ready) {
-				spawned.removeEventListener("message", readyListener);
-				onReady();
-			}
-		};
-		spawned.addEventListener("message", readyListener);
-		spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-		await ready;
-		const mainLink: MainThreadLink = new RpcLink(
-			{
-				send: frame => spawned.postMessage(frame),
-				listen: handler => {
-					const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-					spawned.addEventListener("message", listener);
-					return () => spawned.removeEventListener("message", listener);
-				},
-			},
-			{ name: "main↔memory-fixture", syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
-		);
-		link = mainLink;
-		mainLink.handle("ping", nonce => nonce);
-		const peer: WorkerPeer = { threadId: "w1", link: mainLink };
-		memoryThreadService.installMain?.(peer);
-		const { promise: probed, resolve: onProbe } = Promise.withResolvers<MemoryProbe>();
-		const test: MemoryTestGlobals = { ready: received => onProbe(received) };
-		await mainLink.call("boot", { [memoryThreadService.name]: memoryThreadService.globals?.(peer), test });
-		probe = await probed;
+		fixture = await startServiceWorker<MemoryProbe>(new URL("../fixtures/memory-bridge-worker.ts", import.meta.url), [
+			memoryThreadService,
+		]);
+		probe = fixture.probe;
 	}, 30_000);
 
 	afterEach(async () => {
-		link?.close("test done");
-		link = undefined;
-		await worker?.terminate();
-		worker = undefined;
+		await fixture.stop();
 		vi.restoreAllMocks();
 		await parentSession.dispose();
 		await fs.rm(tempDir, { recursive: true, force: true });

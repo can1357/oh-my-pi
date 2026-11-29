@@ -1,8 +1,4 @@
-/**
- * Static output: paint a node tree once to terminal rows, for CLI commands
- * that print a view and exit (`omp q`, `omp gallery`) instead of running a
- * live surface.
- */
+/** Static output: paint a node tree once to terminal rows, for CLI commands that print a view and exit (`omp q`, `omp gallery`). */
 import { createRoot, type JSXNode, resolveChildren } from "@oh-my-pi/pi-tui";
 import { hyperlinksDefault } from "@oh-my-pi/pi-tui/driver/caps/env";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
@@ -28,7 +24,7 @@ export function printRows(view: () => JSXNode, width: number, options: PrintRows
 	const env = staticEnvironment(currentTheme(), {
 		now: options.now ?? Date.now(),
 		reduceMotion: still,
-		...(still ? { spinnerInterval: 0 } : {}),
+		...(still && { spinnerInterval: 0 }),
 		hyperlinks:
 			options.hyperlinks ?? (process.stdout.isTTY === true && hyperlinksDefault(Bun.env, detectTerminalId(Bun.env))),
 	});

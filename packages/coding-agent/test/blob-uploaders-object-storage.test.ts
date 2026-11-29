@@ -1,10 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import { createHash, createHmac } from "node:crypto";
 import type { BlobDestinationId } from "../src/blob-broker/destinations";
-import type { RemoteDeleteAction } from "../src/blob-broker/publication";
 import type { DestinationRuntimeConfig, FetchImpl, FetchInput } from "../src/blob-broker/uploader-runtime";
 import { createObjectStorageUploader } from "../src/blob-broker/uploaders-object-storage";
-
-type TestBody = string | Uint8Array | FormData | Blob | File;
+import { expectExpiry, requiredUploader } from "./helpers/ucodingagen8";
 
 const encoder = new TextEncoder();
 const uploadBytes = encoder.encode("object-store-payload");
@@ -15,65 +14,49 @@ interface CapturedRequest {
 	url: URL;
 	method: string;
 	headers: Headers;
-	body?: TestBody | null;
+	body: RequestInit["body"];
 }
 
 function captureRequest(input: FetchInput, init: RequestInit = {}): CapturedRequest {
 	const inputRequest = input instanceof Request ? input : undefined;
-	const body = init.body;
-	const capturedBody: TestBody | null | undefined =
-		body === null || body === undefined
-			? body
-			: typeof body === "string" || body instanceof Uint8Array || body instanceof FormData || body instanceof Blob
-				? body
-				: undefined;
 	return {
 		url: new URL(inputRequest?.url ?? input.toString()),
 		method: init.method ?? inputRequest?.method ?? "GET",
 		headers: new Headers(init.headers ?? inputRequest?.headers),
-		body: capturedBody,
+		body: init.body,
 	};
 }
 
 function uploaderFor(destination: BlobDestinationId, config: DestinationRuntimeConfig) {
-	const uploader = createObjectStorageUploader(destination, config);
-	if (!uploader) throw new Error(`Expected an object-storage uploader for ${destination}`);
-	return uploader;
+	return requiredUploader(createObjectStorageUploader(destination, config));
 }
 
-function bytesOf(body: TestBody | null | undefined): Uint8Array {
+function bytesOf(body: RequestInit["body"]): Uint8Array {
 	if (body === undefined || body === null) return new Uint8Array();
 	if (typeof body === "string") return encoder.encode(body);
 	if (body instanceof Uint8Array) return body;
-	throw new Error(`Unexpected captured body: ${body.constructor.name}`);
+	throw new Error("Expected a string or byte array body");
 }
 
-function cryptoBytes(bytes: Uint8Array): ArrayBuffer {
-	return Uint8Array.from(bytes).buffer;
+function captureFetch(response: () => Response) {
+	const requests: CapturedRequest[] = [];
+	const fetch: FetchImpl = async (input, init) => {
+		requests.push(captureRequest(input, init));
+		return response();
+	};
+	return { requests, fetch };
 }
 
-async function sha256Hex(value: Uint8Array | string): Promise<string> {
-	const bytes = typeof value === "string" ? encoder.encode(value) : value;
-	return Buffer.from(await crypto.subtle.digest("SHA-256", cryptoBytes(bytes))).toString("hex");
-}
+const sha256Hex = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
+const sha1Hex = (value: Uint8Array) => createHash("sha1").update(value).digest("hex");
+const hmacSha256 = (key: Uint8Array | string, value: string) => createHmac("sha256", key).update(value).digest();
 
-async function sha1Hex(value: Uint8Array): Promise<string> {
-	return Buffer.from(await crypto.subtle.digest("SHA-1", cryptoBytes(value))).toString("hex");
-}
-
-async function hmacSha256(key: Uint8Array, value: string): Promise<Uint8Array> {
-	const cryptoKey = await crypto.subtle.importKey("raw", cryptoBytes(key), { name: "HMAC", hash: "SHA-256" }, false, [
-		"sign",
-	]);
-	return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, cryptoBytes(encoder.encode(value))));
-}
-
-async function assertValidS3Signature(
+function assertValidS3Signature(
 	request: Pick<CapturedRequest, "url" | "method" | "headers">,
 	body: Uint8Array,
 	region: string,
 	secret = secretAccessKey,
-): Promise<void> {
+): void {
 	const authorization = request.headers.get("authorization") ?? "";
 	const parsed = authorization.match(
 		/^AWS4-HMAC-SHA256 Credential=([^/]+)\/([^,]+), SignedHeaders=([^,]+), Signature=([0-9a-f]{64})$/,
@@ -91,7 +74,7 @@ async function assertValidS3Signature(
 	const amzDate = request.headers.get("x-amz-date") ?? "";
 	expect(amzDate).toMatch(/^\d{8}T\d{6}Z$/);
 	expect(amzDate.slice(0, 8)).toBe(shortDate);
-	const payloadHash = await sha256Hex(body);
+	const payloadHash = sha256Hex(body);
 	expect(request.headers.get("x-amz-content-sha256")).toBe(payloadHash);
 
 	const signedHeaderNames = signedHeaderText.split(";");
@@ -111,22 +94,22 @@ async function assertValidS3Signature(
 		signedHeaderText,
 		payloadHash,
 	].join("\n");
-	const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, await sha256Hex(canonicalRequest)].join("\n");
-	const dateKey = await hmacSha256(encoder.encode(`AWS4${secret}`), shortDate);
-	const regionKey = await hmacSha256(dateKey, region);
-	const serviceKey = await hmacSha256(regionKey, "s3");
-	const signingKey = await hmacSha256(serviceKey, "aws4_request");
-	const expected = Buffer.from(await hmacSha256(signingKey, stringToSign)).toString("hex");
+	const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonicalRequest)].join("\n");
+	const dateKey = hmacSha256(`AWS4${secret}`, shortDate);
+	const regionKey = hmacSha256(dateKey, region);
+	const serviceKey = hmacSha256(regionKey, "s3");
+	const signingKey = hmacSha256(serviceKey, "aws4_request");
+	const expected = hmacSha256(signingKey, stringToSign).toString("hex");
 	expect(signature).toBe(expected);
 }
 
-async function assertValidAzureSharedKey(
+function assertValidAzureSharedKey(
 	method: "PUT" | "DELETE",
 	url: URL,
 	headers: Headers,
 	accountName: string,
 	accountKey: Uint8Array,
-): Promise<void> {
+): void {
 	const canonicalHeaders = [...headers.entries()]
 		.filter(([name]) => name.startsWith("x-ms-"))
 		.map(([name, value]) => [name.toLowerCase(), value.trim().replace(/\s+/g, " ")] as const)
@@ -149,17 +132,13 @@ async function assertValidAzureSharedKey(
 		"",
 		`${canonicalHeaders}/${accountName}${decodeURIComponent(url.pathname)}`,
 	].join("\n");
-	const expected = Buffer.from(await hmacSha256(accountKey, stringToSign)).toString("base64");
+	const expected = hmacSha256(accountKey, stringToSign).toString("base64");
 	expect(headers.get("authorization")).toBe(`SharedKey ${accountName}:${expected}`);
 }
 
 describe("S3-compatible object storage uploaders", () => {
 	it("signs the uploaded bytes and replayable delete instead of publishing an unsigned S3 request", async () => {
-		const requests: CapturedRequest[] = [];
-		const fetch: FetchImpl = async (input, init) => {
-			requests.push(captureRequest(input, init));
-			return new Response(null, { status: 200 });
-		};
+		const { requests, fetch } = captureFetch(() => new Response(null, { status: 200 }));
 		const uploader = uploaderFor("amazon-s3", {
 			options: {
 				bucket: "media-bucket",
@@ -187,7 +166,7 @@ describe("S3-compatible object storage uploaders", () => {
 		expect(put.headers.get("content-type")).toBe("image/png");
 		expect(put.headers.get("cache-control")).toBe("public, max-age=600");
 		expect(put.headers.get("x-amz-security-token")).toBe("temporary-session-token");
-		await assertValidS3Signature(put, uploadBytes, "eu-west-1");
+		assertValidS3Signature(put, uploadBytes, "eu-west-1");
 
 		expect(publication).toMatchObject({
 			destination: "amazon-s3",
@@ -195,8 +174,8 @@ describe("S3-compatible object storage uploaders", () => {
 			url: "https://cdn.example.test/assets/captures/screen%20shot.png",
 			remoteId: "captures/screen shot.png",
 		});
-		expect(publication.delete).toBeDefined();
-		const deletion = publication.delete as RemoteDeleteAction;
+		const deletion = publication.delete;
+		if (!deletion) throw new Error("Missing signed delete action");
 		expect(deletion.method).toBe("DELETE");
 		expect(deletion.url).toBe(put.url.toString());
 		const deleteRequest = {
@@ -205,91 +184,48 @@ describe("S3-compatible object storage uploaders", () => {
 			headers: new Headers(deletion.headers),
 		};
 		expect(deleteRequest.headers.get("x-amz-security-token")).toBe("temporary-session-token");
-		await assertValidS3Signature(deleteRequest, new Uint8Array(), "eu-west-1");
+		assertValidS3Signature(deleteRequest, new Uint8Array(), "eu-west-1");
 	});
 
-	interface AliasTestCase {
-		readonly name: string;
-		readonly destination: BlobDestinationId;
-		readonly options: DestinationRuntimeConfig["options"];
-		readonly expectedUrl: string;
-		readonly region: string;
-	}
-
-	const aliasTestCases: readonly AliasTestCase[] = [
-		{
-			name: "R2",
-			destination: "r2",
-			options: { bucket: "assets", accountId: "account-123" },
-			expectedUrl: "https://account-123.r2.cloudflarestorage.com/assets/alias.bin",
-			region: "auto",
-		},
-		{
-			name: "Tigris",
-			destination: "tigris",
-			options: { bucket: "assets" },
-			expectedUrl: "https://assets.fly.storage.tigris.dev/alias.bin",
-			region: "auto",
-		},
-		{
-			name: "MinIO",
-			destination: "minio",
-			options: { bucket: "assets", endpoint: "https://minio.example.test/base" },
-			expectedUrl: "https://minio.example.test/base/assets/alias.bin",
-			region: "us-east-1",
-		},
-		{
-			name: "Garage",
-			destination: "garage",
-			options: { bucket: "assets", endpoint: "https://garage.example.test/base" },
-			expectedUrl: "https://garage.example.test/base/assets/alias.bin",
-			region: "garage",
-		},
-		{
-			name: "Backblaze B2 S3 API",
-			destination: "backblaze-b2",
-			options: { bucket: "assets" },
-			expectedUrl: "https://assets.s3.us-west-004.backblazeb2.com/alias.bin",
-			region: "us-west-004",
-		},
-	];
-
-	for (const testCase of aliasTestCases) {
-		it(`uses the ${testCase.name} endpoint, addressing style, and signing region defaults`, async () => {
-			let captured: CapturedRequest | undefined;
-			const fetch: FetchImpl = async (input, init) => {
-				captured = captureRequest(input, init);
-				return new Response(null, { status: 200 });
-			};
-			const uploader = uploaderFor(testCase.destination, {
-				options: testCase.options,
-				credentials: { accessKeyId, secretAccessKey },
-				fetch,
-			});
+	it.each([
+		["r2", { bucket: "assets", accountId: "account-123" }, "account-123.r2.cloudflarestorage.com/assets", "auto"],
+		["tigris", { bucket: "assets" }, "assets.fly.storage.tigris.dev", "auto"],
+		[
+			"minio",
+			{ bucket: "assets", endpoint: "https://minio.example.test/base" },
+			"minio.example.test/base/assets",
+			"us-east-1",
+		],
+		[
+			"garage",
+			{ bucket: "assets", endpoint: "https://garage.example.test/base" },
+			"garage.example.test/base/assets",
+			"garage",
+		],
+		["backblaze-b2", { bucket: "assets" }, "assets.s3.us-west-004.backblazeb2.com", "us-west-004"],
+	] as const)(
+		"uses %s endpoint, addressing style, and signing region defaults",
+		async (destination, options, bucket, region) => {
+			const { fetch, requests } = captureFetch(() => new Response(null, { status: 200 }));
+			const uploader = uploaderFor(destination, { options, credentials: { accessKeyId, secretAccessKey }, fetch });
 			const publication = await uploader.upload({
 				bytes: uploadBytes,
 				mimeType: "application/octet-stream",
 				extension: "bin",
 				filename: "alias.bin",
 			});
-
-			expect(captured).toBeDefined();
-			if (!captured) return;
-			expect(captured.url.toString()).toBe(testCase.expectedUrl);
-			expect(publication.url).toBe(testCase.expectedUrl);
-			expect(publication.remoteId).toBe("alias.bin");
-			await assertValidS3Signature(captured, uploadBytes, testCase.region);
-		});
-	}
+			const url = `https://${bucket}/alias.bin`;
+			expect(requests).toHaveLength(1);
+			expect(requests[0].url.href).toBe(url);
+			expect(publication).toMatchObject({ url, remoteId: "alias.bin" });
+			assertValidS3Signature(requests[0], uploadBytes, region);
+		},
+	);
 });
 
 describe("native Google Cloud Storage uploader", () => {
 	it("sends metadata and bytes as an authenticated multipart upload and retains the server object name for deletion", async () => {
-		const requests: CapturedRequest[] = [];
-		const fetch: FetchImpl = async (input, init) => {
-			requests.push(captureRequest(input, init));
-			return Response.json({ name: "stored/server object.png" });
-		};
+		const { requests, fetch } = captureFetch(() => Response.json({ name: "stored/server object.png" }));
 		const uploader = uploaderFor("google-cloud-storage", {
 			options: {
 				bucket: "gcs-bucket",
@@ -345,11 +281,7 @@ describe("Azure Blob Storage uploader", () => {
 	it("uses independently verifiable SharedKey signatures for both BlockBlob PUT and delete", async () => {
 		const accountName = "testaccount";
 		const accountKey = encoder.encode("0123456789abcdef0123456789abcdef");
-		const requests: CapturedRequest[] = [];
-		const fetch: FetchImpl = async (input, init) => {
-			requests.push(captureRequest(input, init));
-			return new Response(null, { status: 201 });
-		};
+		const { requests, fetch } = captureFetch(() => new Response(null, { status: 201 }));
 		const uploader = uploaderFor("azure-storage", {
 			options: {
 				container: "screenshots",
@@ -381,7 +313,7 @@ describe("Azure Blob Storage uploader", () => {
 		expect(put.headers.get("content-type")).toBe("image/webp");
 		expect(put.headers.get("x-ms-blob-content-type")).toBe("image/webp");
 		expect(put.headers.get("x-ms-blob-cache-control")).toBe("public, max-age=120");
-		await assertValidAzureSharedKey("PUT", put.url, put.headers, accountName, accountKey);
+		assertValidAzureSharedKey("PUT", put.url, put.headers, accountName, accountKey);
 
 		expect(publication).toMatchObject({
 			destination: "azure-storage",
@@ -389,14 +321,13 @@ describe("Azure Blob Storage uploader", () => {
 			remoteId: "daily/capture.webp",
 		});
 		const deletion = publication.delete;
-		expect(deletion).toBeDefined();
-		if (!deletion) return;
+		if (!deletion) throw new Error("Missing signed delete action");
 		expect(deletion.method).toBe("DELETE");
 		expect(deletion.url).toBe(put.url.toString());
 		const deleteHeaders = new Headers(deletion.headers);
 		expect(deleteHeaders.get("x-ms-version")).toBe("2023-11-03");
 		expect(deleteHeaders.has("content-length")).toBeFalse();
-		await assertValidAzureSharedKey("DELETE", new URL(deletion.url), deleteHeaders, accountName, accountKey);
+		assertValidAzureSharedKey("DELETE", new URL(deletion.url), deleteHeaders, accountName, accountKey);
 	});
 });
 
@@ -448,7 +379,6 @@ describe("native Backblaze B2 uploader", () => {
 			extension: "png",
 			filename: "cat photo.png",
 		});
-		const afterUpload = Date.now();
 
 		expect(requests).toHaveLength(5);
 		const [authorize, listBuckets, getUploadUrl, upload, getDownloadAuthorization] = requests;
@@ -471,7 +401,7 @@ describe("native Backblaze B2 uploader", () => {
 		expect(upload.headers.get("authorization")).toBe("upload-token");
 		expect(upload.headers.get("content-type")).toBe("image/png");
 		expect(upload.headers.get("x-bz-file-name")).toBe("images/cat%20photo.png");
-		expect(upload.headers.get("x-bz-content-sha1")).toBe(await sha1Hex(uploadBytes));
+		expect(upload.headers.get("x-bz-content-sha1")).toBe(sha1Hex(uploadBytes));
 		expect(upload.headers.get("x-bz-info-b2-cache-control")).toBe("public%2C%20max-age%3D300");
 		expect(bytesOf(upload.body)).toEqual(uploadBytes);
 
@@ -488,8 +418,7 @@ describe("native Backblaze B2 uploader", () => {
 			url: "https://download.b2.example.test/file/photos/images/cat%20photo.png?Authorization=download-token",
 			remoteId: "file-id-123",
 		});
-		expect(publication.expiresAt).toBeGreaterThanOrEqual(beforeUpload + 604800000);
-		expect(publication.expiresAt).toBeLessThanOrEqual(afterUpload + 604800000);
+		expectExpiry(publication.expiresAt, beforeUpload, 604800000);
 		expect(publication.delete).toEqual({
 			method: "POST",
 			url: "https://api.b2.example.test/b2api/v2/b2_delete_file_version",

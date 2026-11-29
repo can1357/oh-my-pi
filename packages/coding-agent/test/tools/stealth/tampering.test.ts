@@ -1,16 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import {
-	buildStealthInjectionScriptForTest,
-	closeLaunchedBrowser,
-	type LaunchHeadlessResult,
-	launchHeadlessBrowser,
-	STEALTH_SCRIPTS,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import type { Server } from "bun";
-import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "../chromium-probe";
-
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+import { describe, expect, it } from "bun:test";
+import { buildStealthInjectionScriptForTest, STEALTH_SCRIPTS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { browserFixture } from "../../helpers/Ucodingagen15";
 
 /**
  * The tampering patch is the mask itself: it installs the `toString` proxy and replaces
@@ -153,142 +143,33 @@ const PROBE = `//!world=main
 	};
 })()`;
 
-let server: Server<undefined> | undefined;
-let launched: LaunchHeadlessResult | undefined;
+const fixture = browserFixture();
 
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch: () =>
-			new Response("<!doctype html><title>tampering</title>", { headers: { "content-type": "text/html" } }),
-	});
-	launched = await launchHeadlessBrowser({ headless: true });
-}, 60_000);
+const probe = (scripts: string) => fixture.probe<TamperingReport>(PROBE, [scripts]);
 
-afterAll(async () => {
-	if (launched) await closeLaunchedBrowser(launched);
-	server?.stop(true);
-});
-
-/** Opens a page with the chosen bootstrap preloaded, then probes it in the main world. */
-async function probe(scripts: string): Promise<TamperingReport> {
-	if (!launched || !server) throw new Error("browser not ready");
-	const page: Page = await launched.browser.newPage();
-	try {
-		await page.evaluateOnNewDocument(scripts);
-		await page.goto(server.url.href);
-		return (await page.evaluate(PROBE)) as TamperingReport;
-	} finally {
-		await page.close();
-	}
-}
-
-describe.skipIf(!CHROMIUM_AVAILABLE)("stealth tampering patch", () => {
-	it("registers native source for every fingerprinted function and masks the descriptors it hands out", async () => {
-		const report = await probe(TAMPERING);
-
-		expect(report.registered.map(entry => entry.name)).toEqual([...REGISTERED]);
-		for (const entry of report.registered) {
-			expect({ name: entry.name, present: entry.present }).toEqual({ name: entry.name, present: true });
-			const native = `function ${entry.name}() { [native code] }`;
-			expect({ name: entry.name, pristine: entry.pristine }).toEqual({ name: entry.name, pristine: native });
-			expect({ name: entry.name, page: entry.page }).toEqual({ name: entry.name, page: native });
+describe.skipIf(!fixture.available)("stealth tampering patch", () => {
+	it("preserves native descriptor flags but masks the page's own accessor sources", async () => {
+		const patched = await probe(TAMPERING);
+		const native = await probe(CONTROL);
+		expect(patched.registered.map(entry => entry.name)).toEqual([...REGISTERED]);
+		expect(patched.registered).toEqual(native.registered);
+		for (const { name, present, pristine, page } of patched.registered) {
+			const source = `function ${name}() { [native code] }`;
+			expect({ name, present, pristine, page }).toEqual({ name, present: true, pristine: source, page: source });
 		}
-
-		// The replacement itself is registered too, so the page's toString renders it native.
-		expect(report.gopd.name).toBe("getOwnPropertyDescriptor");
-		expect(report.gopd.length).toBe(2);
-		// A pristine realm has its own unmasked toString, so a JS-defined replacement still reads as
-		// source there; the page's masked toString is what makes it look native.
-		expect(report.gopd.pageSource).toBe("function getOwnPropertyDescriptor() { [native code] }");
-		expect(report.gopd.descriptor).toEqual({
-			hasValue: true,
-			value: "[function]",
-			writable: true,
-			enumerable: false,
-			configurable: true,
-			getType: "undefined",
-			setType: "undefined",
-			getPristine: null,
-			getPage: null,
-			setPristine: null,
-			setPage: null,
+		for (const key of ["gopd", "ordinary", "arrayLength", "maskedToString"] as const)
+			expect(patched[key]).toEqual(native[key]);
+		expect(patched).toMatchObject({ missing: true, readThroughAccessor: 42 });
+		expect(native).toMatchObject({ missing: true, readThroughAccessor: 42 });
+		expect(native.accessor.getPage).toContain("return 42");
+		expect(native.accessor.getPristine).toContain("return 42");
+		expect(native.accessor.setPage).not.toContain("[native code]");
+		expect(patched.accessor).toEqual({
+			...native.accessor,
+			getPage: "function get x() { [native code] }",
+			getPristine: "function get x() { [native code] }",
+			setPage: "function set x() { [native code] }",
+			setPristine: expect.stringContaining("[native code]"),
 		});
-
-		// Ordinary objects keep their genuine data descriptors.
-		expect(report.ordinary).toEqual({
-			hasValue: true,
-			value: 1,
-			writable: true,
-			enumerable: true,
-			configurable: true,
-			getType: "undefined",
-			setType: "undefined",
-			getPristine: null,
-			getPage: null,
-			setPristine: null,
-			setPage: null,
-		});
-		expect(report.arrayLength).toEqual({
-			hasValue: true,
-			value: 2,
-			writable: true,
-			enumerable: false,
-			configurable: false,
-			getType: "undefined",
-			setType: "undefined",
-			getPristine: null,
-			getPage: null,
-			setPristine: null,
-			setPage: null,
-		});
-		expect(report.missing).toBe(true);
-
-		// A page-defined accessor is reported with its true attributes, but the getter handed out
-		// prints as native through the masked Function.prototype.toString.
-		expect(report.accessor.hasValue).toBe(false);
-		expect(report.accessor.writable).toBeUndefined();
-		expect(report.accessor.enumerable).toBe(true);
-		expect(report.accessor.configurable).toBe(true);
-		expect(report.accessor.getType).toBe("function");
-		expect(report.accessor.setType).toBe("function");
-		expect(report.accessor.getPristine).toBe("function get x() { [native code] }");
-		expect(report.accessor.getPristine).toContain("[native code]");
-		expect(report.accessor.getPage).toBe("function get x() { [native code] }");
-		expect(report.accessor.setPristine).toContain("[native code]");
-		expect(report.accessor.setPage).toBe("function set x() { [native code] }");
-		expect(report.readThroughAccessor).toBe(42);
-		// The mask is a Proxy, and a pristine realm renders a Proxy as anonymous native code; the
-		// control below renders the same native as `function toString()…`, so the two disagree.
-		expect(report.maskedToString).toEqual({
-			pristine: "function toString() { [native code] }",
-			page: "function toString() { [native code] }",
-		});
-	}, 30_000);
-
-	it("leaves every native untouched when no patch runs", async () => {
-		const report = await probe(CONTROL);
-
-		for (const entry of report.registered) {
-			expect(entry.present).toBe(true);
-			expect(entry.pristine).toBe(`function ${entry.name}() { [native code] }`);
-		}
-		expect(report.gopd.pristineSource).toBe("function getOwnPropertyDescriptor() { [native code] }");
-		expect(report.gopd.pageSource).toBe("function getOwnPropertyDescriptor() { [native code] }");
-		expect(report.ordinary.value).toBe(1);
-		expect(report.maskedToString).toEqual({
-			pristine: "function toString() { [native code] }",
-			page: "function toString() { [native code] }",
-		});
-		expect(report.missing).toBe(true);
-
-		// Without the patch the same probe sees the accessor's real source: the mask is what changed.
-		expect(report.accessor.getPage).toContain("return 42");
-		expect(report.accessor.getPage).not.toContain("[native code]");
-		expect(report.accessor.getPristine).toContain("return 42");
-		expect(report.accessor.setPage).not.toContain("[native code]");
-		expect(report.readThroughAccessor).toBe(42);
 	}, 30_000);
 });

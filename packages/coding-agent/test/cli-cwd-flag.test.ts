@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as os from "node:os";
-import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { applyStartupCwd } from "@oh-my-pi/pi-coding-agent/cli/startup-cwd";
 import * as utils from "@oh-my-pi/pi-utils";
@@ -15,96 +15,61 @@ afterEach(() => {
 	utils.setProjectDir(originalProjectDir);
 });
 describe("parseArgs — --cwd flag", () => {
-	it("parses --cwd with a space-separated directory", () => {
-		const result = parseArgs(["--cwd", "/work/project", "hello"]);
-
-		expect(result.cwd).toBe("/work/project");
-		expect(result.messages).toEqual(["hello"]);
-	});
-
-	it("parses --cwd=value without leaking the value into messages", () => {
-		const result = parseArgs(["--cwd=/work/project", "hello"]);
-
-		expect(result.cwd).toBe("/work/project");
-		expect(result.messages).toEqual(["hello"]);
-	});
+	it.each([["--cwd", "/work/project"], ["--cwd=/work/project"]].map(options => [options] as const))(
+		"parses cwd from %j without leaking it into the prompt",
+		options => {
+			expect(parseArgs([...options, "hello"])).toMatchObject({ cwd: "/work/project", messages: ["hello"] });
+		},
+	);
 
 	it("parses repeated --config overlays", () => {
-		const result = parseArgs(["--config", "base.yml", "--config=team.yml", "hello"]);
-
-		expect(result.config).toEqual(["base.yml", "team.yml"]);
-		expect(result.messages).toEqual(["hello"]);
-	});
-	it("applies --cwd before session lookup callers read the project directory", async () => {
-		const launchDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cwd-launch-"));
-		const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cwd-target-"));
-		utils.setProjectDir(launchDir);
-
-		const parsed = parseArgs(["--cwd", targetDir, "--continue"]);
-		await applyStartupCwd(parsed);
-
-		expect(parsed.continue).toBe(true);
-		expect(utils.getProjectDir()).toBe(targetDir);
-		expect(utils.normalizePathForComparison(process.cwd())).toBe(utils.normalizePathForComparison(targetDir));
-	});
-
-	it("normalizes a relative --cwd target to the resolved absolute path", async () => {
-		const launchDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cwd-rel-"));
-		const childName = "repo";
-		const childDir = path.join(launchDir, childName);
-		fs.mkdirSync(childDir);
-		utils.setProjectDir(launchDir);
-
-		const parsed = parseArgs(["--cwd", childName]);
-		await applyStartupCwd(parsed);
-
-		// parsed.cwd must be the resolved absolute target, not the raw relative
-		// string that would re-resolve against the new cwd (e.g. repo/repo).
-		expect(path.isAbsolute(parsed.cwd ?? "")).toBe(true);
-		expect(parsed.cwd).toBe(utils.getProjectDir());
-		expect(utils.getProjectDir()).toBe(childDir);
-		// Re-resolving the normalized value against the (now changed) process cwd
-		// is idempotent — no doubled "repo/repo" segment.
-		expect(path.resolve(parsed.cwd ?? "")).toBe(utils.getProjectDir());
-		expect(parsed.cwd?.endsWith(`${childName}${path.sep}${childName}`)).toBe(false);
-	});
-
-	it("reports a clean error when the cwd change is denied", async () => {
-		const launchDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cwd-denied-launch-"));
-		utils.setProjectDir(launchDir);
-		const targetDir = path.join(launchDir, "blocked");
-		const parsed = parseArgs(["--cwd", targetDir]);
-		const chdir = vi.spyOn(process, "chdir").mockImplementation(() => {
-			throw new Error("operation not permitted");
+		expect(parseArgs(["--config", "base.yml", "--config=team.yml", "hello"])).toMatchObject({
+			config: ["base.yml", "team.yml"],
+			messages: ["hello"],
 		});
-
-		try {
-			await expect(applyStartupCwd(parsed)).rejects.toThrow(
-				`Cannot change working directory to ${targetDir}: operation not permitted`,
-			);
-		} finally {
-			chdir.mockRestore();
-		}
-		expect(utils.getProjectDir()).toBe(launchDir);
 	});
 
-	it("appends the macOS permission hint only for permission errors", async () => {
-		const launchDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cwd-hint-launch-"));
-		utils.setProjectDir(launchDir);
-		const targetDir = path.join(launchDir, "blocked");
-		const parsed = parseArgs(["--cwd", targetDir]);
-		const chdir = vi.spyOn(process, "chdir").mockImplementation(() => {
-			throw Object.assign(new Error("operation not permitted"), { code: "EACCES" });
-		});
-
+	it.each([false, true])("applies cwd and normalizes before session lookup (relative: %s)", async relative => {
+		const launch = TempDir.createSync("@omp-cwd-");
 		try {
-			await expect(applyStartupCwd(parsed)).rejects.toThrow(
-				/operation not permitted\. On macOS, grant omp Files & Folders/,
-			);
+			const target = launch.join("repo");
+			fs.mkdirSync(target);
+			utils.setProjectDir(launch.path());
+			const parsed = parseArgs(["--cwd", relative ? "repo" : target, "--continue"]);
+			await applyStartupCwd(parsed);
+			expect(parsed).toMatchObject({ cwd: target, continue: true });
+			expect(utils.getProjectDir()).toBe(target);
+			expect(utils.normalizePathForComparison(process.cwd())).toBe(utils.normalizePathForComparison(target));
 		} finally {
-			chdir.mockRestore();
+			utils.setProjectDir(originalProjectDir);
+			await launch.remove();
 		}
 	});
+
+	it.each([undefined, "EACCES"])(
+		"keeps the old cwd on failure and adds a hint only for permission errors (%s)",
+		async code => {
+			const launch = TempDir.createSync("@omp-cwd-denied-");
+			const target = launch.join("blocked");
+			utils.setProjectDir(launch.path());
+			const chdir = vi.spyOn(process, "chdir").mockImplementation(() => {
+				throw Object.assign(new Error("operation not permitted"), { code });
+			});
+			try {
+				const hint = code
+					? " On macOS, grant omp Files & Folders or Full Disk Access permission for the target directory."
+					: "";
+				await expect(applyStartupCwd(parseArgs(["--cwd", target]))).rejects.toMatchObject({
+					message: `Cannot change working directory to ${target}: operation not permitted.${hint}`,
+				});
+				expect(utils.getProjectDir()).toBe(launch.path());
+			} finally {
+				chdir.mockRestore();
+				utils.setProjectDir(originalProjectDir);
+				await launch.remove();
+			}
+		},
+	);
 
 	it("uses the system temporary directory for Windows home launches", async () => {
 		const home = String.raw`C:\Users\reporter`;
