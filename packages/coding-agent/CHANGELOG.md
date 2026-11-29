@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC form hosts can submit selected-option notes and images alongside form answers ([#20156](https://github.com/can1357/oh-my-pi/issues/20156), [#20469](https://github.com/can1357/oh-my-pi/pull/20469) by [@tingQian](https://github.com/tingQian)).
 ### Breaking Changes
 
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
