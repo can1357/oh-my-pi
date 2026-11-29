@@ -9,6 +9,7 @@
 ### Changed
 
 - The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
+- Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
 - On a bare `@`, Tab now picks a row you highlighted with the arrow keys instead of moving to the next scope.
 - In Tern, what you type after `@` stays in your message. The scope bar shows the best match completing what you typed, the rest of the list reads upward from the bar, and ↑ moves up through it.
 
