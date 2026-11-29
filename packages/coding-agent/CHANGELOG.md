@@ -38,6 +38,7 @@
 - Hindsight auto-recall caps its query at the server's 500-token limit, so long or CJK prompts no longer fail with HTTP 400 "Query too long" ([#17787](https://github.com/can1357/oh-my-pi/issues/17787))
 - Table charts read day-first dates (`9 Oct`, `3–4 paź`) as dates instead of plotting their day numbers, keep units and nouns with non-ASCII letters (`zł`) whole, and no longer read Polish `ok.` ("about") as a status ([#16331](https://github.com/can1357/oh-my-pi/issues/16331))
 - The bash visualization draws an executed script file (an npm global shim such as `codex` on Windows) as the command that ran it, instead of expanding the shim's internals ([#19627](https://github.com/can1357/oh-my-pi/issues/19627))
+- `frame.ariaSnapshot({ diff: true })` returns revisioned results per frame instead of ignoring `diff` ([#16622](https://github.com/can1357/oh-my-pi/issues/16622))
 - LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In Tern, Copy message on a sent prompt copies its images too: pasted into another omp composer, they attach again instead of leaving `[Image #1, …]` markers.
 - Service logs (`o2ctl services logs`, `read proc://<name>`, `omp ps logs`), `notify` lines and `ready.log` matches now read a line the service redrew in place (progress bars, spinners) once, in its last state, instead of piling every redraw and escape sequence onto one line.

@@ -88,6 +88,38 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 		}
 	}, 60_000);
 
+	// #16622: `frame.ariaSnapshot({ diff: true })` ignored `diff` and returned the full text every time.
+	test("revisions frame snapshots per frame across reacquired frame handles", async () => {
+		const { tab: forTab } = browserHarness();
+		const tab = forTab(`snapshot-frame-diff-${crypto.randomUUID()}`);
+		const content = `${Array.from({ length: 24 }, (_, index) => `<p>Frame content ${index}.</p>`).join("")}<button>Run cell</button>`;
+		await tab.open(
+			htmlUrl(`<iframe id="first" srcdoc='${content}'></iframe><iframe id="second" srcdoc='${content}'></iframe>`),
+		);
+		try {
+			const snapshot = async (frame: string) =>
+				browserValue<{ status: string; revision: number; snapshot?: string; delta?: string }>(
+					await tab.run(
+						`return await (await tab.frame(${JSON.stringify(frame)})).ariaSnapshot(undefined, { diff: true });`,
+					),
+				);
+			const first = await snapshot("#first");
+			expect(first).toMatchObject({ status: "full", revision: 1 });
+			expect(first.snapshot).toContain("Frame content 0.");
+			expect(await snapshot("#first")).toMatchObject({ status: "unchanged", revision: 1 });
+			expect(await snapshot("#second")).toMatchObject({ status: "full", revision: 1 });
+			await tab.run(
+				'await (await tab.frame("#first")).evaluate(() => { document.querySelector("button").textContent = "Run all cells"; });',
+			);
+			const changed = await snapshot("#first");
+			expect(changed).toMatchObject({ status: "delta", revision: 2, baseRevision: 1 });
+			expect(changed.delta).toContain("Run all cells");
+			expect(await snapshot("#second")).toMatchObject({ status: "unchanged", revision: 1 });
+		} finally {
+			await tab.close();
+		}
+	}, 60_000);
+
 	test("masks password field values in ARIA snapshots like observe() does", async () => {
 		const { tab: forTab } = browserHarness();
 		const name = `snapshot-password-${crypto.randomUUID()}`;
