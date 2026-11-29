@@ -58,6 +58,65 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// Whether the shell's locale is a UTF-8 one as GNU grep reads it. A GNU
+/// utility sets its locale once, with `setlocale(LC_ALL, "")`, which loads
+/// every category (`LOCALE_CATEGORIES`) from `LC_ALL`, else the category's
+/// own variable, else `LANG`, and changes none where one fails to load: the
+/// process stays in the C locale, whatever `LC_CTYPE` names. So `LC_CTYPE`
+/// counts here only where every category the shell names loads.
+pub(crate) fn locale_is_utf8(host: &Host) -> bool {
+	shell_locale(host, "LC_CTYPE").is_some_and(codeset_is_utf8) && named_categories_load(host)
+}
+
+/// The categories `setlocale(LC_ALL, "")` loads, each with the `newlocale`
+/// mask that loads it: the six POSIX defines, and the six more of glibc.
+#[cfg(unix)]
+const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
+	("LC_CTYPE", libc::LC_CTYPE_MASK),
+	("LC_NUMERIC", libc::LC_NUMERIC_MASK),
+	("LC_TIME", libc::LC_TIME_MASK),
+	("LC_COLLATE", libc::LC_COLLATE_MASK),
+	("LC_MONETARY", libc::LC_MONETARY_MASK),
+	("LC_MESSAGES", libc::LC_MESSAGES_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_PAPER", libc::LC_PAPER_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_NAME", libc::LC_NAME_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_ADDRESS", libc::LC_ADDRESS_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_TELEPHONE", libc::LC_TELEPHONE_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_MEASUREMENT", libc::LC_MEASUREMENT_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_IDENTIFICATION", libc::LC_IDENTIFICATION_MASK),
+];
+
+/// Whether the system loads the locale the shell names for each category of
+/// [`LOCALE_CATEGORIES`] (`LC_ALL`, else the category's own variable, else
+/// `LANG`; a category it names none for is the C locale, which always loads).
+#[cfg(unix)]
+fn named_categories_load(host: &Host) -> bool {
+	// Categories that name the same locale load with one call.
+	let mut groups: Vec<(&str, libc::c_int)> = Vec::new();
+	for &(category, mask) in LOCALE_CATEGORIES {
+		let Some(name) = shell_locale(host, category) else {
+			continue;
+		};
+		match groups.iter_mut().find(|(group, _)| *group == name) {
+			Some((_, masks)) => *masks |= mask,
+			None => groups.push((name, mask)),
+		}
+	}
+	groups.into_iter().all(|(name, masks)| locale_loadable(name, masks))
+}
+
+/// Windows has no system locale to load.
+#[cfg(not(unix))]
+fn named_categories_load(_: &Host) -> bool {
+	true
+}
+
 /// Parses a locale name the way uucore parses the process one:
 /// `language_TERRITORY[.codeset][@modifier]` becomes a BCP 47 locale plus
 /// whether the codeset is UTF-8. `None` means the C locale: C/POSIX, or a name

@@ -911,11 +911,13 @@ fn build_matcher(
 ) -> Result<Engine, String> {
 	// In the C locale each byte is a character, as GNU grep reads it: `.` and
 	// a bracket expression match one byte, and the classes, word edges and
-	// case folding are ASCII. A pattern byte that is not UTF-8 reaches grep as
-	// U+FFFD (the shell's and `-f`'s lossy reading), which only the Unicode
-	// matcher reads as one character, as before.
-	let ctype_utf8 = locale::ctype_is_utf8(host);
-	let utf8 = ctype_utf8
+	// case folding are ASCII. grep is in the C locale where any category the
+	// shell names cannot load, whatever `LC_CTYPE` names
+	// ([`locale::locale_is_utf8`]). A pattern byte that is not UTF-8 reaches
+	// grep as U+FFFD (the shell's and `-f`'s lossy reading), which only the
+	// Unicode matcher reads as one character, as before.
+	let locale_utf8 = locale::locale_is_utf8(host);
+	let utf8 = locale_utf8
 		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
@@ -940,7 +942,7 @@ fn build_matcher(
 
 	// GNU reads `-i` by the locale: glibc's case rules in a UTF-8 one, its
 	// dfa's in the C locale ([`bre::RangeCase`]).
-	let utf8_fold = ignore_case && ctype_utf8;
+	let utf8_fold = ignore_case && locale_utf8;
 	let case = if utf8_fold {
 		bre::RangeCase::Folded
 	} else if ignore_case {
@@ -993,7 +995,7 @@ fn build_matcher(
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
-		if ctype_utf8
+		if locale_utf8
 			&& let Some(letters) = utf8_letter_patterns(&translated, ignore_case)
 			&& let Ok(matcher) =
 				build_default_matcher(&utf8_classes_builder(&builder), &letters, patterns, utf8)
@@ -1017,7 +1019,7 @@ fn build_matcher(
 				.map_err(|error| error.gnu_message().to_owned())
 		})
 		.collect::<Result<Vec<_>, _>>()?;
-	if ctype_utf8
+	if locale_utf8
 		&& let Some(letters) = utf8_letter_patterns(&patterns, ignore_case)
 		&& let Ok(matcher) = utf8_classes_builder(&builder).build_many(&letters)
 	{
@@ -3387,6 +3389,110 @@ mod tests {
 			let (out, err) = (capture.out(), capture.err());
 			if (code, out.as_str()) != expected {
 				failed.push(format!("grep {args:?} on {stdin:?}: {code}, {out:?}: {err}"));
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// GNU grep 3.11 (Debian 13, measured) sets its locale with
+	/// `setlocale(LC_ALL, "")`, which loads each of the twelve categories from
+	/// `LC_ALL`, else the category's own variable, else `LANG` (an empty value
+	/// is no value), and where one fails to load it changes none: grep stays in
+	/// the C locale, whatever `LC_CTYPE` names. With `LANG=C.UTF-8` and
+	/// `LC_COLLATE=xx_YY.UTF-8`, a locale the system lacks, `é` is two
+	/// characters and no letter, `-i` folds ASCII letters alone and `\w` and
+	/// `-P` read bytes; an `LC_ALL` that loads ends the search for any other
+	/// variable. Each count and exit status is GNU grep's. Regressed: only
+	/// `LC_CTYPE` was read, so grep took the UTF-8 locale in all of these, and
+	/// the letter classes held `é`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_category_the_system_cannot_load_leaves_grep_in_the_c_locale_as_gnu() {
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		// Each row counts the line `é`: the UTF-8 locale counts it, the C locale
+		// does not.
+		const UTF8: (i32, &str) = (0, "1\n");
+		const C: (i32, &str) = (1, "0\n");
+		const MISSING: &str = "xx_YY.UTF-8";
+		const LETTER: &[&str] = &["-c", "[[:alpha:]]"];
+		// A missing `LANG` beside a `LC_CTYPE` that loads, and a `LC_ALL` that
+		// loads beside a missing category, which ends the search for it.
+		let mut rows: Vec<(Vec<(&str, &str)>, &[&str], (i32, &str))> = vec![
+			(vec![("LANG", MISSING), ("LC_CTYPE", "C.UTF-8")], LETTER, C),
+			(vec![("LC_ALL", "C.UTF-8"), ("LC_COLLATE", MISSING)], LETTER, UTF8),
+		];
+		// Each category but `LC_CTYPE` missing in turn, where `LANG` or
+		// `LC_CTYPE` names the UTF-8 locale.
+		let categories: &[&str] = &[
+			"LC_NUMERIC",
+			"LC_TIME",
+			"LC_COLLATE",
+			"LC_MONETARY",
+			"LC_MESSAGES",
+			#[cfg(all(target_os = "linux", target_env = "gnu"))]
+			"LC_PAPER",
+			#[cfg(all(target_os = "linux", target_env = "gnu"))]
+			"LC_NAME",
+			#[cfg(all(target_os = "linux", target_env = "gnu"))]
+			"LC_ADDRESS",
+			#[cfg(all(target_os = "linux", target_env = "gnu"))]
+			"LC_TELEPHONE",
+			#[cfg(all(target_os = "linux", target_env = "gnu"))]
+			"LC_MEASUREMENT",
+			#[cfg(all(target_os = "linux", target_env = "gnu"))]
+			"LC_IDENTIFICATION",
+		];
+		for &category in categories {
+			for loaded in [("LANG", "C.UTF-8"), ("LC_CTYPE", "C.UTF-8")] {
+				rows.push((vec![loaded, (category, MISSING)], LETTER, C));
+			}
+		}
+		// What else the C locale changes, in the first environment.
+		for args in [
+			&["-c", "^.$"][..],
+			&["-ci", "É"],
+			&["-c", r"\w"],
+			&["-c", r"[[:alpha:]]\{1,40\}"],
+			&["-c", "-e", "[[:alpha:]]", "-e", "x"],
+			&["-Pc", "^.$"],
+			&["-Fic", "É"],
+		] {
+			rows.push((vec![("LANG", "C.UTF-8"), ("LC_COLLATE", MISSING)], args, C));
+		}
+		// Precedence, empty values and locales that load.
+		for (env, expected) in [
+			(vec![("LC_CTYPE", "C.UTF-8")], UTF8),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "C")], UTF8),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "POSIX")], UTF8),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LC_TIME", MISSING)], C),
+			(vec![("LC_ALL", MISSING), ("LC_CTYPE", "C.UTF-8")], C),
+			(vec![("LC_ALL", "C.UTF-8"), ("LANG", MISSING)], UTF8),
+			(vec![("LC_ALL", "C.UTF-8"), ("LC_CTYPE", MISSING)], UTF8),
+			(vec![("LC_ALL", "C.UTF-8"), ("LANGUAGE", MISSING)], UTF8),
+			(vec![("LC_ALL", ""), ("LANG", "C.UTF-8")], UTF8),
+			(vec![("LANG", "C.UTF-8"), ("LC_CTYPE", "")], UTF8),
+			(vec![("LANG", "C.UTF-8"), ("LC_COLLATE", "")], UTF8),
+			(vec![("LANG", MISSING), ("LC_COLLATE", ""), ("LC_CTYPE", "C.UTF-8")], C),
+			(vec![("LANG", "C.UTF-8"), ("LC_CTYPE", "C")], C),
+			(vec![("LANG", "C"), ("LC_CTYPE", "C.UTF-8")], UTF8),
+			(vec![("LANG", "C.UTF-8"), ("LC_CTYPE", MISSING)], C),
+		] {
+			rows.push((env, LETTER, expected));
+		}
+		let mut failed = Vec::new();
+		for (env, args, expected) in rows {
+			let (mut host, capture) = Host::for_test_async("grep", "é\n", "/");
+			for (key, value) in &env {
+				host.set_test_var(key, value);
+			}
+			let code = run_parsed(args, &mut host).await;
+			if (code, capture.out().as_str()) != expected {
+				failed.push(format!("{env:?} grep {args:?}: {code}, {:?}: {}", capture.out(), capture.err()));
 			}
 		}
 		assert!(failed.is_empty(), "{failed:#?}");
