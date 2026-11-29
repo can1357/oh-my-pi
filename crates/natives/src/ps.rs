@@ -234,43 +234,75 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 /// the Unix epoch.
 #[cfg(target_os = "linux")]
 fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
-	// SAFETY: sysconf and clock_gettime read process-global constants.
-	let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-	if hz <= 0 {
-		return None;
+	use std::sync::OnceLock;
+
+	// One process-wide offset. Recomputing CLOCK_REALTIME - CLOCK_BOOTTIME
+	// on every scan can leave a gap between the two clock reads, so
+	// `ownedTagged()` may treat a still-running owner as a reused pid.
+	static OFFSET: OnceLock<(f64, f64)> = OnceLock::new();
+	if OFFSET.get().is_none() {
+		let _ = OFFSET.set((boot_secs()?, clk_tck()?));
 	}
-	let stat = std::fs::read_to_string("/proc/stat").ok()?;
-	let boot_secs: f64 = stat
+	let &(boot_secs, hz) = OFFSET.get()?;
+	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+}
+
+/// Ticks per second from `sysconf(_SC_CLK_TCK)`.
+#[cfg(target_os = "linux")]
+fn clk_tck() -> Option<f64> {
+	// SAFETY: sysconf reads a process-global constant.
+	let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+	(hz > 0).then_some(hz as f64)
+}
+
+/// Seconds from the Unix epoch to kernel boot: `/proc/stat`'s `btime`, or
+/// `CLOCK_REALTIME - CLOCK_BOOTTIME` when that file is unreadable.
+#[cfg(target_os = "linux")]
+fn boot_secs() -> Option<f64> {
+	boot_secs_from_proc_stat().or_else(boot_secs_from_clock)
+}
+
+/// Kernel boot time from the `btime` line of `/proc/stat`.
+#[cfg(target_os = "linux")]
+fn boot_secs_from_proc_stat() -> Option<f64> {
+	let stat = {
+		#[cfg(test)]
+		{
+			// The EACCES regression points this at an unreadable file so the
+			// fallback is reached in a fresh process, before OFFSET is set.
+			match std::env::var_os("OMP_PS_TEST_PROC_STAT_PATH") {
+				Some(path) => std::fs::read_to_string(path),
+				None => std::fs::read_to_string("/proc/stat"),
+			}
+		}
+		#[cfg(not(test))]
+		std::fs::read_to_string("/proc/stat")
+	}
+	.ok()?;
+	stat
 		.lines()
 		.find_map(|line| line.strip_prefix("btime "))?
 		.trim()
 		.parse()
 		.ok()
-		// Some hardened kernels (e.g. Android with SELinux) deny reads of
-		// /proc/stat; derive the boot time from the clock instead. CLOCK_BOOTTIME
-		// counts since boot including suspend, so realtime - boottime is the
-		// epoch second at boot.
-		.or_else(|| {
-			let mut realtime = libc::timespec {
-				tv_sec:  0,
-				tv_nsec: 0,
-			};
-			let mut boottime = libc::timespec {
-				tv_sec:  0,
-				tv_nsec: 0,
-			};
-			// SAFETY: see above.
-			let ok = unsafe {
-				libc::clock_gettime(libc::CLOCK_REALTIME, &mut realtime) == 0
-					&& libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boottime) == 0
-			};
-			ok.then(|| {
-				realtime.tv_sec as f64 + realtime.tv_nsec as f64 / 1e9
-					- (boottime.tv_sec as f64 + boottime.tv_nsec as f64 / 1e9)
-			})
-		})?;
-	let hz = hz as f64;
-	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+}
+
+/// Kernel boot time from the clock. CLOCK_BOOTTIME counts since boot
+/// including suspend, so realtime - boottime is the epoch second at boot.
+/// Some hardened kernels (e.g. Android with SELinux) deny `/proc/stat`.
+#[cfg(target_os = "linux")]
+fn boot_secs_from_clock() -> Option<f64> {
+	let mut realtime = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+	let mut boottime = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+	// SAFETY: both output pointers refer to valid, writable timespecs.
+	let ok = unsafe {
+		libc::clock_gettime(libc::CLOCK_REALTIME, &mut realtime) == 0
+			&& libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boottime) == 0
+	};
+	ok.then(|| {
+		realtime.tv_sec as f64 + realtime.tv_nsec as f64 / 1e9
+			- (boottime.tv_sec as f64 + boottime.tv_nsec as f64 / 1e9)
+	})
 }
 
 /// Converts a kernel start time (µs since the epoch on macOS, the unit of
@@ -818,5 +850,83 @@ wait"#,
 			Some(std::fs::canonicalize(&log).unwrap())
 		);
 		assert_eq!(files.stderr, None, "/dev/null is no regular file");
+	}
+
+	/// Isolated child of [`proc_stat_eacces_scan_reports_live_pid`]: runs
+	/// with `/proc/stat` replaced by an unreadable file so the clock
+	/// fallback is the first (and cached) boot-time source.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "a child process of proc_stat_eacces_scan_reports_live_pid"]
+	fn proc_stat_eacces_child() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let Some(path) = std::env::var_os("OMP_PS_TEST_PROC_STAT_PATH") else {
+			return;
+		};
+		let err = std::fs::read_to_string(&path).expect_err("override must be unreadable");
+		assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+		assert_eq!(
+			std::fs::metadata(&path)
+				.expect("override metadata")
+				.permissions()
+				.mode()
+				& 0o777,
+			0
+		);
+		assert!(
+			super::boot_secs_from_proc_stat().is_none(),
+			"unreadable /proc/stat must not yield btime"
+		);
+		assert!(super::boot_secs_from_clock().is_some(), "clock fallback");
+		let me = std::process::id() as i32;
+		let first = process_info(vec![me]).expect("scan despite unreadable /proc/stat");
+		assert_eq!(first.len(), 1, "the live child");
+		assert_eq!(first[0].pid, me);
+		let now = now_ms();
+		assert!(
+			(now - 60_000.0..=now + 60_000.0).contains(&first[0].started_at),
+			"start time {} is about now ({now})",
+			first[0].started_at
+		);
+		// A recomputed CLOCK_REALTIME - CLOCK_BOOTTIME can drift between
+		// scans; the cached offset must keep the same pid's start stable.
+		std::thread::sleep(Duration::from_millis(20));
+		let second = process_info(vec![me]).expect("second scan");
+		assert_eq!(second[0].pid, me);
+		assert_eq!(
+			second[0].started_at, first[0].started_at,
+			"boot-time offset must be shared across lookups"
+		);
+	}
+
+	/// Forces `/proc/stat` to fail with `EACCES` in a fresh process and
+	/// checks that the scan still reports a live pid with a plausible start.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn proc_stat_eacces_scan_reports_live_pid() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join("stat");
+		std::fs::write(&path, "btime 0\n").expect("write unreadable stat");
+		let mut perms = std::fs::metadata(&path)
+			.expect("stat metadata")
+			.permissions();
+		perms.set_mode(0o000);
+		std::fs::set_permissions(&path, perms).expect("chmod 000");
+
+		let output = Command::new(test_binary())
+			.args(["ps::tests::proc_stat_eacces_child", "--exact", "--ignored"])
+			.env("OMP_PS_TEST_PROC_STAT_PATH", &path)
+			.output()
+			.expect("spawn eacces child");
+		assert!(
+			output.status.success(),
+			"eacces child failed ({:?}):\n{}{}",
+			output.status,
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
 	}
 }
