@@ -49,7 +49,7 @@ describe("JsonLexer string scan", () => {
 
 	it("does not reinterpret a wrapped delimiter as an escape while streaming", () => {
 		const value = `${"abc".repeat(32)}\`,next`;
-		const lexer = new JsonLexer(`\`${value}`, "incoming");
+		const lexer = new JsonLexer(`\`${value}`, "streaming");
 		expect(lexer.string(0x10060)).toEqual({ value, complete: false, stableLen: value.length });
 	});
 
@@ -128,7 +128,7 @@ describe("JsonLexer string scan", () => {
 
 	it("keeps a trailing split escape unstable after skipping a long run", () => {
 		const prefix = "x".repeat(128);
-		expect(new JsonLexer(`"${prefix}\\uD83D`, "incoming").string(QUOTE)).toEqual({
+		expect(new JsonLexer(`"${prefix}\\uD83D`, "streaming").string(QUOTE)).toEqual({
 			value: `${prefix}\ud83d`,
 			stableLen: prefix.length,
 			complete: false,

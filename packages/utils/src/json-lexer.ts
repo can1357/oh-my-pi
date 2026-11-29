@@ -1,8 +1,7 @@
 /**
- * Tolerant JSON lexer shared by the final parser (`parseJsonWithRepair`), the
- * streaming partial builder (`parseStreamingJson`), and the incoming cursors
- * (`IncomingDoc`). {@link JsonLexerMode} selects how truncation and unescaped
- * inner double quotes are treated.
+ * Tolerant JSON lexer shared by the final parser (`parseJsonWithRepair`) and the
+ * streaming partial builder (`parseStreamingJson`). {@link JsonLexerMode} selects
+ * how truncation and unescaped inner double quotes are treated.
  *
  * The grammar is a forgiving superset of JSON covering malformations commonly
  * produced by language models:
@@ -148,10 +147,8 @@ function skipInsignificant(s: string, i: number): number {
  * - `strict`: final parse — complete input required, double quotes close strictly.
  * - `streaming`: mid-stream snapshot — incomplete tokens tolerated and unescaped
  *   inner double quotes recovered for display.
- * - `incoming`: incremental typed pulls — incomplete tokens tolerated, but double
- *   quotes close strictly so pulled values match the final parse.
  */
-export type JsonLexerMode = "strict" | "streaming" | "incoming";
+export type JsonLexerMode = "strict" | "streaming";
 
 /** Decoded state of a string token at the current streaming edge. */
 export interface JsonStringProgress {

@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine: `{% if %}`, `{% for %}`, `{{ value | filter }}`; `prompt.registerHelper`, partials and `{{{ }}}` are gone, a value that is `undefined` throws unless the render is lenient, and interpolated values are no longer reformatted.
+- Removed `IncomingDoc`, `IncomingFeed` and `IncomingJsonError` (`@oh-my-pi/pi-utils/incoming-json`) and `RingBuffer` (`@oh-my-pi/pi-utils/ring`).
 
 ### Added
 
