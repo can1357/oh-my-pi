@@ -23,6 +23,7 @@ import {
 	planPriority,
 	type ApiKeyCandidate,
 	type ApiKeySelection,
+	type CredentialSelection,
 	type OAuthCandidate,
 	type OAuthSelection,
 	type RankedApiKeyCandidate,
@@ -112,6 +113,19 @@ export interface CredentialSelectorDeps {
 }
 
 /** Picks which stored credential serves a request: ordering, usage ranking, OAuth refresh ladder. */
+/** Candidates without a usage read (the prefetch timed out), in `order`, each carrying the block `blockedUntilFor` reports. */
+function unmeasuredUsageResults<T extends AuthCredential>(
+	order: readonly number[],
+	credentials: readonly CredentialSelection<T>[],
+	blockedUntilFor: (selection: CredentialSelection<T>) => number | undefined,
+): Array<UsageRankingResult<T> | null> {
+	return order.map(idx => {
+		const selection = credentials[idx];
+		if (!selection) return null;
+		return { selection, usage: null, usageChecked: false, blockedUntil: blockedUntilFor(selection) };
+	});
+}
+
 export class CredentialSelector {
 	/** Tracks next credential index per provider:type key for round-robin distribution (non-session use). */
 	#providerRoundRobinIndex: Map<string, number> = new Map();
@@ -261,33 +275,15 @@ export class CredentialSelector {
 			}),
 		);
 		const usageResults = await this.#awaitUsageWithTimeout(usagePromise, () =>
-			args.order.map(idx => {
-				const selection = args.credentials[idx];
-				if (!selection) return null;
-				return { selection, usage: null, usageChecked: false, blockedUntil: blockedUntilFor(selection) };
-			}),
+			unmeasuredUsageResults(args.order, args.credentials, blockedUntilFor),
 		);
 
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
 			const { selection, usage, usageChecked } = result;
-			const scopedLimits = usage ? scopedUsageLimits(strategy, usage, args.rankingContext) : undefined;
-			const blockedUntil =
-				result.blockedUntil ??
-				(scopedLimits &&
-					this.#blockIfUsageExhausted(
-						args.provider,
-						args.providerKey,
-						selection.index,
-						scopedLimits,
-						args.blockScope,
-						nowMs,
-					));
+			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs);
 			const blocked = blockedUntil !== undefined;
-			const windows = usage ? strategy.findWindowLimits(usage, args.rankingContext) : undefined;
-			const primary = windows?.primary;
-			const secondary = windows?.secondary;
 			const usageMeasured = primary !== undefined || secondary !== undefined;
 			const primaryUncapped = primary === undefined && secondary !== undefined;
 			ranked.push({
@@ -463,6 +459,34 @@ export class CredentialSelector {
 	}
 
 	/**
+	 * A ranked candidate's usage gate: its existing block, else a block recorded now when its scoped
+	 * limits are exhausted, plus the primary/secondary windows ranking reads. Without a strategy or a
+	 * usage report there is nothing to gate on.
+	 */
+	#gateOnUsage(
+		scope: { provider: string; providerKey: string; rankingContext: CredentialRankingContext; blockScope?: string },
+		result: { selection: { index: number }; usage: UsageReport | null; blockedUntil: number | undefined },
+		strategy: CredentialRankingStrategy | undefined,
+		nowMs: number,
+	): { blockedUntil: number | undefined; primary: UsageLimit | undefined; secondary: UsageLimit | undefined } {
+		const { usage } = result;
+		const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, scope.rankingContext) : undefined;
+		const blockedUntil =
+			result.blockedUntil ??
+			(scopedLimits &&
+				this.#blockIfUsageExhausted(
+					scope.provider,
+					scope.providerKey,
+					result.selection.index,
+					scopedLimits,
+					scope.blockScope,
+					nowMs,
+				));
+		const windows = usage && strategy ? strategy.findWindowLimits(usage, scope.rankingContext) : undefined;
+		return { blockedUntil, primary: windows?.primary, secondary: windows?.secondary };
+	}
+
+	/**
 	 * Block a credential until its usage resets when its scoped limits are exhausted.
 	 * Returns the block expiry, or undefined when the limits still allow requests.
 	 */
@@ -585,32 +609,15 @@ export class CredentialSelector {
 			}),
 		);
 		const usageResults = await this.#awaitUsageWithTimeout(usagePromise, () =>
-			args.order.map(idx => {
-				const selection = args.credentials[idx];
-				return selection ? { selection, usage: null, usageChecked: false, blockedUntil: undefined } : null;
-			}),
+			unmeasuredUsageResults(args.order, args.credentials, () => undefined),
 		);
 
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
 			const { selection, usage, usageChecked } = result;
-			const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, args.rankingContext) : undefined;
-			const blockedUntil =
-				result.blockedUntil ??
-				(scopedLimits &&
-					this.#blockIfUsageExhausted(
-						args.provider,
-						args.providerKey,
-						selection.index,
-						scopedLimits,
-						args.blockScope,
-						nowMs,
-					));
+			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs);
 			const blocked = blockedUntil !== undefined;
-			const windows = usage && strategy ? strategy.findWindowLimits(usage, args.rankingContext) : undefined;
-			const primary = windows?.primary;
-			const secondary = windows?.secondary;
 			const remainingFraction = remainingUsageFraction(strategy, usage, args.rankingContext, nowMs);
 			const usageMeasured =
 				strategy === undefined ? remainingFraction !== undefined : primary !== undefined || secondary !== undefined;
