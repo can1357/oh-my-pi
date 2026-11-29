@@ -19,6 +19,8 @@
 - Fixed shell `grep -z` ending `-c` counts, `-l` and `-L` file names and the `--` context separator with NUL instead of a newline, as GNU grep does ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the bash tool's built-in `xargs`, `find -exec` and `env` treating a directory as a missing command and running a script whose `#!` interpreter is missing or not executable; such a command is now refused before it runs, as `execve` refuses it ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the shell's `read -t` ignoring its timeout on input that never blocks (`read -t 0.5 x < /dev/zero`), and a cancelled command leaving such a read running ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism))
+- Resolved macOS word language for completions, spelling guesses, and autocorrection through the text's script orthography map so multi-lingual input does not revert to the primary system language ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
+- Limited macOS autocorrection to words the spelling pass flags, so a word the checker accepts (e.g. `artifacts`) is no longer rewritten to a variant it would flag (`artefacts`) ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
 
 ## [19.3.0] - 2026-11-28
 
