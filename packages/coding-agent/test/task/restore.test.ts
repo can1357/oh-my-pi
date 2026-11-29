@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -10,30 +9,12 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
-import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
-const zeroUsage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { taskResult } from "../helpers/Ucodingagen10";
 
 function assistant(fields: Partial<AssistantMessage>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: zeroUsage,
-		stopReason: "stop",
-		timestamp: Date.now(),
-		...fields,
-	};
+	return { ...createAssistantMessage("all done"), model: "claude-sonnet-4-5", ...fields };
 }
 
 /** A turn the process died in, mid tool call (no result, no exit record). */
@@ -45,10 +26,7 @@ const cutOff: Message[] = [
 	}),
 ];
 /** A turn that ended on the model's own answer. */
-const finished: Message[] = [
-	{ role: "user", content: "work", timestamp: Date.now() },
-	assistant({ content: [{ type: "text", text: "all done" }] }),
-];
+const finished: Message[] = [{ role: "user", content: "work", timestamp: Date.now() }, assistant({})];
 
 /** Writes subagent `id`'s transcript under the main session `mainFile`, with its spawn contract. */
 async function writeSubagent(
@@ -95,27 +73,18 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(mainFile, cwd, "Cut", cutOff, "scout");
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		const killed = await writeSubagent(mainFile, cwd, "Killed", cutOff);
-		await fs.writeFile(getAgentTombstonePath(killed), "");
+		await Bun.write(getAgentTombstonePath(killed), "");
 
 		manager = new AsyncJobManager({});
 		const delivered: string[] = [];
 		manager.registerDeliverySink(MAIN_AGENT_ID, jobId => {
 			delivered.push(jobId);
 		});
-		const result: SingleResult = {
-			index: 0,
-			id: "Cut",
-			agent: "Cut",
+		const result = taskResult("Cut", "Cut", {
 			agentSource: "user",
 			task: "Cut task",
-			exitCode: 0,
 			output: "finished after the restart",
-			stderr: "",
-			truncated: false,
-			durationMs: 5,
-			tokens: 0,
-			requests: 1,
-		};
+		});
 		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(result);
 		const restoreTurn = vi.fn(async () => true);
 		const session = {

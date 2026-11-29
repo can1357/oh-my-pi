@@ -32,9 +32,26 @@ const TRAIL = 7;
 const HIGH = 0.65;
 const MID = 0.22;
 
+/** Graphemes of recently shimmered texts: a shimmer repaints the same text every frame. */
+const graphemeCache = new Map<string, readonly string[]>();
+const GRAPHEME_CACHE_MAX = 64;
+
+/** `text`'s graphemes, escape sequences dropped. */
+function graphemesOf(text: string): readonly string[] {
+	let graphemes = graphemeCache.get(text);
+	if (graphemes === undefined) {
+		if (graphemeCache.size >= GRAPHEME_CACHE_MAX) graphemeCache.clear();
+		graphemes = pieces(text)
+			.filter(piece => !piece.escape)
+			.map(piece => piece.text);
+		graphemeCache.set(text, graphemes);
+	}
+	return graphemes;
+}
+
 /** Plain `text` lit by the shimmer at terminal time `now` (ms), one styled run per tier change. */
 export function shimmerText(text: string, now: number, mode: ShimmerMode, tiers: ShimmerTiers): string {
-	const graphemes = pieces(text).filter(piece => !piece.escape);
+	const graphemes = graphemesOf(text);
 	const total = graphemes.length;
 	if (total === 0) return "";
 	const travel = (now / 1000) * SPEED;
@@ -51,7 +68,7 @@ export function shimmerText(text: string, now: number, mode: ShimmerMode, tiers:
 			run = "";
 		}
 		runTier = tier;
-		run += graphemes[i]!.text;
+		run += graphemes[i]!;
 	}
 	if (run !== "" && runTier) out += tiers[runTier](run);
 	return out;

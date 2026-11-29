@@ -39,6 +39,7 @@ import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../sessi
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
+	cardQuestion,
 	choiceValue,
 	defaultFormData,
 	fieldError,
@@ -48,10 +49,18 @@ import {
 	type OptionNote,
 	textValue,
 } from "../../tools/html-form/data";
-import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText, type TextField } from "../../tools/html-form/parse";
+import {
+	type ChoiceField,
+	type HtmlForm,
+	parseHtmlForm,
+	spansText,
+	type SwipeCard,
+	type TextField,
+} from "../../tools/html-form/parse";
 import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
-import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../ui/forms/html-form";
+import { formMedia, HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../ui/forms/html-form";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
+import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
 import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
@@ -87,6 +96,8 @@ function guestAskHelpText(enterAction: string, extra = ""): string {
 const ASK_OTHER_OPTION = "Other (type your own)";
 const ASK_CHAT_OPTION = "Chat about this";
 const ASK_NEXT_OPTION = "Next →";
+/** The guest's row leaving a `<booldeck>` card unanswered. */
+const ASK_SKIP_CARD_OPTION = "Skip";
 /** What an inline ask warns while sending the composer's draft would skip it. */
 const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 
@@ -157,6 +168,19 @@ function focusKind(...kinds: string[]): OverlayOptions {
 			return root;
 		},
 	};
+}
+
+/**
+ * The clock an ask's countdown reads, ticking while one runs (`timeout` set). Call inside the ask's view: its
+ * cleanup stops the ticks.
+ */
+function askClock(timeout: number | undefined): () => number {
+	const now = signal(Date.now());
+	if (timeout !== undefined) {
+		const ticker = setInterval(() => now.set(Date.now()), Math.min(250, Math.max(1, timeout)));
+		onCleanup(() => clearInterval(ticker));
+	}
+	return now;
 }
 
 /** What a form held beyond its defaults (changed values, saved notes); undefined when nothing was given. */
@@ -752,9 +776,10 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * An agent-written HTML form in the composer's place ({@link HtmlFormDialog}). A collab
-	 * guest answers it field by field — a select per choice group, an editor per text field —
-	 * and the first side to finish wins, as {@link showAskDialog}.
+	 * An agent-written HTML form in the composer's place: a `<booldeck>` deck as a stack of cards
+	 * ({@link SwipeDeckDialog}), any other form whole ({@link HtmlFormDialog}). A collab guest answers
+	 * it field by field — a select per choice group and per card, an editor per text field — and the
+	 * first side to finish wins, as {@link showAskDialog}.
 	 */
 	async showFormDialog(
 		html: string,
@@ -763,7 +788,8 @@ export class ExtensionUiController {
 		const form = parseHtmlForm(html);
 		return this.#raceGuestDialog(
 			dialogOptions,
-			options => this.#showLocalFormDialog(form, options),
+			options =>
+				form.cards.length > 0 ? this.#showLocalSwipeDeck(form, options) : this.#showLocalFormDialog(form, options),
 			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
 	}
@@ -931,22 +957,15 @@ export class ExtensionUiController {
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions?.timeout;
 			const slot = this.#mountAsk(
-				() => {
-					// The form's countdown reads the clock reactively: tick it while one runs.
-					const now = signal(Date.now());
-					if (timeout !== undefined) {
-						const ticker = setInterval(() => now.set(Date.now()), Math.min(250, Math.max(1, timeout)));
-						onCleanup(() => clearInterval(ticker));
-					}
-					return HtmlFormDialog({
+				() =>
+					HtmlFormDialog({
 						model,
 						media,
-						now,
+						now: askClock(timeout),
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
-					});
-				},
+					}),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
@@ -982,11 +1001,59 @@ export class ExtensionUiController {
 		});
 	}
 
+	/** A `<booldeck>` deck in the composer's place ({@link SwipeDeckDialog}). */
+	#showLocalSwipeDeck(
+		form: HtmlForm,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+	): Promise<ExtensionFormDialogResult | undefined> {
+		const prompt = { kind: "question", msg: cardQuestion(form.cards[0]!) } as const;
+		return this.#presentDialog<ExtensionFormDialogResult>(prompt, dialogOptions?.signal, settle => {
+			const model = new SwipeDeckModel(
+				form,
+				{
+					onSubmit: data => settle({ data }),
+					onCancel: () => settle(undefined),
+					onTimeout: data => {
+						dialogOptions?.onTimeout?.();
+						settle({ data, timedOut: true });
+					},
+					claimKeys: () => this.focusAsk(),
+					releaseKeys: () => this.#focusComposer(),
+				},
+				{ focused: false, native: () => this.ctx.shell.native() },
+			);
+			const media = formMedia(form, this.ctx.sessionManager.getCwd());
+			const timeout = dialogOptions?.timeout;
+			const slot = this.#mountAsk(
+				() =>
+					SwipeDeckDialog({
+						model,
+						media,
+						now: askClock(timeout),
+						timeout,
+						terminalRows: () => this.ctx.shell.size().rows,
+						skipNotice: () => this.#skipNotice(),
+					}),
+				focused => model.focused.set(focused),
+				() => swipeDeckKeyHints(model),
+			);
+			return () => {
+				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+				if (dialogOptions?.signal?.aborted) {
+					const given = givenFormAnswers(form, model.data(), []);
+					if (given) dialogOptions.onAbandon?.(given);
+				}
+				slot.unmount();
+			};
+		});
+	}
+
 	/**
 	 * A guest's run through the form: every named field in order, each choice
 	 * group as a select (defaults preselected), each text field as an editor
-	 * prefilled with its value. An answer breaking the form's rules is asked
-	 * again with the reason; sending the same text again keeps it.
+	 * prefilled with its value, then each named card as a select of its two
+	 * sides and Skip. An answer breaking the form's rules is asked again with
+	 * the reason; sending the same text again keeps it.
 	 */
 	async #runGuestForm(
 		host: CollabHost,
@@ -1006,7 +1073,40 @@ export class ExtensionUiController {
 			if (result.kind === "cancelled") return undefined;
 			if (result.value !== undefined) data[field.name] = result.value;
 		}
+		for (const card of form.cards) {
+			if (!card.name) continue;
+			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal);
+			if (result.kind === "unavailable") return "unavailable";
+			if (result.kind === "cancelled") return undefined;
+			if (result.value !== undefined) data[card.name] = result.value;
+		}
 		return { data };
+	}
+
+	/** A guest's verdict on a card: `true`/`false` for its two sides, nothing for Skip. */
+	async #runGuestCard(
+		host: CollabHost,
+		card: SwipeCard,
+		question: string,
+		signal: AbortSignal,
+	): Promise<GuestFieldResult> {
+		const rows = disambiguateDisplayLabels(
+			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
+			[ASK_SKIP_CARD_OPTION],
+		);
+		const choice = await this.#requestGuestUiString(
+			host,
+			{
+				kind: "select",
+				title: question,
+				options: [...rows, ASK_SKIP_CARD_OPTION],
+				helpText: guestAskHelpText("select"),
+			},
+			signal,
+		);
+		if (choice.kind !== "answered") return choice;
+		const picked = rows.indexOf(choice.value);
+		return { kind: "answered", value: picked === 0 ? true : picked === 1 ? false : undefined };
 	}
 
 	async #runGuestFormChoice(
@@ -1666,7 +1766,6 @@ export class ExtensionUiController {
 						get closed() {
 							return handle?.closed ?? true;
 						},
-						isFocused: () => handle?.isFocused() ?? false,
 						close: () => handle?.close(),
 						isFocused: () => {
 							if (!handle || handle.closed) return false;

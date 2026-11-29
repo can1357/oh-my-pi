@@ -35,6 +35,7 @@ export {
 	type AssistantTextRenderContext,
 	type AssistantTextRenderer,
 	type TranscriptBlock,
+	type TranscriptEvent,
 	type TranscriptPresentation,
 	type TranscriptPresenter,
 } from "./render-types";
@@ -294,8 +295,6 @@ export interface ExtensionWidgetOptions {
 /** An open `ExtensionUIContext.custom()` overlay. */
 export interface ExtensionOverlayHandle {
 	readonly closed: boolean;
-	/** Whether the overlay, or a node inside it, holds keyboard focus. */
-	isFocused(): boolean;
 	/** Close the overlay (idempotent); the `custom()` promise stays pending until `done` is called. */
 	close(): void;
 	/** Whether keyboard focus is on the overlay or a node inside it (false once closed). */
@@ -807,7 +806,7 @@ export interface ExtensionLiveStartOptions {
 	/** Realtime voice; defaults to the `live.voice` setting. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions, rendered with
+	 * Template replacing the bundled live instructions, rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;

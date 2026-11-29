@@ -1,9 +1,4 @@
-/**
- * The plugin selector's terminal look (picker `term.look: "plugins"`): a
- * rounded "Plugins" frame around a select list — the label with version,
- * install state and scope, the description beside it, a scrollbar and the
- * search status once the list overflows; the row under the pointer banded.
- */
+/** The plugin selector (`plugins`): a rounded frame around the plugin select list. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, PICKER_HOVER, pickerState, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";

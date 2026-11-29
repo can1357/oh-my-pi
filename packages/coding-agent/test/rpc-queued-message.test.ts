@@ -57,20 +57,25 @@ describe("RPC queued-message editing", () => {
 	function userTexts(messages: AgentMessage[]): unknown[] {
 		return messages.filter(message => message.role === "user").map(message => message.content);
 	}
+	/** Expected `userTexts`: one text-only user turn per string. */
+	const turns = (...texts: string[]) => texts.map(text => [{ type: "text", text }]);
+	const abortedReply = (messages: AgentMessage[]) =>
+		messages.find(message => message.role === "assistant" && message.stopReason === "aborted");
+	const EMPTY_QUEUE = { steering: [], followUp: [], liveSteered: 0 };
 
 	test("validates removal and delivers only the surviving queued request", async () => {
 		await startStreamingTurn("until-steer");
 		await client.followUp("cancel this");
 		await client.followUp("keep this");
-		expect(await rejectionOf(client.removeQueuedMessage(null as unknown as string, "followUp"))).toMatchObject({
-			command: "remove_queued_message",
-		});
-		expect(
-			await rejectionOf(client.removeQueuedMessage("cancel this", "steer" as unknown as "steering")),
-		).toMatchObject({ command: "remove_queued_message" });
-		expect(
-			await rejectionOf(client.removeQueuedMessage("cancel this", undefined as unknown as "steering")),
-		).toMatchObject({ command: "remove_queued_message" });
+		for (const [text, queue] of [
+			[null, "followUp"],
+			["cancel this", "steer"],
+			["cancel this", undefined],
+		]) {
+			expect(
+				await rejectionOf(client.removeQueuedMessage(text as unknown as string, queue as unknown as "steering")),
+			).toMatchObject({ command: "remove_queued_message" });
+		}
 		expect(await client.removeQueuedMessage("cancel this", "steering")).toEqual({ removed: false });
 		expect(await client.removeQueuedMessage("absent", "followUp")).toEqual({ removed: false });
 		expect((await client.getState()).queuedMessageCount).toBe(2);
@@ -85,11 +90,7 @@ describe("RPC queued-message editing", () => {
 
 		expect(await client.removeQueuedMessage("keep this", "followUp")).toEqual({ removed: false });
 		expect((await client.getState()).queuedMessageCount).toBe(0);
-		expect(userTexts(await client.getMessages())).toEqual([
-			[{ type: "text", text: "start a long turn" }],
-			[{ type: "text", text: "resume" }],
-			[{ type: "text", text: "keep this" }],
-		]);
+		expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn", "resume", "keep this"));
 	}, 30_000);
 
 	test("a busy clear leaves earlier queued input intact", async () => {
@@ -157,18 +158,16 @@ describe("RPC queued-message editing", () => {
 			expect(updates.at(-1)?.followUp).toEqual(["second"]);
 			expect((await client.getState()).queuedMessages).toEqual(updates.at(-1)!);
 
-			// Snapshot-string-removal invariant: every chip string in a snapshot,
-			// passed back verbatim to remove_queued_message with its queue, removes
-			// that message.
+			// Snapshot-string-removal invariant: every chip string in a snapshot, passed back
+			// verbatim to remove_queued_message with its queue, removes that message.
 			const snapshot = (await client.getState()).queuedMessages;
-			for (const text of snapshot.steering) {
-				expect(await client.removeQueuedMessage(text, "steering")).toEqual({ removed: true });
+			for (const queue of ["steering", "followUp"] as const) {
+				for (const text of snapshot[queue]) {
+					expect(await client.removeQueuedMessage(text, queue)).toEqual({ removed: true });
+				}
 			}
-			for (const text of snapshot.followUp) {
-				expect(await client.removeQueuedMessage(text, "followUp")).toEqual({ removed: true });
-			}
-			expect(updates.at(-1)).toEqual({ steering: [], followUp: [], liveSteered: 0 });
-			expect((await client.getState()).queuedMessages).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+			expect(updates.at(-1)).toEqual(EMPTY_QUEUE);
+			expect((await client.getState()).queuedMessages).toEqual(EMPTY_QUEUE);
 
 			// Requeue and let delivery (the next turn dequeuing it) drain the queue.
 			await client.followUp("delivered");
@@ -177,11 +176,10 @@ describe("RPC queued-message editing", () => {
 			await client.steer("go");
 			await client.waitForSettled(10_000);
 			expect(userTexts(await client.getMessages()).at(-1)).toEqual([{ type: "text", text: "delivered" }]);
-			expect(updates.at(-1)).toEqual({ steering: [], followUp: [], liveSteered: 0 });
-			expect((await client.getState()).queuedMessages).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+			expect(updates.at(-1)).toEqual(EMPTY_QUEUE);
+			expect((await client.getState()).queuedMessages).toEqual(EMPTY_QUEUE);
 
-			// No duplicate identical consecutive events: every emitted snapshot
-			// differs from the one immediately before it.
+			// No duplicate identical consecutive events.
 			for (let i = 1; i < updates.length; i++) {
 				expect(updates[i]).not.toEqual(updates[i - 1]);
 			}
@@ -204,16 +202,12 @@ describe("RPC queued-message editing", () => {
 
 		expect(await client.promoteQueuedMessage("queued request")).toEqual({ promoted: false });
 		expect((await client.getState()).queuedMessageCount).toBe(0);
-		expect(userTexts(await client.getMessages())).toEqual([
-			[{ type: "text", text: "start a long turn" }],
-			[{ type: "text", text: "queued request" }],
-		]);
+		expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn", "queued request"));
 	}, 30_000);
 
 	test("acknowledges a queued streaming prompt only once it is admitted, so an immediate promote succeeds", async () => {
-		// 1x1 PNG. Below resizeImage's 200px minimum, so normalizeImagesForModel
-		// does real native resize/encode work — the async gap between the old
-		// (pre-fix) immediate ack and actual queue admission.
+		// 1x1 PNG below resizeImage's 200px minimum: normalizeImagesForModel does real native
+		// resize/encode work, the async gap between the old immediate ack and queue admission.
 		const image = {
 			type: "image" as const,
 			mimeType: "image/png",
@@ -278,10 +272,7 @@ describe("RPC queued-message editing", () => {
 			return client.getMessages();
 		}
 
-		const expectedUserTurns = [
-			[{ type: "text", text: "start a long turn" }],
-			[{ type: "text", text: "after abort" }],
-		];
+		const expectedUserTurns = turns("start a long turn", "after abort");
 
 		test("returns queued steering and follow-ups, interrupts as the user, and runs none of them after", async () => {
 			await startStreamingTurn();
@@ -296,9 +287,7 @@ describe("RPC queued-message editing", () => {
 			const messages = await transcriptAfterNextPrompt();
 			expect(userTexts(messages)).toEqual(expectedUserTurns);
 			// The transcript marks the stop as a deliberate user interrupt, as TUI Esc does.
-			expect(
-				messages.find(message => message.role === "assistant" && message.stopReason === "aborted"),
-			).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
+			expect(abortedReply(messages)).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
 		}, 30_000);
 
 		test("records a queued non-user steer without returning or running it", async () => {
@@ -314,9 +303,7 @@ describe("RPC queued-message editing", () => {
 			const custom = messages.filter(message => message.role === "custom");
 			expect(custom).toMatchObject([{ customType: "test-internal-steer", content: "internal steer" }]);
 			const steerIndex = messages.indexOf(custom[0]!);
-			expect(steerIndex).toBeGreaterThan(
-				messages.findIndex(message => message.role === "assistant" && message.stopReason === "aborted"),
-			);
+			expect(steerIndex).toBeGreaterThan(messages.indexOf(abortedReply(messages)!));
 			expect(steerIndex).toBeLessThan(
 				messages.findIndex(
 					message => message.role === "user" && JSON.stringify(message.content).includes("after abort"),
@@ -446,13 +433,8 @@ describe("RPC queued-message editing", () => {
 			await client.steer("queued steer");
 			expect(await client.abortAndDeliverQueue()).toBe(true);
 			const messages = await untilContinued();
-			expect(userTexts(messages)).toEqual([
-				[{ type: "text", text: "start a long turn" }],
-				[{ type: "text", text: "queued steer" }],
-			]);
-			expect(
-				messages.find(message => message.role === "assistant" && message.stopReason === "aborted"),
-			).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
+			expect(userTexts(messages)).toEqual(turns("start a long turn", "queued steer"));
+			expect(abortedReply(messages)).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
 		}, 30_000);
 
 		test("resume delivers a prompt sent just before it instead of the continue directive", async () => {
@@ -460,10 +442,7 @@ describe("RPC queued-message editing", () => {
 			const steered = client.prompt("late steer", undefined, "steer");
 			await client.resume();
 			await steered;
-			expect(userTexts(await untilContinued())).toEqual([
-				[{ type: "text", text: "start a long turn" }],
-				[{ type: "text", text: "late steer" }],
-			]);
+			expect(userTexts(await untilContinued())).toEqual(turns("start a long turn", "late steer"));
 		}, 30_000);
 
 		test("resume interrupts a run with nothing queued and continues it, and refuses an empty session", async () => {
@@ -474,7 +453,7 @@ describe("RPC queued-message editing", () => {
 			await startStreamingTurn();
 			await client.resume();
 			// Interrupted before any output, the prompt runs again as is: no second user turn.
-			expect(userTexts(await untilContinued())).toEqual([[{ type: "text", text: "start a long turn" }]]);
+			expect(userTexts(await untilContinued())).toEqual(turns("start a long turn"));
 		}, 30_000);
 	});
 });
