@@ -100,7 +100,9 @@ describe("OAuthCallbackFlow loopback address families", () => {
 		const started = await startCallbackFlow({ preferredPort: 0 });
 		const redirect = new URL(started.redirectUri);
 		// `localhost` can resolve to `::1`; denied enumeration must not strand that listener.
-		const response = await fetch(`http://[::1]:${redirect.port}${redirect.pathname}?code=termux&state=${started.state}`);
+		const response = await fetch(
+			`http://[::1]:${redirect.port}${redirect.pathname}?code=termux&state=${started.state}`,
+		);
 		expect(response.status).toBe(200);
 		expect((await started.login).access).toBe("access-termux");
 	});
@@ -109,7 +111,9 @@ describe("OAuthCallbackFlow loopback address families", () => {
 		denyInterfaceEnumeration();
 		// Enumeration is denied, so only the bind probe can tell this host has no `::1`; a companion
 		// failure with the generic in-use message must not be taken for a collision.
-		failIpv6Bind(port => Object.assign(new Error(`Failed to start server. Is port ${port} in use?`), { code: "EADDRINUSE" }));
+		failIpv6Bind(port =>
+			Object.assign(new Error(`Failed to start server. Is port ${port} in use?`), { code: "EADDRINUSE" }),
+		);
 		const port = freeLoopbackPort();
 		const pinned = `http://localhost:${port}/callback`;
 		const { redirectUri, fellBack } = await advertise({ preferredPort: port, redirectUri: pinned });
