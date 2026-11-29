@@ -30,6 +30,7 @@
 - Ask form text taller than the terminal card is now readable with the arrow keys wherever it sits: Up on a question's first option scrolls through the text above it (intro, context between questions, a long question) and Down on its last option scrolls through text below its options, before moving to the next question; previously that text was cut off ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon))
 - Ask forms and ask dialogs no longer grow past the rows that the status row, the composer and the widgets below it leave on screen. Their title and first lines were pushed above the top of the terminal, where scrolling could not reach them ([#20816](https://github.com/can1357/oh-my-pi/issues/20816), [#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon))
 - Fixed finished subagents, `/new` and advisor restarts keeping file snapshots in native memory until garbage collection ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a session that restored a web-search model (`web/exa`) and failed on its next turn with `Unhandled API in mapOptionsForApi: web-search`; it now restores its default model ([#17314](https://github.com/can1357/oh-my-pi/issues/17314), [#20383](https://github.com/can1357/oh-my-pi/pull/20383) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.3.0] - 2026-11-28
 
