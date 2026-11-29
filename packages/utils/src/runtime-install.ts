@@ -408,7 +408,7 @@ export async function writeRuntimeManifest(runtimeDir: string, install: RuntimeI
 	await Bun.write(path.join(runtimeDir, "package.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
 }
 
-/** Exit code and combined, trimmed stdout/stderr of a {@link runAsBun} child. */
+/** Exit code of a {@link runAsBun} child, with combined diagnostic output on failure. */
 export interface BunRunResult {
 	readonly exitCode: number;
 	readonly output: string;
@@ -435,7 +435,7 @@ export async function runAsBun(
 		new Response(proc.stderr).text(),
 		proc.exited,
 	]);
-	return { exitCode, output: `${stdout}\n${stderr}`.trim() };
+	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
 }
 
 async function runRuntimeInstall(runtimeDir: string): Promise<void> {
