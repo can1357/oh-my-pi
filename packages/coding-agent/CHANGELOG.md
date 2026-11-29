@@ -20,6 +20,7 @@
 - Paged reads of large SQLite tables no longer stall while counting remaining rows. The footer shows a lower bound when there are too many rows to count quickly ([#17554](https://github.com/can1357/oh-my-pi/pull/17554) by [@Bensonluo](https://github.com/Bensonluo)).
 - On macOS, background-process reminders and session cleanup no longer flag or terminate service processes launched through shell wrappers ([#20572](https://github.com/can1357/oh-my-pi/issues/20572), [#20828](https://github.com/can1357/oh-my-pi/pull/20828) by [@koeria](https://github.com/koeria)).
 - Timed-out model discovery no longer overwrites the cached model list and hides available models ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113)).
+- Fixed waking a parked subagent that cannot be resumed (such as an isolated run after a restart) reporting "no reviver registered"; the error now states the reason ([#16448](https://github.com/can1357/oh-my-pi/issues/16448), [#19967](https://github.com/can1357/oh-my-pi/pull/19967) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `lsp` now finds references in other checkouts reached through symlinks and reports diagnostics against the correct checkout ([#20402](https://github.com/can1357/oh-my-pi/pull/20402) by [@alphastorm](https://github.com/alphastorm)).
 - Reopening a pull or merge request in `/annotate` or `/review` now checks for newer revisions before reusing a cached diff ([#20905](https://github.com/can1357/oh-my-pi/pull/20905) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
 - Cursor sessions no longer compact or hand off prematurely after tool-heavy turns. Resuming or refocusing a chat after an interrupted Cursor turn also shows completed tool output instead of the turn error ([#20510](https://github.com/can1357/oh-my-pi/issues/20510), [#20356](https://github.com/can1357/oh-my-pi/pull/20356) by [@morali](https://github.com/morali)).
@@ -32,7 +33,6 @@
 - `omp --help` now works without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - `/usage` now displays percentage-only Z.AI quotas as percentages rather than labeling them as credits used ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed waking a parked subagent that cannot be resumed (such as an isolated run after a restart) reporting "no reviver registered"; the error now states the reason ([#16448](https://github.com/can1357/oh-my-pi/issues/16448), [#19967](https://github.com/can1357/oh-my-pi/pull/19967) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.3.0] - 2026-11-28
 
