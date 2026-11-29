@@ -7,7 +7,7 @@
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import type { MCPToolDetails } from "../../tools/details/mcp";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
-import type { MCPManagerApi, MCPToolScope } from "../../mcp/manager";
+import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../../mcp/manager";
 import type { MCPRequestOptions, MCPResource, MCPResourceReadResult, MCPResourceTemplate } from "../../mcp/types";
 import type { RemoteObject, RpcMethod } from "../rpc";
 
@@ -29,7 +29,9 @@ export interface McpToolsReply {
 export type McpManagerProtocol = {
 	/** One scope's tools as plain cross-thread views (data + `execute` running on main), unless `knownVersion` is current. */
 	tools: RpcMethod<[knownVersion: number, scope: MCPToolScope | undefined], McpToolsReply>;
-	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | undefined], void>;
+	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], void>;
+	closeToolScope: RpcMethod<[scope: MCPToolScope], MCPToolGrant[]>;
+	grantToolScope: RpcMethod<[scope: MCPToolScope, tools: readonly MCPToolGrant[]], void>;
 	/** Attribute a tool call; the returned release is synchronous for the worker. */
 	trackToolCall: RpcMethod<[scope: MCPToolScope, toolCallId: string], () => void>;
 	/** Subscribe; the returned unsubscribe is synchronous for the worker. */
@@ -72,8 +74,19 @@ export class RemoteMCPManager implements MCPManagerApi {
 		return reply.tools;
 	}
 
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope): void {
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): void {
 		this.#remote.callSync("openToolScope", scope, seed);
+	}
+
+	/** Closes the view on main and drops this worker's cached copy of it. */
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
+		const grants = this.#remote.callSync("closeToolScope", scope);
+		this.#toolsByScope.delete(scope);
+		return grants;
+	}
+
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void {
+		this.#remote.callSync("grantToolScope", scope, tools);
 	}
 
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {
