@@ -39,6 +39,8 @@
 - Git hooks run by selective commits receive `PI_SESSION_ID`, `PI_SESSION_FILE`, and `PI_TOOL_CALL_ID`, like commands run by `bash` ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
 - `omp --help` now runs without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Fixed `/usage` showing a Z.AI credit quota that reports only a percentage as "credits used"; it now shows a percentage ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102))
+- Fixed starts failing with `table settings already exists` when several omp processes create a new `agent.db` at the same moment ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
+- Fixed starts failing with `database is locked` while another omp process writes `agent.db`: a start that finds the agent and memory schema current no longer writes to it ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
