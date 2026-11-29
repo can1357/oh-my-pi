@@ -30,6 +30,11 @@ class Counter {
 	count = 0;
 }
 
+/** Exported under its own kind, so the worker builds a `remoteClass` proxy for it. */
+class Tally {
+	count = 0;
+}
+
 let worker: Worker | undefined;
 let channel: MessageChannel | undefined;
 
@@ -190,6 +195,24 @@ describe("RpcLink", () => {
 		expect(await link.call("bumpCounter", counter)).toEqual({ value: 5, sameOnMain: true });
 		expect(seen).toEqual([counter]);
 		expect(counter.count).toBe(5);
+	});
+
+	it("forwards remoteClass members in link order, reads getters live, and keeps the handle private", async () => {
+		const { link } = await startFixture();
+		link.exportClass<Tally, CounterProtocol>(
+			"forwarded-counter",
+			(value): value is Tally => value instanceof Tally,
+			{
+				increment: (counter, by) => {
+					counter.count += by;
+				},
+				value: counter => counter.count,
+			},
+		);
+		const counter = new Tally();
+		// The getter sees the notification sent just before it; nothing on the proxy exposes the remote.
+		expect(await link.call("bumpForwarded", counter)).toEqual({ before: 5, after: 6, exposesRemote: false });
+		expect(counter.count).toBe(6);
 	});
 
 	it("returns a main function sent to the worker as the same function object", async () => {

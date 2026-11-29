@@ -32,7 +32,7 @@ import type {
 	AsyncJobType,
 } from "../../async/job-manager";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
-import { REMOTE, remoteClass } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import {
 	type AsyncJobManagerProtocol,
 	type AsyncJobWire,
@@ -176,20 +176,27 @@ class RemoteJobWidgets
 	extends remoteClass<AsyncJobManagerProtocol>()({ forget: ["notify", "widgetForget"] })
 	implements JobWidgetRegistry
 {
+	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
+
+	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	view(job: AsyncJob): JobWidgetView | undefined {
-		return this[REMOTE].callSync("widgetView", job.id);
+		return this.#remote.callSync("widgetView", job.id);
 	}
 
 	caption(job: AsyncJob): string | undefined {
-		return this[REMOTE].callSync("widgetCaption", job.id);
+		return this.#remote.callSync("widgetCaption", job.id);
 	}
 
 	requestCaption(job: AsyncJob): void {
-		this[REMOTE].notify("widgetRequestCaption", job.id);
+		this.#remote.notify("widgetRequestCaption", job.id);
 	}
 
 	subscribe(listener: () => void): () => void {
-		return localUnsubscribe(this[REMOTE].callSync("widgetSubscribe", listener));
+		return localUnsubscribe(this.#remote.callSync("widgetSubscribe", listener));
 	}
 
 	/** The root session owns the widgets; a worker never disposes them. */
@@ -228,24 +235,30 @@ export class RemoteAsyncJobManager
 	})
 	implements AsyncJobManagerApi
 {
+	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<string, LocalInputs>();
 	readonly #settled = new Map<string, Promise<void>>();
 	readonly #controllers = new Map<string, AbortController>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
+	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	get widgets(): JobWidgetRegistry | undefined {
 		if (this.#widgets === undefined) {
-			this.#widgets = this[REMOTE].callSync("hasWidgets") ? new RemoteJobWidgets(this[REMOTE]) : null;
+			this.#widgets = this.#remote.callSync("hasWidgets") ? new RemoteJobWidgets(this.#remote) : null;
 		}
 		return this.#widgets ?? undefined;
 	}
 
 	onJobSettled(listener: () => void): () => void {
-		return localUnsubscribe(this[REMOTE].callSync("onJobSettled", listener));
+		return localUnsubscribe(this.#remote.callSync("onJobSettled", listener));
 	}
 
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
-		return localUnsubscribe(this[REMOTE].callSync("onJobsChanged", listener, ids));
+		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
@@ -278,13 +291,13 @@ export class RemoteAsyncJobManager
 			intent: options?.intent,
 			feed: feed?.wire(),
 		};
-		const id = this[REMOTE].callSync("register", type, label, wired, wireOptions);
+		const id = this.#remote.callSync("register", type, label, wired, wireOptions);
 		if (local) this.#local.set(id, local);
 		return id;
 	}
 
 	getJob(id: string): AsyncJob | undefined {
-		const wire = this[REMOTE].callSync("getJob", id);
+		const wire = this.#remote.callSync("getJob", id);
 		if (!wire) {
 			this.#local.delete(id);
 			return undefined;
@@ -293,24 +306,24 @@ export class RemoteAsyncJobManager
 	}
 
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[] {
-		return this.#rows(this[REMOTE].callSync("getRunningJobs", filter));
+		return this.#rows(this.#remote.callSync("getRunningJobs", filter));
 	}
 
 	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[] {
-		return this.#rows(this[REMOTE].callSync("getRecentJobs", limit, filter));
+		return this.#rows(this.#remote.callSync("getRecentJobs", limit, filter));
 	}
 
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[] {
-		return this.#rows(this[REMOTE].callSync("getAllJobs", filter));
+		return this.#rows(this.#remote.callSync("getAllJobs", filter));
 	}
 
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
-		this[REMOTE].callSync("cancelAll", filter, toWireReason(reason));
+		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
 
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
 		return localUnsubscribe(
-			this[REMOTE].callSync("registerDeliverySink", ownerId, (jobId, text, job) =>
+			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) =>
 				sink(jobId, text, job ? this.#row(job) : undefined),
 			),
 		);
@@ -320,7 +333,7 @@ export class RemoteAsyncJobManager
 	whenSettled(jobId: string): Promise<void> {
 		let settled = this.#settled.get(jobId);
 		if (!settled) {
-			settled = this[REMOTE].call("whenSettled", jobId).then(
+			settled = this.#remote.call("whenSettled", jobId).then(
 				() => {
 					this.#settled.delete(jobId);
 				},
@@ -338,7 +351,7 @@ export class RemoteAsyncJobManager
 		const existing = this.#controllers.get(jobId);
 		if (existing) return existing;
 		const controller = new AbortController();
-		const signal = this[REMOTE].callSync("signal", jobId);
+		const signal = this.#remote.callSync("signal", jobId);
 		if (!signal) return controller;
 		const local = fromWireSignal(signal);
 		if (local.aborted) {

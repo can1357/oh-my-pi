@@ -46,8 +46,12 @@ import type {
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
 import { DEFAULT_USAGE_PROVIDERS } from "@oh-my-pi/pi-ai/usage/registry";
-import type { AnthropicSlowModeHookOptions, AnthropicSlowModeLane } from "../../session/anthropic-slow-mode";
-import { REMOTE, type RemoteObject, remoteClass, RpcClosedError } from "../rpc";
+import type {
+	AnthropicSlowModeHookOptions,
+	AnthropicSlowModeLane,
+	AnthropicSlowModeLanes,
+} from "../../session/anthropic-slow-mode";
+import { type RemoteObject, remoteClass, RpcClosedError } from "../rpc";
 import type {
 	AuthStorageProtocol,
 	BaseUrlTable,
@@ -205,11 +209,18 @@ class RemoteCredentials
 	)
 	implements CredentialsApi
 {
+	readonly #remote: AuthRemote;
+
+	constructor(remote: AuthRemote) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	onGeneration(listener: (generation: number) => void): () => void {
-		return remoteUnsubscribe(this[REMOTE].callSync("credentials.onGeneration", listener));
+		return remoteUnsubscribe(this.#remote.callSync("credentials.onGeneration", listener));
 	}
 	onDisabled(listener: (event: CredentialDisabledEvent) => void | Promise<void>): () => void {
-		return remoteUnsubscribe(this[REMOTE].callSync("credentials.onDisabled", listener));
+		return remoteUnsubscribe(this.#remote.callSync("credentials.onDisabled", listener));
 	}
 }
 
@@ -229,10 +240,12 @@ class RemoteKeys
 	)
 	implements KeysApi
 {
+	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
 	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
 		super(remote);
+		this.#remote = remote;
 		this.#availability = availability;
 	}
 
@@ -249,23 +262,23 @@ class RemoteKeys
 	}
 	setRuntime(provider: string, apiKey: string): void {
 		this.invalidate();
-		this[REMOTE].notify("keys.setRuntime", provider, apiKey);
+		this.#remote.notify("keys.setRuntime", provider, apiKey);
 	}
 	removeRuntime(provider: string): void {
 		this.invalidate();
-		this[REMOTE].notify("keys.removeRuntime", provider);
+		this.#remote.notify("keys.removeRuntime", provider);
 	}
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
 		this.invalidate();
-		this[REMOTE].notify("keys.setConfig", provider, apiKeyConfig, options);
+		this.#remote.notify("keys.setConfig", provider, apiKeyConfig, options);
 	}
 	removeConfig(provider: string): void {
 		this.invalidate();
-		this[REMOTE].notify("keys.removeConfig", provider);
+		this.#remote.notify("keys.removeConfig", provider);
 	}
 	clearConfig(): void {
 		this.invalidate();
-		this[REMOTE].notify("keys.clearConfig");
+		this.#remote.notify("keys.clearConfig");
 	}
 }
 
@@ -284,22 +297,24 @@ class RemoteOAuth
 	)
 	implements OAuthApi
 {
+	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
 	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
 		super(remote);
+		this.#remote = remote;
 		this.#availability = availability;
 	}
 
 	async login(provider: OAuthProviderId, ctrl: OAuthLoginController): Promise<OAuthLoginIdentity | undefined> {
 		// A fetch override answers with `Response` objects, which cannot cross threads.
 		if (ctrl.fetch) throw new Error("OAuth login with a custom fetch must run on the main thread");
-		return this[REMOTE].call("oauth.login", provider, ctrl);
+		return this.#remote.call("oauth.login", provider, ctrl);
 	}
 	identity(provider: string, sessionId?: string): OAuthAccountIdentity | undefined {
 		// Read once per assistant turn; without a stored OAuth credential main answers `undefined`.
 		if (!this.#availability.of(provider).oauth) return undefined;
-		return this[REMOTE].callSync("oauth.identity", provider, sessionId);
+		return this.#remote.callSync("oauth.identity", provider, sessionId);
 	}
 	/**
 	 * Refused: the refresher calls `credentialFromRow`, `canRefresh`, and the other
@@ -330,11 +345,13 @@ class RemoteSessions
 	)
 	implements SessionsApi
 {
+	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 	readonly #leases = new Map<SessionRestrictionLease, RemoteLease>();
 
 	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
 		super(remote);
+		this.#remote = remote;
 		this.#availability = availability;
 	}
 
@@ -351,10 +368,10 @@ class RemoteSessions
 				table[provider] = [include(provider, false), include(provider, true)];
 			}
 		}
-		return this[REMOTE].callSync("sessions.inherit", sourceSessionId, targetSessionId, table);
+		return this.#remote.callSync("sessions.inherit", sourceSessionId, targetSessionId, table);
 	}
 	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
-		const id = this[REMOTE].callSync("sessions.restrict", provider, sessionId, identityKeys);
+		const id = this.#remote.callSync("sessions.restrict", provider, sessionId, identityKeys);
 		const lease: SessionRestrictionLease = Symbol(`restrict:${provider}:${sessionId}`);
 		this.#leases.set(lease, { id, provider, sessionId });
 		return lease;
@@ -364,7 +381,7 @@ class RemoteSessions
 		if (!entry) return;
 		// Mirrors the main side: a call naming another session leaves the lease usable.
 		if (entry.provider === provider && entry.sessionId === sessionId) this.#leases.delete(lease);
-		this[REMOTE].notify("sessions.unrestrict", provider, sessionId, entry.id);
+		this.#remote.notify("sessions.unrestrict", provider, sessionId, entry.id);
 	}
 }
 
@@ -385,10 +402,12 @@ class RemoteUsage
 	)
 	implements UsageApi
 {
+	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
 	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
 		super(remote);
+		this.#remote = remote;
 		this.#availability = availability;
 	}
 
@@ -397,7 +416,7 @@ class RemoteUsage
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null> {
-		return this[REMOTE].call("usage.reports", {
+		return this.#remote.call("usage.reports", {
 			provider: options?.provider,
 			signal: options?.signal,
 			baseUrls: baseUrlTable(this.#availability, options?.baseUrlResolver, options?.provider),
@@ -410,15 +429,15 @@ class RemoteUsage
 	): boolean {
 		// Once per response; without a stored OAuth credential main ingests nothing.
 		if (!this.#availability.of(provider).oauth) return false;
-		return this[REMOTE].callSync("usage.ingestHeaders", provider, headers, options);
+		return this.#remote.callSync("usage.ingestHeaders", provider, headers, options);
 	}
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
 		assertWorkerUsageProvider(provider, usageProvider);
-		this[REMOTE].notify("usage.setProvider", provider, usageProvider, apiKey);
+		this.#remote.notify("usage.setProvider", provider, usageProvider, apiKey);
 	}
 	replaceConfiguredProviders(providers: ReadonlyMap<Provider, UsageProvider>): void {
 		for (const [provider, usageProvider] of providers) assertWorkerUsageProvider(provider, usageProvider);
-		this[REMOTE].notify("usage.replaceConfiguredProviders", [...providers]);
+		this.#remote.notify("usage.replaceConfiguredProviders", [...providers]);
 	}
 }
 
@@ -432,17 +451,19 @@ function assertWorkerUsageProvider(provider: Provider, usageProvider: UsageProvi
 }
 
 class RemoteHealth extends remoteClass<AuthStorageProtocol>()({ model: "call" }, "health.") implements HealthApi {
+	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
 	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
 		super(remote);
+		this.#remote = remote;
 		this.#availability = availability;
 	}
 
 	check(options?: CheckCredentialsOptions): Promise<CredentialHealthResult[]> {
-		if (!options) return this[REMOTE].call("health.check", undefined);
+		if (!options) return this.#remote.call("health.check", undefined);
 		const { baseUrlResolver, ...rest } = options;
-		return this[REMOTE].call("health.check", {
+		return this.#remote.call("health.check", {
 			...rest,
 			baseUrls: baseUrlTable(this.#availability, baseUrlResolver),
 		});
@@ -550,10 +571,12 @@ export function invalidateRemoteAuthAvailability(storage: AuthStorage): void {
 }
 
 /** Worker proxy of the main thread's lane registry. */
-export class RemoteSlowModeLanes extends remoteClass<SlowModeLanesProtocol>()({
-	/** The main thread's lane for `key` (a {@link RemoteSlowModeLane}). */
-	lane: "callSync",
-}) {}
+export class RemoteSlowModeLanes
+	extends remoteClass<SlowModeLanesProtocol>()({
+		/** The main thread's lane for `key` (a {@link RemoteSlowModeLane}). */
+		lane: "callSync",
+	})
+	implements Pick<AnthropicSlowModeLanes, "lane"> {}
 
 /** Read the per-call `lowPriority()` here: the main thread cannot call back synchronously. */
 function wireHookOptions(options: AnthropicSlowModeHookOptions): WireSlowModeHookOptions {
@@ -579,13 +602,20 @@ export class RemoteSlowModeLane
 	})
 	implements AnthropicSlowModeLane
 {
+	readonly #remote: RemoteObject<SlowModeLaneProtocol>;
+
+	constructor(remote: RemoteObject<SlowModeLaneProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	observe(signal: AnthropicSlowModeSignal, options: AnthropicSlowModeHookOptions): void {
-		this[REMOTE].notify("observe", signal, wireHookOptions(options));
+		this.#remote.notify("observe", signal, wireHookOptions(options));
 	}
 	onFailure(
 		failure: AnthropicSlowModeFailure,
 		options: AnthropicSlowModeHookOptions,
 	): Promise<AnthropicSlowModeRetry | undefined> {
-		return this[REMOTE].call("onFailure", failure, wireHookOptions(options));
+		return this.#remote.call("onFailure", failure, wireHookOptions(options));
 	}
 }
