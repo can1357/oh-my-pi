@@ -20,21 +20,23 @@ import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/ex
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
+import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import {
 	SessionObserverRegistry,
 	type SubagentLifecyclePayload,
@@ -43,6 +45,8 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { FakeChatServer } from "../helpers/fake-chat-server";
+import { reservedToken, whenReleased, within } from "../helpers/launch-reservation";
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	createMCPProxyTools,
@@ -732,6 +736,97 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		await removeWithRetries(scratch);
 	}, 15_000);
 
+	/** The work dir (under the scratch home: project discovery stops at os.homedir()) and artifacts dir of a launch. */
+	async function launchDirs(): Promise<{ cwd: string; artifactsDir: string }> {
+		const cwd = path.join(scratch, "home", "work");
+		const artifactsDir = path.join(scratch, "artifacts");
+		await fs.promises.mkdir(cwd, { recursive: true });
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		return { cwd, artifactsDir };
+	}
+
+	/** Models whose `mock/mock-model` answers each request through `handler`, and whose task labels resolve at once. */
+	function stubModels(
+		authStorage: AuthStorage,
+		handler: () => MockResponse = () => ({ content: ["The launch's reply."] }),
+	): ModelRegistry {
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const mock = createMockModel({ handler });
+		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+		vi.spyOn(labelModule, "generateTaskLabel").mockResolvedValue("The launch's label");
+		return modelRegistry;
+	}
+
+	/** A one-shot launch of `id` in `cwd`, on `model` (the stub `mock/mock-model` by default). */
+	function launchOnce(args: {
+		id: string;
+		cwd: string;
+		artifactsDir: string;
+		authStorage: AuthStorage;
+		modelRegistry: ModelRegistry;
+		model?: string;
+		systemPrompt?: string;
+		task?: string;
+		signal?: AbortSignal;
+		launchReservation?: string;
+		cleanupGraceMs?: number;
+		onCleanupDeferred?: (completion: Promise<void>) => void;
+	}): Promise<SingleResult> {
+		const model = args.model ?? "mock/mock-model";
+		return runSubprocess({
+			cwd: args.cwd,
+			artifactsDir: args.artifactsDir,
+			agent: { ...taskAgent, systemPrompt: args.systemPrompt ?? "test", tools: ["read"] },
+			task: args.task ?? "The launch's task",
+			index: 0,
+			id: args.id,
+			modelOverride: model,
+			authStorage: args.authStorage,
+			modelRegistry: args.modelRegistry,
+			settings: Settings.isolated({
+				"async.enabled": false,
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"todo.enabled": false,
+				"todo.reminders": false,
+				"advisor.enabled": false,
+				"task.completionProbe": false,
+				modelRoles: { default: model },
+			}),
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+			keepAlive: false,
+			signal: args.signal,
+			launchReservation: args.launchReservation,
+			cleanupGraceMs: args.cleanupGraceMs,
+			onCleanupDeferred: args.onCleanupDeferred,
+		});
+	}
+
+	/**
+	 * A pool that places every run in one real subagent worker (the plain entry, every thread service), installed for
+	 * the test; `end` uninstalls and disposes it.
+	 */
+	function workerPool(): { pool: SubagentWorkerPool; end: () => void } {
+		const pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(pool);
+		return {
+			pool,
+			end: () => {
+				setSubagentWorkerPoolForTests(undefined);
+				pool.dispose();
+			},
+		};
+	}
+
 	it("a refused same-id launch leaves the owner's files and record as they were", async () => {
 		// Under the scratch home: project discovery walks up from cwd and stops at os.homedir().
 		const cwd = path.join(scratch, "home", "work");
@@ -1108,4 +1203,321 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 			authStorage.close();
 		}
 	}, 60_000);
+
+	it("a launch given a token no reservation holds is refused and writes nothing under the id", async () => {
+		const { cwd, artifactsDir } = await launchDirs();
+		const registry = AgentRegistry.global();
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = stubModels(authStorage);
+			const before = { files: await filesKeyedBy(artifactsDir, OWNER_ID), lease: await leaseOf(ownersDir, "none") };
+
+			const launched = await launchOnce({
+				id: OWNER_ID,
+				cwd,
+				artifactsDir,
+				authStorage,
+				modelRegistry,
+				launchReservation: "no-such-reservation",
+			});
+
+			expect({
+				exitCode: launched.exitCode,
+				refused: launched.error?.includes(`Agent "${OWNER_ID}" is already owned by another session generation.`),
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				lease: await leaseOf(ownersDir, "none"),
+				record: registry.get(OWNER_ID),
+			}).toEqual({ exitCode: 1, refused: true, ...before, record: undefined });
+			// The refused launch left no reservation of the id behind.
+			const reservation = registry.reserveLaunch(OWNER_ID);
+			expect(reservation).toBeString();
+			if (reservation) registry.releaseLaunch(OWNER_ID, reservation);
+		} finally {
+			authStorage.close();
+		}
+	}, 60_000);
+
+	const releaseRows: ReadonlyArray<{
+		name: string;
+		agentId: string;
+		/** The model's answers to the first launch, from its first request on; later requests get one line. */
+		makeHandler?: () => () => MockResponse;
+		/** What the first launch's session creation does instead, before the session registers the id. */
+		firstSession?: (abort: AbortController) => Promise<CreateAgentSessionResult>;
+		expectFirst: (first: SingleResult, heldAtModelRequest: boolean | undefined) => void;
+	}> = [
+		{
+			name: "success",
+			agentId: "ReleaseSuccess",
+			expectFirst: (first, heldAtModelRequest) => {
+				// The id is registered by the time the model is asked, and the reservation is still held then.
+				expect({ exitCode: first.exitCode, error: first.error, heldAtModelRequest }).toEqual({
+					exitCode: 0,
+					error: undefined,
+					heldAtModelRequest: true,
+				});
+			},
+		},
+		{
+			name: "failure after registration",
+			agentId: "ReleaseFailure",
+			makeHandler: () => {
+				let modelCalls = 0;
+				return () =>
+					modelCalls++ === 0
+						? { throw: "provider error after registration" }
+						: { content: ["The launch's reply."] };
+			},
+			expectFirst: (first, heldAtModelRequest) => {
+				expect(first.exitCode).toBe(1);
+				expect(Boolean(first.aborted)).toBe(false);
+				expect(first.error).toContain("provider error after registration");
+				expect(heldAtModelRequest).toBe(true);
+			},
+		},
+		{
+			name: "an abort before registration",
+			agentId: "ReleaseAbort",
+			// The caller aborts while session creation is still under way; it never settles.
+			firstSession: abort => {
+				abort.abort("caller cancelled");
+				return Promise.withResolvers<never>().promise;
+			},
+			expectFirst: (first, heldAtModelRequest) => {
+				expect({ exitCode: first.exitCode, aborted: Boolean(first.aborted), heldAtModelRequest }).toEqual({
+					exitCode: 1,
+					aborted: true,
+					heldAtModelRequest: undefined,
+				});
+			},
+		},
+		{
+			name: "a throw before registration",
+			agentId: "ReleaseThrow",
+			firstSession: async () => {
+				throw new Error("session startup failed before registration");
+			},
+			expectFirst: (first, heldAtModelRequest) => {
+				expect(first.exitCode).toBe(1);
+				expect(first.error).toContain("session startup failed before registration");
+				expect(heldAtModelRequest).toBeUndefined();
+			},
+		},
+	];
+
+	for (const row of releaseRows) {
+		it(`releases its id reservation after ${row.name}`, async () => {
+			const { cwd, artifactsDir } = await launchDirs();
+			const id = row.agentId;
+			const registry = AgentRegistry.global();
+			const authStorage = createInMemoryAuthStorage();
+			const abort = new AbortController();
+			let registered: string[] = [];
+			let stopRegistryEvents: (() => void) | undefined;
+			try {
+				const reserve = vi.spyOn(registry, "reserveLaunch");
+				let heldAtModelRequest: boolean | undefined;
+				const answer = row.makeHandler?.() ?? (() => ({ content: ["The launch's reply."] }));
+				const modelRegistry = stubModels(authStorage, () => {
+					const token = reservedToken(reserve);
+					heldAtModelRequest ??=
+						token !== undefined && registry.get(id) !== undefined && registry.reserveLaunch(id, token) === token;
+					return answer();
+				});
+				const firstSession = row.firstSession;
+				if (firstSession) {
+					const createAgentSession = sdkModule.createAgentSession;
+					let sessions = 0;
+					vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options =>
+						sessions++ === 0 ? firstSession(abort) : createAgentSession(options),
+					);
+				}
+				stopRegistryEvents = registry.onChange(event => {
+					if (event.type === "registered" && event.ref.id === id) registered.push(event.ref.id);
+				});
+				const launch = (signal?: AbortSignal) =>
+					launchOnce({ id, cwd, artifactsDir, authStorage, modelRegistry, signal });
+
+				const first = await launch(abort.signal);
+				row.expectFirst(first, heldAtModelRequest);
+				const token = reservedToken(reserve);
+				expect(token).toBeString();
+				// The reservation is gone once the run has ended.
+				expect({ held: token && registry.reserveLaunch(id, token), record: registry.get(id) }).toEqual({
+					held: undefined,
+					record: undefined,
+				});
+
+				registered = [];
+				const second = await launch();
+				expect({
+					exitCode: second.exitCode,
+					error: second.error,
+					output: second.output.trim(),
+					registered,
+				}).toEqual({ exitCode: 0, error: undefined, output: "The launch's reply.", registered: [id] });
+			} finally {
+				stopRegistryEvents?.();
+				authStorage.close();
+			}
+		}, 60_000);
+	}
+
+	it("holds its id reservation until a one-shot run's deferred session disposal settles", async () => {
+		const { cwd, artifactsDir } = await launchDirs();
+		const id = "DeferredDisposal";
+		const registry = AgentRegistry.global();
+		const authStorage = createInMemoryAuthStorage();
+		const disposal = Promise.withResolvers<void>();
+		try {
+			const modelRegistry = stubModels(authStorage);
+			// The first launch's session takes until the test lets it go to dispose: past the run's cleanup grace.
+			const createAgentSession = sdkModule.createAgentSession;
+			let sessions = 0;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				const created = await createAgentSession(options);
+				if (sessions++ === 0) {
+					const dispose = created.session.dispose.bind(created.session);
+					vi.spyOn(created.session, "dispose").mockImplementation(async disposeOptions => {
+						await disposal.promise;
+						await dispose(disposeOptions);
+					});
+				}
+				return created;
+			});
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			const released = whenReleased(registry, id, () => reservedToken(reserve));
+			let deferred: Promise<void> | undefined;
+			const first = await launchOnce({
+				id,
+				cwd,
+				artifactsDir,
+				authStorage,
+				modelRegistry,
+				cleanupGraceMs: 200,
+				onCleanupDeferred: completion => {
+					deferred = completion;
+				},
+			});
+			const token = reservedToken(reserve);
+			if (!deferred || !token) throw new Error("The first run did not reserve its id and defer its disposal.");
+
+			const second = await launchOnce({ id, cwd, artifactsDir, authStorage, modelRegistry });
+			const heldWhileDisposing = registry.reserveLaunch(id, token);
+			disposal.resolve();
+			await within(released, 10_000, "The release of the first run's reservation");
+
+			expect({
+				first: first.exitCode,
+				second: {
+					exitCode: second.exitCode,
+					refused: second.error?.includes(`Agent "${id}" is already owned by another session generation.`),
+				},
+				heldWhileDisposing,
+				heldAfterDisposal: registry.reserveLaunch(id, token),
+			}).toEqual({
+				first: 0,
+				second: { exitCode: 1, refused: true },
+				heldWhileDisposing: token,
+				heldAfterDisposal: undefined,
+			});
+			const reservation = registry.reserveLaunch(id);
+			expect(reservation).toBeString();
+			if (reservation) registry.releaseLaunch(id, reservation);
+		} finally {
+			disposal.resolve();
+			authStorage.close();
+		}
+	}, 60_000);
+
+	it("releases a worker-homed launch's id reservation when its worker ends while the launch holds it", async () => {
+		const { cwd, artifactsDir } = await launchDirs();
+		const id = "WorkerEndsMidLaunch";
+		const registry = AgentRegistry.global();
+		const server = new FakeChatServer();
+		const { pool, end } = workerPool();
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = new ModelRegistry(
+				authStorage,
+				await server.writeModelsYml(path.join(scratch, "home", ".omp", "agent")),
+			);
+			await modelRegistry.refresh();
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			const running = launchOnce({
+				id,
+				cwd,
+				artifactsDir,
+				authStorage,
+				modelRegistry,
+				model: FakeChatServer.MODEL,
+				systemPrompt: server.marker,
+				task: server.holdTask,
+			});
+			await within(server.held(), 60_000, "The worker launch's model request");
+			// The worker reserved the id on main.
+			const token = reservedToken(reserve);
+			const heldMidRun = token && registry.reserveLaunch(id, token);
+			const [worker] = pool.workers();
+			if (!worker) throw new Error("The pool placed the launch on the main thread.");
+			worker.terminate("worker ended during its launch");
+			const result = await running;
+
+			expect({
+				exitCode: result.exitCode,
+				heldMidRun,
+				heldAfterExit: token && registry.reserveLaunch(id, token),
+			}).toEqual({ exitCode: 1, heldMidRun: token, heldAfterExit: undefined });
+			expect(token).toBeString();
+		} finally {
+			end();
+			server.stop();
+			authStorage.close();
+		}
+	}, 120_000);
+
+	it("releases a worker-homed launch's id reservation when the launch ends on its worker", async () => {
+		const { cwd, artifactsDir } = await launchDirs();
+		const id = "EndsOnWorker";
+		const registry = AgentRegistry.global();
+		const server = new FakeChatServer();
+		const { pool, end } = workerPool();
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = new ModelRegistry(
+				authStorage,
+				await server.writeModelsYml(path.join(scratch, "home", ".omp", "agent")),
+			);
+			await modelRegistry.refresh();
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+
+			const result = await launchOnce({
+				id,
+				cwd,
+				artifactsDir,
+				authStorage,
+				modelRegistry,
+				model: FakeChatServer.MODEL,
+				systemPrompt: server.marker,
+				task: "ping",
+			});
+
+			const token = reservedToken(reserve);
+			expect({
+				onWorker: pool.workers().length,
+				exitCode: result.exitCode,
+				output: result.output.trim(),
+				held: token && registry.reserveLaunch(id, token),
+				record: registry.get(id),
+			}).toEqual({ onWorker: 1, exitCode: 0, output: "pong", held: undefined, record: undefined });
+			expect(token).toBeString();
+			const reservation = registry.reserveLaunch(id);
+			expect(reservation).toBeString();
+			if (reservation) registry.releaseLaunch(id, reservation);
+		} finally {
+			end();
+			server.stop();
+			authStorage.close();
+		}
+	}, 120_000);
 });

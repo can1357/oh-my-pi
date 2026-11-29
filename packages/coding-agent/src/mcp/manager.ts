@@ -264,8 +264,11 @@ export interface MCPManagerApi {
 	 * Open the view of the session `scope` names. A view opened for the first
 	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
 	 * sees what its spawner saw; reopening a view still open keeps what it was granted.
+	 * Returns whether this call opened the view: only its opener closes it, so a
+	 * second holder of the scope (a launch refused for the id whose session that
+	 * is) never closes the view of the session using it.
 	 */
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): void;
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): boolean;
 	/**
 	 * Close the view `scope` names, when its session is disposed, and return its
 	 * grants: the tools it saw that not every view sees, usually none. Its revive
@@ -1244,15 +1247,16 @@ export class MCPManager implements MCPManagerApi {
 		}
 	}
 
-	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): void {
-		if (this.#toolScopes.has(scope)) return;
+	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): boolean {
+		if (this.#toolScopes.has(scope)) return false;
 		this.#toolScopes.add(scope);
-		if (seed === null) return;
+		if (seed === null) return true;
 		for (const scoped of this.#scopedTools.values()) {
 			for (const scopes of scoped.values()) {
 				if (scopes.has(seed)) scopes.add(scope);
 			}
 		}
+		return true;
 	}
 
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
