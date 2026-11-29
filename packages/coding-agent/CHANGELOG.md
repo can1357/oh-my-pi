@@ -37,6 +37,10 @@
 - `timeout` in the bash tool now also kills what its command leaves running once the command ends, such as a server a test started and never stopped. Programs started with `nohup`, daemons that detach themselves, and everything under `timeout --foreground` keep running.
 - In Tern, what you type after `@` stays in your message. The `@` list reads upward from the scope bar, best match at the bottom, ↑ moves up through it, and the bar completes what you typed with the highlighted match.
 
+### Changed
+
+- Clarified `ExtensionAPI.getThinkingLevel()`: `undefined` means the session has no concrete level to report, not that `auto` classification is still pending or that the model lacks reasoning support. Pending `auto` on a model that can seed a provisional effort already returns that level, and an explicit `off` is returned even on non-reasoning models ([#20162](https://github.com/can1357/oh-my-pi/pull/20162) by [@koeria](https://github.com/koeria)).
+
 ### Fixed
 
 - Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session ([#21030](https://github.com/can1357/oh-my-pi/pull/21030) by [@sjawhar](https://github.com/sjawhar)).

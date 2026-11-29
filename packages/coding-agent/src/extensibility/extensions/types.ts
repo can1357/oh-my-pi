@@ -2268,9 +2268,16 @@ export interface ExtensionAPI {
 	setModel(model: Model): Promise<boolean>;
 
 	/**
-	 * Get current thinking level.
-	 * Returns `undefined` when the active model has no concrete effort to report
-	 * (e.g. a model limited to off/auto with `auto` selected), or before a session model is initialized.
+	 * Get the effective thinking level applied to the agent.
+	 *
+	 * Returns `undefined` when the session has no concrete level to report:
+	 * `auto` on a model whose ladder offers no controllable effort to seed a
+	 * provisional choice (e.g. `off | auto` only), or after an explicit clear.
+	 * Pending `auto` on a model that can seed a provisional effort already
+	 * returns that concrete level. An explicit `off` is returned even on
+	 * models that do not support reasoning; unsupported reasoning alone does
+	 * not imply `undefined`. This is not a sentinel for an uninitialized
+	 * session.
 	 */
 	getThinkingLevel(): ThinkingLevel | undefined;
 
@@ -2524,6 +2531,13 @@ export type SetActiveToolsHandler = (toolNames: string[]) => Promise<void>;
 
 export type SetModelHandler = (model: Model) => Promise<boolean>;
 
+/**
+ * Get the effective thinking level applied to the agent, or `undefined` when the
+ * session has no concrete level to report (`auto` on a model with no
+ * provisional effort to seed, or after an explicit clear). An explicit `off`
+ * is returned even on models that do not support reasoning. Not a sentinel for
+ * an uninitialized session.
+ */
 export type GetThinkingLevelHandler = () => ThinkingLevel | undefined;
 
 export type SetThinkingLevelHandler = (level: ThinkingLevel, persist?: boolean) => void;

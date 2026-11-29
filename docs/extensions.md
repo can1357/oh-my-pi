@@ -141,6 +141,16 @@ Core methods:
 
 `ExtensionAPI` methods retain their extension binding when destructured or passed as callbacks.
 
+`getThinkingLevel()` returns the effective level applied to the agent, or
+`undefined` when the session has no concrete level to report: `auto` on a
+model whose ladder offers no controllable effort to seed a provisional
+choice (e.g. `off | auto` only), or after an explicit clear. Pending `auto`
+on a model that can seed a provisional effort (e.g. `low | high`) already
+returns that concrete level, not `undefined`. An explicit `off` is returned
+as `off` even on models that do not support reasoning; unsupported reasoning
+alone does not imply `undefined`. `undefined` is not a sentinel for an
+uninitialized session.
+
 `setLabel(label)` sets the extension's display label. It is not a session-entry
 labeling action. `getAllTools()` returns tool schemas and source metadata, while
 `getActiveTools()` returns enabled names.
