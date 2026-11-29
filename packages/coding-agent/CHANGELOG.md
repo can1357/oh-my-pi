@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Claude, reading another agent's transcript with `history://<id>` no longer returns that agent's reasoning, and the private `think` scratchpad tool is no longer offered; user reads are unchanged ([#20792](https://github.com/can1357/oh-my-pi/pull/20792) by [@davidlivingstonsg](https://github.com/davidlivingstonsg))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
