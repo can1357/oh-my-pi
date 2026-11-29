@@ -4,23 +4,15 @@
  * picker over the session, and the system, terminal and protocol reports
  * transcript blocks. Closing a viewer brings the debug menu back.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveRawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getLogPath, TempDir } from "@oh-my-pi/pi-utils";
+import { getLogPath } from "@oh-my-pi/pi-utils";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
-import { initTheme } from "../src/ui/theme/service";
 import { setImageBlobWriter } from "../src/ui/transcript/image-links";
-import { createModeTerminal } from "./helpers/mode-terminal";
 import { nativeShell } from "./helpers/native-shell";
+import { interactiveFixture } from "./helpers/ucodingagen25";
 
 const ESCAPE = "\x1b[27u";
 const CTRL_C = "\x1b[99;5u";
@@ -95,51 +87,11 @@ async function until(ready: () => boolean): Promise<void> {
 }
 
 describe("debug viewers in a Tern terminal", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-
-	beforeAll(() => {
-		initTheme();
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-debug-viewers-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({}),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
-	});
-
-	afterEach(async () => {
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
-	});
+	const fixture = interactiveFixture("@pi-debug-viewers-");
 
 	/** Open the debug menu and pick `entry` from it. */
 	const pick = async (ui: NativeDocument, entry: string): Promise<void> => {
-		await mode.showDebugSelector();
+		await fixture.mode.showDebugSelector();
 		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: entry });
 	};
 	/** Whether the debug menu stands in the composer's place. */
@@ -152,7 +104,7 @@ describe("debug viewers in a Tern terminal", () => {
 	};
 
 	it("opens the raw SSE stream as an omp.debug page with the bar docked, and Escape returns to the menu", async () => {
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(fixture.mode.shell);
 		await pick(ui, "raw-sse");
 		await until(() => surfaceOf(ui, "screen") !== undefined);
 
@@ -180,9 +132,9 @@ describe("debug viewers in a Tern terminal", () => {
 	});
 
 	it("streams captured frames into the page's block and closes from the bar's Close button", async () => {
-		const buffer = resolveRawSseDebugBuffer(session);
+		const buffer = resolveRawSseDebugBuffer(fixture.session);
 		buffer.recordEvent({ event: "message", data: '{"n":1}', raw: ["event: message", 'data: {"n":1}'] });
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(fixture.mode.shell);
 		await pick(ui, "raw-sse");
 		await until(() => surfaceOf(ui, "screen") !== undefined);
 
@@ -216,7 +168,7 @@ describe("debug viewers in a Tern terminal", () => {
 			logPath,
 			`${JSON.stringify({ timestamp: new Date().toISOString(), level: "warn", pid: process.pid, message: `${marker} entry`, reason: "fixture" })}\n`,
 		);
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(fixture.mode.shell);
 		await pick(ui, "logs");
 		await until(() => has(ui, "picker"));
 
@@ -243,7 +195,7 @@ describe("debug viewers in a Tern terminal", () => {
 	});
 
 	it("reports system info and terminal state as transcript blocks of one wrapped text between hidden rules", async () => {
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(fixture.mode.shell);
 		const blocks = () => surfaceOf(ui, "inline")!.main;
 		for (const [entry, title] of [
 			["system", "System Information"],
@@ -279,9 +231,9 @@ describe("debug viewers in a Tern terminal", () => {
 	});
 
 	it("reports the protocol test under a spacer, its sample image opening a blob copy from its menu", async () => {
-		const blobPath = path.join(tempDir.path(), "sample.png");
+		const blobPath = path.join(fixture.dir.path(), "sample.png");
 		using _writer = { [Symbol.dispose]: setImageBlobWriter(() => ({ displayPath: blobPath })) };
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(fixture.mode.shell);
 		const blocks = () => surfaceOf(ui, "inline")!.main;
 		const before = blocks().length;
 		await pick(ui, "protocols");
