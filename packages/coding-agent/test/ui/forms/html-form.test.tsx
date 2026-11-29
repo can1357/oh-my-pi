@@ -660,10 +660,7 @@ test("a long question above other dock rows scrolls to its title on the screen, 
 	const widgets = Array.from({ length: 10 }, (_, i) => <text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />);
 	const term = createTestTerminal(
 		() => ({
-			dock: [
-				<HtmlFormDialog key="ask" model={model} terminalRows={() => 24} />,
-				<col key="widgets">{widgets}</col>,
-			],
+			dock: [<HtmlFormDialog key="ask" model={model} terminalRows={() => 24} />, <col key="widgets">{widgets}</col>],
 		}),
 		{ columns: 60, rows: 24 },
 	);
