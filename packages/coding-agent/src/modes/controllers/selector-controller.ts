@@ -155,13 +155,12 @@ import { TreeSelector } from "../../ui/overlays/pickers/tree-selector";
 import { PluginSelector } from "../../ui/overlays/plugins/selector";
 import { createPluginSettingsPage } from "../../ui/overlays/plugins/settings";
 import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settings/settings";
-import type { OverlayHandle, OverlayOptions } from "../../ui/shell/overlays";
+import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell/overlays";
 import { StatusBarPreview } from "../../ui/status/composer-facts";
 import type { StatusLineSettings } from "../view-model/status-line/types";
 import {
 	bottomSheetView,
 	firstOfKind,
-	isWithin,
 	fullscreenMenuView,
 	layerContent,
 	layerDock,
@@ -670,7 +669,7 @@ export class SelectorController {
 		const prompt = this.ctx.promptPasteTarget;
 		const focused = this.ctx.shell.focused();
 		const target =
-			prompt && focused && (focused === prompt.node || isWithin(focused, prompt.node)) ? prompt : this.ctx.composer;
+			prompt && focused && (focused === prompt.node || within(focused, prompt.node)) ? prompt : this.ctx.composer;
 		this.#showInEditorArea(done =>
 			HistorySearch({
 				source: historyStorage,
