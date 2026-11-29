@@ -1,24 +1,19 @@
-import { logger } from "@oh-my-pi/pi-utils";
-import { classifyGatewayError } from "../../error/gateway";
 import { ValidationError } from "../../error/validation";
 import * as speechWire from "../../providers/speech-server";
 import { isSpeechApi, synthesizeSpeech } from "../../speech";
-import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
-	gatewayRequestLogFields,
 	mirrorRequestAbort,
 	recordGatewayUsage,
-	resolveGatewayApiKey,
 } from "../dispatch";
 import { codedErrorResponse, gatewayResponseHeaders, readGatewayJsonBody, resolveClientIdentity } from "../http";
+import { gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Request, peer: string): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
-	const aborted = (): Response => codedErrorResponse(499, "request_aborted", "client closed request");
 	const read = await readGatewayJsonBody(req, controller.signal, codedErrorResponse);
 	if (read instanceof Response) return read;
 
@@ -48,20 +43,17 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 	}
 
 	const client = resolveClientIdentity(req.headers);
-	const sessionId = deterministicUuid(`speech\u0000${model.provider}/${model.id}`);
-	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, controller.signal, peer);
-	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return codedErrorResponse(apiKey.status, apiKey.type, apiKey.message);
-
-	logger.info("auth-gateway request", {
+	const credential = await resolveRouteCredential(bootOpts, model, "speech", controller.signal, peer);
+	if (credential instanceof Response) return credential;
+	const { sessionId, apiKey } = credential;
+	logGatewayRequest(bootOpts, {
 		requestId,
 		format: "speech",
-		model: parsed.modelId,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
+		modelId: parsed.modelId,
+		model,
 		stream: false,
 		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
+		apiKey,
 	});
 
 	try {
@@ -80,14 +72,11 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 		for (const name in responseHeaders) response.headers.set(name, responseHeaders[name]);
 		return response;
 	} catch (error) {
-		if (controller.signal.aborted) return aborted();
 		// Adapter validation is a client error: the wire schema admits values the
 		// adapter cannot serve, and the classifier would bill them as a 502.
-		if (error instanceof ValidationError) {
+		if (!controller.signal.aborted && error instanceof ValidationError) {
 			return codedErrorResponse(400, "invalid_request_error", error.message);
 		}
-		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway speech failed", { format: "speech", error: classified.message, peer });
-		return codedErrorResponse(classified.status, classified.type, classified.message);
+		return gatewayFailureResponse(error, controller.signal, "speech", "speech", peer);
 	}
 }
