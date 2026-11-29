@@ -5,6 +5,7 @@
 ### Added
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `setToolOomScore`/`toolShellScript` (`@oh-my-pi/pi-utils/oom-score`) to start Linux tool processes with `oom_score_adj` 1000 ([#20824](https://github.com/can1357/oh-my-pi/pull/20824) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
