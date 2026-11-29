@@ -1222,8 +1222,6 @@
 - A resumed or refocused chat shows the real output of tool calls that ran before a Cursor turn was cut short, instead of the turn's error ([#20356](https://github.com/can1357/oh-my-pi/pull/20356) by [@morali](https://github.com/morali))
 - A `bash` call that sources a large shell library no longer keeps megabytes of execution trace per call in memory and in the session file: the trace keeps about the first 250 lines (at most 64 KiB) of scripts read at runtime (`.`/`source`, `eval`, a nested shell's file), and the rest of such a script is not drawn in the visualization ([#20882](https://github.com/can1357/oh-my-pi/issues/20882))
 - Git hooks run by selective commits receive `PI_SESSION_ID`, `PI_SESSION_FILE`, and `PI_TOOL_CALL_ID`, like commands run by `bash` ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
-### Fixed
-
 - A classifier refusal now ends the turn and is handed back to the agent instead of re-sending the refused content to every fallback chain entry at full price; only the zero-cost retry Anthropic's fallback credit grants still switches, and `retry.fallbackRevertPolicy: cooldown-expiry` restores the primary after it ([#17304](https://github.com/can1357/oh-my-pi/pull/17304) by [@nick-maderight](https://github.com/nick-maderight))
 - Provider content-filter stops (Bedrock `content_filtered`, Anthropic's content filtering policy, Gemini's blocked-by-content-filters wording) no longer retry or walk the fallback chain ([#17304](https://github.com/can1357/oh-my-pi/pull/17304) by [@nick-maderight](https://github.com/nick-maderight))
 
