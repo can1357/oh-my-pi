@@ -11,12 +11,10 @@ import {
 	type PasteEvent,
 	type Reactive,
 	read,
-	type Signal,
-	signal,
 	type TextEdit,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
-import { type WidgetContext, widgetFor, widgetState } from "@oh-my-pi/pi-tui/term/widgets";
+import { nodeState, type WidgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import type { TspMark, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 
 /** What an {@link ActionButton} takes. */
@@ -271,15 +269,7 @@ export function feedField(
 		emit: event => {
 			if (event.type === "edit") onEdit(event);
 		},
-		state: <T,>(name: string, init: () => T): Signal<T> => {
-			const map = widgetState(field);
-			let value = map.get(name) as Signal<T> | undefined;
-			if (!value) {
-				value = signal(init());
-				map.set(name, value as Signal<unknown>);
-			}
-			return value;
-		},
+		state: (name, init) => nodeState(field, name, init),
 		keypath: "",
 		focus: () => {},
 		pageRows: 10,
