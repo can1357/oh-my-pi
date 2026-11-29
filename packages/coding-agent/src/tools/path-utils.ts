@@ -2,12 +2,7 @@ import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { extractUriScheme } from "../internal-urls/parse";
 import { type LineRange } from "./line-ranges";
 import { splitPathAndSel, isReadableUrlPath } from "./details/read";
-import {
-	type DelimitedPathSplitMode,
-	isDelimitedPathSeparator,
-	splitTopLevelDelimitedPath,
-	toPathList,
-} from "../utils/render-utils";
+import { type DelimitedPathSplitMode, splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -630,29 +625,6 @@ export function hasGlobPathChars(filePath: string): boolean {
 
 type PathEntrySplitter = (item: string) => { basePath: string };
 
-function hasTopLevelPathDelimiter(entry: string): boolean {
-	let braceDepth = 0;
-	for (let i = 0; i < entry.length; i++) {
-		const ch = entry[i];
-		if (ch === "\\" && i + 1 < entry.length) {
-			i++;
-			continue;
-		}
-		if (ch === "{") {
-			braceDepth++;
-			continue;
-		}
-		if (ch === "}") {
-			if (braceDepth > 0) braceDepth--;
-			continue;
-		}
-		if (braceDepth === 0 && isDelimitedPathSeparator(ch, "mixed")) {
-			return true;
-		}
-	}
-	return false;
-}
-
 async function delimitedPathPartResolves(entry: string, cwd: string, splitter: PathEntrySplitter): Promise<boolean> {
 	if (isInternalUrlPath(entry)) return true;
 	const peeled = splitPathAndSel(entry).path;
@@ -767,7 +739,7 @@ export async function splitDelimitedPathEntry(
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
-	if (!hasTopLevelPathDelimiter(normalizedEntry)) return null;
+	if (splitTopLevelDelimitedPath(normalizedEntry, "mixed").length === 1) return null;
 	const splitter = options.splitter ?? parseSearchPath;
 	if (options.routedUrlPredicate?.(normalizedEntry)) {
 		const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none");

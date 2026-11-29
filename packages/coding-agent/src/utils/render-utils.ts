@@ -512,7 +512,7 @@ export type DelimitedPathSplitMode = "comma" | "semicolon" | "whitespace" | "mix
 
 const TOP_LEVEL_WHITESPACE_RE = /\s/;
 
-export function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
+function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
 	if (mode === "comma") return ch === ",";
 	if (mode === "semicolon") return ch === ";";
 	if (mode === "whitespace") return TOP_LEVEL_WHITESPACE_RE.test(ch);
