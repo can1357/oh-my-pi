@@ -631,7 +631,14 @@ describe("LiteLLM provider discovery", () => {
 	});
 
 	test.each([
-		["both accept none", [["high", "none"], ["max", "none"]], "none"],
+		[
+			"both accept none",
+			[
+				["high", "none"],
+				["max", "none"],
+			],
+			"none",
+		],
 		["one omits none", [["high", "none"], ["max"]], undefined],
 	] as const)(
 		"keeps no effort dial when a group's deployments share no level (%s)",
