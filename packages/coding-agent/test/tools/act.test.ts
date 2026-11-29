@@ -42,6 +42,22 @@ const ORDERS = `- dialog "Your orders" [ref=e1]:
   - text: Banana Loaf Cake
 - 'button "Save: draft" [ref=e18]'`;
 
+/** A Wikipedia lead photo, a second photo, two links and an unnamed button. */
+const PHOTOS = `- figure "A cup of espresso served in Ventimiglia, Italy" [ref=e1]:
+  - link [ref=e2] [cursor=pointer]:
+    - /url: https://en.wikipedia.org/wiki/File:Tazzina.jpg
+    - img [ref=e3]
+  - text: A cup of espresso served in Ventimiglia, Italy
+- link "Italy" [ref=e4] [cursor=pointer]:
+  - /url: /wiki/Italy
+- link "Coffee" [ref=e5] [cursor=pointer]:
+  - /url: /wiki/Coffee
+- button [ref=e6] [cursor=pointer]
+- figure "An advertisement for a caffè espresso machine" [ref=e7]:
+  - link [ref=e8] [cursor=pointer]:
+    - /url: https://en.wikipedia.org/wiki/File:Victoria_Arduino.jpg
+    - img [ref=e9]`;
+
 function byRef(candidates: readonly ActCandidate[], ref: string): ActCandidate {
 	const candidate = candidates.find(entry => entry.ref === ref);
 	if (!candidate) throw new Error(`no candidate ${ref}`);
@@ -82,6 +98,38 @@ describe("tab.act look-alikes", () => {
 			"e9",
 		]);
 		expect(unresolvedLookAlikes(pick, candidates, "Order again on the Starbucks card")).toEqual([]);
+	});
+
+	it("tells a section's edit link apart by the heading the intent names in full", () => {
+		const candidates = snapshotCandidates(`- region "History" [ref=e1]:
+  - generic [ref=e2]:
+    - heading "History" [level=2] [ref=e3]
+    - link "edit" [ref=e4] [cursor=pointer]:
+      - /url: /w/index.php?title=Espresso&action=edit&section=2
+  - region "Early history" [ref=e5]:
+    - generic [ref=e6]:
+      - heading "Early history" [level=3] [ref=e7]
+      - link "edit" [ref=e8] [cursor=pointer]:
+        - /url: /w/index.php?title=Espresso&action=edit&section=3`);
+		expect(unresolvedLookAlikes(byRef(candidates, "e4"), candidates, "edit the History section")).toEqual([]);
+		expect(unresolvedLookAlikes(byRef(candidates, "e8"), candidates, "edit the Early history section")).toEqual([]);
+		expect(unresolvedLookAlikes(byRef(candidates, "e4"), candidates, "edit a section").map(c => c.ref)).toEqual([
+			"e8",
+		]);
+	});
+
+	it("offers an unnamed image link as a picture that picture words find and tell apart", () => {
+		const candidates = snapshotCandidates(PHOTOS);
+		const photo = byRef(candidates, "e2");
+		expect(photo).toMatchObject({ image: true, in: 'figure "A cup of espresso served in Ventimiglia, Italy"' });
+		const [arrowed] = snapshotCandidates(`- link "Creators navArrow" [ref=e1] [cursor=pointer]:
+  - text: Creators
+  - img "navArrow" [ref=e2]`);
+		expect(arrowed!.image).toBeUndefined();
+		expect(shortlistCandidates(candidates, "the photo at the top", 1).map(c => c.ref)).toEqual(["e2"]);
+		// The unnamed button reads as alike as the photo does, but shows no picture; the other photo stays alike.
+		expect(unresolvedLookAlikes(photo, candidates, "the photo at the top").map(c => c.ref)).toEqual(["e8"]);
+		expect(unresolvedLookAlikes(photo, candidates, "the unnamed control").map(c => c.ref)).toEqual(["e6", "e8"]);
 	});
 
 	it("treats links to one destination as the same action", () => {
@@ -154,15 +202,17 @@ describe("win.act candidates", () => {
 describe("tab.act screenshot check", () => {
 	afterEach(() => mock.restore());
 	const session = { cwd: process.cwd(), settings: Settings.isolated() } as unknown as ToolSession;
-	// KFC's "Order again" (e9) sits at the top left of the screenshot; the other two are off it.
+	// KFC's "Order again" (e9) and the lead photo (e2) sit at the top left of the screenshot; the rest are off it.
 	const shot: PickScreen = {
 		image: { type: "image", data: "", mimeType: "image/png" },
-		rectOf: ({ ref }) => (ref === "e9" ? { left: 0.1, top: 0.4, right: 0.3, bottom: 0.5 } : undefined),
+		rectOf: ({ ref }) =>
+			ref === "e9" || ref === "e2" ? { left: 0.1, top: 0.4, right: 0.3, bottom: 0.5 } : undefined,
 	};
 	const pick = (
 		intent: string,
 		probabilities: Record<string, number>,
 		box: { left: number; top: number; right: number; bottom: number },
+		snapshot = ORDERS,
 	) => {
 		spyOn(judgmentBridge, "sessionJudge").mockReturnValue({
 			judge: async () => ({
@@ -170,7 +220,7 @@ describe("tab.act screenshot check", () => {
 			}),
 		} as unknown as ChainJudge);
 		const screen = mock(async () => shot);
-		const candidates = snapshotCandidates(ORDERS);
+		const candidates = snapshotCandidates(snapshot);
 		const decision = pickTarget(session, { intent, page: {}, candidates, handle: "tab", verb: "click", screen });
 		return { decision, screen };
 	};
@@ -188,6 +238,17 @@ describe("tab.act screenshot check", () => {
 		await expect(pick("Order again", unsure, onE9).decision).rejects.toThrow(
 			"the intent names nothing that tells them apart",
 		);
+	});
+
+	it("tells look-alike pictures apart once the second look confirms one", async () => {
+		const photos = { e2: 0.9, e8: 0.05, none: 0.05 };
+		expect(await pick("the photo in the infobox", photos, onE9, PHOTOS).decision).toMatchObject({
+			ref: "e2",
+			confirmed: true,
+		});
+		await expect(
+			pick("the photo in the infobox", photos, { ...onE9, left: 0.6, right: 0.7 }, PHOTOS).decision,
+		).rejects.toThrow("the intent names nothing that tells them apart");
 	});
 
 	it("takes no screenshot for a pick the text is sure of", async () => {

@@ -109,6 +109,22 @@ const SCOPE_ROLES: Readonly<Record<string, true>> = {
 	sheet: true,
 	popover: true,
 	webarea: true,
+	figure: true,
+};
+
+/** Roles of pictures: ARIA `img`, AX `image`. */
+const IMAGE_ROLES: Readonly<Record<string, true>> = { img: true, image: true };
+
+/** Intent words that name a picture, which a candidate showing one answers to whatever its text. */
+const IMAGE_WORDS: Readonly<Record<string, true>> = {
+	image: true,
+	images: true,
+	photo: true,
+	photos: true,
+	picture: true,
+	pictures: true,
+	thumbnail: true,
+	icon: true,
 };
 
 /** Roles whose value is a position, not text a page or window shows: never read as an element's surroundings. */
@@ -143,6 +159,8 @@ export interface ActCandidate {
 	value?: string;
 	/** Element states: `disabled`, `checked`, `expanded`, … */
 	states?: string[];
+	/** The element shows a picture: an image link, an icon button. */
+	image?: true;
 	/**
 	 * Where the element is on screen, in the tree's own units, when the tree says (`[box=x,y,w,h]` in a tab's
 	 * viewport CSS pixels). Checks a screenshot's answer; never shown to the judge.
@@ -165,6 +183,32 @@ function collectText(
 		budget.left -= text.length;
 	}
 	for (const child of node.children) collectText(child, into, skip, budget);
+}
+
+/**
+ * Whether `intent` asks for a picture ("the photo of …") and `candidate` shows one. Look-alike pictures differ by
+ * what they show, which only a screenshot sees: a pick the second look confirms settles them.
+ */
+export function picturedBy(candidate: ActCandidate, intent: string): boolean {
+	return candidate.image === true && words(intent).some(word => IMAGE_WORDS[word] === true);
+}
+
+/**
+ * Whether `node` shows a picture and no text beside it: an image link, an icon button. A text link with a
+ * decorative arrow in it shows its text.
+ */
+function showsImage(node: ActNode): boolean {
+	if (node.text.trim()) return false;
+	let image = false;
+	const holdsText = (child: ActNode): boolean => {
+		if (IMAGE_ROLES[child.role]) {
+			image = true;
+			return false;
+		}
+		if (child.role.startsWith("/")) return false;
+		return child.name.trim() !== "" || child.text.trim() !== "" || child.children.some(holdsText);
+	};
+	return !node.children.some(holdsText) && image;
 }
 
 function clip(text: string, max: number): string {
@@ -268,6 +312,7 @@ function describe(
 	}
 	const states = node.attributes.filter(attribute => !DECORATION.test(attribute));
 	if (states.length > 0) candidate.states = states;
+	if (showsImage(node)) candidate.image = true;
 	const box = node.attributes
 		.find(attribute => attribute.startsWith("box="))
 		?.slice(4)
@@ -380,7 +425,9 @@ export function shortlistCandidates(
 		const roleWords = ROLE_WORDS[candidate.role];
 		const labelWords = fields[index]![0]![0].filter(word => FILLER[word] !== true);
 		const quoted = labelWords.length > 0 && labelWords.every(word => named.has(word));
-		return (quoted ? QUOTED_LABEL : 0) + (roleWords && intentWords.some(word => roleWords.includes(word)) ? 1 : 0);
+		const namesRole = roleWords !== undefined && intentWords.some(word => roleWords.includes(word));
+		const namesImage = candidate.image === true && intentWords.some(word => IMAGE_WORDS[word] === true);
+		return (quoted ? QUOTED_LABEL : 0) + (namesRole ? 1 : 0) + (namesImage ? 1 : 0);
 	});
 	const weights: number[] = Array.from({ length: candidates.length }, () => 0);
 	for (const word of intentWords) {
@@ -441,10 +488,12 @@ function destinationWords(candidate: ActCandidate): string[] {
 /**
  * Look-alikes of `pick` among `candidates` (labels of the same words) that `intent` names nothing to tell apart
  * from it: no word of `pick`'s label or surrounding text that the look-alike lacks, nor `pick`'s role when theirs
- * differ, nor every word of `pick`'s destination when not every word of theirs ("the link to Ancient Rome" names
- * `/wiki/Ancient_Rome`, not `/wiki/Portal:Ancient_Rome`). Links to `pick`'s own destination are not look-alikes:
- * clicking either does the same. A judge answering among look-alikes picks one with confidence it has no grounds
- * for, so a pick with any is ambiguous whatever its probability.
+ * differ, nor `pick`'s picture when theirs shows none, nor every word of `pick`'s destination, heading, card or
+ * container when not every word of theirs ("the link to Ancient Rome" names `/wiki/Ancient_Rome`, not
+ * `/wiki/Portal:Ancient_Rome`; "edit the History section" the edit link under "History", not the one under "Early
+ * history"). Links to `pick`'s own destination are not look-alikes: clicking either does the same. A judge
+ * answering among look-alikes picks one with confidence it has no grounds for, so a pick with any is ambiguous
+ * whatever its probability.
  */
 export function unresolvedLookAlikes(
 	pick: ActCandidate,
@@ -467,11 +516,25 @@ export function unresolvedLookAlikes(
 		const destination = destinationWords(candidate);
 		return destination.length > 0 && destination.every(word => named.has(word));
 	};
+	const namesAll = (text: string | undefined): boolean => {
+		const meant = words(text ?? "").filter(word => FILLER[word] !== true);
+		return meant.length > 0 && meant.every(word => named.has(word));
+	};
+	// A heading that only repeats the label ("Creators" under "Creators") is named by naming the label.
+	const namesContext = (text: string | undefined): boolean =>
+		namesAll(text) && words(text ?? "").some(word => !label.has(word) && FILLER[word] !== true);
+	// A container reads `role "name"`; only its name is something an intent says.
+	const contexts = ({ under, near, in: scope }: ActCandidate) => [under, near, scope?.slice(scope.indexOf(" ") + 1)];
+	const pickContexts = contexts(pick).map(namesContext);
 	const pickWords = distinctWords(pick);
 	const pickRoleWords = ROLE_WORDS[pick.role] ?? [];
 	const pickNamed = namesDestination(pick);
+	const pictured = picturedBy(pick, intent);
 	return twins.filter(twin => {
 		if (pickNamed && !namesDestination(twin)) return false;
+		if (pictured && !twin.image) return false;
+		const twinContexts = contexts(twin);
+		if (pickContexts.some((full, index) => full && !namesAll(twinContexts[index]))) return false;
 		const twinWords = distinctWords(twin);
 		if (intentWords.some(word => pickWords.has(word) && !twinWords.has(word))) return false;
 		if (twin.role === pick.role) return true;
