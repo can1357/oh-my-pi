@@ -422,6 +422,75 @@ describe("buildOpenAiNativeHistory multimodal tool results", () => {
 		]);
 		expect(items.some(item => item.type === "message" && item.role === "user")).toBe(false);
 	});
+
+	test("degrades a bare blob:sha256 image_url in replayed raw history", () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const user: UserMessage = {
+			role: "user",
+			content: [{ type: "text", text: "what is in this screenshot?" }],
+			timestamp: Date.now(),
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openai-codex",
+				dt: true,
+				items: [
+					{
+						type: "message",
+						role: "user",
+						content: [
+							{ type: "input_text", text: "what is in this screenshot?" },
+							{ type: "input_image", detail: "auto", image_url: ref },
+						],
+					},
+				],
+			},
+		};
+		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
+
+		const items = buildOpenAiNativeHistory([user], model);
+
+		expect(JSON.stringify(items)).toContain("[image omitted: unresolved blob reference]");
+		expect(JSON.stringify(items)).not.toContain(ref);
+	});
+
+	test("uses a content-block url instead of wrapping unresolved blob data as a data URL", () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const user: UserMessage = {
+			role: "user",
+			content: [{ type: "image", data: ref, mimeType: "image/png", url: "https://cdn.example/shot.png" }],
+			timestamp: Date.now(),
+		};
+		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
+
+		const items = buildOpenAiNativeHistory([user], model);
+
+		expect(JSON.stringify(items)).toContain("https://cdn.example/shot.png");
+		expect(JSON.stringify(items)).not.toContain(`data:image/png;base64,${ref}`);
+		expect(JSON.stringify(items)).not.toContain(ref);
+	});
+
+	test("degrades a bare blob:sha256 image_url in the previous replacement history", () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const previous = [
+			{
+				type: "message",
+				role: "user",
+				content: [
+					{ type: "input_text", text: "earlier screenshot" },
+					{ type: "input_image", detail: "auto", image_url: ref },
+				],
+			},
+		];
+		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
+
+		const items = buildOpenAiNativeHistory([], model, previous);
+
+		expect(items[0]?.content).toEqual([
+			{ type: "input_text", text: "earlier screenshot" },
+			{ type: "input_text", text: "[image omitted: unresolved blob reference]" },
+		]);
+		expect(previous[0]!.content[1]).toEqual({ type: "input_image", detail: "auto", image_url: ref });
+	});
 });
 
 describe("buildOpenAiNativeHistory interleaved assistant message (#8789)", () => {
@@ -3159,6 +3228,67 @@ describe("compact() remote compaction failure handling", () => {
 			CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE,
 		);
 		expect(requestInput.at(-1)).toEqual({ type: "compaction_trigger" });
+	});
+
+	test("degrades a bare blob:sha256 image_url replayed into V2 streaming compaction", async () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: true };
+		preparation.messagesToSummarize = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "what is in this screenshot?" }],
+				timestamp: 1,
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: "openai",
+					dt: true,
+					items: [
+						{
+							type: "message",
+							role: "user",
+							content: [
+								{ type: "input_text", text: "what is in this screenshot?" },
+								{ type: "input_image", detail: "auto", image_url: ref },
+							],
+						},
+					],
+				},
+			},
+		];
+		preparation.recentMessages = [];
+		const model = makeOpenAiModel({
+			input: ["text", "image"],
+			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+		});
+		let requestInput: Array<Record<string, unknown>> = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			const body: unknown = JSON.parse(String(init?.body));
+			if (!isRecord(body) || !Array.isArray(body.input) || !body.input.every(isRecord)) {
+				throw new Error("expected V2 compaction input");
+			}
+			requestInput = body.input;
+			return sseResponse([
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { type: "compaction", encrypted_content: "enc_blob" },
+				},
+				{
+					type: "response.completed",
+					response: { usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 } },
+				},
+			]);
+		};
+
+		await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock });
+
+		const user = requestInput.find(item => item.type === "message" && item.role === "user");
+		expect(user?.content).toEqual([
+			{ type: "input_text", text: "what is in this screenshot?" },
+			{ type: "input_text", text: "[image omitted: unresolved blob reference]" },
+		]);
+		expect(JSON.stringify(requestInput)).not.toContain(ref);
 	});
 
 	test("compacts the history before the kept tail when a final response pushes it over the window", async () => {

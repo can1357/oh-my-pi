@@ -151,6 +151,76 @@ describe("fullscreen screen mode", () => {
 		expect(term.backend.following).toBe(true);
 	});
 
+	it("keeps the reading position through width changes until the reader scrolls again", () => {
+		term = createTestTerminal(
+			() => ({
+				main: <text text={"...!?+=_[]ABCDEFGHIJklmnopqrstUVWXYZ".repeat(5)} />,
+				dock: <rows lines={["> prompt"]} />,
+			}),
+			{ columns: 10, rows: 5, screen: () => "fullscreen", scrollbar: () => false },
+		);
+		term.backend.scroll("start");
+		term.backend.scroll(2);
+		term.render();
+		expect(term.screen()[0]).toBe("klmnopqrst");
+		term.resize(12, 5);
+		expect(term.screen()[0]).toBe("CDEFGHIJklmn"); // the row holding the original first character
+		term.resize(10, 5);
+		expect(term.screen()[0]).toBe("klmnopqrst");
+
+		term.resize(7, 5);
+		term.backend.scroll(3);
+		term.render();
+		expect(term.screen()[0]).toBe("Z...!?+");
+		term.resize(10, 5);
+		expect(term.screen()[0]).toBe("UVWXYZ...!"); // the new reading point is on this row
+	});
+
+	it("keeps a blank paragraph gap at the top when the preceding text rewraps", () => {
+		term = createTestTerminal(
+			() => ({
+				main: <text text={`${"abcdefghij".repeat(4)}\n\nNext paragraph has enough text to keep us detached.`} />,
+				dock: <rows lines={["> prompt"]} />,
+			}),
+			{ columns: 20, rows: 4, screen: () => "fullscreen", scrollbar: () => false },
+		);
+		term.backend.scroll("start");
+		term.backend.scroll(2);
+		term.render();
+		expect(term.screen().slice(0, 2)).toEqual(["", "Next paragraph has"]);
+		term.resize(10, 4);
+		expect(term.screen().slice(0, 2)).toEqual(["", "Next"]);
+		term.resize(20, 4);
+		expect(term.screen().slice(0, 2)).toEqual(["", "Next paragraph has"]);
+	});
+
+	it("falls back to the last displayed row if a block changes between resizes", () => {
+		const body = "00abcdefgh11abcdefgh22abcdefgh33abcdefgh44abcdefgh55abcdefgh66abcdefgh77abcdefgh88abcdefgh".repeat(
+			3,
+		);
+		const text = signal(body);
+		term = createTestTerminal(
+			() => ({
+				main: <text text={text} />,
+				dock: <rows lines={["> prompt"]} />,
+			}),
+			{ columns: 10, rows: 5, screen: () => "fullscreen", scrollbar: () => false },
+		);
+		term.backend.scroll("start");
+		term.backend.scroll(4);
+		term.render();
+		expect(term.screen()[0]).toBe(body.slice(40, 50));
+		term.resize(20, 5);
+		expect(term.screen()[0]).toBe(body.slice(40, 60));
+
+		text.set("!" + body.slice(1));
+		term.render();
+		term.resize(30, 5);
+		expect(term.screen()[0]).toBe(body.slice(60, 90));
+		term.resize(20, 5);
+		expect(term.screen()[0]).toBe(body.slice(60, 80));
+	});
+
 	it("clamps an anchor row past a block that shrank", () => {
 		const items = signal<readonly Item[]>([]);
 		const first: Signal<readonly string[]> = signal(block("a", 6).lines);
