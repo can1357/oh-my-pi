@@ -57,7 +57,7 @@ Matching skill → MUST read skill://<name> first.
 {% if rules %}
 <domain-rules>
 {% for rule in rules %}
-- {{ rule.name }} ({{ rule.globs | join(", ") }}): {{ rule.description }}
+- {{ rule.name }} ({{ (rule.globs ?? []) | join(", ") }}): {{ rule.description }}
 {% endfor %}
 </domain-rules>
 {% endif %}
