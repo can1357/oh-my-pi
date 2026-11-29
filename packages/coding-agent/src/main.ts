@@ -906,7 +906,7 @@ async function runInteractiveMode(
 				turn && subagents.length > 0
 					? `Restored: going on with the interrupted turn and ${agents}.`
 					: turn
-						? `Restored: going on with the interrupted turn.`
+						? "Restored: going on with the interrupted turn."
 						: subagents.length > 0
 							? `Restored: ${agents} going on with their interrupted turns.`
 							: "Restored: nothing was left unfinished.",
@@ -932,8 +932,9 @@ async function runInteractiveMode(
 	try {
 		while (true) {
 			if (autoRestart?.updatePending) {
+				autoRestart = undefined;
 				await mode.restart();
-				return;
+				if (mode.isShuttingDown) return;
 			}
 			const input = await mode.getUserInput();
 			if (autoRestart?.updatePending && input.cancelled) continue;
