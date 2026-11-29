@@ -13,6 +13,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Page, Target, Viewport } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
+import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
@@ -3108,12 +3109,6 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 	return error;
 }
 
-function logWorkerMessage(msg: Extract<WorkerOutbound, { type: "log" }>): void {
-	if (msg.level === "debug") logger.debug(msg.msg, msg.meta);
-	else if (msg.level === "warn") logger.warn(msg.msg, msg.meta);
-	else logger.error(msg.msg, msg.meta);
-}
-
 /**
  * Await in-process run `promise` on the supervisor's own timers. `runInProcessTab` ends at its budget and on abort;
  * should it not (a backend call that never settles and ignores the abort), the call still ends `GRACE_MS` past its
@@ -3206,15 +3201,10 @@ function wrapBunWorker(worker: Worker): WorkerHandle {
 			return () => worker.removeEventListener("message", wrap);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void => handler(errorFromWorkerEvent(event));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new WorkerMessageError(`Tab worker message error: ${String(event.data)}`));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: errorFromWorkerEvent,
+				messageError: data => new WorkerMessageError(`Tab worker message error: ${String(data)}`),
+			});
 		},
 		onExit(handler) {
 			const onClose = (event: CloseEvent): void => {

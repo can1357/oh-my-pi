@@ -89,22 +89,66 @@ export interface KernelExecutorBaseOptions {
 	claimKernelRestartNotice?: () => boolean;
 }
 
-/** Normalised execution result produced by {@link executeWithKernelBase}. */
-export interface KernelExecutionResult {
+/** Output of one eval cell, common to the JS VM and Python kernel executors. */
+export interface EvalCellResult {
+	/** Combined stdout + stderr output (sanitized, possibly truncated) */
 	output: string;
+	/** Execution exit code (0 ok, 1 error, undefined if cancelled) */
 	exitCode: number | undefined;
+	/** Whether the execution was cancelled via signal */
 	cancelled: boolean;
+	/** Whether the output was truncated */
 	truncated: boolean;
-	artifactId: string | undefined;
+	/** Artifact ID if full output was saved to artifact storage */
+	artifactId?: string;
 	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
 	artifactElidedBytes?: number;
 	artifactError?: OutputArtifactError;
+	/** Total number of lines in the output stream */
 	totalLines: number;
+	/** Total number of bytes in the output stream */
 	totalBytes: number;
+	/** Number of lines included in the output text */
 	outputLines: number;
+	/** Number of bytes included in the output text */
 	outputBytes: number;
+	/** Images, views and status events the cell emitted, in order */
 	displayOutputs: EvalDisplayOutput[];
+}
+
+/** Normalised execution result produced by {@link executeWithKernelBase}. */
+export interface KernelExecutionResult extends EvalCellResult {
+	artifactId: string | undefined;
+	/** Whether stdin was requested */
 	stdinRequested: boolean;
+}
+
+/**
+ * Settles session resets before a cell runs. With `reset`, starts it unless one is already in flight for
+ * `sessionKey` (concurrent resets coalesce: the in-flight one already yields a fresh context); without it, only
+ * waits for an in-flight reset so the cell runs on the rebuilt context.
+ */
+export async function settleSessionReset(
+	resettingSessions: Map<string, Promise<void>>,
+	sessionKey: string,
+	reset?: () => Promise<unknown>,
+): Promise<void> {
+	const inFlight = resettingSessions.get(sessionKey);
+	if (inFlight) {
+		await inFlight.catch(() => undefined);
+		return;
+	}
+	if (!reset) return;
+	const resetPromise = reset();
+	resettingSessions.set(
+		sessionKey,
+		resetPromise.then(() => undefined),
+	);
+	try {
+		await resetPromise;
+	} finally {
+		resettingSessions.delete(sessionKey);
+	}
 }
 
 /** Opens the first cell run on a replacement runtime: what earlier cells defined is gone. */
