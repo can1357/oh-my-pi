@@ -9,10 +9,10 @@
  * - Tier 0 sync paint using cached directory entries + git-dirty & session-recent file boosts.
  */
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { expandTilde } from "@oh-my-pi/pi-utils/path";
 import { subsequenceMatch } from "../../tokens";
 import {
 	MATCH_TIER,
@@ -36,11 +36,10 @@ export interface FilesMentionHost {
 }
 
 function expandHomePath(filePath: string): string {
-	if (filePath.startsWith("~/")) {
-		const expanded = path.join(os.homedir(), filePath.slice(2));
-		return filePath.endsWith("/") && !expanded.endsWith("/") ? `${expanded}/` : expanded;
-	}
-	return filePath === "~" ? os.homedir() : filePath;
+	// Shared expansion strips a trailing slash via path.join; restore it so
+	// callers can still tell a directory prefix from a file prefix.
+	const expanded = expandTilde(filePath);
+	return filePath.endsWith("/") && !expanded.endsWith("/") ? `${expanded}/` : expanded;
 }
 
 function formatFileInsertText(

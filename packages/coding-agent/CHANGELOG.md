@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Unified all `~` path expansion on the shared `expandTilde` helper; no behavior change except `~name` now consistently resolves under home.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

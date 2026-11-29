@@ -5,10 +5,10 @@
  */
 
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { expandTilde } from "@oh-my-pi/pi-utils/path";
 
 import {
 	isBarePluginSourceName,
@@ -253,15 +253,9 @@ async function readMarketplaceCatalog(
 	);
 }
 
-/**
- * Expand a `~/...` path to an absolute path using os.homedir().
- * Other paths are returned unchanged.
- */
+/** Expand a leading `~` via the shared `expandTilde` helper; other paths unchanged. */
 function expandHome(p: string): string {
-	if (p.startsWith("~/")) {
-		return path.join(os.homedir(), p.slice(2));
-	}
-	return p;
+	return expandTilde(p);
 }
 
 /**
