@@ -93,6 +93,14 @@ export function renderArgTemplate(content: string, args: string[], name: string)
 	return appendInlineArgsFallback(rendered, argsText, templateUsesInlineArgPlaceholders(content));
 }
 
+/** A template's description: `frontmatterDescription`, else its first non-empty body line clipped to 60 chars; shared with slash commands. */
+export function templateDescription(frontmatterDescription: string, body: string): string {
+	if (frontmatterDescription) return frontmatterDescription;
+	const firstLine = body.split("\n").find(line => line.trim());
+	if (!firstLine) return "";
+	return firstLine.length > 60 ? `${firstLine.slice(0, 60)}...` : firstLine;
+}
+
 /**
  * Recursively scan a directory for .md files (and symlinks to .md files) and load them as prompt templates
  */
@@ -137,19 +145,8 @@ async function loadTemplatesFromDir(
 						sourceStr = fullSubdir ? `(project:${fullSubdir})` : "(project)";
 					}
 
-					// Get description from frontmatter or first non-empty line
-					let description = String(frontmatter.description || "");
-					if (!description) {
-						const firstLine = body.split("\n").find(line => line.trim());
-						if (firstLine) {
-							// Truncate if too long
-							description = firstLine.slice(0, 60);
-							if (firstLine.length > 60) description += "...";
-						}
-					}
-
-					// Append source to description
-					description = description ? `${description} ${sourceStr}` : sourceStr;
+					const summary = templateDescription(String(frontmatter.description || ""), body);
+					const description = summary ? `${summary} ${sourceStr}` : sourceStr;
 
 					templates.push({
 						name,
