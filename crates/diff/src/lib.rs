@@ -629,6 +629,8 @@ const fn is_word_char(cp: u32) -> bool {
 		| 0xF8..=0x2C6
 		| 0x2C8..=0x2D7
 		| 0x2DE..=0x2FF
+		| 0x370..=0x3FF // Greek
+		| 0x400..=0x52F // Cyrillic + Cyrillic Supplement
 		| 0x1E00..=0x1EFF)
 }
 
@@ -1090,6 +1092,27 @@ mod tests {
 			"+c",
 			"\\ No newline at end of file"
 		]);
+	}
+
+	#[test]
+	fn word_diff_treats_cyrillic_letters_as_word_chars() {
+		let words = |old: &str, new: &str| -> Vec<(String, bool, bool)> {
+			diff_words_u16(&u16s(old), &u16s(new))
+				.into_iter()
+				.map(|change| {
+					(String::from_utf16(&change.value).unwrap(), change.added, change.removed)
+				})
+				.collect()
+		};
+		assert_eq!(
+			words("Первый кот сидит у окна.", "Первый кит сидит у окна."),
+			vec![
+				("Первый ".into(), false, false),
+				("кот".into(), false, true),
+				("кит".into(), true, false),
+				(" сидит у окна.".into(), false, false),
+			]
+		);
 	}
 
 	#[test]
