@@ -404,6 +404,25 @@ describe("selective commit flow", () => {
 		expect((await repo.git("show", "--name-only", "--format=", "HEAD")).trim()).toBe("parser.ts");
 	});
 
+	it("leaves the shared index clean after committing a staged git mv with an edit (#20298)", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "one\ntwo\nthree\n" });
+		await fs.mkdir(repo.at("dir"));
+		await repo.git("mv", "a.txt", "dir/a.txt");
+		// The agent edits the moved file, as an `edit` tool would.
+		const after = "one\ntwo, edited after git mv\nthree\n";
+		await repo.write("Main", undefined, "dir/a.txt", after);
+		await repo.journal.flush();
+
+		const draft = await repo.draft();
+		draft.take({ path: "**" });
+		const outcome = await repo.commit(draft, "refactor: moved a.txt into dir");
+
+		expect(outcome.indexNotes).toEqual([]);
+		expect(await repo.git("status", "--short")).toBe("");
+		expect(await repo.git("show", "HEAD:dir/a.txt")).toBe(after);
+	});
+
 	it("syncs the shared index once another git process lets go of its lock", async () => {
 		const repo = await sharedWorkspace();
 		// A real `index.lock` the native index writer refuses to take: only a real delay releases it mid-commit.
