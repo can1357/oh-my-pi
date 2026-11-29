@@ -74,8 +74,9 @@ async function getMcpConfiguredServers(runtime: SlashCommandRuntime): Promise<Mc
 function parseMcpAddArgs(rest: string): ParsedMcpAddArgs | { error: string } {
 	const tokens = parseCommandArgs(rest);
 	const parsed: ParsedMcpAddArgs = { scope: "project", transport: "http" };
+	if (tokens.length === 0) return parsed;
 	let index = 0;
-	if (tokens.length > 0 && !tokens[0]!.startsWith("-")) {
+	if (!tokens[0]!.startsWith("-")) {
 		parsed.name = tokens[0];
 		index = 1;
 	}
