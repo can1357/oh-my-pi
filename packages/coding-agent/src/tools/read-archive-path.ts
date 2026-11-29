@@ -59,7 +59,7 @@ async function resolveZipDocumentMember(
 		const end = (match.index ?? 0) + match[0].length;
 		const subPath = normalized.slice(end + 1);
 		if (subPath.length === 0 || parseSel(subPath).kind !== "none") continue;
-		const absolutePath = resolveReadPath(readPath.slice(0, end), session.cwd);
+		const absolutePath = await resolveReadPath(readPath.slice(0, end), session.cwd);
 		const stat = await Bun.file(absolutePath)
 			.stat()
 			.catch(() => null);
@@ -78,7 +78,7 @@ export async function resolveArchiveReadPath(
 ): Promise<ResolvedArchiveReadPath | null> {
 	const candidates = parseArchivePathCandidates(readPath);
 	for (const candidate of candidates) {
-		let absolutePath = resolveReadPath(candidate.archivePath, session.cwd);
+		let absolutePath = await resolveReadPath(candidate.archivePath, session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		try {

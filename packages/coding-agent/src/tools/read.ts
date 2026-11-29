@@ -89,7 +89,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
-	resolveReadPathAsync,
+	resolveReadPath,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -2183,7 +2183,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
 
-		let absolutePath = await resolveReadPathAsync(localReadPath, this.session.cwd);
+		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		let isDirectory = false;

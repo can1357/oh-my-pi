@@ -241,7 +241,7 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 			});
 			continue;
 		}
-		let clean = literalFilesystemMatch ? resolveReadPath(entry, cwd) : entry;
+		let clean = literalFilesystemMatch ? await resolveReadPath(entry, cwd) : entry;
 		let ranges: [LineRange, ...LineRange[]] | undefined;
 		if (!literalFilesystemMatch && split.sel) {
 			const parsed = parseLineRanges(split.sel);
@@ -315,7 +315,7 @@ async function resolveArchiveSearchPaths(
 		const member = candidates.find(c => c.subPath !== "" && c.archivePath !== entry);
 		if (!member) continue;
 
-		const archiveAbs = resolveReadPath(member.archivePath, cwd);
+		const archiveAbs = await resolveReadPath(member.archivePath, cwd);
 		let archive = archiveCache.get(archiveAbs);
 		if (!archive) {
 			try {
@@ -762,7 +762,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
 						const absKey = router.canHandle(resolved)
 							? resolved
-							: path.resolve(resolveReadPath(resolved, this.session.cwd));
+							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
 						const stats = await urlFilesystem.stat(absKey).catch(() => null);
 						if (!stats) {
 							throw new ToolError(`Path not found for line-range selector: ${spec.original}`);
