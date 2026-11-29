@@ -20,6 +20,11 @@ export function readUInt16LE(bytes: Uint8Array, offset: number): number {
 	return bytes[offset]! | (bytes[offset + 1]! << 8);
 }
 
+/** Read a little-endian signed 32-bit integer (x86 call/jump operands in RAR filters). */
+export function readInt32LE(bytes: Uint8Array, offset: number): number {
+	return bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16) | (bytes[offset + 3]! << 24);
+}
+
 export function readUInt32LE(bytes: Uint8Array, offset: number): number {
 	return (bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16) | (bytes[offset + 3]! << 24)) >>> 0;
 }
