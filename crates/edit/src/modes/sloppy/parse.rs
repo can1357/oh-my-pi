@@ -981,6 +981,7 @@ pub(super) fn all_sections(input: &str, streaming: bool) -> Result<Vec<SloppySec
 /// selectors have actions. A path is not evidence of an executable edit.
 pub(super) fn declared_paths(input: &str) -> Vec<String> {
 	let mut paths = Vec::new();
+	let mut seen = HashSet::new();
 	let Ok((lines, _)) = tool_lines(input, true) else {
 		return paths;
 	};
@@ -996,7 +997,7 @@ pub(super) fn declared_paths(input: &str) -> Vec<String> {
 	}
 	for line in headers {
 		if let Some(Header::Edit { path: Some(path), .. }) = parse_header(line)
-			&& !paths.contains(&path)
+			&& seen.insert(path.clone())
 		{
 			paths.push(path);
 		}
