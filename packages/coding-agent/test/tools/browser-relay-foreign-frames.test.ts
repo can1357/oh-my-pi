@@ -79,6 +79,20 @@ function refused(times: number, onRetry: () => void = () => {}): () => Promise<s
 	};
 }
 
+async function launchBrowser() {
+	return puppeteer.launch({
+		executablePath: await ensureChromiumExecutable(),
+		headless: true,
+		args: ["--no-first-run", ...RENDERER_PRIORITY_ARGS],
+	});
+}
+
+function collectReport() {
+	const report = Promise.withResolvers<HiddenFrame[]>();
+	onForeignFramesHidden((_, frames) => report.resolve(frames));
+	return report.promise;
+}
+
 describe("pastForeignFrames", () => {
 	const saved = Reflect.get(globalThis, "chrome");
 	afterEach(() => {
@@ -86,38 +100,20 @@ describe("pastForeignFrames", () => {
 		onForeignFramesHidden(() => {});
 	});
 
-	it("shares one sweep among the commands of a refused burst, then retries each", async () => {
+	it("shares one sweep among a refused burst and retries each command", async () => {
 		const sweeps = sweepsEmptying(1);
-		const refusedOnce = () => {
-			let attempts = 0;
-			return async () => {
-				if (attempts++ === 0) throw REFUSAL;
-				return attempts;
-			};
-		};
-		expect(await Promise.all([pastForeignFrames(1, refusedOnce()), pastForeignFrames(1, refusedOnce())])).toEqual([
-			2, 2,
+		expect(await Promise.all([pastForeignFrames(1, refused(1)), pastForeignFrames(1, refused(1))])).toEqual([
+			"attached",
+			"attached",
 		]);
 		expect(sweeps).toEqual([1]);
 	});
 
-	it("rethrows Chrome's refusal when the tab has no foreign frame to empty", async () => {
-		const sweeps = sweepsEmptying(0);
-		let attempts = 0;
-		const failure = await rejectionOf(
-			pastForeignFrames(1, async () => {
-				attempts++;
-				throw REFUSAL;
-			}),
-		);
-		expect(failure).toBe(REFUSAL);
-		expect(attempts).toBe(1);
+	it.each([0, null])("rethrows the original refusal when no foreign frame can be cleared (%p)", async found => {
+		const sweeps = sweepsEmptying(found);
+		const command = refused(1);
+		expect(await rejectionOf(pastForeignFrames(1, command))).toBe(REFUSAL);
 		expect(sweeps).toEqual([1]);
-	});
-
-	it("rethrows the refusal when the page cannot be scripted", async () => {
-		sweepsEmptying(null);
-		expect(await rejectionOf(pastForeignFrames(1, () => Promise.reject(REFUSAL)))).toBe(REFUSAL);
 	});
 
 	it("reports each emptied page the page itself can load once, by id, path and cut title, and skips the rest", async () => {
@@ -149,10 +145,9 @@ describe("pastForeignFrames", () => {
 		// The probe answers only once the retry ran; a sweep that held the retry for it would report nothing.
 		const probe = Promise.withResolvers<void>();
 		sweepsEmptying(1, undefined, () => probe.promise);
-		const reported = Promise.withResolvers<HiddenFrame[]>();
-		onForeignFramesHidden((_, frames) => reported.resolve(frames));
+		const reported = collectReport();
 		expect(await pastForeignFrames(3, refused(1, probe.resolve))).toBe("attached");
-		expect(await reported.promise).toEqual([
+		expect(await reported).toEqual([
 			{ extensionId: OTHER_ID, path: "inline/menu.html", title: OTHER_TITLE.slice(0, 60) },
 		]);
 	});
@@ -170,10 +165,9 @@ describe("pastForeignFrames", () => {
 				if (frameId === 0) throw new Error("Frame with ID 0 was removed.");
 			},
 		);
-		const reported = Promise.withResolvers<HiddenFrame[]>();
-		onForeignFramesHidden((_, frames) => reported.resolve(frames));
+		const reported = collectReport();
 		expect(await pastForeignFrames(5, refused(1))).toBe("attached");
-		expect(await reported.promise).toEqual([
+		expect(await reported).toEqual([
 			{ extensionId: OTHER_ID, path: "inline/notification.html", title: OTHER_TITLE.slice(0, 60) },
 		]);
 	});
@@ -188,11 +182,7 @@ describe("pastForeignFrames", () => {
 	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"hides the emptied menu frame, so the button under it takes the click",
 		async () => {
-			const browser = await puppeteer.launch({
-				executablePath: await ensureChromiumExecutable(),
-				headless: true,
-				args: ["--no-first-run", ...RENDERER_PRIORITY_ARGS],
-			});
+			const browser = await launchBrowser();
 			try {
 				const page = await browser.newPage();
 				// A password manager's inline menu, drawn below the field over the page's Next button.
@@ -251,11 +241,7 @@ describe("pastForeignFrames", () => {
 							)
 						: new Response("<title>Login</title>", { headers: { "Content-Type": "text/html" } }),
 			});
-			const browser = await puppeteer.launch({
-				executablePath: await ensureChromiumExecutable(),
-				headless: true,
-				args: ["--no-first-run", ...RENDERER_PRIORITY_ARGS],
-			});
+			const browser = await launchBrowser();
 			try {
 				const page = await browser.newPage();
 				await page.goto(server.url.href);

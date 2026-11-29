@@ -1,75 +1,40 @@
-import { describe, expect, it, vi } from "bun:test";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { expect, it, mock } from "bun:test";
+import { captureFetch, loginWith } from "./helpers/uai9";
 
-const loginKilo = getProviderDefinition("kilo")?.login;
-if (!loginKilo) throw new Error("Kilo login is not registered");
+const device = "https://api.kilo.ai/api/device-auth/codes";
+const verificationUrl = "https://kilo.ai/verify";
 
-describe("kilo oauth login", () => {
-	it("returns OAuth credentials when device authorization is approved", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.kilo.ai/api/device-auth/codes") {
-				expect(init?.method).toBe("POST");
-				return new Response(
-					JSON.stringify({
-						code: "ABC123",
-						verificationUrl: "https://kilo.ai/verify",
-						expiresIn: 300,
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "https://api.kilo.ai/api/device-auth/codes/ABC123") {
-				return new Response(JSON.stringify({ status: "approved", token: "kilo-access-token" }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		const onAuth = vi.fn();
-		const credentials = await loginKilo({ onAuth, fetch: fetchMock });
-		if (typeof credentials === "string") throw new Error("Expected Kilo OAuth credentials");
-
-		expect(onAuth).toHaveBeenCalledWith({
-			url: "https://kilo.ai/verify",
-			instructions: "Enter code: ABC123",
-		});
-		expect(credentials.access).toBe("kilo-access-token");
-		expect(credentials.refresh).toBe("");
-		expect(credentials.expires).toBeGreaterThan(Date.now());
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+it.each([
+	[200, 200],
+	[200, 403],
+	[429, undefined],
+] as const)("handles Kilo start HTTP %s and poll HTTP %s", async (start, poll) => {
+	const onAuth = mock(() => {});
+	const { fetch, requests } = captureFetch(({ url }) => {
+		if (url === device)
+			return start === 429
+				? new Response(null, { status: start })
+				: Response.json({ code: "ABC123", verificationUrl, expiresIn: 300 });
+		if (url === `${device}/ABC123` && poll !== undefined)
+			return poll === 200
+				? Response.json({ status: "approved", token: "kilo-access-token" })
+				: new Response(null, { status: poll });
+		throw new Error(`Unexpected Kilo request: ${url}`);
 	});
-
-	it("surfaces rate-limit errors from device authorization start", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () => new Response(null, { status: 429 }));
-
-		await expect(loginKilo({ fetch: fetchMock })).rejects.toThrow(
-			"Too many pending authorization requests. Please try again later.",
-		);
-	});
-
-	it("surfaces denied device authorization state", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.kilo.ai/api/device-auth/codes") {
-				return new Response(
-					JSON.stringify({
-						code: "DENY1",
-						verificationUrl: "https://kilo.ai/verify",
-						expiresIn: 300,
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "https://api.kilo.ai/api/device-auth/codes/DENY1") {
-				return new Response(null, { status: 403 });
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		await expect(loginKilo({ fetch: fetchMock })).rejects.toThrow("Authorization was denied");
-	});
+	const result = loginWith("kilo", { onAuth, fetch });
+	if (start === 429) {
+		await expect(result).rejects.toThrow("Too many pending authorization requests. Please try again later.");
+		expect(onAuth).not.toHaveBeenCalled();
+	} else {
+		if (poll === 403) await expect(result).rejects.toThrow("Authorization was denied");
+		else {
+			const credential = await result;
+			if (typeof credential === "string") throw new Error("Expected Kilo OAuth credentials");
+			expect(credential).toMatchObject({ access: "kilo-access-token", refresh: "" });
+			expect(credential.expires).toBeGreaterThan(Date.now());
+		}
+		expect(onAuth).toHaveBeenCalledWith({ url: verificationUrl, instructions: "Enter code: ABC123" });
+	}
+	expect(requests[0]?.method).toBe("POST");
+	expect(requests.map(request => request.url)).toEqual(poll === undefined ? [device] : [device, `${device}/ABC123`]);
 });

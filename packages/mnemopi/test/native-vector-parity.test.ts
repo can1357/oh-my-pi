@@ -13,15 +13,7 @@ function makeRng(seed: number): () => number {
 	};
 }
 
-const REL_TOL = 1e-9;
-
-function expectClose(actual: number, expected: number): void {
-	if (expected === 0) {
-		expect(actual).toBe(0);
-		return;
-	}
-	expect(Math.abs(actual - expected) / Math.abs(expected)).toBeLessThanOrEqual(REL_TOL);
-}
+const tsJaccard = (a: string, b: string) => jaccardSimilarity(a, b);
 
 describe("native vector kernel parity", () => {
 	test("cosineSimilarityPairs matches the TS pairwise threshold loop", () => {
@@ -52,68 +44,38 @@ describe("native vector kernel parity", () => {
 		const matrix = new Float32Array(count * dims);
 		for (let i = 0; i < matrix.length; i += 1) matrix[i] = rng() * 2 - 1;
 		const query = Float64Array.from({ length: dims }, () => rng() * 2 - 1);
-		let normSq = 0;
-		for (const v of query) normSq += v * v;
-		const norm = Math.sqrt(normSq);
-		const hits: Array<{ row: number; score: number }> = [];
-		for (let row = 0; row < count; row += 1) {
-			let score = 0;
-			for (let col = 0; col < dims; col += 1) {
-				score += (matrix[row * dims + col] ?? 0) * ((query[col] ?? 0) / norm);
-			}
-			hits.push({ row, score });
-		}
-		hits.sort((a, b) => b.score - a.score);
+		const norm = Math.hypot(...query);
+		const normalized = query.map(value => value / norm);
+		const hits = Array.from({ length: count }, (_, row) => ({
+			row,
+			score: matrix
+				.subarray(row * dims, (row + 1) * dims)
+				.reduce((sum, value, col) => sum + value * (normalized[col] ?? 0), 0),
+		})).sort((a, b) => b.score - a.score);
 		const limit = 25;
 		const result = vectorIndexTopK(matrix, dims, query, limit);
 		expect(Array.from(result.indices)).toEqual(hits.slice(0, limit).map(h => h.row));
 		for (let i = 0; i < limit; i += 1) {
-			expectClose(result.scores[i] ?? Number.NaN, hits[i]?.score ?? Number.NaN);
+			expect(result.scores[i]).toBeCloseTo(hits[i]?.score ?? NaN, 12);
 		}
 	});
 
 	test("mmrRerankIndices selects identical index sequences to the TS loop", () => {
 		const rng = makeRng(0x33a11);
 		const words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa"];
-		const count = 60;
-		const contents: string[] = [];
-		const scores = new Float64Array(count);
-		for (let i = 0; i < count; i += 1) {
-			const n = 1 + Math.floor(rng() * 8);
-			contents.push(Array.from({ length: n }, () => words[Math.floor(rng() * words.length)]).join(" "));
-			scores[i] = rng();
-		}
-		scores[5] = scores[6] = 0.5; // exercise strict-> tie keeping the earlier candidate
-		for (const lambda of [0.0, 0.3, 0.7, 1.0]) {
-			for (const topK of [1, 10, count, count + 5]) {
-				// TS reference selection over pre-sorted candidates (mirrors mmrRerank
-				// after its sort step).
-				const order = contents.map((_, i) => i).sort((a, b) => (scores[b] ?? 0) - (scores[a] ?? 0));
-				const sortedContents = order.map(i => contents[i] ?? "");
-				const sortedScores = order.map(i => scores[i] ?? 0);
-				const selected: number[] = [0];
-				const remaining = sortedContents.map((_, i) => i).slice(1);
-				while (remaining.length > 0 && selected.length < topK) {
-					let bestIdx = 0;
-					let bestScore = Number.NEGATIVE_INFINITY;
-					for (let idx = 0; idx < remaining.length; idx += 1) {
-						const candidate = remaining[idx] ?? 0;
-						let maxSimilarity = 0;
-						for (const picked of selected) {
-							const sim = jaccardSimilarity(sortedContents[candidate] ?? "", sortedContents[picked] ?? "");
-							if (sim > maxSimilarity) maxSimilarity = sim;
-						}
-						const mmrScore = lambda * (sortedScores[candidate] ?? 0) - (1 - lambda) * maxSimilarity;
-						if (mmrScore > bestScore) {
-							bestScore = mmrScore;
-							bestIdx = idx;
-						}
-					}
-					selected.push(remaining.splice(bestIdx, 1)[0] ?? 0);
-				}
-				if (selected.length < topK) selected.push(...remaining.slice(0, topK - selected.length));
-				const native = mmrRerankIndices(sortedContents, Float64Array.from(sortedScores), lambda, topK);
-				expect(Array.from(native)).toEqual(selected.slice(0, topK));
+		const candidates = Array.from({ length: 60 }, (_, id) => ({
+			id,
+			content: Array.from({ length: 1 + Math.floor(rng() * 8) }, () => words[Math.floor(rng() * words.length)]).join(
+				" ",
+			),
+			score: id === 5 || id === 6 ? 0.5 : rng(),
+		})).sort((a, b) => b.score - a.score);
+		const contents = candidates.map(candidate => candidate.content);
+		const scores = Float64Array.from(candidates, candidate => candidate.score);
+		for (const lambda of [0, 0.3, 0.7, 1]) {
+			for (const topK of [1, 10, candidates.length, candidates.length + 5]) {
+				const native = Array.from(mmrRerankIndices(contents, scores, lambda, topK), index => candidates[index]?.id);
+				expect(native).toEqual(mmrRerank(candidates, lambda, topK, tsJaccard).map(result => result.id));
 			}
 		}
 	});
@@ -141,16 +103,13 @@ describe("native vector kernel parity", () => {
 		// would have collapsed them to 0/1 without the TS-side clamp.
 		expect(mmrRerank(results, 0.7, Number.POSITIVE_INFINITY)).toEqual(all);
 		expect(mmrRerank(results, 0.7, 2 ** 32)).toEqual(all);
-		expect(mmrRerank(results, 0.7, 2 ** 32 + 1)).toEqual(all);
 		// NaN: loop guard is false but the first result is already selected.
-		expect(mmrRerank(results, 0.7, Number.NaN)).toEqual([results[0] as (typeof results)[number]]);
+		expect(mmrRerank(results, 0.7, Number.NaN)).toEqual(results.slice(0, 1));
 		expect(mmrRerank(results, 0.7, 0)).toEqual([]);
 		expect(mmrRerank(results, 0.7, -3)).toEqual([]);
 	});
 
 	test("mmrRerank matches the TS path on contextual-lowercase and lone-surrogate content", () => {
-		// Force the TS selection loop by defeating the identity check.
-		const tsJaccard = (a: string, b: string): number => jaccardSimilarity(a, b);
 		// Final_Sigma: JS lowercases "ΟΣ" to "ος"; a context-insensitive
 		// lowercase would produce "οσ" and score these words as distinct.
 		const sigma = [

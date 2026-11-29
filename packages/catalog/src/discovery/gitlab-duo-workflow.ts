@@ -14,27 +14,11 @@ const GROUPS_PATH = "/api/v4/groups";
 const GITLAB_DUO_WORKFLOW_MAX_GROUP_PAGES = 50;
 
 // GitLab Duo Workflow does not expose a context window via the model catalog GraphQL.
-// The Duo Workflow Service streams the real per-agent window in each checkpoint's
-// `agent_context_usage` (claude_opus_4_8 observed at 1_000_000), but OMP's context
-// panel / auto-compaction read `model.contextWindow` from the catalog ModelSpec, which
-// the provider cannot backfill at runtime. Match the model ref to a static window the
-// same way other providers ship static values; DWS' own global fallback is 200_000
-// (duo_workflow_service/conversation/trimmer.py).
+// Rows seed the Duo Workflow Service's own global fallback (200_000,
+// duo_workflow_service/conversation/trimmer.py); per-model windows are rule-owned
+// `limits-patch` corrections in compat/rules/providers/gitlab-duo-agent.kdl,
+// applied by `buildModel`.
 const GITLAB_DUO_WORKFLOW_DEFAULT_CONTEXT_WINDOW = 200_000;
-const GITLAB_DUO_WORKFLOW_CONTEXT_WINDOW_RULES: readonly { pattern: RegExp; contextWindow: number }[] = [
-	{ pattern: /claude[_-]?opus/i, contextWindow: 1_000_000 },
-	{ pattern: /claude[_-]?sonnet/i, contextWindow: 1_000_000 },
-	{ pattern: /claude[_-]?haiku/i, contextWindow: 200_000 },
-	{ pattern: /gemini/i, contextWindow: 1_000_000 },
-	{ pattern: /gpt[_-]?5/i, contextWindow: 400_000 },
-];
-
-function resolveGitLabDuoWorkflowContextWindow(modelRef: string): number {
-	for (const rule of GITLAB_DUO_WORKFLOW_CONTEXT_WINDOW_RULES) {
-		if (rule.pattern.test(modelRef)) return rule.contextWindow;
-	}
-	return GITLAB_DUO_WORKFLOW_DEFAULT_CONTEXT_WINDOW;
-}
 
 const AI_CHAT_AVAILABLE_MODELS_QUERY = `query lsp_aiChatAvailableModels($rootNamespaceId: GroupID!) {
   aiChatAvailableModels(rootNamespaceId: $rootNamespaceId) {
@@ -190,7 +174,7 @@ export function buildGitLabDuoWorkflowModelSpec(
 		reasoning: false,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: resolveGitLabDuoWorkflowContextWindow(model.ref),
+		contextWindow: GITLAB_DUO_WORKFLOW_DEFAULT_CONTEXT_WINDOW,
 		maxTokens: null,
 		supportsTools: true,
 		...(rootNamespaceId ? { gitlabDuoWorkflowRootNamespaceId: rootNamespaceId } : undefined),

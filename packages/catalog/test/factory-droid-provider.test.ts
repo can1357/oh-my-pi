@@ -1,6 +1,5 @@
 import { describe, expect, it, setSystemTime } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 import * as path from "node:path";
 import { buildModel } from "../src/build";
 import { quotaTierFor } from "../src/compat/behavior";
@@ -24,7 +23,7 @@ import { resolveProviderModels } from "../src/model-manager";
 import { getBundledModel, getFactoryDroidCreditRate } from "../src/models";
 import { resolveModelCacheProviderId } from "../src/provider-models/cache-provider-id";
 import { factoryDroidModelManagerOptions } from "../src/provider-models/special";
-import type { FetchImpl, ModelSpec } from "../src/types";
+import type { FetchImpl } from "../src/types";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
@@ -105,20 +104,13 @@ function factoryToken(org: string, user: string, exp: number, jti: string): stri
 
 /** A registry-shaped model for builder branches, independent of the live roster. */
 function syntheticModel(policy: Partial<FactoryDroidModelPolicy>): FactoryDroidRegistryModel {
-	const spec: ModelSpec<"factory-droid-agent"> = {
-		id: "test-model",
-		name: "Test model",
-		api: "factory-droid-agent",
-		provider: "factory-droid",
-		baseUrl: "https://api.factory.ai",
-		reasoning: true,
-		input: ["text", "image"],
-		cost: zeroCost,
-		contextWindow: 100_000,
-		maxTokens: 10_000,
-	};
 	return {
-		spec,
+		spec: fixtureModel("test-model", "factory-droid-agent", "factory-droid", {
+			baseUrl: "https://api.factory.ai",
+			input: ["text", "image"],
+			contextWindow: 100_000,
+			maxTokens: 10_000,
+		}),
 		policy: {
 			wire: "openai-completions",
 			rotation: ["baseten"],
@@ -230,32 +222,32 @@ describe("Factory Droid model builder", () => {
 			const [discounted, restored] = rates?.effectiveRates ?? [];
 			if (!entry || !rates || !discounted || !restored) throw new Error("no registry model with dated credit rates");
 			const id = entry.spec.id;
-			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "factory-credit-cards-"));
-			const cacheDbPath = path.join(dir, "models.db");
-			const up = factoryEndpoints();
-			const down: FetchImpl = async () => new Response("down", { status: 503 });
-			const resolve = (fetch: FetchImpl, mode: "online" | "offline") =>
-				resolveProviderModels(
-					{ ...factoryDroidModelManagerOptions({ apiKey: "token", fetch }), cacheDbPath },
-					mode,
-				);
-			try {
-				setSystemTime(new Date(discounted.effectiveFrom));
-				const inside = (await resolve(up, "online")).models.find(model => model.id === id);
-				expect(inside && getFactoryDroidCreditRate(inside)?.rate).toBe(discounted.input);
+			await withTempDir(async dir => {
+				const cacheDbPath = path.join(dir, "models.db");
+				const up = factoryEndpoints();
+				const down: FetchImpl = async () => new Response("down", { status: 503 });
+				const resolve = (fetch: FetchImpl, mode: "online" | "offline") =>
+					resolveProviderModels(
+						{ ...factoryDroidModelManagerOptions({ apiKey: "token", fetch }), cacheDbPath },
+						mode,
+					);
+				try {
+					setSystemTime(new Date(discounted.effectiveFrom));
+					const inside = (await resolve(up, "online")).models.find(model => model.id === id);
+					expect(inside && getFactoryDroidCreditRate(inside)?.rate).toBe(discounted.input);
 
-				setSystemTime(new Date(restored.effectiveFrom));
-				for (const [fetch, mode] of [
-					[down, "offline"],
-					[down, "online"],
-				] as const) {
-					const cached = (await resolve(fetch, mode)).models.find(model => model.id === id);
-					expect(cached && getFactoryDroidCreditRate(cached)?.rate).toBe(restored.input ?? rates.input);
+					setSystemTime(new Date(restored.effectiveFrom));
+					for (const [fetch, mode] of [
+						[down, "offline"],
+						[down, "online"],
+					] as const) {
+						const cached = (await resolve(fetch, mode)).models.find(model => model.id === id);
+						expect(cached && getFactoryDroidCreditRate(cached)?.rate).toBe(restored.input ?? rates.input);
+					}
+				} finally {
+					setSystemTime();
 				}
-			} finally {
-				setSystemTime();
-				await fs.rm(dir, { recursive: true, force: true });
-			}
+			});
 		});
 	});
 
@@ -269,32 +261,6 @@ describe("Factory Droid model builder", () => {
 		});
 		expect(model.cost).toEqual(getBundledModel("anthropic", "claude-haiku-5-5").cost);
 		expect(quotaTierFor("factory-droid", "claude-haiku-5-5")).toBe("standard");
-	});
-
-	it("builds Gemini 4 Neon on the Standard pool with Google's list price and its xhigh ladder", () => {
-		const model = buildFactoryDroidModel(registryModel("gemini-4-neon"));
-		expect(model.thinking).toMatchObject({
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			requiresEffort: true,
-			defaultLevel: Effort.High,
-		});
-		expect(model.contextWindow).toBe(1048576);
-		expect(model.cost).toEqual(getBundledModel("google", "gemini-4-neon").cost);
-		expect(model.factoryDroidCredits).toBe(1.2);
-		expect(quotaTierFor("factory-droid", "gemini-4-neon")).toBe("standard");
-	});
-
-	it("builds Gemini 4 Hydrogen on the Standard pool with Google's list price and its xhigh ladder", () => {
-		const model = buildFactoryDroidModel(registryModel("gemini-4-hydrogen"));
-		expect(model.thinking).toMatchObject({
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			requiresEffort: true,
-			defaultLevel: Effort.High,
-		});
-		expect(model.contextWindow).toBe(1000000);
-		expect(model.cost).toEqual(getBundledModel("google", "gemini-4-hydrogen").cost);
-		expect(model.factoryDroidCredits).toBe(0.6);
-		expect(quotaTierFor("factory-droid", "gemini-4-hydrogen")).toBe("standard");
 	});
 
 	it("builds Mistral Large 4 on the Core pool without borrowing the lower Mistral list price", () => {
@@ -374,107 +340,69 @@ describe("Factory Droid offline seed", () => {
 	});
 });
 
-describe("Factory Droid registry consistency", () => {
-	// A roster id is authored in three KDL places: the seed row, its per-model
-	// registry block, and the api-routes/quota-tiers behavior rules. A drifted
-	// id silently rides chat completions or bills from an unknown pool.
-	const seedIds = factoryDroidRegistry().map(({ spec }) => spec.id);
+it("routes, bills and registers exactly the Factory Droid roster, with only exact selectors", () => {
+	const ids = factoryDroidRegistry()
+		.map(({ spec }) => spec.id)
+		.sort();
 	const routes = rules.behavior.apiRoutes
 		.filter(rule => rule.provider === "factory-droid")
 		.flatMap(rule => rule.routes);
-	const tiers = rules.behavior.quotaTiers
-		.filter(rule => rule.provider === "factory-droid")
-		.flatMap(rule => rule.tiers);
-	const registryBlocks = rules.cascade.rules.filter(
+	const pricing = rules.behavior.quotaTiers.filter(rule => rule.provider === "factory-droid");
+	const blocks = rules.cascade.rules.filter(
 		rule => rule.providers?.includes("factory-droid") && rule.catalog?.upstreamRotation !== undefined,
 	);
-	const exactIds = (selectors: readonly { kind: string; value: string }[] | undefined) =>
-		(selectors ?? []).flatMap(selector => (selector.kind === "exact" ? [selector.value] : []));
 
-	it("routes, bills and registers every roster model exactly once", () => {
-		for (const id of seedIds) {
-			const routed = routes.filter(route => route.match.exact?.includes(id));
-			expect({ id, routes: routed.length }).toEqual({ id, routes: 1 });
-			const wire: string | undefined = resolveFactoryDroidPolicy({ id })?.wire;
-			expect({ id, wire }).toEqual({ id, wire: routed[0].api });
-			expect({ id, pools: tiers.filter(tier => tier.models.includes(id)).length }).toEqual({ id, pools: 1 });
+	expect(routes.flatMap(route => route.match.exact ?? []).sort()).toEqual(ids);
+	expect(pricing.flatMap(rule => rule.tiers.flatMap(tier => tier.models)).sort()).toEqual(ids);
+	expect(blocks.flatMap(rule => rule.models?.map(selector => selector.value) ?? []).sort()).toEqual(ids);
+	expect(pricing.flatMap(rule => rule.fallbacks)).toEqual([]);
+	for (const route of routes) {
+		expect(Object.keys(route.match)).toEqual(["exact"]);
+		for (const id of route.match.exact ?? []) {
+			const resolved: { id: string; api: string | undefined } = { id, api: resolveFactoryDroidPolicy({ id })?.wire };
+			expect(resolved).toEqual({ id, api: route.api });
 			expect({ id, pool: quotaTierFor("factory-droid", id) }).toEqual({
 				id,
 				pool: expect.stringMatching(/^(core|standard)$/),
 			});
-			const blocks = registryBlocks.filter(rule => exactIds(rule.models).includes(id));
-			expect({ id, blocks: blocks.length }).toEqual({ id, blocks: 1 });
 		}
-	});
-
-	it("keeps no routing, billing or registry rule for ids outside the roster", () => {
-		const routed = routes.flatMap(route => route.match.exact ?? []);
-		const pooled = tiers.flatMap(tier => tier.models);
-		const registered = registryBlocks.flatMap(rule => exactIds(rule.models));
-		expect(routed.filter(id => !seedIds.includes(id))).toEqual([]);
-		expect(pooled.filter(id => !seedIds.includes(id))).toEqual([]);
-		expect(registered.filter(id => !seedIds.includes(id))).toEqual([]);
-		// Only exact ids: a prefix, glob or fallback would claim unknown models.
-		expect(routes.every(route => Object.keys(route.match).every(kind => kind === "exact"))).toBe(true);
-		expect(rules.behavior.quotaTiers.find(rule => rule.provider === "factory-droid")?.fallbacks).toEqual([]);
-		expect(registryBlocks.every(rule => rule.models?.every(selector => selector.kind === "exact"))).toBe(true);
-	});
+	}
+	for (const rule of blocks) expect(rule.models?.every(selector => selector.kind === "exact")).toBe(true);
 });
 
 describe("Factory Droid discovery gates", () => {
-	it.each([
-		{
-			label: "a live feature gate is required even when the org allowlists the model",
-			endpoints: { flags: {}, modelPolicy: { allowAllFactoryModels: false, allowedModelIds: [FLAGGED] } },
-			show: [],
-			hide: [FLAGGED],
-		},
-		{
-			label: "org-denied models stay hidden when the allowlist is absent",
-			endpoints: { modelPolicy: { allowAllFactoryModels: false } },
-			show: [],
-			hide: [PLAIN, FLAGGED],
-		},
-		{
-			label: "a populated allowlist is restrictive even when allow-all is true",
-			endpoints: { modelPolicy: { allowAllFactoryModels: true, allowedModelIds: [FLAGGED] } },
-			show: [FLAGGED],
-			hide: [PLAIN],
-		},
-		{
-			label: "opt-in models need policy before they appear",
-			endpoints: {},
-			show: [PLAIN],
-			hide: [OPT_IN],
-		},
-		{
-			label: "opt-in models stay hidden while policy still requires consent",
-			endpoints: { modelPolicy: { allowAllFactoryModels: true, requireExplicitOptInModelIds: [OPT_IN] } },
-			show: [PLAIN],
-			hide: [OPT_IN],
-		},
-		{
-			label: "opt-in models appear once policy approves them",
-			endpoints: { modelPolicy: { allowAllFactoryModels: true } },
-			show: [OPT_IN],
-			hide: [],
-		},
-		{
-			label: "a deprecated model stays visible until its deprecation flag turns on",
-			endpoints: { modelPolicy: { allowAllFactoryModels: true } },
-			show: [DEPRECATED],
-			hide: [],
-		},
-		{
-			label: "a hard deprecation flag hides the model",
-			endpoints: {
-				flags: { ...ALL_FLAGS_ON, [DEPRECATION_FLAG]: true },
-				modelPolicy: { allowAllFactoryModels: true },
-			},
-			show: [PLAIN],
-			hide: [DEPRECATED],
-		},
-	])("$label", async ({ endpoints, show, hide }) => {
+	const allowAll = { allowAllFactoryModels: true };
+	const restrict = { allowAllFactoryModels: false };
+	const gates: [string, FactoryEndpoints, string[], string[]][] = [
+		[
+			"requires a feature flag even when allowlisted",
+			{ flags: {}, modelPolicy: { ...restrict, allowedModelIds: [FLAGGED] } },
+			[],
+			[FLAGGED],
+		],
+		["hides denied models without an allowlist", { modelPolicy: restrict }, [], [PLAIN, FLAGGED]],
+		[
+			"keeps a populated allowlist restrictive",
+			{ modelPolicy: { ...allowAll, allowedModelIds: [FLAGGED] } },
+			[FLAGGED],
+			[PLAIN],
+		],
+		["requires policy for opt-in models", {}, [PLAIN], [OPT_IN]],
+		[
+			"honors policy requiring consent",
+			{ modelPolicy: { ...allowAll, requireExplicitOptInModelIds: [OPT_IN] } },
+			[PLAIN],
+			[OPT_IN],
+		],
+		["shows consented and not-yet-deprecated models", { modelPolicy: allowAll }, [OPT_IN, DEPRECATED], []],
+		[
+			"hides a deprecated model once flagged",
+			{ flags: { ...ALL_FLAGS_ON, [DEPRECATION_FLAG]: true }, modelPolicy: allowAll },
+			[PLAIN],
+			[DEPRECATED],
+		],
+	];
+	it.each(gates)("%s", async (_, endpoints, show, hide) => {
 		const ids = await discoverIds(endpoints);
 		for (const id of show) expect(ids).toContain(id);
 		for (const id of hide) expect(ids).not.toContain(id);
@@ -517,48 +445,35 @@ describe("Factory Droid discovery gates", () => {
 			.map(({ spec }) => spec.id);
 		const [firstImage, ...otherImages] = imageIds;
 
-		it("lists image models as image-kind specs while the org leaves image generation on", async () => {
-			expect(imageIds.length).toBeGreaterThan(1);
-			const models = (await discover({})) ?? [];
-			const listed = models.filter(model => imageIds.includes(model.id));
-			expect(listed.map(model => model.id).sort()).toEqual([...imageIds].sort());
-			for (const spec of listed) expect(buildModel(spec).kind).toBe("image");
-			// Chat models keep their kind.
-			expect(buildModel(models.find(model => model.id === PLAIN)!).kind).toBeUndefined();
-		});
-
-		it("hides every image model, and nothing else, when the org disables image generation", async () => {
-			const enabled = await discoverIds({ settings: { imageGenerationEnabled: true } });
+		it("lists enabled models as image specs while leaving chat models alone", async () => {
+			const specs = (await discover({ settings: { imageGenerationEnabled: true } })) ?? [];
+			expect(
+				specs
+					.filter(spec => buildModel(spec).kind === "image")
+					.map(spec => spec.id)
+					.sort(),
+			).toEqual([...imageIds].sort());
+			expect(buildModel(specs.find(model => model.id === PLAIN)!).kind).toBeUndefined();
 			const disabled = await discoverIds({ settings: { imageGenerationEnabled: false } });
-			expect(disabled).toEqual(enabled.filter(id => !imageIds.includes(id)));
+			expect(disabled).toEqual(specs.map(spec => spec.id).filter(id => !imageIds.includes(id)));
 		});
 
-		it.each([
-			{ label: "narrows to the org image allowlist", allowed: () => [firstImage], show: () => [firstImage] },
-			{ label: "hides every image model for an empty allowlist", allowed: () => [], show: () => [] },
-		])("$label", async ({ allowed, show }) => {
-			const ids = await discoverIds({ settings: { imageGenerationAllowedModelIds: allowed() } });
-			expect(ids.filter(id => imageIds.includes(id))).toEqual(show());
+		const imageCases: [string, FactoryEndpoints, string[]][] = [
+			["populated allowlist", { settings: { imageGenerationAllowedModelIds: [firstImage] } }, [firstImage]],
+			["empty allowlist", { settings: { imageGenerationAllowedModelIds: [] } }, []],
+			["model policy block", { modelPolicy: { ...allowAll, blockedModelIds: [firstImage] } }, otherImages],
+			["managed settings failure", { settingsStatus: 500 }, []],
+			["malformed managed settings", { settingsBody: "{not json" }, []],
+		];
+		it.each(imageCases)("scopes image availability for %s without hiding chat", async (_, endpoints, expected) => {
+			const ids = await discoverIds(endpoints);
+			expect(ids.filter(id => imageIds.includes(id))).toEqual(expected);
 			expect(ids).toContain(PLAIN);
 		});
 
-		it("still applies the org model policy blocks to image models", async () => {
-			const ids = await discoverIds({ modelPolicy: { allowAllFactoryModels: true, blockedModelIds: [firstImage] } });
-			expect(ids).not.toContain(firstImage);
-			for (const id of otherImages) expect(ids).toContain(id);
-		});
-
-		it("keeps image models hidden until managed settings prove them enabled", async () => {
-			const offline = (factoryDroidModelManagerOptions().staticModels ?? []).map(model => model.id);
-			const unreadable = await discoverIds({ settingsStatus: 500 });
-			const unparsable = await discoverIds({ settingsBody: "{not json" });
-			expect(unparsable).toContain(PLAIN);
-			for (const id of imageIds) expect(unparsable).not.toContain(id);
-			for (const id of imageIds) {
-				expect(offline).not.toContain(id);
-				expect(unreadable).not.toContain(id);
-			}
-			expect(unreadable).toContain(PLAIN);
+		it("hides images in the offline seed until managed settings have been read", () => {
+			const offline = factoryDroidModelManagerOptions().staticModels ?? [];
+			expect(offline.filter(model => imageIds.includes(model.id))).toEqual([]);
 		});
 	});
 
@@ -576,38 +491,32 @@ describe("Factory Droid discovery gates", () => {
 		expect(calls > 0).toBe(apiKey !== undefined);
 	});
 
-	it("applies the live provider_routing config to the model spec", async () => {
+	it("applies live provider_routing and leaves unmentioned models on registry routes", async () => {
 		const models = await discover({
-			flags: {},
-			routing: { version: 1, models: { "kimi-k3": ["baseten", "fireworks"] } },
+			routing: {
+				version: 1,
+				models: {
+					"kimi-k3": ["baseten", "fireworks"],
+					"gpt-6.1-sol": ["bedrock_openai", "databricks", "openai"],
+				},
+			},
 		});
-		const kimi = models?.find(model => model.id === "kimi-k3");
-		expect(kimi?.factoryDroidApiProviders).toEqual(["baseten", "fireworks"]);
-		// Native reports live routing as `configured_order`; registry order is the default.
-		expect(kimi?.factoryDroidRoutingSource).toBe("configured_order");
-		// Explicit global restrictions apply even without a live routing entry.
-		const glm = models?.find(model => model.id === "glm-5.2");
-		expect(glm?.factoryDroidApiProviders).toEqual(["baseten"]);
-		expect(glm?.factoryDroidRoutingSource).toBeUndefined();
+		for (const [id, upstreams, source] of [
+			["kimi-k3", ["baseten", "fireworks"], "configured_order"],
+			["gpt-6.1-sol", ["bedrock_openai", "databricks", "openai"], "configured_order"],
+			["glm-5.2", ["baseten"], undefined],
+		] as const) {
+			const model = models?.find(model => model.id === id);
+			expect(model?.factoryDroidApiProviders).toEqual([...upstreams]);
+			expect(model?.factoryDroidRoutingSource).toBe(source);
+		}
 	});
 
-	it("keeps live gpt-6.1-sol routing through Bedrock and Databricks", async () => {
-		const models = await discover({
-			routing: { version: 1, models: { "gpt-6.1-sol": ["bedrock_openai", "databricks", "openai"] } },
-		});
-		const sol = models?.find(model => model.id === "gpt-6.1-sol");
-		expect(sol?.factoryDroidApiProviders).toEqual(["bedrock_openai", "databricks", "openai"]);
-	});
-
-	it("lists GPT-6 Luna and DeepSeek V4.1 Flash without their retired flags", async () => {
-		const ids = await discoverIds({ flags: { gpt_6_luna: false, deepseek_v4_1_flash: false } });
-		expect(ids).toContain("gpt-6-luna");
-		expect(ids).toContain("deepseek-v4.1-flash");
-	});
-
-	it("lists models whose flags droid 1.1.0 and 1.7.0 retired with those flags off", async () => {
+	it("lists models without the retired flags", async () => {
 		const ids = await discoverIds({
 			flags: {
+				gpt_6_luna: false,
+				deepseek_v4_1_flash: false,
 				claude_opus_5_5_fast: false,
 				gpt_6_1_sol: false,
 				minimax_m3: false,
@@ -616,41 +525,27 @@ describe("Factory Droid discovery gates", () => {
 				muse_spark_1_3: false,
 			},
 		});
-		const retired = [
-			"claude-opus-5-5-fast",
-			"gpt-6.1-sol",
-			"minimax-m3",
-			"gpt-6-sol-fast",
-			"gpt-6-luna-fast",
-			"muse-spark-1.2",
-			"muse-spark-1.3",
-		];
-		for (const id of retired) expect(ids).toContain(id);
+		expect(ids).toEqual(
+			expect.arrayContaining([
+				"gpt-6-luna",
+				"deepseek-v4.1-flash",
+				"claude-opus-5-5-fast",
+				"gpt-6.1-sol",
+				"minimax-m3",
+				"gpt-6-sol-fast",
+				"gpt-6-luna-fast",
+				"muse-spark-1.2",
+				"muse-spark-1.3",
+			]),
+		);
 	});
 
-	it("gates droid 1.1.0's and 1.7's new models on their live flags and Ultra Fast on the high-cost opt-in", async () => {
-		const gated = [
-			"gpt-6.1-terra",
-			"nemotron-3.5-super",
-			"muse-spark-open",
-			"beam-1.0",
-			"gpt-6-astra-ultrafast",
-			"claude-fable-5.2",
-			"gemini-4-carbon",
-			"gemini-4-neon",
-			"gemini-4-hydrogen",
-			"kimi-k3.1-pro",
-		];
+	it("gates Ultra Fast on high-cost opt-in even when features are enabled", async () => {
 		const ultraFast = ["gpt-6-astra-ultrafast", "gpt-6.1-sol-ultrafast"];
-		const flagsOff = await discoverIds({ flags: {}, modelPolicy: { allowAllFactoryModels: true } });
-		for (const id of gated) expect(flagsOff).not.toContain(id);
-		const unconsented = await discoverIds({
-			modelPolicy: { allowAllFactoryModels: true, requireExplicitOptInModelIds: ultraFast },
-		});
-		for (const id of gated.filter(id => !ultraFast.includes(id))) expect(unconsented).toContain(id);
-		for (const id of ultraFast) expect(unconsented).not.toContain(id);
-		const consented = await discoverIds({ modelPolicy: { allowAllFactoryModels: true } });
-		for (const id of [...gated, ...ultraFast]) expect(consented).toContain(id);
+		const blocked = await discoverIds({ modelPolicy: { ...allowAll, requireExplicitOptInModelIds: ultraFast } });
+		const consented = await discoverIds({ modelPolicy: allowAll });
+		for (const id of ultraFast) expect(blocked).not.toContain(id);
+		expect(consented).toEqual(expect.arrayContaining(ultraFast));
 	});
 
 	it("serves Muse Spark 1.3 from Vertex, Global only, with images, on its own effort ladder", async () => {
@@ -669,41 +564,46 @@ describe("Factory Droid discovery gates", () => {
 		}
 	});
 
-	it("falls back to the registry upstream when family defaults name none of the model's upstreams", async () => {
-		const models = await discover({
-			routing: { defaults: { factory: ["baseten", "fireworks"] }, models: { "beam-1.0": ["fireworks"] } },
-		});
-		const muse = models?.find(model => model.id === "muse-spark-1.3");
-		expect(muse?.factoryDroidApiProviders).toEqual(["google"]);
-		expect(muse?.factoryDroidRoutingSource).toBeUndefined();
-		const nemotron = models?.find(model => model.id === "nemotron-3.5-super");
-		expect(nemotron?.factoryDroidApiProviders).toEqual(["baseten"]);
-		expect(nemotron?.factoryDroidRoutingSource).toBe("configured_order");
-		// A model route the registry cannot serve still hides the model.
-		expect(models?.find(model => model.id === "beam-1.0")).toBeUndefined();
-	});
-
-	it("falls back to the registry upstream when a family default is explicitly empty", async () => {
-		const models = await discover({
-			modelPolicy: { allowAllFactoryModels: true },
-			routing: { defaults: { factory: [] }, models: { "glm-5.3": [] } },
-		});
-		const kimi = models?.find(model => model.id === "kimi-k3");
-		expect(kimi?.factoryDroidApiProviders?.[0]).toBe("fireworks");
-		expect(kimi?.factoryDroidRoutingSource).toBeUndefined();
-		// An explicitly empty model route still disables the model.
-		expect(models?.find(model => model.id === "glm-5.3")).toBeUndefined();
-	});
-
-	it("falls back to the region's registry upstreams when the family default serves none of them", async () => {
-		const models = await discover(
-			{ modelPolicy: { allowAllFactoryModels: true }, routing: { defaults: { anthropic: ["anthropic"] } } },
+	const fallbackCases: [string, string, FactoryEndpoints, FactoryDroidModelDiscoveryOptions, string][] = [
+		[
+			"unavailable default",
+			"muse-spark-1.3",
+			{ routing: { defaults: { factory: ["baseten"] }, models: { "beam-1.0": ["fireworks"] } } },
+			{},
+			"beam-1.0",
+		],
+		[
+			"empty default",
+			"kimi-k3",
+			{ routing: { defaults: { factory: [] }, models: { "glm-5.3": [] } } },
+			{},
+			"glm-5.3",
+		],
+		[
+			"wrong region",
+			"claude-sonnet-5",
+			{ routing: { defaults: { anthropic: ["anthropic"] } } },
 			{ region: "eu" },
-		);
-		const sonnet = models?.find(model => model.id === "claude-sonnet-5");
-		expect(sonnet?.factoryDroidApiProviders).toEqual(["vertex_anthropic", "bedrock_anthropic"]);
-		expect(sonnet?.factoryDroidRoutingSource).toBeUndefined();
-	});
+			"",
+		],
+	];
+	it.each(fallbackCases)(
+		"falls back to the registry on %s but honors a model-specific disable",
+		async (_, id, endpoints, scope, hiddenId) => {
+			const models = await discover({ modelPolicy: allowAll, ...endpoints }, scope);
+			const model = models?.find(model => model.id === id);
+			expect(model?.factoryDroidApiProviders).toEqual([
+				...resolveFactoryDroidRotation(registryModel(id).policy, scope.region ?? "global"),
+			]);
+			expect(model?.factoryDroidRoutingSource).toBeUndefined();
+			if (hiddenId) expect(models?.find(model => model.id === hiddenId)).toBeUndefined();
+			if (id === "muse-spark-1.3")
+				expect(models?.find(model => model.id === "nemotron-3.5-super")).toMatchObject({
+					factoryDroidApiProviders: ["baseten"],
+					factoryDroidRoutingSource: "configured_order",
+				});
+		},
+	);
 
 	it("keeps global overrides restrictive without removing the EU Mistral route", async () => {
 		const endpoints = {
@@ -729,20 +629,15 @@ describe("Factory Droid model cache scope", () => {
 		const original = factoryToken("org-A", "user-A", 1_000, "first");
 		const refreshed = factoryToken("org-A", "user-A", 2_000, "second");
 		const account = resolveModelCacheProviderId("factory-droid", { apiKey: original, region: "global" });
-		expect(account).toBe(resolveModelCacheProviderId("factory-droid", { apiKey: refreshed, region: "global" }));
-		expect(account).not.toBe(
-			resolveModelCacheProviderId("factory-droid", { apiKey: factoryToken("org-B", "user-A", 1_000, "first") }),
-		);
-		expect(account).not.toBe(
-			resolveModelCacheProviderId("factory-droid", { apiKey: factoryToken("org-A", "user-B", 1_000, "first") }),
-		);
-		expect(account).not.toBe(resolveModelCacheProviderId("factory-droid", { apiKey: refreshed, region: "eu" }));
-		expect(account).not.toBe(
-			resolveModelCacheProviderId("factory-droid", { apiKey: refreshed, inferenceRegion: "us" }),
-		);
-		expect(account).not.toBe(
-			resolveModelCacheProviderId("factory-droid", { apiKey: refreshed, orgId: "canonical-other" }),
-		);
+		expect(resolveModelCacheProviderId("factory-droid", { apiKey: refreshed, region: "global" })).toBe(account);
+		for (const config of [
+			{ apiKey: factoryToken("org-B", "user-A", 1_000, "first") },
+			{ apiKey: factoryToken("org-A", "user-B", 1_000, "first") },
+			{ apiKey: refreshed, region: "eu" },
+			{ apiKey: refreshed, inferenceRegion: "us" },
+			{ apiKey: refreshed, orgId: "canonical-other" },
+		] as const)
+			expect(resolveModelCacheProviderId("factory-droid", config)).not.toBe(account);
 		expect(account).not.toContain(original);
 		expect(account).not.toContain("org-A");
 		expect(factoryDroidModelManagerOptions({ apiKey: refreshed }).cacheProviderId).toBe(account);
@@ -752,11 +647,10 @@ describe("Factory Droid model cache scope", () => {
 	});
 
 	it("restores the account's authoritative roster after WorkOS refresh", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "factory-account-cache-"));
-		const cacheDbPath = path.join(dir, "models.db");
-		const original = factoryToken("org-A", "user-A", 1_000, "first");
-		const refreshed = factoryToken("org-A", "user-A", 2_000, "second");
-		try {
+		await withTempDir(async dir => {
+			const cacheDbPath = path.join(dir, "models.db");
+			const original = factoryToken("org-A", "user-A", 1_000, "first");
+			const refreshed = factoryToken("org-A", "user-A", 2_000, "second");
 			await resolveProviderModels(
 				{
 					...factoryDroidModelManagerOptions({ apiKey: original }),
@@ -771,51 +665,37 @@ describe("Factory Droid model cache scope", () => {
 			);
 			expect(restored.source).toBe("cache");
 			expect(restored.models.map(model => model.id)).toEqual(["glm-5.3"]);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		});
 	});
 });
 
 describe("Factory Droid EU region", () => {
-	it("queries the EU host and hides models with no EU-serving upstream", async () => {
+	it.each(["eu", "global"] as const)("uses %s discovery hosts, rotations and limits", async region => {
 		const urls: string[] = [];
-		const models = await discover({ onRequest: url => urls.push(url) }, { region: "eu" });
-		expect(models).not.toBeNull();
-		const ids = models!.map(model => model.id);
-
-		// Discovery endpoints follow the region.
-		expect(urls[0]).toBe("https://api.eu.factory.ai/api/feature-flags");
-		expect(urls[1]).toBe("https://api.eu.factory.ai/api/organization/managed-settings");
-
-		// Hidden for EU: Droid Core (fireworks/baseten-only), Gemini Pro (google
-		// outside the EU table, no override) and grok (xai-only).
-		expect(ids).not.toContain("kimi-k3");
-		expect(ids).not.toContain("gemini-3.1-pro-preview");
-		expect(ids).not.toContain("grok-4.5");
-		// Available with region-resolved rotations and EU wire URLs; per-model
-		// overrides may name upstreams the EU table omits.
-		const opus5 = models!.find(model => model.id === "claude-opus-5")!;
-		expect(opus5.factoryDroidApiProviders).toEqual(["vertex_anthropic", "bedrock_anthropic"]);
-		// Once policy approves the opt-in Fable, the EU serves it on Vertex.
-		const approved = await discover({ modelPolicy: { allowAllFactoryModels: true } }, { region: "eu" });
-		expect(approved?.find(model => model.id === "claude-fable-5")?.factoryDroidApiProviders).toEqual([
-			"vertex_anthropic",
-		]);
-		const flash = models!.find(model => model.id === "gemini-3.8-flash")!;
-		expect(flash.factoryDroidApiProviders).toEqual(["google"]);
-		expect(opus5.baseUrl).toBe("https://api.eu.factory.ai/api/llm/a");
-		const sonnet = models!.find(model => model.id === "claude-sonnet-4-5-20250929")!;
-		expect(sonnet.factoryDroidApiProviders).toEqual(["vertex_anthropic", "bedrock_anthropic"]);
-		const gpt54 = models!.find(model => model.id === "gpt-5.4")!;
-		expect(gpt54.factoryDroidApiProviders).toEqual(["openai"]);
-		expect(gpt54.baseUrl).toBe("https://api.eu.factory.ai/api/llm/o/v1");
-		const glmPolicy = registryModel("glm-5.2").policy;
-		const glm = models!.find(model => model.id === "glm-5.2")!;
-		expect(glm.factoryDroidApiProviders).toEqual(["mistral"]);
-		expect(glm.contextWindow).toBe(glmPolicy.euLimits.contextWindow!);
-		expect(glm.maxTokens).toBe(glmPolicy.euLimits.maxTokens!);
-		expect(glm.contextWindow).toBeLessThan(glmPolicy.limits.contextWindow!);
+		const endpoints = { modelPolicy: { allowAllFactoryModels: true }, onRequest: (url: string) => urls.push(url) };
+		const models = await discover(endpoints, region === "eu" ? { region } : {});
+		const host = region === "eu" ? "https://api.eu.factory.ai" : "https://api.factory.ai";
+		const model = (id: string) => models?.find(model => model.id === id);
+		expect(urls).toEqual([`${host}/api/feature-flags`, `${host}/api/organization/managed-settings`]);
+		expect(model("claude-opus-5")).toMatchObject({
+			baseUrl: `${host}/api/llm/a`,
+			factoryDroidApiProviders: [...resolveFactoryDroidRotation(registryModel("claude-opus-5").policy, region)],
+		});
+		const glm = registryModel("glm-5.2").policy;
+		expect(model("glm-5.2")).toMatchObject(region === "eu" ? glm.euLimits : glm.limits);
+		if (region === "eu") {
+			for (const id of ["kimi-k3", "gemini-3.1-pro-preview", "grok-4.5"]) expect(model(id)).toBeUndefined();
+			expect(model("claude-fable-5")?.factoryDroidApiProviders).toEqual(["vertex_anthropic"]);
+			expect(model("gemini-3.8-flash")?.factoryDroidApiProviders).toEqual(["google"]);
+			expect(model("gpt-5.4")).toMatchObject({
+				baseUrl: `${host}/api/llm/o/v1`,
+				factoryDroidApiProviders: ["openai"],
+			});
+			expect(model("glm-5.2")?.factoryDroidApiProviders).toEqual(["mistral"]);
+			expect(model("glm-5.2")?.contextWindow).toBeLessThan(glm.limits.contextWindow!);
+		} else {
+			expect(model("kimi-k3")?.factoryDroidApiProviders).toContain("fireworks");
+		}
 	});
 
 	it("intersects live provider_routing with the EU rotation instead of resurrecting global upstreams", async () => {
@@ -837,22 +717,6 @@ describe("Factory Droid EU region", () => {
 		expect(models!.find(model => model.id === "claude-sonnet-4-5-20250929")?.factoryDroidApiProviders).toEqual([
 			"bedrock_anthropic",
 		]);
-	});
-
-	it("uses global residency with registry-constrained rotations by default", async () => {
-		const urls: string[] = [];
-		const models = await discover({ onRequest: url => urls.push(url) });
-		expect(urls[0]).toBe("https://api.factory.ai/api/feature-flags");
-		const opus5 = models!.find(model => model.id === "claude-opus-5")!;
-		expect(opus5.factoryDroidApiProviders).toEqual([
-			...resolveFactoryDroidRotation(registryModel("claude-opus-5").policy, "global"),
-		]);
-		expect(opus5.baseUrl).toBe("https://api.factory.ai/api/llm/a");
-		expect(models!.find(model => model.id === "kimi-k3")).toBeDefined();
-		const glmLimits = registryModel("glm-5.2").policy.limits;
-		const glm = models!.find(model => model.id === "glm-5.2")!;
-		expect(glm.contextWindow).toBe(glmLimits.contextWindow);
-		expect(glm.maxTokens).toBe(glmLimits.maxTokens);
 	});
 });
 

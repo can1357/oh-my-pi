@@ -32,6 +32,8 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
+	TranscriptBlock as PresentedTranscriptBlock,
+	TranscriptEvent,
 	TranscriptPresentation,
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
@@ -72,6 +74,7 @@ import {
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
 	AssistantView,
@@ -425,6 +428,41 @@ export class TranscriptPresenter {
 		});
 		this.register(block, { kind: "message", message });
 		if (!options?.live) this.#settle(block);
+		return block;
+	}
+
+	// ─── Session events ─────────────────────────────────────────────────────
+
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the presenters ask;
+	 * settled at once. `event` keeps its `type` but may change while the block is on screen (a TTSR
+	 * hit merging more rules): its notice and the presenters' answer follow.
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
+		const { display } = this.#host;
+		const id = `${untrack(event).type}:${++nextEventId}`;
+		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
+		const packed = signal(false);
+		const factory = () => {
+			const fold = cardExpansion(display.toolOutputExpanded);
+			const presentation = computed(() => this.presentationOf(presented()));
+			this.#watchPresentation(() => block, presentation);
+			const visible = () => display.toolActivity() !== "hidden";
+			return (
+				<PresentedBlockNode
+					block={presented}
+					presentation={presentation}
+					expanded={fold.expanded}
+					onToggle={fold.toggle}
+					activityVisible={visible}
+					packed={packed}
+				>
+					{eventFace(event, fold, visible)}
+				</PresentedBlockNode>
+			);
+		};
+		const block = this.#mount(factory, { compact: packed });
+		this.#settle(block);
 		return block;
 	}
 
@@ -788,6 +826,34 @@ function PresentedBlockNode(props: {
 		>
 			{props.children}
 		</PresentedBlock>
+	);
+}
+
+/** Event blocks mounted so far: the counter behind their process-unique ids. */
+let nextEventId = 0;
+
+/** omp's own notice for `event`, folding with `fold`; a TTSR notice lists the rules `event` has now. */
+function eventFace(
+	event: Accessor<TranscriptEvent>,
+	fold: { readonly expanded: Accessor<boolean>; readonly toggle: (collapsed: boolean) => void },
+	visible: Accessor<boolean>,
+): JSXNode {
+	const first = untrack(event);
+	if (first.type === "todo_reminder")
+		return (
+			<TodoReminder todos={first.todos} attempt={first.attempt} maxAttempts={first.maxAttempts} visible={visible} />
+		);
+	const rules = () => {
+		const current = event();
+		return current.type === "ttsr_triggered" ? current.rules : first.rules;
+	};
+	return (
+		<TtsrNotice
+			rules={rules}
+			expanded={fold.expanded}
+			onToggle={expanded => fold.toggle(!expanded)}
+			visible={visible}
+		/>
 	);
 }
 
