@@ -13,9 +13,11 @@ import {
 	read,
 	type TextEdit,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
 import { nodeState, type WidgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import type { TspMark, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { findNode } from "../../styles/panels/common";
 
 /** What an {@link ActionButton} takes. */
 export interface ActionButtonProps {
@@ -220,6 +222,27 @@ export function applyEdit(line: LineValue, edit: TextEdit): LineValue | undefine
 	return { text: `${line.text.slice(0, edit.from)}${edit.text}${line.text.slice(edit.to)}`, cursor: edit.cursor };
 }
 
+/** Whether a key moves a review list up: ↑ or vim `k`; shared by the annotation and plan reviews. */
+export function isUpKey(id: string, text: string | undefined): boolean {
+	return id === "up" || text === "k";
+}
+
+/** Whether a key moves a review list down: ↓ or vim `j`; shared by the annotation and plan reviews. */
+export function isDownKey(id: string, text: string | undefined): boolean {
+	return id === "down" || text === "j";
+}
+
+/** Moves a note chooser's selection on ↑/k or ↓/j, wrapping around; shared by the annotation and plan reviews. */
+export function stepChooser(
+	chooser: { selected: number; readonly entries: readonly unknown[] },
+	id: string,
+	text: string | undefined,
+): void {
+	const count = chooser.entries.length;
+	if (isUpKey(id, text)) chooser.selected = (chooser.selected - 1 + count) % count;
+	else if (isDownKey(id, text)) chooser.selected = (chooser.selected + 1) % count;
+}
+
 /**
  * `edit` applied to a secret value shown as one bullet per character: the
  * edit's offsets count bullets, so they index the value's characters.
@@ -277,4 +300,19 @@ export function feedField(
 	const widget = widgetFor(field);
 	if ("key" in input) widget?.key?.(field, input.key, cx);
 	else widget?.paste?.(field, input.paste, cx);
+}
+
+/**
+ * Hand a key or paste to the note `editor` under `root` while `host` is
+ * annotating (no editor is drawn otherwise), applying its edits to the draft;
+ * shared by the annotation and plan reviews.
+ */
+export function feedNoteEditor(
+	host: { readonly annotating: boolean; editDraft(edit: TextEdit): void },
+	root: UiNode,
+	input: { readonly key: KeyEvent } | { readonly paste: PasteEvent },
+): void {
+	if (!untrack(() => host.annotating)) return;
+	const field = findNode(root, node => node.kind === "editor");
+	if (field) feedField(field, input, edit => host.editDraft(edit));
 }
