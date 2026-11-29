@@ -40,6 +40,29 @@ describe("copyToClipboard OSC 52 routing", () => {
 		expect(harness.direct.join("")).not.toContain("\x1b]52;");
 	});
 
+	it("offers a rich copy's HTML through OSC 5522 after the native text-only copy", async () => {
+		harness = await startActiveTerminal();
+		const routedAtNativeCopy: number[] = [];
+		vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {
+			routedAtNativeCopy.push(harness!.routed.length);
+		});
+		const html = `<div>${"x".repeat(5000)}</div>`;
+
+		await copyToClipboard("probe", { html });
+
+		expect(routedAtNativeCopy).toEqual([0]);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		const data = (mime: string, chunk: string) => `\x1b]5522;type=wdata:mime=${b64(mime)};${b64(chunk)}\x07`;
+		expect(harness.routed).toEqual([
+			osc52("probe") +
+				"\x1b]5522;type=write\x07" +
+				data("text/plain", "probe") +
+				data("text/html", html.slice(0, 3072)) +
+				data("text/html", html.slice(3072)) +
+				"\x1b]5522;type=wdata\x07",
+		]);
+	});
+
 	it("writes only to the terminal for a remote transcript selection", async () => {
 		harness = await startActiveTerminal();
 		await copyToClipboard("remote selection", { terminalOnly: true });

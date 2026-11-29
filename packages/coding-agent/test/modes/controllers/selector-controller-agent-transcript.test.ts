@@ -112,7 +112,7 @@ async function openHub() {
 		sessionManager: { getCwd: () => TEST_CWD, getSessionFile: () => null },
 	} as unknown as InteractiveModeContext;
 	new SelectorController(ctx).showAgentHub(new SessionObserverRegistry(), undefined, {
-		prompt: (act, text, timestamp) => void acted.prompts.push([act, text, timestamp]),
+		prompt: (act, { text, timestamp }) => void acted.prompts.push([act, text, timestamp]),
 		reply: (act, _message, copyText) => void acted.replies.push([act, copyText]),
 	});
 	/** Enter on the hub's agent: a guest's agents open in the viewer. */

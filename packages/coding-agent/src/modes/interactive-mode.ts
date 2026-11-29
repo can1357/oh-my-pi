@@ -169,6 +169,7 @@ import { vocalizer } from "../tts/vocalizer";
 
 import { formatStartupChangelogSummary, type StartupChangelogSelection } from "../utils/changelog";
 import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
+import { htmlWithImages } from "../utils/html-paste";
 import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
@@ -284,6 +285,7 @@ import type { ConversationPosition } from "./utils/conversation-position";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
+import type { SentPrompt } from "../ui/transcript/messages/user-message";
 import { imageLinksForMessage, UiHelpers } from "./utils/ui-helpers";
 
 import {
@@ -1577,7 +1579,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			hour12: this.shell.hour12,
 			promptZones: promptZonesEnabled,
 			magicKeywords: () => enabledMagicKeywords(this.settings),
-			onUserAction: (act, text, timestamp) => this.#onPromptAction(act, text, timestamp),
+			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
 		};
 		const host = this;
 		this.#presenter = new TranscriptPresenter({
@@ -1947,10 +1949,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** A prompt bubble's control or hold-menu entry. */
-	#onPromptAction(act: string, text: string, timestamp: number): void {
+	#onPromptAction(act: string, prompt: SentPrompt): void {
 		switch (act) {
 			case "copy-message":
-				copyToClipboard(text).then(
+				// Its images ride along as HTML, which a composer's paste attaches again.
+				copyToClipboard(prompt.text, { html: htmlWithImages(prompt.text, prompt.images) }).then(
 					() => this.showStatus("Copied to clipboard"),
 					(error: unknown) =>
 						this.showWarning(`Copy failed: ${error instanceof Error ? error.message : String(error)}`),
@@ -1962,7 +1965,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			case "fork-turn":
 				void this.#selectorController.runTurnAction(
 					act.slice(0, -"-turn".length) as TurnAct,
-					{ role: "user", at: timestamp },
+					{ role: "user", at: prompt.timestamp },
 					this.#pendingSubmittedInput,
 				);
 		}
@@ -8261,7 +8264,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.hud.tray.focusTray() || cfgDisplayPinnedAgents.get(settings) !== "off") return;
 		}
 		this.#selectorController.showAgentHub(this.#observerRegistry, options, {
-			prompt: (act, text, timestamp) => this.#onPromptAction(act, text, timestamp),
+			prompt: (act, prompt) => this.#onPromptAction(act, prompt),
 			reply: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 		});
 	}
