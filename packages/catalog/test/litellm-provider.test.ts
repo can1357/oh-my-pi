@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 
 const ORIGINAL_LITELLM_BASE_URL = Bun.env.LITELLM_BASE_URL;
@@ -629,13 +630,22 @@ describe("LiteLLM provider discovery", () => {
 		expect(model?.compat).toMatchObject({ reasoningDisableMode: "none-effort" });
 	});
 
-	test("keeps no effort dial when a group's deployments share no level", async () => {
-		const specs = await discoverDeploymentLadders([deploymentRow(["high", "none"]), deploymentRow(["max"])]);
-		const model = specs?.[0] && buildModel(specs[0]);
-		expect(model?.reasoning).toBe(true);
-		expect(model?.thinking).toBeUndefined();
-		expect(model?.compat).not.toMatchObject({ reasoningDisableMode: "none-effort" });
-	});
+	test.each([
+		["both accept none", [["high", "none"], ["max", "none"]], "none"],
+		["one omits none", [["high", "none"], ["max"]], undefined],
+	] as const)(
+		"keeps no effort dial when a group's deployments share no level (%s)",
+		async (_case, ladders, offWireEffort) => {
+			const specs = await discoverDeploymentLadders(ladders.map(levels => deploymentRow([...levels])));
+			const model = specs?.[0] && buildModel(specs[0]);
+			if (!model) throw new Error("expected the group to be discovered");
+			expect(model.reasoning).toBe(true);
+			expect(model.thinking).toBeUndefined();
+			// Thinking-off needs no tier to clamp to: it sends `none` only when every deployment accepts it.
+			const policy = resolveOpenAICompatPolicy(model, { endpoint: "chat-completions", disableReasoning: true });
+			expect(policy.reasoning.wireEffort).toBe(offWireEffort);
+		},
+	);
 
 	test("keeps the Anthropic thinking mode on Messages routes while taking the declared tiers", async () => {
 		const specs = await discoverDeploymentLadders(
