@@ -1183,6 +1183,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
 	#disposers: Array<() => void> = [];
+	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
+	#retainedMemoryReleases: Array<() => void> = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
@@ -3366,6 +3368,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
 	addDisposer(dispose: () => void): void {
 		this.#disposers.push(dispose);
+	}
+
+	/**
+	 * Registers a release of memory held for this session, run after dispose's terminal flush and again once a
+	 * run that outlived the dispose drain settles (it may refill what the first pass freed), so it must be repeatable.
+	 */
+	addRetainedMemoryRelease(release: () => void): void {
+		this.#retainedMemoryReleases.push(release);
 	}
 
 	/**
@@ -7506,7 +7516,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Drop the in-memory conversation state after the terminal dispose flush. */
+	/** Drop the in-memory conversation state and edit snapshots after the terminal dispose flush. */
 	#releaseRetainedSessionMemory(): void {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
@@ -7515,6 +7525,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		this.sessionManager.releaseRetainedEntries();
+		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
+		// never pressures a collection into freeing them; nothing reads them after dispose.
+		// Closed, and created closed when no call made one yet, so a call still in
+		// flight records nothing.
+		(this.editStore ??= new EditStore()).close();
+		for (const release of this.#retainedMemoryReleases) release();
 	}
 
 	/** Releases deferred TTSR deliveries discarded by a session reset. */
