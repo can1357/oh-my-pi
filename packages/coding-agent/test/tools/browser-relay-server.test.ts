@@ -120,25 +120,13 @@ describe("browser relay discovery endpoint", () => {
 		expect(parseVersion(response).webSocketDebuggerUrl).toBe("ws://100.100.92.97:12803/cdp");
 	});
 
-	it("uses the loopback discovery URL when an HTTP/1.0 request has no Host header", async () => {
+	it.each([
+		["missing Host", "GET /json/version HTTP/1.0\r\n\r\n"],
+		["empty Host", "GET /json/version HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n"],
+		["unusable Host", "GET /json/version HTTP/1.1\r\nHost: bad/host@evil\r\nConnection: close\r\n\r\n"],
+	])("uses loopback discovery for %s", async (_, request) => {
 		const port = await startReadyRelay();
-		const response = await rawGet(port, "GET /json/version HTTP/1.0\r\n\r\n");
-		expect(parseVersion(response).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
-	});
-
-	it("uses the loopback discovery URL when Host is empty", async () => {
-		const port = await startReadyRelay();
-		const response = await rawGet(port, "GET /json/version HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n");
-		expect(parseVersion(response).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
-	});
-
-	it("uses the loopback discovery URL when Host would produce an unusable WebSocket authority", async () => {
-		const port = await startReadyRelay();
-		const response = await rawGet(
-			port,
-			"GET /json/version HTTP/1.1\r\nHost: bad/host@evil\r\nConnection: close\r\n\r\n",
-		);
-		expect(parseVersion(response).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
+		expect(parseVersion(await rawGet(port, request)).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
 	});
 
 	it("reports how many CDP clients are connected, both while waiting for the extension and once ready", async () => {

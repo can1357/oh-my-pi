@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, CompactionCancelledError, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { Agent, CompactionCancelledError, type AgentOptions } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -12,6 +12,7 @@ import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes } from "@oh-my-pi/pi-coding-a
 import {
 	createCustomMessage,
 	convertToLlm,
+	type CustomMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -103,25 +104,39 @@ describe("experimental context management", () => {
 		session = undefined;
 	});
 
-	async function createRolloverSession(options?: {
-		/** Runs inside a `session_before_compact` hook, with the live session manager. */
-		sessionBeforeCompact?: (manager: SessionManager) => void | Promise<void>;
-	}) {
-		const mock = createMockModel({
-			responses: [
-				{
-					content: ["Working on the task. ".repeat(100), { type: "toolCall", name: "new_context", arguments: {} }],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const manager = SessionManager.inMemory();
-		const history = [user("old task"), assistant("old result")];
-		for (const message of history) manager.appendMessage(message);
+	function bundledModel(): Model {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		return model;
+	}
+
+	function history(longResult = 512) {
+		return [
+			user("first task"),
+			assistant("first result ".repeat(longResult)),
+			user("second task"),
+			assistant("second result"),
+		];
+	}
+
+	function setup(
+		options: {
+			model?: Model;
+			messages?: (UserMessage | AssistantMessage | CustomMessage)[];
+			manager?: SessionManager;
+			overrides?: Record<string, unknown>;
+			streamFn?: AgentOptions["streamFn"];
+			convertToLlm?: AgentOptions["convertToLlm"];
+			systemPrompt?: string[];
+			extensionRunner?: ExtensionRunner;
+		} = {},
+	) {
+		const { manager = SessionManager.inMemory(), messages = history(), model = bundledModel() } = options;
+		for (const message of messages) manager.appendMessage(message);
 		const settings = Settings.isolated({
 			"compaction.experimentalContextManagement": true,
-			"compaction.keepRecentTokens": 128,
-			"compaction.midTurnEnabled": false,
+			"compaction.keepRecentTokens": 1,
+			...options.overrides,
 		});
 		const toolSession: ToolSession = {
 			cwd: process.cwd(),
@@ -132,141 +147,152 @@ describe("experimental context management", () => {
 			sessionManager: manager,
 			settings,
 		};
-		const tools: Tool[] = [
-			new ReadTool(toolSession),
-			new GrepTool(toolSession),
-			new ContextNotesTool(toolSession),
-			new NewContextTool(toolSession),
-		];
+		const readTool = new ReadTool(toolSession);
+		const contextNotes = new ContextNotesTool(toolSession);
+		const tools: Tool[] = [readTool, new GrepTool(toolSession), contextNotes, new NewContextTool(toolSession)];
 		const agent = new Agent({
-			initialState: { model: mock.model, systemPrompt: ["test"], tools, messages: history },
+			initialState: { model, systemPrompt: options.systemPrompt ?? ["test"], tools, messages },
 			getApiKey: () => "test-key",
-			streamFn: mock.stream,
+			convertToLlm: options.convertToLlm,
+			streamFn: options.streamFn,
 		});
-		let extensionRunner: ExtensionRunner | undefined;
-		let hookTempDir: TempDir | undefined;
-		if (options?.sessionBeforeCompact) {
-			const hook = options.sessionBeforeCompact;
-			hookTempDir = TempDir.createSync("@pi-experimental-rollover-hook-");
-			const runtime = new ExtensionRuntime();
-			const extension = await loadExtensionFromFactory(
-				pi => {
-					pi.on("session_before_compact", async () => {
-						await hook(manager);
-						return {};
-					});
-				},
-				hookTempDir.path(),
-				new EventBus(),
-				runtime,
-				"experimental-rollover-hook",
-			);
-			extensionRunner = new ExtensionRunner([extension], runtime, hookTempDir.path(), manager, modelRegistry);
-		}
 		session = new AgentSession({
 			agent,
 			sessionManager: manager,
 			settings,
 			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			builtInToolNames: BUILTIN_TOOL_NAMES,
-			extensionRunner,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			extensionRunner: options.extensionRunner,
 		});
-		await session.setActiveToolsByName(tools.map(tool => tool.name));
-		return { session, manager, mock, hookTempDir };
+		return { session, manager, agent, readTool, contextNotes, tools };
 	}
 
-	it("rolls over once on new_context below the automatic threshold", async () => {
-		const { session, manager, mock } = await createRolloverSession();
+	async function compactionHook(
+		manager: SessionManager,
+		cwd: string,
+		callback: (manager: SessionManager) => void | Promise<void>,
+	) {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_before_compact", async () => {
+					await callback(manager);
+					return {};
+				});
+			},
+			cwd,
+			new EventBus(),
+			runtime,
+			"experimental-rollover-hook",
+		);
+		return new ExtensionRunner([extension], runtime, cwd, manager, modelRegistry);
+	}
+
+	async function createRolloverSession(hookDir?: TempDir, hook?: (manager: SessionManager) => void) {
+		const mock = createMockModel({
+			responses: [
+				{
+					content: ["Working on the task. ".repeat(100), { type: "toolCall", name: "new_context", arguments: {} }],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const manager = SessionManager.inMemory();
+		const fixture = setup({
+			manager,
+			model: mock.model,
+			streamFn: mock.stream,
+			messages: [user("old task"), assistant("old result")],
+			overrides: { "compaction.keepRecentTokens": 128, "compaction.midTurnEnabled": false },
+			extensionRunner: hookDir && hook ? await compactionHook(manager, hookDir.path(), hook) : undefined,
+		});
+		await fixture.session.setActiveToolsByName(fixture.tools.map(tool => tool.name));
+		return { ...fixture, mock };
+	}
+
+	function boundaries(manager: SessionManager): CompactionEntry[] {
+		return manager.getEntries().filter(entry => entry.type === "compaction");
+	}
+
+	function observe(session: AgentSession): AgentSessionEvent[] {
 		const events: AgentSessionEvent[] = [];
 		session.subscribe(event => {
 			events.push(event);
 		});
+		return events;
+	}
+
+	function response(content: AssistantMessage["content"], stopReason: "toolUse" | "stop") {
+		const message = { ...assistant(""), content, stopReason };
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: stopReason, message });
+		});
+		return stream;
+	}
+
+	it("rolls over on new_context below the threshold and retains the latest request across two boundaries", async () => {
+		const { session, manager, mock } = await createRolloverSession();
+		const events = observe(session);
 		const request = "Implement the task; preserve the public API and do not deploy.";
 		await session.prompt(request);
 		await session.waitForIdle();
-
 		expect(mock.calls).toHaveLength(2);
 		expect(mock.calls[0].context.tools?.some(tool => tool.name === "new_context")).toBe(true);
-		expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
+		expect(boundaries(manager)).toHaveLength(1);
 		expect(events.filter(event => event.type === "auto_compaction_start")).toHaveLength(1);
 		expect(events.filter(event => event.type === "auto_compaction_end")).toMatchObject([
 			{ aborted: false, willRetry: false },
 		]);
-		expect(
-			mock.calls[1].context.messages.filter(
-				message => message.role === "user" && JSON.stringify(message.content).includes(request),
-			),
-		).toHaveLength(1);
-		expect(
-			mock.calls[1].context.messages.some(message => message.role === "user" && message.content === "old task"),
-		).toBe(false);
-	});
-
-	it("retains the latest request through successive rollovers and context reconstruction without notes", async () => {
-		const { session, manager, mock } = await createRolloverSession();
-		const request = "Keep the API compatible; implement this task without deploying.";
-		await session.prompt(request);
-		await session.waitForIdle();
-		const moreWork = assistant("More progress on the same task. ".repeat(100));
-		manager.appendMessage(moreWork);
-		session.agent.replaceMessages([...session.agent.state.messages, moreWork]);
+		const resumed = mock.calls[1].context.messages;
+		expect(resumed.some(message => message.role === "user" && message.content === "old task")).toBe(false);
+		const progress = assistant("More progress on the same task. ".repeat(100));
+		manager.appendMessage(progress);
+		session.agent.replaceMessages([...session.agent.state.messages, progress]);
 		await session.compact();
-		expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(2);
+		expect(boundaries(manager)).toHaveLength(2);
 		expect(mock.calls).toHaveLength(2);
-		expect(
-			session.agent.state.messages.filter(
-				message => message.role === "user" && JSON.stringify(message.content).includes(request),
-			),
-		).toHaveLength(1);
-		const rebuilt = manager.buildSessionContext().messages;
-		expect(
-			rebuilt.filter(message => message.role === "user" && JSON.stringify(message.content).includes(request)),
-		).toHaveLength(1);
+		for (const messages of [resumed, session.agent.state.messages, manager.buildSessionContext().messages]) {
+			expect(
+				messages.filter(message => message.role === "user" && JSON.stringify(message.content).includes(request)),
+			).toHaveLength(1);
+		}
 	});
 
-	it("retains a newer idle parent assignment instead of an older streaming parent steer", () => {
-		const manager = SessionManager.inMemory();
-		appendIdleIrcRolloverScenario(manager, true);
-
+	function expectAssignment(manager: SessionManager, fromParent = true): void {
 		const rebuilt = JSON.stringify(manager.buildSessionContext().messages);
-		expect(rebuilt).toContain(IDLE_IRC_ASSIGNMENT);
-		expect(rebuilt).not.toContain(STREAMING_PARENT_ASSIGNMENT);
-	});
+		expect(rebuilt).toContain(fromParent ? IDLE_IRC_ASSIGNMENT : STREAMING_PARENT_ASSIGNMENT);
+		expect(rebuilt).not.toContain(fromParent ? STREAMING_PARENT_ASSIGNMENT : IDLE_IRC_ASSIGNMENT);
+	}
 
-	it("does not elevate newer peer IRC above the latest user request", () => {
+	it("does not elevate peer IRC above the latest user request", () => {
 		const manager = SessionManager.inMemory();
 		appendIdleIrcRolloverScenario(manager, false);
-
-		const rebuilt = JSON.stringify(manager.buildSessionContext().messages);
-		expect(rebuilt).toContain(STREAMING_PARENT_ASSIGNMENT);
-		expect(rebuilt).not.toContain(IDLE_IRC_ASSIGNMENT);
+		expectAssignment(manager, false);
 	});
 
-	it("retains an idle parent assignment through repeated rollover and resume from the journal", async () => {
+	it("retains the newer parent assignment after repeated rollovers and journal reopening", async () => {
 		using tempDir = TempDir.createSync("@pi-parent-irc-rollover-");
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const manager = SessionManager.create(tempDir.path(), sessionDir);
-		appendIdleIrcRolloverScenario(manager, true);
-		const nextFirstKeptEntryId = manager.appendMessage(assistant("More work on assignment B."));
-		manager.appendCompaction("Second context rollover", undefined, nextFirstKeptEntryId, 50, {
-			details: { kind: "experimental-context-rollover", version: 1 },
-		});
-		await manager.ensureOnDisk();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected persisted rollover session");
-
-		const repeated = JSON.stringify(manager.buildSessionContext().messages);
-		expect(repeated).toContain(IDLE_IRC_ASSIGNMENT);
-		expect(repeated).not.toContain(STREAMING_PARENT_ASSIGNMENT);
-
-		const resumed = await SessionManager.open(sessionFile, sessionDir);
 		try {
-			const rebuilt = JSON.stringify(resumed.buildSessionContext().messages);
-			expect(rebuilt).toContain(IDLE_IRC_ASSIGNMENT);
-			expect(rebuilt).not.toContain(STREAMING_PARENT_ASSIGNMENT);
+			appendIdleIrcRolloverScenario(manager, true);
+			expectAssignment(manager);
+			const firstKeptEntryId = manager.appendMessage(assistant("More work on assignment B."));
+			manager.appendCompaction("Second context rollover", undefined, firstKeptEntryId, 50, {
+				details: { kind: "experimental-context-rollover", version: 1 },
+			});
+			await manager.ensureOnDisk();
+			expectAssignment(manager);
+			const resumed = await SessionManager.open(manager.getSessionFile()!, sessionDir);
+			try {
+				expectAssignment(resumed);
+			} finally {
+				await resumed.close();
+			}
 		} finally {
-			await resumed.close();
 			await manager.close();
 		}
 	});
@@ -299,7 +325,7 @@ describe("experimental context management", () => {
 			{ type: "auto_compaction_end", aborted: true, willRetry: false },
 		]);
 		expect(events).toHaveLength(2);
-		expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		expect(boundaries(manager)).toHaveLength(0);
 		expect(session.isCompacting).toBe(false);
 	});
 	it("does not repeatedly roll over a tool loop when fixed context exceeds the recovery band", async () => {
@@ -316,33 +342,17 @@ describe("experimental context management", () => {
 		});
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock.model]);
 		const fixedPrompt = "fixed context ".repeat(100_000);
-		const manager = SessionManager.inMemory();
-		const settings = Settings.isolated({
-			"compaction.experimentalContextManagement": true,
-			"compaction.thresholdTokens": 100_000,
-			"compaction.keepRecentTokens": 1,
-			"compaction.midTurnEnabled": true,
-			"compaction.autoContinue": false,
-		});
-		const { tools } = createRolloverTools(manager, settings);
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: mock.model,
-				systemPrompt: [fixedPrompt],
-				tools,
-				messages: [],
-			},
-			convertToLlm,
+		const { session, agent, manager } = setup({
+			model: mock.model,
 			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: manager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			builtInToolNames: BUILTIN_TOOL_NAMES,
+			convertToLlm,
+			messages: [],
+			systemPrompt: [fixedPrompt],
+			overrides: {
+				"compaction.thresholdTokens": 100_000,
+				"compaction.midTurnEnabled": true,
+				"compaction.autoContinue": false,
+			},
 		});
 		const notices: string[] = [];
 		session.subscribe(event => {
@@ -350,7 +360,7 @@ describe("experimental context management", () => {
 		});
 		await session.prompt("Continue the assignment across three tool calls.");
 		expect(mock.calls).toHaveLength(4);
-		expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		expect(boundaries(manager)).toHaveLength(0);
 		expect(notices.filter(message => message.includes("cannot create headroom"))).toHaveLength(1);
 
 		const previousSessionId = manager.getSessionId();
@@ -359,155 +369,70 @@ describe("experimental context management", () => {
 		agent.setSystemPrompt([fixedPrompt]);
 		await session.prompt("Continue the next assignment.");
 		expect(mock.calls).toHaveLength(6);
-		expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		expect(boundaries(manager)).toHaveLength(0);
 		expect(notices.filter(message => message.includes("cannot create headroom"))).toHaveLength(2);
 	});
 
 	it("keeps exact earlier requirements and the latest notebook through three real rollover boundaries", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model");
-		const manager = SessionManager.inMemory();
-		const first = [
-			user("earliest requirement: preserve the release-blocking migration."),
-			assistant("first result"),
-			user("second task"),
-			assistant("second result"),
-		];
-		for (const message of first) manager.appendMessage(message);
-		const settings = Settings.isolated({
-			"compaction.experimentalContextManagement": true,
-			"compaction.keepRecentTokens": 1,
-		});
-		const toolSession: ToolSession = {
-			cwd: process.cwd(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionId: () => manager.getSessionId(),
-			getSessionSpawns: () => "*",
-			sessionManager: manager,
-			settings,
-		};
-		const notesTool = new ContextNotesTool(toolSession);
-		const readTool = new ReadTool(toolSession);
-		const tools: Tool[] = [readTool, new GrepTool(toolSession), notesTool, new NewContextTool(toolSession)];
-		const toolRegistry = new Map<string, AgentTool>(tools.map(tool => [tool.name, tool]));
-		const agent = new Agent({
-			initialState: { model, systemPrompt: ["test"], tools, messages: first },
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: manager,
-			settings,
-			modelRegistry,
-			toolRegistry,
-			builtInToolNames: BUILTIN_TOOL_NAMES,
-		});
-
+		const initialRequest = "preserve the release-blocking migration";
+		const latest = "Latest durable notebook: retry only after migration backup.";
+		const first = [user(initialRequest), assistant("first result"), user("second task"), assistant("second result")];
+		const { session, manager, agent, readTool, contextNotes } = setup({ messages: first });
 		await session.compact();
-		await notesTool.execute("notebook-one", { text: "First rollover notebook." });
-		const second = [user("third task"), assistant("third result"), user("fourth task"), assistant("fourth result")];
-		for (const message of second) manager.appendMessage(message);
-		agent.replaceMessages([...agent.state.messages, ...second]);
-		await session.compact();
-		await notesTool.execute("notebook-two", { text: "Second rollover notebook." });
-		const third = [user("fifth task"), assistant("fifth result"), user("sixth task"), assistant("sixth result")];
-		for (const message of third) manager.appendMessage(message);
-		agent.replaceMessages([...agent.state.messages, ...third]);
-		await notesTool.execute("notebook-latest", {
-			text: "Latest durable notebook: retry only after migration backup.",
-		});
-		await session.compact();
-
-		const boundaries = manager.getEntries().filter((entry): entry is CompactionEntry => entry.type === "compaction");
-		expect(boundaries.map(entry => entry.details)).toEqual([
-			{ kind: "experimental-context-rollover", version: 1 },
-			{ kind: "experimental-context-rollover", version: 1 },
-			{ kind: "experimental-context-rollover", version: 1 },
-		]);
-		expect(manager.getEntries().filter(entry => entry.type === "message")).toHaveLength(
-			first.length + second.length + third.length,
-		);
+		await contextNotes.execute("note-first", { text: "First rollover notebook." });
+		for (const [turn, text] of [
+			[2, "Second rollover notebook."],
+			[3, latest],
+		] as const) {
+			const added = [user(`task ${turn}a`), assistant("result A"), user(`task ${turn}b`), assistant("result B")];
+			for (const message of added) manager.appendMessage(message);
+			agent.replaceMessages([...agent.state.messages, ...added]);
+			if (turn === 3) await contextNotes.execute(`note-${turn}`, { text });
+			await session.compact();
+			if (turn === 2) await contextNotes.execute(`note-${turn}`, { text });
+		}
+		const persisted = boundaries(manager);
+		expect(persisted).toHaveLength(3);
+		for (const entry of persisted)
+			expect(entry.details).toEqual({ kind: "experimental-context-rollover", version: 1 });
+		expect(manager.getEntries().filter(entry => entry.type === "message")).toHaveLength(12);
 
 		const history = await readTool.execute("retrieve-earliest-requirement", { path: "history://current/full" });
 		const historyText = history.content.find(content => content.type === "text");
 		if (historyText?.type !== "text") throw new Error("Expected full history text");
-		expect(historyText.text).toContain("earliest requirement: preserve the release-blocking migration.");
+		expect(historyText.text).toContain(initialRequest);
 
-		expect(getContextNotes(manager.getBranch())?.text).toBe(
-			"Latest durable notebook: retry only after migration backup.",
-		);
+		expect(getContextNotes(manager.getBranch())?.text).toBe(latest);
 		const notebook = agent.state.messages.find(
 			message => message.role === "custom" && message.customType === CONTEXT_NOTES_ENTRY_TYPE,
 		);
 		if (notebook?.role !== "custom") throw new Error("Expected persisted context notebook");
-		expect(notebook.content).toContain("Latest durable notebook: retry only after migration backup.");
+		expect(notebook.content).toContain(latest);
 	});
 
 	it("consumes a new context request only after every tool result in its batch is journaled", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model");
-		const manager = SessionManager.inMemory();
-		const seed = [
-			user("first task"),
-			assistant("first result ".repeat(512)),
-			user("second task"),
-			assistant("second result"),
-		];
-		for (const message of seed) manager.appendMessage(message);
-		const settings = Settings.isolated({
-			"compaction.experimentalContextManagement": true,
-			"compaction.keepRecentTokens": 512,
-		});
-		const toolSession: ToolSession = {
-			cwd: process.cwd(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionId: () => manager.getSessionId(),
-			getSessionSpawns: () => "*",
-			sessionManager: manager,
-			settings,
-		};
-		const contextNotes = new ContextNotesTool(toolSession);
-		const newContext = new NewContextTool(toolSession);
-		const tools: Tool[] = [new ReadTool(toolSession), new GrepTool(toolSession), contextNotes, newContext];
-		const observedContexts: string[] = [];
+		let observedContext = "";
 		let providerCalls = 0;
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["test"], tools, messages: seed },
+		const { session, manager } = setup({
+			overrides: { "compaction.keepRecentTokens": 512 },
 			convertToLlm,
 			streamFn: (_model, context) => {
-				providerCalls++;
-				if (providerCalls === 2) observedContexts.push(JSON.stringify(context.messages));
-				const reason = providerCalls === 1 ? "toolUse" : "stop";
-				const message = assistant("Rollover completed after the tool batch.");
-				message.stopReason = reason;
-				if (reason === "toolUse") {
-					message.content = [
-						{
-							type: "toolCall",
-							id: "batch-notes",
-							name: "context_notes",
-							arguments: { text: "Notebook saved with the request." },
-						},
-						{ type: "toolCall", id: "batch-rollover", name: "new_context", arguments: {} },
-					];
-				}
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: message });
-					stream.push({ type: "done", reason, message });
-				});
-				return stream;
+				if (++providerCalls === 1)
+					return response(
+						[
+							{
+								type: "toolCall",
+								id: "batch-notes",
+								name: "context_notes",
+								arguments: { text: "Notebook saved with the request." },
+							},
+							{ type: "toolCall", id: "batch-rollover", name: "new_context", arguments: {} },
+						],
+						"toolUse",
+					);
+				observedContext = JSON.stringify(context.messages);
+				return response([{ type: "text", text: "Rollover completed after the tool batch." }], "stop");
 			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: manager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			builtInToolNames: BUILTIN_TOOL_NAMES,
 		});
 
 		await session.prompt("save the notebook and roll over");
@@ -532,120 +457,29 @@ describe("experimental context management", () => {
 		expect(batchToolResultIndexes).toHaveLength(2);
 		expect(compactionIndex).toBeGreaterThan(Math.max(...batchToolResultIndexes));
 		expect(getContextNotes(branch)?.text).toBe("Notebook saved with the request.");
-		expect(observedContexts.join("\n")).toContain("history://current/full");
-		expect(observedContexts.join("\n")).toContain("Notebook saved with the request.");
+		expect(observedContext).toContain("history://current/full");
+		expect(observedContext).toContain("Notebook saved with the request.");
 	});
 
-	async function createExplicitRolloverSession(settingsOverrides: Record<string, unknown>, withRolloverCall: boolean) {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model");
-		const manager = SessionManager.inMemory();
-		const history = [
-			user("old task"),
-			assistant("old result ".repeat(512)),
-			user("middle task"),
-			assistant("middle result ".repeat(64)),
-		];
-		for (const message of history) manager.appendMessage(message);
-		const settings = Settings.isolated({
-			"compaction.experimentalContextManagement": true,
-			"compaction.keepRecentTokens": 512,
-			...settingsOverrides,
-		});
-		const toolSession: ToolSession = {
-			cwd: process.cwd(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionId: () => manager.getSessionId(),
-			getSessionSpawns: () => "*",
-			sessionManager: manager,
-			settings,
-		};
-		const tools: Tool[] = [
-			new ReadTool(toolSession),
-			new GrepTool(toolSession),
-			new ContextNotesTool(toolSession),
-			new NewContextTool(toolSession),
-		];
-		let providerCalls = 0;
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["test"], tools, messages: history },
+	it.each([true, false])("explicit rollover with Auto-Compact disabled (requested=%s)", async requested => {
+		let calls = 0;
+		const { session, manager } = setup({
+			overrides: { "compaction.enabled": false, "compaction.keepRecentTokens": 512 },
 			convertToLlm,
-			streamFn: (_model, _context) => {
-				providerCalls++;
-				const reason = providerCalls === 1 && withRolloverCall ? "toolUse" : "stop";
-				const message = assistant("Rollover acknowledged.");
-				message.stopReason = reason;
-				if (reason === "toolUse") {
-					message.content = [{ type: "toolCall", id: "rollover-one", name: "new_context", arguments: {} }];
-				}
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: message });
-					stream.push({ type: "done", reason, message });
-				});
-				return stream;
-			},
+			streamFn: () =>
+				++calls === 1 && requested
+					? response([{ type: "toolCall", id: "rollover-one", name: "new_context", arguments: {} }], "toolUse")
+					: response([{ type: "text", text: "Rollover acknowledged." }], "stop"),
 		});
-		const rolloverSession = new AgentSession({
-			agent,
-			sessionManager: manager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			builtInToolNames: BUILTIN_TOOL_NAMES,
-		});
-		return { rolloverSession, manager, agent, providerCalls: () => providerCalls };
-	}
-
-	it("commits an explicit rollover with Auto-Compact disabled and stays inert without a request", async () => {
-		const first = await createExplicitRolloverSession({ "compaction.enabled": false }, true);
-		session = first.rolloverSession;
-		const request = "Ship the audit; keep the interface stable.";
-		await first.rolloverSession.prompt(request);
-		await first.rolloverSession.waitForIdle();
-		expect(first.providerCalls()).toBe(2);
-		const boundaries = first.manager
-			.getEntries()
-			.filter((entry): entry is CompactionEntry => entry.type === "compaction");
-		expect(boundaries).toHaveLength(1);
-		expect(boundaries[0]?.details).toEqual({ kind: "experimental-context-rollover", version: 1 });
-
-		await first.rolloverSession.dispose();
-		session = undefined;
-		const second = await createExplicitRolloverSession({ "compaction.enabled": false }, false);
-		session = second.rolloverSession;
-		await second.rolloverSession.prompt("Continue without rolling over.");
-		await second.rolloverSession.waitForIdle();
-		expect(second.providerCalls()).toBe(1);
-		expect(second.manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		await session.prompt("Ship the audit; keep the interface stable.");
+		await session.waitForIdle();
+		expect(calls).toBe(requested ? 2 : 1);
+		expect(boundaries(manager).map(entry => entry.details)).toEqual(
+			requested ? [{ kind: "experimental-context-rollover", version: 1 }] : [],
+		);
 	});
-
-	function createRolloverTools(manager: SessionManager, settings: Settings) {
-		const toolSession: ToolSession = {
-			cwd: process.cwd(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionId: () => manager.getSessionId(),
-			getSessionSpawns: () => "*",
-			sessionManager: manager,
-			settings,
-		};
-		const contextNotes = new ContextNotesTool(toolSession);
-		const tools: Tool[] = [
-			new ReadTool(toolSession),
-			new GrepTool(toolSession),
-			contextNotes,
-			new NewContextTool(toolSession),
-		];
-		return { tools, contextNotes };
-	}
 
 	it("retains a user-invoked skill prompt across rollover instead of an older ordinary request", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model");
-		const manager = SessionManager.inMemory();
 		const seed = [
 			user("plain earlier request"),
 			assistant("work in progress ".repeat(512)),
@@ -659,21 +493,7 @@ describe("experimental context management", () => {
 			),
 			assistant("skill finished"),
 		];
-		for (const message of seed) manager.appendMessage(message);
-		const settings = Settings.isolated({
-			"compaction.experimentalContextManagement": true,
-			"compaction.keepRecentTokens": 1,
-		});
-		const { tools } = createRolloverTools(manager, settings);
-		const agent = new Agent({ initialState: { model, systemPrompt: ["test"], messages: seed, tools } });
-		session = new AgentSession({
-			agent,
-			sessionManager: manager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			builtInToolNames: BUILTIN_TOOL_NAMES,
-		});
+		const { session } = setup({ messages: seed });
 		await session.compact();
 		const messages = session.agent.state.messages;
 		const serialized = JSON.stringify(messages);
@@ -689,32 +509,7 @@ describe("experimental context management", () => {
 	});
 
 	it("counts the injected notebook and retained request in the persisted rollover tokensAfter", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model");
-		const manager = SessionManager.inMemory();
-		const seed = [
-			user("first task"),
-			assistant("first result ".repeat(128)),
-			user("second task"),
-			assistant("second result"),
-		];
-		for (const message of seed) manager.appendMessage(message);
-		const settings = Settings.isolated({
-			"compaction.experimentalContextManagement": true,
-			"compaction.keepRecentTokens": 1,
-		});
-		const { tools, contextNotes } = createRolloverTools(manager, settings);
-		const agent = new Agent({
-			initialState: { model, systemPrompt: ["test"], messages: seed, tools },
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: manager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			builtInToolNames: BUILTIN_TOOL_NAMES,
-		});
+		const { session, agent, manager, contextNotes } = setup({ messages: history(128) });
 		const notebookText = `Durable notebook:\n${"- task state entry line. ".repeat(64)}`;
 		await contextNotes.execute("save-notebook", { text: notebookText });
 		await session.compact();
@@ -731,147 +526,53 @@ describe("experimental context management", () => {
 
 	it("skips built-in remote memory recall during local rollover while preserving the boundary", async () => {
 		const recallSpy = vi.spyOn(mnemopiBackend, "preCompactionContext").mockResolvedValue("recalled context");
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled model");
-			const manager = SessionManager.inMemory();
-			const seed = [
-				user("first task"),
-				assistant("first result ".repeat(512)),
-				user("second task"),
-				assistant("second result"),
-			];
-			for (const message of seed) manager.appendMessage(message);
-			const settings = Settings.isolated({
-				"compaction.experimentalContextManagement": true,
-				"compaction.keepRecentTokens": 1,
-				"memory.backend": "mnemopi",
-			});
-			const { tools } = createRolloverTools(manager, settings);
-			const agent = new Agent({ initialState: { model, systemPrompt: ["test"], messages: seed, tools } });
-			session = new AgentSession({
-				agent,
-				sessionManager: manager,
-				settings,
-				modelRegistry,
-				toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-				builtInToolNames: BUILTIN_TOOL_NAMES,
-			});
-			await session.compact();
-			expect(recallSpy).not.toHaveBeenCalled();
-			expect(manager.getEntries().filter(candidate => candidate.type === "compaction")).toHaveLength(1);
-		} finally {
-			recallSpy.mockRestore();
-		}
+		const { session, manager } = setup({ overrides: { "memory.backend": "mnemopi" } });
+		await session.compact();
+		expect(recallSpy).not.toHaveBeenCalled();
+		expect(boundaries(manager)).toHaveLength(1);
 	});
 
 	it("commits no boundary when the run aborts mid-rollover while the compaction hook is parked", async () => {
-		const tempDir = TempDir.createSync("@pi-experimental-abort-");
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled model");
-			const manager = SessionManager.inMemory(tempDir.path());
-			const seed = [
-				user("first task"),
-				assistant("first result ".repeat(512)),
-				user("second task"),
-				assistant("second result"),
-			];
-			for (const message of seed) manager.appendMessage(message);
-			const settings = Settings.isolated({
-				"compaction.experimentalContextManagement": true,
-				"compaction.keepRecentTokens": 1,
-			});
-			const enteredHook = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const runtime = new ExtensionRuntime();
-			const extension = await loadExtensionFromFactory(
-				pi => {
-					pi.on("session_before_compact", async () => {
-						enteredHook.resolve();
-						await release.promise;
-						return {};
-					});
-				},
-				tempDir.path(),
-				new EventBus(),
-				runtime,
-				"experimental-abort",
-			);
-			const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), manager, modelRegistry);
-			const { tools } = createRolloverTools(manager, settings);
-			const agent = new Agent({ initialState: { model, systemPrompt: ["test"], messages: seed, tools } });
-			session = new AgentSession({
-				agent,
-				sessionManager: manager,
-				settings,
-				modelRegistry,
-				toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-				builtInToolNames: BUILTIN_TOOL_NAMES,
-				extensionRunner,
-			});
-			const compacted = session.compact();
-			await enteredHook.promise;
-			session.abort();
-			release.resolve();
-			await expect(compacted).rejects.toThrow(CompactionCancelledError);
-			expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
-		} finally {
-			tempDir.removeSync();
-		}
+		using tempDir = TempDir.createSync("@pi-experimental-abort-");
+		const manager = SessionManager.inMemory(tempDir.path());
+		const enteredHook = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const extensionRunner = await compactionHook(manager, tempDir.path(), async () => {
+			enteredHook.resolve();
+			await release.promise;
+		});
+		const { session } = setup({ manager, extensionRunner });
+		const compacted = session.compact();
+		await enteredHook.promise;
+		session.abort();
+		release.resolve();
+		await expect(compacted).rejects.toThrow(CompactionCancelledError);
+		expect(boundaries(manager)).toHaveLength(0);
 	});
 
-	it("commits the explicit rollover when a non-message entry races the leaf guard (#20063)", async () => {
-		const {
-			session: rolloverSession,
-			manager,
-			hookTempDir,
-		} = await createRolloverSession({
-			sessionBeforeCompact: racingManager => {
-				// Mirrors the goal runtime's usage bookkeeping: a fire-and-forget
-				// non-message append landing between the new_context tool result
-				// and the compaction commit.
-				racingManager.appendModeChange("goal", { goal: "racemode" });
-			},
-		});
-		try {
-			const events: AgentSessionEvent[] = [];
-			rolloverSession.subscribe(event => {
-				events.push(event);
-			});
-			await rolloverSession.prompt("Implement the task.");
-			await rolloverSession.waitForIdle();
-
-			expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
-			expect(events.filter(event => event.type === "auto_compaction_end" && event.skipped)).toHaveLength(0);
-			expect(events.filter(event => event.type === "notice")).toHaveLength(0);
-		} finally {
-			hookTempDir?.removeSync();
-		}
-	});
-
-	it("still drops the explicit rollover when a transcript message races the leaf guard", async () => {
-		const {
-			session: rolloverSession,
-			manager,
-			hookTempDir,
-		} = await createRolloverSession({
-			sessionBeforeCompact: racingManager => {
-				racingManager.appendMessage(user("a message that must survive the boundary"));
-			},
-		});
-		try {
-			const events: AgentSessionEvent[] = [];
-			rolloverSession.subscribe(event => {
-				events.push(event);
-			});
-			await rolloverSession.prompt("Implement the task.");
-			await rolloverSession.waitForIdle();
-
-			expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+	it.each([
+		{
+			kind: "non-message (#20063)",
+			rollsOver: true,
+			append: (manager: SessionManager) => manager.appendModeChange("goal", { goal: "racemode" }),
+		},
+		{
+			kind: "transcript message",
+			rollsOver: false,
+			append: (manager: SessionManager) => manager.appendMessage(user("a message that must survive the boundary")),
+		},
+	])("handles $kind writes during the compaction hook", async ({ rollsOver, append }) => {
+		using hookDir = TempDir.createSync("@pi-experimental-rollover-hook-");
+		const { session, manager } = await createRolloverSession(hookDir, append);
+		const events = observe(session);
+		await session.prompt("Implement the task.");
+		await session.waitForIdle();
+		expect(boundaries(manager)).toHaveLength(rollsOver ? 1 : 0);
+		if (rollsOver) {
+			expect(events.some(event => event.type === "auto_compaction_end" && event.skipped)).toBe(false);
+			expect(events.some(event => event.type === "notice")).toBe(false);
+		} else {
 			expect(events.some(event => event.type === "notice" && event.source === "compaction")).toBe(true);
-		} finally {
-			hookTempDir?.removeSync();
 		}
 	});
 });

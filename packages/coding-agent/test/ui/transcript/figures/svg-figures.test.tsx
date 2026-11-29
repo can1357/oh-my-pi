@@ -91,7 +91,8 @@ figureSuite("fence-figure", corpusCase => {
 	return {
 		node: single(
 			<col>
-				<FenceFigure lang={inputs.lang} source={source} closed={closed} cell={cell} />
+				{" "}
+				<FenceFigure lang={inputs.lang} source={source} closed={closed} cell={cell} />{" "}
 			</col>,
 		),
 		async apply(label, index) {

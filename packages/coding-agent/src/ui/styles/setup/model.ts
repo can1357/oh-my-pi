@@ -1,10 +1,4 @@
-/**
- * Terminal look of the setup model scene (`term.role` `omp.setup.model`):
- * the status line (search hint, discovery, saving, the last error), a blank
- * row, then the model browser (search, list, detail rows) cut to the rows
- * the wizard gives the scene. The browser is drawn from its state (the
- * picker's `term.browser`).
- */
+/** Setup model scene (`omp.setup.model`): the status line, then the model browser cut to the scene's rows. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { padTo, wrap } from "@oh-my-pi/pi-tui/text/width";

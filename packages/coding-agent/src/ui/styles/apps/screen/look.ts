@@ -1,8 +1,4 @@
-/**
- * `omp.app.screen`: a fullscreen app's overlay in the terminal. The app owns
- * every cell, so the overlay draws no frame: its children stack at the full
- * width, padded to the screen's height.
- */
+/** `omp.app.screen`: a fullscreen app's frameless overlay, children stacked and padded to the screen's height. */
 import { type Block, defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 
 defineRolePainter("overlay", "omp.app.screen", (node, cx): Block => {

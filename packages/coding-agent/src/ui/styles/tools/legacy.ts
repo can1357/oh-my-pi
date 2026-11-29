@@ -1,9 +1,4 @@
-/**
- * `legacy`: a tool whose render hooks draw its terminal rows (`term.parts`,
- * see `src/ui/tools/legacy.ts`: rows objects and nodes, in order), inside the
- * transcript's custom-tool box: one cell of padding left and right, one blank
- * row above and below; nothing at all when the hooks draw nothing.
- */
+/** `legacy`: the rows a tool's render hooks draw (`term.parts`), padded inside the custom-tool box. */
 import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";

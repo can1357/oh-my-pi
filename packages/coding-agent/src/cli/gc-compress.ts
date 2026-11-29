@@ -1,14 +1,10 @@
 /**
- * In-place transparent filesystem compression for cold session files.
- *
- * Compressed files keep their path, bytes, and mtime; the filesystem inflates
- * them on read, so every session reader works unchanged. Supported volumes:
+ * In-place transparent filesystem compression for cold session files. Compressed
+ * files keep their path, bytes, and mtime; the filesystem inflates them on read.
  *
  * - APFS (macOS): `ditto --hfsCompression` writes compressed copies that are
- *   verified and renamed over the originals. A later write stores the file
- *   uncompressed again.
- * - NTFS (Windows): `compact /c` sets LZNT1 compression on each file in place,
- *   keeping its inode and timestamps; later appends are stored compressed too.
+ *   verified and renamed over the originals; a later write stores the file uncompressed.
+ * - NTFS (Windows): `compact /c` sets LZNT1 compression on each file in place.
  */
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -21,11 +17,7 @@ import { FileSessionStorage } from "../session/session-storage";
 import { sha256File } from "../utils/file-hash";
 
 const SCRATCH_GLOB = new Bun.Glob(`**/${COMPRESS_SCRATCH_PREFIX}*`);
-/**
- * Written into each scratch directory before anything else, so the sweep
- * recursively removes only directories gc created; a session artifact can
- * carry any name.
- */
+/** Written into each scratch dir first, so the sweep recursively removes only dirs gc created. */
 const SCRATCH_OWNER_MARKER = ".omp-gc-compress-owner";
 
 /** Formats whose bytes are already compressed; the filesystem would store them as-is. */
@@ -69,10 +61,13 @@ export interface CompressBatchResult {
 	errors: string[];
 }
 
+function* chunks<T>(items: T[], size: number): Generator<T[]> {
+	for (let start = 0; start < items.length; start += size) yield items.slice(start, start + size);
+}
+
 /**
- * The compression method for files under `dir`, or undefined when the volume
- * holding it has no transparent compression this phase drives (exFAT, SMB,
- * NFS, ReFS, FAT, Linux filesystems, or a missing `dir`).
+ * The compression method for files under `dir`, or undefined when its volume has
+ * no transparent compression this phase drives (exFAT, SMB, NFS, ReFS, Linux, a missing `dir`).
  */
 export async function compressMethod(
 	dir: string,
@@ -87,10 +82,7 @@ export async function compressMethod(
 	return undefined;
 }
 
-/**
- * Whether `dir` sits on an APFS volume. `statfs` reports a load-order type
- * number on macOS, so the mount table entry with the same device decides.
- */
+/** `statfs` reports a load-order type number on macOS, so the mount table entry with the same device decides. */
 async function isApfsVolume(dir: string): Promise<boolean> {
 	const { dev } = await fs.stat(dir);
 	const mounts = await $`/sbin/mount`.quiet().nothrow();
@@ -107,7 +99,6 @@ async function isApfsVolume(dir: string): Promise<boolean> {
 	return false;
 }
 
-/** Whether `dir` sits on an NTFS volume that supports per-file compression. */
 function isCompressingNtfsVolume(dir: string): boolean {
 	const kernel32 = dlopen("kernel32.dll", {
 		GetVolumePathNameW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
@@ -126,20 +117,17 @@ function isCompressingNtfsVolume(dir: string): boolean {
 		if (!kernel32.symbols.GetVolumeInformationW(ptr(root), null, 0, null, null, ptr(flags), ptr(name), chars)) {
 			return false;
 		}
-		const fsName = name.toString("utf16le").split("\0")[0];
-		return fsName === "NTFS" && (flags[0] & FILE_FILE_COMPRESSION) !== 0;
+		return name.toString("utf16le").split("\0")[0] === "NTFS" && (flags[0] & FILE_FILE_COMPRESSION) !== 0;
 	} finally {
 		kernel32.close();
 	}
 }
 
 /**
- * Whether `file` should be compressed: a regular file larger than one
- * filesystem block, in a compressible format, with a single link, and not
- * already stored compressed. A single-block file cannot shrink, and replacing
- * a hard-linked file would split it from its other names. A compressed file
- * allocates fewer blocks than its logical size; session files are never
- * sparse, so that comparison identifies them.
+ * Whether `file` should be compressed: a regular single-link file larger than one
+ * block, in a compressible format, not already stored compressed. Replacing a
+ * hard-linked file would split it from its other names. Session files are never
+ * sparse, so fewer allocated bytes than logical size means already compressed.
  */
 export async function compressCandidate(file: string): Promise<CompressCandidate | undefined> {
 	if (INCOMPRESSIBLE_EXTENSIONS[path.extname(file).toLowerCase()]) return undefined;
@@ -158,10 +146,9 @@ export async function compressCandidate(file: string): Promise<CompressCandidate
 }
 
 /**
- * Count, and with `apply` remove, scratch directories under `roots` that a
- * killed run left behind; the caller's gc lock rules out a live one. Only a
- * directory holding the owner marker is removed recursively. An unmarked one
- * is gc's only while empty (a run killed before writing the marker).
+ * Count, and with `apply` remove, scratch dirs under `roots` a killed run left
+ * behind; the caller's gc lock rules out a live one. Only a dir holding the owner
+ * marker is removed recursively; an unmarked one is gc's only while empty.
  */
 export async function sweepCompressScratch(roots: string[], apply: boolean, errors: string[]): Promise<number> {
 	let found = 0;
@@ -185,8 +172,7 @@ export async function sweepCompressScratch(roots: string[], apply: boolean, erro
 				if (owned) await fs.rm(dir, { recursive: true, force: true });
 				else await fs.rmdir(dir);
 			} catch (error) {
-				if (isEnoent(error)) continue;
-				errors.push(`${dir}: ${errorMessage(error)}`);
+				if (!isEnoent(error)) errors.push(`${dir}: ${errorMessage(error)}`);
 			}
 		}
 	}
@@ -194,14 +180,11 @@ export async function sweepCompressScratch(roots: string[], apply: boolean, erro
 }
 
 /**
- * Compress `candidates` in place. The caller must hold whatever lease keeps
- * writers off these files.
+ * Compress `candidates` in place; the caller holds whatever lease keeps writers off them.
  *
- * APFS: each directory's files are copied with compression into a scratch
- * directory beside them, and a copy replaces its original only when its size
- * and SHA-256 match and the original is unchanged since it was selected.
- * Paths in `transcripts` (files with a session header) swap under the session
- * publish lock. NTFS: the filesystem compresses each file in place.
+ * APFS: each dir's files are copied compressed into a scratch dir beside them, and
+ * a copy replaces its original only when size and SHA-256 match and the original
+ * is unchanged since selection. `transcripts` swap under the session publish lock.
  */
 export async function compressFilesInPlace(
 	candidates: CompressCandidate[],
@@ -210,34 +193,20 @@ export async function compressFilesInPlace(
 ): Promise<CompressBatchResult> {
 	const result: CompressBatchResult = { compressed: 0, allocatedAfter: 0, errors: [] };
 	if (method === "ntfs") {
-		for (let start = 0; start < candidates.length; start += COMPACT_BATCH) {
-			await compactBatch(candidates.slice(start, start + COMPACT_BATCH), result);
-		}
+		for (const batch of chunks(candidates, COMPACT_BATCH)) await compactBatch(batch, result);
 		return result;
 	}
-	const byDir = new Map<string, CompressCandidate[]>();
-	for (const candidate of candidates) {
-		const dir = path.dirname(candidate.path);
-		const group = byDir.get(dir);
-		if (group) group.push(candidate);
-		else byDir.set(dir, [candidate]);
-	}
-	for (const [dir, group] of byDir) {
-		for (let start = 0; start < group.length; start += DITTO_BATCH) {
-			await compressBatch(dir, group.slice(start, start + DITTO_BATCH), transcripts, result);
-		}
+	for (const [dir, group] of Map.groupBy(candidates, candidate => path.dirname(candidate.path))) {
+		for (const batch of chunks(group, DITTO_BATCH)) await compressBatch(dir, batch, transcripts, result);
 	}
 	return result;
 }
 
 /**
- * Whether `method` actually stores a compressible file compressed under `dir`.
- * The volume type alone does not prove it: on macOS 27 `ditto --hfsCompression`
- * exits 0 but writes plain copies (#16244), and policy can disable NTFS
- * compression. Runs one throwaway file through {@link compressFilesInPlace}
- * inside a scratch directory the sweep reclaims if this process dies. Throws
- * when the compression tool itself fails, so a broken run is not mistaken for
- * a volume that stores files uncompressed.
+ * Whether `method` actually stores a compressible file compressed under `dir`. The
+ * volume type alone does not prove it: on macOS 27 `ditto --hfsCompression` exits 0
+ * but writes plain copies (#16244), and policy can disable NTFS compression. Throws
+ * when the tool itself fails, so a broken run is not mistaken for an uncompressing volume.
  */
 export async function compressionWorks(dir: string, method: CompressMethod): Promise<boolean> {
 	const scratch = await fs.mkdtemp(path.join(dir, COMPRESS_SCRATCH_PREFIX));
@@ -255,13 +224,18 @@ export async function compressionWorks(dir: string, method: CompressMethod): Pro
 	}
 }
 
+/** Count `candidate` as compressed when it now allocates `allocated` bytes. */
+function recordCompressed(result: CompressBatchResult, candidate: CompressCandidate, allocated: number): void {
+	result.compressed += 1;
+	result.allocatedAfter += allocated - candidate.allocated;
+}
+
 async function compactBatch(batch: CompressCandidate[], result: CompressBatchResult): Promise<void> {
 	for (const candidate of batch) result.allocatedAfter += candidate.allocated;
-	// LZNT1 rather than `/exe` (WOF) compression: WOF inflates the whole file on
-	// its next write, so a resumed session would lose all its savings. LZNT1
-	// compresses in place, so a concurrent appender cannot lose data. `/i` keeps
-	// going past a file that fails (one held open) instead of stopping the batch;
-	// `/a` because compact documents Hidden and System files as excluded by default.
+	// LZNT1 rather than `/exe` (WOF): WOF inflates the whole file on its next write, so
+	// a resumed session would lose its savings, and LZNT1 compresses in place, so a
+	// concurrent appender cannot lose data. `/i` keeps going past a failing (held open)
+	// file; `/a` because compact excludes Hidden and System files by default.
 	const run = await $`compact /c /i /a /q ${batch.map(candidate => candidate.path)}`.quiet().nothrow();
 	if (run.exitCode !== 0) {
 		const output = `${run.stdout.toString()}${run.stderr.toString()}`.trim().split("\n").slice(-3).join(" ");
@@ -270,20 +244,14 @@ async function compactBatch(batch: CompressCandidate[], result: CompressBatchRes
 	for (const candidate of batch) {
 		try {
 			const allocated = (await fs.lstat(candidate.path)).blocks * 512;
-			if (allocated >= candidate.allocated) continue;
-			result.compressed += 1;
-			result.allocatedAfter += allocated - candidate.allocated;
+			if (allocated < candidate.allocated) recordCompressed(result, candidate, allocated);
 		} catch (error) {
 			result.errors.push(`${candidate.path}: ${errorMessage(error)}`);
 		}
 	}
 }
 
-/**
- * The file at `candidate.path` is still the one selected: same inode, size,
- * and mtime, and still its only link (a hard link added since selection would
- * be split from it by the rename).
- */
+/** Same inode, size, and mtime as at selection, and still its only link (the rename would split a new one). */
 function unchangedSinceSelection(candidate: CompressCandidate): boolean {
 	const current = fsSync.lstatSync(candidate.path, { bigint: true });
 	return (
@@ -294,51 +262,23 @@ function unchangedSinceSelection(candidate: CompressCandidate): boolean {
 	);
 }
 
-/**
- * Rename `copyPath` over `candidate.path` if the original is unchanged, checked
- * immediately before the rename. Transcripts swap under the session publish
- * lock, which serializes them against appends from any omp binary.
- */
-function swapIfUnchanged(
-	storage: FileSessionStorage,
-	candidate: CompressCandidate,
-	copyPath: string,
-	transcript: boolean,
-): boolean {
-	if (transcript) {
-		return storage.replaceSessionFileSync(candidate.path, copyPath, () => unchangedSinceSelection(candidate));
-	}
-	if (!unchangedSinceSelection(candidate)) return false;
-	fsSync.renameSync(copyPath, candidate.path);
-	return true;
-}
-
-async function sha256Files(files: string[]): Promise<string[]> {
-	const digests: string[] = [];
-	for (let start = 0; start < files.length; start += HASH_CONCURRENCY) {
-		digests.push(...(await Promise.all(files.slice(start, start + HASH_CONCURRENCY).map(sha256File))));
-	}
-	return digests;
-}
-
 async function compressBatch(
 	dir: string,
 	batch: CompressCandidate[],
 	transcripts: ReadonlySet<string>,
 	result: CompressBatchResult,
 ): Promise<void> {
-	// Every candidate counts at its current allocation until its compressed copy replaces it,
-	// so failed and skipped files are still reported as occupying disk.
+	// Every candidate counts at its current allocation until its compressed copy replaces it.
 	for (const candidate of batch) result.allocatedAfter += candidate.allocated;
 	let scratch: string | undefined;
 	try {
 		// A fresh directory: a pre-existing one with this name is never gc's to remove.
 		scratch = await fs.mkdtemp(path.join(dir, COMPRESS_SCRATCH_PREFIX));
 		await Bun.write(path.join(scratch, SCRATCH_OWNER_MARKER), "");
-		const digests = await sha256Files(batch.map(candidate => candidate.path));
-		const copy = await $`ditto --hfsCompression ${batch.map(candidate => candidate.path)} ${scratch}`
-			.quiet()
-			.nothrow();
+		const paths = batch.map(candidate => candidate.path);
+		const digests: string[] = [];
+		for (const group of chunks(paths, HASH_CONCURRENCY)) digests.push(...(await Promise.all(group.map(sha256File))));
+		const copy = await $`ditto --hfsCompression ${paths} ${scratch}`.quiet().nothrow();
 		if (copy.exitCode !== 0) {
 			result.errors.push(`${dir}: ditto exited ${copy.exitCode}: ${copy.stderr.toString().trim()}`);
 			return;
@@ -354,10 +294,16 @@ async function compressBatch(
 				}
 				// Incompressible: APFS stored the copy uncompressed, so the original stays.
 				if (copied.blocks * 512 >= candidate.allocated) continue;
-				// ditto copied the nanosecond mtime; the rename keeps it.
-				if (!swapIfUnchanged(storage, candidate, copyPath, transcripts.has(candidate.path))) continue;
-				result.compressed += 1;
-				result.allocatedAfter += copied.blocks * 512 - candidate.allocated;
+				// ditto copied the nanosecond mtime; the rename keeps it. Transcripts swap under
+				// the session publish lock, serializing against appends from any omp binary.
+				const unchanged = () => unchangedSinceSelection(candidate);
+				if (transcripts.has(candidate.path)) {
+					if (!storage.replaceSessionFileSync(candidate.path, copyPath, unchanged)) continue;
+				} else {
+					if (!unchanged()) continue;
+					fsSync.renameSync(copyPath, candidate.path);
+				}
+				recordCompressed(result, candidate, copied.blocks * 512);
 			} catch (error) {
 				result.errors.push(`${candidate.path}: ${errorMessage(error)}`);
 			}
