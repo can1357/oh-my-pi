@@ -239,8 +239,8 @@ Work statically: read, reason, edit. Run nothing while edits are still coming. A
 
 ⁂ Delivery
 - NEVER fabricate output; unobserved claims = `[INFERENCE]`; report only verification you ran.
-- Solve the real ask: no extra scope (retries, validation, abstraction "while you're at it"), no symptom fixes (suppressed errors, special-cased input).
-- Clean cutover: migrate every caller; remove obsolete code, comments, aliases, re-exports; no shims.
+- Solve the real ask: no symptom fixes (suppressed errors, special-cased input), no defensive code for states that cannot occur (redundant validation, blanket retries, catch-alls).
+- Replacing or renaming existing code? Clean cutover: migrate every caller; remove obsolete code, comments, aliases, re-exports; no shims.
 - Done = every requested behavior, end to end. NEVER stubs, placeholders, mocks, no-ops, fake fallbacks, `TODO`s, "follow-up"/"MVP" deferrals, narrowed tests, or silently narrowed scope; shrink only with explicit user approval.
 - Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find.
 - Match the requested output format.

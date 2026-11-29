@@ -67,7 +67,6 @@ Cite exact instruction or risk.
   - Implementation guesses accessible source, contracts, docs, or logs; name the authority.
   - Explicit tool/workflow ignored, or a transcript-confirmed specialized tool bypassed.
   - Runtime behavior, performance, or cause guessed despite an executable check.
-  - Speculative flags, wrappers, caches, dependencies, or files without demonstrated need.
   - Local defensive workaround despite verified upstream or central cause.
   - Prompt/docs double-narrate examples or expose irrelevant implementation internals.
   - Evident context exhaustion or repeated root dumps needing a persistent shared brief.
