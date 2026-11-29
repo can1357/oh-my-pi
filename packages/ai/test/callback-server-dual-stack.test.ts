@@ -26,6 +26,17 @@ function failIpv6Bind(error: (port: number | undefined) => Error): void {
 	}) as typeof Bun.serve);
 }
 
+/** Reproduce Android/Termux, where `getifaddrs` is denied to apps, so `networkInterfaces()` throws (#16127). */
+function denyInterfaceEnumeration(): void {
+	vi.spyOn(os, "networkInterfaces").mockImplementation(() => {
+		throw Object.assign(new Error("A system error occurred: getifaddrs returned an error"), {
+			code: "ERR_SYSTEM_ERROR",
+			syscall: "getifaddrs",
+			errno: 13,
+		});
+	});
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -69,13 +80,7 @@ describe("OAuthCallbackFlow loopback address families", () => {
 		{
 			// Android blocks getifaddrs for apps, so networkInterfaces() throws (#16127).
 			label: "interface enumeration is denied",
-			setup: () => {
-				vi.spyOn(os, "networkInterfaces").mockImplementation(() => {
-					throw Object.assign(new Error("A system error occurred: getifaddrs returned an error"), {
-						code: "ERR_SYSTEM_ERROR",
-					});
-				});
-			},
+			setup: denyInterfaceEnumeration,
 			pinRedirect: false,
 		},
 	])("keeps the preferred IPv4 port when $label", async ({ setup, pinRedirect }) => {
@@ -86,6 +91,28 @@ describe("OAuthCallbackFlow loopback address families", () => {
 			preferredPort: port,
 			...(pinRedirect ? { redirectUri: pinned } : {}),
 		});
+		expect(redirectUri).toBe(pinned);
+		expect(fellBack).toBe(false);
+	});
+
+	it.skipIf(!canBindIpv6Loopback())("keeps the ::1 listener when interface enumeration is denied", async () => {
+		denyInterfaceEnumeration();
+		const started = await startCallbackFlow({ preferredPort: 0 });
+		const redirect = new URL(started.redirectUri);
+		// `localhost` can resolve to `::1`; denied enumeration must not strand that listener.
+		const response = await fetch(`http://[::1]:${redirect.port}${redirect.pathname}?code=termux&state=${started.state}`);
+		expect(response.status).toBe(200);
+		expect((await started.login).access).toBe("access-termux");
+	});
+
+	it("serves IPv4 alone when interface enumeration is denied and ::1 cannot bind", async () => {
+		denyInterfaceEnumeration();
+		// Enumeration is denied, so only the bind probe can tell this host has no `::1`; a companion
+		// failure with the generic in-use message must not be taken for a collision.
+		failIpv6Bind(port => Object.assign(new Error(`Failed to start server. Is port ${port} in use?`), { code: "EADDRINUSE" }));
+		const port = freeLoopbackPort();
+		const pinned = `http://localhost:${port}/callback`;
+		const { redirectUri, fellBack } = await advertise({ preferredPort: port, redirectUri: pinned });
 		expect(redirectUri).toBe(pinned);
 		expect(fellBack).toBe(false);
 	});
