@@ -7,6 +7,7 @@
 - Fixed the bash tool's built-in `grep` with a context option (`-A`, `-B`, `-C`, a count of 0 too) printing no `--` between the groups of lines of two inputs; as GNU grep does, an input's first group now follows the group separator whenever an earlier input selected a line ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the shell's built-in `grep -P` matching a digit outside ASCII, such as `٣`, with `\d`: `\d` now matches only the ASCII digits 0–9 in every locale, as in GNU grep ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin leaving different bytes than GNU sed 4.9 in a file that two of its `w` names write (`2w ./d/o` and `w d/o` on lines 1 to 3 now leave `2\n2\n3\n`); like GNU, it now also writes every `w` file when closing one of them fails or when it stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar))
+- Fixed Mermaid edge labels in flowcharts and state diagrams hiding other labels, corners, route crossings, arrowheads, subgraph frames and subgraph titles: a label whose default spot is taken now moves along its edge to the nearest clear spot when one exists ([#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi))
 
 ## [19.3.0] - 2026-11-28
 
