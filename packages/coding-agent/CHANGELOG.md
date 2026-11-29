@@ -23,6 +23,7 @@
 - Fixed model discovery that timed out still replacing the cached model list afterwards, which could hide available models until the cache expired ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113))
 - For a file in another checkout, `lsp` now finds references when that checkout is reached through a symlink (such as a worktree under `/tmp` on macOS), and its textual-occurrence warning and "cannot load the checkout" note judge the answer against that checkout instead of the session's ([#20402](https://github.com/can1357/oh-my-pi/pull/20402) by [@alphastorm](https://github.com/alphastorm))
 - Reopening a pull or merge request in `/annotate` or `/review` checks for new revisions before reusing a cached diff ([#20905](https://github.com/can1357/oh-my-pi/pull/20905) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
+- Fixed finished subagents reappearing as active in the subagent HUD and tray after a late progress update or when joining a session as a collab guest ([#20922](https://github.com/can1357/oh-my-pi/pull/20922) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.3.0] - 2026-11-28
 
