@@ -681,9 +681,11 @@ describe("TermBackend main surface", () => {
 	});
 
 	it("paints a dock block marked fits in the rows the rest of the dock leaves it", () => {
-		const { backend, show, screen } = covered({ fit: true, block: "fits" });
+		const { driver, backend, show, screen } = covered({ fit: true, block: "fits" });
 		show(lines("c", 8));
 		expect(screen()).toEqual([...lines("c", 5), ">"]);
+		// It takes room from the transcript: the settled rows it pushes off go into history.
+		expect(driver.history).toEqual(lines("a", 3));
 		backend.stop();
 	});
 
@@ -698,12 +700,17 @@ describe("TermBackend main surface", () => {
 
 	it("gives a block that stops fitting its natural height back", () => {
 		const kind = signal<"fits" | "plain">("fits");
-		const { backend, show, screen } = covered({ fit: true, block: kind });
+		const { backend, show, screen, paints } = covered({ fit: true, block: kind });
 		show(lines("c", 8));
 		expect(screen()).toEqual([...lines("c", 5), ">"]);
 		kind.set("plain");
 		backend.renderNow();
 		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);
+		// Later frames keep it at its natural height, painted once each.
+		const before = paints.count;
+		show(lines("c", 9));
+		expect(paints.count - before).toBe(1);
+		expect(screen()).toEqual([...lines("c", 9).slice(4), ">"]);
 		backend.stop();
 	});
 
