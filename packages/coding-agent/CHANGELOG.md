@@ -18,6 +18,7 @@
 - ACP terminal commands that a signal ends now report exit code 128 plus the signal's number (SIGTERM is 143) instead of 137 for every signal ([#20400](https://github.com/can1357/oh-my-pi/pull/20400) by [@JamieJ5926](https://github.com/JamieJ5926))
 - After `only()` or a whole-path `drop()`, a selective commit draft's summary lists the agent's deselected edits under Left out instead of as paths changed by other programs or by hand ([#20397](https://github.com/can1357/oh-my-pi/pull/20397) by [@alphastorm](https://github.com/alphastorm))
 - Partly fixed the first request after resume missing the prompt cache when a context notebook was written mid-session: a new notebook is now injected where it was written instead of at the head of the context, which can keep more of the cached prefix; replacing a notebook already loaded still misses ([#18836](https://github.com/can1357/oh-my-pi/issues/18836), [#20391](https://github.com/can1357/oh-my-pi/pull/20391) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Fixed reading a large SQLite table freezing the harness for seconds while counting the rows behind a paged `read`; the continuation footer now shows a bounded lower bound like `[50000+ more rows]` ([#17554](https://github.com/can1357/oh-my-pi/pull/17554) by [@Bensonluo](https://github.com/Bensonluo)).
 
 ## [19.3.0] - 2026-11-28
 
