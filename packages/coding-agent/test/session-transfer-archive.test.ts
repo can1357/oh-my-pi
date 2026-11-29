@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -9,6 +9,7 @@ import { loadEntriesFromFile, resolveBlobRefsInEntries } from "@oh-my-pi/pi-codi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { lastSessionTransfer, packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import * as ar from "@oh-my-pi/pi-utils/ar";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -30,8 +31,12 @@ describe("omp session pack/unpack archive", () => {
 	const dirs = useTempAgentDir("omp-session-transfer-");
 	const cloudCwd = () => path.join(dirs.dir, "cloud", "project");
 
-	/** Packs a laptop session (image turn, subagent transcript, tool artifact) and switches to the cloud agent dir. */
-	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string }> {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** A laptop session with an image turn, a subagent transcript, and a tool artifact; returns its file and id. */
+	async function createLaptopSession(): Promise<{ source: string; id: string }> {
 		const session = SessionManager.create(dirs.cwd);
 		session.appendMessage({
 			role: "user",
@@ -48,11 +53,17 @@ describe("omp session pack/unpack archive", () => {
 		const artifacts = source.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0-Explore.jsonl"), '{"type":"session","id":"sub","cwd":"/x"}\n');
 		await Bun.write(path.join(artifacts, "1.bash.log"), "build output");
+		return { source, id: session.getSessionId() };
+	}
+
+	/** Packs a laptop session from {@link createLaptopSession} and switches to the cloud agent dir. */
+	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string }> {
+		const { source, id } = await createLaptopSession();
 		const archive = path.join(dirs.dir, "out", "session.tar");
 		expect((await packSession(source, archive)).missingBlobs).toEqual([]);
 		fs.mkdirSync(cloudCwd(), { recursive: true });
 		setAgentDir(path.join(dirs.dir, "cloud-agent"));
-		return { source, archive, id: session.getSessionId() };
+		return { source, archive, id };
 	}
 
 	/** Rewrites one archive member and returns the edited archive's path. */
@@ -105,6 +116,41 @@ describe("omp session pack/unpack archive", () => {
 		await expect(unpackSession(tampered, { cwd: cloudCwd() })).rejects.toThrow(/sha256/);
 		expect(await findSessionFiles(id)).toEqual([]);
 		expect(await new BlobStore(getBlobsDir()).has(blobName.slice("blobs/".length))).toBe(false);
+	});
+
+	// A blob the store holds but the process cannot read is not a missing blob: packing without it would lose
+	// the image on the other machine. Windows permissions and root ignore the mode bits the case relies on.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"fails the pack with the read error when a blob the transcript names cannot be read",
+		async () => {
+			const { source } = await createLaptopSession();
+			const archive = path.join(dirs.dir, "out", "session.tar");
+			const blobsDir = getBlobsDir();
+			// Without search permission on the store, every stat of a blob in it fails with EACCES.
+			fs.chmodSync(blobsDir, 0o000);
+			try {
+				await expect(packSession(source, archive)).rejects.toMatchObject({ code: "EACCES" });
+				// Neither the archive nor its staging file is left behind.
+				expect(fs.readdirSync(path.dirname(archive))).toEqual([]);
+			} finally {
+				fs.chmodSync(blobsDir, 0o755);
+			}
+		},
+	);
+
+	// Regression: an archive writer that reads its members whole (`writeArchive`, whose encoder takes
+	// a `Blob` member through `arrayBuffer()`) packs the transcript as 0 bytes, with none of its blobs,
+	// and reports success; unpacking that archive then fails with "session.jsonl has no session header".
+	it("refuses to pack a transcript through an archive writer that does not stream it", async () => {
+		const { source } = await createLaptopSession();
+		const archive = path.join(dirs.dir, "session.tar");
+		// `writeArchive` takes only a list, so the stand-in collects the members before it writes them.
+		vi.spyOn(ar, "writeTarArchive").mockImplementation(async (destPath, entries) =>
+			writeArchive(destPath, "tar", await Array.fromAsync(entries)),
+		);
+
+		await expect(packSession(source, archive)).rejects.toThrow(/only streamed/);
+		expect(await Bun.file(archive).exists()).toBe(false);
 	});
 
 	it("rejects an archive from a newer format version", async () => {

@@ -19,6 +19,7 @@
 
 ### Changed
 
+- `omp session pack` no longer reads the whole transcript into memory, and `omp session unpack` no longer reads the whole archive into memory ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
 - The agent no longer declines work beyond the literal ask as speculative or out of scope, and removes old aliases and shims only when replacing or renaming existing code; it still avoids defensive code for states that cannot occur.
 - `/resume` shows compact results with size, age, and highlighted matching passages. Tab keeps your search and groups sessions under their folders from the first results.
 - Before finishing a change, the agent now runs each edge case the request names, and may add tests for them, instead of stopping at a single cheapest check.
