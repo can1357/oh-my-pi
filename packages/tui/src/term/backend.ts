@@ -105,7 +105,7 @@ interface ScrollAnchor {
 	/** Width at which `row` was last placed. */
 	readonly width?: number;
 	/** The reader's original position, not the start of a row it later reflows into. */
-	readonly basis?: { readonly width: number; readonly row: number; readonly rows: readonly string[] };
+	readonly basis?: { readonly row: number; readonly rows: readonly string[] };
 }
 
 /** The fullscreen transcript window as the last frame drew it. */
@@ -395,27 +395,41 @@ function remapEmitted(
 	return { count: mapped, exact: matched === history.length };
 }
 
-/** Find the old row's first character in the new wrap, only if its visible text still matches. */
-function remapReadingRow(before: readonly string[], row: number, after: readonly string[]): number {
+/** Map the reading row only if its visible text, or the text before its blank run, still matches. */
+function remapReadingRow(before: readonly string[], row: number, after: readonly string[]): number | undefined {
 	const ink = (line: string): string => plainTranscriptText(line).replace(/\s+/gu, "");
-	const line = ink(before[row]!);
-	if (!line) return row;
 	let prefix = "";
-	for (let i = 0; i < row; i++) prefix += ink(before[i]!);
-	const point = prefix.length;
-	prefix += line;
+	let point = 0;
+	let gap = 0;
+	for (let i = 0; i <= row; i++) {
+		const text = ink(before[i]!);
+		if (text) {
+			point = prefix.length;
+			prefix += text;
+			gap = 0;
+		} else gap++;
+	}
+	if (!prefix) return undefined;
 	let matched = 0;
 	let mapped: number | undefined;
 	for (let i = 0; i < after.length; i++) {
 		const text = ink(after[i]!);
 		const next = matched + text.length;
 		if (!prefix.startsWith(next <= prefix.length ? text : text.slice(0, prefix.length - matched), matched))
-			return row;
+			return undefined;
 		if (mapped === undefined && next > point) mapped = i;
-		if (next >= prefix.length) return mapped ?? row;
+		if (next >= prefix.length) {
+			if (!gap) return mapped;
+			// Use the end of the preceding text, not its first wrapped row, to locate the gap.
+			if (next !== prefix.length || i + gap >= after.length) return undefined;
+			for (let j = 1; j <= gap; j++) {
+				if (ink(after[i + j]!)) return undefined;
+			}
+			return i + gap;
+		}
 		matched = next;
 	}
-	return row;
+	return undefined;
 }
 
 function placeReadingAnchor(
@@ -428,9 +442,13 @@ function placeReadingAnchor(
 	const row = Math.min(anchor.row, entry.size - 1);
 	if (row <= entry.lead && !anchor.basis) return anchor;
 	const rows = doc.lines(entry.node);
-	const basis = anchor.basis ?? { width, row: row - entry.lead, rows };
-	const mapped = width === basis.width ? basis.row : remapReadingRow(basis.rows, basis.row, rows);
-	return { node: anchor.node, row: Math.min(entry.lead + mapped, entry.size - 1), width, basis };
+	const basis = anchor.basis;
+	if (basis) {
+		const mapped = remapReadingRow(basis.rows, basis.row, rows);
+		if (mapped !== undefined) return { node: anchor.node, row: entry.lead + mapped, width, basis };
+	}
+	// If the old text no longer matches, keep the last displayed row and start from this paint.
+	return { node: anchor.node, row, width, basis: { row: Math.max(0, row - entry.lead), rows } };
 }
 
 /** The first index of ascending `values` holding at least `value`. */
