@@ -15,7 +15,7 @@ import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../r
 import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import { REMOTE, type RemoteObject, remoteClass } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
 /** Local listeners fed by one lazily opened remote subscription. */
@@ -97,10 +97,12 @@ export class RemoteAgentRegistry
 	implements AgentRegistryApi
 {
 	readonly awaits: AgentAwaitsApi;
+	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
 		super(remote);
+		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
 	}
@@ -108,7 +110,7 @@ export class RemoteAgentRegistry
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
 		return session.subscribeRunState(status => {
-			this[REMOTE].notify("setStatus", id, status, session);
+			this.#remote.notify("setStatus", id, status, session);
 		});
 	}
 
@@ -130,13 +132,20 @@ export class RemoteAgentLifecycle
 	})
 	implements AgentLifecycleApi
 {
+	readonly #remote: RemoteObject<AgentLifecycleProtocol>;
+
+	constructor(remote: RemoteObject<AgentLifecycleProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	setPersistedSubagentReviverFactory(_factory: PersistedSubagentReviverFactory, _idleTtlMs: () => number): void {
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
-		return registry instanceof RemoteAgentRegistry && this[REMOTE].callSync("manages", registry);
+		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
 	}
 
 	dispose(_deadlineAt?: number): Promise<void> {

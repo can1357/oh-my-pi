@@ -10,7 +10,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts"
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
-import { REMOTE, type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
+import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
 import { localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
 
 /** Remote-object kind of a session tree's cost gate. */
@@ -73,9 +73,15 @@ export type AgentStorageProtocol = {
  * default) checks every request without a blocking call; a capped one asks main each time.
  */
 export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "get" }) implements CostGateApi {
+	readonly #remote: RemoteObject<CostGateProtocol>;
 	/** Main's {@link CostGateApi.capped}, kept current by the cap watch; `undefined` before it. */
 	#capped: boolean | undefined;
 	readonly #capListeners = new Set<() => void>();
+
+	constructor(remote: RemoteObject<CostGateProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
 
 	get capped(): boolean {
 		return this.#capped ?? this.#watchCap();
@@ -84,7 +90,7 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 	#watchCap(): boolean {
 		// Weak: main holds the listener until the worker exits; a collected gate ends the watch.
 		const gate = new WeakRef(this);
-		this.#capped = this[REMOTE].callSync("watchCap", capped => {
+		this.#capped = this.#remote.callSync("watchCap", capped => {
 			const target = gate.deref();
 			if (!target) return false;
 			target.#capped = capped;
@@ -112,7 +118,7 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 	check(): CostCapRefusal | undefined {
 		// No cap, no refusal: `CostGate.check` reads only the spend once a cap is set.
 		if (!this.capped) return undefined;
-		return this[REMOTE].callSync("check");
+		return this.#remote.callSync("check");
 	}
 
 	admit(): void {
@@ -123,7 +129,7 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 	/** Ordered ahead of any later {@link check} on the same link, so the next request sees the cost. */
 	record(cost: number): void {
 		if (!(cost > 0)) return;
-		this[REMOTE].notify("record", cost);
+		this.#remote.notify("record", cost);
 	}
 
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream {
@@ -228,16 +234,22 @@ export class RemoteArtifactManager
 	extends remoteClass<ArtifactManagerProtocol>()({ allocatePath: "call", exists: "call", getPath: "call" })
 	implements ArtifactManagerApi
 {
+	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
 	#dir: string | undefined;
 	#sessionDir: string | null | undefined;
 
+	constructor(remote: RemoteObject<ArtifactManagerProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	get dir(): string {
-		this.#dir ??= this[REMOTE].callSync("dir");
+		this.#dir ??= this.#remote.callSync("dir");
 		return this.#dir;
 	}
 
 	get sessionDir(): string | null {
-		if (this.#sessionDir === undefined) this.#sessionDir = this[REMOTE].callSync("sessionDir");
+		if (this.#sessionDir === undefined) this.#sessionDir = this.#remote.callSync("sessionDir");
 		return this.#sessionDir;
 	}
 
@@ -259,6 +271,7 @@ export class RemoteAgentStorage
 	})
 	implements AgentStorageApi
 {
+	readonly #remote: RemoteObject<AgentStorageProtocol>;
 	/**
 	 * Model resolution reads the usage order once per candidate list, a dozen times in one
 	 * spawn; one blocking call answers a whole synchronous pass (dropped on the next macrotask
@@ -266,18 +279,23 @@ export class RemoteAgentStorage
 	 */
 	#modelUsageOrder: string[] | undefined;
 
+	constructor(remote: RemoteObject<AgentStorageProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	listAuthCredentials(provider?: string, includeDisabled = false): Promise<StoredAuthCredential[]> {
-		return this[REMOTE].call("listAuthCredentials", provider, includeDisabled);
+		return this.#remote.call("listAuthCredentials", provider, includeDisabled);
 	}
 
 	recordModelUsage(modelKey: string): void {
 		this.#modelUsageOrder = undefined;
-		this[REMOTE].notify("recordModelUsage", modelKey);
+		this.#remote.notify("recordModelUsage", modelKey);
 	}
 
 	getModelUsageOrder(): string[] {
 		if (!this.#modelUsageOrder) {
-			this.#modelUsageOrder = this[REMOTE].callSync("getModelUsageOrder");
+			this.#modelUsageOrder = this.#remote.callSync("getModelUsageOrder");
 			setImmediate(() => {
 				this.#modelUsageOrder = undefined;
 			});

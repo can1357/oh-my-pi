@@ -179,18 +179,11 @@ export type RemoteMembers<P extends RpcApi, Pre extends string, S> = {
 	>]["result"];
 };
 
-/** Key of the {@link RemoteObject} behind a {@link remoteClass} instance. */
-export const REMOTE: unique symbol = Symbol("rpc.remote");
-
-/** Instance of a {@link remoteClass}: its target's {@link RemoteObject}, for hand-written members. */
-export interface RemoteProxy<P extends RpcApi> {
-	readonly [REMOTE]: RemoteObject<P>;
-}
-
 /**
  * Base class of an importer-side proxy whose members forward unchanged to protocol `P`.
- * Members are installed once on the prototype; subclasses add the members that do more,
- * reaching the target through `this[REMOTE]`.
+ * Members are installed once on the prototype and reach the target through a private handle,
+ * so a holder of the proxy cannot bypass a subclass's guards. Subclasses that add members
+ * which do more keep their own `#remote` from the constructor argument.
  *
  * @example
  * ```ts ignore
@@ -201,33 +194,39 @@ export function remoteClass<P extends RpcApi>() {
 	return <const S extends RemoteSpec, const Pre extends string = "">(
 		spec: S & ValidSpec<P, Pre, S>,
 		prefix?: Pre,
-	): new (remote: RemoteObject<P>) => RemoteProxy<P> & RemoteMembers<P, Pre, S> => {
+	): new (remote: RemoteObject<P>) => RemoteMembers<P, Pre, S> => {
+		const entries: Array<[name: string, entry: RemoteSpec[string]]> = Object.entries(spec);
 		class Forwarder {
-			readonly [REMOTE]: RemoteObject<RpcApi>;
+			readonly #remote: RemoteObject<RpcApi>;
 
-			constructor(remote: RemoteObject<P>) {
-				this[REMOTE] = remote as RemoteObject<RpcApi>;
+			constructor(remote: RemoteObject<RpcApi>) {
+				this.#remote = remote;
+			}
+
+			static {
+				for (const [name, entry] of entries) {
+					const [mode, method] = typeof entry === "string" ? [entry, `${prefix ?? ""}${name}`] : entry;
+					const descriptor: PropertyDescriptor =
+						mode === "get"
+							? {
+									get(this: Forwarder) {
+										return this.#remote.callSync(method);
+									},
+								}
+							: {
+									value(this: Forwarder, ...args: unknown[]) {
+										return this.#remote[mode](method, ...args);
+									},
+									writable: true,
+								};
+					Object.defineProperty(this.prototype, name, { ...descriptor, configurable: true });
+				}
 			}
 		}
-		for (const [name, entry] of Object.entries(spec as RemoteSpec)) {
-			const [mode, method] = typeof entry === "string" ? [entry, `${prefix ?? ""}${name}`] : entry;
-			const descriptor: PropertyDescriptor =
-				mode === "get"
-					? {
-							get(this: Forwarder) {
-								return this[REMOTE].callSync(method);
-							},
-						}
-					: {
-							value(this: Forwarder, ...args: unknown[]) {
-								return this[REMOTE][mode](method, ...args);
-							},
-							writable: true,
-						};
-			Object.defineProperty(Forwarder.prototype, name, { ...descriptor, configurable: true });
-		}
-		// The members above exist only at runtime; each subclass's `implements` clause checks them.
-		return Forwarder as unknown as new (remote: RemoteObject<P>) => RemoteProxy<P> & RemoteMembers<P, Pre, S>;
+		// The members exist only at runtime: `ValidSpec` checks the spec against `P`, each subclass's
+		// `implements` clause checks the result against its API, and test/thread/remote-class.test.ts
+		// pins both.
+		return Forwarder as unknown as new (remote: RemoteObject<P>) => RemoteMembers<P, Pre, S>;
 	};
 }
 

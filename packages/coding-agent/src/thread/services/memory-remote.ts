@@ -7,7 +7,7 @@ import type { HindsightBankSet } from "../../hindsight/bank";
 import type { HindsightClientApi } from "../../hindsight/client";
 import type { HindsightSessionStateApi } from "../../hindsight/state";
 import type { MnemopiSessionStateApi } from "../../mnemopi/state";
-import { REMOTE, type RemoteObject, remoteClass } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import type {
 	HindsightClientProtocol,
 	HindsightSessionStateProtocol,
@@ -41,13 +41,20 @@ export class RemoteHindsightBankSet
 	extends remoteClass<HindsightSessionStateProtocol>()({ size: "get", has: "callSync", delete: "callSync" }, "banks.")
 	implements HindsightBankSet
 {
+	readonly #remote: RemoteObject<HindsightSessionStateProtocol>;
+
+	constructor(remote: RemoteObject<HindsightSessionStateProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
 	add(bankId: string): this {
-		this[REMOTE].callSync("banks.add", bankId);
+		this.#remote.callSync("banks.add", bankId);
 		return this;
 	}
 
 	[Symbol.iterator](): Iterator<string> {
-		return this[REMOTE].callSync("banks.list")[Symbol.iterator]();
+		return this.#remote.callSync("banks.list")[Symbol.iterator]();
 	}
 }
 
