@@ -72,7 +72,7 @@ import { displaceableBy } from "../utils/displaceable";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { recapBlock, todoReminderBlock, ttsrBlock, usageRowBlock } from "./event-blocks";
+import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -2947,19 +2947,12 @@ export class EventController {
 			return;
 		}
 		const rules = signal<readonly NotificationRule[]>(mergeRules([], event.rules));
-		const block = this.ctx.present(() =>
-			ttsrBlock(
-				rules,
-				() => this.ctx.toolOutputExpanded,
-				() => this.ctx.toolActivity !== "hidden",
-			),
-		);
+		const block = this.ctx.presentEvent(() => ({ type: "ttsr_triggered", rules: rules() }));
 		this.#lastTtsrNotification = { block, rules };
 	}
 
 	async #handleTodoReminder(event: Extract<AgentSessionEvent, { type: "todo_reminder" }>): Promise<void> {
-		const { todos, attempt, maxAttempts } = event;
-		this.ctx.present(() => todoReminderBlock(todos, attempt, maxAttempts, () => this.ctx.toolActivity !== "hidden"));
+		this.ctx.presentEvent(() => event);
 	}
 	async #handleTodoAutoClear(_event: Extract<AgentSessionEvent, { type: "todo_auto_clear" }>): Promise<void> {
 		await this.ctx.reloadTodos();

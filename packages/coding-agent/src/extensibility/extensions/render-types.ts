@@ -159,14 +159,17 @@ export type TranscriptBlock =
 	| {
 			readonly type: "event";
 			readonly id: string;
-			readonly event:
-				| { readonly type: "ttsr_triggered"; readonly rules: readonly NotificationRule[] }
-				| {
-						readonly type: "todo_reminder";
-						readonly todos: readonly TodoItem[];
-						readonly attempt: number;
-						readonly maxAttempts: number;
-				  };
+			readonly event: TranscriptEvent;
+	  };
+
+/** The session event an `event` {@link TranscriptBlock} draws, shaped like the extension event of the same `type`. */
+export type TranscriptEvent =
+	| { readonly type: "ttsr_triggered"; readonly rules: readonly NotificationRule[] }
+	| {
+			readonly type: "todo_reminder";
+			readonly todos: readonly TodoItem[];
+			readonly attempt: number;
+			readonly maxAttempts: number;
 	  };
 
 /**

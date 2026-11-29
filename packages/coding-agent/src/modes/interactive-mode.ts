@@ -56,6 +56,7 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	TranscriptEvent,
 } from "../extensibility/extensions";
 import type {
 	CompactOptions,
@@ -394,6 +395,7 @@ import {
 } from "../session/context-settings";
 import { followTerminal, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
+	type Accessor,
 	batch,
 	createRoot,
 	effect,
@@ -7389,6 +7391,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation {
 		return this.#presenter.presentExecRun(run, options);
+	}
+
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
+		return this.#presenter.presentEvent(event);
 	}
 
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined {

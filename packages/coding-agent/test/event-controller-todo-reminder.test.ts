@@ -10,7 +10,7 @@ beforeAll(async () => {
 
 function createContext() {
 	const ctx = createInteractiveModeContext();
-	return { ctx, present: vi.spyOn(ctx, "present") };
+	return { ctx, present: vi.spyOn(ctx, "presentEvent") };
 }
 
 function reminder(attempt: number, content = "pending task"): Extract<AgentSessionEvent, { type: "todo_reminder" }> {

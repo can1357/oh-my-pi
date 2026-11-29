@@ -22,6 +22,7 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	TranscriptEvent,
 } from "../extensibility/extensions";
 import type {
 	CompactOptions,
@@ -790,6 +791,11 @@ export interface InteractiveModeContext {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation;
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the extension
+	 * transcript presenters ask. `event` may change while on screen (a TTSR hit merging more rules).
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock;
 	/** What `block` shows (assistant reply, tool call, exec run, message), undefined for static blocks. */
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined;
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
