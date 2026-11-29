@@ -1139,6 +1139,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	setCollabGuest(guest: CollabGuestLink | undefined): void {
 		this.#collabGuest = guest;
+		this.#idleMaintenanceActivity.isCollabGuest = guest !== undefined;
+		this.viewSession.refreshIdleMaintenance();
 		if (!guest) this.#syncTranscriptPresenters();
 	}
 	#streamPublisher: StreamPublisher | undefined;
@@ -1275,6 +1277,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		isComposing: boolean;
 		/** A submitted plan awaits the user's answer: idle work must not summarize its exploration away. */
 		isReviewingPlan: boolean;
+		/** A collab guest's replica mirrors the host's entries and never runs its own idle work. */
+		isCollabGuest: boolean;
 		scheduledTurn: ((target: AgentViewSession) => boolean) | undefined;
 		presentRecap: ((recap: string) => void) | undefined;
 	} = {
@@ -1282,6 +1286,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		ready: false,
 		isComposing: false,
 		isReviewingPlan: false,
+		isCollabGuest: false,
 		scheduledTurn: undefined,
 		presentRecap: undefined,
 	};
@@ -1294,6 +1299,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			activity.ready = false;
 			activity.isComposing = false;
 			activity.isReviewingPlan = false;
+			activity.isCollabGuest = false;
 			activity.scheduledTurn = undefined;
 			activity.presentRecap = undefined;
 			previous?.refreshIdleMaintenance();
@@ -1303,9 +1309,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		activity.target = target;
 		activity.isComposing = untrack(this.composer.text).trim() !== "";
 		activity.isReviewingPlan = this.#planReviewPick !== undefined;
+		activity.isCollabGuest = this.#collabGuest !== undefined;
 		target.enableIdleMaintenance({
 			isBlocked: () =>
-				!activity.ready || activity.target !== target || activity.isComposing || activity.isReviewingPlan,
+				!activity.ready ||
+				activity.target !== target ||
+				activity.isComposing ||
+				activity.isReviewingPlan ||
+				activity.isCollabGuest,
 			scheduledTurn: () => activity.scheduledTurn?.(target) === true,
 			// Delivered only while unblocked, so `target` is the session on screen.
 			onRecap: recap => activity.presentRecap?.(recap),
