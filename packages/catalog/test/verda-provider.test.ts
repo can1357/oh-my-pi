@@ -59,7 +59,7 @@ describe("Verda provider support", () => {
 	});
 
 	test("DeepSeek V4.1 Flash 1017 resolves as Flash 4.1, turns off with `none`, and keeps images", () => {
-		const model = buildModel(spec("deepseek-4-1-flash-1017"));
+		const model = buildModel(spec("deepseek-4-1-flash-1017", { reasoning: true, input: ["text", "image"] }));
 		expect(model.identity).toMatchObject({ class: "deepseek", family: "flash", revision: "4.1.0" });
 		expect(model.reasoning).toBe(true);
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
