@@ -324,6 +324,39 @@ describe("anthropic message threads", () => {
 		expect(breakpoints(create.messages)).toBeGreaterThan(0);
 	});
 
+	it("keeps a long turn cache-reachable when it replays a refused continue", async () => {
+		const calls = Array.from({ length: 12 }, (_, n) => ({ type: "tool_use", id: `toolu_${n}`, name: "lookup" }));
+		const { fetch, sent } = endpoint([
+			textResponse("msg_1", "one"),
+			sseResponse("msg_2", calls, "tool_use"),
+			errorResponse(404, "thread not found", "thread_not_found"),
+		]);
+		const chat = session(fetch);
+
+		await chat.turn("first");
+		await chat.turn("fan out");
+		for (const call of calls) {
+			chat.messages.push({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: `result ${call.id}` }],
+				isError: false,
+				timestamp: 9,
+			});
+		}
+		await chat.turn("third");
+
+		expect(sent.map(request => request.body.thread?.type)).toEqual(["create", "continue", "continue", "create"]);
+		const replay = sent[3].body;
+		const blocks = replay.messages.flatMap((message): ContentBlockParam[] =>
+			typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+		);
+		const marked = blocks.flatMap((block, index) => ("cache_control" in block && block.cache_control ? [index] : []));
+		expect(marked).toContain(blocks.findIndex(block => block.type === "tool_result"));
+		expect(marked).toContain(blocks.length - 1);
+	});
+
 	it("replays the full conversation in the same turn when the server refuses a continue", async () => {
 		const { fetch, sent } = endpoint([
 			textResponse("msg_a", "one"),
