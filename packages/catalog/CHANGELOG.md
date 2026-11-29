@@ -4,8 +4,7 @@
 
 ### Fixed
 
-- Fixed Codex models such as GPT-6.2 Sol disappearing for up to two hours, failing with `Unknown model`, after a slow or failed model-list request on the official ChatGPT backend ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113))
-- Fixed Cursor's long-context and other variant models (e.g. `cursor/claude-opus-5-5-1m`) disappearing until the next refresh, with "unknown model" fallback-chain warnings at startup, when one discovery pass got Cursor's basic model list but not its variant list; the previous catalog is now kept and refetched sooner ([#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai))
+- Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
 ## [19.3.0] - 2026-11-28
 

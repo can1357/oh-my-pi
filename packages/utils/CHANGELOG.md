@@ -4,11 +4,11 @@
 
 ### Added
 
-- Added `initializeSqliteSchema(db, apply)`, which runs an idempotent schema initializer and takes the write lock only when the schema needs a change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
+- Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
-- Fixed `readSalvageableRows()` skipping every readable row trapped between two separate damaged regions, so damaged-store recovery of input history, session titles, and recaps keeps the rows that were still readable ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023))
+- Fixed `readSalvageableRows()` so recovery from a damaged store preserves readable input history, session titles, and recaps even when those records lie between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.3.0] - 2026-11-28
 
