@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the session's messages growing in memory at every provider request while an extension handles `context` ([#20921](https://github.com/can1357/oh-my-pi/pull/20921) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
