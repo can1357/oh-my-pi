@@ -1,11 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { launchHeadlessBrowser, type LaunchHeadlessResult } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { buildStealthInjectionScriptForTest, STEALTH_SCRIPTS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import type { Server } from "bun";
 import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "../chromium-probe";
-
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+import { browserFixture } from "../../helpers/Ucodingagen15";
 
 // The worker prelude copies these from the page, so a nested worker must agree with both.
 const PAGE = (nested: string) => `<!doctype html><title>worker nesting</title>
@@ -37,48 +33,36 @@ onmessage = event => {
 };
 `;
 
-let server: Server<undefined> | undefined;
-let launched: LaunchHeadlessResult | undefined;
-let page: Page | undefined;
-
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch(request) {
-			const { pathname } = new URL(request.url);
-			const base = `http://127.0.0.1:${server?.port}`;
-			const js = { headers: { "content-type": "text/javascript" } };
-			if (pathname === "/middle.js") {
-				return new Response(`self.NESTED_URL = ${JSON.stringify(`${base}/nested.js`)};\n${MIDDLE_WORKER}`, js);
-			}
-			if (pathname === "/nested.js") return new Response(NESTED_WORKER, js);
-			return new Response(PAGE(`${base}/middle.js`), { headers: { "content-type": "text/html" } });
-		},
-	});
-	launched = await launchHeadlessBrowser({ headless: true });
-	page = await launched.browser.newPage();
-	await page.evaluateOnNewDocument(
-		buildStealthInjectionScriptForTest([STEALTH_SCRIPTS.hardware, STEALTH_SCRIPTS.locale, STEALTH_SCRIPTS.worker]),
-	);
-	await page.goto(server.url.href);
-}, 60_000);
-
-afterAll(async () => {
-	if (launched) await launched.browser.close();
-	server?.stop(true);
+const fixture = browserFixture({
+	route(request) {
+		const { pathname } = new URL(request.url);
+		const base = new URL(request.url).origin;
+		const js = { headers: { "content-type": "text/javascript" } };
+		if (pathname === "/middle.js") {
+			return new Response(`self.NESTED_URL = ${JSON.stringify(`${base}/nested.js`)};\n${MIDDLE_WORKER}`, js);
+		}
+		if (pathname === "/nested.js") return new Response(NESTED_WORKER, js);
+		return new Response(PAGE(`${base}/middle.js`), { headers: { "content-type": "text/html" } });
+	},
 });
 
+let page: Page;
+beforeAll(async () => {
+	if (fixture.available) {
+		page = await fixture.open([
+			buildStealthInjectionScriptForTest([STEALTH_SCRIPTS.hardware, STEALTH_SCRIPTS.locale, STEALTH_SCRIPTS.worker]),
+		]);
+	}
+}, 60_000);
+
 async function inMainWorld(body: string): Promise<unknown> {
-	if (!page) throw new Error("page not ready");
 	return await page.evaluate(`//!world=main
 (async () => {
 ${body}
 })()`);
 }
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("worker realms", () => {
+describe.skipIf(!fixture.available)("worker realms", () => {
 	it("gives a nested worker the page's values so it never reports the host's", async () => {
 		const result = await inMainWorld(`
 			const { promise, resolve, reject } = Promise.withResolvers();
