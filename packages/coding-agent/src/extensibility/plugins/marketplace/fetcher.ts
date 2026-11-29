@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 
 import {
 	isBarePluginSourceName,
@@ -253,11 +253,6 @@ async function readMarketplaceCatalog(
 	);
 }
 
-/** Expand a leading `~` via the shared `expandTilde` helper; other paths unchanged. */
-function expandHome(p: string): string {
-	return expandTilde(p);
-}
-
 /**
  * Fetch a marketplace catalog from a source.
  *
@@ -271,7 +266,7 @@ export async function fetchMarketplace(source: string, cacheDir: string): Promis
 	const type = classifySource(source);
 
 	if (type === "local") {
-		const resolved = path.resolve(expandHome(source));
+		const resolved = path.resolve(expandTildeSlash(source));
 		const { catalogPath, content } = await readMarketplaceCatalog(resolved);
 		const catalog = parseMarketplaceCatalog(content, catalogPath);
 		return { catalog };

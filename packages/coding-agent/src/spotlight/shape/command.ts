@@ -5,7 +5,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { spillUrlIds } from "@oh-my-pi/pi-utils";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 
 /** Source extensions: code windows outline, and reads of these are "source reads". */
 export const SOURCE_PATH =
@@ -197,8 +197,8 @@ export function readTargets(command: string): ReadTarget[] {
  */
 export async function resolveTarget(target: ReadTarget, cwd: string): Promise<string[]> {
 	let dir = cwd;
-	for (const cd of target.cds) dir = path.resolve(dir, expandTilde(cd));
-	const arg = expandTilde(target.arg);
+	for (const cd of target.cds) dir = path.resolve(dir, expandTildeSlash(cd, undefined, { bare: true }));
+	const arg = expandTildeSlash(target.arg, undefined, { bare: true });
 	let names: string[];
 	if (/[*?[]/.test(arg)) {
 		const parts = arg.split("/");

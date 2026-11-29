@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 import type { MoveDirectorySource, MoveDirectoryEntry } from "./view-model/overlays/move-overlay";
 
 /** TTL for the directory listing cache (ms). */
@@ -43,7 +43,7 @@ function entryIsDirectory(dir: string, entry: fs.Dirent): boolean {
 
 /** Resolve a user-typed path (`~`, absolute, or relative to `cwd`) to an absolute path. */
 export function resolveMovePath(input: string, cwd: string): string {
-	const trimmed = expandTilde(input.trim());
+	const trimmed = expandTildeSlash(input.trim(), undefined, { bare: true });
 	if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
 	return path.resolve(cwd, trimmed);
 }

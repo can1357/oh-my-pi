@@ -12,7 +12,7 @@
  */
 import * as path from "node:path";
 import { isRecord, logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 import { JSONC } from "bun";
 import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
@@ -89,7 +89,7 @@ async function substituteConfigVars(text: string, configPath: string): Promise<s
 			continue;
 		}
 
-		const filePath = expandTilde(token.slice("{file:".length, -1));
+		const filePath = expandTildeSlash(token.slice("{file:".length, -1));
 		const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(configDir, filePath);
 
 		const fileContent = await readFile(resolved);

@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 import { subsequenceMatch } from "../../tokens";
 import {
 	MATCH_TIER,
@@ -36,9 +36,10 @@ export interface FilesMentionHost {
 }
 
 function expandHomePath(filePath: string): string {
-	// Shared expansion strips a trailing slash via path.join; restore it so
-	// callers can still tell a directory prefix from a file prefix.
-	const expanded = expandTilde(filePath);
+	// Shared scoped expansion normalizes via path.join, which strips a
+	// trailing slash; restore it so callers can still tell a directory
+	// prefix from a file prefix.
+	const expanded = expandTildeSlash(filePath, undefined, { bare: true });
 	return filePath.endsWith("/") && !expanded.endsWith("/") ? `${expanded}/` : expanded;
 }
 

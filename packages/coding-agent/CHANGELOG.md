@@ -4,9 +4,7 @@
 
 ### Fixed
 
-- Unified all `~` path expansion on the shared `expandTilde` helper; no behavior change except `~name` now consistently resolves under home.
-
-### Fixed
+- Path inputs where `~name` must stay literal (shell read targets, `{file:}` imports, worktree destinations, Python interpreters, completion prefixes, broker imports, marketplace sources) now share the strict `expandTildeSlash` helper: `~/` only, plus opt-in lone `~`. Semantics unchanged ([#21001](https://github.com/can1357/oh-my-pi/pull/21001) by [@HaleTom](https://github.com/HaleTom)).
 
 - An absolute or `~`-prefixed `PI_CONFIG_DIR` now resolves to the same config root everywhere (including project plugin discovery, which still finds installs left by older mangled-path builds) ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
 

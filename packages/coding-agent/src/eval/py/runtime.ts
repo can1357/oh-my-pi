@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
 	"PATH",
@@ -206,7 +206,7 @@ export function resolveExplicitPythonRuntime(
 	cwd: string,
 	baseEnv: Record<string, string | undefined>,
 ): PythonRuntime {
-	const expanded = expandTilde(interpreter);
+	const expanded = expandTildeSlash(interpreter, undefined, { bare: true });
 	// Join (rather than resolve) onto an absolute cwd so the result stays anchored to
 	// exactly the cwd given — `path.resolve` would graft the process drive onto a
 	// rooted-but-driveless Windows cwd such as `\work`.
