@@ -273,7 +273,8 @@ fn is_null_device(file: &OpenFile) -> bool {
 		return false;
 	};
 	// SAFETY: the handle is owned by `file`, which outlives the call.
-	unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_CHAR } && !file.is_terminal()
+	let char_device = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_CHAR;
+	char_device && !file.is_terminal()
 }
 
 #[cfg(not(any(unix, windows)))]

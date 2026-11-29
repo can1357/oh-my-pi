@@ -1,12 +1,12 @@
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { ToolError } from "./tool-errors";
 import type { Settings } from "../config/settings";
 import { CwdLookupMemo } from "../utils/forge-cli";
 import { gitlab } from "../utils/gitlab";
 import { type PrDiffPayload, parsePrUnifiedDiff } from "./gh-pr-diff";
 import type { ViewLookupResult } from "./gh-view";
+import type { GlMrApi } from "./gl-types";
 import { GITLAB_TOKEN_ENV_VARS, getGlabConfigPath, getOrFetchView, resolveGitlabCacheAuthKey } from "./github-cache";
-import { ToolAbortError } from "./tool-errors";
+import { ToolAbortError, ToolError } from "./tool-errors";
 
 /**
  * GitLab project refs are `<host>/<namespace…>/<project>` (host lowercased).
@@ -140,6 +140,27 @@ export async function fetchMrDiffFresh(
 	return { rendered: text, sourceUrl: undefined, payload: { unified: "", files: payload.files } };
 }
 
+async function fetchMrDiffRevision(
+	cwd: string,
+	project: string,
+	iid: number,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const [host, ...projectPath] = project.split("/");
+	if (!host || projectPath.length < 2) throw new ToolError(`Invalid GitLab project reference '${project}'.`);
+	const mr = await gitlab.json<Pick<GlMrApi, "sha" | "diff_refs">>(
+		cwd,
+		["api", "--hostname", host, `projects/${encodeURIComponent(projectPath.join("/"))}/merge_requests/${iid}`],
+		signal,
+	);
+	const refs = mr.diff_refs;
+	if (!refs?.base_sha || !refs.head_sha) return undefined;
+	if (mr.sha && mr.sha !== refs.head_sha) {
+		throw new ToolError("GitLab MR diff is still being prepared; try again.");
+	}
+	return JSON.stringify([refs.base_sha, refs.head_sha, refs.start_sha ?? null]);
+}
+
 export interface MrDiffLookupOptions {
 	cwd: string;
 	/** `<host>/<namespace…>/<project>`. */
@@ -167,6 +188,7 @@ export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
+		fetchRevision: () => fetchMrDiffRevision(options.cwd, options.project, options.iid, options.signal),
 		fetchFresh: () => fetchMrDiffFresh(options.cwd, options.project, options.iid, options.signal),
 	});
 	return {
