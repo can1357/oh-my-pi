@@ -1,6 +1,6 @@
 import type { Message, ToolCall } from "../types";
 import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
-import { emitTextHolding, mintToolCallId } from "./coercion";
+import { mintToolCallId, scanToOpener } from "./coercion";
 import { FencedThinkingScanner } from "./fenced-thinking";
 import dialectPrompt from "./gemini.md" with { type: "text" };
 import {
@@ -93,28 +93,20 @@ export class GeminiInbandScanner implements InbandScanner {
 	}
 
 	#consumeOutside(final: boolean, events: InbandScanEvent[]): void {
-		const code = this.#buffer.indexOf(CODE_OPEN);
-		const think = this.#parseThinking ? this.#buffer.indexOf(THINK_OPEN) : -1;
-		let start = code;
-		let isThink = false;
-		if (think !== -1 && (start === -1 || think < start)) {
-			start = think;
-			isThink = true;
-		}
-		if (start === -1) {
-			const tags = this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS;
-			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
-			return;
-		}
-		if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
-		if (isThink) {
-			this.#buffer = this.#buffer.slice(start + THINK_OPEN.length);
+		const { rest, opener } = scanToOpener(
+			this.#buffer,
+			this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS,
+			final,
+			events,
+		);
+		this.#buffer = rest;
+		if (opener === undefined) return;
+		if (opener === THINK_OPEN) {
 			this.#fenced = new FencedThinkingScanner();
 			this.#thinking.start(events);
 			this.#state = "thinking";
 			return;
 		}
-		this.#buffer = this.#buffer.slice(start + CODE_OPEN.length);
 		this.#state = "tool";
 	}
 

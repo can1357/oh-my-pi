@@ -141,6 +141,32 @@ export function emitTextHolding(
 	return buffer.slice(keep);
 }
 
+/**
+ * Outside-of-markup step shared by the scanners: emits the text before the earliest of `openers`
+ * and returns that opener with the buffer advanced past it. With no opener present, emits the text
+ * except a trailing partial of any `hold` tag (default `openers`) and returns no opener.
+ */
+export function scanToOpener(
+	buffer: string,
+	openers: readonly string[],
+	final: boolean,
+	events: InbandScanEvent[],
+	hold: readonly string[] = openers,
+): { rest: string; opener: string | undefined } {
+	let index = -1;
+	let opener: string | undefined;
+	for (const tag of openers) {
+		const at = buffer.indexOf(tag);
+		if (at !== -1 && (index === -1 || at < index)) {
+			index = at;
+			opener = tag;
+		}
+	}
+	if (opener === undefined) return { rest: emitTextHolding(buffer, hold, final, events), opener };
+	if (index > 0) events.push({ type: "text", text: buffer.slice(0, index) });
+	return { rest: buffer.slice(index + opener.length), opener };
+}
+
 export function normalizeKimiFunctionName(rawId: string): string {
 	const beforeIndex = rawId.split(":", 1)[0] ?? rawId;
 	const parts = beforeIndex.split(".");

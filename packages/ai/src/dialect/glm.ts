@@ -3,10 +3,10 @@ import {
 	buildArgShapes,
 	buildStringArgsResolver,
 	decodeValue,
-	emitTextHolding,
 	mintToolCallId,
 	partialSuffixOverlap,
 	partialSuffixOverlapAny,
+	scanToOpener,
 	type ToolArgShape,
 } from "./coercion";
 import dialectPrompt from "./glm.md" with { type: "text" };
@@ -70,11 +70,6 @@ interface OpenCall {
 	key: string | null;
 	valueRaw: string;
 	rawBlock: string;
-}
-
-interface TagMatch {
-	index: number;
-	tag: string;
 }
 
 export class GLMInbandScanner implements InbandScanner {
@@ -144,26 +139,25 @@ export class GLMInbandScanner implements InbandScanner {
 	}
 
 	#consumeOutside(final: boolean, events: InbandScanEvent[]): boolean {
-		const tags = this.#parseThinking ? OUTSIDE_TAGS : OUTSIDE_TAGS_NO_THINK;
-		const match = findFirstTag(this.#buffer, tags);
-		if (!match) {
-			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
-			return false;
-		}
+		const { rest, opener } = scanToOpener(
+			this.#buffer,
+			this.#parseThinking ? OUTSIDE_TAGS : OUTSIDE_TAGS_NO_THINK,
+			final,
+			events,
+		);
+		this.#buffer = rest;
+		if (opener === undefined) return false;
 
-		if (match.index > 0) events.push({ type: "text", text: this.#buffer.slice(0, match.index) });
-		this.#buffer = this.#buffer.slice(match.index + match.tag.length);
-
-		if (match.tag === TOOL_OPEN) {
+		if (opener === TOOL_OPEN) {
 			this.#state = "name";
 			return true;
 		}
-		if (match.tag === THINK_OPEN && this.#parseThinking) {
+		if (opener === THINK_OPEN && this.#parseThinking) {
 			this.#thinking.start(events);
 			this.#state = "thinking";
 			return true;
 		}
-		if (match.tag === RESPONSE_OPEN) {
+		if (opener === RESPONSE_OPEN) {
 			this.#buffer = "";
 			return false;
 		}
@@ -357,16 +351,6 @@ export class GLMInbandScanner implements InbandScanner {
 		if (i > 0) this.#buffer = this.#buffer.slice(i);
 		return skipped;
 	}
-}
-
-function findFirstTag(text: string, tags: readonly string[]): TagMatch | null {
-	let best: TagMatch | null = null;
-	for (const tag of tags) {
-		const index = text.indexOf(tag);
-		if (index === -1) continue;
-		if (!best || index < best.index) best = { index, tag };
-	}
-	return best;
 }
 
 function minFound(...values: readonly number[]): number {

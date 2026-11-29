@@ -1,7 +1,7 @@
 import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { asRecord, emitTextHolding, mintToolCallId, parseCompleteToolName } from "./coercion";
+import { asRecord, mintToolCallId, parseCompleteToolName, scanToOpener } from "./coercion";
 import dialectPrompt from "./hermes.md" with { type: "text" };
 import { renderChatMlTranscript, renderDelimitedThinking, renderToolResponseResults, stringifyJson } from "./rendering";
 import { TerminatorWait } from "./terminator-wait";
@@ -19,6 +19,8 @@ const TOOL_CLOSE = "</tool_call>";
 const THINK_OPEN = "<think>";
 const THINK_CLOSE = "</think>";
 const HOLD_TAGS = [TOOL_OPEN, TOOL_CLOSE, THINK_OPEN, THINK_CLOSE] as const;
+const OPEN_TAGS = [TOOL_OPEN] as const;
+const OPEN_TAGS_THINK = [TOOL_OPEN, THINK_OPEN] as const;
 
 export class HermesInbandScanner implements InbandScanner {
 	#buffer = "";
@@ -58,20 +60,19 @@ export class HermesInbandScanner implements InbandScanner {
 			}
 
 			if (!this.#inside) {
-				const open = this.#buffer.indexOf(TOOL_OPEN);
-				const think = this.#parseThinking ? this.#buffer.indexOf(THINK_OPEN) : -1;
-				const start = open === -1 ? think : think === -1 ? open : Math.min(open, think);
-				if (start === -1) {
-					this.#buffer = emitTextHolding(this.#buffer, HOLD_TAGS, final, events);
-					break;
-				}
-				if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
-				if (start === think) {
-					this.#buffer = this.#buffer.slice(start + THINK_OPEN.length);
+				const { rest, opener } = scanToOpener(
+					this.#buffer,
+					this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS,
+					final,
+					events,
+					HOLD_TAGS,
+				);
+				this.#buffer = rest;
+				if (opener === undefined) break;
+				if (opener === THINK_OPEN) {
 					this.#thinking.start(events);
 					continue;
 				}
-				this.#buffer = this.#buffer.slice(start + TOOL_OPEN.length);
 				this.#inside = true;
 				this.#id = mintToolCallId();
 				this.#name = "";
