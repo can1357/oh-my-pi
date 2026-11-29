@@ -611,6 +611,66 @@ describe("getOrFetchView (TTL semantics)", () => {
 		expect(getCached(TEST_REPO, "pr-diff", 55, false)?.rendered).toBe("unchecked-diff");
 	});
 
+	it("fetches live without caching when the revision probe fails", async () => {
+		const fetchFresh = vi.fn(async () => ({
+			rendered: "live-diff",
+			sourceUrl: undefined,
+			payload: { files: [] },
+		}));
+		putCached({
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 56,
+			includeComments: false,
+			payload: { files: [] },
+			rendered: "unchecked-diff",
+			revision: "base-a/head-a",
+		});
+		const options = {
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 56,
+			includeComments: false,
+			fetchFresh,
+		};
+
+		const before = await getOrFetchView({
+			...options,
+			fetchRevision: async () => {
+				throw new Error("HTTP 502");
+			},
+		});
+		const after = await getOrFetchView({
+			...options,
+			fetchRevision: vi
+				.fn<() => Promise<string | undefined>>()
+				.mockResolvedValueOnce("base-b/head-b")
+				.mockRejectedValueOnce(new Error("HTTP 502")),
+		});
+
+		expect(before.rendered).toBe("live-diff");
+		expect(after.rendered).toBe("live-diff");
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+		expect(getCached(TEST_REPO, "pr-diff", 56, false)?.rendered).toBe("unchecked-diff");
+	});
+
+	it("propagates an aborted revision probe", async () => {
+		const fetchFresh = vi.fn(async () => ({ rendered: "live-diff", sourceUrl: undefined, payload: { files: [] } }));
+		await expect(
+			getOrFetchView({
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 57,
+				includeComments: false,
+				fetchRevision: async () => {
+					throw new ToolAbortError();
+				},
+				fetchFresh,
+			}),
+		).rejects.toBeInstanceOf(ToolAbortError);
+		expect(fetchFresh).not.toHaveBeenCalled();
+	});
+
 	it("does not retain generations for live diff writes or reads", async () => {
 		const settings = Settings.isolated({
 			"github.cache.softTtlSec": 60,
