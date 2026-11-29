@@ -35,6 +35,7 @@
 - A session kept in a `SqlSessionStorage` or `RedisSessionStorage` now journals its idle recaps in history.db as a file-backed session does. Before, none was journaled, so the `archive` prelude's `recaps()` listed none for it and a resumed session did not show its last recap again. Only an in-memory session journals none ([#20743](https://github.com/can1357/oh-my-pi/pull/20743) by [@sjawhar](https://github.com/sjawhar)).
 - A skill minted by an automatic auto-learn capture now shows in the session as a notice, the same as a foreground `manage_skill` call, instead of writing to disk invisibly
 - A resumed or refocused chat shows the real output of tool calls that ran before a Cursor turn was cut short, instead of the turn's error ([#20356](https://github.com/can1357/oh-my-pi/pull/20356) by [@morali](https://github.com/morali))
+- A `bash` call that sources a large shell library no longer keeps megabytes of execution trace per call in memory and in the session file: the trace keeps about the first 250 lines (at most 64 KiB) of scripts read at runtime (`.`/`source`, `eval`, a nested shell's file), and the rest of such a script is not drawn in the visualization ([#20882](https://github.com/can1357/oh-my-pi/issues/20882))
 
 ## [19.3.0] - 2026-11-28
 
