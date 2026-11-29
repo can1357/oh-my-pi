@@ -72,6 +72,8 @@ import {
 	loadedKnownDevices,
 	loadedNetworkConditions,
 	privateTargetId,
+	targetIdForPage,
+	targetIdForTarget,
 	puppeteerTimeoutError,
 	readPageViewport,
 } from "./launch";
@@ -1555,23 +1557,6 @@ function replyError(payload: RunErrorPayload): Error {
 	if (payload.name) err.name = payload.name;
 	if (payload.stack) err.stack = payload.stack;
 	return err;
-}
-
-async function targetIdForTarget(target: Target): Promise<string> {
-	const fastTargetId = privateTargetId(target);
-	if (fastTargetId) return fastTargetId;
-	const session = await target.createCDPSession();
-	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
-		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
-		throw new ToolError("Target id unavailable from CDP target info");
-	} finally {
-		await session.detach().catch(() => undefined);
-	}
-}
-
-async function targetIdForPage(page: Page): Promise<string> {
-	return await targetIdForTarget(page.target());
 }
 
 async function createTrackedPage(

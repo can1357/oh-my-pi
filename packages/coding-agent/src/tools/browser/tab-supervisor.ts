@@ -11,7 +11,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
-import type { CDPSession, Page, Target, Viewport } from "puppeteer-core";
+import type { CDPSession, Target, Viewport } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
@@ -25,7 +25,7 @@ import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
-import { browserConnection, DEFAULT_VIEWPORT, privateTargetId } from "./launch";
+import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
 import type { FrontTabSource } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -1047,6 +1047,32 @@ async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions
  * with `opts.target` adopt the user's browser block it names (released again,
  * never closed, on failure and on close).
  */
+/** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
+function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
+	name: string,
+	browser: TBrowser,
+	ternTab: Tern.TernTab,
+	info: ReadyInfo,
+	opts: AcquireTabOptions,
+): TabSessionBase<TBrowser> & { ternTab: Tern.TernTab } {
+	return {
+		name,
+		browser,
+		targetId: String(ternTab.block),
+		ternTab,
+		state: "alive",
+		info,
+		pending: new Map(),
+		dialogPolicy: opts.dialogs,
+		allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
+		kindTag: browser.kind.kind,
+		ownerSessionId: opts.ownerSessionId,
+		persist: opts.persist ?? false,
+		lastActivityAt: Date.now(),
+		frozen: false,
+	};
+}
+
 async function acquireTernTab(
 	name: string,
 	browser: TernBrowserHandle,
@@ -1086,23 +1112,7 @@ async function acquireTernTab(
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		holdBrowser(browser);
-		const tab: TernTabSession = {
-			name,
-			browser,
-			targetId: String(ternTab.block),
-			backend: "tern",
-			ternTab,
-			state: "alive",
-			info,
-			pending: new Map(),
-			dialogPolicy: opts.dialogs,
-			allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
-			kindTag: browser.kind.kind,
-			ownerSessionId: opts.ownerSessionId,
-			persist: opts.persist ?? false,
-			lastActivityAt: Date.now(),
-			frozen: false,
-		};
+		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
 		return { tab, created: true };
 	} catch (error) {
@@ -1181,23 +1191,7 @@ async function acquireWebKitTab(
 			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
 		}
 		holdBrowser(browser);
-		const tab: WebKitTabSession = {
-			name,
-			browser,
-			targetId: String(ternTab.block),
-			backend: "webkit",
-			ternTab,
-			state: "alive",
-			info,
-			pending: new Map(),
-			dialogPolicy: opts.dialogs,
-			allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
-			kindTag: browser.kind.kind,
-			ownerSessionId: opts.ownerSessionId,
-			persist: opts.persist ?? false,
-			lastActivityAt: Date.now(),
-			frozen: false,
-		};
+		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
 		tabs.set(name, tab);
 		return { tab, created: true };
 	} catch (error) {
@@ -1873,6 +1867,29 @@ export function ensureSpawnedKilledForTest(browser: BrowserHandle): Promise<void
 	return ensureSpawnedKilled(browser);
 }
 
+/** Release a closed tab's browser hold and forget the tab; rethrows the first of `closeError` and a release failure. */
+async function releaseClosedTab(
+	tab: TabSession,
+	name: string,
+	opts: ReleaseTabOptions,
+	timeoutMs: number,
+	closeError: unknown,
+): Promise<"released"> {
+	try {
+		await releaseBrowser(tab.browser, {
+			kill: opts.kill ?? false,
+			timeoutMs,
+			resource: `tab ${JSON.stringify(name)}`,
+		});
+	} catch (error) {
+		closeError ??= error;
+	} finally {
+		tabs.delete(name);
+	}
+	if (closeError) throw closeError;
+	return "released";
+}
+
 async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOptions): Promise<"released" | "kept"> {
 	const wasAlive = tab.state === "alive";
 	tab.state = "dead";
@@ -1914,19 +1931,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				closeError = err;
 			}
 		}
-		try {
-			await releaseBrowser(tab.browser, {
-				kill: opts.kill ?? false,
-				timeoutMs,
-				resource: `tab ${JSON.stringify(name)}`,
-			});
-		} catch (error) {
-			closeError ??= error;
-		} finally {
-			tabs.delete(name);
-		}
-		if (closeError) throw closeError;
-		return "released";
+		return await releaseClosedTab(tab, name, opts, timeoutMs, closeError);
 	}
 	if (tab.backend === "cmux") {
 		tab.cmuxTab.discardRuntime();
@@ -1949,19 +1954,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				}
 			}
 		}
-		try {
-			await releaseBrowser(tab.browser, {
-				kill: opts.kill ?? false,
-				timeoutMs,
-				resource: `tab ${JSON.stringify(name)}`,
-			});
-		} catch (error) {
-			closeError ??= error;
-		} finally {
-			tabs.delete(name);
-		}
-		if (closeError) throw closeError;
-		return "released";
+		return await releaseClosedTab(tab, name, opts, timeoutMs, closeError);
 	}
 	let cleanupError: unknown;
 	let targetCloseFailed = false;
@@ -3050,23 +3043,6 @@ function screenshotLimits(model: Model): ScreenshotLimits {
 function expandBrowserScreenshotDir(session: ToolSession): string | undefined {
 	const value = cfgBrowserScreenshotDir.get(session.settings);
 	return value ? expandPath(value) : undefined;
-}
-
-async function targetIdForPage(page: Page): Promise<string> {
-	return await targetIdForTarget(page.target());
-}
-
-async function targetIdForTarget(target: Target): Promise<string> {
-	const raw = target as unknown as { _targetId?: unknown };
-	if (typeof raw._targetId === "string") return raw._targetId;
-	const session = await target.createCDPSession();
-	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
-		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
-		throw new ToolError("Target id unavailable from CDP target info");
-	} finally {
-		await session.detach().catch(() => undefined);
-	}
 }
 
 /** Say where `tab.run` code runs, after it failed reaching for a page global. */
