@@ -12,8 +12,8 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as os from "node:os";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -22,6 +22,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
@@ -162,17 +163,34 @@ beforeAll(() => {
 	model = bundled;
 });
 
+/** Run every step in order, each even when one before it throws; then throw the failures together. */
+async function runEach(steps: readonly (() => unknown)[]): Promise<void> {
+	const failures: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			failures.push(error);
+		}
+	}
+	if (failures.length > 0) throw new AggregateError(failures, "collab test cleanup failed");
+}
+
 afterAll(async () => {
-	uninstallInMemoryRelay();
-	authStorage.close();
-	homedirSpy?.mockRestore();
-	refreshDirsFromEnv();
-	await homeDir?.remove().catch(() => {});
+	await runEach([
+		() => uninstallInMemoryRelay(),
+		() => authStorage?.close(),
+		() => homedirSpy?.mockRestore(),
+		() => refreshDirsFromEnv(),
+		// A temporary directory that fails to go stays, as each guest harness leaves its own.
+		() => homeDir?.remove().catch(() => {}),
+	]);
 });
 
+/** Stops a host and disposes a guest harness after each test, newest first. */
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	await runEach(cleanups.splice(0).reverse());
 });
 
 describe("collab host compaction → guest sync (#9781)", () => {
@@ -253,5 +271,203 @@ describe("collab guest replica identity", () => {
 		await settleFrames(() => harness.session.messages[0]?.role === "compactionSummary");
 		expect(harness.session.sessionManager.getSessionId()).toBe(replicaId);
 		expect(leaseFree()).toBe(false);
+	});
+});
+
+/** A result of the `read` call {@link appendToolTurn} makes. */
+function readResult(text: string): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "read",
+		content: [{ type: "text", text }],
+		isError: false,
+		timestamp: 3,
+	};
+}
+
+/**
+ * One tool turn as `AgentSession` writes it: the user's request, the call, the
+ * `tool_execution_start` record (which the host never sends), the result, the
+ * reply. Returns the tool result's id.
+ */
+function appendToolTurn(manager: SessionManager): string {
+	manager.appendMessage({ role: "user", content: "read a.txt", timestamp: 1 });
+	const call: AssistantMessage = {
+		...createAssistantMessage(""),
+		content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.txt" } }],
+		stopReason: "toolUse",
+	};
+	manager.appendMessage(call);
+	manager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+		toolCallId: "call-1",
+		toolName: "read",
+		startedAt: new Date(0).toISOString(),
+	});
+	const toolId = manager.appendMessage(readResult("heavy tool output"));
+	manager.appendMessage(createAssistantMessage("done"));
+	return toolId;
+}
+
+/** What a model context holds of each message: its role and its content. */
+const contextView = (messages: readonly AgentMessage[]) =>
+	messages.map(message => ({ role: message.role, ...("content" in message && { content: message.content }) }));
+
+/** Wait for the guest to hold `lastId`, then check its model context is the host's. */
+async function expectHostContext(harness: GuestHarness, hostManager: SessionManager, lastId: string): Promise<void> {
+	await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
+	const hostContext = contextView(hostManager.buildSessionContext().messages);
+	expect(hostContext.map(message => message.role)).toEqual([
+		"user",
+		"user",
+		"assistant",
+		"toolResult",
+		"assistant",
+		"user",
+	]);
+	expect(contextView(harness.session.messages)).toEqual(hostContext);
+	expect(contextView(harness.session.buildDisplaySessionContext().messages)).toEqual(hostContext);
+}
+
+describe("collab host → guest: entries linked past entries guests never receive", () => {
+	// The guest's replica session is built by walking its parent links: a link
+	// to an entry the replica lacks would end the walk there and drop the
+	// history above it.
+	it("keeps the whole context of a tool turn the host appends live", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.messages.length === 1);
+
+		appendToolTurn(hostManager);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		await expectHostContext(harness, hostManager, lastId);
+	});
+
+	// The welcome snapshot holds the entries the host sends, each with the parent
+	// its session gives it: the replica the guest resumes walks the same links.
+	it("gives a joining guest the whole context of a session whose tool result's parent the host never sends", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		appendToolTurn(hostManager);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await expectHostContext(harness, hostManager, lastId);
+	});
+
+	// A compaction makes the guest build its model context again by walking
+	// the replica's parent links back to the first kept entry.
+	it("keeps the kept tool turn in the guest's context when the host compacts after it", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.messages.length === 1);
+
+		const keptId = hostManager.appendMessage({ role: "user", content: "keep", timestamp: 1 });
+		appendToolTurn(hostManager);
+		hostManager.appendCompaction("SUMMARY", undefined, keptId, 100);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
+
+		const hostContext = contextView(hostManager.buildSessionContext().messages);
+		expect(hostContext.map(message => message.role)).toEqual([
+			"compactionSummary",
+			"user",
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+			"user",
+		]);
+		expect(contextView(harness.session.messages)).toEqual(hostContext);
+	});
+
+	// A `/tree` move appends on another branch: answering an `ask` again puts a
+	// second result under the call's `tool_execution_start` record and resumes
+	// from it. The guest gets the host's branch, with one result for the call.
+	it("gives a joining guest the host's branch after a tree move answers a tool call again", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const toolStartId = hostManager.getEntry(appendToolTurn(hostManager))?.parentId;
+		if (!toolStartId) throw new Error("Expected the tool result's parent");
+		const answerId = hostManager.appendMessageToBranch(readResult("answered again"), toolStartId, {
+			preserveActiveLeaf: false,
+		});
+		hostManager.branch(answerId);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
+
+		const hostContext = contextView(hostManager.buildSessionContext().messages);
+		expect(hostContext.map(message => message.role)).toEqual(["user", "user", "assistant", "toolResult", "user"]);
+		expect(contextView(harness.session.messages)).toEqual(hostContext);
+	});
+
+	// `/clear` writes a boundary guests never receive, and the host's context
+	// starts after it: a joining guest's starts there too, without the
+	// conversation the host cleared.
+	it("gives a joining guest only the conversation after the host's /clear", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "before clear", timestamp: 0 });
+		hostManager.appendMessage(createAssistantMessage("old reply"));
+		hostManager.appendResetBoundary();
+		const lastId = hostManager.appendMessage({ role: "user", content: "after clear", timestamp: 1 });
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
+
+		const hostContext = contextView(hostManager.buildSessionContext().messages);
+		expect(hostContext).toEqual([{ role: "user", content: "after clear" }]);
+		expect(contextView(harness.session.messages)).toEqual(hostContext);
+	});
+
+	// A corrupt file can hold a parent cycle, at which every walk of the host's
+	// stops. The case sets no timeout of its own: a walk that loops runs
+	// synchronously, so no timer can end it; the runner's process timeout does.
+	it("gives a joining guest the message under a parent cycle of entries guests never receive", async () => {
+		const hostManager = SessionManager.inMemory();
+		const timestamp = new Date(0).toISOString();
+		hostManager.ingestReplicatedEntry({ type: "custom", customType: "corrupt", id: "c1", parentId: "c2", timestamp });
+		hostManager.ingestReplicatedEntry({ type: "custom", customType: "corrupt", id: "c2", parentId: "c1", timestamp });
+		hostManager.ingestReplicatedEntry({
+			type: "message",
+			id: "m1",
+			parentId: "c1",
+			timestamp,
+			message: { role: "user", content: "under the cycle", timestamp: 0 },
+		});
+		const host = new CollabHost(makeHostContext(hostManager));
+		cleanups.push(() => host.stop("test done"));
+		await host.start("ws://localhost:8788");
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		await harness.guest.join(host.link);
+		await settleFrames(() => harness.session.sessionManager.getEntry("m1") !== undefined);
+
+		expect(contextView(harness.session.messages)).toEqual([{ role: "user", content: "under the cycle" }]);
 	});
 });
