@@ -21,6 +21,7 @@
 - Fixed reading a large SQLite table freezing the harness for seconds while counting the rows behind a paged `read`; the continuation footer now shows a bounded lower bound like `[50000+ more rows]` ([#17554](https://github.com/can1357/oh-my-pi/pull/17554) by [@Bensonluo](https://github.com/Bensonluo)).
 - On macOS, background-process reminders and session-end reaping no longer flag or kill processes a service started through a wrapper such as `/bin/bash script.sh` ([#20572](https://github.com/can1357/oh-my-pi/issues/20572), [#20828](https://github.com/can1357/oh-my-pi/pull/20828) by [@koeria](https://github.com/koeria))
 - Fixed model discovery that timed out still replacing the cached model list afterwards, which could hide available models until the cache expired ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113))
+- For a file in another checkout, `lsp` now finds references when that checkout is reached through a symlink (such as a worktree under `/tmp` on macOS), and its textual-occurrence warning and "cannot load the checkout" note judge the answer against that checkout instead of the session's ([#20402](https://github.com/can1357/oh-my-pi/pull/20402) by [@alphastorm](https://github.com/alphastorm))
 
 ## [19.3.0] - 2026-11-28
 
