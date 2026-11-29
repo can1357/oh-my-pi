@@ -12,6 +12,7 @@
 - Fixed the shell's built-in `grep -P` matching a digit outside ASCII, such as `٣`, with `\d`: `\d` now matches only the ASCII digits 0–9 in every locale, as in GNU grep ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the `sed` builtin leaving different bytes than GNU sed 4.9 in a file that two of its `w` names write (`2w ./d/o` and `w d/o` on lines 1 to 3 now leave `2\n2\n3\n`); like GNU, it now also writes every `w` file when closing one of them fails or when it stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar))
 - Fixed Mermaid edge labels in flowcharts and state diagrams hiding other labels, corners, route crossings, arrowheads, subgraph frames and subgraph titles: a label whose default spot is taken now moves along its edge to the nearest clear spot when one exists ([#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi))
+- Fixed the bash tool's built-in `grep` matching only ASCII letters with `[[:alpha:]]`, `[[:alnum:]]`, `[[:upper:]]` and `[[:lower:]]` in a UTF-8 locale, where GNU grep matches every letter; a search whose patterns (`-e` and `-f` together) would compile to more than 2 MiB with them, such as `[[:alpha:]]\{1,100\}`, keeps the ASCII classes so that it builds at once ([#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
