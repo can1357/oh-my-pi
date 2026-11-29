@@ -215,7 +215,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(alive(heldNohup)).toBe(true);
 	});
 
-	it("reaps nothing with the setting forced off as RPC mode does", async () => {
+	it("reaps nothing with the setting forced off as non-interactive runs do", async () => {
 		const session = createSession({});
 		cfgBashReapBackground.override(session.settings, false);
 		const { plain, sub, subChild } = await spawnLeftovers();
