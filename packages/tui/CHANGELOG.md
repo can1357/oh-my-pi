@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `MarkdownOptions.codeFrame` and `MarkdownLook.codeFrame` (off by default) to draw code blocks, fenced and indented, as a dashed hairline carrying the language above the code and a bare one below, instead of literal ``` rows; the code rows are unchanged. The terminal Markdown renderer reads it; the native view does not ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+- `MarkdownOptions.codeFrame` / `MarkdownLook.codeFrame` (off by default) draw code blocks as dashed hairlines, the top one carrying the language, instead of ``` rows; the code rows are unchanged and the native view ignores it ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
 
 ### Fixed
 

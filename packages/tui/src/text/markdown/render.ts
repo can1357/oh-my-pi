@@ -16,7 +16,7 @@ import { highlightCode, supportsLanguage } from "../highlight";
 import { latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
-import { flattenLine, stripControl } from "../sanitize";
+import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
 import { pieces, spaces, truncate, visibleWidth, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
@@ -84,14 +84,16 @@ export interface MarkdownOptions {
 	 * Columns code fence bodies are indented by (default 2). 0 draws them and
 	 * their ``` fence rows literally: at the row's column 0 whatever quote,
 	 * list or padding holds them, wrapped by cells, so copying the rows yields
-	 * the code and copying the whole block yields its markdown.
+	 * the code and copying the whole block yields its markdown (with
+	 * {@link codeFrame} on, the copied fence rows are hairlines instead).
 	 */
 	readonly codeIndent?: number;
 	/**
 	 * Draw code blocks, fenced and indented, as a dashed hairline carrying the
 	 * language above the code and a bare one below, in place of the literal ```
 	 * rows (default: the host's {@link markdownLook}). The frame adds no
-	 * characters to the body rows, so copying them yields the same text.
+	 * characters to the body rows, so copying them yields the same text;
+	 * copying the whole block yields the hairlines, not the fence markdown.
 	 */
 	readonly codeFrame?: boolean;
 }
@@ -324,7 +326,6 @@ function ruleChar(theme: Theme, source: string | undefined): string {
 			return ascii ? "=" : "═";
 		case "━":
 		case "─":
-		case "╌":
 		case "–":
 		case "—":
 			return ascii ? "-" : source;
@@ -349,8 +350,9 @@ function fenceLanguage(token: Tokens.Code): string | undefined {
  * JS width and native truncation disagree on spans such as an out-of-range OSC 66 scale.
  */
 function frameBar(theme: Theme, width: number, lang?: string): string {
-	const dash = ruleChar(theme, "╌");
-	const text = lang === undefined ? "" : flattenLine(stripControl(lang));
+	const dash = theme.symbols.preset === "ascii" ? "-" : "╌";
+	// `fenceLanguage()` already drops whitespace; only controls and escapes remain to strip.
+	const text = lang === undefined ? "" : stripControl(lang);
 	// Two dashes and a space before the label, a space and at least one dash after it.
 	const room = width - 5;
 	if (!text || room < 1) return dash.repeat(width);
@@ -374,8 +376,9 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 		indent > 0
 			? wrap(styles.codeBorder(text), width)
 			: wrap(styles.codeBorder(text), r.fullWidth).map(literal => ({ literal }));
-	// A frame's hairlines span what the fence rows would: the container's width, or the full row for a literal body.
-	const barWidth = indent > 0 ? width : r.fullWidth;
+	// A frame's hairlines span what the fence rows would (the container's width, or the full row for a literal body),
+	// capped like a thematic break so wide terminals do not get a full-width row that reflows in history on resize.
+	const barWidth = Math.min(indent > 0 ? width : r.fullWidth, MAX_RULE);
 	const framed = options.codeFrame === true;
 	const out: Row[] = border(framed ? frameBar(options.theme, barWidth, lang) : `\`\`\`${lang ?? ""}`);
 	const fence = r.fence?.token === token ? r.fence : undefined;
