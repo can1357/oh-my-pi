@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { isFullyQualifiedPath, stripWindowsExtendedLengthPathPrefix, windowsPathToWslMount } from "../src/path";
+import * as path from "node:path";
+import {
+	expandTilde,
+	isFullyQualifiedPath,
+	stripWindowsExtendedLengthPathPrefix,
+	windowsPathToWslMount,
+} from "../src/path";
 
 describe("stripWindowsExtendedLengthPathPrefix", () => {
 	it("removes drive and UNC extended-length prefixes on Windows", () => {
@@ -46,5 +52,31 @@ describe("isFullyQualifiedPath", () => {
 		expect(isFullyQualifiedPath("/usr/local/bin/omp", "linux")).toBe(true);
 		expect(isFullyQualifiedPath("./omp", "darwin")).toBe(false);
 		expect(isFullyQualifiedPath("omp", "linux")).toBe(false);
+	});
+});
+
+describe("expandTilde", () => {
+	// Explicit home keeps the contract hermetic; every tilde call site
+	// delegates to this helper, so one block covers the unification.
+	const home = "/home/tester";
+
+	it("expands a bare ~ to home", () => {
+		expect(expandTilde("~", home)).toBe(home);
+	});
+
+	it("expands ~/ segments under home", () => {
+		expect(expandTilde("~/a/b", home)).toBe(`${home}/a/b`);
+	});
+
+	it("passes absolute and relative paths through", () => {
+		expect(expandTilde("/abs/path", home)).toBe("/abs/path");
+		expect(expandTilde("rel/path", home)).toBe("rel/path");
+		expect(expandTilde("", home)).toBe("");
+	});
+
+	it("resolves a ~name prefix under home", () => {
+		// Documents current behavior (no real ~otheruser lookup): PR #21001
+		// normalized every call site onto this branch.
+		expect(expandTilde("~name/dir", home)).toBe(path.join(home, "name/dir"));
 	});
 });
