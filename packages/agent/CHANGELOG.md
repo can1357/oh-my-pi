@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenAI remote compaction (V1 and V2 streaming) sending unresolved `blob:sha256:` image references from replayed native history or the previous replacement history, which the provider rejected with HTTP 400 ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria))
+- Cursor turns that run tools no longer count those tool results twice when sizing the next request, which had shrunk the output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
+- OpenAI remote compaction (V2 on the OpenAI and Azure routes) no longer sends the previous compaction's stored items with their `created_by` field, which the Responses API refuses on input ([#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added
