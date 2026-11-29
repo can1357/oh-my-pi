@@ -357,7 +357,7 @@ export interface TurnRecoveryHost {
 	 */
 	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void>;
 	/** Rebuilds the base system prompt for the currently active model. */
-	refreshBaseSystemPrompt(): Promise<void>;
+	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void>;
 	resetCurrentResponsesProviderSession(reason: string): void;
 	/**
 	 * Spend an eligible saved reset for the blocked provider pool.
@@ -2030,6 +2030,20 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = undefined;
 	}
 
+	/**
+	 * Advances the fallback epoch after a manual effort-only selection (`/model`
+	 * effort pickers, `cycleThinkingLevel`). A manual effort change lands without
+	 * a model swap, so `clearActiveRetryFallback`'s model-ownership reset does not
+	 * run; without this epoch advance, cancellation rollback windows that awaited
+	 * across the selection read the same generation, judge themselves still
+	 * owners, and journal the cancelled hop's saved effort over the user's newer
+	 * choice. Advancing the epoch alone keeps the active fallback recorded while
+	 * every stale rollback bails out and preserves the newer selection.
+	 */
+	noteExternalThinkingSelection(): void {
+		this.#fallbackGeneration += 1;
+	}
+
 	/** Checks cooldowns against fresh usage evidence when the failure was quota-related. */
 	async isRetryFallbackSelectorSuppressed(
 		selector: RetryFallbackSelector,
@@ -2532,7 +2546,10 @@ export class TurnRecovery {
 				// base prompt (edit-mode or inline-descriptor change) before cancellation
 				// landed. The model restore reconciles archive/think-tool state only, so
 				// rebuild here to put the previous model's prompt surface back.
-				await this.#host.refreshBaseSystemPrompt();
+				// The rebuild awaits: forward the ownership predicate so a stale
+				// rebuild (a newer selection landing mid-render) is rejected before
+				// it can journal the cancelled hop's prompt surface over newer state.
+				await this.#host.refreshBaseSystemPrompt(() => generation === this.#fallbackGeneration);
 			}
 			return false;
 		}
@@ -2994,8 +3011,10 @@ export class TurnRecovery {
 			// primary's base prompt (edit-mode or inline-descriptor change). The
 			// fallback model restore reconciles archive/think-tool state only, so
 			// rebuild here to put the fallback's prompt surface back; otherwise the
-			// next request keeps the primary's editing/tool instructions.
-			await this.#host.refreshBaseSystemPrompt();
+			// next request keeps the primary's editing/tool instructions. The
+			// rebuild awaits: forward the ownership predicate so a stale rebuild is
+			// rejected before commit.
+			await this.#host.refreshBaseSystemPrompt(() => generation === this.#fallbackGeneration);
 			return false;
 		}
 		return true;

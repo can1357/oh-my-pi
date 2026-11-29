@@ -2559,7 +2559,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: (previousEditMode, options) =>
 				this.#tools.syncAfterModelChange(previousEditMode, options),
-			refreshBaseSystemPrompt: () => this.#tools.refreshBaseSystemPrompt(),
+			refreshBaseSystemPrompt: commitIf => this.#tools.refreshBaseSystemPrompt(commitIf),
 			resetCurrentResponsesProviderSession: reason => this.#resetCurrentResponsesProviderSession(reason),
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
 			runAutoCompaction: (reason, willRetry, options) =>
@@ -13426,15 +13426,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Selects the session thinking level and optionally persists it as the default. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
 		this.#prewalk.releaseHandoff();
-		this.#models.setThinkingLevel(level, persist);
+		const changed = this.#models.setThinkingLevel(level, persist);
+		if (changed) this.#recovery.noteExternalThinkingSelection();
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		// Ownership transfers only when a level is selected; the level is applied synchronously, before any
 		// in-flight prewalk switch can resume and read the epoch.
+		const previous = this.configuredThinkingLevel();
 		const level = this.#models.cycleThinkingLevel();
-		if (level !== undefined) this.#prewalk.releaseHandoff();
+		if (level !== undefined) {
+			this.#prewalk.releaseHandoff();
+			// A manual effort-only selection must advance the fallback epoch so a
+			// concurrent cancellation rollback preserves the newer choice.
+			if (this.configuredThinkingLevel() !== previous) this.#recovery.noteExternalThinkingSelection();
+		}
 		return level;
 	}
 

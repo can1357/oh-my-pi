@@ -2135,4 +2135,132 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		]);
 		expect(recovery.retryFallbackChainKeys(selector, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
 	});
+
+	it("keeps a newer effort-only selection over cancellation rollback", async () => {
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model");
+		let activeModel = model;
+		const fallbackApplied = Promise.withResolvers<void>();
+		const syncStarted = Promise.withResolvers<void>();
+		const releaseSync = Promise.withResolvers<void>();
+		const modelChanges: string[] = [];
+		const discardedEntry = { value: null as string | null };
+		const thinkingChanges: unknown[] = [];
+		let promptRebuilds = 0;
+		const host = createHost(model, modelRegistry);
+		host.model = () => activeModel;
+		host.configuredThinkingLevel = () => Effort.High;
+		host.setThinkingLevel = level => thinkingChanges.push(level);
+		host.sessionManager = {
+			appendModelChange: (selector: string) => {
+				modelChanges.push(selector);
+				return `model-change-${modelChanges.length}`;
+			},
+			getLeafId: () => null,
+			discardEntryDurably: async (id: string) => {
+				discardedEntry.value = id;
+			},
+			getSessionId: () => "replay-unsafe-session",
+		} as never;
+		host.setModelWithProviderSessionReset = async nextModel => {
+			activeModel = nextModel;
+			if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+				fallbackApplied.resolve();
+			}
+		};
+		host.syncAfterModelChange = async () => {
+			syncStarted.resolve();
+			await releaseSync.promise;
+		};
+		host.refreshBaseSystemPrompt = async () => {
+			promptRebuilds += 1;
+		};
+		const recovery = new TurnRecovery(host);
+		const controller = new AbortController();
+		const applying = recovery.applyRetryFallbackCandidate(
+			"default",
+			{
+				raw: `${fallback.provider}/${fallback.id}`,
+				provider: fallback.provider,
+				id: fallback.id,
+				thinkingLevel: undefined,
+			},
+			`${model.provider}/${model.id}`,
+			{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+		);
+
+		await fallbackApplied.promise;
+		await syncStarted.promise;
+		// The cancellation lands inside the post-swap synchronization, but a newer
+		// effort-only selection also landed there: it advanced the fallback epoch
+		// without swapping the model, so the rollback no longer owns the session.
+		controller.abort();
+		recovery.noteExternalThinkingSelection();
+		releaseSync.resolve();
+		const committed = await applying;
+
+		expect(committed).toBe(false);
+		// The newer selection owns model and effort: the rollback must not restore
+		// the primary, rejournal the cancelled hop's effort, discard the hop's
+			// entry, or rebuild the stale prompt surface.
+		expect(activeModel).toBe(fallback);
+		expect(thinkingChanges).toHaveLength(1);
+		expect(discardedEntry.value).toBeNull();
+		expect(promptRebuilds).toBe(0);
+	});
+
+	it("forwards an ownership predicate to the stale prompt rebuild during cancellation rollback", async () => {
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model");
+		let activeModel = model;
+		const fallbackApplied = Promise.withResolvers<void>();
+		const releaseSync = Promise.withResolvers<void>();
+		const commitIfReceived = { value: false };
+		const host = createHost(model, modelRegistry);
+		host.model = () => activeModel;
+		host.sessionManager = {
+			appendModelChange: (selector: string) => `model-change`,
+			getLeafId: () => "model-change",
+			discardEntryDurably: async () => {},
+			getSessionId: () => "replay-unsafe-session",
+		} as never;
+		host.setThinkingLevel = () => {};
+		host.setModelWithProviderSessionReset = async nextModel => {
+			activeModel = nextModel;
+			if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+				fallbackApplied.resolve();
+			}
+		};
+		host.syncAfterModelChange = async () => {
+			await releaseSync.promise;
+		};
+		host.refreshBaseSystemPrompt = async (commitIf?: () => boolean) => {
+			commitIfReceived.value = typeof commitIf === "function";
+		};
+		const recovery = new TurnRecovery(host);
+		const controller = new AbortController();
+		const applying = recovery.applyRetryFallbackCandidate(
+			"default",
+			{
+				raw: `${fallback.provider}/${fallback.id}`,
+				provider: fallback.provider,
+				id: fallback.id,
+				thinkingLevel: undefined,
+			},
+			`${model.provider}/${model.id}`,
+			{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+		);
+
+		await fallbackApplied.promise;
+		controller.abort();
+		releaseSync.resolve();
+		const committed = await applying;
+
+		expect(committed).toBe(false);
+		expect(activeModel).toBe(model);
+		// The rollback rebuilds the previous model's prompt surface through the
+		// ownership predicate, so a newer selection landing mid-render is rejected
+		// before it can journal a stale prompt.
+		expect(commitIfReceived.value).toBe(true);
+	});
 });
