@@ -5117,7 +5117,7 @@ export declare enum ThinkingReplay {
    * `Native` for blocks whose signature passes `keepsThinking`, `Dropped`
    * for the rest.
    */
-  SignatureGated = 4
+  SignatureGated = 4,
 }
 
 /** A tool call with its result and the reasoning before it. */
