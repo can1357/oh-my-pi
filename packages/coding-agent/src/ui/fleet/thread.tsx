@@ -117,7 +117,7 @@ export function receiptText(details: FleetReceiptDetails): string {
 export function FleetReceipt(props: { readonly details: FleetReceiptDetails }): JSXNode {
 	const details = props.details;
 	const meta = receiptMeta(details);
-	const buttons: FleetButton[] = [{ key: "unfold", text: "Unfold", act: `tray.thread=${details.ref}` }];
+	const buttons: FleetButton[] = [{ key: "goto", text: "Goto", act: `tray.open=${details.ref}` }];
 	if (details.status === "failed") {
 		buttons.push({ key: "retry", text: "Retry", act: `tray.retry=${details.ref}`, variant: "primary" });
 	}

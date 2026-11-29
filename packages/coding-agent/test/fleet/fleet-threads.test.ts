@@ -334,7 +334,7 @@ describe("receipts", () => {
 		expect(rows).toEqual([]);
 	});
 
-	it("offer Unfold, and Retry for a failure", () => {
+	it("offer Goto (the agent's chat), and Retry for a failure", () => {
 		const details: FleetReceiptDetails = {
 			fleetId: "r1",
 			ref: "UxCharts",
@@ -350,7 +350,7 @@ describe("receipts", () => {
 				ref: "UxCharts",
 				status: "failed",
 			});
-			expect(clicks(receipt)).toEqual(["tray.thread=UxCharts", "tray.retry=UxCharts"]);
+			expect(clicks(receipt)).toEqual(["tray.open=UxCharts", "tray.retry=UxCharts"]);
 			dispose();
 		});
 	});
