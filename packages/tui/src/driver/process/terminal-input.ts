@@ -11,6 +11,7 @@
  */
 import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
@@ -161,6 +162,40 @@ const EMOJI_PROBE_REPORTS = 2;
  * disagrees with the pty size waits for the SIGWINCH that makes them agree.
  */
 const HERDR_INBAND_SETTLE_MS = 500;
+/** `TIOCGWINSZ` request number: Linux vs the BSD/macOS `_IOC` encoding. */
+const TIOCGWINSZ = process.platform === "linux" ? 0x5413 : 0x40087468;
+const STDOUT_FILENO = 1;
+
+/**
+ * Device-pixel cell size from the tty's winsize pixel fields (`ws_xpixel`/`ws_ypixel`).
+ * Some terminals (iTerm2) answer `CSI 16 t` in points to match xterm.js, while the
+ * kernel's winsize carries device pixels; the two disagree by the display scale factor
+ * until the first in-band resize, which rasterizes figures at half resolution on HiDPI.
+ * Never throws: no bun:ffi, a missing libc soname, or a zeroed winsize (most Linux
+ * ptys, SSH, multiplexers) degrades to null. Mirrors the libc-FFI pattern of
+ * `process-name.ts` / `ttyid.ts`.
+ */
+function ttyPixelCell(): { w: number; h: number } | null {
+	const platform = process.platform;
+	if (platform !== "linux" && platform !== "darwin") return null;
+	try {
+		const libc = dlopen(platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", {
+			ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+		});
+		try {
+			const winsize = new Uint8Array(8); // struct winsize: rows, cols, xpixel, ypixel (u16 each)
+			if (libc.symbols.ioctl(STDOUT_FILENO, BigInt(TIOCGWINSZ), ptr(winsize)) !== 0) return null;
+			const view = new DataView(winsize.buffer);
+			const width = view.getUint16(4, true);
+			const height = view.getUint16(6, true);
+			return width > 0 && height > 0 ? { w: width, h: height } : null;
+		} finally {
+			libc.close();
+		}
+	} catch {
+		return null;
+	}
+}
 
 interface Sentinel {
 	settled: boolean;
@@ -756,6 +791,21 @@ export class ProcessTerminalInput implements TerminalInput {
 		};
 	}
 
+	/**
+	 * Pick the cell size to rasterize against. `CSI 16 t` means device pixels on most
+	 * terminals, but some (iTerm2) answer in points; the kernel's winsize pixel fields
+	 * are then the device-pixel truth, larger by the display scale factor. Keep the
+	 * terminal's answer when both reports use the same unit (ratios ~1) or the ioctl
+	 * gives nothing sensible; take the ioctl's device pixels when it clearly exceeds
+	 * the reply (ratio >= 1.5, i.e. a scaled display).
+	 */
+	#resolveCell(width: number, height: number): { w: number; h: number } {
+		const winsize = ttyPixelCell();
+		if (!winsize || winsize.w < width || winsize.h < height) return { w: width, h: height };
+		if (winsize.w / width < 1.5 && winsize.h / height < 1.5) return { w: width, h: height };
+		return winsize;
+	}
+
 	#update(patch: Partial<TerminalCapabilities>): void {
 		const next = { ...this.#capabilities, ...patch };
 		if (sameCapabilities(next, this.#capabilities)) return;
@@ -1058,7 +1108,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			}
 			case "windowSize": {
 				if (reply.unit === "cell" && reply.width > 0 && reply.height > 0) {
-					this.#update({ cell: { w: reply.width, h: reply.height } });
+					this.#update({ cell: this.#resolveCell(reply.width, reply.height) });
 				}
 				return;
 			}
