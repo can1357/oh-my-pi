@@ -519,7 +519,7 @@ async function runPrintModeCore(
 		if (unavailable.length > 0) reportStrictFailure();
 	}
 
-	// Opt-in (`async.printWake` / `--wait-async`): background jobs the run started
+	// Default (`async.printWake`, forced by `--wait-async`): background jobs the run started
 	// would otherwise be cancelled by the dispose below. Keep the process alive until
 	// the run ends: each job's async-result (or a child agent's message) resumes the
 	// same run for another loop, and the session ends the run once no wake source
