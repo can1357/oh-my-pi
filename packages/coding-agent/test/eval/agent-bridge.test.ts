@@ -88,7 +88,8 @@ describe("runEvalAgent options and output", () => {
 		const options = { session: { ...session, asyncJobManager: new AsyncJobManager({}) } };
 		managers.add(options.session.asyncJobManager);
 		for (const timeout of [undefined, 5, 0.0001, 0]) {
-			const handle = await runEvalAgent({ prompt: "do work", timeout }, options);
+			const args = { prompt: "do work", agent: "task", ...(timeout !== undefined ? { timeout } : {}) };
+			const handle = await runEvalAgent(args, options);
 			const [snapshot] = (await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, options)).items;
 			expect(snapshot?.status).toBe("completed");
 		}
@@ -99,7 +100,11 @@ describe("runEvalAgent options and output", () => {
 		expect(runSubprocessSpy.mock.calls[3]?.[0].maxRuntimeMs).toBe(0);
 	});
 
-	it("returns executor-parsed structured data through the public eval bridge", async () => {
+	it.each([
+		{ identity: "openrouter/served:max@upstream", family: "gpt" },
+		{ identity: "openrouter/unknown", family: undefined },
+		{ identity: "openrouter/served:high", family: undefined },
+	])("reports the family of the exact served identity $identity", async ({ identity, family }) => {
 		const agent: AgentDefinition = {
 			name: "task",
 			description: "Task agent",
@@ -119,7 +124,8 @@ describe("runEvalAgent options and output", () => {
 				id: options.id,
 				output: "not JSON",
 				structuredOutput,
-				resolvedModel: "openai/gpt-served@upstream:high",
+				resolvedModel: `${identity}:high`,
+				resolvedModelIdentity: identity,
 			}),
 		);
 		const session = {
@@ -129,9 +135,20 @@ describe("runEvalAgent options and output", () => {
 			modelRegistry: {
 				getAvailable: () => [
 					{
-						provider: "openai",
-						id: "gpt-served",
+						provider: "openrouter",
+						id: "served",
+						identity: { class: "anthropic", family: "opus" },
+					},
+					{
+						provider: "openrouter",
+						id: "served:max",
 						identity: { class: "openai", family: "gpt" },
+						compat: { openRouterRouting: { only: ["upstream"] } },
+					},
+					{
+						provider: "openrouter",
+						id: "unknown",
+						identity: { class: "unknown" },
 					},
 				],
 			},
@@ -145,9 +162,9 @@ describe("runEvalAgent options and output", () => {
 		expect(snapshot).toMatchObject({
 			status: "completed",
 			data: { status: "ok" },
-			model: "openai/gpt-served@upstream:high",
-			family: "openai",
+			model: `${identity}:high`,
 		});
+		expect(snapshot?.family).toBe(family);
 	});
 });
 
