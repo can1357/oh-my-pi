@@ -5,6 +5,7 @@
 ### Fixed
 
 - GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
 ## [19.3.0] - 2026-11-28
 
