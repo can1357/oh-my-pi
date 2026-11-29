@@ -293,6 +293,17 @@ export class SelectorController {
 	 * loading) and the request is handled. A menu another overlay covers is
 	 * raised over it with its state intact.
 	 */
+	/** Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the chrome. */
+	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined): void {
+		if (isAuto) {
+			this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
+		} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
+			this.ctx.session.setThinkingLevel(concreteThinking);
+		}
+		this.ctx.statusLine.refresh();
+		this.ctx.updateEditorBorderColor();
+	}
+
 	#focusOpenMenu(kind: MenuKind): boolean {
 		const open = this.#openMenus.get(kind);
 		if (!open) return false;
@@ -932,48 +943,41 @@ export class SelectorController {
 		let pickInFlightKey: string | null = null;
 		let latestPickId = 0;
 		let pickQueue: Promise<void> = Promise.resolve();
+		/** Run `apply` for the pick keyed `key` once earlier picks settle; `isLatest` tells whether a newer pick came since. */
+		const queuePick = async (key: string, apply: (isLatest: () => boolean) => Promise<void>): Promise<void> => {
+			if (!isCurrent() || pickInFlightKey === key) return;
+			pickInFlightKey = key;
+			const pickId = ++latestPickId;
+			const prev = pickQueue;
+			let release!: () => void;
+			pickQueue = new Promise<void>(resolve => {
+				release = resolve;
+			});
+			try {
+				await prev;
+				// A closed picker never applies, and a newer pick supersedes this one.
+				if (!isCurrent() || pickId !== latestPickId) return;
+				await apply(() => pickId === latestPickId);
+			} catch (error) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			} finally {
+				if (pickId === latestPickId) pickInFlightKey = null;
+				release();
+			}
+		};
 		const source = createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model));
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
-			onPick: async (model, selector, { overContext, thinkingLevel }) => {
-				const key = `model:${selector}:${thinkingLevel ?? ""}`;
-				if (!isCurrent() || pickInFlightKey === key) return;
-				pickInFlightKey = key;
-				const pickId = ++latestPickId;
-				const prev = pickQueue;
-				let release!: () => void;
-				pickQueue = new Promise<void>(resolve => {
-					release = resolve;
-				});
-				try {
-					await prev;
-					// A closed picker never applies, and a newer pick supersedes this one.
-					if (!isCurrent() || pickId !== latestPickId) return;
+			onPick: (model, selector, { overContext, thinkingLevel }) =>
+				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
 					// Over-context pick: close the picker first so the compaction
 					// loader is visible.
 					if (overContext) done();
 					await this.#applySessionModel(model, selector, thinkingLevel, overContext);
-					if (!overContext && pickId === latestPickId) done();
-				} catch (error) {
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				} finally {
-					if (pickId === latestPickId) pickInFlightKey = null;
-					release();
-				}
-			},
-			onPickRole: async entry => {
-				const key = `role:${entry.role}`;
-				if (!isCurrent() || pickInFlightKey === key) return;
-				pickInFlightKey = key;
-				const pickId = ++latestPickId;
-				const prev = pickQueue;
-				let release!: () => void;
-				pickQueue = new Promise<void>(resolve => {
-					release = resolve;
-				});
-				try {
-					await prev;
-					if (!isCurrent() || pickId !== latestPickId) return;
+					if (!overContext && isLatest()) done();
+				}),
+			onPickRole: entry =>
+				queuePick(`role:${entry.role}`, async isLatest => {
 					await this.ctx.viewSession.applyRoleModel(entry);
 					this.ctx.statusLine.refresh();
 					this.ctx.updateEditorBorderColor();
@@ -981,14 +985,8 @@ export class SelectorController {
 						quickRoleOrder.map(role => ({ label: role })),
 						quickRoleOrder.indexOf(entry.role),
 					);
-					if (pickId === latestPickId) done();
-				} catch (error) {
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				} finally {
-					if (pickId === latestPickId) pickInFlightKey = null;
-					release();
-				}
-			},
+					if (isLatest()) done();
+				}),
 			onPickTask: (_model, selector) => {
 				if (!isCurrent()) return;
 				// Session-only: layer the Task override onto the runtime settings
@@ -1120,13 +1118,7 @@ export class SelectorController {
 									formatModelSelectorValue(selectorValue, concreteThinking),
 								);
 							}
-							if (isAuto) {
-								this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-							} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-								this.ctx.session.setThinkingLevel(concreteThinking);
-							}
-							this.ctx.statusLine.refresh();
-							this.ctx.updateEditorBorderColor();
+							this.#applyPickedThinking(isAuto, concreteThinking);
 						}
 						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`);
 					} else {
@@ -1209,13 +1201,7 @@ export class SelectorController {
 										: (concreteThinking ?? ThinkingLevel.Inherit),
 								});
 								if (!switched) return;
-								if (effectiveIsAuto) {
-									this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-								} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-									this.ctx.session.setThinkingLevel(concreteThinking);
-								}
-								this.ctx.statusLine.refresh();
-								this.ctx.updateEditorBorderColor();
+								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
 								this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
 							}
 						}
