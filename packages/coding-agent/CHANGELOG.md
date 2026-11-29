@@ -8,7 +8,6 @@
 
 ### Fixed
 
-- Opening a browser whose running instance lacks the requested `app.args` now fails with an error naming the missing flags, instead of attaching to that instance and reporting success ([#18858](https://github.com/can1357/oh-my-pi/issues/18858), [#19965](https://github.com/can1357/oh-my-pi/pull/19965) by [@JamieJ5926](https://github.com/JamieJ5926))
 - llama.cpp discovery now makes decision models available to the `judge` role without a custom provider entry ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - The checkpoint tool now clarifies that it marks a conversation checkpoint for rewind, not a Git checkpoint ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926)).
@@ -20,6 +19,7 @@
 - Resuming a session can now reuse more of the prompt cache when a new context notebook was created mid-session. Replacing an already loaded notebook still causes a cache miss ([#18836](https://github.com/can1357/oh-my-pi/issues/18836), [#20391](https://github.com/can1357/oh-my-pi/pull/20391) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Paged reads of large SQLite tables no longer stall while counting remaining rows. The footer shows a lower bound when there are too many rows to count quickly ([#17554](https://github.com/can1357/oh-my-pi/pull/17554) by [@Bensonluo](https://github.com/Bensonluo)).
 - On macOS, background-process reminders and session cleanup no longer flag or terminate service processes launched through shell wrappers ([#20572](https://github.com/can1357/oh-my-pi/issues/20572), [#20828](https://github.com/can1357/oh-my-pi/pull/20828) by [@koeria](https://github.com/koeria)).
+- Opening a browser whose running instance lacks the requested `app.args` now fails with an error naming the missing flags, instead of attaching to that instance and reporting success ([#18858](https://github.com/can1357/oh-my-pi/issues/18858), [#19965](https://github.com/can1357/oh-my-pi/pull/19965) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Timed-out model discovery no longer overwrites the cached model list and hides available models ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113)).
 - `lsp` now finds references in other checkouts reached through symlinks and reports diagnostics against the correct checkout ([#20402](https://github.com/can1357/oh-my-pi/pull/20402) by [@alphastorm](https://github.com/alphastorm)).
 - Reopening a pull or merge request in `/annotate` or `/review` now checks for newer revisions before reusing a cached diff ([#20905](https://github.com/can1357/oh-my-pi/pull/20905) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
