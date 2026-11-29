@@ -241,7 +241,7 @@ Project settings can tighten `bash.patterns` but never loosen them: `deny` and `
 
 ### Bash interceptor patterns
 
-`bashInterceptor` is separate from `bash.patterns`: it redirects Bash commands to dedicated tools rather than defining whether a command may execute. Enable it explicitly and configure regular-expression patterns with a replacement tool and a model-facing message:
+`bashInterceptor` is separate from `bash.patterns`: it redirects Bash commands to dedicated tools or blocks disallowed shell idioms with a model-facing hint, rather than defining execution permissions or shell containment. Enable it explicitly and configure regular-expression patterns with a model-facing message and an optional replacement `tool`:
 
 ```yaml
 bashInterceptor:
@@ -250,9 +250,11 @@ bashInterceptor:
       - pattern: '^\s*(cat|head|tail)\s+'
         tool: read
         message: "Use the read tool instead."
+      - pattern: '^\s*sleep\s+[1-9]\d+\b'
+        message: "Do not poll with sleep; use wait or an event listener instead."
 ```
 
-The named replacement tool must be available in the current session or the interceptor does not block the Bash call. For a detailed comparison of permission policy and dedicated-tool routing, including compound-command behavior and ordering, see [the Bash tool documentation](tools/bash.md#command-policy-and-dedicated-tool-routing).
+When `tool` is set, the named replacement tool must be available in the current session or the interceptor does not block the Bash call. When `tool` is omitted or empty, the rule applies unconditionally as a best-effort custom policy block (still separate from `bash.patterns` approval policy and not a security boundary). For a detailed comparison of permission policy and dedicated-tool routing, including compound-command behavior and ordering, see [the Bash tool documentation](tools/bash.md#command-policy-and-dedicated-tool-routing).
 
 ### Worked example: global vs. project
 

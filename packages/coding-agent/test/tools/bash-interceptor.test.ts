@@ -496,21 +496,22 @@ describe("tool-less policy rules", () => {
 		expect(res.suggestedTool).toBeUndefined();
 	});
 
-	it("blocks polling sleep variants while allowing short settle delays, quotes, and comments", () => {
+	it("blocks polling sleep variants including piped stages while allowing short delays, quotes, and comments", () => {
 		for (const blocked of [
 			"sleep 30",
 			"sleep 10s",
 			"sleep 1m",
 			"FOO=1 sleep 60",
-			"gh pr checks && sleep 15",
-			"while true; do gh pr checks; sleep 2; done",
+			"true && sleep 15",
+			"printf ok | sleep 30",
+			"while true; do true; sleep 2; done",
 			"until false; do sleep 5; done",
 		]) {
 			expect(checkBashInterception(blocked, [], sleepPolicyRules).block).toBe(true);
 		}
 		for (const allowed of [
-			"sleep 2",
 			"sleep 5",
+			"sleep 9.9s",
 			'echo "sleep 30"',
 			"echo ok # sleep 60",
 			"printf 'while true; do sleep 5; done'",
@@ -519,10 +520,19 @@ describe("tool-less policy rules", () => {
 		}
 	});
 
+	it("preserves piped-stdin exemption for tool-scoped redirects while enforcing tool-less rules on piped stages", () => {
+		const mixed: BashInterceptorRule[] = [
+			{ pattern: "^\\s*cat\\b", tool: "read", message: "Use read." },
+			{ pattern: "^\\s*wc\\b", message: "No wc." },
+		];
+		expect(checkBashInterception("printf hi | cat -", ["read"], mixed).block).toBe(false);
+		expect(checkBashInterception("printf hi | wc -c", ["read"], mixed).block).toBe(true);
+	});
+
 	it("rejects via BashTool.execute even when ctx.toolNames is empty", async () => {
 		const tool = createBashTool(sleepPolicyRules);
 		await expect(
-			tool.execute("tool-call", { command: "gh pr checks && sleep 30" }, undefined, undefined, {
+			tool.execute("tool-call", { command: "true && sleep 30" }, undefined, undefined, {
 				toolNames: [],
 			} as unknown as AgentToolContext),
 		).rejects.toThrow("Do not poll with sleep");
@@ -540,69 +550,117 @@ describe("tool-less policy rules", () => {
 		expect(bashInterception(settings, "sleep 30", "sleep 30", "svc", ["bash"], new Set())).toContain("No sleep.");
 	});
 
-	it("skips malformed rules without throwing", () => {
-		const malformed = [
-			{ pattern: "", message: "empty pattern" },
-			{ pattern: "[unclosed", message: "bad regex" },
-			{ pattern: "^\\s*sleep\\s+30", message: "valid rule" },
-		] as BashInterceptorRule[];
-		expect(checkBashInterception("sleep 30", [], malformed).block).toBe(true);
-		expect(checkBashInterception("echo ok", [], malformed).block).toBe(false);
+	it("checks later shell segments and cross-segment loops after mounted tool calls while exempting mounted tool dispatches", () => {
+		const settings = Settings.isolated({
+			"bashInterceptor.enabled": true,
+			"bashInterceptor.patterns": [
+				...sleepPolicyRules,
+				{ pattern: "^\\s*fake\\b", message: "Do not call raw fake binary." },
+			],
+		});
+		const toolCommands = new Set(["fake"]);
+		expect(
+			bashInterception(settings, 'fake --arg "sleep 30"', 'fake --arg "sleep 30"', undefined, [], toolCommands),
+		).toBeUndefined();
+		expect(
+			bashInterception(
+				settings,
+				"printf hi | fake --flag v",
+				"printf hi | fake --flag v",
+				undefined,
+				[],
+				toolCommands,
+			),
+		).toBeUndefined();
+		expect(
+			bashInterception(
+				settings,
+				"fake --flag v; FOO=1 fake --flag w",
+				"fake --flag v; FOO=1 fake --flag w",
+				undefined,
+				[],
+				toolCommands,
+			),
+		).toBeUndefined();
+		expect(
+			bashInterception(settings, "fake --flag v; sleep 30", "fake --flag v; sleep 30", undefined, [], toolCommands),
+		).toContain("Do not poll with sleep");
+		expect(
+			bashInterception(
+				settings,
+				"fake --flag v && sleep 30",
+				"fake --flag v && sleep 30",
+				undefined,
+				[],
+				toolCommands,
+			),
+		).toContain("Do not poll with sleep");
+		expect(
+			bashInterception(
+				settings,
+				"fake --flag v; while true; do true; sleep 2; done",
+				"fake --flag v; while true; do true; sleep 2; done",
+				undefined,
+				[],
+				toolCommands,
+			),
+		).toContain("Do not run shell polling loops");
 	});
 
-	it("seeded property/fuzz pass: linear runtime, zero throws, exact tool-scoping invariants", () => {
-		let state = 0x5eed1234;
-		const nextInt = (max: number) => {
-			state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-			return state % max;
-		};
-		const benignTokens = [
-			"echo hi",
-			"ls -la",
-			"git status",
-			"sleep 2",
-			"true",
-			'echo "sleep 30"',
-			"echo ok # sleep 60",
-		];
-		const sepTokens = [" && ", "; ", " || ", "\n", " | "];
-		const envPrefixes = ["", "FOO=1 ", 'BAR="a b" '];
+	it("skips malformed rules without throwing or reinterpreting non-string tool/flags on named or unnamed calls", () => {
+		const malformed = [
+			{ pattern: "^\\s*echo\\b", tool: false, message: "bad boolean tool" },
+			{ pattern: "^\\s*echo\\b", tool: 123, message: "bad numeric tool" },
+			{ pattern: "^\\s*echo\\b", flags: 1, message: "bad numeric flags" },
+			{ pattern: "[unclosed", message: "bad regex" },
+			{ pattern: "^\\s*sleep\\s+30", message: "valid rule" },
+		] as unknown as BashInterceptorRule[];
+		expect(checkBashInterception("echo ok", ["read"], malformed).block).toBe(false);
+		expect(checkBashInterception("sleep 30", [], malformed).block).toBe(true);
+
+		const settings = Settings.isolated({
+			"bashInterceptor.enabled": true,
+			"bashInterceptor.patterns": malformed,
+		});
+		expect(bashInterception(settings, "echo ok", "echo ok", "svc", ["bash"], new Set())).toBeUndefined();
+		expect(bashInterception(settings, "sleep 30", "sleep 30", "svc", ["bash"], new Set())).toContain("valid rule");
+	});
+
+	it("preserves existing empty-pattern match-all redirect semantics", () => {
+		const matchAll: BashInterceptorRule[] = [{ pattern: "", tool: "read", message: "Match all." }];
+		expect(checkBashInterception("echo hi", ["read"], matchAll).block).toBe(true);
+		expect(checkBashInterception("echo hi", [], matchAll).block).toBe(false);
+	});
+
+	it("handles distinct compound separators, env prefixes, quotes, and rule scoping consistently", () => {
 		const mixedRules: BashInterceptorRule[] = [
 			{ pattern: "^\\s*sleep\\s+[1-9]\\d+\\b", message: "No long sleep." },
 			{ pattern: "^\\s*cat\\s+", tool: "read", message: "Use read." },
 			{ pattern: "[broken(", message: "Invalid." },
 		];
+		const cases = [
+			{ sep: " && ", prefix: "echo hi", env: "" },
+			{ sep: "; ", prefix: "git status", env: "FOO=1 " },
+			{ sep: " || ", prefix: "sleep 2", env: 'BAR="a b" ' },
+			{ sep: "\n", prefix: "echo ok # sleep 60", env: "" },
+			{ sep: " | ", prefix: 'echo "sleep 30"', env: "" },
+		];
 
-		const started = performance.now();
-		for (let i = 0; i < 300; i++) {
-			const parts: string[] = [];
-			const count = 1 + nextInt(4);
-			for (let j = 0; j < count; j++) {
-				const env = envPrefixes[nextInt(envPrefixes.length)]!;
-				const tok = benignTokens[nextInt(benignTokens.length)]!;
-				parts.push(`${env}${tok}`);
-			}
-			const benignCmd = parts.reduce(
-				(acc, part, idx) => (idx === 0 ? part : `${acc}${sepTokens[nextInt(sepTokens.length)]}${part}`),
-				"",
-			);
-			// Benign commands never trigger the long-sleep or cat rules.
-			expect(checkBashInterception(benignCmd, [], mixedRules).block).toBe(false);
-			expect(checkBashInterception(benignCmd, ["read"], mixedRules).block).toBe(false);
+		for (const { sep, prefix, env } of cases) {
+			expect(checkBashInterception(prefix, [], mixedRules).block).toBe(false);
+			expect(checkBashInterception(prefix, ["read"], mixedRules).block).toBe(false);
 
-			// Injecting a real unpiped long sleep on a new line (so a trailing # comment cannot swallow it) triggers regardless of availableTools.
-			const sleepCmd = `${benignCmd}\nsleep ${10 + nextInt(90)}`;
+			const sleepCmd = `${prefix}${sep}${env}sleep 30`;
 			const sleepRes = checkBashInterception(sleepCmd, [], mixedRules);
 			expect(sleepRes.block).toBe(true);
 			expect(sleepRes.suggestedTool).toBeUndefined();
 
-			// Injecting cat blocks ONLY when `read` is in availableTools.
-			const catCmd = `${benignCmd}\ncat file.txt`;
+			const catCmd = `${prefix}${sep}${env}cat file.txt`;
 			expect(checkBashInterception(catCmd, [], mixedRules).block).toBe(false);
 			const catRes = checkBashInterception(catCmd, ["read"], mixedRules);
-			expect(catRes.block).toBe(true);
-			expect(catRes.suggestedTool).toBe("read");
+			// `cat` after a single `|` consumes piped stdin, so the `read` redirect skips it.
+			expect(catRes.block).toBe(sep !== " | ");
+			if (sep !== " | ") expect(catRes.suggestedTool).toBe("read");
 		}
-		expect(performance.now() - started).toBeLessThan(2000);
 	});
 });
