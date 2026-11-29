@@ -357,11 +357,7 @@ describe("OpenRouter Responses request shape", () => {
 				{ role: "user", content: "continue", timestamp: 3 },
 			],
 		};
-		const body = await capturePseudoResponsesRequest(
-			buildOpenRouterModel({ id: "google/gemini-4-argon", input: ["text", "image"] }),
-			{},
-			history,
-		);
+		const { body } = await capture("responses", pseudoModel({ id: "google/gemini-4-argon", input: ["text", "image"] }), {}, history);
 		const input = body.input as Array<Record<string, unknown>>;
 		expect(input.slice(-3)).toEqual([
 			{ type: "function_call_output", call_id: "call_read_1", output: "Read image file [image/png]" },
