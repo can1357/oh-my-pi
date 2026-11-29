@@ -176,6 +176,13 @@ export interface TspCommonProps {
 		hold?: readonly TspMenuEntry[];
 		/** Runs on every press starting outside the node (and outside the dock's composer). */
 		outside?: TspAction;
+		/**
+		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
+		 * with the drag. Released past the threshold toward a side with an action, it flies off that way and the
+		 * action runs (an `action` event from this node, as a click's); short of it, it springs back. Sides
+		 * without an action do not throw.
+		 */
+		swipe?: { left?: TspAction; right?: TspAction; up?: TspAction; down?: TspAction };
 	};
 	title?: string;
 	/** Accessible name for icon-only or visual-only nodes. */
@@ -1431,7 +1438,7 @@ export type TspEvent =
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
-	/** A click action; a `menu` check or radio row adds its new `checked` state. */
+	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
 	| {
 			ev: "action";
 			sf: string;
