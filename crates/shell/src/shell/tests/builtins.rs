@@ -1691,7 +1691,17 @@ async fn sort_merge_into_the_file_on_stdin_keeps_all_input() {
 async fn umask_is_scoped_to_the_shell() {
 	use std::os::unix::fs::PermissionsExt;
 
-	let host_umask = || omp_builtins::read_process_umask().expect("read host umask");
+	// A fresh child reports the mask it inherited (the process read is cached).
+	let host_umask = || {
+		let out = std::process::Command::new("/bin/sh")
+			.args(["-c", "umask"])
+			.output()
+			.expect("run /bin/sh");
+		String::from_utf8(out.stdout)
+			.expect("utf-8 umask")
+			.trim()
+			.to_owned()
+	};
 	let before = host_umask();
 	let dir = tempfile::tempdir().expect("temp dir");
 	let (result, output) = execute_captured(format!(

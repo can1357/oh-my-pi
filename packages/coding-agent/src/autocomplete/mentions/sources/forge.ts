@@ -1,13 +1,15 @@
 /**
- * Unified mention source for GitHub PRs and Issues (`pr://`, `issue://`).
+ * GitHub half of the Git mention category: pull requests and issues (`pr://`, `issue://`), one
+ * half of the composite in `sources/git.ts`.
  *
  * Three latency tiers:
- * - Tier 0 (0ms): instant synthetic `pr://<N>` / `issue://<N>` for numeric queries
- *   (preserving `github-ref.ts`), plus <1ms SQLite search over `github_forge_index`.
+ * - Tier 0 (0ms): instant synthetic `pr://<N>` / `issue://<N>` for a numeric query whose kind
+ *   the prefetched index does not know (`github-ref.ts` semantics), plus <1ms SQLite search
+ *   over `github_forge_index`.
  * - Tier 0.5 (SWR): background refresh of the repo's recent PRs & issues into SQLite
  *   on a 2-minute soft TTL — never blocks keystrokes or runs outside GitHub repos.
- * - Tier 2 (gated async): 250ms-debounced `gh` search/view ONLY when locked to the
- *   GitHub scope and local SQLite has fewer than 5 matches.
+ * - Tier 2 (gated async): 250ms-debounced `gh` search/view ONLY when locked to Git
+ *   and local SQLite has fewer than 5 matches.
  */
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -26,15 +28,21 @@ import {
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
+	type MentionPart,
 	type MentionQuery,
-	type MentionSource,
 	type MentionSourceResult,
+	type MentionSubKind,
 } from "../types";
 
 const MAX_FORGE_ITEMS = 25;
 const SWR_TTL_MS = 120_000;
 const LIVE_SEARCH_DEBOUNCE_MS = 250;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
+
+/** Whether the GitHub half answers `subKind` at all (a `branch:`-style narrow is the refs half's). */
+function wantsGithub(subKind: MentionSubKind | undefined): boolean {
+	return subKind === undefined || subKind === "pr" || subKind === "issue" || subKind === "github";
+}
 
 interface GhListRow {
 	number?: number;
@@ -87,7 +95,7 @@ function buildIndexedItem(entry: ForgeIndexEntry, tier: MatchTier): MentionItem 
 	if (age) facts.right = age;
 
 	return {
-		category: "forge",
+		category: "vcs",
 		tier,
 		value: url,
 		insertText: url,
@@ -99,7 +107,7 @@ function buildIndexedItem(entry: ForgeIndexEntry, tier: MatchTier): MentionItem 
 		icon: glyph,
 		iconName,
 		pickerItem: {
-			id: `forge:${url}`,
+			id: `vcs:${url}`,
 			label: `#${entry.number}`,
 			detail: entry.title,
 			icon: iconName,
@@ -117,7 +125,7 @@ function buildSyntheticItem(kind: "pr" | "issue", number: string, tier: MatchTie
 	const description = kind === "pr" ? "GitHub pull request" : "GitHub issue";
 	const iconName = kind === "pr" ? "pr" : "info";
 	return {
-		category: "forge",
+		category: "vcs",
 		tier,
 		value: url,
 		insertText: url,
@@ -128,7 +136,7 @@ function buildSyntheticItem(kind: "pr" | "issue", number: string, tier: MatchTie
 		icon: forgeGlyph(kind),
 		iconName,
 		pickerItem: {
-			id: `forge:${url}`,
+			id: `vcs:${url}`,
 			label,
 			detail: description,
 			icon: iconName,
@@ -156,11 +164,8 @@ function toIndexEntries(kind: "pr" | "issue", rows: readonly GhListRow[]): Omit<
 	return out;
 }
 
-/** GitHub PR & Issue mention source backed by SQLite `github_forge_index` and background SWR. */
-export class ForgeMentionSource implements MentionSource {
-	readonly id = "forge" as const;
-	readonly label = "GitHub";
-
+/** The GitHub half of Git: SQLite-indexed pull requests and issues with background SWR. */
+export class GithubMentionPart implements MentionPart {
 	readonly #getCwd: () => string;
 	readonly #repoByCwd = new Map<string, string | null>();
 	readonly #resolvingRepo = new Map<string, Promise<string | null>>();
@@ -254,8 +259,8 @@ export class ForgeMentionSource implements MentionSource {
 
 	#rankEntries(q: MentionQuery, entries: readonly ForgeIndexEntry[], loading: boolean): MentionSourceResult {
 		const trimmed = q.query.trim().replace(/^#/, "");
-		const wantPr = !q.subKind || q.subKind === "pr";
-		const wantIssue = !q.subKind || q.subKind === "issue";
+		const wantPr = !q.subKind || q.subKind === "pr" || q.subKind === "github";
+		const wantIssue = !q.subKind || q.subKind === "issue" || q.subKind === "github";
 		const filtered = entries.filter(e => (e.kind === "pr" ? wantPr : wantIssue));
 
 		// Bare query: show most recently updated open PRs/issues first.
@@ -267,7 +272,7 @@ export class ForgeMentionSource implements MentionSource {
 			});
 			const items = ordered.slice(0, MAX_FORGE_ITEMS).map(e => buildIndexedItem(e, MATCH_TIER.Medium));
 			return {
-				category: "forge",
+				category: "vcs",
 				items,
 				bestTier: items.length > 0 ? MATCH_TIER.Medium : MATCH_TIER.None,
 				total: filtered.length,
@@ -280,7 +285,8 @@ export class ForgeMentionSource implements MentionSource {
 		const lower = trimmed.toLowerCase();
 		const fuzzyQuery = new FuzzyQuery(trimmed);
 		const scored: Array<{ item: MentionItem; score: number }> = [];
-		const matchedNumbers = new Set<string>();
+		/** Numbers the index already names, whatever their kind (GitHub shares the number space). */
+		const knownNumbers = new Set<string>();
 
 		for (const entry of filtered) {
 			const numStr = String(entry.number);
@@ -290,7 +296,7 @@ export class ForgeMentionSource implements MentionSource {
 			let score = 0;
 			if (numStr === trimmed) {
 				tier = MATCH_TIER.Exact;
-				matchedNumbers.add(`${entry.kind}:${numStr}`);
+				knownNumbers.add(numStr);
 			} else if (isNumeric && numStr.startsWith(trimmed)) {
 				tier = MATCH_TIER.Strong;
 				score = 5;
@@ -315,12 +321,13 @@ export class ForgeMentionSource implements MentionSource {
 			scored.push({ item: buildIndexedItem(entry, tier), score: score + openBonus });
 		}
 
-		// Preserve instant synthetic `#<N>` suggestions (enriched when already in SQLite).
-		if (isNumeric && (q.trigger === "#" || q.syntaxLock === "forge")) {
-			if (wantPr && !matchedNumbers.has(`pr:${trimmed}`)) {
+		// Instant synthetic `#<N>` suggestions, only while the prefetched index doesn't already
+		// name that number: GitHub shares the issue/PR number space, so a known `#12` says the kind.
+		if (isNumeric && (q.trigger === "#" || q.subKind === "github" || q.subKind === "pr" || q.subKind === "issue")) {
+			if (wantPr && !knownNumbers.has(trimmed)) {
 				scored.unshift({ item: buildSyntheticItem("pr", trimmed, MATCH_TIER.Exact), score: -1 });
 			}
-			if (wantIssue && !matchedNumbers.has(`issue:${trimmed}`)) {
+			if (wantIssue && !knownNumbers.has(trimmed)) {
 				scored.unshift({ item: buildSyntheticItem("issue", trimmed, MATCH_TIER.Exact), score: 0 });
 			}
 		}
@@ -329,7 +336,7 @@ export class ForgeMentionSource implements MentionSource {
 		const items = scored.slice(0, MAX_FORGE_ITEMS).map(entry => entry.item);
 		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
 		return {
-			category: "forge",
+			category: "vcs",
 			items,
 			bestTier,
 			total: scored.length,
@@ -340,10 +347,13 @@ export class ForgeMentionSource implements MentionSource {
 
 	querySync(q: MentionQuery): MentionSourceResult {
 		const cwd = this.#getCwd();
-		const explicit = q.trigger === "#" || q.syntaxLock === "forge";
+		if (!wantsGithub(q.subKind)) {
+			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
+		}
+		const explicit = q.syntaxLock === "vcs";
 		const knownRepo = this.#repoByCwd.get(cwd);
 		if (!explicit && (knownRepo === null || !vcs.git(cwd))) {
-			return { category: "forge", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
+			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 
 		const authKey = resolveGithubCacheAuthKey();
@@ -367,8 +377,8 @@ export class ForgeMentionSource implements MentionSource {
 		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null> {
 		const cwd = this.#getCwd();
-		if (signal.aborted || !github.available() || !vcs.git(cwd)) return null;
-		const explicit = q.trigger === "#" || q.syntaxLock === "forge";
+		if (!wantsGithub(q.subKind) || signal.aborted || !github.available() || !vcs.git(cwd)) return null;
+		const explicit = q.syntaxLock === "vcs";
 
 		const repo = await this.#ensureRepo(cwd, signal);
 		if (signal.aborted || !repo) return null;
@@ -402,8 +412,8 @@ export class ForgeMentionSource implements MentionSource {
 		await Bun.sleep(LIVE_SEARCH_DEBOUNCE_MS);
 		if (signal.aborted) return null;
 
-		const wantPr = !q.subKind || q.subKind === "pr";
-		const wantIssue = !q.subKind || q.subKind === "issue";
+		const wantPr = !q.subKind || q.subKind === "pr" || q.subKind === "github";
+		const wantIssue = !q.subKind || q.subKind === "issue" || q.subKind === "github";
 		try {
 			const [prs, issues] = await Promise.all([
 				wantPr

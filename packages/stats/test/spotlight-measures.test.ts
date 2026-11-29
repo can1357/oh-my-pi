@@ -30,6 +30,22 @@ async function dashboard(scope: SpotlightAgentScope = "all"): Promise<SpotlightD
 	return buildSpotlightDashboard(await initDb(), { cutoff: null, bucketMs: DAY }, scope);
 }
 
+/** A marked session at `start` that asked "go". */
+function session(start = T0): SpotlightSessionBuilder {
+	const b = new SpotlightSessionBuilder(start).header("/repo").marker();
+	b.user("go");
+	return b;
+}
+
+/** Append what `b` journaled since `written` to `file`; returns the new transcript text. */
+async function appendSince(file: string, b: SpotlightSessionBuilder, written: string): Promise<string> {
+	const text = b.text();
+	await fs.appendFile(file, text.slice(written.length));
+	return text;
+}
+
+const HELD = { holdout: { shapedUrl: spillUrl(9) } };
+
 function call(b: SpotlightSessionBuilder, name: string, args: Record<string, unknown>, text = "ok"): string {
 	const [id] = b.request({ cacheRead: 12_000, cacheWrite: 300, calls: [{ name, args }] });
 	b.result(id, { text });
@@ -85,8 +101,7 @@ function edit(b: SpotlightSessionBuilder, file: string, find: string[]): void {
 
 describe("Spotlight savings against plain", () => {
 	it("prefers the logged plain size, estimates older traces from the inline cap, and counts a cut wider than plain as a loss", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		const original = { url: spillUrl(0), lines: 4000, kept: [[1, 10]] as [number, number][] };
 		// 120,000 chars over bash's 52 KiB cap: plain shows 30,000 × 53,248 / 120,000 = 13,312 tokens.
 		shaped(b, "bash", { command: "make all" }, { inTokens: 30_000, outTokens: 1000, original });
@@ -126,12 +141,14 @@ describe("Spotlight savings against plain", () => {
 		await write("plain.jsonl", b);
 
 		const stats = await dashboard();
-		expect(stats.gross.savedTokens).toBe(12_312 + 11_000 + 1500 - 8000);
-		expect(stats.gross.shaped).toBe(4);
-		expect(stats.gross.widerThanPlain).toBe(2);
-		expect(stats.gross.fullSavedTokens).toBe(29_000 + 29_000 + 1500 + 10_000);
-		expect(stats.gross.plainTokens).toBe(13_312 + 12_000 + 2000 + 12_000 + 12_000);
-		expect(stats.gross.estimatedPlain).toBe(2);
+		expect(stats.gross).toMatchObject({
+			savedTokens: 12_312 + 11_000 + 1500 - 8000,
+			shaped: 4,
+			widerThanPlain: 2,
+			fullSavedTokens: 29_000 + 29_000 + 1500 + 10_000,
+			plainTokens: 13_312 + 12_000 + 2000 + 12_000 + 12_000,
+			estimatedPlain: 2,
+		});
 		expect(stats.gross.byTool.find(t => t.tool === "bash")?.savedTokens).toBe(12_312 + 11_000 - 8000);
 		expect(stats.scoreFree).toBe(1);
 		const row = stats.recent.find(r => r.toolCallId === logged);
@@ -143,18 +160,18 @@ describe("Spotlight savings against plain", () => {
 
 describe("Spotlight needed lines", () => {
 	// Spills sit at the session's `local://` root; transcripts from before that named `artifact://N` (file `N.*`).
-	for (const [layout, url, file] of [
+	it.each([
 		["spill", spillUrl(3), `main/local/${spillFileName(3)}`],
 		["legacy artifact", "artifact://3", "main/3.spotlight-read.log"],
-	] as const) {
-		it(`records re-read selections and edit Find spans from a subagent's ${layout} in its parent's directory, until the first edit`, async () => {
+	])(
+		"records re-read selections and edit Find spans from a subagent's %s in its parent's directory, until the first edit",
+		async (_, url, file) => {
 			const parent = new SpotlightSessionBuilder(T0).header("/repo");
 			parent.user("delegate");
 			await write("main.jsonl", parent);
 			await Bun.write(sessionPath(file), TEN_LINES.join("\n"));
 
-			const b = new SpotlightSessionBuilder(T0 + 60_000).header("/repo").marker();
-			b.user("task");
+			const b = session(T0 + 60_000);
 			shapedRead(b, "src/x.ts", { lines: 10, kept: [[1, 3]], url });
 			call(b, "read", { path: "src/x.ts:5-6" });
 			call(b, "read", { path: "src/other.ts:1-2" });
@@ -169,26 +186,24 @@ describe("Spotlight needed lines", () => {
 			expect(cell).toMatchObject({ results: 1, neededLines: 4 });
 			// None of lines 5–8 was kept: a random cut of the same size would have kept 3/10 of them.
 			expect(cell?.keptLift.value).toBe(0);
-		});
-	}
+		},
+	);
 
 	it("keeps collecting a shaped read's needs across tail parses", async () => {
 		const file = sessionPath("tail.jsonl");
 		await Bun.write(sessionPath(`tail/local/${spillFileName(0)}`), TEN_LINES.join("\n"));
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		shapedRead(b, "src/x.ts", { lines: 10, kept: [[1, 2]] });
 		let written = b.text();
 		await Bun.write(file, written);
 		await syncAllSessions({ workers: 1 });
 
 		call(b, "read", { path: "src/x.ts:3-4" });
-		await fs.appendFile(file, b.text().slice(written.length));
-		written = b.text();
+		written = await appendSince(file, b, written);
 		await syncAllSessions({ workers: 1 });
 
 		edit(b, "src/x.ts", ["line 9", "…", "line 10"]);
-		await fs.appendFile(file, b.text().slice(written.length));
+		await appendSince(file, b, written);
 
 		const stats = await dashboard();
 		expect(stats.ranking.sources).toEqual({ reread: 1, edit: 1 });
@@ -198,14 +213,12 @@ describe("Spotlight needed lines", () => {
 
 describe("Spotlight ranking quality", () => {
 	it("scores a heat that puts the needed lines first at AUC 1 and one that puts them last at AUC 0", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		shapedRead(b, "src/good.ts", { lines: 40, kept: [[1, 2]], heat: `99${"0".repeat(38)}` });
 		call(b, "read", { path: "src/good.ts:1-2" });
 		await write("good.jsonl", b);
 		// The bad heat runs in a subagent, so each heat aggregates alone under the agent-type filter.
-		const r = new SpotlightSessionBuilder(T0 + DAY).header("/repo").marker();
-		r.user("go");
+		const r = session(T0 + DAY);
 		shapedRead(r, "src/bad.ts", { lines: 40, kept: [[3, 40]], heat: `00${"9".repeat(38)}` });
 		call(r, "read", { path: "src/bad.ts:1-2" });
 		await write("good/Bad.jsonl", r);
@@ -230,12 +243,11 @@ describe("Spotlight ranking quality", () => {
 
 describe("Spotlight holdout-adjusted net", () => {
 	it("charges cuts only the recoveries beyond what held-out results got fetched back anyway", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		// Held out (the model saw them whole): one re-read of a would-be hidden line (100 tokens), one nothing.
-		shapedRead(b, "src/a.ts", { holdout: { shapedUrl: spillUrl(9) } });
+		shapedRead(b, "src/a.ts", HELD);
 		call(b, "read", { path: "src/a.ts:20-30" }, "x".repeat(400));
-		shapedRead(b, "src/b.ts", { holdout: { shapedUrl: spillUrl(9) } });
+		shapedRead(b, "src/b.ts", HELD);
 		// Applied: one recovered (200 tokens), one not.
 		shapedRead(b, "src/c.ts");
 		call(b, "read", { path: "src/c.ts:20-30" }, "y".repeat(800));
@@ -251,9 +263,9 @@ describe("Spotlight holdout-adjusted net", () => {
 			baselinePerCut: { value: 50 },
 			excessTokens: { value: 100 },
 		});
-		expect(stats.gross.savedTokens).toBe(4000);
-		expect(stats.adjusted.excessTokens.value).toBe(100);
-		expect(stats.adjusted.netTokens.value).toBe(3900);
+		expect([stats.gross.savedTokens, stats.adjusted.excessTokens.value, stats.adjusted.netTokens.value]).toEqual([
+			4000, 100, 3900,
+		]);
 		const { savedUsd, recoveryUsd, spotlightUsd } = stats.compounding;
 		expect(stats.adjusted.netUsd.value).toBeCloseTo(savedUsd - recoveryUsd * (100 / 200) - spotlightUsd, 12);
 		expect(stats.adjusted.minHoldouts).toBe(30);
@@ -266,14 +278,13 @@ describe("Spotlight holdout-adjusted net", () => {
 	it("prices each capped side's cuts at its own holdouts' rate, in the estimate, its interval and the step rows", async () => {
 		// Three identical sessions: every resample sums to the same cells, so the interval is the estimate.
 		for (let s = 0; s < 3; s++) {
-			const b = new SpotlightSessionBuilder(T0 + s * DAY).header("/repo").marker();
-			b.user("go");
+			const b = session(T0 + s * DAY);
 			// Held out: ten reads plain capped (showed 2,000 of 3,000 tokens) whose hidden lines come back (100 tokens
 			// each), and ten plain showed whole that nothing fetches.
 			for (let i = 0; i < 10; i++) {
-				shapedRead(b, `src/capped${i}.ts`, { holdout: { shapedUrl: spillUrl(9) }, plainTokens: 2000 });
+				shapedRead(b, `src/capped${i}.ts`, { ...HELD, plainTokens: 2000 });
 				call(b, "read", { path: `src/capped${i}.ts:20-30` }, "x".repeat(400));
-				shapedRead(b, `src/whole${i}.ts`, { holdout: { shapedUrl: spillUrl(9) } });
+				shapedRead(b, `src/whole${i}.ts`, HELD);
 			}
 			// Applied: one capped cut recovered (200 tokens), two uncapped, one of them recovered (100 tokens).
 			shapedRead(b, "src/c.ts", { plainTokens: 2000 });
@@ -295,12 +306,11 @@ describe("Spotlight holdout-adjusted net", () => {
 	});
 
 	it("prices all of a tool's cuts at its pooled rate while a capped side with cuts has fewer holdouts than the trust threshold", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		// Held out: 30 reads plain showed whole that nothing fetches, and one plain capped whose hidden lines come back
 		// (310 tokens), the capped side's only holdout.
-		for (let i = 0; i < 30; i++) shapedRead(b, `src/whole${i}.ts`, { holdout: { shapedUrl: spillUrl(9) } });
-		shapedRead(b, "src/a.ts", { holdout: { shapedUrl: spillUrl(9) }, plainTokens: 2000 });
+		for (let i = 0; i < 30; i++) shapedRead(b, `src/whole${i}.ts`, HELD);
+		shapedRead(b, "src/a.ts", { ...HELD, plainTokens: 2000 });
 		call(b, "read", { path: "src/a.ts:20-30" }, "x".repeat(1240));
 		// Applied: one capped cut recovered (400 tokens), one uncapped (100 tokens).
 		shapedRead(b, "src/c.ts", { plainTokens: 2000 });
@@ -319,13 +329,12 @@ describe("Spotlight holdout-adjusted net", () => {
 	it("calls no excess when cuts come back like holdouts of the same capped share and one side is thin", async () => {
 		// Three identical sessions: every resample sums to the same cells, so the interval is the estimate.
 		for (let s = 0; s < 3; s++) {
-			const b = new SpotlightSessionBuilder(T0 + s * DAY).header("/repo").marker();
-			b.user("go");
+			const b = session(T0 + s * DAY);
 			// Held out: twelve reads plain showed whole that nothing fetches (36 in all, past the threshold), and four
 			// plain capped whose hidden lines come back (100 tokens each; 12 in all, under it).
-			for (let i = 0; i < 12; i++) shapedRead(b, `src/whole${i}.ts`, { holdout: { shapedUrl: spillUrl(9) } });
+			for (let i = 0; i < 12; i++) shapedRead(b, `src/whole${i}.ts`, HELD);
 			for (let i = 0; i < 4; i++) {
-				shapedRead(b, `src/capped${i}.ts`, { holdout: { shapedUrl: spillUrl(9) }, plainTokens: 2000 });
+				shapedRead(b, `src/capped${i}.ts`, { ...HELD, plainTokens: 2000 });
 				call(b, "read", { path: `src/capped${i}.ts:20-30` }, "x".repeat(400));
 			}
 			// Applied, a quarter capped like the holdouts: three uncapped cuts nothing fetches, one capped recovered
@@ -345,8 +354,7 @@ describe("Spotlight holdout-adjusted net", () => {
 	});
 
 	it("charges the cuts no fetch-back of a result shaping left whole", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		// Applied, no holdouts: the whole recovery is excess.
 		shapedRead(b, "src/c.ts");
 		call(b, "read", { path: "src/c.ts:20-30" }, "y".repeat(800));
@@ -371,8 +379,7 @@ describe("Spotlight holdout-adjusted net", () => {
 	});
 
 	it("charges the cuts the same fetch-back turns in the net, the economics and the time cost", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		shapedRead(b, "src/c.ts");
 		shapedRead(b, "src/d.ts");
 		// A request whose two calls both recover a cut: one extra turn, split between the two cuts.
@@ -413,8 +420,7 @@ describe("Spotlight holdout-adjusted net", () => {
 
 describe("Spotlight historical gated reads", () => {
 	it("never counts a gated read as a cut and fetches it back as a group of its own", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		// Gated (the model saw it whole): its would-be hidden lines are read again (100 tokens) in a request of its own.
 		const gated = shapedRead(b, "src/g.ts", { gated: true });
 		call(b, "read", { path: "src/g.ts:20-30" }, "x".repeat(400));
@@ -423,7 +429,7 @@ describe("Spotlight historical gated reads", () => {
 		call(b, "read", { path: "src/c.ts:20-30" }, "y".repeat(800));
 		shapedRead(b, "src/d.ts");
 		// Held out: shown whole, nothing fetched.
-		shapedRead(b, "src/h.ts", { holdout: { shapedUrl: spillUrl(9) } });
+		shapedRead(b, "src/h.ts", HELD);
 		await write("gate.jsonl", b);
 
 		const stats = await dashboard();
@@ -439,26 +445,15 @@ describe("Spotlight historical gated reads", () => {
 		});
 		expect(stats.recent.map(row => row.toolCallId)).not.toContain(gated);
 		const fetchBack = (group: string) => stats.fetchBack.find(c => c.tool === "read" && c.group === group);
-		expect(fetchBack("gated")).toMatchObject({
-			results: 1,
-			sessions: 1,
-			rate: { value: 1 },
-		});
-		expect(fetchBack("applied")).toMatchObject({
-			results: 2,
-			rate: { value: 0.5 },
-		});
-		expect(fetchBack("holdout")).toMatchObject({
-			results: 1,
-			rate: { value: 0 },
-		});
+		expect(fetchBack("gated")).toMatchObject({ results: 1, sessions: 1, rate: { value: 1 } });
+		expect(fetchBack("applied")).toMatchObject({ results: 2, rate: { value: 0.5 } });
+		expect(fetchBack("holdout")).toMatchObject({ results: 1, rate: { value: 0 } });
 	});
 });
 
 describe("Spotlight step economics", () => {
 	it("splits cuts by step combination and saved size, folding rare combinations into other", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		const original = { url: spillUrl(0), lines: 100, kept: [[1, 5]] as [number, number][] };
 		for (let i = 0; i < 10; i++) {
 			shaped(
@@ -487,11 +482,10 @@ describe("Spotlight step economics", () => {
 
 describe("Spotlight needs backfill", () => {
 	it("re-parses only experiment sessions to restore heat, plain sizes and needed lines", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		shapedRead(b, "src/x.ts", { lines: 40, heat: `99${"0".repeat(38)}` });
 		call(b, "read", { path: "src/x.ts:1-2" });
-		const experiment = await write("experiment.jsonl", b);
+		await write("experiment.jsonl", b);
 		const o = new SpotlightSessionBuilder(T0).header("/repo");
 		o.user("hello");
 		o.request({ cacheRead: 1000 });
@@ -507,8 +501,8 @@ describe("Spotlight needs backfill", () => {
 
 		const reopened = await initDb();
 		const cursors = reopened.query<{ session_file: string }, []>("SELECT session_file FROM file_offsets").all();
+		// Only the experiment session lost its cursor.
 		expect(cursors.map(row => row.session_file)).toEqual([other]);
-		expect(cursors.map(row => row.session_file)).not.toContain(experiment);
 		const stats = await dashboard();
 		expect(stats.ranking.sources.reread).toBe(1);
 		// The restored heat ranks the two needed lines first.
@@ -556,8 +550,7 @@ describe("Spotlight list reads' windows", () => {
 	}
 
 	it("ranks a list's cut window as that read alone, and needs nothing of a window shown unchanged", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		// `a.py` shown whole (unscored); `b.py` cut to its two hottest lines, as `src/good.ts` alone above.
 		listRead(b, {
 			kept: [
@@ -577,8 +570,7 @@ describe("Spotlight list reads' windows", () => {
 	});
 
 	it("fetches back a list's whole-file part on a tail read of its file", async () => {
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		listRead(b, {
 			kept: [
 				[1, 10],
@@ -599,8 +591,7 @@ describe("Spotlight list reads' windows", () => {
 	it("locates an edit's Find in its own window and records it past the windows before", async () => {
 		// Both windows hold the same ten lines: only `b.py`'s own window places the Find once.
 		await Bun.write(sessionPath(`list-edit/local/${spillFileName(0)}`), [...TEN_LINES, ...TEN_LINES].join("\n"));
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		const list = listRead(b, {
 			kept: [
 				[1, 2],
@@ -617,8 +608,7 @@ describe("Spotlight list reads' windows", () => {
 
 	it("keeps a list's needs open until its last window stops collecting", async () => {
 		const file = sessionPath("list-open.jsonl");
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		const list = listRead(b, {
 			kept: [
 				[1, 2],
@@ -632,15 +622,14 @@ describe("Spotlight list reads' windows", () => {
 		expect((await need(list))?.open).toBe(1);
 
 		call(b, "read", { path: "b.py" });
-		await fs.appendFile(file, b.text().slice(written.length));
+		await appendSince(file, b, written);
 		await syncAllSessions({ workers: 1 });
 		expect((await need(list))?.open).toBe(0);
 	});
 
 	it("reads an open read persisted before windows as one at the original's start", async () => {
 		const file = sessionPath("list-state.jsonl");
-		const b = new SpotlightSessionBuilder(T0).header("/repo").marker();
-		b.user("go");
+		const b = session();
 		const read = shapedRead(b, "src/x.ts", { lines: 10, kept: [[1, 2]] });
 		const written = b.text();
 		await Bun.write(file, written);
@@ -654,7 +643,7 @@ describe("Spotlight list reads' windows", () => {
 		db.query("UPDATE file_offsets SET parser_state = ? WHERE session_file = ?").run(JSON.stringify(state), file);
 
 		call(b, "read", { path: "src/x.ts:3-4" });
-		await fs.appendFile(file, b.text().slice(written.length));
+		await appendSince(file, b, written);
 		await syncAllSessions({ workers: 1 });
 
 		expect(JSON.parse((await need(read))?.reread ?? "null")).toEqual([[3, 4]]);
