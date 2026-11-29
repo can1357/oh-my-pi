@@ -879,6 +879,33 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
+	it("reads natively up from the bar, which completes the query with the selected row", () => {
+		const files: MentionSource = {
+			id: "files",
+			label: "Files",
+			querySync: () => ({
+				category: "files",
+				items: [
+					fakeItem("files", "@crates/", "crates/", MATCH_TIER.Strong),
+					fakeItem("files", "@docs/crate.md", "crate.md", MATCH_TIER.Weak),
+				],
+				bestTier: MATCH_TIER.Strong,
+				total: 2,
+				available: true,
+			}),
+		};
+		createRoot(() => {
+			setNativeRenderingForTest(true);
+			const ui = mentionComposer([files]);
+			ui.type("@crat");
+			expect(ui.picker()).toMatchObject({ flow: "up", query: "crat", completion: "es/" });
+			// Up walks away from the bar, to the second row, which does not extend what is typed.
+			ui.composer.handleDraftKey({ id: "up", kind: "press", raw: "\x1b[A" });
+			expect(ui.picker()?.selected).toBe("files:@docs/crate.md");
+			expect(ui.picker()?.completion).toBeUndefined();
+		});
+	});
+
 	it("follows a keystroke in the picker's query while its rows are still being looked up", () => {
 		// The lookup never settles: what the picker says comes from the draft alone.
 		const slowFiles: MentionSource = {

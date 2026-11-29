@@ -9,7 +9,7 @@
 ### Changed
 
 - On a bare `@`, Tab now picks a row you highlighted with the arrow keys instead of moving to the next scope.
-- In Tern, what you type after `@` stays in your message; the scope bar repeats it as its search.
+- In Tern, what you type after `@` stays in your message. The scope bar shows the best match completing what you typed, the rest of the list reads upward from the bar, and ↑ moves up through it.
 
 ### Fixed
 
