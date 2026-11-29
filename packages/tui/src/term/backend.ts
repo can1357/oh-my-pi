@@ -889,12 +889,12 @@ export class TermBackend {
 	}
 
 	/**
-	 * The dock's blocks at `width`, first painted at their remembered heights. A block keeps its
-	 * natural height while the dock fits; when it would not, the block gets the rows every other
-	 * block actually takes (a fixed `cx.height`), so earlier blocks shrink first and a painter that
-	 * ignores the height keeps its rows. A fitted block whose room or contents changed is measured at
-	 * its natural height again. Every height change repaints the subtree, so the painter's last run is
-	 * the block composed on screen.
+	 * The dock's blocks at `width`, first painted at their remembered heights. A covering block, or
+	 * one marked `fits`, keeps its natural height while the dock fits; when it would not, the block
+	 * gets the rows every other block actually takes (a fixed `cx.height`), so earlier ones shrink
+	 * first. A fitted block whose room or contents changed is measured at its natural height again.
+	 * Every height change repaints the subtree, so the painter's last run is the block composed on
+	 * screen.
 	 */
 	#paintDock(width: number, height: number): Block[] {
 		const nodes = this.#surface.dock();
@@ -903,6 +903,7 @@ export class TermBackend {
 		for (let i = 0; i < blocks.length; i++) {
 			const node = nodes[i]!;
 			const block = blocks[i]!;
+			if (!block.covering && !block.fits) continue;
 			const room = Math.max(1, height - (total - block.rows.length));
 			const fit = this.#dockFit.get(node);
 			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
