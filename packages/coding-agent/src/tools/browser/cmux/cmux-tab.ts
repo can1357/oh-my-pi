@@ -699,7 +699,7 @@ export class CmuxTab implements InProcessRunTab {
 		if (kind !== "local" && kind !== "session") {
 			throw new ToolError('Storage kind must be "local" or "session"');
 		}
-		return await this.evaluate(readStorageInPage, kind, options.key);
+		return await this.evaluate(readStorageInPage, kind, options.key ?? null, { pageBindings: true });
 	}
 
 	async setStorage(
