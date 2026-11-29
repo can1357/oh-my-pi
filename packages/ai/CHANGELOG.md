@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends ([#20888](https://github.com/can1357/oh-my-pi/pull/20888) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).

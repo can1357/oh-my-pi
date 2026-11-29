@@ -3,15 +3,24 @@ import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
 	isTranscriptUsageAnchor,
-	type SessionMessageEntry,
+	promptTokensOmitOutput,
+	type TranscriptUsageAnchor,
 	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import {
+	collectDeclaredToolNames,
+	isSurvivingAssistant,
+	latestHistoryRewriteAt,
+	withCredentialRedaction,
+	withoutUnreplayedBlocks,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { type } from "@oh-my-pi/omptype";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { cfgSecretsEnabled } from "../secrets/settings";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -52,9 +61,44 @@ export interface SessionStatsTrackerHost {
 	model(): Model | undefined;
 }
 
+/**
+ * A request whose replay of the anchor turn {@link SessionStatsTracker.getContextAnswer}
+ * counts: another model's, or a retry that leaves a failed turn out.
+ */
+export interface ContextAnswerReader {
+	/** Counts what the request sends. */
+	tokenizer: Tokenizer;
+	/**
+	 * The request's model: its tool-name limits, API and thinking binding decide
+	 * which tool calls, native server-tool blocks, reasoning and turns its
+	 * replay keeps.
+	 */
+	model: Model | undefined;
+	/** A transcript message the request leaves out. */
+	excludedMessage?: AgentMessage;
+}
+
+/** The anchor turn's answer that the context figure adds to the provider's prompt. */
+export interface ContextAnswer {
+	/** The anchor turn, as the transcript holds it. */
+	message: AgentMessage;
+	/** The answer in the figure: as the active model's next request replays it. */
+	tokens: number;
+	/** The answer as the reader's request replays it: 0 when that request leaves the turn out or drops it. */
+	readerTokens: number;
+}
+
+/** A provider anchor and its position in the transcript. */
+type UsageAnchor = Pick<TranscriptUsageAnchor, "index" | "message">;
+
 function correctedPromptTokens(assistant: AssistantMessage): number {
 	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
+}
+
+/** A native server tool's result: the server inserted it, so its turn's `usage.output` does not count it. */
+function isServerToolResult(block: AssistantMessage["content"][number]): boolean {
+	return block.type === "anthropicServerTool" && block.block.type !== "server_tool_use";
 }
 
 function isUsageWindowBoundary(entry: SessionEntry): boolean {
@@ -114,6 +158,124 @@ export class SessionStatsTracker {
 			sourceRevision: session.settings?.revision,
 			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
 		});
+	}
+
+	/**
+	 * The answer of provider anchor `anchor`, at `anchor.index` in the
+	 * transcript `messages`, as `reader`'s request replays it: nothing when the
+	 * request leaves the turn out (`reader.excludedMessage`) or its replay drops
+	 * the turn (`isSurvivingAssistant`: a turn cut off with neither text nor a
+	 * valid tool call), else the blocks the replay keeps
+	 * ({@link #replayedAnswer}), counted with `countLatestTurn` when no later
+	 * assistant turn survives (an Anthropic Messages replay keeps that turn's
+	 * signatures) and with `countMessage` otherwise. A call to a tool the
+	 * request declares is valid whatever its name: an OpenAI Chat Completions
+	 * request, the only one that passes declared names to its replay
+	 * (`convertMessages`), declares the session's tools; it leaves out a tool
+	 * whose schema the provider rejects, so the count keeps a call to such a
+	 * tool, which the request drops. The count of what the model generated is
+	 * capped at `usage.output` when the provider reported an output; a native
+	 * server tool's result is the server's, which `usage.output` does not count,
+	 * so it is counted in full.
+	 */
+	#answerTokens(anchor: UsageAnchor, messages: readonly AgentMessage[], reader: ContextAnswerReader): number {
+		const { tokenizer, model, excludedMessage } = reader;
+		const declaredToolNames =
+			model?.api === "openai-completions" ? collectDeclaredToolNames(this.#host.agent.state.tools) : undefined;
+		// The next request sends the transcript's turn, which the branch entry may match only by timestamp.
+		const message = messages[anchor.index];
+		if (
+			message === excludedMessage ||
+			message.role !== "assistant" ||
+			!isSurvivingAssistant(message, model, declaredToolNames)
+		) {
+			return 0;
+		}
+		const latestTurnIndex = messages.findLastIndex(
+			candidate =>
+				candidate !== excludedMessage &&
+				candidate.role === "assistant" &&
+				isSurvivingAssistant(candidate, model, declaredToolNames),
+		);
+		const count = (turn: AssistantMessage): number =>
+			latestTurnIndex === anchor.index ? tokenizer.countLatestTurn(turn) : tokenizer.countMessage(turn);
+		const output = message.usage.output;
+		const capped = (tokens: number): number => (output > 0 ? Math.min(output, tokens) : tokens);
+		const replayed = this.#replayedAnswer(message, anchor.index, messages, model, declaredToolNames);
+		if (!replayed.content.some(isServerToolResult)) return capped(count(replayed));
+		const generated = replayed.content.filter(block => !isServerToolResult(block));
+		const results = replayed.content.filter(isServerToolResult);
+		return capped(count({ ...replayed, content: generated })) + count({ ...replayed, content: results });
+	}
+
+	/**
+	 * Assistant turn `message`, at `index` in the transcript `messages`, as
+	 * `model`'s request replays it (`withoutUnreplayedBlocks`): redacted when
+	 * the session's `secrets.enabled` redacts its requests, and with the
+	 * credential that last served the session for `model`'s provider (an
+	 * explicit pin replaces it), the newest history rewrite before the turn and
+	 * the tool names the request declares (`declaredToolNames`).
+	 * The credential comes from `sessions.sticky` and the rewrite from the
+	 * transcript, so the count keeps reasoning the request drops in four
+	 * cases: the provider has an environment key (`sessions.sticky` then
+	 * reports no credential, though stored OAuth accounts still serve the
+	 * session first); the session has not used the provider; the request picks
+	 * its credential only when it is sent (rotation after a usage limit, or a
+	 * pin that usage-aware routing releases); and a rewrite is stamped only on
+	 * the request's copy of a message.
+	 */
+	#replayedAnswer(
+		message: AssistantMessage,
+		index: number,
+		messages: readonly AgentMessage[],
+		model: Model | undefined,
+		declaredToolNames: ReadonlySet<string> | undefined,
+	): AssistantMessage {
+		const request = {
+			credentialId:
+				model && message.credentialId !== undefined
+					? this.#host.modelRegistry.authStorage.sessions.sticky?.(model.provider, this.#host.agent.sessionId)
+							?.credentialId
+					: undefined,
+			historyRewrittenAt: latestHistoryRewriteAt(messages, index),
+			declaredToolNames,
+		};
+		const replay = () => withoutUnreplayedBlocks(message, model, request);
+		const settings = this.#host.session.settings;
+		return settings ? withCredentialRedaction(cfgSecretsEnabled.get(settings), replay) : replay();
+	}
+
+	/**
+	 * The provider anchor the context figure starts from, with its position in
+	 * the transcript `activeMessages`: the newest anchor on the session branch
+	 * `branchEntries` since the latest compaction unless an in-flight snapshot
+	 * outranks it, else, for a session with an empty branch and no snapshot, the
+	 * newest anchor in the transcript. `undefined` when the figure starts from
+	 * the snapshot or from a local count.
+	 */
+	#usageAnchor(
+		branchEntries: readonly SessionEntry[],
+		activeMessages: readonly AgentMessage[],
+	): UsageAnchor | undefined {
+		const pending = this.#pendingContextSnapshot;
+		if (branchEntries.length === 0) return pending ? undefined : findTranscriptUsageAnchor(activeMessages);
+		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
+		for (let entryIndex = branchEntries.length - 1; entryIndex > compactionIndex; entryIndex--) {
+			const entry = branchEntries[entryIndex];
+			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
+			const message = entry.message;
+			let index = activeMessages.indexOf(message);
+			if (index === -1) {
+				index = activeMessages.findIndex(
+					candidate => candidate.role === "assistant" && candidate.timestamp === message.timestamp,
+				);
+			}
+			const epoch = message.contextSnapshot?.compactionEpoch ?? 0;
+			const outranksPending = !pending || (index >= pending.cutoffCount && epoch >= pending.epoch);
+			return index !== -1 && outranksPending ? { message, index } : undefined;
+		}
+		return undefined;
 	}
 
 	/**
@@ -285,56 +447,33 @@ export class SessionStatsTracker {
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
 	): { usedTokens: number; anchored: boolean } {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		let usedTokens = 0;
-		let anchored = false;
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
-		const pending = this.#pendingContextSnapshot;
-
-		let anchorEntry: SessionMessageEntry | undefined;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			anchorEntry = entry;
-			break;
-		}
-
 		const activeMessages = this.#host.agent.state.messages;
-		let anchorIndex = -1;
-		let anchorAssistant: AssistantMessage | undefined;
-		if (anchorEntry?.message.role === "assistant") {
-			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
-			anchorIndex = activeMessages.indexOf(assistant);
-			if (anchorIndex === -1) {
-				anchorIndex = activeMessages.findIndex(
-					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
-				);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), activeMessages);
+		if (anchor) {
+			// The prompt the provider reported, and the anchor turn's own answer, which the next request sends.
+			let base = correctedPromptTokens(anchor.message);
+			if (promptTokensOmitOutput(anchor.message.usage)) {
+				base += this.#answerTokens(anchor, activeMessages, {
+					tokenizer: this.#tokenizer,
+					model: this.#host.model(),
+				});
 			}
-		}
-
-		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
-		const useAnchor =
-			anchorAssistant !== undefined &&
-			anchorIndex !== -1 &&
-			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch));
-		if (useAnchor && anchorAssistant) {
-			anchored = true;
-			usedTokens = this.#anchoredUsedTokens(
-				correctedPromptTokens(anchorAssistant),
-				anchorAssistant.contextSnapshot ?? current,
+			const usedTokens = this.#anchoredUsedTokens(
+				base,
+				anchor.message.contextSnapshot ?? current,
 				current,
-				usageTailStart(activeMessages, anchorIndex),
+				usageTailStart(activeMessages, anchor.index),
 				activeMessages,
 				pendingTokens,
 				tokenizer,
 			);
-		} else if (pending) {
-			anchored = true;
-			usedTokens = this.#anchoredUsedTokens(
+			return { usedTokens, anchored: true };
+		}
+		const pending = this.#pendingContextSnapshot;
+		if (pending) {
+			const usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
 				pending,
 				current,
@@ -343,27 +482,12 @@ export class SessionStatsTracker {
 				pendingTokens,
 				tokenizer,
 			);
+			return { usedTokens, anchored: true };
 		}
-
-		if (!anchored && !pending && branchEntries.length === 0) {
-			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
-				usedTokens = this.#anchoredUsedTokens(
-					correctedPromptTokens(liveAnchor.message),
-					liveAnchor.message.contextSnapshot ?? current,
-					current,
-					usageTailStart(activeMessages, liveAnchor.index),
-					activeMessages,
-					pendingTokens,
-					tokenizer,
-				);
-				anchored = true;
-			}
-		}
-		if (!anchored) {
-			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
-		}
-		return { usedTokens, anchored };
+		return {
+			usedTokens: current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens,
+			anchored: false,
+		};
 	}
 
 	/** Returns the current provider-context token breakdown. */
@@ -408,6 +532,24 @@ export class SessionStatsTracker {
 			tokens: usedTokens,
 			contextWindow,
 			percent: contextWindow > 0 ? (usedTokens / contextWindow) * 100 : 0,
+		};
+	}
+
+	/**
+	 * The anchor turn's answer that {@link getContextUsage} adds to the
+	 * provider's prompt, counted as the active model's next request replays it
+	 * and as `reader`'s request does; `undefined` when the figure adds none
+	 * (it starts from an in-flight snapshot or a local count, or its base
+	 * already holds the turn).
+	 */
+	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined {
+		const messages = this.#host.agent.state.messages;
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), messages);
+		if (!anchor || !promptTokensOmitOutput(anchor.message.usage)) return undefined;
+		return {
+			message: messages[anchor.index],
+			tokens: this.#answerTokens(anchor, messages, { tokenizer: this.#tokenizer, model: this.#host.model() }),
+			readerTokens: this.#answerTokens(anchor, messages, reader),
 		};
 	}
 
