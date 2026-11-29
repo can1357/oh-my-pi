@@ -16,6 +16,8 @@
 
 ### Fixed
 
+- An edit rejected for a `*** Find` without a `*** Replace` or other action now says which `*** Find` it was (`*** Find 6 of 6`), so the agent fixes that one instead of guessing.
+- A stray last `*** Find` closed directly by `*** End Patch` no longer fails the whole edit: the other operations on its file apply and the result warns that it was ignored.
 - Background-process reminders no longer tell the agent to adopt self-managed daemons or register `nohup` jobs just to keep them alive.
 - Servers an agent starts with `cmd &` in print, JSON or ACP mode now keep running after omp exits, as they already did in RPC mode; non-interactive runs no longer remind the agent about leftover background processes.
 - `@` completion for a folder (such as `@src/`) now lists every entry in it, so you can scroll past the first 20.

@@ -224,7 +224,7 @@ impl ModeEngine for SloppyEngine {
 					error
 				}
 			})?;
-			let file = match applied {
+			let mut file = match applied {
 				Applied::Changed { text, rejected } => {
 					let mut file = stage_update(&read, text)?;
 					file.after_preview = notes;
@@ -247,6 +247,7 @@ impl ModeEngine for SloppyEngine {
 					file
 				},
 			};
+			file.warnings = section.warnings;
 			staged.push(file);
 		}
 		let changed = staged.iter().any(|file| file.op != FileOp::Noop);

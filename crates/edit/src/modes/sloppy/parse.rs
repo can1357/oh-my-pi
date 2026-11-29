@@ -127,6 +127,55 @@ const MISSING_ACTION: &str = "Incomplete edit has *** Find but no *** Replace or
                               Send one complete pair: *** Find with current text, then *** \
                               Replace with new text.";
 
+/// [`MISSING_ACTION`] naming the incomplete Find by its position among the
+/// payload's `*** Find` headers, so a many-operation edit says which one to
+/// fix. Never quotes the Find's text.
+fn missing_action(lines: &[String], ordinal: usize) -> EditError {
+	let total = lines
+		.iter()
+		.filter(|line| matches!(parse_header(line), Some(Header::Find { .. })))
+		.count();
+	parse_error(format!(
+		"{MISSING_ACTION} The one missing its action is *** Find {ordinal} of {total} in this edit."
+	))
+}
+
+const IGNORED_CLOSED_FIND: &str = "Ignored the last *** Find: the patch ended before its *** \
+                                   Replace or other action. The other operations were applied; to \
+                                   also change that text, send its *** Find again with an action.";
+
+/// How a payload ends, which decides what a final `*** Find` without an
+/// action means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+	/// Still streaming: the action may be on its way.
+	Streaming,
+	/// An end marker (`*** End Patch`, …) directly follows the final Find
+	/// body: the model closed the patch, so that Find is a stray.
+	ClosedFind,
+	/// Complete: a final Find without an action is an incomplete edit.
+	Final,
+}
+
+impl Tail {
+	fn of(input: &str, streaming: bool) -> Self {
+		if streaming {
+			return Self::Streaming;
+		}
+		let mut rows = input
+			.lines()
+			.rev()
+			.filter(|row| !row.trim().is_empty() && !is_fence_line(row));
+		if rows.next().is_some_and(|row| is_envelope_end(row.trim()))
+			&& matches!(rows.find_map(parse_header), Some(Header::Find { .. }))
+		{
+			Self::ClosedFind
+		} else {
+			Self::Final
+		}
+	}
+}
+
 const OLD_BLOCK_ERROR: &str = "Invalid block edit: standalone *** Block is not supported. Put the \
                                action and opening-line prefix together, e.g. *** Delete Block: \
                                <opening-line prefix>.";
@@ -140,7 +189,7 @@ const BLOCK_ALL_ERROR: &str = "Invalid block edit: a block selects one unique op
 /// Region extraction preserves recognizable header errors for the pipeline
 /// to report instead of completing the turn with no tool call.
 fn is_header_pair_error(error: &EditError) -> bool {
-	matches!(error, EditError::Parse { message, .. } if message == MISSING_ACTION
+	matches!(error, EditError::Parse { message, .. } if message.starts_with(MISSING_ACTION)
 		|| message.starts_with("Invalid block edit:") || message.starts_with(CONFLICTING_OPERATORS_LEAD))
 }
 
@@ -184,8 +233,9 @@ fn strip_insert_header(line: &str) -> Option<(Placement, &str)> {
 
 #[derive(Debug)]
 struct CompiledSection {
-	path: String,
-	ir:   Vec<String>,
+	path:     String,
+	ir:       Vec<String>,
+	warnings: Vec<String>,
 }
 
 fn parse_error(message: impl Into<String>) -> EditError {
@@ -464,7 +514,9 @@ fn trim_blank(buffer: &[String]) -> Vec<String> {
 }
 
 /// Check a header-authored Find before it loses its provenance in the IR.
-fn finish_find(lines: &mut Vec<String>, streaming: bool) -> Result<(), EditError> {
+///
+/// Returns false for a Find with no action that is no longer streaming.
+fn finish_find(lines: &mut Vec<String>, streaming: bool) -> bool {
 	if lines.iter().any(|line| line.contains(['⟪', '＋', '－'])) {
 		let start = lines
 			.iter()
@@ -475,19 +527,22 @@ fn finish_find(lines: &mut Vec<String>, streaming: bool) -> Result<(), EditError
 			let encoded = serde_json::to_string(&source).expect("string serialization");
 			lines.clear();
 			lines.push(format!("{EMBEDDED_HEADER}{encoded}"));
-			return Ok(());
+			return true;
 		}
 	}
-	if !streaming {
-		return Err(parse_error(MISSING_ACTION));
+	if streaming {
+		lines.clear();
 	}
-	lines.clear();
-	Ok(())
+	streaming
 }
 
 fn section_ir(sections: &mut Vec<CompiledSection>) -> &mut Vec<String> {
 	if sections.is_empty() {
-		sections.push(CompiledSection { path: String::new(), ir: Vec::new() });
+		sections.push(CompiledSection {
+			path:     String::new(),
+			ir:       Vec::new(),
+			warnings: Vec::new(),
+		});
 	}
 	&mut sections.last_mut().expect("section exists").ir
 }
@@ -589,7 +644,7 @@ fn flush_compiled(
 /// Compile payload lines into per-file internal op streams.
 fn compile_sections(
 	lines: &[String],
-	streaming: bool,
+	tail: Tail,
 	recovered: bool,
 ) -> Result<Vec<CompiledSection>, EditError> {
 	#[derive(Clone, Copy)]
@@ -609,6 +664,8 @@ fn compile_sections(
 	let mut state = State::Idle;
 	let mut find_lines = Vec::new();
 	let mut put_lines: Option<RewriteBody> = None;
+	// `*** Find` headers seen so far, to name an incomplete one.
+	let mut finds = 0;
 
 	for (index, line) in lines.iter().enumerate() {
 		let Some(header) = parse_header(line) else {
@@ -642,8 +699,8 @@ fn compile_sections(
 				)));
 			}
 		} else if !matches!(header, Header::Action(_)) {
-			if matches!(state, State::Find) {
-				finish_find(&mut find_lines, false)?;
+			if matches!(state, State::Find) && !finish_find(&mut find_lines, false) {
+				return Err(missing_action(lines, finds));
 			}
 			flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
 		}
@@ -651,13 +708,14 @@ fn compile_sections(
 			Header::Edit { path, all: next_all } => {
 				state = State::Idle;
 				if let Some(path) = path {
-					sections.push(CompiledSection { path, ir: Vec::new() });
+					sections.push(CompiledSection { path, ir: Vec::new(), warnings: Vec::new() });
 				}
 				all = next_all;
 				find_all = false;
 				continue;
 			},
 			Header::Find { all: next_all } => {
+				finds += 1;
 				state = State::Find;
 				find_all = next_all;
 				continue;
@@ -691,15 +749,35 @@ fn compile_sections(
 			state = State::Put;
 		}
 	}
+	let streaming = tail == Tail::Streaming;
 	if let State::Block { action, selector, body_start } = state {
 		compile_block(&mut sections, action, selector, &lines[body_start..], streaming)?;
 	} else {
-		if matches!(state, State::Find) {
-			finish_find(&mut find_lines, streaming)?;
+		if matches!(state, State::Find) && !finish_find(&mut find_lines, streaming) {
+			if tail != Tail::ClosedFind || !ignore_stray_find(&mut sections) {
+				return Err(missing_action(lines, finds));
+			}
+			find_lines.clear();
 		}
 		flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
 	}
 	Ok(sections)
+}
+
+/// Warns on the current file that its stray final Find is ignored, unless
+/// that file has no other operation to apply.
+fn ignore_stray_find(sections: &mut [CompiledSection]) -> bool {
+	let Some((current, earlier)) = sections.split_last_mut() else {
+		return false;
+	};
+	let applies = !current.ir.is_empty()
+		|| earlier
+			.iter()
+			.any(|section| section.path == current.path && !section.ir.is_empty());
+	if applies {
+		current.warnings.push(IGNORED_CLOSED_FIND.to_owned());
+	}
+	applies
 }
 
 /// Only an explicit tool payload starting in the recovered dialect opts
@@ -874,21 +952,28 @@ pub(super) fn all_sections(input: &str, streaming: bool) -> Result<Vec<SloppySec
 	) {
 		return Ok(Vec::new());
 	}
-	let sections = compile_sections(&lines, streaming, recovered)?;
-	let mut bodies: HashMap<String, Vec<String>> = HashMap::new();
-	let mut paths = Vec::new();
+	let sections = compile_sections(&lines, Tail::of(input, streaming), recovered)?;
+	let mut merged: Vec<CompiledSection> = Vec::with_capacity(sections.len());
+	let mut slots: HashMap<String, usize> = HashMap::new();
 	for section in sections {
 		if section.path.is_empty() {
 			continue;
 		}
-		if !bodies.contains_key(&section.path) {
-			paths.push(section.path.clone());
+		if let Some(&slot) = slots.get(&section.path) {
+			merged[slot].ir.extend(section.ir);
+			merged[slot].warnings.extend(section.warnings);
+		} else {
+			slots.insert(section.path.clone(), merged.len());
+			merged.push(section);
 		}
-		bodies.entry(section.path).or_default().extend(section.ir);
 	}
-	Ok(paths
+	Ok(merged
 		.into_iter()
-		.map(|path| SloppySection { body: bodies.remove(&path).unwrap_or_default().join("\n"), path })
+		.map(|section| SloppySection {
+			body:     section.ir.join("\n"),
+			path:     section.path,
+			warnings: section.warnings,
+		})
 		.collect())
 }
 
@@ -1076,7 +1161,13 @@ fn normalize_section(input: &str, streaming: bool) -> Result<String, EditError> 
 		lines.pop_if(|line| line.trim() == "```");
 	}
 	if lines.iter().any(|line| parse_header(line).is_some()) {
-		lines = compile_sections(&lines, streaming, false)?
+		// Section warnings have no way out of this pass, so no Find is ignored.
+		let tail = if streaming {
+			Tail::Streaming
+		} else {
+			Tail::Final
+		};
+		lines = compile_sections(&lines, tail, false)?
 			.into_iter()
 			.flat_map(|section| section.ir)
 			.collect();
