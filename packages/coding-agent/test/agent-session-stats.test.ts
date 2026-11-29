@@ -611,4 +611,3 @@ describe("AgentSession session stats", () => {
 		expect(session.getContextUsage()?.tokens).toBe(183_384);
 	});
 });
-

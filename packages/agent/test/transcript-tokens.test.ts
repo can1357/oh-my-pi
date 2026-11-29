@@ -192,9 +192,7 @@ describe("usageTailStart", () => {
 			pending,
 		];
 		expect(usageTailStart(messages, 1)).toBe(3);
-		expect(estimateTranscriptTokens(messages, tokenizer)).toBe(
-			183_384 + tokenizer.countMessages(messages.slice(3)),
-		);
+		expect(estimateTranscriptTokens(messages, tokenizer)).toBe(183_384 + tokenizer.countMessages(messages.slice(3)));
 	});
 
 	test("other providers count every message after the anchor", () => {
