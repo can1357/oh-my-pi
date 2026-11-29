@@ -28,8 +28,11 @@ describe("runPluginCommand({ action: 'install', args: [<local>] })", () => {
 	const env = usePluginEnv();
 	const linkTarget = (name = "kimi-datasource") => path.join(env.nodeModules, name);
 
-	async function createLocalPlugin(name = "kimi-datasource", version = "1.0.0"): Promise<string> {
-		const dir = path.join(env.root, name);
+	async function createLocalPlugin(
+		name = "kimi-datasource",
+		version = "1.0.0",
+		dir = path.join(env.root, name),
+	): Promise<string> {
 		await Bun.write(
 			path.join(dir, "package.json"),
 			JSON.stringify({ name, version, omp: { extensions: ["./src/extension.ts"] } }),
@@ -96,9 +99,9 @@ describe("runPluginCommand({ action: 'install', args: [<local>] })", () => {
 		const sentinel = path.join(env.root, "victim", "sentinel.txt");
 		await Bun.write(sentinel, "keep");
 
-		await expect(new PluginManager(env.root).link(await createLocalPlugin("../../victim"))).rejects.toThrow(
-			"Invalid package name",
-		);
+		// The hostile name resolves to `victim` from node_modules; the source itself stays inside the root.
+		const source = await createLocalPlugin("../../victim", "1.0.0", path.join(env.root, "escape-source"));
+		await expect(new PluginManager(env.root).link(source)).rejects.toThrow("Invalid package name");
 		expect(await Bun.file(sentinel).text()).toBe("keep");
 	});
 
