@@ -1,18 +1,6 @@
 /**
- * Regression tests for the Copilot usage provider's billing units (#13849).
- *
- * Copilot moved individual plans to usage-based billing on 2026-06-01, where a
- * plan's allowance is AI credits rather than premium requests. GitHub's billing
- * API names the unit per usage item in `unitType`, and `BillingUsageItem`
- * declares that field — but nothing ever read it, so every plan rendered as
- * "Premium Requests" with unit `requests`. A Copilot Pro account with a 1,500
- * AI credit allowance and 375 left was reported as 1,125 premium requests used:
- * a number that happens to be right and a unit that is wrong, which reads worse
- * than either being wrong on its own.
- *
- * Contract pinned here: the allowance row and each model row take their unit
- * from the item that reports it, and an unrecognised or absent `unitType` keeps
- * the established "Premium Requests" wording rather than guessing.
+ * Copilot usage provider billing units (#13849) and auth rejection (#17081): each allowance and model row takes its
+ * unit from the item that reports it; an absent or unrecognised unit keeps the "Premium Requests" wording.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -21,7 +9,6 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageCredential } from "@oh-my-pi/pi-ai/usage";
 import { githubCopilotUsageProvider } from "../src/usage/github-copilot";
 
-/** One billing usage item; `unitType` is the field the fix reads. */
 interface BillingItem {
 	sku: string;
 	unitType?: string;
@@ -32,10 +19,7 @@ interface BillingItem {
 	limit?: number;
 }
 
-/**
- * The Copilot Pro account from the report: a 1,500 AI credit allowance with 375
- * left, so 1,125 spent.
- */
+/** A Copilot Pro account with a 1,500 AI credit allowance and 375 left. */
 const CREDIT_ITEM: BillingItem = {
 	sku: "Copilot Premium Request",
 	unitType: "AI_CREDITS",
@@ -44,125 +28,22 @@ const CREDIT_ITEM: BillingItem = {
 	limit: 1500,
 };
 
-/** The same spend on a legacy annual plan, which is still metered in requests. */
-const REQUEST_ITEM: BillingItem = {
-	sku: "Copilot Premium Request",
-	unitType: "REQUESTS",
-	grossQuantity: 1125,
-	netQuantity: 1125,
-	limit: 300,
-};
+/** The same spend on a legacy annual plan, still metered in requests. */
+const REQUEST_ITEM: BillingItem = { ...CREDIT_ITEM, unitType: "REQUESTS", limit: 300 };
 
 function billingPayload(items: BillingItem[]): Record<string, unknown> {
 	return { timePeriod: { year: 2026, month: 10 }, user: "octocat", usageItems: items };
 }
 
-/** Answers the billing endpoint, and 404s everything else so the internal path cannot answer. */
-function billingFetch(payload: unknown): FetchImpl {
-	return async (input: string | URL | Request) => {
-		if (!String(input).includes("/settings/billing/premium_request/usage")) {
-			return new Response("not found", { status: 404 });
-		}
-		return new Response(JSON.stringify(payload), {
-			status: 200,
-			headers: { "content-type": "application/json" },
-		});
-	};
-}
-
-/** Run the provider against one billing payload and return its report. */
-async function reportFor(payload: unknown) {
-	const report = await githubCopilotUsageProvider.fetchUsage(
-		{
-			provider: "github-copilot",
-			credential: { type: "api_key", apiKey: "gh-test", accountId: "octocat" },
-		},
-		{ fetch: billingFetch(payload) },
-	);
-	expect(report).not.toBeNull();
-	return report!;
-}
-
-describe("github copilot usage provider — billing units", () => {
-	it("reports an AI-credit allowance as credits, not premium requests", async () => {
-		// On main both assertions below fail: label "Premium Requests", unit
-		// "requests", so 1,125 AI credits of a 1,500 allowance reads as 1,125 of
-		// 1,500 premium requests used.
-		const report = await reportFor(billingPayload([CREDIT_ITEM]));
-		const allowance = report.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance).toBeDefined();
-		expect(allowance?.label).toBe("AI Credits");
-		expect(allowance?.amount.unit).toBe("credits");
-		// The numbers are unchanged by the fix and must stay that way: 1,125 of
-		// 1,500, 375 remaining.
-		expect(allowance?.amount.used).toBe(1125);
-		expect(allowance?.amount.limit).toBe(1500);
-		expect(allowance?.amount.remaining).toBe(375);
-	});
-
-	it("gives a model row the unit that item reports", async () => {
-		const report = await reportFor(
-			billingPayload([{ ...CREDIT_ITEM, model: "grok-4.6", sku: "Copilot AI Credits" }]),
-		);
-		const model = report.limits.find(limit => limit.id === "copilot:model:grok-4.6");
-		expect(model).toBeDefined();
-		expect(model?.label).toBe("Model grok-4.6");
-		// On main this is "requests".
-		expect(model?.amount.unit).toBe("credits");
-		expect(model?.amount.used).toBe(1125);
-	});
-
-	it("keeps the premium-request wording for a plan billed in requests", async () => {
-		// The legacy path must be unchanged by the fix: same label, same unit,
-		// same arithmetic.
-		const report = await reportFor(billingPayload([REQUEST_ITEM]));
-		const allowance = report.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.label).toBe("Premium Requests");
-		expect(allowance?.amount.unit).toBe("requests");
-		expect(allowance?.amount.used).toBe(1125);
-		expect(allowance?.amount.limit).toBe(300);
-	});
-
-	it("keeps a request-billed model row on requests", async () => {
-		const report = await reportFor(
-			billingPayload([{ ...REQUEST_ITEM, model: "grok-4.6", sku: "Copilot Premium Request Model Detail" }]),
-		);
-		const model = report.limits.find(limit => limit.id === "copilot:model:grok-4.6");
-		expect(model?.amount.unit).toBe("requests");
-	});
-
-	it("falls back to requests when an item names no unit", async () => {
-		// An absent unitType is not evidence about billing, so the established
-		// name stands rather than a guess being presented as authoritative.
-		const report = await reportFor(
-			billingPayload([{ sku: "Copilot Premium Request", grossQuantity: 40, netQuantity: 40, limit: 300 }]),
-		);
-		const allowance = report.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.label).toBe("Premium Requests");
-		expect(allowance?.amount.unit).toBe("requests");
-		expect(allowance?.amount.used).toBe(40);
-	});
-
-	it("falls back to requests for a unit type it does not recognise", async () => {
-		const report = await reportFor(billingPayload([{ ...CREDIT_ITEM, unitType: "SOME_FUTURE_UNIT" }]));
-		const allowance = report.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.label).toBe("Premium Requests");
-		expect(allowance?.amount.unit).toBe("requests");
-	});
-
-	it("reads a mixed-case unit name as credits", async () => {
-		const report = await reportFor(billingPayload([{ ...CREDIT_ITEM, unitType: "ai-credits" }]));
-		const allowance = report.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.label).toBe("AI Credits");
-		expect(allowance?.amount.unit).toBe("credits");
-	});
-});
+const PREMIUM = "copilot:premium";
+const GROK = "copilot:model:grok-4.6";
 
 /** Answers `/user`, billing, and `copilot_internal/user` with the given outcomes; `/user` defaults to a login. */
 function endpointFetch(outcomes: {
 	user?: number | Error;
 	userBody?: unknown;
 	billing?: number | Error;
+	billingBody?: unknown;
 	internal: number | Error;
 	internalBody?: unknown;
 }): FetchImpl {
@@ -175,7 +56,7 @@ function endpointFetch(outcomes: {
 	return async (input: string | URL | Request) => {
 		const url = String(input);
 		if (url.includes("/settings/billing/premium_request/usage")) {
-			return respond(outcomes.billing ?? 404, billingPayload([REQUEST_ITEM]));
+			return respond(outcomes.billing ?? 404, outcomes.billingBody ?? billingPayload([REQUEST_ITEM]));
 		}
 		if (url.endsWith("/copilot_internal/user")) {
 			return respond(
@@ -200,6 +81,59 @@ const BARE_API_KEY: UsageCredential = { type: "api_key", apiKey: "gh-test" };
 function fetchWith(credential: UsageCredential, fetch: FetchImpl) {
 	return githubCopilotUsageProvider.fetchUsage({ provider: "github-copilot", credential }, { fetch });
 }
+
+describe("github copilot usage provider — billing units", () => {
+	it.each([
+		[
+			"an AI-credit allowance",
+			CREDIT_ITEM,
+			PREMIUM,
+			{ label: "AI Credits", amount: { unit: "credits", used: 1125, limit: 1500, remaining: 375 } },
+		],
+		[
+			"a credit-billed model row",
+			{ ...CREDIT_ITEM, model: "grok-4.6", sku: "Copilot AI Credits" },
+			GROK,
+			{ label: "Model grok-4.6", amount: { unit: "credits", used: 1125 } },
+		],
+		[
+			"a request-billed allowance",
+			REQUEST_ITEM,
+			PREMIUM,
+			{ label: "Premium Requests", amount: { unit: "requests", used: 1125, limit: 300 } },
+		],
+		[
+			"a request-billed model row",
+			{ ...REQUEST_ITEM, model: "grok-4.6", sku: "Copilot Premium Request Model Detail" },
+			GROK,
+			{ amount: { unit: "requests" } },
+		],
+		[
+			"an item naming no unit",
+			{ sku: "Copilot Premium Request", grossQuantity: 40, netQuantity: 40, limit: 300 },
+			PREMIUM,
+			{ label: "Premium Requests", amount: { unit: "requests", used: 40 } },
+		],
+		[
+			"an unrecognised unit",
+			{ ...CREDIT_ITEM, unitType: "SOME_FUTURE_UNIT" },
+			PREMIUM,
+			{ label: "Premium Requests", amount: { unit: "requests" } },
+		],
+		[
+			"a mixed-case credit unit",
+			{ ...CREDIT_ITEM, unitType: "ai-credits" },
+			PREMIUM,
+			{ label: "AI Credits", amount: { unit: "credits" } },
+		],
+	] as const)("reports %s with the unit the item names", async (_name, item, id, expected) => {
+		const report = await fetchWith(
+			API_KEY,
+			endpointFetch({ billing: 200, billingBody: billingPayload([item]), internal: 404 }),
+		);
+		expect(report?.limits.find(limit => limit.id === id)).toMatchObject(expected);
+	});
+});
 
 describe("github copilot usage provider — auth rejection (#17081)", () => {
 	// AuthStorage purges a credential's last-good report only for a thrown
@@ -243,73 +177,64 @@ describe("github copilot usage provider — auth rejection (#17081)", () => {
 });
 
 describe("github copilot usage provider — quota snapshot units", () => {
-	// Shape from a live Business account's `copilot_internal/user`: usage-based metering is flagged on the account
-	// and on each snapshot, and chat/completions are unlimited with a zero entitlement.
+	// Shape from a live Business account: usage-based metering is flagged on the account and on each snapshot, and
+	// chat is unlimited with a zero entitlement.
+	const premium = { entitlement: 50000, remaining: 25183, percent_remaining: 50.3, unlimited: false };
 	const tokenBilled = {
 		copilot_plan: "business",
 		quota_reset_date: "2026-12-01",
 		token_based_billing: true,
 		quota_snapshots: {
 			chat: { entitlement: 0, remaining: 0, percent_remaining: 100, unlimited: true, token_based_billing: true },
-			premium_interactions: {
-				entitlement: 50000,
-				remaining: 25183,
-				percent_remaining: 50.3,
-				unlimited: false,
-				overage_count: 12,
-				token_based_billing: true,
-			},
+			premium_interactions: { ...premium, overage_count: 12, token_based_billing: true },
 		},
 	};
+	const bounded = { entitlement: 100, remaining: 40, percent_remaining: 40, unlimited: false };
 
-	it("reports a usage-based account's allowance as AI credits", async () => {
-		const report = await fetchWith(OAUTH, endpointFetch({ internal: 200, internalBody: tokenBilled }));
-		const allowance = report?.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.label).toBe("AI Credits");
-		expect(allowance?.amount).toMatchObject({ unit: "credits", used: 24817, limit: 50000 });
-		expect(allowance?.notes).toContain("Overage: 12");
-	});
-
-	it("keeps request wording when neither the account nor the snapshot flags usage-based billing", async () => {
-		const report = await fetchWith(OAUTH, endpointFetch({ internal: 200 }));
-		const allowance = report?.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.label).toBe("Premium Requests");
-		expect(allowance?.amount.unit).toBe("requests");
-	});
-
-	it("trusts the account-level flag when a snapshot omits its own", async () => {
-		const body = {
-			...tokenBilled,
-			quota_snapshots: {
-				premium_interactions: { entitlement: 1500, remaining: 1000, percent_remaining: 66, unlimited: false },
+	it.each([
+		[
+			"a usage-based allowance as AI credits",
+			tokenBilled,
+			PREMIUM,
+			{
+				label: "AI Credits",
+				amount: { unit: "credits", used: 24817, limit: 50000 },
+				notes: expect.arrayContaining(["Overage: 12"]),
 			},
-		};
-		const report = await fetchWith(OAUTH, endpointFetch({ internal: 200, internalBody: body }));
-		const allowance = report?.limits.find(limit => limit.id === "copilot:premium");
-		expect(allowance?.amount).toMatchObject({ unit: "credits", used: 500, limit: 1500 });
-	});
-
-	it("keeps a bounded chat snapshot in requests unless the snapshot itself is usage-billed", async () => {
-		const bounded = { entitlement: 100, remaining: 40, percent_remaining: 40, unlimited: false };
-		const accountOnly = {
-			...tokenBilled,
-			quota_snapshots: { chat: bounded },
-		};
-		const snapshotFlagged = {
-			...tokenBilled,
-			token_based_billing: false,
-			quota_snapshots: { chat: { ...bounded, token_based_billing: true } },
-		};
-		const chatOf = async (internalBody: unknown) =>
-			(await fetchWith(OAUTH, endpointFetch({ internal: 200, internalBody })))?.limits.find(
-				limit => limit.id === "copilot:chat",
-			);
-
-		const requests = await chatOf(accountOnly);
-		expect(requests?.label).toBe("Chat Requests");
-		expect(requests?.amount.unit).toBe("requests");
-		const credits = await chatOf(snapshotFlagged);
-		expect(credits?.label).toBe("Chat AI Credits");
-		expect(credits?.amount.unit).toBe("credits");
+		],
+		[
+			"an unflagged account in requests",
+			undefined,
+			PREMIUM,
+			{ label: "Premium Requests", amount: { unit: "requests" } },
+		],
+		[
+			"a snapshot without its own flag by the account flag",
+			{
+				...tokenBilled,
+				quota_snapshots: { premium_interactions: { ...premium, entitlement: 1500, remaining: 1000 } },
+			},
+			PREMIUM,
+			{ amount: { unit: "credits", used: 500, limit: 1500 } },
+		],
+		[
+			"a bounded chat snapshot on an account flag in requests",
+			{ ...tokenBilled, quota_snapshots: { chat: bounded } },
+			"copilot:chat",
+			{ label: "Chat Requests", amount: { unit: "requests" } },
+		],
+		[
+			"a usage-billed chat snapshot in credits",
+			{
+				...tokenBilled,
+				token_based_billing: false,
+				quota_snapshots: { chat: { ...bounded, token_based_billing: true } },
+			},
+			"copilot:chat",
+			{ label: "Chat AI Credits", amount: { unit: "credits" } },
+		],
+	] as const)("reports %s", async (_name, internalBody, id, expected) => {
+		const report = await fetchWith(OAUTH, endpointFetch({ internal: 200, internalBody }));
+		expect(report?.limits.find(entry => entry.id === id)).toMatchObject(expected);
 	});
 });

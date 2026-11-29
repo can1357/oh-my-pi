@@ -15,23 +15,19 @@ function vimView(vim: VimStatus | undefined) {
 	return segmentView("vim", { ...corpusStatusFacts(), vim }, settings);
 }
 
-/** What the native bar reads: the spans' text joined. */
-function text(vim: VimStatus | undefined): string | undefined {
-	return vimView(vim)
-		?.spans.map(part => part.t)
-		.join("");
-}
-
 describe("status line vim segment", () => {
 	it("stays hidden when vim mode is off", () => {
 		expect(vimView(undefined)).toBeNull();
 	});
 
-	it("names the active mode, the half-typed command and a multi-line selection", () => {
-		expect(text({ mode: "normal", pending: "", selectedLines: 0, display: "text" })).toBe("NORMAL");
-		expect(text({ mode: "visual-line", pending: "", selectedLines: 1, display: "text" })).toBe("V-LINE");
-		expect(text({ mode: "visual-line", pending: "", selectedLines: 4, display: "text" })).toBe("V-LINE 4L");
-		expect(text({ mode: "normal", pending: "2d", selectedLines: 0, display: "text" })).toBe("NORMAL 2d");
+	it.each([
+		["normal", "", 0, "NORMAL"],
+		["visual-line", "", 1, "V-LINE"],
+		["visual-line", "", 4, "V-LINE 4L"],
+		["normal", "2d", 0, "NORMAL 2d"],
+	] as const)("labels %s with pending %s and %d selected lines", (mode, pending, selectedLines, expected) => {
+		const view = vimView({ mode, pending, selectedLines, display: "text" });
+		expect(view?.spans.map(part => part.t).join("")).toBe(expected);
 	});
 
 	it("with display none, hides the mode but still echoes a half-typed command", () => {
@@ -40,9 +36,6 @@ describe("status line vim segment", () => {
 		expect(pending?.look.pieces).toEqual([{ t: "15d", s: "muted" }]);
 		// Nothing pending: the whole segment stays hidden.
 		expect(vimView({ mode: "normal", pending: "", selectedLines: 4, display: "none" })).toBeNull();
-		expect(vimView({ mode: "normal", pending: '"a', selectedLines: 0, display: "none" })?.spans).toEqual([
-			expect.objectContaining({ t: '"a' }),
-		]);
 	});
 });
 

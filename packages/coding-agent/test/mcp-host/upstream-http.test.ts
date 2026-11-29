@@ -121,6 +121,8 @@ interface LegacyServer {
 	capabilities?: Record<string, unknown>;
 	/** Answers the GET for the server-message stream; refused with 405 when absent. */
 	listener?: (seen: Seen) => Response | Promise<Response>;
+	protocolVersion?: string;
+	serverInfo?: Record<string, unknown>;
 }
 
 /** A handshake-era endpoint: it answers the handshake itself and leaves every other POST to `respond`. */
@@ -134,9 +136,9 @@ function serveLegacy(respond: Respond, options: LegacyServer = {}): { url: strin
 					jsonrpc: "2.0",
 					id: entry.body.id,
 					result: {
-						protocolVersion: "2025-11-25",
+						protocolVersion: options.protocolVersion ?? "2025-11-25",
 						capabilities: options.capabilities ?? {},
-						serverInfo: { name: "legacy-http", version: "1.0.0" },
+						serverInfo: options.serverInfo ?? { name: "legacy-http", version: "1.0.0" },
 					},
 				},
 				{ headers: { "Mcp-Session-Id": "session-1" } },
@@ -162,17 +164,18 @@ async function legacyUpstream(url: string, overrides: Partial<McpRemoteSpec> = {
 }
 
 describe("Mcp header value encoding", () => {
-	it("passes plain visible ASCII through and wraps everything else in the Base64 sentinel", () => {
-		expect(encodeMcpHeaderValue("get_weather")).toBe("get_weather");
-		expect(encodeMcpHeaderValue("two words")).toBe("two words");
-		expect(encodeMcpHeaderValue(42)).toBe("42");
-		expect(encodeMcpHeaderValue(true)).toBe("true");
-		expect(encodeMcpHeaderValue("météo")).toBe(`=?base64?${Buffer.from("météo").toString("base64")}?=`);
-		expect(encodeMcpHeaderValue(" padded")).toBe(`=?base64?${Buffer.from(" padded").toString("base64")}?=`);
+	const b64 = (value: string) => `=?base64?${Buffer.from(value).toString("base64")}?=`;
+	it.each([
+		["get_weather", "get_weather"],
+		["two words", "two words"],
+		[42, "42"],
+		[true, "true"],
+		["météo", b64("météo")],
+		[" padded", b64(" padded")],
 		// A plain value that reads as the sentinel must be encoded so the server does not decode it.
-		expect(encodeMcpHeaderValue("=?base64?abc?=")).toBe(
-			`=?base64?${Buffer.from("=?base64?abc?=").toString("base64")}?=`,
-		);
+		["=?base64?abc?=", b64("=?base64?abc?=")],
+	] as const)("encodes %p as %p", (value, encoded) => {
+		expect(encodeMcpHeaderValue(value)).toBe(encoded);
 	});
 });
 
@@ -285,14 +288,12 @@ describe("modern Streamable HTTP binding", () => {
 		const { url } = serve(({ body }) => rpcError(400, body.id, -32602, "Unknown tool: nope"));
 		const peer = await modernPeer(url);
 
-		const failure = await peer
-			.request("tools/call", { name: "nope", arguments: {}, _meta: requestMeta() })
-			.catch((error: unknown) => error);
+		const failure = await rejectionOf(
+			peer.request("tools/call", { name: "nope", arguments: {}, _meta: requestMeta() }),
+		);
 
 		expect(failure).toBeInstanceOf(MCPTransportError);
-		if (!(failure instanceof MCPTransportError)) return;
-		expect(failure.failure).toBe("json_rpc");
-		expect(failure.rpc).toMatchObject({ code: -32602, message: "Unknown tool: nope" });
+		expect(failure).toMatchObject({ failure: "json_rpc", rpc: { code: -32602, message: "Unknown tool: nope" } });
 	});
 
 	it("keeps the auth challenge of a 401 readable for OAuth discovery while redacting echoed credentials", async () => {
@@ -475,8 +476,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 				"the fetch was not bounded",
 			);
 
-			expect(failure).toBeInstanceOf(MCPTransportError);
-			if (failure instanceof MCPTransportError) expect(failure.failure).toBe("timeout");
+			expect(failure).toMatchObject({ failure: "timeout" });
 			expect(server.seen.map(entry => entry.body.method)).toEqual(["tools/list"]);
 			server.answer();
 		});
@@ -546,18 +546,8 @@ describe("era probe of a remote server", () => {
 		expect(initialize && paramsOf(initialize).protocolVersion).toBe(MCP_LEGACY_PROTOCOL_VERSION);
 	});
 
-	it("takes a 32022 that lists this revision as modern, without falling back to initialize", async () => {
-		const { url, seen } = serve(({ body }) =>
-			rpcError(400, body.id, -32022, "Unsupported protocol version", { supported: [MCP_PROTOCOL_VERSION] }),
-		);
-
-		const result = await mcpUpstreams.probe(httpSpec(url), realDeps());
-
-		expect(result).toEqual({ era: "modern" });
-		expect(seen.map(entry => entry.body.method)).toEqual(["server/discover"]);
-	});
-
 	it.each([
+		["this", { supported: [MCP_PROTOCOL_VERSION] }],
 		["future", { supported: ["2027-01-01"] }],
 		["unknown older", { supported: ["2025-07-09"] }],
 		["malformed", { supported: "2025-06-18" }],
@@ -570,57 +560,25 @@ describe("era probe of a remote server", () => {
 		expect(seen.map(entry => entry.body.method)).toEqual(["server/discover"]);
 	});
 
+	const OLD_HTTP = {
+		protocolVersion: "2025-06-18",
+		capabilities: { prompts: {} },
+		serverInfo: { name: "old-http", version: "0.9" },
+	};
+
 	it("falls back to initialize when a 32022 lists a compatible legacy revision, whatever status carries it", async () => {
-		const { url, seen } = serve(({ method, body }) => {
-			if (method !== "POST") return new Response(null, { status: 405 });
-			if (body.method === "initialize") {
-				return Response.json(
-					{
-						jsonrpc: "2.0",
-						id: body.id,
-						result: {
-							protocolVersion: "2025-06-18",
-							capabilities: { prompts: {} },
-							serverInfo: { name: "old-http", version: "0.9" },
-						},
-					},
-					{ headers: { "Mcp-Session-Id": "session-1" } },
-				);
-			}
-			if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
-			// Not one of the statuses a handshake-era endpoint gives an unknown POST: the advertised revision decides.
-			return rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: ["2025-06-18"] });
-		});
+		// Not one of the statuses a handshake-era endpoint gives an unknown POST: the advertised revision decides.
+		const { url, seen } = serveLegacy(
+			({ body }) => rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: ["2025-06-18"] }),
+			OLD_HTTP,
+		);
 
-		const result = await mcpUpstreams.probe(httpSpec(url), realDeps());
-
-		expect(result.era).toBe("legacy");
-		expect(seen.map(entry => entry.body.method ?? entry.method).slice(0, 2)).toEqual([
-			"server/discover",
-			"initialize",
-		]);
+		expect((await mcpUpstreams.probe(httpSpec(url), realDeps())).era).toBe("legacy");
+		expect(seen.map(entry => entry.body.method).slice(0, 2)).toEqual(["server/discover", "initialize"]);
 	});
 
 	it("falls back to initialize on a plain 400 and reports a legacy server", async () => {
-		const { url, seen } = serve(({ method, body }) => {
-			if (method !== "POST") return new Response(null, { status: 405 });
-			if (body.method === "initialize") {
-				return Response.json(
-					{
-						jsonrpc: "2.0",
-						id: body.id,
-						result: {
-							protocolVersion: "2025-06-18",
-							capabilities: { prompts: {} },
-							serverInfo: { name: "old-http", version: "0.9" },
-						},
-					},
-					{ headers: { "Mcp-Session-Id": "session-1" } },
-				);
-			}
-			if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
-			return new Response("Bad Request: session required", { status: 400 });
-		});
+		const { url, seen } = serveLegacy(() => new Response("Bad Request: session required", { status: 400 }), OLD_HTTP);
 
 		const result = await mcpUpstreams.probe(httpSpec(url), realDeps());
 
@@ -667,12 +625,10 @@ describe("era probe of a remote server", () => {
 			() => new Response("denied", { status: 401, headers: { "WWW-Authenticate": "Bearer" } }),
 		);
 
-		const failure = await mcpUpstreams.probe(httpSpec(url), realDeps()).catch((error: unknown) => error);
-
-		expect(failure).toBeInstanceOf(MCPTransportError);
-		if (!(failure instanceof MCPTransportError)) return;
-		expect(failure.code).toBe(401);
-		expect(failure.message).toBe("HTTP 401: denied [WWW-Authenticate: Bearer]");
+		expect(await rejectionOf(mcpUpstreams.probe(httpSpec(url), realDeps()))).toMatchObject({
+			code: 401,
+			message: "HTTP 401: denied [WWW-Authenticate: Bearer]",
+		});
 		expect(seen).toHaveLength(1);
 	});
 });
@@ -978,70 +934,45 @@ describe("handshake-era Streamable HTTP failures", () => {
 		expect(closes).toBe(0);
 	});
 
-	it("does not offer a response whose JSON body was cut short for replay", async () => {
-		const url = listen({
-			data(socket) {
-				socket.end(
-					'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{"jsonrpc":"2.0",',
-				);
+	it.each<[string, () => string, Record<string, unknown>]>([
+		[
+			"a JSON body cut short as not replayable",
+			() =>
+				listen({
+					data(socket) {
+						socket.end(
+							'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{"jsonrpc":"2.0",',
+						);
+					},
+				}),
+			{ stage: "decode", retryable: false },
+		],
+		[
+			"a connection reset after the request was sent as not replayable",
+			() => listen({ open: socket => void socket.end(), data() {} }),
+			{ stage: "send", failure: "reset", retryable: false, code: "ECONNRESET" },
+		],
+		[
+			"a refused connection as replayable: the server never saw the request",
+			() => {
+				const unused = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+				unused.stop(true);
+				return `http://127.0.0.1:${unused.port}/mcp`;
 			},
-		});
-		const upstream = await legacyUpstream(url);
-
-		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject({
-			transport: "http",
-			stage: "decode",
-			retryable: false,
-		});
-	});
-
-	it("classifies a connection reset after the request was sent as not replayable, without the runtime's fetch advice", async () => {
-		const url = listen({
-			open(socket) {
-				socket.end();
-			},
-			data() {},
-		});
-		const upstream = await legacyUpstream(url);
-
-		const error = await rejectionOf(upstream.request("tools/list"));
+			{ stage: "connect", failure: "connect", retryable: true },
+		],
+		[
+			"a body that is not JSON-RPC as a malformed response",
+			() => serve(() => new Response("{not-json", { headers: { "Content-Type": "application/json" } })).url,
+			{ stage: "decode", failure: "malformed_response", retryable: false },
+		],
+	])("classifies %s", async (_label, url, expected) => {
+		const error = await rejectionOf((await legacyUpstream(url())).request("tools/list"));
 
 		expect(error).toBeInstanceOf(MCPTransportError);
-		if (!(error instanceof MCPTransportError)) return;
-		expect(error).toMatchObject({
-			transport: "http",
-			stage: "send",
-			failure: "reset",
-			retryable: false,
-			code: "ECONNRESET",
-		});
-		expect(error.message).not.toContain("verbose");
-	});
-
-	it("classifies a refused connection as replayable: the server never saw the request", async () => {
-		const unused = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-		const url = `http://127.0.0.1:${unused.port}/mcp`;
-		unused.stop(true);
-		const upstream = await legacyUpstream(url);
-
-		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject({
-			transport: "http",
-			stage: "connect",
-			failure: "connect",
-			retryable: true,
-		});
-	});
-
-	it("reports a body that is not JSON-RPC as a malformed response", async () => {
-		const { url } = serve(() => new Response("{not-json", { headers: { "Content-Type": "application/json" } }));
-		const upstream = await legacyUpstream(url);
-
-		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject({
-			transport: "http",
-			stage: "decode",
-			failure: "malformed_response",
-			retryable: false,
-		});
+		expect(error).toMatchObject({ transport: "http", ...expected });
+		// Without the runtime's fetch advice.
+		expect((error as Error).message).not.toContain("verbose");
 	});
 
 	it("keeps a server error's data bounded and redacted, and the trace id of its response", async () => {

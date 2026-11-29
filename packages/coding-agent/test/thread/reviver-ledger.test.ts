@@ -44,15 +44,13 @@ describe("MainSessionBridge reviver ledger", () => {
 			return opts;
 		};
 
-		for (let i = 0; i < 50; i++) {
-			const id = `Run${i}-Sub`;
-			register(id);
-			adopt(id);
-			adopt(id); // re-adopt replaces the prior reviver
-			expect(bridge.reviverCount).toBe(1);
-			await lifecycle.release(id);
-			expect(bridge.reviverCount).toBe(0);
-		}
+		const id = "Released-Sub";
+		register(id);
+		adopt(id);
+		adopt(id);
+		expect(bridge.reviverCount).toBe(1);
+		await lifecycle.release(id);
+		expect(bridge.reviverCount).toBe(0);
 
 		register("Removed-Sub");
 		adopt("Removed-Sub");

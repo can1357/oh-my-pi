@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createAssistantMessage, createUserMessage as user } from "./helpers";
 
 function userTexts(messages: readonly AgentMessage[]): string[] {
 	return messages.flatMap(message => {
@@ -13,6 +13,58 @@ function userTexts(messages: readonly AgentMessage[]): string[] {
 	});
 }
 
+/** User texts of every provider request. */
+const sent = (mock: MockModel) => mock.calls.map(call => userTexts(call.context.messages));
+const occurrences = (agent: Agent, message: AgentMessage) => agent.state.messages.filter(m => m === message).length;
+
+function setup(options: AgentOptions = {}) {
+	const mock = createMockModel({ handler: { content: ["done"] } });
+	const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, ...options });
+	return { mock, agent };
+}
+
+/** An agent whose transcript ends on an assistant turn, ready for idle queue delivery. */
+function readySetup(options: AgentOptions = {}) {
+	const ready = setup(options);
+	ready.agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+	return ready;
+}
+
+/** Drops preparation and delivers what is still queued; returns the request's user texts. */
+async function deliverUnprepared(agent: Agent, mock: MockModel): Promise<string[]> {
+	agent.prepareQueuedMessages = undefined;
+	await agent.continue();
+	return userTexts(mock.calls.at(-1)!.context.messages);
+}
+
+/** A preparation that blocks until `release()`, counting the commits that still run. */
+function blockingPreparation(agent: Agent, additions: () => AgentMessage[] = () => []) {
+	const started = Promise.withResolvers<AbortSignal>();
+	const gate = Promise.withResolvers<void>();
+	const state = { commits: 0, started: started.promise, release: () => gate.resolve() };
+	agent.prepareQueuedMessages = async (_messages, signal) => {
+		started.resolve(signal);
+		await gate.promise;
+		return {
+			commit: () => {
+				state.commits++;
+				return additions();
+			},
+		};
+	};
+	return state;
+}
+
+/** A preparation that records each batch and adds `context <n>`. */
+function contextPreparation(agent: Agent): string[][] {
+	const prepared: string[][] = [];
+	agent.prepareQueuedMessages = messages => {
+		prepared.push(userTexts(messages));
+		return { commit: () => [user(`context ${prepared.length}`)] };
+	};
+	return prepared;
+}
+
 interface QueueView {
 	steering: AgentMessage[];
 	followUp: AgentMessage[];
@@ -21,33 +73,36 @@ interface QueueView {
 
 /** The queue display's source of truth: pending queue contents plus live steering
  *  the provider already holds. Listeners recompute this on every notification. */
-function queueView(agent: Agent): QueueView {
-	return {
-		steering: [...agent.peekSteeringQueue()],
-		followUp: [...agent.peekFollowUpQueue()],
-		liveSteered: [...agent.peekLiveSteeredMessages()],
-	};
-}
+const queueView = (agent: Agent): QueueView => ({
+	steering: [...agent.peekSteeringQueue()],
+	followUp: [...agent.peekFollowUpQueue()],
+	liveSteered: [...agent.peekLiveSteeredMessages()],
+});
+const EMPTY_VIEW: QueueView = { steering: [], followUp: [], liveSteered: [] };
 
-function trackQueueViews(agent: Agent): { views: QueueView[]; latest: () => QueueView | undefined } {
+function trackQueueViews(agent: Agent) {
 	const views: QueueView[] = [];
 	agent.onQueueChange(() => views.push(queueView(agent)));
 	return { views, latest: () => views.at(-1) };
 }
 
+/** The queues are drained and the last notification matches them. */
+function expectDrained(agent: Agent, latestView: QueueView | undefined) {
+	expect(queueView(agent)).toEqual(EMPTY_VIEW);
+	expect(latestView).toEqual(EMPTY_VIEW);
+	expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
+	expect(agent.hasQueuedMessages()).toBe(false);
+}
+
 describe("queued message preparation", () => {
 	it("prepares a fresh opening steering batch after independent gates and appends context exactly once", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });
-		const first = createUserMessage("first");
-		const second = createUserMessage("second");
-		const context = createUserMessage("prepared context");
+		const { mock, agent } = setup({ steeringMode: "all" });
+		const [first, second, context] = [user("first"), user("second"), user("prepared context")];
 		const order: string[] = [];
 		const batches: (readonly AgentMessage[])[] = [];
-		const remove = agent.addBeforeQueuedMessageDequeueHook(() => {
+		agent.addBeforeQueuedMessageDequeueHook(() => {
 			order.push("removed gate");
-		});
-		remove();
+		})();
 		agent.addBeforeQueuedMessageDequeueHook(() => {
 			order.push("gate");
 			agent.steer(second);
@@ -69,77 +124,52 @@ describe("queued message preparation", () => {
 
 		expect(order).toEqual(["gate", "prepare", "commit"]);
 		expect(batches).toEqual([[first, second]]);
-		expect(mock.calls).toHaveLength(1);
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["first", "second", "prepared context"]);
-		expect(mock.calls[0].context.systemPrompt).toEqual(["prepared policy"]);
+		expect(sent(mock)).toEqual([["first", "second", "prepared context"]]);
+		expect(mock.calls[0]!.context.systemPrompt).toEqual(["prepared policy"]);
+		expect(agent.state.messages.slice(0, 3)).toEqual([first, second, context]);
 		expect(agent.state.messages[0]).toBe(first);
-		expect(agent.state.messages[1]).toBe(second);
-		expect(agent.state.messages[2]).toBe(context);
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 
-	it("prepares idle follow-up batches separately in one-at-a-time mode", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		const first = createUserMessage("first");
-		const second = createUserMessage("second");
-		const batches: (readonly AgentMessage[])[] = [];
-		agent.prepareQueuedMessages = messages => {
-			batches.push(messages);
-			return { commit: () => [createUserMessage(`context ${batches.length}`)] };
-		};
-		agent.followUp(first);
-		agent.followUp(second);
-
+	it("prepares idle follow-up batches separately in one-at-a-time mode, then later idle steering", async () => {
+		const { mock, agent } = readySetup();
+		const prepared = contextPreparation(agent);
+		agent.followUp(user("first"));
+		agent.followUp(user("second"));
+		await agent.continue();
+		agent.steer(user("idle steering"));
 		await agent.continue();
 
-		expect(batches).toEqual([[first], [second]]);
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
+		// Each batch is prepared fresh; prior batches are never replayed.
+		expect(prepared).toEqual([["first"], ["second"], ["idle steering"]]);
+		expect(sent(mock)).toEqual([
 			["first", "context 1"],
 			["first", "context 1", "second", "context 2"],
+			["first", "context 1", "second", "context 2", "idle steering", "context 3"],
 		]);
 	});
 
 	it("prepares live steering and follow-up delivery, but not the ordinary prompt", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const steer = createUserMessage("steering");
-		const followUp = createUserMessage("follow-up");
-		const prepared: string[][] = [];
-		agent.prepareQueuedMessages = messages => {
-			prepared.push(userTexts(messages));
-			return { commit: () => [createUserMessage(`context ${prepared.length}`)] };
-		};
+		const { mock, agent } = setup();
+		const prepared = contextPreparation(agent);
 		const unsubscribe = agent.subscribe(event => {
 			if (event.type !== "turn_end") return;
 			unsubscribe();
-			agent.steer(steer);
-			agent.followUp(followUp);
+			agent.steer(user("steering"));
+			agent.followUp(user("follow-up"));
 		});
 
 		await agent.prompt("ordinary");
 
 		expect(prepared).toEqual([["steering"], ["follow-up"]]);
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
-			["ordinary"],
-			["ordinary", "steering", "context 1", "follow-up", "context 2"],
-		]);
+		expect(sent(mock)).toEqual([["ordinary"], ["ordinary", "steering", "context 1", "follow-up", "context 2"]]);
 	});
 
 	it.each(["steering", "followUp"] as const)(
 		"does not leave a stale queue notification listing a delivered batch when a later %s arrives during preparation",
 		async queue => {
-			const mock = createMockModel({ handler: { content: ["done"] } });
-			const agent = new Agent({
-				streamFn: mock.stream,
-				initialState: { model: mock.model },
-				steeringMode: "all",
-				followUpMode: "all",
-			});
-			const first = createUserMessage("first");
-			const second = createUserMessage("second");
-			const later = createUserMessage("later");
+			const { mock, agent } = setup({ steeringMode: "all", followUpMode: "all" });
+			const [first, second, later] = [user("first"), user("second"), user("later")];
 			const enqueue = (message: AgentMessage) =>
 				queue === "steering" ? agent.steer(message) : agent.followUp(message);
 			const peek = () => (queue === "steering" ? agent.peekSteeringQueue() : agent.peekFollowUpQueue());
@@ -156,7 +186,7 @@ describe("queued message preparation", () => {
 					started.resolve();
 					await releasePreparation.promise;
 				}
-				return { commit: () => [createUserMessage(`prepared ${prepared.length}`)] };
+				return { commit: () => [user(`prepared ${prepared.length}`)] };
 			};
 			let modelCalls = 0;
 			agent.addBeforeModelCallHook(async () => {
@@ -171,9 +201,8 @@ describe("queued message preparation", () => {
 
 			let assertionFailed = false;
 			try {
-				// The claim must be visible before the later enqueue: a notification
-				// emitted before the claim is installed would leave an empty snapshot
-				// that the enqueue below then contradicts.
+				// The claim must be visible before the later enqueue: a notification emitted
+				// before the claim is installed would leave an empty snapshot the enqueue contradicts.
 				expect(peek()).toEqual([first, second]);
 				expect(tracked.latest()).toEqual(queueView(agent));
 
@@ -181,28 +210,23 @@ describe("queued message preparation", () => {
 				expect(peek()).toEqual([first, second, later]);
 				expect(otherPeek()).toEqual([]);
 				expect(tracked.latest()).toEqual(queueView(agent));
-				expect(prepared).toEqual([["first", "second"]]);
 
 				releasePreparation.resolve();
 				await atFirstModelCall.promise;
 
-				// The batch committed; the new notification must show only `later`,
-				// never resurrect the two originals that are already on their way to
-				// the transcript.
+				// The batch committed; the new notification must show only `later`, never
+				// resurrect the two originals already on their way to the transcript.
 				expect(prepared).toEqual([["first", "second"]]);
 				expect(mock.calls).toHaveLength(0);
 				expect(peek()).toEqual([later]);
 				expect(otherPeek()).toEqual([]);
-				const committedView = tracked.latest();
-				expect(committedView).toEqual(queueView(agent));
-				expect([...(committedView?.steering ?? []), ...(committedView?.followUp ?? [])]).not.toContain(first);
-				expect([...(committedView?.steering ?? []), ...(committedView?.followUp ?? [])]).not.toContain(second);
+				expect(tracked.latest()).toEqual(queueView(agent));
 
 				releaseModel.resolve();
 				await running;
 
 				expect(prepared).toEqual([["first", "second"], ["later"]]);
-				expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
+				expect(sent(mock)).toEqual([
 					["first", "second", "prepared 1"],
 					["first", "second", "prepared 1", "later", "prepared 2"],
 				]);
@@ -215,14 +239,8 @@ describe("queued message preparation", () => {
 					"user",
 					"assistant",
 				]);
-				expect(agent.state.messages.filter(message => message === first)).toHaveLength(1);
-				expect(agent.state.messages.filter(message => message === second)).toHaveLength(1);
-				expect(agent.state.messages.filter(message => message === later)).toHaveLength(1);
-				expect(userTexts(agent.state.messages)).toEqual(["first", "second", "prepared 1", "later", "prepared 2"]);
-				expect(queueView(agent)).toEqual({ steering: [], followUp: [], liveSteered: [] });
-				expect(tracked.latest()).toEqual(queueView(agent));
-				expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
-				expect(agent.hasQueuedMessages()).toBe(false);
+				for (const message of [first, second, later]) expect(occurrences(agent, message)).toBe(1);
+				expectDrained(agent, tracked.latest());
 			} catch (error) {
 				assertionFailed = true;
 				throw error;
@@ -237,61 +255,32 @@ describe("queued message preparation", () => {
 	);
 
 	it("notifies an accurate pending view on the no-preparation fast path and records delivered messages once", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({
-			streamFn: mock.stream,
-			initialState: { model: mock.model },
-			steeringMode: "all",
-			followUpMode: "all",
-		});
+		const { mock, agent } = setup({ steeringMode: "all", followUpMode: "all" });
 		const tracked = trackQueueViews(agent);
-		const steering = createUserMessage("fast steering");
-		const followUp = createUserMessage("fast follow-up");
+		const [steering, followUp] = [user("fast steering"), user("fast follow-up")];
 		agent.steer(steering);
 		agent.followUp(followUp);
 
 		await agent.continue();
 
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
-			["fast steering"],
-			["fast steering", "fast follow-up"],
-		]);
-		expect(userTexts(agent.state.messages)).toEqual(["fast steering", "fast follow-up"]);
-		expect(agent.state.messages.filter(message => message === steering)).toHaveLength(1);
-		expect(agent.state.messages.filter(message => message === followUp)).toHaveLength(1);
-		expect(queueView(agent)).toEqual({ steering: [], followUp: [], liveSteered: [] });
-		expect(tracked.latest()).toEqual(queueView(agent));
-		expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
-		expect(agent.hasQueuedMessages()).toBe(false);
-
-		// Once the fast path has drained both queues, a normal run must not
-		// restore anything it already recorded (no message reappears in a later
-		// notification).
-		const firstEmpty = tracked.views.findIndex(
-			view => view.steering.length === 0 && view.followUp.length === 0 && view.liveSteered.length === 0,
-		);
+		expect(sent(mock)).toEqual([["fast steering"], ["fast steering", "fast follow-up"]]);
+		expect(occurrences(agent, steering)).toBe(1);
+		expect(occurrences(agent, followUp)).toBe(1);
+		expectDrained(agent, tracked.latest());
+		// Once the fast path has drained both queues, no message reappears in a later notification.
+		const firstEmpty = tracked.views.findIndex(view => Bun.deepEquals(view, EMPTY_VIEW));
 		expect(firstEmpty).toBeGreaterThanOrEqual(0);
-		expect(
-			tracked.views
-				.slice(firstEmpty)
-				.every(view => view.steering.length === 0 && view.followUp.length === 0 && view.liveSteered.length === 0),
-		).toBe(true);
+		for (const view of tracked.views.slice(firstEmpty)) expect(view).toEqual(EMPTY_VIEW);
 	});
 
 	it.each(["abort", "throw", "replace"] as const)(
 		"restores only owned earlier batches when later preparation ends with %s",
 		async failure => {
-			const mock = createMockModel({ handler: { content: ["done"] } });
-			const agent = new Agent({
-				streamFn: mock.stream,
-				initialState: { model: mock.model },
-				steeringMode: "all",
-				followUpMode: "all",
-			});
-			const steering = createUserMessage("late steering");
-			const followUp = createUserMessage("following batch");
-			const laterSteering = createUserMessage("newer steering");
-			const laterFollowUp = createUserMessage("newer follow-up");
+			const { mock, agent } = setup({ steeringMode: "all", followUpMode: "all" });
+			const steering = user("late steering");
+			const followUp = user("following batch");
+			const laterSteering = user("newer steering");
+			const laterFollowUp = user("newer follow-up");
 			const tracked = trackQueueViews(agent);
 			const started = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
@@ -302,8 +291,7 @@ describe("queued message preparation", () => {
 				agent.followUp(followUp);
 			});
 			agent.prepareQueuedMessages = async messages => {
-				if (messages.includes(steering))
-					return { commit: () => [createUserMessage("undelivered generated context")] };
+				if (messages.includes(steering)) return { commit: () => [user("undelivered generated context")] };
 				started.resolve();
 				await release.promise;
 				if (failure === "throw") throw new Error("later preparation failed");
@@ -318,83 +306,54 @@ describe("queued message preparation", () => {
 			release.resolve();
 			await running;
 
+			const replaced = failure === "replace";
 			expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-			expect(agent.peekSteeringQueue()).toEqual(
-				failure === "replace" ? [laterSteering] : [steering, steering, laterSteering],
-			);
-			expect(agent.peekFollowUpQueue()).toEqual(failure === "replace" ? [laterFollowUp] : [followUp, laterFollowUp]);
+			expect(agent.peekSteeringQueue()).toEqual(replaced ? [laterSteering] : [steering, steering, laterSteering]);
+			expect(agent.peekFollowUpQueue()).toEqual(replaced ? [laterFollowUp] : [followUp, laterFollowUp]);
 			expect(tracked.latest()).toEqual(queueView(agent));
-			agent.prepareQueuedMessages = undefined;
-			await agent.continue();
-			expect(userTexts(mock.calls.at(-1)!.context.messages)).toEqual([
+			expect(await deliverUnprepared(agent, mock)).toEqual([
 				"ordinary",
-				...(failure === "replace" ? [] : ["late steering", "late steering"]),
+				...(replaced ? [] : ["late steering", "late steering"]),
 				"newer steering",
-				...(failure === "replace" ? [] : ["following batch"]),
+				...(replaced ? [] : ["following batch"]),
 				"newer follow-up",
 			]);
-			expect(agent.state.messages.filter(message => message === steering)).toHaveLength(
-				failure === "replace" ? 0 : 2,
-			);
-			expect(agent.state.messages.filter(message => message === followUp)).toHaveLength(
-				failure === "replace" ? 0 : 1,
-			);
-			expect(agent.state.messages.filter(message => message === laterSteering)).toHaveLength(1);
-			expect(agent.state.messages.filter(message => message === laterFollowUp)).toHaveLength(1);
-			expect(agent.hasQueuedMessages()).toBe(false);
-			expect(queueView(agent)).toEqual({ steering: [], followUp: [], liveSteered: [] });
-			expect(tracked.latest()).toEqual(queueView(agent));
+			expect(occurrences(agent, steering)).toBe(replaced ? 0 : 2);
+			expect(occurrences(agent, followUp)).toBe(replaced ? 0 : 1);
+			expect(occurrences(agent, laterSteering)).toBe(1);
+			expect(occurrences(agent, laterFollowUp)).toBe(1);
+			expectDrained(agent, tracked.latest());
 		},
 	);
 
 	it("restores an aborted idle claim ahead of new enqueues without committing stale context", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, followUpMode: "all" });
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [createUserMessage("stale")];
-				},
-			};
-		};
-		const first = createUserMessage("first");
-		const second = createUserMessage("second");
-		const later = createUserMessage("later");
+		const { mock, agent } = setup({ followUpMode: "all" });
+		const preparation = blockingPreparation(agent, () => [user("stale")]);
+		const [first, second, later] = [user("first"), user("second"), user("later")];
 		agent.followUp(first);
 		agent.followUp(second);
-		const running = agent.continue();
-		const outcome = running.catch(error => error);
-		const signal = await started.promise;
+		const outcome = agent.continue().catch(error => error);
+		const signal = await preparation.started;
 		expect(agent.hasQueuedMessages()).toBe(true);
 		await expect(agent.continue()).rejects.toBeInstanceOf(AgentBusyError);
 		agent.followUp(later);
 		agent.abort();
 		expect(signal.aborted).toBe(true);
-		release.resolve();
+		preparation.release();
 		await outcome;
 
-		expect(commits).toBe(0);
+		expect(preparation.commits).toBe(0);
 		expect(mock.calls).toHaveLength(0);
 		expect(agent.peekFollowUpQueue()).toEqual([first, second, later]);
 		expect(agent.state.messages).toEqual([]);
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["first", "second", "later"]);
+		expect(await deliverUnprepared(agent, mock)).toEqual(["first", "second", "later"]);
 		expect(agent.state.messages[0]).toBe(first);
 		expect(agent.state.messages[1]).toBe(second);
 	});
 
 	it("restores a live claim on preparation failure and preserves it for the next run", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });
-		const original = createUserMessage("retry me");
-		const later = createUserMessage("later");
+		const { mock, agent } = setup({ steeringMode: "all" });
+		const [original, later] = [user("retry me"), user("later")];
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		agent.prepareQueuedMessages = async () => {
@@ -412,194 +371,155 @@ describe("queued message preparation", () => {
 		expect(mock.calls).toHaveLength(0);
 		expect(agent.peekSteeringQueue()).toEqual([original, later]);
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["ordinary", "retry me", "later"]);
+		expect(await deliverUnprepared(agent, mock)).toEqual(["ordinary", "retry me", "later"]);
 	});
 
-	it("clearing a claimed steering queue aborts preparation and never resurrects it", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [];
-				},
-			};
-		};
-		agent.steer(createUserMessage("cancelled"));
-		const running = agent.prompt("ordinary");
-		const signal = await started.promise;
-		agent.clearSteeringQueue();
+	const independent = user("independent steering");
+	it.each<{
+		name: string;
+		queue: "steer" | "followUp";
+		cancel: (agent: Agent, claimed: AgentMessage) => void;
+		verify: (agent: Agent, mock: MockModel) => Promise<void> | void;
+	}>([
+		{
+			name: "clearing a claimed steering queue aborts preparation and never resurrects it",
+			queue: "steer",
+			cancel: agent => agent.clearSteeringQueue(),
+			verify: (agent, mock) => {
+				expect(agent.peekSteeringQueue()).toEqual([]);
+				expect(sent(mock)).toEqual([["ordinary"]]);
+			},
+		},
+		...(["clearFollowUpQueue", "clearAllQueues"] as const).map(clear => ({
+			name: `${clear} cancels a pending follow-up with the correct cross-queue scope`,
+			queue: "followUp" as const,
+			cancel: (agent: Agent) => {
+				agent.steer(independent);
+				agent[clear]();
+			},
+			verify: (agent: Agent, mock: MockModel) => {
+				expect(mock.calls).toHaveLength(0);
+				expect(agent.peekFollowUpQueue()).toEqual([]);
+				expect(agent.peekSteeringQueue()).toEqual(clear === "clearAllQueues" ? [] : [independent]);
+			},
+		})),
+		{
+			name: "queue replacement promotes a claimed follow-up without allowing its stale commit",
+			queue: "followUp",
+			cancel: agent => agent.replaceQueues([...agent.peekFollowUpQueue()], []),
+			verify: async (agent, mock) => {
+				expect(agent.peekFollowUpQueue()).toEqual([]);
+				expect(userTexts(agent.peekSteeringQueue())).toEqual(["claimed"]);
+				expect(await deliverUnprepared(agent, mock)).toEqual(["claimed"]);
+			},
+		},
+		// The removal path peeks (the peek prepends the claimed batch), drops the target, and
+		// installs the rest. The claim must not survive that and deliver it anyway.
+		{
+			name: "single-queue replacement cancels the live claim it filtered a message out of",
+			queue: "followUp",
+			cancel: (agent, claimed) =>
+				agent.replaceQueue(
+					"followUp",
+					agent.peekFollowUpQueue().filter(message => message !== claimed),
+				),
+			verify: (agent, mock) => {
+				expect(agent.peekFollowUpQueue()).toEqual([]);
+				expect(sent(mock).flat()).not.toContain("claimed");
+			},
+		},
+	])("$name", async ({ queue, cancel, verify }) => {
+		const { mock, agent } = setup();
+		const preparation = blockingPreparation(agent);
+		const claimed = user("claimed");
+		agent[queue](claimed);
+		const outcome = (queue === "steer" ? agent.prompt("ordinary") : agent.continue()).catch(error => error);
+		const signal = await preparation.started;
+		cancel(agent, claimed);
 		expect(signal.aborted).toBe(true);
-		release.resolve();
-		await running;
-
-		expect(commits).toBe(0);
-		expect(agent.peekSteeringQueue()).toEqual([]);
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["ordinary"]);
-	});
-
-	it("queue replacement promotes a claimed follow-up without allowing its stale commit", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const original = createUserMessage("promoted");
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [];
-				},
-			};
-		};
-		agent.followUp(original);
-		const outcome = agent.continue().catch(error => error);
-		const signal = await started.promise;
-		agent.replaceQueues([...agent.peekFollowUpQueue()], []);
-		expect(signal.aborted).toBe(true);
-		release.resolve();
+		preparation.release();
 		await outcome;
 
-		expect(commits).toBe(0);
-		expect(agent.peekFollowUpQueue()).toEqual([]);
-		expect(agent.peekSteeringQueue()).toEqual([original]);
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["promoted"]);
-	});
-
-	it("single-queue replacement cancels the live claim it filtered a message out of", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const original = createUserMessage("removed while claimed");
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [];
-				},
-			};
-		};
-		agent.followUp(original);
-		const outcome = agent.continue().catch(error => error);
-		const signal = await started.promise;
-		// The removal path peeks (the peek prepends the claimed batch), drops the
-		// target, and installs the rest. The claim must not survive that and
-		// deliver the removed message anyway.
-		agent.replaceQueue(
-			"followUp",
-			agent.peekFollowUpQueue().filter(message => message !== original),
-		);
-		expect(signal.aborted).toBe(true);
-		release.resolve();
-		await outcome;
-
-		expect(commits).toBe(0);
-		expect(agent.peekFollowUpQueue()).toEqual([]);
-		expect(mock.calls.flatMap(call => userTexts(call.context.messages))).not.toContain("removed while claimed");
+		expect(preparation.commits).toBe(0);
+		await verify(agent, mock);
 	});
 
 	it("LIFO editor restoration removes claimed originals and preserves the rest of the batch", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, followUpMode: "all" });
-		const first = createUserMessage("first");
-		const second = createUserMessage("second");
-		const later = createUserMessage("later");
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [];
-				},
-			};
-		};
+		const { mock, agent } = setup({ followUpMode: "all" });
+		const preparation = blockingPreparation(agent);
+		const [first, second, later] = [user("first"), user("second"), user("later")];
 		agent.followUp(first);
 		agent.followUp(second);
 		const outcome = agent.continue().catch(error => error);
-		const signal = await started.promise;
+		const signal = await preparation.started;
 		agent.followUp(later);
 		expect(agent.popLastFollowUp()).toBe(later);
 		expect(signal.aborted).toBe(false);
 		expect(agent.popLastFollowUp()).toBe(second);
 		expect(signal.aborted).toBe(true);
-		release.resolve();
+		preparation.release();
 		await outcome;
 
-		expect(commits).toBe(0);
+		expect(preparation.commits).toBe(0);
 		expect(agent.peekFollowUpQueue()).toEqual([first]);
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["first"]);
+		expect(await deliverUnprepared(agent, mock)).toEqual(["first"]);
 	});
 
 	it("reset cancels a live preparation without contaminating a successor prompt", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [createUserMessage("stale")];
-				},
-			};
-		};
-		agent.steer(createUserMessage("cancelled"));
+		const { mock, agent } = setup();
+		const preparation = blockingPreparation(agent, () => [user("stale")]);
+		agent.steer(user("cancelled"));
 		const oldRun = agent.prompt("old prompt");
-		const signal = await started.promise;
+		const signal = await preparation.started;
 		agent.reset();
 		expect(signal.aborted).toBe(true);
 		agent.prepareQueuedMessages = undefined;
 		await agent.prompt("new prompt");
-		release.resolve();
+		preparation.release();
 		await oldRun;
 
-		expect(commits).toBe(0);
-		expect(mock.calls).toHaveLength(1);
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["new prompt"]);
-		expect(userTexts(agent.state.messages)).toEqual(["new prompt"]);
+		expect(preparation.commits).toBe(0);
+		expect(sent(mock)).toEqual([["new prompt"]]);
 		expect(agent.state.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		expect(userTexts(agent.state.messages)).toEqual(["new prompt"]);
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 
+	it("aborting live follow-up preparation leaves the original for a later response", async () => {
+		const { mock, agent } = setup();
+		const preparation = blockingPreparation(agent);
+		const original = user("follow-up");
+		const tracked = trackQueueViews(agent);
+		agent.followUp(original);
+		const running = agent.prompt("ordinary");
+		const signal = await preparation.started;
+		agent.abort();
+		expect(signal.aborted).toBe(true);
+		preparation.release();
+		await running;
+
+		expect(preparation.commits).toBe(0);
+		expect(mock.calls).toHaveLength(1);
+		expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
+		expect(agent.peekFollowUpQueue()).toEqual([original]);
+		expect(tracked.latest()).toEqual(queueView(agent));
+		expect(await deliverUnprepared(agent, mock)).toEqual(["ordinary", "follow-up"]);
+		expect(occurrences(agent, original)).toBe(1);
+		expectDrained(agent, tracked.latest());
+	});
+
 	it("preserves handlerless delivery, undefined preparations, and successful empty additions", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.followUp(createUserMessage("handlerless"));
+		const { mock, agent } = setup();
+		agent.followUp(user("handlerless"));
 		await agent.continue();
 		agent.prepareQueuedMessages = () => undefined;
-		agent.followUp(createUserMessage("unchanged"));
+		agent.followUp(user("unchanged"));
 		await agent.continue();
 		agent.prepareQueuedMessages = () => ({ commit: () => [] });
-		agent.followUp(createUserMessage("empty additions"));
+		agent.followUp(user("empty additions"));
 		await agent.continue();
 
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
+		expect(sent(mock)).toEqual([
 			["handlerless"],
 			["handlerless", "unchanged"],
 			["handlerless", "unchanged", "empty additions"],
@@ -611,7 +531,7 @@ describe("queued message preparation", () => {
 		const toolStarted = Promise.withResolvers<void>();
 		const releaseTool = Promise.withResolvers<void>();
 		const parameters = type({});
-		const queued = createUserMessage("queued during tool");
+		const queued = user("queued during tool");
 		let preparations = 0;
 		const tool: AgentTool<typeof parameters> = {
 			name: "wait",
@@ -634,7 +554,7 @@ describe("queued message preparation", () => {
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model, tools: [tool] } });
 		agent.prepareQueuedMessages = () => {
 			preparations++;
-			return { commit: () => [createUserMessage("prepared after tool")] };
+			return { commit: () => [user("prepared after tool")] };
 		};
 		const running = agent.prompt("start");
 		await toolStarted.promise;
@@ -644,141 +564,59 @@ describe("queued message preparation", () => {
 		await running;
 
 		expect(preparations).toBe(1);
-		expect(mock.calls).toHaveLength(2);
-		expect(userTexts(mock.calls[1].context.messages)).toEqual(["start", "queued during tool", "prepared after tool"]);
-		expect(mock.calls[1].context.messages.some(message => message.role === "toolResult")).toBe(true);
+		expect(sent(mock)[1]).toEqual(["start", "queued during tool", "prepared after tool"]);
+		expect(mock.calls[1]!.context.messages.some(message => message.role === "toolResult")).toBe(true);
 	});
 
 	it("does not prepare a batch cleared by a before-dequeue gate", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		const { mock, agent } = setup();
 		let preparations = 0;
 		agent.prepareQueuedMessages = () => {
 			preparations++;
 			return { commit: () => [] };
 		};
 		agent.addBeforeQueuedMessageDequeueHook(() => agent.clearSteeringQueue());
-		agent.steer(createUserMessage("cancelled before claim"));
+		agent.steer(user("cancelled before claim"));
 
 		await agent.prompt("ordinary");
 
 		expect(preparations).toBe(0);
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["ordinary"]);
+		expect(sent(mock)).toEqual([["ordinary"]]);
 	});
 
 	it("makes no provider call when an idle drain's follow-up is withdrawn before delivery", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.replaceMessages([createUserMessage("previous request")]);
-		agent.followUp(createUserMessage("withdrawn follow-up"));
+		const { mock, agent } = setup();
+		agent.replaceMessages([user("previous request")]);
+		agent.followUp(user("withdrawn follow-up"));
 		agent.addBeforeQueuedMessageDequeueHook(() => agent.clearFollowUpQueue());
 
 		await agent.continue(undefined, { queuedOnly: true });
 		expect(mock.calls).toHaveLength(0);
 
 		await agent.continue();
-		expect(mock.calls).toHaveLength(1);
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["previous request"]);
+		expect(sent(mock)).toEqual([["previous request"]]);
 	});
-
-	it("aborting live follow-up preparation leaves the original for a later response", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		const original = createUserMessage("follow-up");
-		const tracked = trackQueueViews(agent);
-		let commits = 0;
-		agent.prepareQueuedMessages = async (_messages, signal) => {
-			started.resolve(signal);
-			await release.promise;
-			return {
-				commit: () => {
-					commits++;
-					return [];
-				},
-			};
-		};
-		agent.followUp(original);
-		const running = agent.prompt("ordinary");
-		const signal = await started.promise;
-		agent.abort();
-		expect(signal.aborted).toBe(true);
-		release.resolve();
-		await running;
-
-		expect(commits).toBe(0);
-		expect(mock.calls).toHaveLength(1);
-		expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-		expect(agent.peekFollowUpQueue()).toEqual([original]);
-		expect(tracked.latest()).toEqual(queueView(agent));
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[1].context.messages)).toEqual(["ordinary", "follow-up"]);
-		expect(agent.state.messages.filter(message => message === original)).toHaveLength(1);
-		expect(queueView(agent)).toEqual({ steering: [], followUp: [], liveSteered: [] });
-		expect(tracked.latest()).toEqual(queueView(agent));
-	});
-
-	for (const clear of ["clearFollowUpQueue", "clearAllQueues"] as const) {
-		it(`${clear} cancels a pending follow-up with the correct cross-queue scope`, async () => {
-			const mock = createMockModel({ handler: { content: ["done"] } });
-			const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-			const started = Promise.withResolvers<AbortSignal>();
-			const release = Promise.withResolvers<void>();
-			let commits = 0;
-			agent.prepareQueuedMessages = async (_messages, signal) => {
-				started.resolve(signal);
-				await release.promise;
-				return {
-					commit: () => {
-						commits++;
-						return [];
-					},
-				};
-			};
-			agent.followUp(createUserMessage("cancelled"));
-			const outcome = agent.continue().catch(error => error);
-			const signal = await started.promise;
-			const steering = createUserMessage("independent steering");
-			agent.steer(steering);
-			agent[clear]();
-			expect(signal.aborted).toBe(true);
-			release.resolve();
-			await outcome;
-
-			expect(commits).toBe(0);
-			expect(mock.calls).toHaveLength(0);
-			expect(agent.peekFollowUpQueue()).toEqual([]);
-			expect(agent.peekSteeringQueue()).toEqual(clear === "clearAllQueues" ? [] : [steering]);
-		});
-	}
 
 	it("a cancelled commit retains originals and unwinds instead of immediately preparing them again", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const original = createUserMessage("retry after cancellation");
+		const { mock, agent } = setup();
 		let preparations = 0;
 		agent.prepareQueuedMessages = () => {
 			preparations++;
 			return { commit: () => undefined };
 		};
-		agent.steer(original);
+		agent.steer(user("retry after cancellation"));
 		await agent.prompt("ordinary");
 
 		expect(preparations).toBe(1);
 		expect(mock.calls).toHaveLength(0);
-		expect(agent.peekSteeringQueue()).toEqual([original]);
+		expect(userTexts(agent.peekSteeringQueue())).toEqual(["retry after cancellation"]);
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["ordinary", "retry after cancellation"]);
+		expect(await deliverUnprepared(agent, mock)).toEqual(["ordinary", "retry after cancellation"]);
 	});
 
 	it("a throwing synchronous commit restores the idle claim rather than losing user work", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const original = createUserMessage("retry failed commit");
+		const { mock, agent } = setup();
+		const original = user("retry failed commit");
 		agent.prepareQueuedMessages = () => ({
 			commit: () => {
 				throw new Error("commit failed");
@@ -790,40 +628,15 @@ describe("queued message preparation", () => {
 
 		expect(agent.peekFollowUpQueue()).toEqual([original]);
 		expect(mock.calls).toHaveLength(0);
-		agent.prepareQueuedMessages = undefined;
-		await agent.continue();
-		expect(userTexts(mock.calls[0].context.messages)).toEqual(["retry failed commit"]);
-	});
-
-	it("prepares fresh follow-ups and later idle steering without replaying prior batches", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		const prepared: string[][] = [];
-		agent.prepareQueuedMessages = messages => {
-			prepared.push(userTexts(messages));
-			return { commit: () => [createUserMessage(`context ${prepared.length}`)] };
-		};
-		agent.followUp(createUserMessage("opening follow-up"));
-		await agent.continue();
-		agent.steer(createUserMessage("idle steering"));
-		await agent.continue();
-
-		expect(prepared).toEqual([["opening follow-up"], ["idle steering"]]);
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
-			["opening follow-up", "context 1"],
-			["opening follow-up", "context 1", "idle steering", "context 2"],
-		]);
+		expect(await deliverUnprepared(agent, mock)).toEqual(["retry failed commit"]);
 	});
 
 	it("withdrawn batches stay out of the aborted run but a later run records them", async () => {
 		// Esc between dequeue and the next model call: the aborted run records neither the withdrawn
-		// input nor its prepared context — in the transcript or in agent_end — yet the same message
+		// input nor its prepared context (in the transcript or in agent_end), yet the same message
 		// queued again is a later run's input.
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });
-		const first = createUserMessage("first steer");
-		const second = createUserMessage("second steer");
-		const followUp = createUserMessage("follow-up");
+		const { agent } = setup({ steeringMode: "all" });
+		const [first, second, followUp] = [user("first steer"), user("second steer"), user("follow-up")];
 		agent.setOnBeforeYield(() => {
 			agent.setOnBeforeYield(undefined);
 			agent.steer(first);
@@ -831,7 +644,7 @@ describe("queued message preparation", () => {
 			agent.followUp(followUp);
 		});
 		agent.prepareQueuedMessages = messages => ({
-			commit: () => [createUserMessage(`context for ${userTexts(messages).join(" + ")}`)],
+			commit: () => [user(`context for ${userTexts(messages).join(" + ")}`)],
 		});
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -855,7 +668,7 @@ describe("queued message preparation", () => {
 		removeGate();
 
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-		expect(userTexts(ends[0])).toEqual(["ordinary"]);
+		expect(userTexts(ends[0]!)).toEqual(["ordinary"]);
 		expect(agent.hasQueuedMessages()).toBe(false);
 
 		agent.prepareQueuedMessages = undefined;
@@ -868,11 +681,8 @@ describe("queued message preparation", () => {
 
 describe("queued message gate", () => {
 	it("drops the candidates it vetoes and delivers the recomputed batch", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		const first = createUserMessage("first");
-		const second = createUserMessage("second");
+		const { mock, agent } = readySetup();
+		const [first, second] = [user("first"), user("second")];
 		const candidates: AgentMessage[][] = [];
 		const released: AgentMessage[] = [];
 		agent.queuedMessageGate = {
@@ -890,17 +700,13 @@ describe("queued message gate", () => {
 
 		expect(candidates).toEqual([[first], [second]]);
 		expect(released).toEqual([]);
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([["second"]]);
+		expect(sent(mock)).toEqual([["second"]]);
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 
 	it("releases what it claimed when the final batch no longer holds it", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		const lead = createUserMessage("lead");
-		const vetoed = createUserMessage("vetoed");
-		const tail = createUserMessage("tail");
+		const { mock, agent } = readySetup();
+		const [lead, vetoed, tail] = [user("lead"), user("vetoed"), user("tail")];
 		// One delivery unit while `vetoed` sits between the others; `lead` and `tail` alone are separate units.
 		agent.setQueuedMessageGrouping((previous, next) => (previous === lead && next === vetoed) || previous === vetoed);
 		const released: AgentMessage[] = [];
@@ -915,14 +721,12 @@ describe("queued message gate", () => {
 		await agent.continue();
 
 		expect(released).toEqual([tail]);
-		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([["lead"], ["lead", "tail"]]);
+		expect(sent(mock)).toEqual([["lead"], ["lead", "tail"]]);
 	});
 
 	it("releases a claimed batch that goes back to its queue undelivered", async () => {
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		const first = createUserMessage("first");
+		const { mock, agent } = readySetup();
+		const first = user("first");
 		const released: AgentMessage[][] = [];
 		const preparing = Promise.withResolvers<void>();
 		agent.queuedMessageGate = { claim: () => [], release: messages => released.push([...messages]) };
@@ -940,7 +744,6 @@ describe("queued message gate", () => {
 		expect(agent.popLastFollowUp()).toBe(first);
 		// Nothing is left to continue with once the only follow-up is taken back.
 		await expect(running).rejects.toThrow("Cannot continue");
-
 		expect(released).toEqual([[first]]);
 		expect(mock.calls).toHaveLength(0);
 	});

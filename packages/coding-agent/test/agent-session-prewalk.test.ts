@@ -2,25 +2,18 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { type Api, Effort, type Model } from "@oh-my-pi/pi-ai";
+import { type Api, type Context, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import {
-	dispatchToolCommand,
-	type ToolCommandDispatch,
-	type ToolCommandState,
-} from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
-import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -37,18 +30,21 @@ import {
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import {
+	dispatchToolCommand,
+	type ToolCommandDispatch,
+	type ToolCommandState,
+} from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 /**
- * Prewalk: one-way switch from the starting model to a fast/cheap target
- * at the first completed turn that starts execution — an edit/write tool,
- * or the todo-list init the plan nudge asks for — with a hidden plan nudge
- * before the switch and a hidden verify-before-finishing checklist after
- * it. This is the single mechanism that won out over fixed-turn and
- * ungated variants in benchmark testing — see the plan nudge / checklist /
- * continuation-safety-net prompts under `src/prompts/system/prewalk-*.md`.
+ * Prewalk: one-way switch from the starting model to a fast/cheap target at the first turn that starts
+ * execution (edit/write, after the todo gate), with hidden plan/checklist nudges (`src/prompts/system/prewalk-*.md`).
  */
 describe("AgentSession prewalk", () => {
 	let tempDir: TempDir;
@@ -81,58 +77,70 @@ describe("AgentSession prewalk", () => {
 		return model;
 	}
 
-	const recordToolSchema = type({});
-	const recordTool: AgentTool<typeof recordToolSchema, undefined> = {
-		name: "record",
-		label: "Record",
-		description: "Read-only step",
-		parameters: recordToolSchema,
-		async execute() {
-			return { content: [{ type: "text", text: "ok" }], details: undefined };
-		},
-	};
-	const bashToolSchema = type({});
-	const bashTool: AgentTool<typeof bashToolSchema, undefined> = {
-		name: "bash",
-		label: "Bash",
-		description: "Run a command",
-		parameters: bashToolSchema,
-		async execute() {
-			return { content: [{ type: "text", text: "ran" }], details: undefined };
-		},
-	};
-	const writeToolSchema = type({});
-	const writeTool: AgentTool<typeof writeToolSchema, undefined> = {
-		name: "write",
-		label: "Write",
-		description: "Write a file",
-		parameters: writeToolSchema,
-		async execute() {
-			return { content: [{ type: "text", text: "wrote" }], details: undefined };
-		},
-	};
-	const todoToolSchema = type({});
-	const todoTool: AgentTool<typeof todoToolSchema, undefined> = {
-		name: "todo",
-		label: "Todo",
-		description: "Track tasks",
-		parameters: todoToolSchema,
-		async execute() {
-			return { content: [{ type: "text", text: "listed" }], details: undefined };
-		},
-	};
-	const toolRegistry = new Map<string, AgentTool>([
-		[recordTool.name, recordTool as AgentTool],
-		[bashTool.name, bashTool as AgentTool],
-		[writeTool.name, writeTool as AgentTool],
-		[todoTool.name, todoTool as AgentTool],
-	]);
+	/** `openrouter/z-ai/glm-4.7` pinned to an upstream route (`@name`, or `""` for the bare model). */
+	function routed(route: string): Model<Api> {
+		const row = getBundledModel("openrouter", "z-ai/glm-4.7");
+		if (!row) throw new Error("Expected bundled OpenRouter model");
+		const model = parseModelPattern(`openrouter/z-ai/glm-4.7${route}`, [row]).model;
+		if (!model) throw new Error(`Expected routed model ${route}`);
+		return model;
+	}
+
+	const emptySchema = type({});
+	function stubTool(name: string, text: string, isError?: boolean): AgentTool {
+		return {
+			name,
+			label: name,
+			description: name,
+			parameters: emptySchema,
+			async execute() {
+				return { content: [{ type: "text", text }], details: undefined, isError };
+			},
+		};
+	}
+	const recordTool = stubTool("record", "ok");
+	const bashTool = stubTool("bash", "ran");
+	const writeTool = stubTool("write", "wrote");
+	const todoTool = stubTool("todo", "listed");
+
+	/** A `bash` tool whose result carries one tool-command dispatch at `tier`. */
+	function commandBash(tool: string, tier: string): AgentTool {
+		return {
+			...bashTool,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "command output" }],
+					details: { toolCommands: [{ tool, mode: "execute", exitCode: 0, tier }] },
+				};
+			},
+		};
+	}
 
 	function toolCall(id: string, name: string): MockResponse {
 		return { content: [{ type: "toolCall", id, name, arguments: {} }], stopReason: "toolUse" };
 	}
 
-	function createLifecycleSession(
+	/** One scripted run: each step is a tool name (a tool call) or a full response, then a final text reply. */
+	function run(tag: string, ...steps: Array<string | MockResponse>): MockResponse[] {
+		return [
+			...steps.map((step, index) => (typeof step === "string" ? toolCall(`${tag}-${index}`, step) : step)),
+			{ content: [`${tag} done`] },
+		];
+	}
+
+	const say = (text: string): MockResponse => ({ content: [text] });
+
+	/** An old task that hands off, then a fresh task that would hand off again. */
+	function twoHandoffs(): MockResponse[] {
+		return [...run("old", "todo", "write"), ...run("fresh", "todo", "write")];
+	}
+
+	/** Expected per-request model ids: `P` = primary, `T` = target. */
+	function seq(created: { primary: Model; target: Model }, plan: string): string[] {
+		return [...plan].map(step => (step === "P" ? created.primary : created.target).id);
+	}
+
+	function createSession(
 		responses: MockResponse[],
 		options: {
 			enabled?: boolean;
@@ -143,30 +151,41 @@ describe("AgentSession prewalk", () => {
 			primary?: Model;
 			target?: Model;
 			startupTarget?: Model;
+			/** Session effort before the hand-off. */
+			effort?: ConfiguredThinkingLevel;
+			/** Effort the armed prewalk hands off at. */
+			into?: ConfiguredThinkingLevel;
 			tools?: AgentTool[];
-			registry?: Map<string, AgentTool>;
+			/** Session tool registry; defaults to every stub tool. */
+			registry?: AgentTool[];
+			settings?: Record<string, unknown>;
+			toolChoice?: boolean;
 		} = {},
 	) {
 		const primary = options.primary ?? modelOrThrow("claude-sonnet-4-5");
 		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
+		const effort = options.effort ?? Effort.High;
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			extendedContext: options.extendedContext ?? false,
 			"prewalk.enabled": options.enabled ?? true,
+			...options.settings,
 		});
 		// Resolution must honor role fallback lists and the target effort suffix.
 		settings.setModelRole("smol", `anthropic/missing-model,${target.provider}/${target.id}:low`);
 		const mock = createMockModel({ responses });
 		const requested: string[] = [];
 		const requestedModels: Model[] = [];
+		const contexts: Context["messages"][] = [];
 		const nudges: string[][] = [];
+		const notices: string[] = [];
 		let requestNudges: string[] = [];
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
 				model: primary,
 				systemPrompt: ["Test"],
-				tools: options.tools ?? [todoTool as AgentTool, writeTool as AgentTool],
+				tools: options.tools ?? [todoTool, writeTool],
 				messages: [],
 				thinkingLevel: Effort.High,
 			},
@@ -176,43 +195,76 @@ describe("AgentSession prewalk", () => {
 				);
 				return convertToLlm(messages);
 			},
+			getToolChoice: options.toolChoice ? () => created.nextToolChoiceDirective() : undefined,
 			streamFn: (model, context, streamOptions) => {
 				requested.push(model.id);
 				requestedModels.push(model);
+				contexts.push(context.messages);
 				nudges.push(requestNudges);
 				return mock.stream(model, context, streamOptions);
 			},
 		});
+		const registry = options.registry ?? [recordTool, bashTool, writeTool, todoTool];
 		const created = new AgentSession({
 			agent,
 			sessionManager: options.sessionManager ?? SessionManager.inMemory(tempDir.path()),
 			settings,
 			modelRegistry,
-			toolRegistry: options.registry ?? toolRegistry,
-			thinkingLevel: Effort.High,
+			toolRegistry: new Map(registry.map(tool => [tool.name, tool])),
+			thinkingLevel: effort,
 			prewalk:
 				options.armed === false
 					? undefined
-					: { target: options.startupTarget ?? target, thinkingLevel: Effort.Low },
+					: { target: options.startupTarget ?? target, thinkingLevel: options.into ?? Effort.Low },
 			agentKind: options.agentKind,
 		});
+		created.subscribe(event => {
+			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
+		});
 		session = created;
-		return { session: created, primary, target, settings, requested, requestedModels, nudges };
+		return { session: created, primary, target, settings, requested, requestedModels, contexts, nudges, notices };
+	}
+
+	/** Runs built-in slash commands against `created`; every command must be handled. */
+	function slash(created: { session: AgentSession; settings: Settings }) {
+		const showStatus = vi.fn();
+		const ctx = {
+			session: created.session,
+			sessionManager: created.session.sessionManager,
+			settings: created.settings,
+			collabGuest: false,
+			showStatus,
+			composer: { setText: vi.fn() },
+			refreshSlashCommandState: vi.fn(),
+		} as unknown as InteractiveModeContext;
+		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
+		return {
+			showStatus,
+			run: async (command: string) => expect(await executeBuiltinSlashCommand(command, runtime)).toBe(true),
+		};
+	}
+
+	/** Holds `refreshSelectedModelMetadata` for `model` until released, so selections can race the load. */
+	function holdMetadataRefresh(model: Model) {
+		const loading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async selected => {
+			if (selected.id === model.id) {
+				loading.resolve();
+				await release.promise;
+			}
+			return selected;
+		});
+		return { loading: loading.promise, release: release.resolve };
 	}
 
 	it.each(["main", "sub"] as const)(
 		"hands off a route-only %s prewalk and journals the selected route",
 		async agentKind => {
-			const row = getBundledModel("openrouter", "z-ai/glm-4.7");
-			if (!row) throw new Error("Expected bundled OpenRouter model");
-			const source = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", [row]).model;
-			const target = parseModelPattern("openrouter/z-ai/glm-4.7@sambanova", [row]).model;
-			if (!source || !target) throw new Error("Expected routed prewalk models");
+			const source = routed("@cerebras");
+			const target = routed("@sambanova");
 			authStorage.keys.setRuntime("openrouter", "test-key");
-			const created = createLifecycleSession(
-				[toolCall("todo", "todo"), toolCall("write", "write"), { content: ["done"] }],
-				{ primary: source, target, agentKind },
-			);
+			const created = createSession(run("t", "todo", "write"), { primary: source, target, agentKind });
 			created.session.setThinkingLevel(Effort.Low);
 
 			await created.session.prompt("implement the plan");
@@ -233,55 +285,18 @@ describe("AgentSession prewalk", () => {
 	);
 
 	it("rejects a different upstream for an existing arm without partially restarting", async () => {
-		const row = getBundledModel("openrouter", "z-ai/glm-4.7");
-		if (!row) throw new Error("Expected bundled OpenRouter model");
-		const target = parseModelPattern("openrouter/z-ai/glm-4.7@cerebras", [row]).model;
-		const other = parseModelPattern("openrouter/z-ai/glm-4.7@sambanova", [row]).model;
-		if (!target || !other) throw new Error("Expected routed prewalk models");
-		const created = createLifecycleSession([], { target });
+		const target = routed("@cerebras");
+		const other = routed("@sambanova");
+		const created = createSession([], { target });
 		const active = created.session.getPrewalkState();
-		const notices: string[] = [];
-		created.session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
 
 		expect(created.session.armPrewalk({ ...target }, Effort.Low)).toBe(true);
 		expect(created.session.armPrewalk(other, Effort.Low)).toBe(false);
-		expect(notices.at(-1)).toContain("@cerebras");
+		expect(created.notices.at(-1)).toContain("@cerebras");
 		expect(await created.session.restartPrewalk(other, Effort.Medium, other, Effort.Low)).toBe("rejected");
 		expect(created.session.getPrewalkState()).toBe(active);
 		expect(created.session.model).toBe(created.primary);
 		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
-	});
-
-	it("/new restores the previous prewalk source and effort, then requires a fresh todo before handoff", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			toolCall("fresh-write-before-todo", "write"),
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
-		]);
-		await created.session.prompt("old task");
-		expect(created.session.model?.id).toBe(created.target.id);
-		expect(created.session.thinkingLevel).toBe(Effort.Low);
-		const boundary = created.requested.length;
-
-		expect(await created.session.newSession()).toBe(true);
-		expect(created.session.model?.id).toBe(created.primary.id);
-		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
-		expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
-		expect(created.session.getPrewalkState()?.thinkingLevel).toBe(Effort.Low);
-		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([
-			created.primary.id,
-			created.primary.id,
-			created.primary.id,
-			created.target.id,
-		]);
-		expect(created.nudges[boundary]).not.toContain("prewalk-checklist");
 	});
 
 	it("journals a session-fitted prewalk target and restores its source and effort on /new", async () => {
@@ -289,10 +304,7 @@ describe("AgentSession prewalk", () => {
 		if (!row) throw new Error("Expected bundled gpt-5.6-terra");
 		const target = { ...row, baseUrl: "https://prewalk.example/v1", requestModelId: "routed-terra" };
 		authStorage.keys.setRuntime("openai", "test-key");
-		const created = createLifecycleSession(
-			[toolCall("todo", "todo"), toolCall("write", "write"), { content: ["done"] }],
-			{ target, extendedContext: true },
-		);
+		const created = createSession(run("t", "todo", "write"), { target, extendedContext: true });
 		// Match the SDK's adoption path rather than mocking or copying a fitted model.
 		created.session.agent.setModelResolver(model => modelRegistry.fitContextWindow(model, created.settings));
 		const fitted = modelRegistry.fitContextWindow(target, created.settings);
@@ -316,105 +328,54 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
 	});
 
-	it("a selection made while a configured handoff loads consumes the arm and reports the cancelled switch", async () => {
-		const created = createLifecycleSession([
-			toolCall("todo", "todo"),
-			toolCall("write", "write"),
-			{ content: ["done"] },
-			toolCall("later-write", "write"),
-			{ content: ["later done"] },
-		]);
-		const notices: string[] = [];
-		created.session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
-		const loading = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
-			if (model.id === created.target.id) {
-				loading.resolve();
-				await release.promise;
-			}
-			return model;
-		});
-		const task = created.session.prompt("task");
-		await loading.promise;
+	it.each([
+		[
+			"a manual selection consumes the arm and reports the cancelled switch",
+			"select",
+			/^Prewalk: cancelled the switch/,
+		],
+		["/prewalk off cancels the switch with only the disarm notice", "off", /^Prewalk: disarmed/],
+	] as const)("while a configured handoff loads, %s", async (_case, action, notice) => {
+		const created = createSession([...run("t", "todo", "write"), ...run("later", "write")]);
 		const manual = modelOrThrow("claude-opus-4-6");
+		const { loading, release } = holdMetadataRefresh(created.target);
+		const task = created.session.prompt("task");
+		await loading;
 		try {
-			await created.session.setModel(manual);
+			if (action === "select") await created.session.setModel(manual);
+			else created.session.disarmPrewalk();
 		} finally {
-			release.resolve();
+			release();
 		}
 		await task;
 
-		expect(created.session.model?.id).toBe(manual.id);
+		const active = action === "select" ? manual : created.primary;
+		expect(created.session.model?.id).toBe(active.id);
+		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
 		expect(created.session.getPrewalkState()).toBeUndefined();
 		expect(created.nudges.flat()).not.toContain("prewalk-checklist");
-		expect(notices.filter(message => message.startsWith("Prewalk: cancelled the switch"))).toHaveLength(1);
-		expect(notices.some(message => message.startsWith("Prewalk: switched"))).toBe(false);
+		expect(created.notices.filter(message => notice.test(message))).toHaveLength(1);
+		const otherOutcome = (message: string) => /^Prewalk: (switched|cancelled)/.test(message) && !notice.test(message);
+		expect(created.notices.some(otherOutcome)).toBe(false);
 		// The consumed arm does not fire again on a later implementation action.
 		const boundary = created.requested.length;
 		await created.session.prompt("later task");
-		expect(created.requested.slice(boundary)).toEqual([manual.id, manual.id]);
-	});
-
-	it("/prewalk off while the handoff loads cancels the switch with only the disarm notice", async () => {
-		const created = createLifecycleSession([
-			toolCall("todo", "todo"),
-			toolCall("write", "write"),
-			{ content: ["done"] },
-		]);
-		const notices: string[] = [];
-		created.session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
-		const loading = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
-			if (model.id === created.target.id) {
-				loading.resolve();
-				await release.promise;
-			}
-			return model;
-		});
-		const task = created.session.prompt("task");
-		await loading.promise;
-		created.session.disarmPrewalk();
-		release.resolve();
-		await task;
-
-		expect(created.session.model?.id).toBe(created.primary.id);
-		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
-		expect(created.nudges.flat()).not.toContain("prewalk-checklist");
-		expect(notices.filter(message => message.startsWith("Prewalk: disarmed"))).toHaveLength(1);
-		expect(notices.some(message => /^Prewalk: (switched|cancelled)/.test(message))).toBe(false);
+		expect(created.requested.slice(boundary)).toEqual([active.id, active.id]);
 	});
 
 	it("/new keeps a selection made while the planning model loads instead of restoring over it", async () => {
-		const created = createLifecycleSession([
-			toolCall("todo", "todo"),
-			toolCall("write", "write"),
-			{ content: ["done"] },
-		]);
+		const created = createSession(run("t", "todo", "write"));
 		await created.session.prompt("task");
 		expect(created.session.model?.id).toBe(created.target.id);
-		const loading = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
-			if (model.id === created.primary.id) {
-				loading.resolve();
-				await release.promise;
-			}
-			return model;
-		});
+		const { loading, release } = holdMetadataRefresh(created.primary);
 		const reset = created.session.newSession();
-		await loading.promise;
+		await loading;
 		const manual = modelOrThrow("claude-opus-4-6");
 		try {
 			await created.session.setModel(manual);
 			created.session.setThinkingLevel(Effort.Medium);
 		} finally {
-			release.resolve();
+			release();
 		}
 		expect(await reset).toBe(true);
 
@@ -423,11 +384,7 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("resumes on the handoff target while retry-role lookup keeps the assigned role", async () => {
-		const created = createLifecycleSession([
-			toolCall("todo", "todo"),
-			toolCall("write", "write"),
-			{ content: ["done"] },
-		]);
+		const created = createSession(run("t", "todo", "write"));
 		const manager = created.session.sessionManager;
 		manager.appendModelChange(`${created.primary.provider}/${created.primary.id}`, "slow");
 		await created.session.prompt("task");
@@ -441,52 +398,30 @@ describe("AgentSession prewalk", () => {
 		expect(manager.getLastModelChangeRole({ skipEphemeral: true })).toBe("slow");
 	});
 
-	it("keeps the arm when a literal model ID looks like the recorded pin", () => {
-		const row = getBundledModel("openrouter", "z-ai/glm-4.7")!;
-		const selector = "openrouter/z-ai/glm-4.7@sambanova";
-		const target = parseModelPattern(selector, [row]).model!;
-		const literal = { ...row, id: `${row.id}@sambanova` };
-		const manager = SessionManager.inMemory(tempDir.path());
-		manager.appendModelChange(selector, "prewalk");
-		const created = createLifecycleSession([], { sessionManager: manager, primary: literal, target });
-
-		expect(created.session.model?.id).toBe(created.primary.id);
-		expect(created.session.getPrewalkState()?.target.id).toBe(target.id);
-	});
-
 	it.each([
-		["the bare model", "", false],
-		["a different pinned upstream", "@cerebras", true],
-	] as const)("handles a legacy bare prewalk journal restored on %s", (_case, restoredRoute, armed) => {
-		const row = getBundledModel("openrouter", "z-ai/glm-4.7");
-		if (!row) throw new Error("Expected bundled OpenRouter model");
-		const source = parseModelPattern(`openrouter/z-ai/glm-4.7${restoredRoute}`, [row]).model;
-		const target = parseModelPattern("openrouter/z-ai/glm-4.7@sambanova", [row]).model;
-		if (!source || !target) throw new Error("Expected routed prewalk models");
+		["a literal model ID that looks like the recorded pin", "openrouter/z-ai/glm-4.7@sambanova", "literal", true],
+		["a legacy bare journal restored on the bare model", "openrouter/z-ai/glm-4.7", "", false],
+		["a legacy bare journal restored on a different pinned upstream", "openrouter/z-ai/glm-4.7", "@cerebras", true],
+	] as const)("restoring a prewalk journal: %s", (_case, journal, restored, armed) => {
+		const target = routed("@sambanova");
+		const bare = routed("");
+		const primary = restored === "literal" ? { ...bare, id: `${bare.id}@sambanova` } : routed(restored);
 		const manager = SessionManager.inMemory(tempDir.path());
-		manager.appendModelChange("openrouter/z-ai/glm-4.7", "prewalk");
-		const created = createLifecycleSession([], { sessionManager: manager, primary: source, target });
+		manager.appendModelChange(journal, "prewalk");
+		const created = createSession([], { sessionManager: manager, primary, target });
 
-		if (armed) {
-			expect(created.session.getPrewalkState()?.target.compat).toEqual(target.compat);
-		} else {
-			expect(created.session.getPrewalkState()).toBeUndefined();
-		}
+		expect(created.session.model?.id).toBe(primary.id);
+		expect(created.session.getPrewalkState()?.target.compat).toEqual(armed ? target.compat : undefined);
 	});
 
-	it("/new restores the prewalk source and effort after automatic fallback and primary restoration", async () => {
+	it("/new restores the prewalk source and effort after automatic fallback and primary restoration, then requires a fresh todo", async () => {
 		const fallback = modelOrThrow("claude-opus-4-6");
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
+		const created = createSession([
+			...run("old", "todo", "write"),
 			{ throw: "rate limit exceeded retry-after-ms=200" },
-			{ content: ["fallback done"] },
-			{ content: ["restored done"] },
-			toolCall("fresh-write-before-todo", "write"),
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
+			say("fallback done"),
+			say("restored done"),
+			...run("fresh", "write", "todo", "write"),
 		]);
 		cfgRetryBaseDelayMs.override(created.settings, 5);
 		cfgRetryFallbackChains.override(created.settings, {
@@ -521,24 +456,12 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.getPrewalkState()?.thinkingLevel).toBe(Effort.Low);
 		const freshBoundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(freshBoundary)).toEqual([
-			created.primary.id,
-			created.primary.id,
-			created.primary.id,
-			created.target.id,
-		]);
+		expect(created.requested.slice(freshBoundary)).toEqual(seq(created, "PPPT"));
 		expect(created.nudges[freshBoundary]).not.toContain("prewalk-checklist");
 	});
 
 	it("/new restores automatic effort after a prewalk handoff pins target effort", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
-		]);
+		const created = createSession(twoHandoffs());
 		created.session.setThinkingLevel(AUTO_THINKING);
 		await created.session.prompt("old task");
 		expect(created.session.isAutoThinking).toBe(false);
@@ -547,22 +470,14 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 		const boundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([created.primary.id, created.primary.id, created.target.id]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPT"));
 		expect(created.session.isAutoThinking).toBe(false);
 	});
 
 	it("/new restores planning effort after an effort-only prewalk on the same model", async () => {
-		const created = createLifecycleSession(
-			[
-				toolCall("old-todo", "todo"),
-				toolCall("old-write", "write"),
-				{ content: ["old done"] },
-				toolCall("fresh-todo", "todo"),
-				toolCall("fresh-write", "write"),
-				{ content: ["fresh done"] },
-			],
-			{ target: modelOrThrow("claude-sonnet-4-5") },
-		);
+		const created = createSession(twoHandoffs(), {
+			target: modelOrThrow("claude-sonnet-4-5"),
+		});
 		await created.session.prompt("old task");
 		expect(created.session.thinkingLevel).toBe(Effort.Low);
 		expect(await created.session.newSession()).toBe(true);
@@ -575,87 +490,48 @@ describe("AgentSession prewalk", () => {
 
 	it("/new resolves the configured target instead of reusing a custom startup target", async () => {
 		const startupTarget = modelOrThrow("claude-opus-4-6");
-		const created = createLifecycleSession(
-			[
-				toolCall("old-todo", "todo"),
-				toolCall("old-write", "write"),
-				{ content: ["old done"] },
-				toolCall("fresh-todo", "todo"),
-				toolCall("fresh-write", "write"),
-				{ content: ["fresh done"] },
-			],
-			{ startupTarget },
-		);
+		const created = createSession(twoHandoffs(), {
+			startupTarget,
+		});
 		await created.session.prompt("old task");
 		expect(created.session.model?.id).toBe(startupTarget.id);
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
 		const boundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([created.primary.id, created.primary.id, created.target.id]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPT"));
 	});
 
 	it("/new before handoff clears the old todo gate and injects fresh planning guidance", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			{ content: ["old plan"] },
-			{ content: ["old done"] },
-			toolCall("fresh-write-before-todo", "write"),
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
+		const created = createSession([
+			...run("old", "todo", say("old plan")),
+			...run("fresh", "write", "todo", "write"),
 		]);
 		await created.session.prompt("old task");
 		expect(created.session.model?.id).toBe(created.primary.id);
 		const boundary = created.requested.length;
 		expect(await created.session.newSession()).toBe(true);
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([
-			created.primary.id,
-			created.primary.id,
-			created.primary.id,
-			created.target.id,
-		]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPPT"));
 		expect(created.nudges[boundary]).toEqual([]);
 		expect(created.nudges[boundary + 1]).toContain("prewalk-plan");
 	});
 
 	it("/new re-arms configured prewalk after session-only /prewalk off", async () => {
-		const created = createLifecycleSession([
-			toolCall("cancelled-write", "write"),
-			{ content: ["cancelled done"] },
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
-		]);
-		const ctx = {
-			session: created.session,
-			sessionManager: created.session.sessionManager,
-			settings: created.settings,
-			collabGuest: false,
-			showStatus: vi.fn(),
-			composer: { setText: vi.fn() },
-			refreshSlashCommandState: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		expect(await executeBuiltinSlashCommand("/prewalk off", { ctx })).toBe(true);
+		const created = createSession([...run("cancelled", "write"), ...run("fresh", "todo", "write")]);
+		await slash(created).run("/prewalk off");
 		expect(cfgPrewalkEnabled.get(created.settings)).toBe(true);
 		await created.session.prompt("cancelled task");
-		expect(created.requested).toEqual([created.primary.id, created.primary.id]);
+		expect(created.requested).toEqual(seq(created, "PP"));
 		const boundary = created.requested.length;
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([created.primary.id, created.primary.id, created.target.id]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPT"));
 	});
 
 	it("/new does not restore a prewalk source or re-arm when prewalk is disabled", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
-		]);
+		const created = createSession([...run("old", "todo", "write"), ...run("fresh", "write")]);
 		await created.session.prompt("old task");
 		cfgPrewalkEnabled.override(created.settings, false);
 		expect(await created.session.newSession()).toBe(true);
@@ -663,21 +539,13 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.getPrewalkState()).toBeUndefined();
 		const boundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([created.target.id, created.target.id]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "TT"));
 		expect(created.nudges[boundary]).toEqual([]);
 	});
 
 	it("/new drops an unfinished prewalk when disabled and a later enable needs a fresh todo", async () => {
-		const created = createLifecycleSession(
-			[
-				toolCall("old-todo", "todo"),
-				{ content: ["old plan"] },
-				{ content: ["old done"] },
-				toolCall("fresh-write-before-todo", "write"),
-				toolCall("fresh-todo", "todo"),
-				toolCall("fresh-write", "write"),
-				{ content: ["fresh done"] },
-			],
+		const created = createSession(
+			[...run("old", "todo", say("old plan")), ...run("fresh", "write", "todo", "write")],
 			{ enabled: false },
 		);
 		await created.session.prompt("old task");
@@ -686,23 +554,11 @@ describe("AgentSession prewalk", () => {
 		cfgPrewalkEnabled.override(created.settings, true);
 		const boundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([
-			created.primary.id,
-			created.primary.id,
-			created.primary.id,
-			created.target.id,
-		]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPPT"));
 	});
 
 	it("/new preserves a deliberate manual model selection after prewalk handoff", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
-		]);
+		const created = createSession(twoHandoffs());
 		await created.session.prompt("old task");
 		const manual = modelOrThrow("claude-opus-4-6");
 		await created.session.setModel(manual);
@@ -716,11 +572,7 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("/new retains handoff ownership after a failed selection and no-op role cycle", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-		]);
+		const created = createSession(run("old", "todo", "write"));
 		await created.session.prompt("old task");
 		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValueOnce(false);
 		await expect(created.session.setModel(created.target)).rejects.toThrow("No API key");
@@ -732,12 +584,7 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("/new completes and stays on the handoff model when the planning model lost its credentials", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			{ content: ["fresh done"] },
-		]);
+		const created = createSession([...run("old", "todo", "write"), say("fresh done")]);
 		await created.session.prompt("old task");
 		const oldSessionId = created.session.sessionId;
 		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockImplementation(model => model.id !== created.primary.id);
@@ -746,16 +593,11 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.model?.id).toBe(created.target.id);
 		const boundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([created.target.id]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "T"));
 	});
 
 	it("/new preserves a deliberate selection of the same handoff model and effort", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			{ content: ["fresh done"] },
-		]);
+		const created = createSession([...run("old", "todo", "write"), say("fresh done")]);
 		await created.session.prompt("old task");
 		await created.session.setModel(created.target);
 		expect(await created.session.newSession()).toBe(true);
@@ -764,18 +606,11 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.getPrewalkState()).toBeUndefined();
 		const boundary = created.requested.length;
 		await created.session.prompt("fresh task");
-		expect(created.requested.slice(boundary)).toEqual([created.target.id]);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "T"));
 	});
 
 	it("/new preserves a manual effort choice on the handoff model", async () => {
-		const created = createLifecycleSession([
-			toolCall("old-todo", "todo"),
-			toolCall("old-write", "write"),
-			{ content: ["old done"] },
-			toolCall("fresh-todo", "todo"),
-			toolCall("fresh-write", "write"),
-			{ content: ["fresh done"] },
-		]);
+		const created = createSession(twoHandoffs());
 		await created.session.prompt("old task");
 		created.session.setThinkingLevel(Effort.High);
 		expect(await created.session.newSession()).toBe(true);
@@ -786,29 +621,22 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.thinkingLevel).toBe(Effort.Low);
 	});
 
-	it("/new automatically arms only main sessions, including a startup session without prewalk", async () => {
-		const created = createLifecycleSession(
-			[toolCall("fresh-todo", "todo"), toolCall("fresh-write", "write"), { content: ["fresh done"] }],
-			{ armed: false },
-		);
-		expect(await created.session.newSession()).toBe(true);
-		await created.session.prompt("fresh task");
-		expect(created.requested).toEqual([created.primary.id, created.primary.id, created.target.id]);
-	});
-
-	it("/new does not automatically arm subagent sessions", async () => {
-		const created = createLifecycleSession([toolCall("fresh-write", "write"), { content: ["fresh done"] }], {
-			armed: false,
-			agentKind: "sub",
-		});
-		expect(await created.session.newSession()).toBe(true);
-		expect(created.session.getPrewalkState()).toBeUndefined();
-		await created.session.prompt("fresh task");
-		expect(created.requested).toEqual([created.primary.id, created.primary.id]);
-	});
+	it.each([
+		{ agentKind: "main", steps: ["todo", "write"], plan: "PPT" },
+		{ agentKind: "sub", steps: ["write"], plan: "PP" },
+	] as const)(
+		"/new on a startup session without prewalk automatically arms only main sessions ($agentKind)",
+		async ({ agentKind, steps, plan }) => {
+			const created = createSession(run("fresh", ...steps), { armed: false, agentKind });
+			expect(await created.session.newSession()).toBe(true);
+			expect(created.session.getPrewalkState() !== undefined).toBe(agentKind === "main");
+			await created.session.prompt("fresh task");
+			expect(created.requested).toEqual(seq(created, plan));
+		},
+	);
 
 	it("resuming an existing transcript does not automatically re-arm configured prewalk", async () => {
-		const created = createLifecycleSession([toolCall("resumed-write", "write"), { content: ["resumed done"] }], {
+		const created = createSession(run("resumed", "write"), {
 			armed: false,
 			sessionManager: SessionManager.create(tempDir.path(), path.join(tempDir.path(), "resume-active")),
 		});
@@ -823,344 +651,91 @@ describe("AgentSession prewalk", () => {
 		expect(await created.session.switchSession(file)).toBe(true);
 		expect(created.session.getPrewalkState()).toBeUndefined();
 		await created.session.prompt("resume task");
-		expect(created.requested).toEqual([created.target.id, created.target.id]);
+		expect(created.requested).toEqual(seq(created, "TT"));
 	});
 
-	it("prewalks at the first edit/write after the todo gate opens; bash and todo don't trigger", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// Turn 1: read-only. Turn 2: bash is excluded. Turn 3: todo opens the gate.
-		// Turn 4: write is the first post-todo edit/write, so it switches.
-		const mock = createMockModel({
-			responses: [
-				toolCall("t1", "record"),
-				toolCall("t2", "bash"),
-				toolCall("t3", "todo"),
-				toolCall("t4", "write"),
-				{ content: ["done"] },
-			],
-		});
-		const calls: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, bashTool as AgentTool, writeTool as AgentTool, todoTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, _context, options) => {
-				calls.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, _context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target },
-		});
-
-		await session.prompt("do the task");
-
-		expect(calls).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-	});
-
-	it("an edit before any todo call does not switch while a todo tool exists; the next edit after todo does", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// Turn 1: exploration. Turn 2: write while the gate is closed.
-		// Turn 3: todo opens the gate. Turn 4: write switches.
-		const mock = createMockModel({
-			responses: [
-				toolCall("t1", "record"),
-				toolCall("t2", "write"),
-				toolCall("t3", "todo"),
-				toolCall("t4", "write"),
-				{ content: ["done"] },
-			],
-		});
-		const calls: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool, todoTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, _context, options) => {
-				calls.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, _context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target },
-		});
-
-		await session.prompt("do the task");
-
-		expect(calls).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-	});
-
-	it("keeps the todo gate closed after a failed todo call", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		const failingTodoTool: AgentTool<typeof todoToolSchema, undefined> = {
-			...todoTool,
-			async execute() {
-				return {
-					content: [{ type: "text", text: "todo update failed" }],
-					details: undefined,
-					isError: true,
-				};
-			},
-		};
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "todo"), toolCall("t3", "write"), { content: ["done"] }],
-		});
-		const calls: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool, failingTodoTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				calls.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([...toolRegistry, ["todo", failingTodoTool as AgentTool]]),
-			prewalk: { target },
-		});
-
-		await session.prompt("do the task");
-
-		expect(calls).toEqual(Array(5).fill(`${primary.provider}/${primary.id}`));
-		expect(session.model?.id).toBe(primary.id);
-	});
-
-	it("forces a continuation when the plan nudge gets a text-only reply, instead of silently ending the run", async () => {
-		// Regression: the agent loop treats a turn with zero tool calls as a
-		// natural stop boundary and ends the session with no further prompting.
-		// The plan nudge explicitly asks for a prose reply, making this common
-		// right after it — observed killing production runs before any code
-		// was written. The safety net must force one more turn.
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		const mock = createMockModel({
-			responses: [
-				toolCall("t1", "record"),
-				{ content: [{ type: "text", text: "Let me think about this for a moment." }], stopReason: "stop" },
-				toolCall("t3", "write"),
-				{ content: ["done"] },
-			],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([
-				[recordTool.name, recordTool as AgentTool],
-				[writeTool.name, writeTool as AgentTool],
-			]),
-			prewalk: { target },
-		});
-
-		await session.prompt("do the task");
-
-		// All 4 turns must run — the text-only turn 2 must not end the session early.
-		expect(requested).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-	});
-
-	it("bounds a completed bash-only task to a single continuation instead of looping", async () => {
-		// Regression (#5551): with no edit/write ever run, the continuation net
-		// used to re-fire on every text-only reply, looping forever. It must
-		// fire at most once — one "continue" nudge — then let the next text-only
-		// reply end the run. No mock fallback: a stray extra turn rejects.
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// Turn 1: record (nudge injected after). Turn 2: bash — not an action
-		// tool. Turn 3: prose — the single continuation fires. Turn 4: prose
-		// again — no more continuation, run ends. A 5th call would exhaust the
-		// script and reject.
-		const mock = createMockModel({
-			responses: [
-				toolCall("t1", "record"),
-				toolCall("t2", "bash"),
-				{ content: [{ type: "text", text: "Commit complete." }], stopReason: "stop" },
-				{ content: [{ type: "text", text: "Nothing left to do." }], stopReason: "stop" },
-			],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, bashTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target },
-		});
-
-		await session.prompt("commit the current changes");
-
-		// Exactly one continuation: 4 turns, all on the primary (no edit/write,
-		// so no switch), then a clean stop.
-		expect(requested).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-		]);
-		expect(session.model?.id).toBe(primary.id);
-	});
-
-	it.each([
-		{ tier: "read", tool: "lsp" },
-		{ tier: "exec", tool: "bun-test" },
-	])("does not switch on a $tier-tier tool command (issues #7312, #19002)", async ({ tier, tool }) => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// A read-only lsp navigation or an exec-tier test run runs as a `bash`
-		// tool command; the dispatch record carries the wrapped tool's tier.
-		// Like a plain shell step, neither mutates the workspace, so neither may
-		// arm the hand-off — the model keeps investigating on the strong model.
-		// Mirrors the bounded-continuation flow: one continuation, four turns,
-		// all primary, then a clean stop.
-		const dispatchBash: AgentTool<
-			typeof writeToolSchema,
-			{ toolCommands: Array<{ tool: string; mode: string; exitCode: number; tier: string }> }
-		> = {
-			name: "bash",
-			label: "Bash",
-			description: "Run a session tool command",
-			parameters: writeToolSchema,
-			async execute() {
-				return {
-					content: [{ type: "text", text: "command output" }],
-					details: { toolCommands: [{ tool, mode: "execute", exitCode: 0, tier }] },
-				};
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				toolCall("t1", "record"),
-				toolCall("t2", "bash"),
-				{ content: [{ type: "text", text: "Still planning." }], stopReason: "stop" },
-				{ content: [{ type: "text", text: "Done planning." }], stopReason: "stop" },
-			],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, dispatchBash as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([
-				[recordTool.name, recordTool as AgentTool],
-				[dispatchBash.name, dispatchBash as AgentTool],
-			]),
-			prewalk: { target },
-		});
-
-		await session.prompt("investigate the code shape");
-
-		expect(requested).toEqual(Array(4).fill(`${primary.provider}/${primary.id}`));
-		expect(session.model?.id).toBe(primary.id);
+	// Each row scripts one run; `plan` is the model of every request (P = primary, T = target).
+	it.each<{
+		name: string;
+		tools: AgentTool[];
+		registry?: AgentTool[];
+		steps: Array<string | MockResponse>;
+		plan: string;
+	}>([
+		{
+			name: "hands off at the first edit/write after the todo gate opens; bash and todo don't trigger",
+			tools: [recordTool, bashTool, writeTool, todoTool],
+			steps: ["record", "bash", "todo", "write"],
+			plan: "PPPPT",
+		},
+		{
+			name: "an edit before any todo call does not switch while a todo tool exists; the next edit after todo does",
+			tools: [recordTool, writeTool, todoTool],
+			steps: ["record", "write", "todo", "write"],
+			plan: "PPPPT",
+		},
+		{
+			name: "keeps the todo gate closed after a failed todo call",
+			tools: [recordTool, writeTool, stubTool("todo", "todo update failed", true)],
+			registry: [recordTool, bashTool, writeTool, stubTool("todo", "todo update failed", true)],
+			steps: ["record", "todo", "write"],
+			plan: "PPPPP",
+		},
+		{
+			// Regression: a turn with zero tool calls is a natural stop boundary; right after the
+			// plan nudge (which asks for prose) it must not end the run before any code is written.
+			name: "forces a continuation when the plan nudge gets a text-only reply",
+			tools: [recordTool, writeTool],
+			registry: [recordTool, writeTool],
+			steps: ["record", say("Let me think about this for a moment."), "write"],
+			plan: "PPPT",
+		},
+		{
+			// Regression (#5551): with no edit/write ever run, the continuation net fires once, then the
+			// next text-only reply ends the run. The mock has no fallback: a stray extra turn rejects.
+			name: "bounds a completed bash-only task to a single continuation instead of looping",
+			tools: [recordTool, bashTool],
+			steps: ["record", "bash", say("Commit complete.")],
+			plan: "PPPP",
+		},
+		...[
+			{ tier: "read", tool: "lsp" },
+			{ tier: "exec", tool: "bun-test" },
+		].map(({ tier, tool }) => ({
+			// A read-only lsp navigation or an exec-tier test run does not mutate the workspace.
+			name: `does not switch on a ${tier}-tier tool command (issues #7312, #19002)`,
+			tools: [recordTool, commandBash(tool, tier)],
+			registry: [recordTool, commandBash(tool, tier)],
+			steps: ["record", "bash", say("Still planning.")],
+			plan: "PPPP",
+		})),
+		{
+			name: "switches on a write-tier tool command (issue #7312)",
+			tools: [recordTool, commandBash("lsp", "write")],
+			registry: [recordTool, commandBash("lsp", "write")],
+			steps: ["record", "bash"],
+			plan: "PPT",
+		},
+		{
+			// Regression: each tool-progress segment earns one continuation, so prose after the todo
+			// init cannot end the run before edit/write.
+			name: "re-arms continuation after tool progress between prose turns",
+			tools: [recordTool, writeTool, todoTool],
+			steps: ["record", say("Here is the plan."), "todo", say("Plan captured, starting now."), "write"],
+			plan: "PPPPPT",
+		},
+		{
+			// Regression: the gate keys on the active slate; subagents strip `todo` but keep it registered.
+			name: "skips the todo gate when todo is registered but not active",
+			tools: [recordTool, writeTool],
+			steps: ["record", "write"],
+			plan: "PPT",
+		},
+	])("$name", async ({ tools, registry, steps, plan }) => {
+		const created = createSession(run("t", ...steps), { tools, registry });
+		await created.session.prompt("do the task");
+		expect(created.requested).toEqual(seq(created, plan));
+		expect(created.session.model?.id).toBe(seq(created, plan).at(-1));
 	});
 
 	it.each([
@@ -1184,24 +759,20 @@ describe("AgentSession prewalk", () => {
 				inputSchema: { type: "object" },
 				annotations: { readOnlyHint },
 			});
+			const adapter = new CustomToolAdapter(mcp, () => {
+				throw new Error("MCP context is not used");
+			});
 			const toolCommandState: ToolCommandState = {
-				tools: new Map([
-					[
-						mcp.name,
-						new CustomToolAdapter(mcp, () => {
-							throw new Error("MCP context is not used");
-						}),
-					],
-				]),
+				tools: new Map([[mcp.name, adapter]]),
 				mountedNames: new Set([mcp.name]),
 				builtInNames: new Set(),
 				isActive: () => false,
 			};
-			const dispatchedBash: AgentTool<typeof writeToolSchema, { toolCommands: ToolCommandDispatch[] }> = {
+			const dispatchedBash: AgentTool<typeof emptySchema, { toolCommands: ToolCommandDispatch[] }> = {
 				name: "bash",
 				label: "Bash",
 				description: "MCP lookup",
-				parameters: writeToolSchema,
+				parameters: emptySchema,
 				async execute(toolCallId) {
 					const { result, dispatch } = await dispatchToolCommand(toolCommandState, mcp.name, {}, toolCallId);
 					// A tools/list_changed refresh drops the definition before the turn ends; the
@@ -1210,22 +781,8 @@ describe("AgentSession prewalk", () => {
 					return { content: result.content, details: { toolCommands: [dispatch] } };
 				},
 			};
-			const created = createLifecycleSession(
-				[
-					toolCall("todo", "todo"),
-					toolCall("lookup", "bash"),
-					toolCall("implementation", "write"),
-					{ content: ["done"] },
-				],
-				{
-					tools: [todoTool, writeTool, dispatchedBash],
-					registry: new Map<string, AgentTool>([
-						[todoTool.name, todoTool],
-						[writeTool.name, writeTool],
-						[dispatchedBash.name, dispatchedBash],
-					]),
-				},
-			);
+			const tools = [todoTool, writeTool, dispatchedBash as AgentTool];
+			const created = createSession(run("t", "todo", "bash", "write"), { tools, registry: tools });
 			await created.session.prompt("inspect projects then implement");
 			expect(mcp.approval).toBe("write");
 			expect(created.requested[2]).toBe(thirdTurnModel);
@@ -1234,13 +791,12 @@ describe("AgentSession prewalk", () => {
 	);
 
 	it("does not switch when a subagent messages its parent through write agent://", async () => {
-		// A delegate that tells its parent which files it owns has not started
-		// implementing yet: the real write tool's peer message must keep the plan on
-		// the primary, and the real file write that follows is what hands off.
+		// A delegate telling its parent which files it owns has not started implementing: the
+		// peer message keeps the plan on the primary; the real file write hands off.
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 		const agents = AgentRegistry.global();
-		const parent = createLifecycleSession([{ content: ["noted"] }], { armed: false });
+		const parent = createSession([say("noted")], { armed: false });
 		agents.register({ id: "Main", displayName: "Main", kind: "main", session: parent.session });
 		const workerTools: ToolSession = {
 			cwd: tempDir.path(),
@@ -1251,217 +807,36 @@ describe("AgentSession prewalk", () => {
 			getAgentId: () => "Worker",
 			agentRegistry: agents,
 		};
-		const write = new WriteTool(workerTools);
+		const write = new WriteTool(workerTools) as AgentTool;
 		const writeCall = (id: string, args: { path: string; content: string }): MockResponse => ({
 			content: [{ type: "toolCall", id, name: "write", arguments: args }],
 			stopReason: "toolUse",
 		});
-		const worker = createLifecycleSession(
-			[
-				toolCall("todo", "todo"),
+		const tools = [todoTool, write];
+		const worker = createSession(
+			run(
+				"t",
+				"todo",
 				writeCall("message", { path: "agent://Main", content: "I own impl.txt." }),
 				writeCall("implementation", { path: "impl.txt", content: "implemented\n" }),
-				{ content: ["done"] },
-			],
-			{
-				tools: [todoTool, write as AgentTool],
-				registry: new Map<string, AgentTool>([
-					[todoTool.name, todoTool],
-					[write.name, write as AgentTool],
-				]),
-			},
+			),
+			{ tools, registry: tools },
 		);
 		try {
 			await worker.session.prompt("coordinate with the parent, then implement");
 			await parent.session.waitForIdle();
-			const parentTranscript = JSON.stringify(parent.session.messages);
-			expect(parentTranscript).toContain("I own impl.txt.");
+			expect(JSON.stringify(parent.session.messages)).toContain("I own impl.txt.");
 		} finally {
 			await parent.session.dispose();
 			IrcBus.resetGlobalForTests();
 			AgentRegistry.resetGlobalForTests();
 		}
 		expect(await Bun.file(path.join(tempDir.path(), "impl.txt")).text()).toBe("implemented\n");
-		const primaryId = worker.primary.id;
-		expect(worker.requested).toEqual([primaryId, primaryId, primaryId, worker.target.id]);
+		expect(worker.requested).toEqual(seq(worker, "PPPT"));
 		expect(worker.session.model?.id).toBe(worker.target.id);
 	});
 
-	it("switches on a write-tier tool command (issue #7312)", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// An lsp rename is a write-tier tool command — it must arm the hand-off
-		// just like a direct edit/write: the write turn stays on the strong model,
-		// the next turn runs on the target.
-		const dispatchBash: AgentTool<
-			typeof writeToolSchema,
-			{ toolCommands: Array<{ tool: string; mode: string; exitCode: number; tier: string }> }
-		> = {
-			name: "bash",
-			label: "Bash",
-			description: "Run a write-tier tool command",
-			parameters: writeToolSchema,
-			async execute() {
-				return {
-					content: [{ type: "text", text: "renamed" }],
-					details: { toolCommands: [{ tool: "lsp", mode: "execute", exitCode: 0, tier: "write" }] },
-				};
-			},
-		};
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "bash"), { content: ["done"] }],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, dispatchBash as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([
-				[recordTool.name, recordTool as AgentTool],
-				[dispatchBash.name, dispatchBash as AgentTool],
-			]),
-			prewalk: { target },
-		});
-
-		await session.prompt("rename the symbol");
-
-		expect(requested).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-	});
-
-	it("re-arms continuation after tool progress between prose turns", async () => {
-		// Regression: a normal prewalk can split planning across several turns:
-		// prose plan, todo init, then prose before implementation. Each tool
-		// progress segment must earn one continuation so the second prose turn
-		// cannot end the run before edit/write.
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// Turn 1: read-only (nudge injected after). Turn 2: prose plan —
-		// bridged. Turn 3: todo — gate opens and re-arms the net. Turn 4:
-		// prose — bridged again. Turn 5: write — switch.
-		const mock = createMockModel({
-			responses: [
-				toolCall("t1", "record"),
-				{ content: [{ type: "text", text: "Here is the plan." }], stopReason: "stop" },
-				toolCall("t3", "todo"),
-				{ content: [{ type: "text", text: "Plan captured, starting now." }], stopReason: "stop" },
-				toolCall("t5", "write"),
-				{ content: ["done"] },
-			],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool, todoTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target },
-		});
-
-		await session.prompt("do the task");
-
-		expect(requested).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-	});
-
-	it("skips the todo gate when todo is registered but not active (subagent-style restricted slates)", async () => {
-		// Regression: the gate used to key on the tool REGISTRY, so a session
-		// whose active-tool slate excluded `todo` (subagents strip it) while the
-		// registry still contained it could never open the gate — the model
-		// cannot call an inactive tool — and prewalk never fired.
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
-		// Turn 1: read-only (nudge injected after). Turn 2: write — first
-		// edit/write must switch immediately; no todo call is possible.
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "write"), { content: ["done"] }],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				// Active slate excludes todo; the session toolRegistry still has it.
-				tools: [recordTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target },
-		});
-
-		await session.prompt("do the task");
-
-		expect(requested).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-	});
-
 	it("armPrewalk (the /prewalk slash command) pre-arms the switch for the very next edit/write", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendCustomMessageEntry(
 			"prewalk-plan",
@@ -1470,350 +845,181 @@ describe("AgentSession prewalk", () => {
 			undefined,
 			"agent",
 		);
-
-		// No `prewalk` in the session config — this simulates a session that
-		// was NOT started with --prewalk, forced on via the slash command.
-		const mock = createMockModel({ responses: [toolCall("t1", "write"), { content: ["done"] }] });
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
+		// A session NOT started with prewalk, forced on via the slash command.
+		const created = createSession(run("t", "write"), {
+			armed: false,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([[writeTool.name, writeTool as AgentTool]]),
+			tools: [writeTool],
+			registry: [writeTool],
 		});
 
 		// Arming twice back-to-back must stay a single, idempotent arm.
-		expect(session.armPrewalk(target)).toBe(true);
-		expect(session.armPrewalk(target)).toBe(true);
+		expect(created.session.armPrewalk(created.target)).toBe(true);
+		expect(created.session.armPrewalk(created.target)).toBe(true);
+		await created.session.prompt("do the task");
 
-		await session.prompt("do the task");
-
-		// Pre-armed before the first turn: the very first write call switches
-		// immediately — no second primary-model turn needed.
-		expect(requested).toEqual([`${primary.provider}/${primary.id}`, `${target.provider}/${target.id}`]);
-		expect(session.model?.id).toBe(target.id);
-		expect(
-			sessionManager
-				.buildSessionContext()
-				.messages.some(message => message.role === "custom" && message.customType === "prewalk-plan"),
-		).toBe(false);
-		// The seeded legacy entry must remain the only transcript copy; persisting
-		// the current arm's transient nudge would make this count two.
-		expect(
-			sessionManager
-				.buildSessionContext({ transcript: true })
-				.messages.filter(message => message.role === "custom" && message.customType === "prewalk-plan"),
-		).toHaveLength(1);
+		// Pre-armed before the first turn: the very first write switches immediately.
+		expect(created.requested).toEqual(seq(created, "PT"));
+		expect(created.session.model?.id).toBe(created.target.id);
+		const isPlan = (message: AgentMessage) => message.role === "custom" && message.customType === "prewalk-plan";
+		expect(sessionManager.buildSessionContext().messages.some(isPlan)).toBe(false);
+		// The seeded legacy entry stays the only transcript copy: the arm's nudge is transient.
+		expect(sessionManager.buildSessionContext({ transcript: true }).messages.filter(isPlan)).toHaveLength(1);
 	});
 
 	it("armPrewalk rejects a same-model same-effort no-op", async () => {
-		const model = modelOrThrow("claude-sonnet-4-5");
-
-		const mock = createMockModel({ responses: [{ content: ["status only"] }] });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (streamModel, _context, options) => mock.stream(streamModel, _context, options),
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: Effort.Medium,
-		});
-		const notices: string[] = [];
-		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
-
-		expect(session.armPrewalk(model, Effort.Medium)).toBe(false);
-		await session.prompt("report current status");
-
-		expect(notices.some(message => message.includes("nothing to switch"))).toBe(true);
+		const created = createSession([say("status only")], { armed: false });
+		expect(created.session.armPrewalk(created.primary, Effort.High)).toBe(false);
+		await created.session.prompt("report current status");
+		expect(created.notices.some(message => message.includes("nothing to switch"))).toBe(true);
 	});
 
 	it("/prewalk commands report success only when the requested arm becomes active", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
+		const created = createSession([], { armed: false, effort: Effort.Medium });
+		const { primary, target, settings, session: active } = created;
+		const { run: command, showStatus } = slash(created);
+		const role = (model: Model) => `${model.provider}/${model.id}:medium`;
 
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		const sessionManager = SessionManager.inMemory();
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: Effort.Medium,
-		});
-		const showStatus = vi.fn();
-		const ctx = {
-			session,
-			sessionManager,
-			settings,
-			collabGuest: false,
-			showStatus,
-			composer: { setText: vi.fn() },
-			refreshSlashCommandState: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
-
-		settings.setModelRole("smol", `${primary.provider}/${primary.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk", runtime)).toBe(true);
+		settings.setModelRole("smol", role(primary));
+		await command("/prewalk");
 		expect(showStatus).not.toHaveBeenCalled();
 
-		settings.setModelRole("smol", `${target.provider}/${target.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk", runtime)).toBe(true);
+		settings.setModelRole("smol", role(target));
+		await command("/prewalk");
 		expect(showStatus).toHaveBeenCalledTimes(1);
 		expect(showStatus).toHaveBeenCalledWith(
 			`Prewalk on: switching to ${target.provider}/${target.id} at the next edit/write (todo-gated).`,
 		);
 
 		// A different request cannot report success while the prior target remains armed.
-		settings.setModelRole("smol", `${primary.provider}/${primary.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk", runtime)).toBe(true);
+		settings.setModelRole("smol", role(primary));
+		await command("/prewalk");
 		expect(showStatus).toHaveBeenCalledTimes(1);
 
 		// Restart must not move the active model when an existing arm rejects the requested target.
-		settings.setModelRole("default", `${target.provider}/${target.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
+		settings.setModelRole("default", role(target));
+		await command("/prewalk restart");
+		expect(active.model?.id).toBe(primary.id);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
 		expect(showStatus).toHaveBeenCalledTimes(1);
 
 		// A matching arm remains active while restart restores the configured planning model.
-		await session.setModelTemporary(target, Effort.Medium, { ephemeral: true });
-		settings.setModelRole("default", `${primary.provider}/${primary.id}:medium`);
-		settings.setModelRole("smol", `${target.provider}/${target.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
+		await active.setModelTemporary(target, Effort.Medium, { ephemeral: true });
+		settings.setModelRole("default", role(primary));
+		settings.setModelRole("smol", role(target));
+		await command("/prewalk restart");
+		expect(active.model?.id).toBe(primary.id);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
 		expect(showStatus).toHaveBeenCalledTimes(2);
 
 		// If both roles now coincide, restart resets the model and clears the obsolete matching arm.
-		settings.setModelRole("default", `${target.provider}/${target.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(target.id);
-		expect(session.getPrewalkState()).toBeUndefined();
+		settings.setModelRole("default", role(target));
+		await command("/prewalk restart");
+		expect(active.model?.id).toBe(target.id);
+		expect(active.getPrewalkState()).toBeUndefined();
 		expect(
-			agent.state.messages.some(message => message.role === "custom" && message.customType === "prewalk-plan"),
+			active.agent.state.messages.some(
+				message => message.role === "custom" && message.customType === "prewalk-plan",
+			),
 		).toBe(false);
 		expect(showStatus).toHaveBeenCalledTimes(3);
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("Prewalk reset"));
 	});
 
 	it("/prewalk restart returns to @default and re-arms @smol", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
-		const mock = createMockModel({
-			responses: [
-				toolCall("first-todo", "todo"),
-				toolCall("first-write", "write"),
-				{ content: ["first done"] },
-				toolCall("second-todo", "todo"),
-				toolCall("second-write", "write"),
-				{ content: ["second done"] },
-			],
+		const created = createSession([...run("first", "todo", "write"), ...run("second", "todo", "write")], {
+			effort: Effort.Medium,
+			into: Effort.Medium,
 		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [todoTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
+		const { primary, target, settings, session: active } = created;
 		settings.setModelRole("default", `anthropic/missing-model,${primary.provider}/${primary.id}:medium`);
 		settings.setModelRole("smol", `${target.provider}/${target.id}:medium`);
-		const sessionManager = SessionManager.inMemory();
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target, thinkingLevel: Effort.Medium },
-			thinkingLevel: Effort.Medium,
-		});
+		const { run: command, showStatus } = slash(created);
 
-		await session.prompt("first task");
-		expect(session.model?.id).toBe(target.id);
-		const firstRunCallCount = requested.length;
+		await active.prompt("first task");
+		expect(active.model?.id).toBe(target.id);
+		const boundary = created.requested.length;
 
-		const showStatus = vi.fn();
-		const ctx = {
-			session,
-			sessionManager,
-			settings,
-			collabGuest: false,
-			showStatus,
-			composer: { setText: vi.fn() },
-			refreshSlashCommandState: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
-
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
+		await command("/prewalk restart");
+		expect(active.model?.id).toBe(primary.id);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
 		expect(showStatus).toHaveBeenCalledTimes(1);
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("Prewalk restarted"));
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining(`${primary.provider}/${primary.id}`));
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining(`${target.provider}/${target.id}`));
 
-		await session.prompt("second task");
-		expect(requested.slice(firstRunCallCount)).toEqual([
-			`${primary.provider}/${primary.id}`,
-			`${primary.provider}/${primary.id}`,
-			`${target.provider}/${target.id}`,
-		]);
-		expect(session.model?.id).toBe(target.id);
-
-		settings.setModelRole("smol", `${primary.provider}/${primary.id}:medium`);
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()).toBeUndefined();
-		expect(showStatus).toHaveBeenCalledTimes(2);
-		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("Prewalk reset"));
+		await active.prompt("second task");
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPT"));
+		expect(active.model?.id).toBe(target.id);
 	});
 
+	/** An unarmed session on `initial` with `@default`/`@smol` at medium effort. */
 	function createSelectorFixture(initial: Model, roles: { default: Model; smol: Model }) {
-		const mock = createMockModel({
-			responses: [toolCall("first-todo", "todo"), toolCall("first-write", "write"), { content: ["first done"] }],
+		const created = createSession(run("first", "todo", "write"), {
+			primary: initial,
+			armed: false,
+			effort: Effort.Medium,
 		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: initial,
-				systemPrompt: ["Test"],
-				tools: [todoTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => mock.stream(model, context, options),
-		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		settings.setModelRole("default", `${roles.default.provider}/${roles.default.id}:medium`);
-		settings.setModelRole("smol", `${roles.smol.provider}/${roles.smol.id}:medium`);
-		const sessionManager = SessionManager.inMemory();
-		const created = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: Effort.Medium,
-		});
-		session = created;
-		const showStatus = vi.fn();
-		const ctx = {
-			session: created,
-			sessionManager,
-			settings,
-			collabGuest: false,
-			showStatus,
-			composer: { setText: vi.fn() },
-			refreshSlashCommandState: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		return { session: created, settings, showStatus, runtime: { ctx } satisfies TuiSlashCommandRuntime };
+		created.settings.setModelRole("default", `${roles.default.provider}/${roles.default.id}:medium`);
+		created.settings.setModelRole("smol", `${roles.smol.provider}/${roles.smol.id}:medium`);
+		return { ...created, ...slash(created) };
 	}
 
 	it("prewalk.from and prewalk.into drive every bare /prewalk restart", async () => {
 		const primary = modelOrThrow("claude-sonnet-4-5");
 		const target = modelOrThrow("claude-sonnet-4-6");
 		// Both roles resolve to `target`, so the role defaults would plan on `target` and never hand off.
-		const { session, settings, showStatus, runtime } = createSelectorFixture(target, {
-			default: target,
-			smol: target,
-		});
+		const fixture = createSelectorFixture(target, { default: target, smol: target });
 		const from = `${primary.provider}/${primary.id}:medium`;
-		cfgPrewalkFrom.override(settings, from);
-		cfgPrewalkInto.override(settings, `${target.provider}/${target.id}:medium`);
+		cfgPrewalkFrom.override(fixture.settings, from);
+		cfgPrewalkInto.override(fixture.settings, `${target.provider}/${target.id}:medium`);
 
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
-		await session.prompt("first task");
-		expect(session.model?.id).toBe(target.id);
+		await fixture.run("/prewalk restart");
+		expect(fixture.session.model?.id).toBe(primary.id);
+		expect(fixture.session.getPrewalkState()?.target.id).toBe(target.id);
+		await fixture.session.prompt("first task");
+		expect(fixture.session.model?.id).toBe(target.id);
 
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
-		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining(`using ${from}`));
+		await fixture.run("/prewalk restart");
+		expect(fixture.session.model?.id).toBe(primary.id);
+		expect(fixture.session.getPrewalkState()?.target.id).toBe(target.id);
+		expect(fixture.showStatus).toHaveBeenLastCalledWith(expect.stringContaining(`using ${from}`));
 	});
 
 	it("/prewalk arguments override the configured pair for that command only", async () => {
 		const primary = modelOrThrow("claude-sonnet-4-5");
 		const target = modelOrThrow("claude-sonnet-4-6");
 		// Both roles resolve to `primary`, so the configured defaults hand off nowhere.
-		const { session, showStatus, runtime } = createSelectorFixture(primary, { default: primary, smol: primary });
+		const {
+			session: active,
+			showStatus,
+			run: command,
+		} = createSelectorFixture(primary, {
+			default: primary,
+			smol: primary,
+		});
 		const from = `${primary.provider}/${primary.id}:medium`;
 		const into = `${target.provider}/${target.id}:medium`;
 
-		expect(await executeBuiltinSlashCommand(`/prewalk ${into}`, runtime)).toBe(true);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
-		await session.prompt("first task");
-		expect(session.model?.id).toBe(target.id);
+		await command(`/prewalk ${into}`);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
+		await active.prompt("first task");
+		expect(active.model?.id).toBe(target.id);
 
 		// The override is not remembered: a bare restart uses @default → @smol, which coincide here.
-		expect(await executeBuiltinSlashCommand("/prewalk restart", runtime)).toBe(true);
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()).toBeUndefined();
+		await command("/prewalk restart");
+		expect(active.model?.id).toBe(primary.id);
+		expect(active.getPrewalkState()).toBeUndefined();
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Prewalk reset: using @default"));
 
-		expect(await executeBuiltinSlashCommand(`/prewalk restart ${from} ${into}`, runtime)).toBe(true);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
+		await command(`/prewalk restart ${from} ${into}`);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Prewalk restarted"));
 
 		// Extra arguments are rejected without touching the session.
 		const calls = showStatus.mock.calls.length;
-		expect(await executeBuiltinSlashCommand(`/prewalk restart ${from} ${into} extra`, runtime)).toBe(true);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
+		await command(`/prewalk restart ${from} ${into} extra`);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
 		expect(showStatus.mock.calls.length).toBe(calls + 1);
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Usage: /prewalk"));
 	});
@@ -1821,336 +1027,99 @@ describe("AgentSession prewalk", () => {
 	it("/prewalk accepts ^ model references for into and from", async () => {
 		const primary = modelOrThrow("claude-sonnet-4-5");
 		const target = modelOrThrow("claude-sonnet-4-6");
-		const { session, showStatus, runtime } = createSelectorFixture(primary, { default: primary, smol: primary });
-		const from = `^${primary.provider}/${primary.id}:medium`;
+		const {
+			session: active,
+			showStatus,
+			run: command,
+		} = createSelectorFixture(primary, {
+			default: primary,
+			smol: primary,
+		});
 		const into = `^${target.provider}/${target.id}:high`;
 
-		expect(await executeBuiltinSlashCommand(`/prewalk ${into}`, runtime)).toBe(true);
+		await command(`/prewalk ${into}`);
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Prewalk on"));
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
-		expect(session.getPrewalkState()?.thinkingLevel).toBe(Effort.High);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
+		expect(active.getPrewalkState()?.thinkingLevel).toBe(Effort.High);
 
-		expect(await executeBuiltinSlashCommand(`/prewalk restart ${from} ${into}`, runtime)).toBe(true);
+		await command(`/prewalk restart ^${primary.provider}/${primary.id}:medium ${into}`);
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Prewalk restarted"));
-		expect(session.model?.id).toBe(primary.id);
-		expect(session.getPrewalkState()?.target.id).toBe(target.id);
+		expect(active.model?.id).toBe(primary.id);
+		expect(active.getPrewalkState()?.target.id).toBe(target.id);
 	});
 
 	it("requires a fresh todo before a later explicit prewalk can hand off", async () => {
-		const primary = modelOrThrow("claude-sonnet-4-5");
-		const target = modelOrThrow("claude-sonnet-4-6");
+		const created = createSession([...run("first", "todo", "write"), ...run("second", "write", "todo", "write")]);
+		await created.session.prompt("first task");
+		const boundary = created.requested.length;
+		expect(created.session.model?.id).toBe(created.target.id);
 
-		const mock = createMockModel({
-			responses: [
-				toolCall("first-todo", "todo"),
-				toolCall("first-write", "write"),
-				{ content: ["first done"] },
-				toolCall("second-write-before-todo", "write"),
-				toolCall("second-todo", "todo"),
-				toolCall("second-write-after-todo", "write"),
-				{ content: ["second done"] },
-			],
-		});
-		const requested: string[] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model: primary,
-				systemPrompt: ["Test"],
-				tools: [todoTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				requested.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, options);
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			prewalk: { target },
-		});
+		created.session.armPrewalk(created.primary);
+		await created.session.prompt("second task");
 
-		await session.prompt("first task");
-		const firstRunCallCount = requested.length;
-		expect(session.model?.id).toBe(target.id);
-
-		session.armPrewalk(primary);
-		await session.prompt("second task");
-
-		expect(requested.slice(firstRunCallCount)).toEqual([
-			`${target.provider}/${target.id}`,
-			`${target.provider}/${target.id}`,
-			`${target.provider}/${target.id}`,
-			`${primary.provider}/${primary.id}`,
-		]);
-		expect(session.model?.id).toBe(primary.id);
+		expect(created.requested.slice(boundary)).toEqual(seq(created, "TTTP"));
+		expect(created.session.model?.id).toBe(created.primary.id);
 	});
 
-	it("effort-only prewalk on the same model downgrades the thinking level instead of silently skipping", async () => {
-		// Regression (#6659): the switch guard compared model identity only, so a
-		// same-model target at a cheaper thinking level (a legitimate effort
-		// downgrade, common with role aliases like `prewalk: "@task"`) was dropped
-		// as a no-op. On a reasoning model the effort is the bulk of the cost, so
-		// this must still switch.
-		const model = modelOrThrow("claude-sonnet-4-5");
-
-		// todo excluded from the active slate → the gate opens; record then write.
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "write"), { content: ["done"] }],
+	// [case, model, session effort, prewalk effort, effort after the run, announced as no-op]
+	it.each<[string, string, ConfiguredThinkingLevel, ConfiguredThinkingLevel, Effort | undefined, boolean]>([
+		// Regression (#6659): a same-model target at a cheaper effort is a real downgrade, not a no-op.
+		["an effort-only downgrade", "claude-sonnet-4-5", Effort.Medium, Effort.Low, Effort.Low, false],
+		["a genuine no-op", "claude-sonnet-4-5", Effort.Medium, Effort.Medium, Effort.Medium, true],
+		// claude-sonnet-4-6 caps at high, so an xhigh target resolves back to the active effort.
+		["a target effort clamped to the active one", "claude-sonnet-4-6", Effort.High, Effort.XHigh, Effort.High, true],
+		// `auto` and `:inherit` both resolve to an undefined effort, but `:inherit` clears per-turn classification.
+		["clearing auto mode via :inherit", "claude-sonnet-4-5", AUTO_THINKING, ThinkingLevel.Inherit, undefined, false],
+	])("same-model prewalk on %s", async (_case, model, effort, into, after, noop) => {
+		const same = modelOrThrow(model);
+		const created = createSession(run("t", "record", "write"), {
+			primary: same,
+			target: same,
+			effort,
+			into,
+			tools: [recordTool, writeTool],
 		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (streamModel, _context, options) => mock.stream(streamModel, _context, options),
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: Effort.Medium,
-			prewalk: { target: model, thinkingLevel: Effort.Low },
-		});
+		expect(created.session.isAutoThinking).toBe(effort === AUTO_THINKING);
 
-		expect(session.thinkingLevel).toBe(Effort.Medium);
+		await created.session.prompt("do the task");
 
-		await session.prompt("do the task");
-
-		// The model id never changes, but the effort drops after the first write.
-		expect(session.model?.id).toBe(model.id);
-		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(created.session.model?.id).toBe(same.id);
+		expect(created.session.isAutoThinking).toBe(false);
+		if (after) expect(created.session.thinkingLevel).toBe(after);
+		expect(created.notices.some(message => message.includes("nothing to switch"))).toBe(noop);
 	});
 
-	it("emits a notice when the prewalk target is a genuine no-op", async () => {
-		// Same model and same effective thinking level: no state change.
-		const model = modelOrThrow("claude-sonnet-4-5");
-
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "write"), { content: ["done"] }],
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (streamModel, _context, options) => mock.stream(streamModel, _context, options),
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: Effort.Medium,
-			prewalk: { target: model, thinkingLevel: Effort.Medium },
-		});
-		const notices: string[] = [];
-		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
-
-		await session.prompt("do the task");
-
-		expect(session.model?.id).toBe(model.id);
-		expect(session.thinkingLevel).toBe(Effort.Medium);
-		// The no-op is announced, not silent.
-		expect(notices.some(message => message.includes("nothing to switch"))).toBe(true);
-	});
-
-	it("treats a target effort the model clamps back to the active effort as a no-op", async () => {
-		// A model capped at high resolves an xhigh target back to high.
-		// The equal effective settings must be recognized as a no-op.
-		const model = modelOrThrow("claude-sonnet-4-6"); // supported efforts cap at high
-
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "write"), { content: ["done"] }],
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.High,
-			},
-			convertToLlm,
-			streamFn: (streamModel, _context, options) => mock.stream(streamModel, _context, options),
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: Effort.High,
-			prewalk: { target: model, thinkingLevel: Effort.XHigh },
-		});
-		const notices: string[] = [];
-		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
-
-		await session.prompt("do the task");
-
-		expect(session.thinkingLevel).toBe(Effort.High);
-		expect(notices.some(message => message.includes("nothing to switch"))).toBe(true);
-	});
-
-	it("switches when a same-model target clears auto mode even though efforts both resolve to undefined", async () => {
-		// Review edge case: session in `auto`, same-model prewalk target `:inherit`.
-		// Both selectors resolve to an `undefined` effort, but `:inherit` clears
-		// per-turn classification, so this is a real change and must switch — not
-		// collapse to a no-op.
-		const model = modelOrThrow("claude-sonnet-4-5");
-
-		const mock = createMockModel({
-			responses: [toolCall("t1", "record"), toolCall("t2", "write"), { content: ["done"] }],
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [recordTool as AgentTool, writeTool as AgentTool],
-				messages: [],
-				thinkingLevel: Effort.Medium,
-			},
-			convertToLlm,
-			streamFn: (streamModel, _context, options) => mock.stream(streamModel, _context, options),
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry,
-			thinkingLevel: AUTO_THINKING,
-			prewalk: { target: model, thinkingLevel: ThinkingLevel.Inherit },
-		});
-		const notices: string[] = [];
-		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-		});
-
-		expect(session.isAutoThinking).toBe(true);
-
-		await session.prompt("do the task");
-
-		// The hand-off clears automatic thinking.
-		expect(session.isAutoThinking).toBe(false);
-		expect(notices.some(message => message.includes("nothing to switch"))).toBe(false);
-	});
-	// With `todo.eager=always`, an armed prewalk's plan flow owns todo creation, so
-	// the forced eager-todo prelude ("call todo first this turn") must yield to the
-	// prewalk plan nudge ("write a complete plan first, then todo") instead of
+	// With `todo.eager=always`, an armed prewalk's plan flow owns todo creation, so the forced
+	// eager-todo prelude ("call todo first this turn") yields to the plan nudge instead of
 	// sending both contradictory hidden messages.
 	describe("eager-todo prelude", () => {
-		function messageText(message: AgentMessage): string {
-			if (!("content" in message)) return "";
+		function messageText(message: Context["messages"][number]): string {
 			const content = message.content;
 			if (typeof content === "string") return content;
-			if (!Array.isArray(content)) return "";
-			const parts: string[] = [];
-			for (const block of content) {
-				if (block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
-					if (typeof block.text === "string") parts.push(block.text);
-				}
-			}
-			return parts.join("\n");
+			return content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 		}
 
-		/** Runs a first-turn prompt and returns every hidden/visible text sent to the model. */
-		async function collectInjectedText(options: { prewalk: "handoff" | "noop" | "off" }): Promise<string> {
+		it.each([
+			{ prewalk: "armed", plan: true },
+			{ prewalk: "off", plan: false },
+			{ prewalk: "a no-op", plan: false },
+		] as const)("with prewalk $prewalk, the plan nudge replaces the prelude: $plan", async ({ prewalk, plan }) => {
 			const primary = modelOrThrow("claude-sonnet-4-5");
-			const handoffTarget = modelOrThrow("claude-sonnet-4-6");
-			const prewalkTarget =
-				options.prewalk === "handoff" ? handoffTarget : options.prewalk === "noop" ? primary : undefined;
-			const eagerRegistry = new Map<string, AgentTool>([
-				[recordTool.name, recordTool as AgentTool],
-				[writeTool.name, writeTool as AgentTool],
-				[todoTool.name, todoTool as AgentTool],
-			]);
-			const mock = createMockModel({
-				responses: [
-					toolCall("t1", "todo"),
-					toolCall("t2", "record"),
-					toolCall("t3", "write"),
-					{ content: ["done"] },
-				],
+			const tools = [recordTool, writeTool, todoTool];
+			const created = createSession(run("t", "todo", "record", "write"), {
+				armed: prewalk !== "off",
+				...(prewalk === "a no-op" ? { target: primary, into: Effort.High } : {}),
+				tools,
+				registry: tools,
+				toolChoice: true,
+				settings: { "todo.enabled": true, "todo.eager": "always", "todo.reminders": false },
 			});
 
-			const injected: string[] = [];
-			const agent = new Agent({
-				getApiKey: () => "test-key",
-				initialState: {
-					model: primary,
-					systemPrompt: ["Test"],
-					tools: [...eagerRegistry.values()],
-					messages: [],
-					thinkingLevel: Effort.Medium,
-				},
-				convertToLlm,
-				getToolChoice: () => eagerSession.nextToolChoiceDirective(),
-				streamFn: (model, context, streamOptions) => {
-					for (const message of context.messages) injected.push(messageText(message));
-					return mock.stream(model, context, streamOptions);
-				},
-			});
-			const eagerSession = new AgentSession({
-				agent,
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				settings: Settings.isolated({
-					"compaction.enabled": false,
-					"todo.enabled": true,
-					"todo.eager": "always",
-					"todo.reminders": false,
-				}),
-				modelRegistry,
-				toolRegistry: eagerRegistry,
-				...(prewalkTarget ? { prewalk: { target: prewalkTarget } } : {}),
-			});
+			await created.session.prompt("do the task");
 
-			await eagerSession.prompt("do the task");
-			await eagerSession.dispose();
-			return injected.join("\n---\n");
-		}
-
-		it("suppresses the forced eager-todo prelude while prewalk is armed", async () => {
-			const text = await collectInjectedText({ prewalk: "handoff" });
-			expect(text.includes("write complete plan")).toBe(true);
-			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(false);
-		});
-
-		it("still injects the forced eager-todo prelude when prewalk is not armed", async () => {
-			const text = await collectInjectedText({ prewalk: "off" });
-			expect(text.includes("write complete plan")).toBe(false);
-			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(true);
-		});
-
-		it("keeps the forced eager-todo prelude when the armed prewalk is a no-op", async () => {
-			const text = await collectInjectedText({ prewalk: "noop" });
-			expect(text.includes("write complete plan")).toBe(false);
-			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(true);
+			const text = created.contexts.flatMap(messages => messages.map(messageText)).join("\n---\n");
+			expect(text.includes("write complete plan")).toBe(plan);
+			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(!plan);
 		});
 	});
 });
