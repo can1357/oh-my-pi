@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agent Activity:** A subagent's first response now shows when the previous refresh found only its prompt ([#20989](https://github.com/can1357/oh-my-pi/pull/20989) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
