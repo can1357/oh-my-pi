@@ -1,13 +1,14 @@
 import { ValidationError } from "../../error/validation";
 import * as speechWire from "../../providers/speech-server";
 import { isSpeechApi, synthesizeSpeech } from "../../speech";
+import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
 import {
-	type AuthGatewayRouteOptions,
-	buildGatewayApiKeyResolver,
+	codedErrorResponse,
+	gatewayResponseHeaders,
 	mirrorRequestAbort,
-	recordGatewayUsage,
-} from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, readGatewayJsonBody, resolveClientIdentity } from "../http";
+	readGatewayJsonBody,
+	resolveClientIdentity,
+} from "../http";
 import { gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Request, peer: string): Promise<Response> {

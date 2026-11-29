@@ -1,13 +1,8 @@
 import type { ApiKey } from "../../auth-retry";
 import { ValidationError } from "../../error/validation";
 import type { Api, FetchImpl, Model, Usage } from "../../types";
-import {
-	type AuthGatewayRouteOptions,
-	buildGatewayApiKeyResolver,
-	mirrorRequestAbort,
-	recordGatewayUsage,
-} from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, resolveClientIdentity } from "../http";
+import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
+import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 /** What one request/response gateway route supplies to {@link handleUnaryGatewayRoute}. */

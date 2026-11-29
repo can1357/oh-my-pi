@@ -11,7 +11,6 @@ import { getInstallId } from "@oh-my-pi/pi-utils";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
-import { mirrorRequestAbort } from "./dispatch";
 
 const JSON_HEADERS = {
 	"Content-Type": "application/json",
@@ -73,6 +72,21 @@ export interface GatewayJsonRequest {
 	/** The route's 499 answer for a client that went away. */
 	aborted: () => Response;
 	body: unknown;
+}
+
+/**
+ * An `AbortController` that follows the inbound request's abort signal. Routes
+ * abort it themselves when the response body is cancelled mid-stream, which
+ * `req.signal` alone does not observe.
+ */
+export function mirrorRequestAbort(req: Request): AbortController {
+	const controller = new AbortController();
+	if (req.signal.aborted) {
+		controller.abort(req.signal.reason);
+	} else {
+		req.signal.addEventListener("abort", () => controller.abort(req.signal.reason), { once: true });
+	}
+	return controller;
 }
 
 /**

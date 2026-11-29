@@ -2,13 +2,8 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { generateImage } from "../../images";
 import { validateImageInput } from "../../images/shared";
 import * as imagesServer from "../../providers/images-server";
-import {
-	type AuthGatewayRouteOptions,
-	buildGatewayApiKeyResolver,
-	mirrorRequestAbort,
-	recordGatewayUsage,
-} from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, resolveClientIdentity } from "../http";
+import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
+import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 function isGatewayImageApi(api: string): boolean {

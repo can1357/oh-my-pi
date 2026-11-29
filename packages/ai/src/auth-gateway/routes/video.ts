@@ -3,8 +3,8 @@ import type { ResolvedApiKey } from "../../auth-retry";
 import * as videoServer from "../../providers/video-server";
 import { downloadVideo, pollVideo, submitVideo } from "../../video";
 import type { VideoJob } from "../../video/types";
-import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, mirrorRequestAbort } from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, resolveClientIdentity } from "../http";
+import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver } from "../dispatch";
+import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 interface ResolvedVideoRequest {
