@@ -12,7 +12,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
-const UNRENDERABLE_SNAPCOMPACT_TEXT = "\u{10FFFF}".repeat(10);
+const UNRENDERABLE_SNAPCOMPACT_TEXT = "\u{378}".repeat(10);
 
 interface Harness {
 	session: AgentSession;

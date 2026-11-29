@@ -114,10 +114,29 @@ describe("scanRenderability", () => {
 		expect(res.unrenderableRatio).toBe(0);
 	});
 
-	it("rejects the entire transcript when even one code point has no glyph", () => {
-		const res = snapcompact.scanRenderability(`${"a".repeat(200)}\u{10ffff}`);
+	// U+0378 is unassigned: no face has a glyph for it, so it can never share a face with the ASCII around it.
+	it("prints a stray glyph no face has as ? instead of vetoing the transcript", async () => {
+		const text = `${"a".repeat(200)}\u{378}`;
+		const res = snapcompact.scanRenderability(text);
+		expect(res.isSafe).toBe(true);
+		expect(res.unrenderableRatio).toBeCloseTo(1 / 201, 5);
+		const frames = await snapcompact.renderMany(text, {
+			shape: snapcompact.SHAPES.legacy,
+			frameSize: TEST_FRAME_SIZE,
+		});
+		expect(frames).toHaveLength(1);
+	});
+
+	it("keeps the transcript as text once more than 5% of it would fall back to ?", () => {
+		const res = snapcompact.scanRenderability(`${"a".repeat(10)}${"\u{378}".repeat(5)}`);
 		expect(res.isSafe).toBe(false);
-		expect(res.unrenderableRatio).toBe(1);
+		expect(res.unrenderableRatio).toBeCloseTo(5 / 15, 5);
+	});
+
+	it("drops noncharacters without counting them against the transcript", () => {
+		const res = snapcompact.scanRenderability(`${"a".repeat(200)}\u{10ffff}`);
+		expect(res.isSafe).toBe(true);
+		expect(res.unrenderableRatio).toBe(0);
 	});
 
 	it("ignores whitespace, ANSI, and zero-width markers in ratio calculations", () => {
@@ -1146,8 +1165,8 @@ describe("compact", () => {
 		expect(statedGrids(result.summary)).toEqual(grids);
 	});
 
-	it("keeps the entire transcript as text when one character cannot be covered", async () => {
-		const text = `${"readable history ".repeat(200)}\u{10ffff} tail`;
+	it("keeps the entire transcript as text when too many characters cannot be covered", async () => {
+		const text = `${"readable history ".repeat(100)}${"\u{378}".repeat(200)}`;
 		const options = { shape: snapcompact.SHAPES.openai, frameSize: 64, maxFrames: 1 };
 		expect(snapcompact.frames(text, options)).toBe(0);
 		expect(await snapcompact.renderMany(text, options)).toEqual([]);
@@ -1159,6 +1178,18 @@ describe("compact", () => {
 		expect(archive?.frames).toEqual([]);
 		expect(archive?.textHead).toContain(text);
 		expect(archive?.truncatedChars).toBe(0);
+	});
+
+	it("frames a history whose few uncoverable characters print as ?", async () => {
+		const text = `${"readable history ".repeat(200)}\u{378} tail`;
+		const result = await snapcompact.compact(makePreparation({ messagesToSummarize: [createUserMessage(text)] }), {
+			frameSize: TEST_FRAME_SIZE,
+			maxFrames: 5,
+		});
+		const archive = snapcompact.getPreservedArchive(result.preserveData);
+		expect(archive?.frames.length).toBeGreaterThan(0);
+		expect(archive?.text).toContain("? tail");
+		expect(archive?.text).not.toContain("\u{378}");
 	});
 
 	it("re-renders later compactions from the kept source text", async () => {
