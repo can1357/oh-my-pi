@@ -6387,7 +6387,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				skillNoticeTimer = undefined;
 				if (skillMutations.length === 0) return;
 				const summary = skillMutations.splice(0);
-				session.emitNotice("info", `auto-learn: ${summary.join(", ")}.`);
+				session.emitNotice("info", `${summary.join(", ")}.`, "auto-learn");
 			}, 200);
 		};
 
