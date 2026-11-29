@@ -26,6 +26,7 @@
 ### Fixed
 
 - LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
+- CPU profiles in `/debug` performance reports and `omp debug profile` now cover the whole capture and show idle time as `(idle)`. Before, they kept only the last fraction of a second, charged idle gaps to whichever function ran next, and stopped the event-loop watchdog's sampler for the rest of the session.
 - Two-row tables whose row names only mention words like "new" or "previous" in passing (commit summaries, for example) no longer get an auto-drawn comparison chart.
 - `edit`: a `*** Replace Block:` with no body, followed by another operation or `*** End Patch`, now deletes the block instead of failing the whole edit.
 - `/resume` opens and filters large histories more responsively. Prompt history matches by word prefix, and recent matching prompts no longer sit below weeks-old partial title matches.
