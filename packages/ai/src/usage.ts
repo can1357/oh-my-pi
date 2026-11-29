@@ -400,11 +400,17 @@ export const usageResetCreditsSchema = type({
 	"credits?": usageResetCreditDetailSchema.array(),
 });
 
+export const priorityEntitlementSchema = type({
+	available: "boolean",
+	"reason?": "string",
+});
+
 export const usageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"priorityEntitlement?": priorityEntitlementSchema,
 	"notes?": "string[]",
 	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
