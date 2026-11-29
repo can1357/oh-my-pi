@@ -16,6 +16,7 @@
 - Eval `judge()` takes `box` questions: where a target is in an attached image, as edge fractions (TypeSafe Jev 1.14+).
 - `ask` can put rapid-fire yes/no questions as a `<booldeck>` deck of `<card>`s with pictures, SVG or Mermaid diagrams: swipe right for yes, left for no, up to skip, with undo. Tern lets you throw cards with the pointer; the terminal draws them as 3D ASCII cards that tilt, fly off and settle, decided with ←/→/↑. Answers arrive as `true`/`false` per card.
 - `ask` forms draw `<pre class="mermaid">` diagrams, and the terminal now draws `<img>` pictures instead of naming them.
+- `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
 
 ### Changed
 
