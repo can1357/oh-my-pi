@@ -312,6 +312,7 @@ import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
+import { spawnRootSessionId } from "./task/root-session";
 import { isScoutSpawnable } from "./task/spawn-policy";
 import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
@@ -1019,6 +1020,11 @@ export interface CreateAgentSessionOptions {
 	parentAgentId?: string;
 	/** Identity of the live spawning session, recorded alongside its registry id. */
 	parentSessionKey?: string;
+	/**
+	 * Id of the main session whose subagent tree this session joins, which its own spawns join too
+	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
+	 */
+	rootSessionId?: string;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2768,6 +2774,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			trackEvalExecution: (execution, abortController) =>
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
+			getRootSessionId: () => options.rootSessionId,
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
@@ -5413,6 +5420,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const id = sessionManager.getSessionId?.();
 				return id ? `${id}-advisor` : null;
 			},
+			// Its spawns join the subagent tree of the session it advises, not one named by its own session id.
+			getRootSessionId: () => spawnRootSessionId(toolSession),
 			queueLaunchCompletion: notification =>
 				session?.queueLaunchCompletion(notification) ??
 				Promise.reject(new Error("Session unavailable for launch completion delivery")),

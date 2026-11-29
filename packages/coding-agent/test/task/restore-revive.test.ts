@@ -121,6 +121,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 			getSessionFile: () => mainFile,
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
 		},
 		asyncJobManager: workspace.manager,
 		settings,

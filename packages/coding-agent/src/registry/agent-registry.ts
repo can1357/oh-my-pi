@@ -57,6 +57,8 @@ export interface AgentHistorySummary {
 	/** Cumulative own-session AI credits (assistant and model_usage calls), excluding nested task results. */
 	directAiu?: AiuTotals;
 	readOnly?: boolean;
+	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
+	rootSessionId?: string;
 	/** Durable task output artifact, when the executor wrote one. */
 	outputPath?: string;
 	/** Captured isolated-worktree patch, when patch capture succeeded. */
