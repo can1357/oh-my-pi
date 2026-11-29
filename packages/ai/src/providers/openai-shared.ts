@@ -475,6 +475,32 @@ export function applyOpenAIResponsesServiceTierCost(
 }
 
 /**
+ * Record that a requested `priority` turn was served at a lower tier.
+ *
+ * Standard OpenAI Responses echoes the tier it actually ran in
+ * `response.service_tier`, so a downgrade (ineligible account, capacity) is
+ * observable instead of inferred. The marker reuses the `disabledFeatures`
+ * channel direct Anthropic uses for a rejected fast-mode turn, so sessions have
+ * one signal for "priority was asked for and not delivered".
+ *
+ * Only the official OpenAI Responses endpoint reports a served tier. Codex
+ * and relays can echo a tier unrelated to the one that served the request.
+ */
+export function markOpenAIPriorityDowngrade(
+	model: Pick<Model, "api" | "compat">,
+	output: AssistantMessage,
+	responseServiceTier: unknown,
+	requestServiceTier: unknown,
+): void {
+	const { api, compat } = model;
+	if (api !== "openai-responses" || !compat || !("officialEndpoint" in compat) || !compat.officialEndpoint) return;
+	if (requestServiceTier !== "priority") return;
+	if (typeof responseServiceTier !== "string" || responseServiceTier === "priority") return;
+	if (output.disabledFeatures?.includes("priority")) return;
+	output.disabledFeatures = [...(output.disabledFeatures ?? []), "priority"];
+}
+
+/**
  * Reconcile token-price estimates with a gateway's authoritative account charge.
  * BYOK turns (`is_byok: true`) price from the provider spend in
  * `cost_details.upstream_inference_cost` plus whatever credits charge
@@ -4188,6 +4214,12 @@ export async function processResponsesStream<TApi extends Api>(
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
 				model,
 				output.usage,
+				(response as { service_tier?: unknown } | undefined)?.service_tier,
+				options?.requestServiceTier,
+			);
+			markOpenAIPriorityDowngrade(
+				model,
+				output,
 				(response as { service_tier?: unknown } | undefined)?.service_tier,
 				options?.requestServiceTier,
 			);

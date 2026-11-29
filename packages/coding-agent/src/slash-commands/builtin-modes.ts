@@ -1,7 +1,7 @@
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import * as path from "node:path";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { type Api, type Model, serviceTierFamily } from "@oh-my-pi/pi-ai";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
 	formatModelString,
@@ -74,6 +74,15 @@ function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): Res
 	return { model, thinkingLevel };
 }
 
+/** `/fast status` label for the active model, including provider refusal. */
+function formatFastModeStatus(session: AgentSession): string {
+	const model = session.model;
+	if (!model || !serviceTierFamily(model)) return "off";
+	if (session.isUltrafastModeEnabled()) return "ultra";
+	const state = session.fastModeState();
+	return state === "active" ? "on" : state;
+}
+
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
 	const model = runtime.session.model;
 	await runtime.output(model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.");
@@ -118,21 +127,27 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
-		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
-			const arg = args.toLowerCase();
-			const legacyUltra = name === "fast" && arg === "ultra";
-			const ultra = name === "ultrafast" || legacyUltra;
-			const label = ultra ? "Ultrafast" : "Fast";
-			const ultrafastEnabled = session.isUltrafastModeEnabled();
-			const enabled = ultra ? ultrafastEnabled : !ultrafastEnabled && session.isFastModeEnabled();
-			const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
-			if (enable === undefined) return undefined;
-			const applied = ultra
-				? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
-				: session.setFastMode(enable);
-			if (!applied) return `${label} mode is unavailable for the current model.`;
-			return `${label} mode ${enable ? "enabled" : "disabled"}.`;
-		}),
+		...replyHandlers(
+			`Usage: /${name} ${name === "fast" ? "[on|off|status]" : "[on|off]"}\nCheck status with /session info.`,
+			(args, session) => {
+				const arg = args.trim().toLowerCase();
+				if (name === "fast" && arg === "status") return `Fast mode is ${formatFastModeStatus(session)}.`;
+				const legacyUltra = name === "fast" && arg === "ultra";
+				const ultra = name === "ultrafast" || legacyUltra;
+				const label = ultra ? "Ultrafast" : "Fast";
+				const ultrafastEnabled = session.isUltrafastModeEnabled();
+				const enabled = ultra
+					? ultrafastEnabled
+					: !ultrafastEnabled && (session.isFastModeEnabled() || session.fastModeState() !== "off");
+				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
+				if (enable === undefined) return undefined;
+				const applied = ultra
+					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
+					: session.setFastMode(enable);
+				if (!applied) return `${label} mode is unavailable for the current model.`;
+				return `${label} mode ${enable ? "enabled" : "disabled"}.`;
+			},
+		),
 	};
 }
 
