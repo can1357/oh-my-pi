@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the TSP picker’s `flow: "up"` for a `bar` search, which shows the first item in the bar instead of the list and lists the rest upward from the bar, and `completion`, the text accepting the selected item adds after the query, which the bar shows dimmed after it.
+- Added the TSP picker’s `flow: "up"` for a `bar` search, which lists the entries upward from the bar with the first item as the bottom row, and `completion`, the text accepting the selected item adds after the query, which the bar shows dimmed after it.
 
 ## [19.3.0] - 2026-11-28
 

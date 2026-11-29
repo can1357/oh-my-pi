@@ -1342,7 +1342,8 @@ export class Composer {
 			// opened, late async updates never yank the highlight away from the current item.
 			const lockFocus =
 				sameQuery && (Boolean(open.chosen) || (open.openedAt !== undefined && Date.now() - open.openedAt > 120));
-			// Natively the first row lives in the bar: a refresh leaves the highlight there until the user moves it.
+			// Natively the bar completes the query with the highlighted row: a refresh leaves the highlight on the
+			// first row until the user moves it, so the bar never shows a row the refresh pushed down.
 			const nextSelected = nativeRendering()
 				? kept >= 0 && open?.chosen
 					? kept
@@ -2331,7 +2332,7 @@ export class Composer {
 						search="bar"
 						flow={nativeRendering() ? "up" : undefined}
 						query={typed}
-						completion={this.#mentionCompletion(open, nativeRendering() ? mentionItems[0] : selectedItem)}
+						completion={this.#mentionCompletion(open, selectedItem)}
 						placeholder={scopeLabel ?? "Search"}
 						scopes={palette.scopes}
 						scope={palette.scope}

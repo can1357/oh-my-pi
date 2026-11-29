@@ -942,7 +942,7 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
-	it("reads natively up from the bar, which completes the query with the first row", () => {
+	it("reads natively up from the bar, which completes the query with the highlighted row", () => {
 		const files: MentionSource = {
 			id: "files",
 			label: "Files",
@@ -962,9 +962,10 @@ describe("mention scope bar in Composer", () => {
 			const ui = mentionComposer([files]);
 			ui.type("@crat");
 			expect(ui.picker()).toMatchObject({ flow: "up", query: "crat", completion: "es/" });
-			// Up walks away from the bar, to the second row; the bar keeps the first.
+			// Up walks away from the bar, to the second row, which does not extend what is typed.
 			ui.composer.handleDraftKey({ id: "up", kind: "press", raw: "\x1b[A" });
-			expect(ui.picker()).toMatchObject({ selected: "files:@docs/crate.md", completion: "es/" });
+			expect(ui.picker()?.selected).toBe("files:@docs/crate.md");
+			expect(ui.picker()?.completion).toBeUndefined();
 		});
 	});
 
