@@ -373,7 +373,11 @@ fn clone_target_cleanup_keeps_nested_repositories_and_unlinks_only_symlinks() {
 fn plain_checkout_fallback_applies_smudge_filters() {
 	let (temp, source, repo) = fixture();
 	let script = source.join("filter.sh");
-	fs::write(&script, "#!/bin/sh\ncase \"$1\" in\n\tsmudge) tr a-z A-Z ;;\n\tclean)  tr A-Z a-z ;;\nesac\n").unwrap();
+	fs::write(
+		&script,
+		"#!/bin/sh\ncase \"$1\" in\n\tsmudge) tr a-z A-Z ;;\n\tclean)  tr A-Z a-z ;;\nesac\n",
+	)
+	.unwrap();
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
@@ -381,11 +385,11 @@ fn plain_checkout_fallback_applies_smudge_filters() {
 	}
 	let script = script.display().to_string();
 	for (key, value) in [
-		("filter.t.smudge", format!("'{}' smudge", script)),
-		("filter.t.clean", format!("'{}' clean", script)),
+		("filter.t.smudge", format!("'{script}' smudge")),
+		("filter.t.clean", format!("'{script}' clean")),
 		("filter.t.required", "true".to_owned()),
 	] {
-		git(&source, &["config", &key, &value]);
+		git(&source, &["config", key, &value]);
 	}
 	write(&source, ".git/info/attributes", "*.txt filter=t\n");
 	write(&source, "b.txt", "TOKEN\n");
