@@ -11447,6 +11447,93 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9 (Debian 13, measured) looks the value of `LC_CTYPE` up as
+	/// one locale name, in `LC_CTYPE`, in `LC_ALL` and in `LANG`. `C.UTF-8;`,
+	/// `C.UTF-8;;`, `C.utf8;`, `C.;UTF-8` and `C.UTF-8@x;` load as the UTF-8
+	/// locale, so `s/I/x/I` takes the dotless `ı` for a case of `I`; `;C.UTF-8`,
+	/// `;`, `C;`, `C;.UTF-8`, `C.UTF-8;x` and the values that name several
+	/// categories (`LC_COLLATE=C;LC_CTYPE=C.UTF-8`) load nothing, so sed stays in
+	/// the C locale and leaves `ı` as it is. Regressed: the value reached
+	/// `newlocale` as it stood, which refused a `;` that the lookup drops
+	/// (`ı` stayed in `C.UTF-8;`) and read a composite as the categories it
+	/// names (`ı` became `x` in `LC_COLLATE=C;LC_CTYPE=C.UTF-8`).
+	#[test]
+	fn a_lc_ctype_value_with_a_semicolon_reads_as_gnu_sed_reads_it() {
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		if crate::locale::loads_a_locale_it_lacks() {
+			eprintln!("skipping: the system loads xx_YY.UTF-8, a locale it should lack");
+			return;
+		}
+		const UTF8: &[u8] = b"x\n";
+		const C: &[u8] = "\u{131}\n".as_bytes();
+		// `C.UTF-8@x` loads only where `C.UTF-8` is a directory: ask the system.
+		let modifier = if crate::locale::locale_loadable("C.UTF-8@x", libc::LC_CTYPE_MASK) {
+			UTF8
+		} else {
+			C
+		};
+		let mut failed = Vec::new();
+		for (value, expected) in [
+			("C.UTF-8", UTF8),
+			("C.UTF-8;", UTF8),
+			("C.UTF-8;;", UTF8),
+			("C.utf8;", UTF8),
+			("C.;UTF-8", UTF8),
+			("C.UTF-8@x;", modifier),
+			(";C.UTF-8", C),
+			(";", C),
+			("C;", C),
+			("C;.UTF-8", C),
+			("C.UTF-8;x", C),
+			("LC_COLLATE=C;LC_CTYPE=C.UTF-8", C),
+			("LC_CTYPE=C.UTF-8;LC_TIME=C", C),
+			("LC_COLLATE=C;LC_TIME=C", C),
+			("LC_CTYPE=C.UTF-8", C),
+		] {
+			for var in ["LC_CTYPE", "LC_ALL", "LANG"] {
+				let (mut host, capture) = Host::for_test("sed", "\u{131}\n", "/");
+				host.set_test_var(var, value);
+				let status = Sed { matches: test_matches(&["s/I/x/I"]) }.run(&mut host);
+				if (status, capture.stdout().as_slice()) != (0, expected) {
+					failed.push(format!("{var}={value:?}: {status}, {:?}: {}", capture.out(), capture.err()));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// A `LC_CTYPE` that names several categories and is 4,000,000 bytes long
+	/// is the C locale, and sed runs on a thread with a 2 MiB stack. No
+	/// process can pass GNU sed a value past 128 KiB, so the answer is the C
+	/// locale's by the rule of the test above. Regressed: the value reached
+	/// `newlocale`, which copies a composite onto the stack before it reads
+	/// it, and the thread died of SIGSEGV.
+	#[test]
+	fn a_lc_ctype_of_four_million_bytes_that_names_several_categories_does_not_overflow_the_stack() {
+		if crate::locale::loads_a_locale_it_lacks() {
+			eprintln!("skipping: the system loads xx_YY.UTF-8, a locale it should lack");
+			return;
+		}
+		let value = format!("LC_COLLATE=C;LC_TIME={}", "a".repeat(4_000_000));
+		let (status, out) = std::thread::Builder::new()
+			.stack_size(2 * 1024 * 1024)
+			.spawn(move || {
+				let (mut host, capture) = Host::for_test("sed", "\u{131}\n", "/");
+				host.set_test_var("LC_CTYPE", &value);
+				let status = Sed { matches: test_matches(&["s/I/x/I"]) }.run(&mut host);
+				(status, capture.stdout())
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+		assert_eq!((status, out.as_slice()), (0, "\u{131}\n".as_bytes()));
+	}
+
 	/// GNU sed 4.9 closes its `w` files in the reverse of the order it opened
 	/// them, so when two names of one file write it, the first opened writes
 	/// it last. A name that writes more than one block (the file's
