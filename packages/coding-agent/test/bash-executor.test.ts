@@ -967,7 +967,14 @@ exit 64
 		controller.abort();
 		await promise;
 
-		nativeResult.resolve({ exitCode: undefined, cancelled: true, timedOut: false, movedCwd: false, errexit: false });
+		nativeResult.resolve({
+			exitCode: undefined,
+			cancelled: true,
+			timedOut: false,
+			movedCwd: false,
+			errexit: false,
+			exited: false,
+		});
 		await Bun.sleep(0);
 		vi.restoreAllMocks();
 
@@ -1194,8 +1201,22 @@ exit 64
 		expect(result.cancelled).toBe(true);
 		expect(abortSpy).toHaveBeenCalledTimes(1);
 
-		isolatedResult.resolve({ exitCode: undefined, cancelled: true, timedOut: true, movedCwd: false, errexit: false });
-		ownerResult.resolve({ exitCode: 0, cancelled: false, timedOut: false, movedCwd: false, errexit: false });
+		isolatedResult.resolve({
+			exitCode: undefined,
+			cancelled: true,
+			timedOut: true,
+			movedCwd: false,
+			errexit: false,
+			exited: false,
+		});
+		ownerResult.resolve({
+			exitCode: 0,
+			cancelled: false,
+			timedOut: false,
+			movedCwd: false,
+			errexit: false,
+			exited: false,
+		});
 		await owner;
 	});
 
@@ -1694,6 +1715,7 @@ exit 64
 					timedOut: true,
 					movedCwd: false,
 					errexit: false,
+					exited: false,
 				});
 			}, 20);
 			return nativeResult.promise;

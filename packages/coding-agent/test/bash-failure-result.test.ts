@@ -97,6 +97,40 @@ describe("BashTool execution results", () => {
 		expect(result.content.find(c => c.type === "text")?.text).toStartWith("(no output, exit code 0)");
 	});
 
+	it("marks a call that errexit cut short, so the model sees the rest never ran", async () => {
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-errexit-abort", { command: "set -e; false; echo after" });
+
+		// The abort still reads as a plain failed exit; the notice is the only
+		// thing that tells the model the `echo` never ran (#18879).
+		expect(result.isError).toBe(true);
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).not.toContain("after");
+		expect(text).toContain("[ended by exit/errexit; remaining commands never ran]");
+		expect(text).toContain("[exit code 1]");
+	});
+
+	it("marks a call an explicit exit cut short, even when it succeeds", async () => {
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-exit-early", { command: "echo before; exit 0; echo after" });
+
+		expect(result.isError).toBeUndefined();
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).toContain("before");
+		expect(text).not.toContain("after");
+		expect(text).toContain("[ended by exit/errexit; remaining commands never ran]");
+	});
+
+	it("leaves a plain failing command unmarked, so only aborts carry the notice", async () => {
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-plain-fail", { command: "false; echo after" });
+
+		expect(result.isError).toBeUndefined();
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).toContain("after");
+		expect(text).not.toContain("[ended by exit/errexit");
+	});
+
 	it("returns a warning-state timeout result with one timeout notice", async () => {
 		// Keep the real native subprocess timeout path, but compress its backend
 		// deadline; BashTool must still report the user-facing one-second timeout.
@@ -221,6 +255,7 @@ describe("BashTool execution results", () => {
 				workingDir: process.cwd(),
 				movedCwd: false,
 				errexit: false,
+				exited: false,
 				minimized: {
 					filter: "lint",
 					text: "test/event-cache.e2e-spec.ts:281-405 multiple ... errors\n",
@@ -255,6 +290,7 @@ describe("BashTool execution results", () => {
 				workingDir: process.cwd(),
 				movedCwd: false,
 				errexit: false,
+				exited: false,
 				minimized: {
 					filter: "lint",
 					text: minimizedText,

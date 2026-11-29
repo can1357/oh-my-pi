@@ -6,6 +6,7 @@
 
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
 - Commit creation now accepts `hookSession` to pass the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellRunResult` now reports whether `exit` or `set -e` ended the command before its end (`exited`), so the commands after the aborting one read as never run ([#18879](https://github.com/can1357/oh-my-pi/issues/18879)).
 
 ### Fixed
 

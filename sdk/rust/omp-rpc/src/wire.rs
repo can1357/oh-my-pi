@@ -3234,6 +3234,9 @@ pub struct BashResult {
 	/// The command ended with `set -e` on; the next command starts with it off.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub errexit: Option<bool>,
+	/// `exit` or `set -e` ended the command before its end; the commands after the aborting one never ran.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exited: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 	/// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
