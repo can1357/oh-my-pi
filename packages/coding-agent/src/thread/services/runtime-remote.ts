@@ -10,7 +10,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts"
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
-import type { RemoteObject, RpcMethod } from "../rpc";
+import { REMOTE, type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
 import { localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
 
 /** Remote-object kind of a session tree's cost gate. */
@@ -72,19 +72,10 @@ export type AgentStorageProtocol = {
  * is set is mirrored here by one watch on main, made on first use, so an uncapped tree (the
  * default) checks every request without a blocking call; a capped one asks main each time.
  */
-export class RemoteCostGate implements CostGateApi {
-	readonly #remote: RemoteObject<CostGateProtocol>;
+export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "get" }) implements CostGateApi {
 	/** Main's {@link CostGateApi.capped}, kept current by the cap watch; `undefined` before it. */
 	#capped: boolean | undefined;
 	readonly #capListeners = new Set<() => void>();
-
-	constructor(remote: RemoteObject<CostGateProtocol>) {
-		this.#remote = remote;
-	}
-
-	get spent(): number {
-		return this.#remote.callSync("spent");
-	}
 
 	get capped(): boolean {
 		return this.#capped ?? this.#watchCap();
@@ -93,7 +84,7 @@ export class RemoteCostGate implements CostGateApi {
 	#watchCap(): boolean {
 		// Weak: main holds the listener until the worker exits; a collected gate ends the watch.
 		const gate = new WeakRef(this);
-		this.#capped = this.#remote.callSync("watchCap", capped => {
+		this.#capped = this[REMOTE].callSync("watchCap", capped => {
 			const target = gate.deref();
 			if (!target) return false;
 			target.#capped = capped;
@@ -121,7 +112,7 @@ export class RemoteCostGate implements CostGateApi {
 	check(): CostCapRefusal | undefined {
 		// No cap, no refusal: `CostGate.check` reads only the spend once a cap is set.
 		if (!this.capped) return undefined;
-		return this.#remote.callSync("check");
+		return this[REMOTE].callSync("check");
 	}
 
 	admit(): void {
@@ -132,7 +123,7 @@ export class RemoteCostGate implements CostGateApi {
 	/** Ordered ahead of any later {@link check} on the same link, so the next request sees the cost. */
 	record(cost: number): void {
 		if (!(cost > 0)) return;
-		this.#remote.notify("record", cost);
+		this[REMOTE].notify("record", cost);
 	}
 
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream {
@@ -233,27 +224,21 @@ export class RemoteEventBus extends EventBus {
 }
 
 /** Worker-side {@link ArtifactManagerApi}: ids and paths come from main; content is written here. */
-export class RemoteArtifactManager implements ArtifactManagerApi {
-	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
+export class RemoteArtifactManager
+	extends remoteClass<ArtifactManagerProtocol>()({ allocatePath: "call", exists: "call", getPath: "call" })
+	implements ArtifactManagerApi
+{
 	#dir: string | undefined;
 	#sessionDir: string | null | undefined;
 
-	constructor(remote: RemoteObject<ArtifactManagerProtocol>) {
-		this.#remote = remote;
-	}
-
 	get dir(): string {
-		this.#dir ??= this.#remote.callSync("dir");
+		this.#dir ??= this[REMOTE].callSync("dir");
 		return this.#dir;
 	}
 
 	get sessionDir(): string | null {
-		if (this.#sessionDir === undefined) this.#sessionDir = this.#remote.callSync("sessionDir");
+		if (this.#sessionDir === undefined) this.#sessionDir = this[REMOTE].callSync("sessionDir");
 		return this.#sessionDir;
-	}
-
-	allocatePath(): Promise<{ id: string; path: string }> {
-		return this.#remote.call("allocatePath");
 	}
 
 	async save(content: string): Promise<string> {
@@ -261,19 +246,19 @@ export class RemoteArtifactManager implements ArtifactManagerApi {
 		await writeArtifact(path, content);
 		return id;
 	}
-
-	exists(id: string): Promise<boolean> {
-		return this.#remote.call("exists", id);
-	}
-
-	getPath(id: string): Promise<string | null> {
-		return this.#remote.call("getPath", id);
-	}
 }
 
 /** Worker-side {@link AgentStorageApi}: every call runs on main's open agent.db. */
-export class RemoteAgentStorage implements AgentStorageApi {
-	readonly #remote: RemoteObject<AgentStorageProtocol>;
+export class RemoteAgentStorage
+	extends remoteClass<AgentStorageProtocol>()({
+		getCache: "callSync",
+		setCache: "notify",
+		recordModelPerf: "call",
+		getModelPerf: "callSync",
+		claimNotice: "callSync",
+	})
+	implements AgentStorageApi
+{
 	/**
 	 * Model resolution reads the usage order once per candidate list, a dozen times in one
 	 * spawn; one blocking call answers a whole synchronous pass (dropped on the next macrotask
@@ -281,46 +266,22 @@ export class RemoteAgentStorage implements AgentStorageApi {
 	 */
 	#modelUsageOrder: string[] | undefined;
 
-	constructor(remote: RemoteObject<AgentStorageProtocol>) {
-		this.#remote = remote;
-	}
-
-	getCache(key: string): string | null {
-		return this.#remote.callSync("getCache", key);
-	}
-
-	setCache(key: string, value: string, expiresAtSec: number): void {
-		this.#remote.notify("setCache", key, value, expiresAtSec);
-	}
-
 	listAuthCredentials(provider?: string, includeDisabled = false): Promise<StoredAuthCredential[]> {
-		return this.#remote.call("listAuthCredentials", provider, includeDisabled);
+		return this[REMOTE].call("listAuthCredentials", provider, includeDisabled);
 	}
 
 	recordModelUsage(modelKey: string): void {
 		this.#modelUsageOrder = undefined;
-		this.#remote.notify("recordModelUsage", modelKey);
+		this[REMOTE].notify("recordModelUsage", modelKey);
 	}
 
 	getModelUsageOrder(): string[] {
 		if (!this.#modelUsageOrder) {
-			this.#modelUsageOrder = this.#remote.callSync("getModelUsageOrder");
+			this.#modelUsageOrder = this[REMOTE].callSync("getModelUsageOrder");
 			setImmediate(() => {
 				this.#modelUsageOrder = undefined;
 			});
 		}
 		return this.#modelUsageOrder;
-	}
-
-	recordModelPerf(modelKey: string, sample: ModelPerfSample, serviceTier?: ServiceTier | null): Promise<void> {
-		return this.#remote.call("recordModelPerf", modelKey, sample, serviceTier);
-	}
-
-	getModelPerf(): Map<string, ModelPerfStats> {
-		return this.#remote.callSync("getModelPerf");
-	}
-
-	claimNotice(key: string, expiresAtMs: number): boolean {
-		return this.#remote.callSync("claimNotice", key, expiresAtMs);
 	}
 }

@@ -133,6 +133,104 @@ export type RpcServe<T, P extends RpcApi> = {
 	[K in keyof P]: (target: T, ...args: P[K]["args"]) => P[K]["result"] | Promise<P[K]["result"]>;
 };
 
+/**
+ * How a {@link remoteClass} member reaches its target: `call`, `callSync`, or `notify` with the
+ * member's arguments, or `get`, a getter reading the target's current value with `callSync`.
+ */
+export type RemoteMode = "call" | "callSync" | "notify" | "get";
+
+/**
+ * Forwarded members of a {@link remoteClass}, by local name: the mode, sending the protocol method
+ * `prefix + name`, or `[mode, method]` when the protocol names it differently.
+ */
+export type RemoteSpec = Readonly<Record<string, RemoteMode | readonly [RemoteMode, string]>>;
+
+type SpecMode<E> = E extends readonly [infer M, string] ? M : E;
+type SpecMethod<Pre extends string, L, E> = E extends readonly [RemoteMode, infer K] ? K : `${Pre}${L & string}`;
+
+/** Rejects members whose protocol method `P` lacks, and `get` members over methods that need arguments. */
+type ValidSpec<P extends RpcApi, Pre extends string, S> = {
+	readonly [L in keyof S]: SpecMethod<Pre, L, S[L]> extends infer K extends keyof P
+		? SpecMode<S[L]> extends "get"
+			? [] extends P[K]["args"]
+				? S[L]
+				: never
+			: S[L]
+		: never;
+};
+
+type RemoteMember<P extends RpcApi, M, K extends keyof P> = M extends "call"
+	? (...args: P[K]["args"]) => Promise<P[K]["result"]>
+	: M extends "callSync"
+		? (...args: P[K]["args"]) => P[K]["result"]
+		: (...args: P[K]["args"]) => void;
+
+/** Instance members a {@link remoteClass} spec `S` defines. */
+export type RemoteMembers<P extends RpcApi, Pre extends string, S> = {
+	-readonly [L in keyof S as SpecMode<S[L]> extends "get" ? never : L]: RemoteMember<
+		P,
+		SpecMode<S[L]>,
+		Extract<SpecMethod<Pre, L, S[L]>, keyof P>
+	>;
+} & {
+	readonly [L in keyof S as SpecMode<S[L]> extends "get" ? L : never]: P[Extract<
+		SpecMethod<Pre, L, S[L]>,
+		keyof P
+	>]["result"];
+};
+
+/** Key of the {@link RemoteObject} behind a {@link remoteClass} instance. */
+export const REMOTE: unique symbol = Symbol("rpc.remote");
+
+/** Instance of a {@link remoteClass}: its target's {@link RemoteObject}, for hand-written members. */
+export interface RemoteProxy<P extends RpcApi> {
+	readonly [REMOTE]: RemoteObject<P>;
+}
+
+/**
+ * Base class of an importer-side proxy whose members forward unchanged to protocol `P`.
+ * Members are installed once on the prototype; subclasses add the members that do more,
+ * reaching the target through `this[REMOTE]`.
+ *
+ * @example
+ * ```ts ignore
+ * class RemoteBlocks extends remoteClass<AuthStorageProtocol>()({ list: "callSync", upsert: "notify" }, "blocks.") {}
+ * ```
+ */
+export function remoteClass<P extends RpcApi>() {
+	return <const S extends RemoteSpec, const Pre extends string = "">(
+		spec: S & ValidSpec<P, Pre, S>,
+		prefix?: Pre,
+	): new (remote: RemoteObject<P>) => RemoteProxy<P> & RemoteMembers<P, Pre, S> => {
+		class Forwarder {
+			readonly [REMOTE]: RemoteObject<RpcApi>;
+
+			constructor(remote: RemoteObject<P>) {
+				this[REMOTE] = remote as RemoteObject<RpcApi>;
+			}
+		}
+		for (const [name, entry] of Object.entries(spec as RemoteSpec)) {
+			const [mode, method] = typeof entry === "string" ? [entry, `${prefix ?? ""}${name}`] : entry;
+			const descriptor: PropertyDescriptor =
+				mode === "get"
+					? {
+							get(this: Forwarder) {
+								return this[REMOTE].callSync(method);
+							},
+						}
+					: {
+							value(this: Forwarder, ...args: unknown[]) {
+								return this[REMOTE][mode](method, ...args);
+							},
+							writable: true,
+						};
+			Object.defineProperty(Forwarder.prototype, name, { ...descriptor, configurable: true });
+		}
+		// The members above exist only at runtime; each subclass's `implements` clause checks them.
+		return Forwarder as unknown as new (remote: RemoteObject<P>) => RemoteProxy<P> & RemoteMembers<P, Pre, S>;
+	};
+}
+
 /** Options for {@link RpcLink}. */
 export interface RpcLinkOptions {
 	/** Label for logs and error messages, e.g. `main↔w1`. */
