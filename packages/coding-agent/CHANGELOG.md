@@ -27,6 +27,8 @@
 - Fixed collab ending the room with "collab send backlog exceeded its limit" when a guest joins a large session while the agent is running tools ([#17286](https://github.com/can1357/oh-my-pi/issues/17286))
 - Cursor sessions no longer compact or hand off early after a tool-heavy turn: context usage stopped counting the turn's tool results twice ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
 - Fixed the `/model` hub offering fallback chips and listing non-chat models for fallback chains; model-keyed chains now accept models any chat-section role accepts, including `tiny` ([#20897](https://github.com/can1357/oh-my-pi/issues/20897), [#20907](https://github.com/can1357/oh-my-pi/pull/20907) by [@koeria](https://github.com/koeria)).
+- Ask form text taller than the terminal card is now readable with the arrow keys wherever it sits: Up on a question's first option scrolls through the text above it (intro, context between questions, a long question) and Down on its last option scrolls through text below its options, before moving to the next question; previously that text was cut off ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon))
+- Ask forms and ask dialogs no longer grow past the rows that the status row, the composer and the widgets below it leave on screen. Their title and first lines were pushed above the top of the terminal, where scrolling could not reach them ([#20816](https://github.com/can1357/oh-my-pi/issues/20816), [#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon))
 
 ## [19.3.0] - 2026-11-28
 
