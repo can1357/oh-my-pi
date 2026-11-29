@@ -213,4 +213,39 @@ describe("AgentActivityIndex", () => {
 		expect(rows[0]?.summary).toBe("answer 744");
 		expect(rows.at(-1)?.summary).toBe("answer 999");
 	});
+
+	// A first read can show no row (a prompt, no response yet); the next read starts at a line boundary, and its
+	// first line is the response the panel must show.
+	it("shows the first response a later sync reads when the transcript had no rows yet", async () => {
+		using tempDir = TempDir.createSync("@activity-index-no-rows-");
+		const sessionFile = path.join(tempDir.path(), "worker.jsonl");
+		await Bun.write(sessionFile, `${messageEntry("u1", 1_000, { role: "user", content: "Do the task" })}\n`);
+		const activity = new AgentActivityIndex();
+		await activity.sync("Worker", sessionFile);
+		expect(activity.query()).toEqual([]);
+		await fs.appendFile(sessionFile, `${messageEntry("a1", 2_000, { role: "assistant", content: "Task done" })}\n`);
+		await activity.sync("Worker", sessionFile);
+		expect(activity.query().map(row => row.summary)).toEqual(["Task done"]);
+	});
+
+	// The same through a collab host, whose reply is the transcript from the byte asked for.
+	it("shows the first response a later remote sync reads when the transcript had no rows yet", async () => {
+		let transcript = `${messageEntry("u1", 1_000, { role: "user", content: "Do the task" })}\n`;
+		const activity = new AgentActivityIndex({
+			remote: {
+				readTranscript: async (_agentId, fromByte) => {
+					const bytes = Buffer.from(transcript);
+					return {
+						text: bytes.subarray(Math.min(fromByte, bytes.byteLength)).toString("utf-8"),
+						newSize: bytes.byteLength,
+					};
+				},
+			},
+		});
+		await activity.sync("Guest");
+		expect(activity.query()).toEqual([]);
+		transcript += `${messageEntry("a1", 2_000, { role: "assistant", content: "Task done" })}\n`;
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Task done"]);
+	});
 });

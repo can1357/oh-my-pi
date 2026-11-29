@@ -378,4 +378,66 @@ describe("isTextAmbiguousContextOverflow - dual-flag arbitration shared by fallb
 		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
 		expect(AIError.isTextAmbiguousContextOverflow(id, undefined, 200_000)).toBe(true);
 	});
+
+	it("recognises a context overflow from the provider error code when the message names no overflow", async () => {
+		const error = new AIError.ProviderHttpError("request was rejected by the upstream gateway", 400, {
+			code: "context_length_exceeded",
+		});
+		const finalized = await AIError.finalize(error, { api: "openai-responses" });
+		const message: AIError.ContextOverflowMessage = {
+			stopReason: "error",
+			errorId: finalized.id,
+			errorStatus: finalized.status,
+			errorMessage: finalized.message,
+		};
+		expect(AIError.isContextOverflow(message)).toBe(true);
+	});
+
+	for (const httpStatus of [429, 402]) {
+		it(`does not read a ${httpStatus} with an overflow code as context overflow`, async () => {
+			const error = new AIError.ProviderHttpError("request was rejected by the upstream gateway", httpStatus, {
+				code: "context_length_exceeded",
+			});
+			const finalized = await AIError.finalize(error, { api: "openai-responses" });
+			const message: AIError.ContextOverflowMessage = {
+				stopReason: "error",
+				errorId: finalized.id,
+				errorStatus: finalized.status,
+				errorMessage: finalized.message,
+			};
+			expect(AIError.isContextOverflow(message)).toBe(false);
+		});
+	}
+
+	it("keeps a 413 with an overflow code an overflow, not a payload rejection", async () => {
+		const error = new AIError.ProviderHttpError("request was rejected by the upstream gateway", 413, {
+			code: "context_length_exceeded",
+		});
+		const finalized = await AIError.finalize(error, { api: "openai-responses" });
+		const message = createErrorMessage(finalized.message);
+		message.errorId = finalized.id;
+		expect(AIError.isContextOverflow(message)).toBe(true);
+		expect(AIError.isPayloadRejection(message)).toBe(false);
+	});
+
+	for (const httpStatus of [429, 402]) {
+		it(`does not read a usage limit carried by a ${httpStatus} response with an overflow code as context overflow`, async () => {
+			const error = Object.assign(new Error("You have exceeded your usage limit for this billing period"), {
+				code: "context_length_exceeded",
+			});
+			const finalized = await AIError.finalize(error, {
+				api: "openai-responses",
+				capturedErrorResponse: { status: httpStatus },
+			});
+			expect(finalized.status).toBe(httpStatus);
+			expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(false);
+		});
+	}
+
+	it("does not read a 429 wrapper whose status-less cause carries an overflow code as context overflow", () => {
+		const error = new AIError.ProviderHttpError("Too Many Requests", 429, {
+			cause: Object.assign(new Error("request failed"), { code: "context_length_exceeded" }),
+		});
+		expect(AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)).toBe(false);
+	});
 });
