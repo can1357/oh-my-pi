@@ -2042,9 +2042,9 @@ export async function runRootCommand(
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
 		}
 
-		const startupNotice = (message: string, colorNewline = true): void => {
+		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
 			if (isInteractive) notifs.push({ kind: "warn", message });
-			else process.stderr.write(colorNewline ? chalk.yellow(`${message}\n`) : `${chalk.yellow(message)}\n`);
+			else process.stderr.write(options?.plainNewline ? `${chalk.yellow(message)}\n` : chalk.yellow(`${message}\n`));
 		};
 		// An interactive launch writes nothing before its UI: the first paint clears the screen.
 		const startupWarning = (warning: string): void => {
@@ -2052,7 +2052,7 @@ export async function runRootCommand(
 			else writeStartupWarning(warning);
 		};
 		for (const continuation of resumedContinuations) {
-			startupNotice(formatSessionContinuationNotice(continuation), false);
+			startupNotice(formatSessionContinuationNotice(continuation), { plainNewline: true });
 		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {

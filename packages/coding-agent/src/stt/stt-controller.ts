@@ -363,12 +363,12 @@ export class STTController {
 		await this.#settleTranscript(
 			options,
 			"cloud",
-			async () => {
+			() => {
 				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
 					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
 				}
 				const language = cfgSttLanguage.get(this.#settings);
-				const result = await transcribeAudio(
+				return transcribeAudio(
 					model,
 					{
 						audio: encodePcm16Wav(this.#cloudAudio),
@@ -381,8 +381,7 @@ export class STTController {
 						apiKey: registry.resolver(model, this.#getSessionId?.()),
 						signal: abort.signal,
 					},
-				);
-				return result.text;
+				).then(result => result.text);
 			},
 			() => this.#cleanupCloud(),
 		);

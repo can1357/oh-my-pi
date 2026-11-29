@@ -645,13 +645,22 @@ class Parser {
 				name,
 				jsonName,
 				number,
-				rule,
+				...(rule !== undefined && { rule }),
 				scalarType: normalizeScalarType(typeName),
 				comment,
 				options,
 			};
 		}
-		return { kind: "message", name, jsonName, number, rule, typeName, comment, options };
+		return {
+			kind: "message",
+			name,
+			jsonName,
+			number,
+			...(rule !== undefined && { rule }),
+			typeName,
+			comment,
+			options,
+		};
 	}
 
 	/** `name = number [options];` after a field's type, with its JSON name. */

@@ -719,6 +719,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		result: AsyncJobRunResult,
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string {
+		if (this.#disposed) throw new Error("Async job manager is disposed");
 		return this.#publishSettled(
 			type,
 			label,

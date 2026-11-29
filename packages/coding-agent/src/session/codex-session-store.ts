@@ -13,7 +13,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
-import { EMPTY_USAGE, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
+import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -158,7 +158,7 @@ function assistantMessage(
 		api: "openai-codex-responses",
 		provider: "openai-codex",
 		model,
-		usage: EMPTY_USAGE,
+		usage: emptyForeignUsage(),
 		stopReason,
 		timestamp,
 	};

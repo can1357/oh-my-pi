@@ -291,15 +291,14 @@ function buildToolErrorResult(message: string): AgentToolResult<unknown> {
  * Validate `toolArgs` and run `tool` under the bridge context. A thrown error becomes an error result, and a result
  * flagged `isError` counts as one.
  */
-async function runBridgedTool(
+function runBridgedTool(
 	tool: CursorBridgeTool,
 	toolCallId: string,
 	toolName: string,
 	toolArgs: Record<string, unknown>,
 	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
 	context: AgentToolContext | undefined,
-): Promise<{ result: AgentToolResult<unknown>; isError: boolean }> {
-	let result: AgentToolResult<unknown>;
+): BridgedToolResult | Promise<BridgedToolResult> {
 	try {
 		const validatedArgs = validateAgentToolArguments(tool, {
 			type: "toolCall",
@@ -307,12 +306,22 @@ async function runBridgedTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
-		result = await tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context);
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
+			result => ({ result, isError: result.isError === true }),
+			bridgedToolFailure,
+		);
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return { result: buildToolErrorResult(message), isError: true };
+		return bridgedToolFailure(error);
 	}
-	return { result, isError: result.isError === true };
+}
+
+interface BridgedToolResult {
+	result: AgentToolResult<unknown>;
+	isError: boolean;
+}
+
+function bridgedToolFailure(error: unknown): BridgedToolResult {
+	return { result: buildToolErrorResult(error instanceof Error ? error.message : String(error)), isError: true };
 }
 
 function buildUnavailableToolResult(
@@ -364,14 +373,8 @@ async function executeTool(
 		: undefined;
 
 	const bridgeContext = createBridgeToolContext(options);
-	const { result, isError } = await runBridgedTool(
-		tool,
-		toolCallId,
-		toolName,
-		toolArgs,
-		onUpdate,
-		bridgeContext.context,
-	);
+	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
 		content: sanitizedContent(result.content),
@@ -829,14 +832,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		};
 
 		const bridgeContext = createBridgeToolContext(this.options);
-		const { result, isError } = await runBridgedTool(
-			tool,
-			toolCallId,
-			toolName,
-			toolArgs,
-			onUpdate,
-			bridgeContext.context,
-		);
+		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 		// onUpdate may not fire for every chunk — flush any remaining output
 		// from the final result that wasn't already streamed.

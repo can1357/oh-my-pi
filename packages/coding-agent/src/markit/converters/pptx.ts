@@ -294,7 +294,7 @@ export class PptxConverter implements Converter {
 				const paragraphs = txBody["a:p"];
 				const pList = Array.isArray(paragraphs) ? paragraphs : paragraphs ? [paragraphs] : [];
 				const parts: string[] = [];
-				for (const p of pList) parts.push(...runTexts(p));
+				for (const p of pList) for (const text of runTexts(p)) parts.push(text);
 				cellTexts.push(parts.join(" "));
 			}
 			mdRows.push(cellTexts);

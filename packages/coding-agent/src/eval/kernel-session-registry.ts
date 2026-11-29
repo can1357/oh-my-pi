@@ -442,7 +442,7 @@ export function createKernelSessionRegistry<
 		if (options.bridge && !options.bridgeSessionId) {
 			options.bridgeSessionId = sessionId;
 		}
-		await settleSessionReset(
+		const resetting = settleSessionReset(
 			resettingSessions,
 			sessionKey,
 			options.reset
@@ -452,6 +452,7 @@ export function createKernelSessionRegistry<
 					}
 				: undefined,
 		);
+		if (resetting) await resetting;
 		const session = await acquireSession(sessionKey, sessionId, cwd, options);
 		throwIfCallerCancelled(options);
 		const kernel = await acquireLiveSessionKernel(session, cwd, options);

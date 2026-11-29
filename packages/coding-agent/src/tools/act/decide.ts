@@ -247,7 +247,8 @@ export async function pickTarget(
 	let weighed = weigh((await judge.judge({ state, questions: { target } }, { signal })).answers.target);
 	// The screenshot comes only now: asked every time, it also made confident picks of links below the fold unsure,
 	// and cost a capture and a slower judgment on every step.
-	const screen = acts(weighed, threshold) ? undefined : await request.screen?.();
+	const canConfirm = weighed.lookAlikes.length === 0 || weighed.picture;
+	const screen = canConfirm && !acts(weighed, threshold) ? await request.screen?.() : undefined;
 	if (screen) {
 		const where: BoxQuestion = { type: "box", image: 0, instructions: QUESTIONS.where.instructions };
 		const { answers } = await judge.judge(
@@ -256,10 +257,15 @@ export async function pickTarget(
 		);
 		weighed = weigh(answers.target);
 		const rect = await screen.rectOf(weighed.pick);
-		const { box } = answers.where;
-		// Either way round: an AX button's bounds can be its label inside the row the box takes in, and a box can sit
-		// on the text inside a large button.
-		weighed.decision.confirmed = rect !== undefined && (centerWithin(box, rect) || centerWithin(rect, box));
+		const { box, confidence } = answers.where;
+		// A broad box containing unrelated controls is not evidence for this pick.
+		const area = (edges: BoxEdges) => (edges.right - edges.left) * (edges.bottom - edges.top);
+		weighed.decision.confirmed =
+			confidence >= CONFIRMED_FLOOR &&
+			rect !== undefined &&
+			area(box) > 0 &&
+			area(box) <= 4 * area(rect) &&
+			centerWithin(box, rect);
 	}
 	const { decision, pick, none, rivals, lookAlikes } = weighed;
 	if (request.dryRun) {

@@ -68,13 +68,32 @@ async function tabScreen(
 	if (!loaded) return undefined;
 	return {
 		image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
-		rectOf: ({ box }) =>
-			box && {
-				left: box.x / viewport.width,
-				top: box.y / viewport.height,
-				right: (box.x + box.width) / viewport.width,
-				bottom: (box.y + box.height) / viewport.height,
-			},
+		rectOf: async ({ ref, box }) => {
+			if (!box) return undefined;
+			const live = await call([
+				{ method: "ref", args: [ref] },
+				{ method: "boundingBox", args: [] },
+			]);
+			if (!live || typeof live !== "object" || !("x" in live && "y" in live && "width" in live && "height" in live))
+				return undefined;
+			const { x, y, width, height } = live;
+			if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number")
+				return undefined;
+			// A screenshot from a different layout cannot corroborate the snapshot's reference.
+			if (
+				Math.abs(x - box.x) > 1 ||
+				Math.abs(y - box.y) > 1 ||
+				Math.abs(width - box.width) > 1 ||
+				Math.abs(height - box.height) > 1
+			)
+				return undefined;
+			return {
+				left: x / viewport.width,
+				top: y / viewport.height,
+				right: (x + width) / viewport.width,
+				bottom: (y + height) / viewport.height,
+			};
+		},
 	};
 }
 

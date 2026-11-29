@@ -1,8 +1,9 @@
-import { ToolError, toWorkerErrorPayload } from "../../tools/tool-errors";
+import { ToolError } from "../../tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
 import {
 	errorFromRunPayload,
+	evalErrorPayload,
 	type SessionSnapshot,
 	type ToolReply,
 	type Transport,
@@ -80,7 +81,7 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 	let folded = result;
 	let reported = rejections;
 	if (result.ok) {
-		const error = toWorkerErrorPayload(rejections[0]);
+		const error = evalErrorPayload(rejections[0]);
 		const message = `Unhandled rejection (missing await?): ${error.message}`;
 		if (error.stack) {
 			const name = error.name ?? "Error";
@@ -99,7 +100,7 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 		reported = rejections.slice(1);
 	}
 	for (const reason of reported) {
-		const payload = toWorkerErrorPayload(reason);
+		const payload = evalErrorPayload(reason);
 		hooks.onText(`[unhandled rejection] ${payload.name ?? "Error"}: ${payload.message}\n`);
 	}
 	return folded;
@@ -187,7 +188,7 @@ export class WorkerCore {
 				}
 			}
 			if (recent) {
-				const payload = toWorkerErrorPayload(reason);
+				const payload = evalErrorPayload(reason);
 				if (this.#lateRejections.length < LATE_REJECTION_NOTICES_MAX) {
 					this.#lateRejections.push(
 						`[unhandled rejection from finished cell ${recent}; missing await?] ${payload.stack ?? `${payload.name ?? "Error"}: ${payload.message}`}\n`,
@@ -217,7 +218,7 @@ export class WorkerCore {
 				type: "log",
 				level: "warn",
 				msg: "Unhandled rejection during concurrent eval runs; cannot attribute to a cell",
-				meta: { error: toWorkerErrorPayload(reason) },
+				meta: { error: evalErrorPayload(reason) },
 			});
 			return true;
 		}
@@ -234,7 +235,7 @@ export class WorkerCore {
 					// Same-realm harnesses deliver messages on a microtask. A sync throw
 					// from ensureRuntime/setCwd would otherwise become a process-fatal
 					// unhandledRejection on the main thread.
-					this.#transport.send({ type: "init-failed", error: toWorkerErrorPayload(error) });
+					this.#transport.send({ type: "init-failed", error: evalErrorPayload(error) });
 				}
 				return;
 			case "run":
@@ -299,7 +300,7 @@ export class WorkerCore {
 				type: "log",
 				level: "warn",
 				msg: "JS eval subprocess could not enter the session cwd",
-				meta: { cwd, error: toWorkerErrorPayload(error) },
+				meta: { cwd, error: evalErrorPayload(error) },
 			});
 		}
 	}
@@ -330,7 +331,7 @@ export class WorkerCore {
 			runtime.echo(value, hooks);
 			result = { type: "result", runId, ok: true };
 		} catch (error) {
-			result = { type: "result", runId, ok: false, error: toWorkerErrorPayload(error) };
+			result = { type: "result", runId, ok: false, error: evalErrorPayload(error) };
 		}
 		try {
 			// One event-loop turn so rejections the cell already floated surface
@@ -394,7 +395,7 @@ export class WorkerCore {
 			}
 			this.#transport.send({ type: "result", runId: msg.runId, ok: true, value: envelope });
 		} catch (error) {
-			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: toWorkerErrorPayload(error) });
+			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
 		} finally {
 			this.#runs.delete(msg.runId);
 			this.#rememberCellFile(active.filename);

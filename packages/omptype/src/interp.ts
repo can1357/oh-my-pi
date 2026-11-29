@@ -61,6 +61,15 @@ function visitInto<K extends PropertyKey>(
 	path.push(key);
 	const result = visit(ir, value, path);
 	path.pop();
+	return collectVisit(errors, result, key, target);
+}
+
+function collectVisit<K extends PropertyKey>(
+	errors: OmpErrors | undefined,
+	result: unknown,
+	key: K,
+	target: { [P in K]?: unknown } | undefined,
+): OmpErrors | undefined {
 	if (result instanceof OmpErrors) return errors ? errors.append(result) : result;
 	if (target) target[key] = result;
 	return errors;
@@ -402,7 +411,10 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 					if (p.hasDefault && out) {
 						const payload = p.def;
 						if (p.defFactory && typeof payload === "function") {
-							errors = visitInto(errors, p.val, payload(), p.key, path, out);
+							path.push(p.key);
+							const result = visit(p.val, payload(), path);
+							path.pop();
+							errors = collectVisit(errors, result, p.key, out);
 						} else {
 							out[p.key] = materializeDefault(payload);
 						}
@@ -412,7 +424,10 @@ function visitNode(ir: IR, v: unknown, path: PropertyKey[]): unknown {
 					errors = failInto(errors, path, p.key, expectedOf(p.val), MISSING);
 					continue;
 				}
-				errors = visitInto(errors, p.val, rec[p.key], p.key, path, out);
+				path.push(p.key);
+				const result = visit(p.val, rec[p.key], path);
+				path.pop();
+				errors = collectVisit(errors, result, p.key, out);
 			}
 			for (const key in rec) {
 				if (!own.call(rec, key)) continue;

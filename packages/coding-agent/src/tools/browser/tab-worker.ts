@@ -72,7 +72,6 @@ import {
 	loadedKnownDevices,
 	loadedNetworkConditions,
 	privateTargetId,
-	targetIdForPage,
 	targetIdForTarget,
 	puppeteerTimeoutError,
 	readPageViewport,
@@ -2232,7 +2231,7 @@ export class WorkerCore {
 			await installCancelledReleaseGuard(this.#page);
 			if (payload.userAgent !== undefined) await applyUserAgentOverride(this.#page, payload.userAgent);
 			if (payload.insecure) this.#certificateOverride = await applyInsecure(this.#page);
-			const targetId = await targetIdForPage(this.#page);
+			const targetId = await targetIdForTarget(this.#page.target());
 			this.#targetId = targetId;
 			// Only a browser that draws its windows on the user's screen raises native ones, and they are this tab's only
 			// while the browser's tab list shows it in front of its window. A headless-mode worker opens its tab in front;
@@ -2411,7 +2410,7 @@ export class WorkerCore {
 
 	async #currentReadyInfo(): Promise<ReadyInfo> {
 		const page = this.#requirePage();
-		const targetId = this.#targetId ?? (await targetIdForPage(page));
+		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
 		const dialogPending = this.#dialogs?.state().open ?? false;
 		return {

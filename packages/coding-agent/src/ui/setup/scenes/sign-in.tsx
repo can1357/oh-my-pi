@@ -15,7 +15,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import { LoginDialog, LoginDialogState } from "../../overlays/panels/login-dialog";
 import { OAuthSelector, type OAuthSelectorSheet } from "../../overlays/pickers/oauth-selector";
-import { findNode } from "../../styles/panels/common";
+import { findNode } from "../../node-tree";
 import "../../styles/setup";
 import type { SignInLine, SignInTerm } from "../../styles/setup/sign-in";
 import type { SetupScene } from "../types";

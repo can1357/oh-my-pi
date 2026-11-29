@@ -22,7 +22,7 @@ import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
-import { tryAcquireSessionLease } from "./session-storage";
+import { findActiveSessionDraft, tryAcquireProjectMoveLock, tryAcquireSessionLease } from "./session-storage";
 
 interface Rename {
 	from: string;
@@ -75,24 +75,18 @@ async function journalAt(file: string): Promise<Journal | undefined> {
 interface SessionsToMove {
 	buckets: Rename[];
 	journals: Map<string, Journal>;
+	changeFiles: Set<string>;
 }
 
 async function collectManaged(roots: readonly Rename[], sessions: string, rebase: MapPath): Promise<SessionsToMove> {
 	const { to } = roots[0];
 	const names = new Set(roots.flatMap(root => [...sessionDirNamesForCwd(root.from)]));
-	const descendantPrefixes = [...names].map(name =>
-		name.endsWith("--") ? `${name.slice(0, -2)}-` : name === "-" ? "-" : `${name}-`,
-	);
+
 	const buckets: Rename[] = [];
 	const journals = new Map<string, Journal>();
+	const changeFiles = new Set<string>();
 	for (const entry of await list(sessions)) {
 		const exact = names.has(entry.name);
-		if (
-			!exact &&
-			!descendantPrefixes.some(prefix => entry.name.startsWith(prefix)) &&
-			!/^(?:abs|home|tmp)-.+-[a-f0-9]{64}$/.test(entry.name)
-		)
-			continue;
 		const dir = path.join(sessions, entry.name);
 		if (entry.isSymbolicLink() && exact) throw new CliUsageError(`Session directory is a symlink: ${dir}`);
 		if (!entry.isDirectory()) continue;
@@ -108,7 +102,16 @@ async function collectManaged(roots: readonly Rename[], sessions: string, rebase
 			const cwd = journal.prefix.header.cwd;
 			if (typeof cwd !== "string") continue;
 			const newCwd = rebase(cwd);
-			if (newCwd === cwd) continue;
+			const extra = journal.prefix.header.additionalDirectories;
+			if (newCwd === cwd) {
+				if (
+					(Array.isArray(extra) &&
+						extra.some(directory => typeof directory === "string" && rebase(directory) !== directory)) ||
+					journal.prefix.header.parentSession
+				)
+					journals.set(journal.file, journal);
+				continue;
+			}
 			// Dashes in the bucket name do not distinguish siblings from descendants.
 			if (!sessionDirNamesForCwd(cwd).has(entry.name)) continue;
 			matched++;
@@ -125,18 +128,20 @@ async function collectManaged(roots: readonly Rename[], sessions: string, rebase
 		const target = sessionDirForCwd(destProjects.values().next().value ?? to, sessions);
 		if (target !== dir) buckets.push({ from: dir, to: target });
 		for (const item of entries) {
-			if (item.isDirectory() && !item.name.startsWith(".")) await collectNested(path.join(dir, item.name), journals);
+			if (item.isDirectory() && !item.name.startsWith("."))
+				await collectNested(path.join(dir, item.name), journals, changeFiles);
 		}
 	}
-	return { buckets, journals };
+	return { buckets, journals, changeFiles };
 }
 
-async function collectNested(dir: string, journals: Map<string, Journal>): Promise<void> {
+async function collectNested(dir: string, journals: Map<string, Journal>, changeFiles: Set<string>): Promise<void> {
 	for (const item of await list(dir)) {
 		if (item.name.startsWith(".") || item.name === "local" || item.name === "blobs") continue;
 		const file = path.join(dir, item.name);
-		if (item.isDirectory()) await collectNested(file, journals);
-		else if (item.isFile() && item.name.endsWith(".jsonl") && item.name !== "changes.jsonl") {
+		if (item.isDirectory()) await collectNested(file, journals, changeFiles);
+		else if (item.isFile() && item.name === "changes.jsonl") changeFiles.add(file);
+		else if (item.isFile() && item.name.endsWith(".jsonl")) {
 			const journal = await journalAt(file);
 			if (journal) journals.set(file, journal);
 		}
@@ -147,6 +152,17 @@ interface TextEdit {
 	file: string;
 	target: string;
 	text: string;
+	stat: fs.Stats;
+}
+
+async function readPointer(file: string): Promise<{ text: string; stat: fs.Stats }> {
+	const handle = await fs.promises.open(file);
+	try {
+		const stat = await handle.stat();
+		return { stat, text: await handle.readFile("utf8") };
+	} finally {
+		await handle.close();
+	}
 }
 
 async function collectPointers(
@@ -159,11 +175,11 @@ async function collectPointers(
 	for (const marker of await list(custom)) {
 		if (!marker.isFile() || marker.name.startsWith(".")) continue;
 		const file = path.join(custom, marker.name);
-		const stored = await Bun.file(file).text();
+		const { text: stored, stat } = await readPointer(file);
 		const session = stored.trim();
 		if (!path.isAbsolute(session)) continue;
 		const target = moveFile(session);
-		if (target !== session) edits.push({ file, target: path.join(custom, hashPath(target)), text: target });
+		if (target !== session) edits.push({ file, target: path.join(custom, hashPath(target)), text: target, stat });
 		if (!journals.has(session) && (await lstat(session))?.isFile()) {
 			const journal = await journalAt(session);
 			const cwd = journal?.prefix.header.cwd;
@@ -175,7 +191,7 @@ async function collectPointers(
 	for (const pointer of await list(terminal)) {
 		if (!pointer.isFile() || pointer.name.startsWith(".")) continue;
 		const file = path.join(terminal, pointer.name);
-		const raw = await Bun.file(file).text();
+		const { text: raw, stat } = await readPointer(file);
 		const crumb = parseTerminalBreadcrumb(raw);
 		if (!crumb) continue;
 		const cwd = rebase(crumb.cwd);
@@ -184,7 +200,7 @@ async function collectPointers(
 		if (cwd === crumb.cwd && moved === resolved) continue;
 		const session = path.isAbsolute(crumb.sessionFile) ? moved : path.relative(cwd, moved);
 		const [, , ...extra] = raw.split("\n");
-		edits.push({ file, target: file, text: [cwd, session, ...extra].join("\n") });
+		edits.push({ file, target: file, text: [cwd, session, ...extra].join("\n"), stat });
 	}
 	return edits;
 }
@@ -204,8 +220,9 @@ async function stage(
 	target: string,
 	scratch: string[],
 	write: (staged: string, mode: number) => Promise<unknown>,
+	priorStat?: fs.Stats,
 ): Promise<StagedEdit> {
-	const stat = await fs.promises.stat(file);
+	const stat = priorStat ?? (await fs.promises.stat(file));
 	const dir = await fs.promises.mkdtemp(path.join(path.dirname(file), ".omp-mv-"));
 	scratch.push(dir);
 	const next = path.join(dir, "new");
@@ -216,14 +233,26 @@ async function stage(
 
 async function publishEdit(edit: StagedEdit, undo: Undo[]): Promise<void> {
 	const current = await fs.promises.lstat(edit.file);
-	if (current.ino !== edit.stat.ino || current.size !== edit.stat.size || current.mtimeMs !== edit.stat.mtimeMs) {
+	if (
+		current.dev !== edit.stat.dev ||
+		current.ino !== edit.stat.ino ||
+		current.size !== edit.stat.size ||
+		current.mtimeMs !== edit.stat.mtimeMs ||
+		current.ctimeMs !== edit.stat.ctimeMs
+	) {
 		throw new CliUsageError(`Changed during the move: ${edit.file}; retry`);
 	}
 	if (edit.file !== edit.target) await requireAbsent(edit.target);
-	await fs.promises.rename(edit.file, edit.backup);
-	undo.push(() => fs.promises.rename(edit.backup, edit.file));
+	// Keep the original name live until the replacement is ready to publish.
+	await fs.promises.link(edit.file, edit.backup);
 	await fs.promises.rename(edit.next, edit.target);
-	undo.push(() => fs.promises.unlink(edit.target));
+	if (edit.file === edit.target) {
+		undo.push(() => fs.promises.rename(edit.backup, edit.file));
+	} else {
+		undo.push(() => fs.promises.unlink(edit.target));
+		await fs.promises.unlink(edit.file);
+		undo.push(() => fs.promises.rename(edit.backup, edit.file));
+	}
 }
 
 async function publishRename(move: Rename, undo: Undo[]): Promise<void> {
@@ -240,6 +269,7 @@ interface IndexShift {
 async function stageJournal(
 	journal: Journal,
 	rebase: MapPath,
+	moveFile: MapPath,
 	scratch: string[],
 ): Promise<{ edit: StagedEdit; shift: IndexShift } | undefined> {
 	const {
@@ -250,8 +280,17 @@ async function stageJournal(
 	const cwd = rebase(header.cwd);
 	const additional = Array.isArray(header.additionalDirectories) ? header.additionalDirectories : undefined;
 	const dirs = additional?.map(dir => (typeof dir === "string" ? rebase(dir) : dir));
-	if (cwd === header.cwd && !dirs?.some((dir, index) => dir !== additional?.[index])) return undefined;
-	const updated = Buffer.from(JSON.stringify({ ...header, cwd, ...(dirs && { additionalDirectories: dirs }) }));
+	const parentSession =
+		typeof header.parentSession === "string" ? moveFile(header.parentSession) : header.parentSession;
+	if (
+		cwd === header.cwd &&
+		parentSession === header.parentSession &&
+		!dirs?.some((dir, index) => dir !== additional?.[index])
+	)
+		return undefined;
+	const updated = Buffer.from(
+		JSON.stringify({ ...header, cwd, parentSession, ...(dirs && { additionalDirectories: dirs }) }),
+	);
 	const delta = Math.max(0, updated.length - (end - start));
 	const edit = await stage(file, file, scratch, async (staged, mode) => {
 		if (delta === 0) {
@@ -343,7 +382,13 @@ export async function moveProject(source: string, destination: string): Promise<
 		throw new CliUsageError("Source and destination must be on the same filesystem");
 	const roots = [{ from, to }];
 	if (given !== from) roots.push({ from: given, to });
-	const rebase: MapPath = value => mapPath(value, ...roots);
+	const rebase: MapPath = value => {
+		const lexical = mapPath(value, ...roots);
+		if (lexical !== value || !path.isAbsolute(value)) return lexical;
+		const physical = resolveEquivalentPath(value, { throughMissing: true });
+		const mapped = mapPath(physical, ...roots);
+		return mapped === physical ? value : mapped;
+	};
 	const sessions = getSessionsDir();
 	const stores = [
 		["history", getHistoryDbPath()],
@@ -361,23 +406,50 @@ export async function moveProject(source: string, destination: string): Promise<
 	}
 
 	await fs.promises.mkdir(sessions, { recursive: true });
-	const lock = tryAcquireFileLock(path.join(sessions, ".project-move"));
+	const lock = tryAcquireProjectMoveLock();
 	if (!lock) throw new CliUsageError("Another OMP project move is in progress; retry shortly");
 	const locks: FileLockHandle[] = [lock];
 	const scratch: string[] = [];
 	const undo: Undo[] = [];
 	let movedPath: MapPath = value => value;
 	let keepBackups = false;
+	let markerWritten = false;
+	const marker = path.join(sessions, ".project-move-incomplete.json");
 	try {
-		const { buckets, journals } = await collectManaged(roots, sessions, rebase);
+		if (await lstat(marker))
+			throw new CliUsageError(`A previous OMP project move was interrupted; inspect ${marker} before retrying`);
+		const activeDraft = findActiveSessionDraft(cwd => rebase(cwd) !== cwd);
+		if (activeDraft) throw new CliUsageError(`Close active OMP session ${activeDraft} before moving this directory`);
+		const { buckets, journals, changeFiles } = await collectManaged(roots, sessions, rebase);
 		const targets = new Set<string>();
 		for (const move of buckets) {
 			if (targets.has(move.to)) throw new CliUsageError(`Multiple session directories would land at ${move.to}`);
 			targets.add(move.to);
 			await requireAbsent(move.to);
 		}
-		const moveFile: MapPath = value => mapPath(value, ...buckets, ...roots);
+		const moveFile: MapPath = value => {
+			const moved = mapPath(value, ...buckets);
+			return moved === value ? rebase(value) : moved;
+		};
 		const pointers = await collectPointers(journals, rebase, moveFile);
+		for (const [
+			file,
+			{
+				prefix: { header },
+			},
+		] of journals) {
+			const { cwd, parentSession, additionalDirectories } = header;
+			if (
+				moveFile(file) !== file ||
+				(typeof cwd === "string" && rebase(cwd) !== cwd) ||
+				(Array.isArray(additionalDirectories) &&
+					additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)) ||
+				(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
+			) {
+				const changes = path.join(file.slice(0, -6), "changes.jsonl");
+				if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
+			} else journals.delete(file);
+		}
 		for (const id of new Set([...journals.values()].map(journal => journal.prefix.header.id))) {
 			const lease = tryAcquireSessionLease(id);
 			if (!lease) throw new CliUsageError(`Close active OMP session ${id} before moving this directory`);
@@ -392,15 +464,44 @@ export async function moveProject(source: string, destination: string): Promise<
 			if (!current || current.prefix.header.id !== journal.prefix.header.id) {
 				throw new CliUsageError(`Session changed during the move: ${journal.file}; retry`);
 			}
-			const staged = await stageJournal(current, rebase, scratch);
+			const staged = await stageJournal(current, rebase, moveFile, scratch);
 			if (!staged) continue;
 			edits.push(staged.edit);
 			shifts.set(journal.file, staged.shift);
 		}
 		for (const pointer of pointers) {
 			edits.push(
-				await stage(pointer.file, pointer.target, scratch, (file, mode) => Bun.write(file, pointer.text, { mode })),
+				await stage(
+					pointer.file,
+					pointer.target,
+					scratch,
+					(file, mode) => Bun.write(file, pointer.text, { mode }),
+					pointer.stat,
+				),
 			);
+		}
+
+		for (const file of changeFiles) {
+			const { text, stat } = await readPointer(file);
+			let changed = false;
+			const lines = text.split("\n").map(line => {
+				if (!line.trim()) return line;
+				let record: { type?: unknown; path?: unknown };
+				try {
+					record = JSON.parse(line);
+				} catch {
+					return line;
+				}
+				if (record?.type !== "change" || typeof record.path !== "string") return line;
+				const mapped = rebase(record.path);
+				if (mapped === record.path) return line;
+				changed = true;
+				return JSON.stringify({ ...record, path: mapped });
+			});
+			if (changed)
+				edits.push(
+					await stage(file, file, scratch, (next, mode) => Bun.write(next, lines.join("\n"), { mode }), stat),
+				);
 		}
 
 		const transcriptDb = getTranscriptIndexDbPath();
@@ -416,6 +517,12 @@ export async function moveProject(source: string, destination: string): Promise<
 		}
 		db.run("BEGIN IMMEDIATE");
 		moveIndexes(db, rebase, moveFile, shifts);
+		markerWritten = true;
+		await fs.promises.writeFile(
+			marker,
+			JSON.stringify({ roots, buckets, edits: edits.map(({ file, target, backup }) => ({ file, target, backup })) }),
+			{ flag: "wx", mode: 0o600 },
+		);
 		for (const edit of edits) await publishEdit(edit, undo);
 		for (const move of buckets) await publishRename(move, undo);
 		await publishRename(roots[0], undo);
@@ -442,8 +549,10 @@ export async function moveProject(source: string, destination: string): Promise<
 		throw err;
 	} finally {
 		try {
-			if (!keepBackups)
+			if (!keepBackups) {
 				for (const dir of scratch) await fs.promises.rm(movedPath(dir), { recursive: true, force: true });
+				if (markerWritten) await fs.promises.rm(marker, { force: true });
+			}
 		} finally {
 			for (const held of locks.reverse()) held.release();
 		}

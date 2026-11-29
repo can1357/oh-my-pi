@@ -1169,11 +1169,11 @@ export class PlanReviewModel {
 	#chooserKey(id: string, text: string | undefined): void {
 		const chooser = this.chooser!;
 		if (id === this.cancelKey) this.chooser = undefined;
-		else if (id === "enter") {
+		else if (!stepChooser(chooser, id, text) && id === "enter") {
 			const ref = chooser.entries[chooser.selected];
 			this.chooser = undefined;
 			if (ref) this.#openNote(ref);
-		} else stepChooser(chooser, id, text);
+		}
 	}
 
 	// ─── Pointer ────────────────────────────────────────────────────────────

@@ -2109,7 +2109,7 @@ function isIdleManaged(tab: TabSession): boolean {
  */
 async function findTargetForTab(tab: WorkerTabSession): Promise<Target | undefined> {
 	for (const target of tab.browser.browser.targets()) {
-		if ((await targetIdForTarget(target).catch(() => "")) !== tab.targetId) continue;
+		if ((await targetIdForTarget(target, { allowEmpty: true }).catch(() => "")) !== tab.targetId) continue;
 		return target;
 	}
 	return undefined;

@@ -70,6 +70,8 @@ export class ThinkingInbandScanner implements InbandScanner {
 	#codeFenced = false;
 	/** Bytes following an undecided close tag in code. Commit as reasoning if the code closes, else replay as text. */
 	#pendingReply: string | undefined;
+	#pendingOwnLine = false;
+	#pendingBareFence = false;
 	/** A potentially unbounded fence line or backtick run: inspect it only when new input can finish it. */
 	#waiting: "newline" | "ticks" | undefined;
 	/** Odd trailing backslash count in prose already emitted. Backslashes are literal inside code. */
@@ -126,7 +128,8 @@ export class ThinkingInbandScanner implements InbandScanner {
 			}
 			if (this.#buffer.length === 0) {
 				if (final && this.#pendingReply !== undefined) {
-					this.#recoverReply(events);
+					if (this.#pendingBareFence) this.#commitCode(events);
+					else this.#recoverReply(events);
 					continue;
 				}
 				break;
@@ -209,6 +212,23 @@ export class ThinkingInbandScanner implements InbandScanner {
 					this.#codeTicks = 0;
 					return true;
 				}
+				if (indent <= 3 && c === "|") {
+					const firstEnd = this.#buffer.indexOf("\n", i);
+					const secondEnd = firstEnd < 0 ? -1 : this.#buffer.indexOf("\n", firstEnd + 1);
+					if (secondEnd < 0 && !final) {
+						this.#takeCode(i, events);
+						this.#waiting = "newline";
+						return false;
+					}
+					if (
+						firstEnd >= 0 &&
+						TABLE_DELIMITER.test(this.#buffer.slice(firstEnd + 1, secondEnd < 0 ? undefined : secondEnd))
+					) {
+						this.#takeCode(i, events);
+						this.#codeTicks = 0;
+						return true;
+					}
+				}
 				if (!final && matchesAt(PARTIAL_BLOCK_START, this.#buffer, i)) {
 					this.#takeCode(i, events);
 					return false;
@@ -267,19 +287,37 @@ export class ThinkingInbandScanner implements InbandScanner {
 		if (this.#lineIndent === 0 || this.#pendingReply !== undefined) {
 			const fence = classifyFenceLine(line, this.#codeTicks);
 			if (fence === "close") {
+				if (this.#pendingOwnLine) {
+					if (this.#pendingBareFence) {
+						this.#recoverReply(events);
+						return true;
+					}
+					this.#pendingBareFence = true;
+					this.#takeCode(end, events);
+					return true;
+				}
 				this.#takeCode(end, events);
 				this.#commitCode(events);
 				return true;
 			}
-			if (fence === "open" && this.#pendingReply !== undefined) {
+			if (fence === "open" && this.#pendingOwnLine && !this.#pendingBareFence) {
 				this.#recoverReply(events);
 				return true;
 			}
+		}
+		if (this.#pendingBareFence && line.includes(this.#closeTag)) {
+			this.#commitCode(events);
+			return true;
+		}
+		if (this.#pendingOwnLine && !this.#pendingBareFence && /^\s*<think> *`{3,}/.test(line)) {
+			this.#recoverReply(events);
+			return true;
 		}
 		const tag = this.#closeTag && this.#pendingReply === undefined ? line.indexOf(this.#closeTag) : -1;
 		if (tag !== -1) {
 			this.#emitThinking(line.slice(0, tag), events);
 			this.#pendingReply = line.slice(tag + this.#closeTag.length);
+			this.#pendingOwnLine = this.#lineIndent === 0 && line.slice(0, tag).trim() === "";
 			this.#buffer = this.#buffer.slice(end);
 			// A section boundary also starts a new line for the visible channel.
 			if (classifyFenceLine(this.#pendingReply, this.#codeTicks) === "open") this.#recoverReply(events);
@@ -302,12 +340,16 @@ export class ThinkingInbandScanner implements InbandScanner {
 		}
 		this.#codeTicks = 0;
 		this.#codeFenced = false;
+		this.#pendingOwnLine = false;
+		this.#pendingBareFence = false;
 	}
 
 	/** The code did not close around the tag. Re-scan everything after it as visible prose. */
 	#recoverReply(events: InbandScanEvent[]): void {
 		this.#buffer = this.#pendingReply + this.#buffer;
 		this.#pendingReply = undefined;
+		this.#pendingOwnLine = false;
+		this.#pendingBareFence = false;
 		this.#endThinking(events);
 	}
 
@@ -417,6 +459,7 @@ function backtickRun(buffer: string, from: number): number {
 // A paragraph can be interrupted by a list, quote, heading or fence. A pipe alone does
 // not start a table, and only an ordered list starting at one interrupts a paragraph.
 const BLOCK_START = /(?:[-+*][ \t]|0{0,8}1[.)][ \t]|#{1,6}[ \t]|>|```|~~~)/y;
+const TABLE_DELIMITER = /^[ \t]*\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)+[ \t]*\|?\s*$/;
 const PARTIAL_BLOCK_START = /(?:\r|[-+*]|0{1,8}|0{0,8}1[.)]?|#{1,6}|`{1,2}|~{1,2})$/y;
 const FENCE_LINE = /^ {0,3}(`{3,})([^\n]*)/;
 

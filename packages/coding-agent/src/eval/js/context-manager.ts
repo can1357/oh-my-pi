@@ -22,7 +22,7 @@ import {
 import { registerOnBoard } from "../../daemon/client";
 import type { ToolSession } from "../../tools";
 import { ToolAbortError } from "../../tools/tool-errors";
-import { ToolError, toWorkerErrorPayload } from "../../tools/tool-errors";
+import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
 import { getEnabledEvalPreludes } from "../preludes";
@@ -52,6 +52,7 @@ import {
 	errorFromRunPayload,
 	type JsToolRequest,
 	type RunErrorPayload,
+	evalErrorPayload,
 	type SessionSnapshot,
 	type WorkerInbound,
 	type WorkerOutbound,
@@ -198,11 +199,12 @@ export async function executeInVmContext(options: {
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
 	const { sessionKey } = options;
-	await settleSessionReset(
+	const resetting = settleSessionReset(
 		resettingSessions,
 		sessionKey,
 		options.reset ? () => resetVmContext(sessionKey) : undefined,
 	);
+	if (resetting) await resetting;
 	const session = await acquireSession(
 		sessionKey,
 		{
@@ -759,7 +761,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		});
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toWorkerErrorPayload(error) } });
+		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
 	} finally {
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.

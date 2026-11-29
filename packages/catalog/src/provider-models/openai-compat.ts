@@ -1616,9 +1616,10 @@ async function fetchFireworksServerlessModels(
 	baseUrl: string,
 	apiKey: string,
 	bundledReferences: (publicModelId: string) => ModelSpec<"openai-completions"> | undefined,
-	fetch?: FetchImpl,
+	config?: ProviderConfig,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
 	// Both loaders share one in-flight models.dev request.
+	const fetch = config?.fetch;
 	const [modelsDevReferences, fireworksRows] = await Promise.all([
 		loadModelsDevReferences<"openai-completions">(fetch),
 		loadModelsDevModels(FIREWORKS_MODELS_DEV_DESCRIPTORS, fetch),
@@ -1631,7 +1632,7 @@ async function fetchFireworksServerlessModels(
 	} catch {
 		return null;
 	}
-	const fetchImpl = discoveryFetch(fetch);
+	const fetchImpl = discoveryFetch(config?.fetch);
 	const collected = new Map<string, ModelSpec<"openai-completions">>();
 	let pageToken = "";
 	for (let page = 0; page < 25; page++) {
@@ -1733,7 +1734,7 @@ export function fireworksModelManagerOptions(config?: ProviderConfig): ModelMana
 	return {
 		providerId: "fireworks",
 		...(apiKey && {
-			fetchDynamicModels: () => fetchFireworksServerlessModels(baseUrl, apiKey, bundledReferences, config?.fetch),
+			fetchDynamicModels: () => fetchFireworksServerlessModels(baseUrl, apiKey, bundledReferences, config),
 		}),
 	};
 }
@@ -1998,10 +1999,12 @@ export function waferServerlessModelManagerOptions(config?: ProviderConfig): Mod
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "wafer-serverless",
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey: config?.apiKey,
 		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
+		withoutBundledReferences: true,
 		mapModel: (entry, defaults) => {
 			// The `wafer` envelope carries capabilities and internal wholesale pricing.
 			const wafer = isRecord(entry.wafer) ? entry.wafer : {};
@@ -2625,16 +2628,19 @@ export { ALIBABA_TOKEN_PLAN_BASE_URL };
 export function alibabaTokenPlanModelManagerOptions(
 	config?: ProviderConfig,
 ): ModelManagerOptions<"openai-completions"> {
-	const credential = config?.apiKey ? parseAlibabaTokenPlanCredential(config.apiKey) : undefined;
+	const apiKey = config?.apiKey;
+	const credential = apiKey ? parseAlibabaTokenPlanCredential(apiKey) : undefined;
 	const staticModels = seedModels<"openai-completions">("alibaba-token-plan");
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "alibaba-token-plan",
-		defaultBaseUrl: ALIBABA_TOKEN_PLAN_BASE_URL,
+		baseUrl: credential?.baseUrl ?? config?.baseUrl ?? ALIBABA_TOKEN_PLAN_BASE_URL,
 		// A region-locked credential only authenticates against its own region's endpoint (#6682).
-		config: { apiKey: credential?.token, baseUrl: credential?.baseUrl ?? config?.baseUrl, fetch: config?.fetch },
+		apiKey: credential?.token,
+		config,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
+		withoutBundledReferences: true,
 		discovery: { throwOnError: true },
 		dynamicModelsAuthoritative: true,
 		staticModels,
@@ -2743,15 +2749,18 @@ export function kimiCodeModelManagerOptions(
 	if (!baseUrl) {
 		throw new Error(`provider \`${provider}\` declares no managed base URL (\`base-url\` in providers/<id>.kdl)`);
 	}
+	const apiKey = config?.apiKey;
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: provider,
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey,
 		config,
 		headers: { "User-Agent": "KimiCLI/1.0", "X-Msh-Platform": "kimi_cli" },
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey: config?.apiKey, baseUrl }),
+		withoutBundledReferences: true,
+		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 		mapModel: (entry, defaults) => {
 			const reasoning = kimiSupportsReasoning(entry, defaults.id);
@@ -4388,7 +4397,8 @@ export function vllmModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "vllm" as GeneratedProvider,
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey: config?.apiKey,
 		config,
 		skipPublishedEffortLadders: true,
 		cacheProviderId: resolveModelCacheProviderId("vllm", { baseUrl }),
@@ -5649,13 +5659,15 @@ function getBundledJudgeModelIds(): Set<string> {
 export function bifrostModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
 	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("bifrost")!;
 	const resolveBareReference = createReferenceResolver<Api>(new Map());
+	const apiKey = config?.apiKey;
 	return createOpenAICompatibleModelManagerOptions<Api>({
 		api: "openai-completions",
 		providerId: "bifrost",
-		defaultBaseUrl: baseUrl,
+		baseUrl,
+		apiKey,
 		config,
 		skipPublishedEffortLadders: true,
-		cacheProviderId: resolveModelCacheProviderId("bifrost", { apiKey: config?.apiKey, baseUrl }),
+		cacheProviderId: resolveModelCacheProviderId("bifrost", { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 		filterModel: (entry, model) => {
 			const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;

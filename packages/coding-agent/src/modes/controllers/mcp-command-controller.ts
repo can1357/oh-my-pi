@@ -58,7 +58,7 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
 import { MCPAddWizard } from "../../ui/overlays/panels/mcp-add-wizard";
 import { MCPAddWizardModel } from "../../ui/overlays/panels/mcp-add-wizard-model";
-import { findNode } from "../../ui/styles/panels/common";
+import { findNode } from "../../ui/node-tree";
 import { reportTextView } from "./command-views";
 import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";

@@ -36,7 +36,7 @@ export function stampStreamTiming(
 	firstTokenTime: number | undefined,
 ): void {
 	output.duration = performance.now() - startTime;
-	if (firstTokenTime) output.ttft = firstTokenTime - startTime;
+	if (firstTokenTime !== undefined) output.ttft = firstTokenTime - startTime;
 }
 
 /** Copies a finalized provider error onto the message's stop reason and error fields. */
