@@ -243,6 +243,7 @@ type DiscoveredModelRuntimeMetadata = {
 
 type LlamaCppModelListEntry = {
 	id: string;
+	decision: boolean;
 	input?: ("text" | "image")[];
 	runtimeContextWindow?: number;
 	/**
@@ -411,9 +412,10 @@ function extractLlamaCppModelContextWindows(
 	};
 }
 
-function extractLlamaCppModelInputCapabilities(item: Record<string, unknown>): ("text" | "image")[] | undefined {
-	const architecture = item.architecture;
-	if (!isRecord(architecture) || !Array.isArray(architecture.input_modalities)) {
+function extractLlamaCppModelInputCapabilities(
+	architecture: Record<string, unknown> | undefined,
+): ("text" | "image")[] | undefined {
+	if (!Array.isArray(architecture?.input_modalities)) {
 		return undefined;
 	}
 	const modalities = new Set<string>();
@@ -433,10 +435,13 @@ function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
 		if (!isRecord(item) || typeof item.id !== "string" || !item.id) {
 			return [];
 		}
+		const architecture = isRecord(item.architecture) ? item.architecture : undefined;
 		return [
 			{
 				id: item.id,
-				input: extractLlamaCppModelInputCapabilities(item),
+				decision:
+					Array.isArray(architecture?.output_modalities) && architecture.output_modalities.includes("decisions"),
+				input: extractLlamaCppModelInputCapabilities(architecture),
 				...extractLlamaCppModelContextWindows(item),
 				configuredContextWindow: extractLlamaCppConfiguredContextWindow(item),
 			},
@@ -776,8 +781,7 @@ async function discoverLlamaCppModelsAt(
 	const models = parseLlamaCppModelList(payload);
 	const discovered: Model<Api>[] = [];
 	for (const item of models) {
-		const { id } = item;
-		if (!id) continue;
+		const { id, decision } = item;
 		const contextWindow =
 			item.runtimeContextWindow ??
 			item.configuredContextWindow ??
@@ -785,22 +789,22 @@ async function discoverLlamaCppModelsAt(
 			item.trainingContextWindow ??
 			DISCOVERY_DEFAULT_CONTEXT_WINDOW;
 		discovered.push(
-			buildDiscoveredModel(
-				{
-					id,
-					name: id,
-					api: providerConfig.api,
-					provider: providerConfig.provider,
-					baseUrl: ensureLlamaCppV1BaseUrl(baseUrl),
-					input: item.input ?? serverMetadata?.input ?? ["text"],
-					imageInputDecoder: "stb",
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow,
-					maxTokens: resolveLlamaCppMaxTokens(contextWindow, serverMetadata?.maxTokens),
-					headers: baseHeaders,
-				},
-				providerConfig.discovery.type,
-			),
+			buildLlamaCppModel({
+				id,
+				name: id,
+				api: decision ? "typesafe" : providerConfig.api,
+				kind: decision ? "judge" : undefined,
+				provider: providerConfig.provider,
+				baseUrl,
+				reasoning: decision ? false : undefined,
+				supportsTools: decision ? false : undefined,
+				input: item.input ?? serverMetadata?.input ?? ["text"],
+				imageInputDecoder: "stb",
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow,
+				maxTokens: decision ? null : resolveLlamaCppMaxTokens(contextWindow, serverMetadata?.maxTokens),
+				headers: baseHeaders,
+			}),
 		);
 	}
 	return discovered;
@@ -1702,7 +1706,7 @@ export async function discoverProxyModels(
 	return discovered;
 }
 
-export function normalizeLlamaCppBaseUrl(baseUrl?: string): string {
+function normalizeLlamaCppBaseUrl(baseUrl?: string): string {
 	const raw = baseUrl || LLAMA_CPP_DEFAULT_BASE_URLS[0];
 	try {
 		const parsed = new URL(raw);
@@ -1713,23 +1717,20 @@ export function normalizeLlamaCppBaseUrl(baseUrl?: string): string {
 	}
 }
 
-// ensureLlamaCppV1BaseUrl appends the OpenAI-compatible `/v1` prefix a
-// chat-completions request needs; native discovery keeps the bare root, which
-// serves `/models` and `/props` but not `/chat/completions`.
-export function ensureLlamaCppV1BaseUrl(baseUrl: string): string {
-	return baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
+function toLlamaCppNativeBaseUrl(baseUrl: string): string {
+	return baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
 }
 
-function toLlamaCppNativeBaseUrl(baseUrl: string): string {
-	try {
-		const parsed = new URL(baseUrl);
-		const trimmedPath = parsed.pathname.replace(/\/+$/g, "");
-		parsed.pathname = trimmedPath.endsWith("/v1") ? trimmedPath.slice(0, -3) || "/" : trimmedPath || "/";
-		const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-		return normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
-	} catch {
-		return baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
+/** Build a llama.cpp row at discovery and after registry overlays, preserving its native judgment route. */
+export function buildLlamaCppModel(spec: ModelSpec<Api>): Model<Api> {
+	if (spec.api === "typesafe") {
+		// System One appends /v1/systemone, and chat adapter rules must not replace it.
+		const baseUrl = toLlamaCppNativeBaseUrl(normalizeLlamaCppBaseUrl(spec.baseUrl));
+		return buildModel({ ...spec, baseUrl, providerType: "llama.cpp" });
 	}
+	const baseUrl = spec.transport ? spec.baseUrl : normalizeLlamaCppBaseUrl(spec.baseUrl);
+	const requestBaseUrl = spec.transport || baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
+	return buildDiscoveredModel({ ...spec, baseUrl: requestBaseUrl }, "llama.cpp");
 }
 
 export function normalizeLiteLLMDiscoveryBaseUrl(baseUrl?: string): string {
