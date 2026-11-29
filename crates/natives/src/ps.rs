@@ -234,7 +234,7 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 /// the Unix epoch.
 #[cfg(target_os = "linux")]
 fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
-	// SAFETY: sysconf reads a process-global constant.
+	// SAFETY: sysconf and clock_gettime read process-global constants.
 	let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
 	if hz <= 0 {
 		return None;
@@ -245,7 +245,30 @@ fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
 		.find_map(|line| line.strip_prefix("btime "))?
 		.trim()
 		.parse()
-		.ok()?;
+		.ok()
+		// Some hardened kernels (e.g. Android with SELinux) deny reads of
+		// /proc/stat; derive the boot time from the clock instead. CLOCK_BOOTTIME
+		// counts since boot including suspend, so realtime - boottime is the
+		// epoch second at boot.
+		.or_else(|| {
+			let mut realtime = libc::timespec {
+				tv_sec:  0,
+				tv_nsec: 0,
+			};
+			let mut boottime = libc::timespec {
+				tv_sec:  0,
+				tv_nsec: 0,
+			};
+			// SAFETY: see above.
+			let ok = unsafe {
+				libc::clock_gettime(libc::CLOCK_REALTIME, &mut realtime) == 0
+					&& libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boottime) == 0
+			};
+			ok.then(|| {
+				realtime.tv_sec as f64 + realtime.tv_nsec as f64 / 1e9
+					- (boottime.tv_sec as f64 + boottime.tv_nsec as f64 / 1e9)
+			})
+		})?;
 	let hz = hz as f64;
 	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
 }
