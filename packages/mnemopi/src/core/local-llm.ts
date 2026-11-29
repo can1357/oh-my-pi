@@ -228,7 +228,11 @@ async function tryHostLlm(prompt: string, maxTokens: number, temperature: number
 	if (!hostBackendWillHandleCall()) {
 		return [false, null];
 	}
+	return [true, await callHostLlmText(prompt, maxTokens, temperature)];
+}
 
+/** The host LLM's trimmed answer (provider/model from the environment), or null when empty; shared by host-first callers. */
+export async function callHostLlmText(prompt: string, maxTokens: number, temperature: number): Promise<string | null> {
 	const raw = await callHostLlm(prompt, {
 		maxTokens,
 		temperature,
@@ -237,7 +241,7 @@ async function tryHostLlm(prompt: string, maxTokens: number, temperature: number
 		model: envString("MNEMOPI_HOST_LLM_MODEL").trim() || null,
 	});
 	const text = typeof raw === "string" ? raw.trim() : "";
-	return [true, text === "" ? null : text];
+	return text === "" ? null : text;
 }
 
 export function cleanOutput(text: string): string {
