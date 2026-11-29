@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A session holding an entry nested more than about 40,000 levels deep no longer makes the trace's span drawer and the request detail answer HTTP 500, and the trace now shows the head of such a tool call's arguments and the tools dashboard counts their characters; a Spotlight experiment session's tool call nested more than about 25,000 levels deep no longer fails its ingest ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- The dashboard's JSON views (the span drawer's raw entry and copy button, the request drawer's payloads) show an entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown instead of failing to render; a shallower entry is indented as before ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

@@ -33,7 +33,7 @@
  * https://platform.claude.com/docs/en/build-with-claude/message-threads
  */
 import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic";
-import { $flag } from "@oh-my-pi/pi-utils";
+import { $flag, jsonDeepEquals } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Model } from "../types";
 import { normalizeExtraBetas } from "./anthropic-headers";
@@ -392,7 +392,9 @@ function sameMessage(a: MessageParam, b: MessageParam): boolean {
 	}
 	if (a.content.length !== b.content.length) return false;
 	for (let index = 0; index < a.content.length; index++) {
-		if (!Bun.deepEquals(withoutCacheControl(a.content[index]), withoutCacheControl(b.content[index]))) {
+		// A `tool_use` input is any JSON the model wrote, as deep as a transcript line holds, and a caller can hand
+		// each request its history as new objects, so this walk keeps its own stack.
+		if (!jsonDeepEquals(withoutCacheControl(a.content[index]), withoutCacheControl(b.content[index]))) {
 			return false;
 		}
 	}

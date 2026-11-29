@@ -20,6 +20,7 @@ import {
 	parseJsonlLenient,
 	peekFile,
 	prompt,
+	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -870,7 +871,8 @@ export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: n
 	let head = "[";
 	let truncated = false;
 	for await (const message of persistableMessagesFromFront(file, size)) {
-		head += head.length === 1 ? JSON.stringify(message) : `,${JSON.stringify(message)}`;
+		const json = stringifyDeepJson(message);
+		head += head.length === 1 ? json : `,${json}`;
 		if (head.length > maxChars) {
 			truncated = true;
 			break;
@@ -884,7 +886,7 @@ export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: n
 	let tail = "]";
 	let exhausted = true;
 	for await (const message of persistableMessagesFromBack(file, size)) {
-		tail = `,${JSON.stringify(message)}${tail}`;
+		tail = `,${stringifyDeepJson(message)}${tail}`;
 		if (tail.length >= tailChars) {
 			exhausted = false;
 			break;

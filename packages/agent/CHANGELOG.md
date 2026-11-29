@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- A resumed session holding a tool call whose arguments nest more than 40,000 levels deep no longer fails its next prompt, turn ends, compaction and context-usage readings with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- With `provider.appendOnlyContext` on, a request no longer fails with `Maximum call stack size exceeded` when the conversation holds a tool call whose arguments nest more than 40,000 levels deep ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- With full message-content capture on, a request holding a tool call or result nested more than about 40,000 levels deep no longer fails or slows down, and a tool span records such a call's arguments and result as JSON instead of `[object Object]` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Compaction of a conversation holding a tool call whose arguments nest more than about 40,000 levels deep no longer fails with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - Fixed OpenAI remote compaction failures when reusing conversation history containing images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed Cursor counting tool results twice when sizing the next request, which could reduce the model’s output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
 

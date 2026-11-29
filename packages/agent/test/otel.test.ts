@@ -10,6 +10,7 @@ import {
 	type CostEstimatorContext,
 	classifyGatewayResponseCacheStatus,
 	detectGatewayFromHeaders,
+	finishExecuteToolSpan,
 	type GatewayResponseCacheStatus,
 	GenAIAttr,
 	GenAIOperation,
@@ -18,6 +19,7 @@ import {
 	recordHandoff,
 	recordManualChatTelemetry,
 	resolveTelemetry,
+	startExecuteToolSpan,
 	type TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core/telemetry";
 import type { AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
@@ -32,6 +34,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import { createUserMessage } from "./helpers";
 
 const exporter = new InMemorySpanExporter();
@@ -287,6 +290,89 @@ describe("agent-loop OTEL instrumentation", () => {
 		]);
 		expect(json(GenAIAttr.SystemInstructions)).toEqual([{ type: "text", content: "sys-instruction" }]);
 	});
+
+	// A session's messages nest as deep as JSON.parse reads (millions of levels); JSON.stringify gives out at 40,000,
+	// and content capture writes the whole history on every request.
+	it("captures full content of a tool call and result nested deeper than JSON.stringify recurses", async () => {
+		// The tool call and its result from an earlier turn: the next request sends both back.
+		const history: AgentMessage[] = [
+			createUserMessage("inspect it"),
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "tc-1", name: "inspect", arguments: { tree: nestedChain({ leaf: "args" }) } },
+				],
+				api: "openai-completions",
+				provider: "mock-provider",
+				model: "mock-model",
+				usage: fullUsage({ input: 1, output: 1, totalTokens: 2 }),
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "inspected" }],
+				details: nestedChain({ leaf: "details" }),
+				isError: false,
+				timestamp: 2,
+			},
+		];
+		const mock = createMockModel({
+			id: "mock-model",
+			provider: "mock-provider",
+			responses: [{ content: ["done"], stopReason: "stop" }],
+		});
+		const telemetry = resolveTelemetry({ captureMessageContent: true }, "conv-deep");
+		const loop = agentLoop(
+			[createUserMessage("summarize")],
+			{ systemPrompt: [], messages: history, tools: [] },
+			{ model: mock.model, convertToLlm, telemetry: { captureMessageContent: true } },
+			undefined,
+			mock.stream,
+		);
+		for await (const _ of loop);
+		// The tool's own span records the call's arguments and its result whole, not "[object Object]". A getter
+		// beside the deep arguments is read once: a write that tried `JSON.stringify` first (1.5 s or more on such a
+		// value) read it again when the deep writer took over after the overflow.
+		let reads = 0;
+		const span = startExecuteToolSpan(telemetry, {
+			tool: undefined,
+			toolName: "inspect",
+			toolCallId: "tc-2",
+			args: {
+				get reads() {
+					return ++reads;
+				},
+				tree: nestedChain({ leaf: "args" }),
+			},
+		});
+		finishExecuteToolSpan(telemetry, span, {
+			result: { content: [{ type: "text", text: "inspected" }], details: nestedChain({ leaf: "details" }) },
+			isError: false,
+			toolCallId: "tc-2",
+			toolName: "inspect",
+		});
+
+		const chat = findSpan("chat mock-model");
+		expect(chat?.status.code).not.toBe(SpanStatusCode.ERROR);
+		const inputs = JSON.parse(chat?.attributes[GenAIAttr.InputMessages] as string) as Array<{
+			role: string;
+			parts: Array<{ arguments?: { tree: unknown }; response?: { details: unknown } }>;
+		}>;
+		const sentCall = inputs.find(message => message.role === "assistant")?.parts[0];
+		expect(nestingOf(sentCall?.arguments?.tree)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "args" } });
+		const sentResult = inputs.find(message => message.role === "tool")?.parts[0];
+		expect(nestingOf(sentResult?.response?.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "details" } });
+
+		const toolSpan = findSpan("execute_tool inspect");
+		const args = JSON.parse(toolSpan?.attributes[GenAIAttr.ToolCallArguments] as string);
+		expect(nestingOf(args.tree)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "args" } });
+		expect([args.reads, reads]).toEqual([1, 1]);
+		const result = JSON.parse(toolSpan?.attributes[GenAIAttr.ToolCallResult] as string);
+		expect(nestingOf(result.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "details" } });
+	}, 30_000);
 
 	it("captures string systemPrompt without crashing when captureMessageContent is true", async () => {
 		// Providers normalize systemPrompt to `string | string[]`; telemetry must accept a bare string.

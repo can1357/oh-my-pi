@@ -21,6 +21,7 @@
  *   with up to 25% jitter).
  */
 import { scheduler } from "node:timers/promises";
+import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError } from "../error";
 
@@ -263,7 +264,7 @@ export class AnthropicHttpClient {
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
 		const url = `${this.baseURL}${path}`;
 		const headers = this.#buildHeaders(options?.headers);
-		const body = params === undefined ? undefined : JSON.stringify(params);
+		const body = params === undefined ? undefined : stringifyDeepJson(params);
 
 		for (let attempt = 0; ; attempt++) {
 			if (callerSignal?.aborted) throw createAbortError();

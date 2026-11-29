@@ -2,7 +2,9 @@
 import { expect, it } from "bun:test";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { type AnthropicOptions, convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { ToolUseBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AssistantMessage, Message, Model, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "./helpers/deep-nesting";
 import { assistantMessage, toolResult } from "./helpers/tai8";
 import { testModel, userMessage } from "./helpers/uai7";
 
@@ -92,6 +94,25 @@ it.each(["openai-responses", api] as const)("sanitizes lone surrogates in %s too
 	const { content } = replay(model(), turn);
 	const call = content.find(block => block.type === "tool_use");
 	expect(call).toMatchObject({ input: { text: "broken \ufffd end", nested: { parts: ["broken \ufffd end"] } } });
+});
+
+// A tool call's arguments are any JSON, and a resumed session holds them as deep as a transcript line does.
+it("sanitizes a lone surrogate at the bottom of tool arguments nested 50,000 levels", () => {
+	const { content } = replay(model(), assistant([writeCall(nestedChain({ text: "broken \ud83d end" }))]));
+	const toolUse = content.find(block => block.type === "tool_use") as ToolUseBlockParam;
+	expect(nestingOf(toolUse.input)).toEqual({ levels: DEEP_LEVELS, bottom: { text: "broken \ufffd end" } });
+});
+
+// `JSON.parse` makes `__proto__` an own key of tool arguments; a copy that assigns it sets its prototype instead.
+it("keeps a __proto__ key of tool arguments when it fixes a string beside it or in it", () => {
+	const replayed = (json: string) => {
+		const { content } = replay(model(), assistant([writeCall(JSON.parse(json))]));
+		const toolUse = content.find(block => block.type === "tool_use") as ToolUseBlockParam;
+		expect(Object.getPrototypeOf(toolUse.input)).toBe(Object.prototype);
+		return JSON.stringify(toolUse.input);
+	};
+	expect(replayed('{"__proto__":{"a":1},"text":"bad \\ud83d"}')).toBe('{"__proto__":{"a":1},"text":"bad \ufffd"}');
+	expect(replayed('{"__proto__":"bad \\ud83d","text":"ok"}')).toBe('{"__proto__":"bad \ufffd","text":"ok"}');
 });
 
 it("sanitizes caller payload replacements before SDK JSON serialization", async () => {
