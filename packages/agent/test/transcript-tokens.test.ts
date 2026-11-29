@@ -4,9 +4,11 @@ import {
 	estimateTranscriptTokens,
 	findTranscriptUsageAnchor,
 	isTranscriptUsageAnchor,
+	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 
 const tokenizer = new Tokenizer();
 
@@ -123,5 +125,79 @@ describe("estimateTranscriptTokens", () => {
 		const messages = [assistant("stale usage"), user("y".repeat(400))];
 		const hidden = estimateTranscriptTokens(messages, tokenizer, { anchorFromIndex: messages.length });
 		expect(hidden).toBe(tokenizer.countMessages(messages));
+	});
+});
+
+// Contract: Cursor's reported context already holds the results of tools it ran
+// server-side during the turn, which the host stores after the assistant
+// message (#20510). Counting them again doubles a tool-heavy turn into a false
+// compaction trigger; results the client ran afterwards are still unreported.
+describe("usageTailStart", () => {
+	const anchorTs = 1_795_543_707_339;
+	const completedAt = 1_795_544_121_270;
+
+	function cursorTurn(callCount: number, overrides: Partial<AssistantMessage> = {}) {
+		const calls: ToolCall[] = Array.from({ length: callCount }, (_, i) => ({
+			type: "toolCall",
+			id: `t${i}`,
+			name: "bash",
+			arguments: {},
+		}));
+		const anchor = assistant("done", {
+			api: "cursor-agent",
+			provider: "cursor",
+			timestamp: anchorTs,
+			completedAt,
+			usage: usage({ contextTokens: 183_384 }),
+			content: [...calls, { type: "text", text: "done" }],
+			...overrides,
+		});
+		return { anchor, calls };
+	}
+
+	function result(call: ToolCall, timestamp: number): ToolResultMessage {
+		return {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "x".repeat(13_558) }],
+			isError: false,
+			timestamp,
+		};
+	}
+
+	test("a rebuilt Cursor turn's in-turn results are already in its usage", () => {
+		const { anchor, calls } = cursorTurn(37);
+		const results = calls.map((call, i) => result(call, anchorTs + 1_000 + i * 1_000));
+		const messages = [user("go"), anchor, ...results];
+		expect(usageTailStart(messages, 1)).toBe(messages.length);
+		expect(estimateTranscriptTokens(messages, tokenizer)).toBe(183_384);
+	});
+
+	test("a live Cursor turn's exec-resolved results are already in its usage", () => {
+		const { anchor, calls } = cursorTurn(2, { completedAt: undefined });
+		for (const call of calls) (call as { [kCursorExecResolved]?: true })[kCursorExecResolved] = true;
+		const messages = [user("go"), anchor, result(calls[0], anchorTs + 1), result(calls[1], anchorTs + 2)];
+		expect(usageTailStart(messages, 1)).toBe(messages.length);
+	});
+
+	test("results the client ran after the turn and later messages stay in the tail", () => {
+		const { anchor, calls } = cursorTurn(2);
+		const pending = user("follow-up");
+		const messages = [
+			user("go"),
+			anchor,
+			result(calls[0], completedAt - 1),
+			result(calls[1], completedAt + 1),
+			pending,
+		];
+		expect(usageTailStart(messages, 1)).toBe(3);
+		expect(estimateTranscriptTokens(messages, tokenizer)).toBe(183_384 + tokenizer.countMessages(messages.slice(3)));
+	});
+
+	test("other providers count every message after the anchor", () => {
+		const { anchor, calls } = cursorTurn(1, { api: "mock", provider: "mock" });
+		const messages = [user("go"), anchor, result(calls[0], anchorTs + 1)];
+		expect(usageTailStart(messages, 1)).toBe(2);
 	});
 });

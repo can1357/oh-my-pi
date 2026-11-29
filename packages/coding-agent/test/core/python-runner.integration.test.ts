@@ -782,6 +782,45 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
+	it("measures memory and, above the release threshold, clears only caches of cell-defined functions", async () => {
+		using tempDir = TempDir.createSync("@python-runner-memory-");
+		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
+		try {
+			const defined = await executePythonWithKernel(
+				kernel,
+				[
+					"import fnmatch, functools",
+					"@functools.lru_cache(maxsize=None)",
+					"def blob(n): return bytearray(n)",
+					"class Holder:",
+					"    @staticmethod",
+					"    @functools.cache",
+					"    def make(n): return bytearray(n)",
+					"blob(1 << 20); Holder.make(1 << 20); fnmatch.fnmatch('a', '*')",
+				].join("\n"),
+			);
+			expect(defined.exitCode).toBe(0);
+			const sizes = "print(blob.cache_info().currsize, Holder.make.cache_info().currsize)";
+
+			const measured = await kernel.memory({ timeoutMs: 10_000 });
+			expect(measured?.footprintBytes).toBeGreaterThan(1 << 20);
+			expect(measured?.released).toBeUndefined();
+			expect((await executePythonWithKernel(kernel, sizes)).output.trim()).toBe("1 1");
+
+			const released = await kernel.memory({ releaseAboveBytes: 0, timeoutMs: 10_000 });
+			expect(released?.released?.caches).toBe(2);
+			expect((await executePythonWithKernel(kernel, sizes)).output.trim()).toBe("0 0");
+			// Library caches are not the session's to drop.
+			const library = await executePythonWithKernel(
+				kernel,
+				"print(fnmatch._compile_pattern.cache_info().currsize > 0)",
+			);
+			expect(library.output.trim()).toBe("True");
+		} finally {
+			await kernel.shutdown();
+		}
+	});
+
 	it("coordinates concurrent async tool calls through a kernel-global asyncio lock", async () => {
 		using tempDir = TempDir.createSync("@python-runner-tool-lock-");
 		const kernel = await PythonKernel.start({ cwd: tempDir.path() });

@@ -14,6 +14,7 @@ import {
 	getDbBusyTimeoutMs,
 	getStatsDbPath,
 	initializeSqliteConnection,
+	initializeSqliteSchema,
 	isRecord,
 	logger,
 	openSqliteDatabase,
@@ -341,14 +342,16 @@ ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQL
 	}
 
 	/**
-	 * Creates tables if missing and migrates legacy settings.
-	 * The credential store owns its auth schema and shares the cache table.
+	 * Creates tables if missing and migrates legacy settings, writing nothing when the schema is
+	 * current (see `initializeSqliteSchema`). The credential store owns its auth schema and shares the cache table.
 	 */
 	#initializeSchema(db: Database): void {
-		db.run(`
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
+		db.run("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		initializeSqliteSchema(db, () => this.#applySchema(db));
+	}
 
+	#applySchema(db: Database): void {
+		db.run(`
 CREATE TABLE IF NOT EXISTS cache (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL,
