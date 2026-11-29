@@ -41,6 +41,15 @@ describe("resolveMovePath", () => {
 	it("expands ~/sub to homedir/sub", () => {
 		expect(resolveMovePath("~/foo", "/anywhere")).toBe(path.join(os.homedir(), "foo"));
 	});
+	it("keeps a literal backslash path cwd-relative on POSIX", () => {
+		// `~\scratch` is a literal filename on POSIX, not a home reference:
+		// the scoped tilde helper must not treat the backslash as a separator.
+		const expected =
+			process.platform === "win32"
+				? path.resolve("C:\\work", "~\\scratch")
+				: path.resolve("/anywhere", "~\\scratch");
+		expect(resolveMovePath("~\\scratch", process.platform === "win32" ? "C:\\work" : "/anywhere")).toBe(expected);
+	});
 	it("resolves relative paths against cwd", () => {
 		expect(resolveMovePath("foo/bar", "/parent")).toBe(path.resolve("/parent", "foo/bar"));
 	});
