@@ -1735,8 +1735,12 @@
         });
 
         window.addEventListener('resize', () => {
-          if (isMobileLayout()) return;
+          if (isMobileLayout()) {
+            syncModalInert();
+            return;
+          }
           if (sidebar.classList.contains('open')) closeSidebar(false);
+          else syncModalInert();
           applySidebarWidth(sidebar.getBoundingClientRect().width);
         });
       }
@@ -1764,13 +1768,17 @@
 
       function syncModalInert() {
         const modalOpen = Boolean(imageModal?.classList.contains('open'));
-        const drawerOpen = sidebar.classList.contains('open') && isMobileLayout();
+        const mobileLayout = isMobileLayout();
+        const drawerOpen = sidebar.classList.contains('open') && mobileLayout;
+        const closedMobileDrawer = mobileLayout && !sidebar.classList.contains('open');
         setInert(skipLink, modalOpen || drawerOpen);
         setInert(topbar, modalOpen || drawerOpen);
         setInert(sidebarResizer, modalOpen || drawerOpen);
         setInert(workspace, modalOpen || drawerOpen);
-        setInert(sidebar, modalOpen);
+        setInert(sidebar, modalOpen || closedMobileDrawer);
       }
+
+      syncModalInert();
 
       function getFocusableElements(root) {
         if (!root) return [];
