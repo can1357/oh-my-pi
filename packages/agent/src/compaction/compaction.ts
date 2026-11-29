@@ -28,6 +28,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import {
 	buildResponsesInput,
 	calculateOpenAIUsageAccounting,
@@ -1150,12 +1151,7 @@ async function summarizeConversationWindow(
 		throw new Error(incompleteOutputError("Summarization failed"));
 	}
 
-	const textContent = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-
-	return textContent;
+	return joinTextContent(response.content);
 }
 
 // ============================================================================
