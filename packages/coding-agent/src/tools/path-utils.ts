@@ -2,7 +2,12 @@ import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { extractUriScheme } from "../internal-urls/parse";
 import { type LineRange } from "./line-ranges";
 import { splitPathAndSel, isReadableUrlPath } from "./details/read";
-import { type DelimitedPathSplitMode, splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
+import {
+	type DelimitedPathSplitMode,
+	nextPathSeparator,
+	splitTopLevelDelimitedPath,
+	toPathList,
+} from "../utils/render-utils";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -713,7 +718,7 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 		}
 		if (parsedUrl?.glob !== undefined) {
 			const rawGlobTail = peeledUrl.slice(parsedUrl.basePath.length);
-			if (splitTopLevelDelimitedPath(rawGlobTail, "semicolon").length === 1) {
+			if (nextPathSeparator(rawGlobTail, "semicolon") < 0) {
 				return probeInternalUrlTarget(parsedUrl.basePath, filesystem, true);
 			}
 		}
@@ -739,7 +744,7 @@ export async function splitDelimitedPathEntry(
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
-	if (splitTopLevelDelimitedPath(normalizedEntry, "mixed").length === 1) return null;
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
 	const splitter = options.splitter ?? parseSearchPath;
 	if (options.routedUrlPredicate?.(normalizedEntry)) {
 		const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none");
