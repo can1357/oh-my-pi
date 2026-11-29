@@ -162,7 +162,8 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
-import { cfgBashReapBackground } from "./exec/settings";
+import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
+import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
 import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
@@ -174,6 +175,7 @@ import {
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
+	cfgStartupModelScopeNotice,
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
@@ -442,9 +444,9 @@ function postSetupModelFallback(
 
 export function buildModelScopeNotification(
 	scopedModelsForDisplay: readonly Pick<ScopedModel, "model" | "thinkingLevel" | "explicitThinkingLevel">[],
-	startupQuiet: boolean,
+	suppressed: boolean,
 ): InteractiveModeNotify | null {
-	if (startupQuiet || scopedModelsForDisplay.length === 0) {
+	if (suppressed || scopedModelsForDisplay.length === 0) {
 		return null;
 	}
 	const modelList = scopedModelsForDisplay
@@ -844,6 +846,7 @@ async function runInteractiveMode(
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
 				autoStartCollab: joinLink === undefined,
+				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`. The worktree check
 				// runs before its async git check, so a folder where the question never shows also
@@ -855,7 +858,6 @@ async function runInteractiveMode(
 					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
 			}),
 		);
-		startDeferredStartupWork?.(mode);
 
 		if (setupWizard && playStartupSplash) {
 			await setupWizard.runStartupSplash(mode);
@@ -2269,9 +2271,18 @@ export async function runRootCommand(
 		if (parsedArgs.advisor) {
 			cfgAdvisorEnabled.override(settingsInstance, true);
 		}
-		// Apply --wait-async CLI flag (ephemeral, not persisted); only print mode reads it
+		// Apply --wait-async CLI flag (ephemeral, not persisted); overrides `async.printWake: false`,
+		// and only print mode reads it
 		if (parsedArgs.waitAsync) {
 			cfgAsyncPrintWake.override(settingsInstance, true);
+		}
+		// With `async.printWake` off, print mode exits after its prompts and its disposal cancels
+		// background jobs, so no job result can reach the model. Keep long bash/eval calls in the
+		// foreground until their own timeout instead of promoting them to jobs whose promised
+		// follow-up never arrives (issue #20971). Explicit `async: true` calls still start jobs.
+		if (!isInteractive && !isProtocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
+			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
+			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
 		}
 		// Apply --external-thinking CLI flag (ephemeral, not persisted)
 		if (parsedArgs.externalThinking) {
@@ -2640,7 +2651,12 @@ export async function runRootCommand(
 				// ACP sessions select their own workspace's model, so only the launch scope can name the provider.
 				const launchKey =
 					mode === "acp"
-						? await resolveAcpApiKeyProvider(parsedArgs, modelRegistry, settingsInstance, hydrateLaunchModelCaches)
+						? await resolveAcpApiKeyProvider(
+								parsedArgs,
+								modelRegistry,
+								settingsInstance,
+								hydrateLaunchModelCaches,
+							)
 						: { error: API_KEY_REQUIRES_MODEL };
 				if ("error" in launchKey) {
 					process.stderr.write(`${chalk.red(launchKey.error)}\n`);
@@ -2656,7 +2672,10 @@ export async function runRootCommand(
 		// Keep SDK evaluation off argv error paths and defer it to `session/new` in ACP.
 		let startupSessionCreator: Promise<typeof createAgentSession> | undefined;
 		const loadStartupSessionCreator = () =>
-			(startupSessionCreator ??= logger.time("loadStartupSdk", async () => (await import("./sdk")).createAgentSession));
+			(startupSessionCreator ??= logger.time(
+				"loadStartupSdk",
+				async () => (await import("./sdk")).createAgentSession,
+			));
 		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
 			const createAgentSessionImpl = deps.createAgentSession ?? (await loadStartupSessionCreator());
 			const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
@@ -2852,6 +2871,7 @@ export async function runRootCommand(
 				deferredExtensionPaths: extensionsResult.deferredPaths,
 				// Validation waits for background refresh and the first interactive frame.
 				deferRetryFallbackValidation: true,
+				deferInteractiveStartupWork: isInteractive,
 				deferStartupModelCacheHydration:
 					isInteractive &&
 					deps.createAgentSession === undefined &&
@@ -2899,6 +2919,7 @@ export async function runRootCommand(
 				mcpManager,
 				startBackgroundModelDiscovery,
 				hydrateDeferredModelCaches,
+				startDeferredInteractiveWork,
 			} = createdSession;
 			if (isInteractive)
 				session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
@@ -2990,11 +3011,10 @@ export async function runRootCommand(
 			// /models list and Ctrl+P cycle, including scopes that initially resolved
 			// empty (issue #9220). Fire-and-forget: the prompt must never block on the
 			// background pass.
-			// Interactive-only work that must not delay the first session-bound frame:
-			// runInteractiveMode calls it once init has painted. None feeds the first
-			// prompt: fallback-chain validation and the startup changelog only add header
-			// rows, and the background refresh already raced the first prompt when it ran earlier.
+			// Interactive-only warmup runs after the live composer has had time to handle input.
+			// First-turn dependencies (deferred extensions and MCP) also start on demand.
 			const startDeferredStartupWork = (interactive: InteractiveMode): void => {
+				startDeferredInteractiveWork?.();
 				if (showsStartupChangelog) {
 					void resolveStartupChangelogForDisplay({
 						mode: cfgStartupChangelogMode.get(settingsInstance),
@@ -3129,7 +3149,7 @@ export async function runRootCommand(
 
 				const modelScopeNotification = buildModelScopeNotification(
 					scopedModels,
-					cfgStartupQuiet.get(settingsInstance),
+					cfgStartupQuiet.get(settingsInstance) || !cfgStartupModelScopeNotice.get(settingsInstance),
 				);
 				if (modelScopeNotification) {
 					// Routed through the TUI (not stdout): the startup capture owns the

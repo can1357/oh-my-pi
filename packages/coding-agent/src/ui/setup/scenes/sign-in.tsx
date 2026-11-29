@@ -6,7 +6,7 @@
  * scene never advances on its own: Escape on the sheet leaves it, reading
  * "Continue" once a sign-in succeeded.
  */
-import { type OAuthProvider, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
+import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { batch, computed, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
@@ -20,7 +20,7 @@ import type { SignInLine, SignInTerm } from "../../styles/setup/sign-in";
 import type { SetupScene } from "../types";
 import { keyLabel } from "./choice";
 import { actionKeyId } from "../../keys/hints";
-import { formatKey } from "../../keys/format";
+import { formatKey } from "@oh-my-pi/pi-tui/theme/keys";
 
 const SCENE_TITLE = "Sign in to your providers";
 const SHEET_ROLE = "omp.setup.sheet";
@@ -128,7 +128,7 @@ export const signInScene: SetupScene = {
 				dialog.set(state);
 			});
 			try {
-				await host.authStorage.oauth.login(providerId as OAuthProvider, {
+				await host.authStorage.oauth.login(providerId, {
 					signal: AbortSignal.any([state.signal, lifetime.signal]),
 					onAuth: info => state.showAuth(info.url, info.instructions, info.launchUrl),
 					onPrompt: prompt => state.showPrompt(prompt),
@@ -136,7 +136,7 @@ export const signInScene: SetupScene = {
 					onManualCodeInput: PASTE_CODE_LOGIN_PROVIDERS.has(providerId)
 						? signal =>
 								state.showManualInput(
-									`Paste the authorization code (or full redirect URL), then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}:`,
+									`Paste the address from your browser (or the code it shows), then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}:`,
 									signal,
 								)
 						: undefined,
