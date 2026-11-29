@@ -391,11 +391,6 @@ async fn a_plain_find_without_an_action_rejects_the_whole_call_before_writes() {
 			 Find\nconst result = computeValue();",
 			"2 of 2",
 		),
-		// The next Find cannot stand in for a missing action, even if empty.
-		(
-			"*** Edit File: a.ts\n*** Find\n*** Find\nreport(result);\n*** Replace\nlog(result);",
-			"1 of 2",
-		),
 		(
 			"*** Edit File: a.ts\n*** Find\nreport(result);\n*** Edit File: b.ts\n*** \
 			 Find\none();\n*** Replace\ntwo();",
@@ -456,10 +451,49 @@ async fn a_stray_find_closed_by_end_patch_is_ignored_with_a_warning() {
 	}
 }
 
+#[tokio::test]
+async fn a_find_without_an_action_is_dropped_alone_when_its_file_has_other_operations() {
+	for (input, culprit) in [
+		(
+			"*** Edit File: a.ts\n*** Find\nreport(other);\n*** Find\nreport(result);\n*** \
+			 Replace\nlog(result);",
+			"1 of 2",
+		),
+		(
+			"*** Edit File: a.ts\n*** Find\n*** Find\nreport(result);\n*** Replace\nlog(result);",
+			"1 of 2",
+		),
+		(
+			"*** Edit File: a.ts\n*** Find\nreport(result);\n*** Replace\nlog(result);\n*** \
+			 Find\nreport(other);",
+			"2 of 2",
+		),
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", "const result = computeValue();\nreport(result);\n");
+		let outcome = workspace
+			.apply_raw(input, &DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{input}: {error}"));
+		assert_eq!(
+			workspace.read("a.ts").as_deref(),
+			Some("const result = computeValue();\nlog(result);\n")
+		);
+		assert!(
+			outcome
+				.text
+				.contains(&format!("Ignored *** Find {culprit}: it has no *** Replace")),
+			"{}",
+			outcome.text
+		);
+	}
+}
+
 #[test]
-fn an_incomplete_find_is_reported_by_both_normalization_and_inline_extraction() {
+fn an_incomplete_find_is_dropped_by_normalization_and_kept_by_inline_extraction() {
 	let input = "*** Edit File: a.ts\n*** Find\nold\n*** Replace\nnew\n*** Find\ncontext";
-	assert!(message(input, "old\ncontext\n").contains("Send one complete pair"));
+	let sections = split_sloppy_sections(input).unwrap();
+	assert!(sections[0].warnings[0].starts_with("Ignored *** Find 2 of 2"), "{sections:?}");
 	let regions = extract_inline_sloppy_regions(input);
 	assert_eq!(regions.len(), 1);
 	assert_eq!(regions[0].payload, input);

@@ -12,7 +12,7 @@ mod update_patch;
 pub use types::{InlineSloppyRegion, SloppySection};
 
 use self::{
-	apply::{Applied, ApplyContext, apply_sloppy, join_failures, remessage},
+	apply::{Applied, ApplyContext, ApplyPass, apply_sloppy, join_failures, remessage},
 	parse::split_sloppy_sections,
 	types::PARTIAL_NOTICE,
 };
@@ -161,7 +161,11 @@ impl ModeEngine for SloppyEngine {
 					notes: &mut notes,
 					store,
 					canonical: &read.canonical,
-					streaming,
+					pass: if streaming {
+						ApplyPass::Streaming
+					} else {
+						ApplyPass::Preview
+					},
 				}) {
 					Ok(Applied::Changed { text: after, .. }) => {
 						Some(preview_update(&read, &after, streaming))
@@ -215,7 +219,7 @@ impl ModeEngine for SloppyEngine {
 				notes: &mut notes,
 				store,
 				canonical: &read.canonical,
-				streaming: false,
+				pass: ApplyPass::Stage,
 			})
 			.map_err(|error| {
 				if multi_file {
