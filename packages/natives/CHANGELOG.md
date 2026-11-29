@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the shell's built-in `grep -P` matching a digit outside ASCII, such as `٣`, with `\d`: `\d` now matches only the ASCII digits 0–9 in every locale, as in GNU grep
+- Fixed the shell's built-in `grep -P` matching a digit outside ASCII, such as `٣`, with `\d`: `\d` now matches only the ASCII digits 0–9 in every locale, as in GNU grep ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
