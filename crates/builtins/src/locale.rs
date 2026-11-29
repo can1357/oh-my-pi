@@ -13,7 +13,10 @@
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
-use std::sync::{Arc, LazyLock};
+use std::{
+	borrow::Cow,
+	sync::{Arc, LazyLock},
+};
 
 use foldhash::HashMap;
 use icu_collator::{
@@ -46,16 +49,17 @@ pub(crate) fn codeset_is_utf8(name: &str) -> bool {
 }
 
 /// Whether the shell's `LC_CTYPE` is a UTF-8 locale the system can load: the
-/// multibyte character rules GNU utilities switch on after `setlocale`.
+/// multibyte character rules GNU utilities switch on after `setlocale`. The
+/// value is looked up as GNU looks it up ([`lookup_name`]).
 pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
-	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+	let Some(name) = shell_locale(host, "LC_CTYPE").and_then(lookup_name) else {
 		return false;
 	};
 	#[cfg(unix)]
-	if !locale_loadable(name, libc::LC_CTYPE_MASK) {
+	if !locale_loadable(&name, libc::LC_CTYPE_MASK) {
 		return false;
 	}
-	codeset_is_utf8(name)
+	codeset_is_utf8(&name)
 }
 
 /// Whether the shell's locale is a UTF-8 one as GNU grep reads it. A GNU
@@ -63,9 +67,41 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 /// every category (`LOCALE_CATEGORIES`) from `LC_ALL`, else the category's
 /// own variable, else `LANG`, and changes none where one fails to load: the
 /// process stays in the C locale, whatever `LC_CTYPE` names. So `LC_CTYPE`
-/// counts here only where every category the shell names loads.
+/// counts here only where every category the shell names loads
+/// ([`named_categories_load`]).
 pub(crate) fn locale_is_utf8(host: &Host) -> bool {
-	shell_locale(host, "LC_CTYPE").is_some_and(codeset_is_utf8) && named_categories_load(host)
+	shell_locale(host, "LC_CTYPE")
+		.and_then(lookup_name)
+		.is_some_and(|name| codeset_is_utf8(&name))
+		&& named_categories_load(host)
+}
+
+/// The name to ask the C library to load for the value of a locale variable,
+/// or `None` where the value names no locale.
+///
+/// GNU utilities look the whole value up as one name, so a value that names
+/// several categories (`LC_COLLATE=C;LC_TIME=C`) names no locale. `newlocale(3)`
+/// reads any name with a `;` as a composite of `CATEGORY=name` pairs, copies it
+/// onto the stack before it reads it, and loads what it names, so a name it is
+/// asked about holds no `;`. GNU grep, sed, sort and comm drop a `;` that
+/// follows the first `.`: `C.UTF-8;`, `C.UTF-8;;`, `C.UTF;-8` and `C.;UTF-8`
+/// load as `C.UTF-8`, and `C.UTF-8@x;` as `C.UTF-8@x`. A `;` before the dot, or
+/// in a name with no dot (`;C.UTF-8`, `C;`), loads nothing.
+///
+/// The rule is taken from GNU's answers on the values measured, not from how
+/// the C library normalizes a name. It differs where a locale directory is
+/// kept under a spelling other than the one the normalized codeset gives: with
+/// a directory named `xx_YY.UTF-8` in `LOCPATH`, GNU grep loads nothing for
+/// `xx_YY.UTF-8;` and this lookup names `xx_YY.UTF-8`.
+fn lookup_name(value: &str) -> Option<Cow<'_, str>> {
+	if !value.contains(';') {
+		return Some(value.into());
+	}
+	let (base, codeset) = value.split_once('.')?;
+	if base.contains(';') {
+		return None;
+	}
+	Some(format!("{base}.{}", codeset.replace(';', "")).into())
 }
 
 /// The categories `setlocale(LC_ALL, "")` loads, each with the `newlocale`
@@ -92,23 +128,119 @@ const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
 	("LC_IDENTIFICATION", libc::LC_IDENTIFICATION_MASK),
 ];
 
+/// How many answers of [`named_categories_load`] are kept. The table is
+/// emptied when it holds this many, so a script that names a new locale at
+/// each command cannot grow it.
+#[cfg(unix)]
+const LOAD_ANSWERS_MAX: usize = 64;
+
+/// The answers of [`named_categories_load`], by [`load_key`].
+///
+/// Asking the C library whether a locale loads opens and maps each category
+/// file, which costs tens of microseconds a file, and `grep` asks about all
+/// twelve categories at each run. The answer changes only if the system's
+/// locales change, and the C library keeps a failed lookup for the life of the
+/// process, so a locale installed while the process runs is not seen with or
+/// without this table. What the table adds is that a locale removed while the
+/// process runs still loads.
+#[cfg(unix)]
+static LOAD_ANSWERS: LazyLock<Mutex<HashMap<Box<[u8]>, bool>>> = LazyLock::new(Default::default);
+
+/// The environment [`named_categories_load`] answers for, as one key: the
+/// shell's `LC_ALL`, the twelve category variables, `LANG` and `LOCPATH`, then
+/// the process's `LOCPATH`. Each value follows its length, so no two
+/// environments make one key. A variable that is unset and one that is empty
+/// are one, as they are to the lookup.
+#[cfg(unix)]
+fn load_key(host: &Host, process_locpath: Option<&std::ffi::OsStr>) -> smallvec::SmallVec<[u8; 512]> {
+	let mut key = smallvec::SmallVec::new();
+	let names = ["LC_ALL"]
+		.into_iter()
+		.chain(LOCALE_CATEGORIES.iter().map(|&(name, _)| name))
+		.chain(["LANG", "LOCPATH"]);
+	for name in names {
+		let value = host.var(name).unwrap_or("").as_bytes();
+		key.extend_from_slice(&value.len().to_le_bytes());
+		key.extend_from_slice(value);
+	}
+	let process = process_locpath.map_or(&[][..], std::ffi::OsStr::as_encoded_bytes);
+	key.extend_from_slice(&process.len().to_le_bytes());
+	key.extend_from_slice(process);
+	key
+}
+
 /// Whether the system loads the locale the shell names for each category of
 /// [`LOCALE_CATEGORIES`] (`LC_ALL`, else the category's own variable, else
 /// `LANG`; a category it names none for is the C locale, which always loads).
+/// The answer is kept for the environment it was given for ([`LOAD_ANSWERS`]).
 #[cfg(unix)]
 fn named_categories_load(host: &Host) -> bool {
-	// Categories that name the same locale load with one call.
-	let mut groups: Vec<(&str, libc::c_int)> = Vec::new();
+	let process_locpath = std::env::var_os("LOCPATH").filter(|path| !path.is_empty());
+	let key = load_key(host, process_locpath.as_deref());
+	if let Some(&loaded) = LOAD_ANSWERS.lock().get(key.as_slice()) {
+		return loaded;
+	}
+	let loaded = categories_load(host, process_locpath.as_deref());
+	let mut answers = LOAD_ANSWERS.lock();
+	if answers.len() >= LOAD_ANSWERS_MAX {
+		answers.clear();
+	}
+	answers.insert(key.as_slice().into(), loaded);
+	loaded
+}
+
+/// [`named_categories_load`], asked of the C library.
+///
+/// `newlocale(3)` searches the `LOCPATH` of the process environment, which the
+/// shell's exports do not reach and this must not set: the environment is the
+/// process's, shared by every thread. Where the shell's `LOCPATH` is not the
+/// process's, a locale that fails to load may be one the shell's directories
+/// hold, so only `LC_CTYPE` is probed, as before this rule.
+#[cfg(unix)]
+fn categories_load(host: &Host, process_locpath: Option<&std::ffi::OsStr>) -> bool {
+	let probed = if newlocale_searches_shells_locpath(host, process_locpath) {
+		!0
+	} else {
+		libc::LC_CTYPE_MASK
+	};
+	// Categories that name the same locale load with one call: at most one
+	// group a category, so the groups stay on the stack.
+	let mut groups = [("", 0); LOCALE_CATEGORIES.len()];
+	let mut used = 0;
 	for &(category, mask) in LOCALE_CATEGORIES {
 		let Some(name) = shell_locale(host, category) else {
 			continue;
 		};
-		match groups.iter_mut().find(|(group, _)| *group == name) {
+		match groups[..used].iter_mut().find(|(group, _)| *group == name) {
 			Some((_, masks)) => *masks |= mask,
-			None => groups.push((name, mask)),
+			None => {
+				groups[used] = (name, mask);
+				used += 1;
+			},
 		}
 	}
-	groups.into_iter().all(|(name, masks)| locale_loadable(name, masks))
+	groups[..used].iter().all(|&(name, masks)| {
+		let Some(lookup) = lookup_name(name) else {
+			return false;
+		};
+		let masks = masks & probed;
+		masks == 0 || locale_loadable(&lookup, masks)
+	})
+}
+
+/// Whether the `LOCPATH` that `newlocale(3)` searches, the process's, is the
+/// shell's. The C library on Linux reads `LOCPATH`; on any other system the two
+/// are taken as one. An empty `LOCPATH` is none.
+#[cfg(unix)]
+fn newlocale_searches_shells_locpath(host: &Host, process_locpath: Option<&std::ffi::OsStr>) -> bool {
+	if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+		return true;
+	}
+	let shell = host
+		.var("LOCPATH")
+		.filter(|path| !path.is_empty())
+		.map(std::ffi::OsStr::new);
+	shell == process_locpath
 }
 
 /// Windows has no system locale to load.
@@ -143,7 +275,8 @@ static COLLATORS: LazyLock<Mutex<HashMap<Locale, Option<Arc<CollatorBorrowed<'st
 /// (GNU falls back to byte order otherwise). `sort` orders lines with it and
 /// `comm` merges with it, so `sort | comm` agree in every locale.
 pub(crate) fn shell_collator(host: &Host) -> Option<Arc<CollatorBorrowed<'static>>> {
-	let (locale, utf8) = parse_locale_name(shell_locale(host, "LC_COLLATE")?)?;
+	let name = lookup_name(shell_locale(host, "LC_COLLATE")?)?;
+	let (locale, utf8) = parse_locale_name(&name)?;
 	if !utf8 || collation_locale_failed(host) {
 		return None;
 	}
@@ -167,8 +300,9 @@ pub(crate) fn shell_collator(host: &Host) -> Option<Arc<CollatorBorrowed<'static
 /// GNU's "failed to set locale", after which text compares by bytes.
 #[cfg(unix)]
 pub(crate) fn collation_locale_failed(host: &Host) -> bool {
-	shell_locale(host, "LC_COLLATE")
-		.is_some_and(|locale| !locale_loadable(locale, libc::LC_COLLATE_MASK))
+	shell_locale(host, "LC_COLLATE").is_some_and(|locale| {
+		lookup_name(locale).is_none_or(|name| !locale_loadable(&name, libc::LC_COLLATE_MASK))
+	})
 }
 
 /// Windows has no system locale to load; `LC_ALL=missing` stands in for an
@@ -180,7 +314,8 @@ pub(crate) fn collation_locale_failed(host: &Host) -> bool {
 
 /// Whether the system can load `locale` for the categories in `mask`, probed
 /// with `newlocale` rather than `setlocale`, which would change the C locale
-/// of the whole host process.
+/// of the whole host process. A `locale` with a `;` is read as a composite of
+/// `CATEGORY=name` pairs: callers pass the name [`lookup_name`] gives.
 #[cfg(unix)]
 pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 	let Ok(locale) = std::ffi::CString::new(locale) else {
@@ -218,14 +353,14 @@ impl NumericSymbols {
 /// cannot load (GNU's fallback); Windows has no system locale to probe, so any
 /// locale ICU parses uses its CLDR rules.
 pub(crate) fn numeric_symbols(host: &Host) -> NumericSymbols {
-	let Some(name) = shell_locale(host, "LC_NUMERIC") else {
+	let Some(name) = shell_locale(host, "LC_NUMERIC").and_then(lookup_name) else {
 		return NumericSymbols::C;
 	};
-	let Some((locale, utf8)) = parse_locale_name(name) else {
+	let Some((locale, utf8)) = parse_locale_name(&name) else {
 		return NumericSymbols::C;
 	};
 	#[cfg(unix)]
-	if !locale_loadable(name, libc::LC_NUMERIC_MASK) {
+	if !locale_loadable(&name, libc::LC_NUMERIC_MASK) {
 		return NumericSymbols::C;
 	}
 	let data_locale = DataLocale::from(&locale);
@@ -398,6 +533,72 @@ mod tests {
 			}
 			assert!(!ask(&missing), "{missing}");
 			assert!(ask("C.UTF-8"), "C.UTF-8 after {missing}");
+		}
+	}
+
+	/// The key the answers of `named_categories_load` are kept under changes
+	/// with each variable it is made of: `LC_ALL`, each of the twelve
+	/// `LC_*`, `LANG`, the shell's `LOCPATH` and the process's. A value that
+	/// moves from one variable to the next, or is split between two, is
+	/// another key, and an empty variable is an unset one. Failure mode: an
+	/// answer given for one environment was given for another, so `é` was a
+	/// letter in one grep and not in the next.
+	#[cfg(unix)]
+	#[test]
+	fn the_key_of_the_kept_answers_changes_with_each_variable_it_is_made_of() {
+		use std::ffi::OsStr;
+
+		use super::{LOCALE_CATEGORIES, load_key};
+		use crate::host::Host;
+
+		let key = |env: &[(&str, &str)], process_locpath: Option<&str>| {
+			let (mut host, _) = Host::for_test("probe", "", "/");
+			for (name, value) in env {
+				host.set_test_var(name, value);
+			}
+			load_key(&host, process_locpath.map(OsStr::new)).to_vec()
+		};
+		let base = key(&[("LC_CTYPE", "C.UTF-8")], None);
+		assert_eq!(base, key(&[("LC_CTYPE", "C.UTF-8")], None));
+		assert_eq!(base, key(&[("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "")], None));
+		let mut others = vec![
+			key(&[("LC_CTYPE", "C.UTF-8")], Some("/x")),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LC_ALL", "x")], None),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LANG", "x")], None),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LOCPATH", "x")], None),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LOCPATH", "x")], Some("x")),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LC_ALL", "a"), ("LANG", "b")], None),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LC_ALL", "b"), ("LANG", "a")], None),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LC_ALL", "ab")], None),
+			key(&[("LC_CTYPE", "b"), ("LC_ALL", "a")], None),
+			key(&[("LC_CTYPE", "C.UTF-8"), ("LC_ALL", "a"), ("LC_NUMERIC", "b")], None),
+		];
+		for &(category, _) in LOCALE_CATEGORIES {
+			others.push(key(&[("LC_CTYPE", "C.UTF-8"), (category, "x")], None));
+		}
+		for (i, one) in others.iter().enumerate() {
+			assert_ne!(*one, base, "{i}");
+			for (j, other) in others.iter().enumerate().skip(i + 1) {
+				assert_ne!(one, other, "{i} and {j}");
+			}
+		}
+	}
+
+	/// The answers kept for `named_categories_load` stay within their bound
+	/// however many different environments are asked about: 200 `LC_ALL` values
+	/// that each name a different locale. Failure mode: a table that grows with
+	/// each locale a script names.
+	#[cfg(unix)]
+	#[test]
+	fn the_kept_answers_stay_within_their_bound() {
+		use super::{LOAD_ANSWERS, LOAD_ANSWERS_MAX, locale_is_utf8};
+		use crate::host::Host;
+
+		for i in 0..200 {
+			let (mut host, _) = Host::for_test("probe", "", "/");
+			host.set_test_var("LC_ALL", &format!("xx_YY{i}.UTF-8"));
+			locale_is_utf8(&host);
+			assert!(LOAD_ANSWERS.lock().len() <= LOAD_ANSWERS_MAX, "after {i}");
 		}
 	}
 }
