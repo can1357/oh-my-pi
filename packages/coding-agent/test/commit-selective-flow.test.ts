@@ -670,6 +670,48 @@ describe("selective commit flow", () => {
 		expect(draft.selection()).toEqual(selected);
 	});
 
+	it("takes an unrecorded tracked path whole, as the Unrecorded hint advises", async () => {
+		// A formatter or generator the agent ran rewrote a.txt outside the journal.
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "line 1\nline 2\n" });
+		await Bun.write(repo.at("a.txt"), "line 1 formatted\nline 2\n");
+
+		const draft = await repo.draft();
+		draft.take({ path: "a.txt" });
+		expect(draft.diff()).toContain("+line 1 formatted\n");
+	});
+
+	// `[id].txt` names one file exactly, so it is not a glob and the bare take refuses as for `a.txt`.
+	it.each([
+		{ file: "a.txt", owner: "pre-existing" },
+		{ file: "[id].txt", owner: "pre-existing" },
+		{ file: "a.txt", owner: "Other" },
+	])(
+		"refuses a bare take of $file that would add $owner lines, but not grep or glob takes (#20036)",
+		async ({ file, owner }) => {
+			const original = Array.from({ length: 10 }, (_, i) => `line ${i + 1}\n`).join("");
+			const foreign = original.replace("line 1\n", "other session\n");
+			const repo = await emptyRepo();
+			await repo.seed({ [file]: original });
+			if (owner === "Other") await repo.write("Other", undefined, file, foreign);
+			else await Bun.write(repo.at(file), foreign);
+			await repo.edit({ [file]: foreign.replace("line 10\n", "main session\n") });
+
+			const draft = await repo.draft();
+			const selected = draft.selection();
+			expect(() => draft.take({ path: file })).toThrow(
+				new RegExp(`take\\(\\) without units would add lines that are not yours: .*${owner}`),
+			);
+			expect(draft.selection()).toEqual(selected);
+			draft.drop({ path: file });
+			draft.take({ path: file, grep: "other session" });
+			expect(draft.diff()).toContain("-line 1\n+other session\n");
+			expect(draft.diff()).not.toContain("main session");
+			draft.take({ path: "**" });
+			expect(draft.diff()).toContain("-line 10\n+main session\n");
+		},
+	);
+
 	it("attributes edits journaled through a symlinked directory", async () => {
 		const repo = await emptyRepo();
 		const alias = trackTempPath(`${repo.root}-alias`);
