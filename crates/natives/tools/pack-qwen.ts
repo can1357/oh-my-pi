@@ -14,6 +14,8 @@
 //
 // Run: bun tools/pack-qwen.ts
 
+import { writeUtok1 } from "./utok1";
+
 const SRC = new URL("cache/qwen3.8.tokenizer.json", import.meta.url).pathname;
 const OUT = new URL("../data/qwen3.bin.zst", import.meta.url).pathname;
 
@@ -82,29 +84,5 @@ for (let r = 0; r < entries.length; r++) {
 	if (entries[r] === null) throw new Error(`rank gap at ${r}: ranks not contiguous`);
 }
 
-// UTOK1: magic, u32le count, per entry varint(len) + bytes.
-const parts: Uint8Array[] = [new TextEncoder().encode("UTOK1\n")];
-const count = new Uint8Array(4);
-new DataView(count.buffer).setUint32(0, entries.length, true);
-parts.push(count);
-for (const bytes of entries as Uint8Array[]) {
-	let len = bytes.length;
-	const varint: number[] = [];
-	do {
-		varint.push(len >= 0x80 ? (len & 0x7f) | 0x80 : len);
-		len >>>= 7;
-	} while (len > 0);
-	parts.push(new Uint8Array(varint), bytes);
-}
-const raw = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-{
-	let off = 0;
-	for (const p of parts) {
-		raw.set(p, off);
-		off += p.length;
-	}
-}
-
-const packed = Bun.zstdCompressSync(raw, { level: 19 });
-await Bun.write(OUT, packed);
-console.log(`qwen3: ${entries.length} entries (${dead} dead slots emptied), raw ${raw.length} B -> ${packed.length} B zstd`);
+const size = await writeUtok1(OUT, entries as Uint8Array[]);
+console.log(`qwen3: ${entries.length} entries (${dead} dead slots emptied), raw ${size.raw} B -> ${size.zst} B zstd`);
