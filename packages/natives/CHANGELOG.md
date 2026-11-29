@@ -2,23 +2,6 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline rendering or `Reader` for URL reads; interactive terminal browsing is no longer provided.
-
-- Fixed open PTY sessions and `reapChild()` waits each holding a native blocking-pool thread, which stalled new PTY starts and other native blocking work once 8 terminals were open on Windows (512 elsewhere) ([#20283](https://github.com/can1357/oh-my-pi/pull/20283) by [@iliaal](https://github.com/iliaal))
-- Fixed the shell's `open` command on Linux starting a private D-Bus thread pool, one thread per CPU, the first time it reached the session bus ([#20278](https://github.com/can1357/oh-my-pi/pull/20278) by [@iliaal](https://github.com/iliaal))
-- Fixed Windows captures and accessibility trees of a fully covered Chromium or Electron window passing as current when the cover is a popup, tool or click-through window, under which a paused page can stay paused; they now report `covered` there too ([#19849](https://github.com/can1357/oh-my-pi/pull/19849) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed standalone binaries failing to start when the natives directory is read-only (or owned by another user) even though it already holds this build's extracted addon ([#20266](https://github.com/can1357/oh-my-pi/issues/20266))
-- `worktree add`'s plain-checkout fallback now applies `info/attributes` from the repository's common dir, so `filter.<driver>.smudge` registered there runs and new worktrees are written filtered like `git worktree add` does ([#20411](https://github.com/can1357/oh-my-pi/pull/20411) by [@koeria](https://github.com/koeria)).
-- Preserved model tables and meaningful button labels while removing unrelated news and footer content from URL reads.
-- Kept sign-in instructions next to login prompts and omitted empty whitespace-only Markdown paragraphs.
-- Preserved source-code indentation and linked content cards in URL reads.
-
-- The linux-gnu native addon no longer links against `libm.so.6` for the Perl `POSIX` builtin's `acosh` and `asinh` ([#20522](https://github.com/can1357/oh-my-pi/pull/20522) by [@pedropaulovc](https://github.com/pedropaulovc))
-
-## [19.2.1] - 2026-11-25
-
 ### Added
 
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
@@ -26,6 +9,7 @@
 
 ### Fixed
 
+- `worktree add`'s plain-checkout fallback now applies `info/attributes` from the repository's common dir, so `filter.<driver>.smudge` registered there runs and new worktrees are written filtered like `git worktree add` does ([#20411](https://github.com/can1357/oh-my-pi/pull/20411) by [@koeria](https://github.com/koeria)).
 - The built-in `grep` now matches GNU grep’s context output: it separates match groups across inputs, even with zero lines of context, and uses NUL terminators for counts, filenames, and context separators with `-z` ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar), [#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
 - The built-in `grep` now matches only ASCII digits with `\d` in `-P` mode, regardless of locale. In UTF-8 locales, POSIX classes such as `[[:alpha:]]` now recognize Unicode letters, with an ASCII fallback for patterns that would be too large to compile ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar), [#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar)).
 - The built-in `sed` now matches GNU sed when multiple `w` commands refer to the same file and still writes to all `w` destinations if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).
