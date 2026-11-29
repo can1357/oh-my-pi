@@ -799,6 +799,23 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("ollama", "llama3.2:3b")?.reasoning).toBe(false);
 	});
 
+	test("ollama tools capability maps to supportsTools", async () => {
+		const shows: Record<string, Json> = {
+			"with-tools": { capabilities: ["completion", "tools"] },
+			"no-tools": { capabilities: ["completion", "thinking"] },
+			"legacy-no-capabilities": { model_info: { "legacy.context_length": 4096 } },
+		};
+		const registry = newRegistry(
+			routes(ollamaRoutes(Object.keys(shows), OLLAMA, call => shows[String(call.body?.model)])),
+		);
+		await registry.refresh();
+
+		expect(registry.find("ollama", "with-tools")?.supportsTools).toBe(true);
+		expect(registry.find("ollama", "no-tools")?.supportsTools).toBe(false);
+		// Older Ollama without any capabilities payload leaves the flag undefined.
+		expectFields(registry.find("ollama", "legacy-no-capabilities"), { supportsTools: undefined });
+	});
+
 	test("discovers ollama-cloud through built-in descriptor flow without regressing local implicit ollama", async () => {
 		authStorage.keys.setRuntime("ollama-cloud", "cloud-test-key");
 		const cloudShow = { capabilities: ["completion", "thinking"], model_info: { "gpt-oss.context_length": 262144 } };
