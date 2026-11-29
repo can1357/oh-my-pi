@@ -76,6 +76,7 @@ import {
 import {
 	assertRemoteCompactionInputFits,
 	buildOpenAiNativeHistory,
+	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
 	requestOpenAiRemoteCompaction,
@@ -2061,7 +2062,9 @@ export async function compact(
 					}
 					nativeInput.push(item);
 				}
-				remoteHistory = stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput);
+				remoteHistory = degradeUnresolvedBlobHistoryItems(
+					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput),
+				);
 				codexBody.input = remoteHistory;
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
@@ -2072,7 +2075,9 @@ export async function compact(
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
 			} else {
-				remoteHistory = buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory);
+				remoteHistory = degradeUnresolvedBlobHistoryItems(
+					buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory),
+				);
 				for (const message of userMessages) {
 					retainedUserItems.push(...buildOpenAiResponsesCompactionInput([message], model, undefined));
 				}

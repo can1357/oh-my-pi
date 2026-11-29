@@ -591,7 +591,9 @@ function degradeUnresolvedBlobHistoryItem(item: Record<string, unknown>): Record
 }
 
 /** Rewrite bare `blob:sha256:` `image_url`s in replayed native history so they never reach the provider. */
-function degradeUnresolvedBlobHistoryItems(items: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+export function degradeUnresolvedBlobHistoryItems(
+	items: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
 	let copied: Array<Record<string, unknown>> | undefined;
 	for (let i = 0; i < items.length; i++) {
 		const rewritten = degradeUnresolvedBlobHistoryItem(items[i]!);
@@ -652,7 +654,10 @@ export function buildOpenAiNativeHistory(
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
-		? adaptComputerHistoryForCompaction([...previousReplacementHistory], model.supportsComputerUse === true)
+		? adaptComputerHistoryForCompaction(
+				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
+				model.supportsComputerUse === true,
+			)
 		: [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
 
