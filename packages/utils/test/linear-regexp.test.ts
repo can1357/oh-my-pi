@@ -19,66 +19,17 @@ function pick<T>(random: () => number, items: readonly T[]): T {
 	return items[Math.floor(random() * items.length)]!;
 }
 
-// Atoms chosen where JavaScript semantics are easy to get wrong: case folding of
-// K/k/U+212A, line terminators beyond `\n`, `\w`/`\b` under `i`, empty and full
-// classes, Annex B literals and legacy octal escapes.
-const ATOMS = [
-	"a",
-	"b",
-	"A",
-	"k",
-	"_",
-	" ",
-	"-",
-	"\\.",
-	".",
-	"\\n",
-	"\\r",
-	"\\s",
-	"\\S",
-	"\\w",
-	"\\W",
-	"\\d",
-	"\\x41",
-	"\\u212A",
-	"\\-",
-	"\\141",
-	"\\07",
-	"[ab]",
-	"[^a]",
-	"[a-c]",
-	"[^\\n]",
-	"[\\s\\S]",
-	"[^]",
-	"[]",
-	"[A-Z_]",
-	"[\\w-]",
-	"[^k]",
-	"]",
-	"{",
-];
+// Atoms chosen where JavaScript semantics are easy to get wrong: case folding of K/k/U+212A, line terminators beyond
+// `\n`, `\w`/`\b` under `i`, empty and full classes, Annex B literals and legacy octal escapes.
+const ATOMS =
+	String.raw`a,b,A,k,_, ,-,\.,.,\n,\r,\s,\S,\w,\W,\d,\x41,\u212A,\-,\141,\07,[ab],[^a],[a-c],[^\n],[\s\S],[^],[],[A-Z_],[\w-],[^k],],{`.split(
+		",",
+	);
 const QUANTIFIERS = ["*", "+", "?", "{0,2}", "{1,3}", "{2}", "{1,}", "*?", "+?", "??", "{0,2}?", "{1,}?"];
 const ASSERTIONS = ["^", "$", "\\b", "\\B"];
 const LOOKAROUNDS = ["(?=", "(?!", "(?<=", "(?<!"];
-const INPUT_UNITS = [
-	"a",
-	"b",
-	"A",
-	"B",
-	"k",
-	"K",
-	"\u212A",
-	"_",
-	" ",
-	"\n",
-	"\r",
-	"\u2028",
-	"-",
-	"1",
-	"é",
-	"\uD83D",
-	"\uDE00",
-];
+// Single UTF-16 units, lone surrogates included.
+const INPUT_UNITS = "abABkK\u212A_ \n\r\u2028-1\u00e9\uD83D\uDE00".split("");
 
 /** A random pattern; `nonRegular` mixes in lookarounds and backreferences to earlier groups. */
 function pattern(random: () => number, nonRegular: boolean): string {
@@ -106,10 +57,6 @@ function pattern(random: () => number, nonRegular: boolean): string {
 	return node(3);
 }
 
-function flags(random: () => number): string {
-	return ["i", "m", "s", "y", "g"].filter(() => random() < 0.3).join("");
-}
-
 /** Limits small enough that short inputs cross window edges and force memo and cache resets. */
 function tinyLimits(random: () => number): EngineLimits {
 	return {
@@ -124,13 +71,11 @@ function tinyLimits(random: () => number): EngineLimits {
 	};
 }
 
-function input(random: () => number): string {
-	return Array.from({ length: Math.floor(random() * 11) }, () => pick(random, INPUT_UNITS)).join("");
-}
-
-/** Everything `exec` reports, so arrays with holes and explicit `undefined` compare equal. */
-function describeMatch(match: RegExpExecArray | null): string {
-	return match === null ? "null" : JSON.stringify({ index: match.index, values: [...match], groups: match.groups });
+/** Everything `exec` reports, so holes, explicit `undefined`, groups and indices all compare. */
+function report(match: RegExpExecArray | null): string {
+	if (match === null) return "null";
+	const { index, groups, indices } = match;
+	return JSON.stringify({ index, values: [...match], groups, indices, indexGroups: indices?.groups });
 }
 
 /** Every match a global search reports, with `lastIndex` after each. */
@@ -139,11 +84,45 @@ function scan(regex: RegExp, text: string): string {
 	regex.lastIndex = 0;
 	for (let round = 0; round < 20; round++) {
 		const match = regex.exec(text);
-		out.push(`${describeMatch(match)}@${regex.lastIndex}`);
+		out.push(`${report(match)}@${regex.lastIndex}`);
 		if (!match || !(regex.global || regex.sticky)) break;
 		if (match[0].length === 0) regex.lastIndex++;
 	}
 	return out.join(" ");
+}
+
+/** `exec`, `lastIndex` and (for global flags) `matchAll` agree with RegExp from each start; `"every"` tries all. */
+function expectParity(
+	source: string,
+	flags: string,
+	texts: string | readonly string[],
+	froms: readonly number[] | "every" = [0],
+	limits?: Partial<EngineLimits>,
+): LinearRegExp {
+	const native = new RegExp(source, flags);
+	const linear = new LinearRegExp(source, flags, limits);
+	for (const text of [texts].flat()) {
+		for (const from of froms === "every" ? Array.from({ length: text.length + 1 }, (_, i) => i) : froms) {
+			native.lastIndex = linear.lastIndex = from;
+			expect(report(linear.exec(text))).toBe(report(native.exec(text)));
+			expect(linear.lastIndex).toBe(native.lastIndex);
+			if (!flags.includes("g")) continue;
+			native.lastIndex = linear.lastIndex = from;
+			expect([...text.matchAll(linear)].map(report)).toEqual([...text.matchAll(native)].map(report));
+		}
+	}
+	return linear;
+}
+
+/** Streams `text` one unit at a time: an exact stream agrees on every prefix, any stream never misses a match. */
+function expectStreamParity(linear: LinearRegExp, source: string, flags: string, text: string): void {
+	const native = new RegExp(source, flags.replace(/[gy]/g, ""));
+	const stream = linear.stream()!;
+	for (let end = 1; end <= text.length; end++) {
+		stream.push(text[end - 1]!);
+		const found = native.test(text.slice(0, end));
+		if (linear.streamsExactly || found) expect(stream.matched).toBe(found);
+	}
 }
 
 describe("LinearRegExp agrees with RegExp", () => {
@@ -152,7 +131,7 @@ describe("LinearRegExp agrees with RegExp", () => {
 		const mismatches: string[] = [];
 		for (let round = 0; round < 800 && mismatches.length < 10; round++) {
 			const source = pattern(random, random() < 0.4);
-			const flagSet = flags(random);
+			const flagSet = ["i", "m", "s", "y", "g"].filter(() => random() < 0.3).join("");
 			const native = new RegExp(source, flagSet);
 			const linear = new LinearRegExp(source, flagSet);
 			const limits = tinyLimits(random);
@@ -162,7 +141,7 @@ describe("LinearRegExp agrees with RegExp", () => {
 				continue;
 			}
 			for (let sample = 0; sample < 12; sample++) {
-				const text = input(random);
+				const text = Array.from({ length: Math.floor(random() * 11) }, () => pick(random, INPUT_UNITS)).join("");
 				const expected = scan(native, text);
 				const actual = scan(linear, text);
 				if (actual !== expected)
@@ -191,70 +170,49 @@ describe("LinearRegExp agrees with RegExp", () => {
 		expect(mismatches).toEqual([]);
 	});
 
-	it("on named groups, duplicate names, case-folded backreferences and lookbehind captures", () => {
-		const cases: [string, string, string[]][] = [
-			["(?<word>\\w+) \\k<word>", "", ["hello hello", "hello world"]],
-			["(?:(?<v>a)|(?<v>b))\\k<v>", "", ["aa", "bb", "ab"]],
-			["(k)\\1", "i", ["kK", "k\u212A", "Kk"]],
-			["(?<=(\\d+)px)\\s", "", ["width: 12px ;", "12 px"]],
-			["(?<!(a)\\1)b", "", ["aab", "acb"]],
-			["((a)|b)+\\2", "", ["aba", "abb"]],
-		];
-		for (const [source, flagSet, texts] of cases) {
-			for (const text of texts) {
-				const native = new RegExp(source, `${flagSet}d`);
-				const linear = new LinearRegExp(source, `${flagSet}d`);
-				expect(describeMatch(linear.exec(text))).toBe(describeMatch(native.exec(text)));
-				expect(JSON.stringify(linear.exec(text)?.indices)).toBe(JSON.stringify(native.exec(text)?.indices));
-			}
-		}
-	});
-
-	it("preserves greedy capture boundaries when a run gives units back or exceeds the fast-path budget", () => {
-		const cases: [string, string][] = [
-			[String.raw`(?<left>a+)(?<middle>a{1,3})(?<empty>)(?<right>a{2})b`, "skip aaaaaab aaaab"],
-			[String.raw`(?<stem>[a.]+)\.(?<suffix>a{12,})`, `x aa.${"a".repeat(14)} y aa.${"a".repeat(160)}`],
-			[String.raw`(?<run>é{0,128})é`, `x ${"é".repeat(129)} y ééé`],
-		];
-		for (const [source, text] of cases) {
-			const native = [...text.matchAll(new RegExp(source, "gd"))];
-			const linear = [...text.matchAll(new LinearRegExp(source, "gd"))];
-			expect(linear.map(describeMatch)).toEqual(native.map(describeMatch));
-			expect(linear.map(match => match.indices)).toEqual(native.map(match => match.indices));
-		}
-	});
-
-	it("keeps the leftmost match when probing a required prefix or delimiter", () => {
-		const cases: [string, string, number][] = [
-			[String.raw`(?<local>[a-z]{1,4})@[a-z]+`, "abcdef@host cdef@other", 3],
-			[String.raw`(?<local>[a-z]*)@[a-z]+`, "@!bbb@host @other", 0],
-			[String.raw`(?<local>[a-z]+)@[a-z]+`, `${"a".repeat(160)}@host B@other`, 0],
-			[String.raw`(?<prefix>🦀=)[^;]+;`, "skip 🦀=no skip 🦀=yes;", 7],
-			[String.raw`(?<start>k)[a-z]+;`, "xx Ka; kA; Ka;", 0],
-		];
-		for (const [source, text, from] of cases) {
-			const native = new RegExp(source, "gid");
-			const linear = new LinearRegExp(source, "gid");
-			native.lastIndex = linear.lastIndex = from;
-			expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-		}
-	});
-
-	it("preserves ordered alternatives and restores captures on a failed branch", () => {
-		const cases: [string, string][] = [
-			[String.raw`(?<head>a*)(?<branch>a|b)`, "aaab aaa"],
-			[String.raw`(?:token=(?<digits>\d+)|token=(?<word>\w+));`, "token=12x; token=42; token=X;"],
-			[String.raw`x(?:(?<first>a+)|(?<second>ab))c`, "xabc xaaac xabc"],
-			[String.raw`a|`, "abba"],
-			[String.raw`(?:a+b|a)`, `${"a".repeat(150)}b ax ab`],
-			[String.raw`(?:(?<head>(a+|b))c|(?<tail>a+)d)`, "aaad bc aaaac"],
-		];
-		for (const [source, text] of cases) {
-			const native = [...text.matchAll(new RegExp(source, "gd"))];
-			const linear = [...text.matchAll(new LinearRegExp(source, "gd"))];
-			expect(linear.map(describeMatch)).toEqual(native.map(describeMatch));
-			expect(linear.map(match => match.indices)).toEqual(native.map(match => match.indices));
-		}
+	it.each<[string, string, string | string[], number[]?]>([
+		// Named groups, duplicate names, case-folded backreferences and lookbehind captures.
+		[String.raw`(?<word>\w+) \k<word>`, "d", ["hello hello", "hello world"]],
+		[String.raw`(?:(?<v>a)|(?<v>b))\k<v>`, "d", ["aa", "bb", "ab"]],
+		[String.raw`(k)\1`, "id", ["kK", "k\u212A", "Kk"]],
+		[String.raw`(?<=(\d+)px)\s`, "d", ["width: 12px ;", "12 px"]],
+		[String.raw`(?<!(a)\1)b`, "d", ["aab", "acb"]],
+		[String.raw`((a)|b)+\2`, "d", ["aba", "abb"]],
+		// Greedy capture boundaries when a run gives units back or exceeds the fast-path budget.
+		[String.raw`(?<left>a+)(?<middle>a{1,3})(?<empty>)(?<right>a{2})b`, "gd", "skip aaaaaab aaaab"],
+		[String.raw`(?<stem>[a.]+)\.(?<suffix>a{12,})`, "gd", `x aa.${"a".repeat(14)} y aa.${"a".repeat(160)}`],
+		[String.raw`(?<run>é{0,128})é`, "gd", `x ${"é".repeat(129)} y ééé`],
+		// The leftmost match survives probing a required prefix or delimiter.
+		[String.raw`(?<local>[a-z]{1,4})@[a-z]+`, "gid", "abcdef@host cdef@other", [3]],
+		[String.raw`(?<local>[a-z]*)@[a-z]+`, "gid", "@!bbb@host @other"],
+		[String.raw`(?<local>[a-z]+)@[a-z]+`, "gid", `${"a".repeat(160)}@host B@other`],
+		[String.raw`(?<prefix>🦀=)[^;]+;`, "gid", "skip 🦀=no skip 🦀=yes;", [7]],
+		[String.raw`(?<start>k)[a-z]+;`, "gid", "xx Ka; kA; Ka;"],
+		// Delimiter replay across false leads, captures, and long leading runs.
+		[
+			String.raw`[a-z]+@[a-z.]+\.[a-z]{2,}`,
+			"gid",
+			`é invalid@. ok@host.example ${"a".repeat(160)}@host.example`,
+			[0, 4, 20, 88],
+		],
+		[
+			String.raw`(?<local>[a-z]+)@(?<host>[a-z.]+\.[a-z]{2,})`,
+			"gid",
+			`é invalid@. ok@host.example ${"a".repeat(160)}@host.example`,
+			[0, 4, 20, 88],
+		],
+		// Ordered alternatives; a failed branch restores its captures.
+		[String.raw`(?<head>a*)(?<branch>a|b)`, "gd", "aaab aaa"],
+		[String.raw`(?:token=(?<digits>\d+)|token=(?<word>\w+));`, "gd", "token=12x; token=42; token=X;"],
+		[String.raw`x(?:(?<first>a+)|(?<second>ab))c`, "gd", "xabc xaaac xabc"],
+		[String.raw`a|`, "gd", "abba"],
+		[String.raw`(?:a+b|a)`, "gd", `${"a".repeat(150)}b ax ab`],
+		[String.raw`(?:(?<head>(a+|b))c|(?<tail>a+)d)`, "gd", "aaad bc aaaac"],
+		// Captures before a required suffix when the search starts partway through a run.
+		[String.raw`(?<body>(?:ab|c)*)END`, "gd", "ccccEND abcabccEND abEND", [0, 2, 4, 9, 17, 24]],
+	])("on /%s/%s", (...[source, flags, texts, froms]: [string, string, string | string[], number[]?]) => {
+		// A rest parameter keeps the arity at zero; a fourth declared parameter would be bun's `done` callback.
+		expectParity(source, flags, texts, froms);
 	});
 
 	it("on long text, across search windows and memo pages", () => {
@@ -274,36 +232,20 @@ describe("LinearRegExp agrees with RegExp", () => {
 			"  ",
 		];
 		const text = Array.from({ length: 6_000 }, () => pick(random, words)).join(" ");
-		const patterns: [string, string][] = [
+		for (const [source, flagSet] of [
 			["\\b(\\w+)\\s\\1\\b", "g"],
 			["(?<=key=)\\w+", "g"],
 			["(['\"])[^\\n]*?\\1", "g"],
 			["(?<![=\\w])\\w+(?==)", "g"],
 			["^( *)\\S[^\\n]*\\n\\1\\S", "gm"],
 			["(beta|gamma) (?!\\1)\\w+", "gi"],
-		];
-		for (const [source, flagSet] of patterns) {
-			const expected = [...text.matchAll(new RegExp(source, flagSet))].map(
-				match => `${match.index}:${[...match].join("|")}`,
-			);
-			const actual = [...text.matchAll(new LinearRegExp(source, flagSet))].map(
-				match => `${match.index}:${[...match].join("|")}`,
-			);
+		]) {
+			const matches = (regex: RegExp) =>
+				[...text.matchAll(regex)].map(match => `${match.index}:${[...match].join("|")}`);
+			const expected = matches(new RegExp(source, flagSet));
 			expect(expected.length).toBeGreaterThan(0);
-			expect(actual).toEqual(expected);
+			expect(matches(new LinearRegExp(source, flagSet))).toEqual(expected);
 		}
-	});
-
-	it("routes replace, split and matchAll through the engine", () => {
-		const source = "(\\w)(\\d)?";
-		const text = "a1 b c2";
-		const native = new RegExp(source, "g");
-		const linear = new LinearRegExp(source, "g");
-		expect(text.replace(linear, "[$2$1]")).toBe(text.replace(native, "[$2$1]"));
-		expect(text.split(new LinearRegExp("\\s"))).toEqual(text.split(/\s/));
-		expect([...text.matchAll(linear)].map(match => [...match])).toEqual(
-			[...text.matchAll(native)].map(match => [...match]),
-		);
 	});
 
 	it("keeps the first eligible match when mandatory fragments jump across possible starts", () => {
@@ -323,14 +265,7 @@ describe("LinearRegExp agrees with RegExp", () => {
 			[String.raw`(?=b)(?<word>[a-z]+)@(?=!)`, "aaa@! aaababa@! aba@!", "gd", 1],
 		];
 		for (const [source, text, flags, from] of cases) {
-			const native = new RegExp(source, flags);
-			for (const scanSteps of [0, 256]) {
-				const linear = new LinearRegExp(source, flags, { scanSteps, jitAfter: 1 });
-				native.lastIndex = linear.lastIndex = from;
-				expect(linear.exec(text)).toEqual(native.exec(text));
-				expect(linear.lastIndex).toBe(native.lastIndex);
-				expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-			}
+			for (const scanSteps of [0, 256]) expectParity(source, flags, text, [from], { scanSteps, jitAfter: 1 });
 		}
 	});
 
@@ -338,20 +273,16 @@ describe("LinearRegExp agrees with RegExp", () => {
 		// Three nested runs retry cubically in generated code; the budget stops that at any size.
 		const source = "(?<lead>x|y)?a*a*a*(?<tail>b)";
 		for (const text of ["a".repeat(150), `${"a".repeat(150)}b`, `ya${"a".repeat(150)}b c ab`]) {
-			for (const scanSteps of [0, 256, 1e9]) {
-				const linear = [...text.matchAll(new LinearRegExp(source, "gd", { scanSteps }))];
-				expect(linear).toEqual([...text.matchAll(new RegExp(source, "gd"))]);
-			}
+			for (const scanSteps of [0, 256, 1e9]) expectParity(source, "gd", text, [0], { scanSteps });
 		}
 		expect(new LinearRegExp(source).test("a".repeat(200_000))).toBe(false);
 	});
 
 	it("answers catastrophically backtracking patterns in linear time", () => {
 		// JSC needs seconds for ~20 body lines of either shape (issues #19147, #19360).
-		const lines = Array.from({ length: 5_000 }, (_, line) =>
+		const body = Array.from({ length: 5_000 }, (_, line) =>
 			line % 2 ? "    \n" : "        total = total + item\n",
-		);
-		const body = lines.join("");
+		).join("");
 		const regular = new LinearRegExp(
 			"^[ \\t]*def[ \\t]+[^\\n]+\\n(?:[ \\t]+[^\\n]*\\n|[ \\t]*\\n)*?[ \\t]+import ",
 			"m",
@@ -371,23 +302,16 @@ describe("LinearRegExp agrees with RegExp", () => {
 });
 
 describe("LinearRegExp native search with bounded retries", () => {
-	it("keeps leftmost matches, indices and captures with lookaround and word backreferences", () => {
-		const cases: [string, string][] = [
-			[
-				String.raw`(?<![\w-])(?:user|admin)(?<number>[0-9]*)@(?<host>[a-z0-9.]+)(?![\w-])`,
-				"-user7@skip.test user123@bad.test- admin0@ok.test USER42@HOST éuser@ok.test",
-			],
-			[String.raw`\b(?<word>\w+)\s\k<word>\b`, "alpha alphabet one ONE étwo\ttwo two-two text TEXT"],
-		];
-		for (const [source, text] of cases) {
-			const native = new RegExp(source, "gid");
-			const linear = new LinearRegExp(source, "gid");
-			native.lastIndex = linear.lastIndex = 2;
-			expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-			expect(linear.lastIndex).toBe(2);
-			expect(linear.stream()).toBeDefined();
-			expect(linear.streamsExactly).toBe(false);
-		}
+	it.each([
+		[
+			String.raw`(?<![\w-])(?:user|admin)(?<number>[0-9]*)@(?<host>[a-z0-9.]+)(?![\w-])`,
+			"-user7@skip.test user123@bad.test- admin0@ok.test USER42@HOST éuser@ok.test",
+		],
+		[String.raw`\b(?<word>\w+)\s\k<word>\b`, "alpha alphabet one ONE étwo\ttwo two-two text TEXT"],
+	])("keeps leftmost matches, indices and captures with lookaround and word backreferences: /%s/", (source, text) => {
+		const linear = expectParity(source, "gid", text, [2]);
+		expect(linear.stream()).toBeDefined();
+		expect(linear.streamsExactly).toBe(false);
 	});
 
 	it("refuses native search when retries could rescan an unbounded span", () => {
@@ -415,117 +339,17 @@ describe("LinearRegExp native search with bounded retries", () => {
 });
 
 describe("LinearRegExp covers the RegExp surface", () => {
-	/** `exec` results of a global scan, with `lastIndex` after each. */
-	function scanAll(regex: RegExp, text: string): string {
-		const out: string[] = [];
-		regex.lastIndex = 0;
-		for (let round = 0; round < 12; round++) {
-			const match = regex.exec(text);
-			out.push(
-				`${match === null ? "null" : JSON.stringify({ index: match.index, values: [...match], groups: match.groups })}@${regex.lastIndex}`,
-			);
-			if (!match || !(regex.global || regex.sticky)) break;
-			if (match[0].length === 0) regex.lastIndex++;
-		}
-		return out.join(" ");
-	}
-
 	it("reads every Annex B escape, class, quantifier and group form as the native parser does", () => {
-		const raw = String.raw;
 		// Each form is one the parser has to read itself; a misread would change what matches.
-		const sources = [
-			raw`\0`,
-			raw`\07a`,
-			raw`\8`,
-			raw`\18`,
-			raw`\101`,
-			raw`\400`,
-			raw`\x4`,
-			raw`\u004`,
-			raw`\u{41}`,
-			raw`\cj`,
-			raw`\c`,
-			raw`\c1`,
-			raw`\k`,
-			raw`\k<a>(?<a>x)`,
-			raw`\p{L}`,
-			raw`\-\_\/`,
-			raw`[\b]`,
-			raw`[\d-z]`,
-			raw`[a-\d]`,
-			raw`[\c1]`,
-			raw`[\c]`,
-			raw`[\12]`,
-			"[]",
-			"[^]",
-			"[]]",
-			"[^]]",
-			"[[a]]",
-			"[--a]",
-			"a{,2}",
-			"a{2",
-			"a{2,3",
-			"a{}",
-			"a{1}{",
-			"a{01,002}",
-			"{",
-			"}",
-			"]",
-			"a||b",
-			"(|a)",
-			"()*",
-			"(?:)*",
-			"(?:a|())+",
-			"(a?)*?b",
-			"(?:a{0})*",
-			raw`\1(a)`,
-			raw`(a\1)`,
-			raw`(a)\2(b)`,
-			raw`(a)\10`,
-			raw`(a)\01`,
-			raw`((a)|(b))\2\3`,
-			raw`(?:(?<x>a)|(?<x>b))\k<x>`,
-			"(?=a)*a",
-			"(?=a){2}a",
-			"(?=(a))?\\1b",
-			"(?<=\\1(a))b",
-			"(?<=(a+?))b",
-			"(?<=([ab]+)([bc]+))$",
-			"(?:(?=(a))|b)\\1",
-		];
+		const sources =
+			String.raw`\0 \07a \8 \18 \101 \400 \x4 \u004 \u{41} \cj \c \c1 \k \k<a>(?<a>x) \p{L} \-\_\/ [\b] [\d-z] [a-\d] [\c1] [\c] [\12] [] [^] []] [^]] [[a]] [--a] a{,2} a{2 a{2,3 a{} a{1}{ a{01,002} { } ] a||b (|a) ()* (?:)* (?:a|())+ (a?)*?b (?:a{0})* \1(a) (a\1) (a)\2(b) (a)\10 (a)\01 ((a)|(b))\2\3 (?:(?<x>a)|(?<x>b))\k<x> (?=a)*a (?=a){2}a (?=(a))?\1b (?<=\1(a))b (?<=(a+?))b (?<=([ab]+)([bc]+))$ (?:(?=(a))|b)\1`.split(
+				" ",
+			);
 		const texts = [
 			"",
-			"a",
-			"aa",
-			"ab",
-			"aab",
-			"abab",
-			"bab",
-			"b",
-			"x",
-			"\0",
-			"\x078",
-			"\x018",
-			"A",
-			"@",
-			"uuu",
-			"u{41}",
-			"\\c1",
-			"k",
-			"p{L}",
-			"-_/",
-			"\b",
-			"]",
-			"[a]",
-			"a{,2}",
-			"a{2",
-			"a{2,3",
-			"a{}",
-			"a{",
-			"{",
-			"}",
-			"aXb",
-			"abbcc",
+			..."a aa ab aab abab bab b x \0 \x078 \x018 A @ uuu u{41} \\c1 k p{L} -_/ \b ] [a] a{,2} a{2 a{2,3 a{} a{ { } aXb abbcc".split(
+				" ",
+			),
 		];
 		const mismatches: string[] = [];
 		for (const source of sources) {
@@ -534,7 +358,7 @@ describe("LinearRegExp covers the RegExp surface", () => {
 				const linear = new LinearRegExp(source, flagSet);
 				if (!linear.stream()) mismatches.push(`/${source}/ left to the native engine`);
 				for (const text of texts) {
-					if (scanAll(linear, text) !== scanAll(native, text))
+					if (scan(linear, text) !== scan(native, text))
 						mismatches.push(`/${source}/${flagSet} on ${JSON.stringify(text)}`);
 				}
 			}
@@ -542,99 +366,52 @@ describe("LinearRegExp covers the RegExp surface", () => {
 		expect(mismatches).toEqual([]);
 	});
 
-	it("keeps scoped case folding, dot and line semantics through captures and streaming", () => {
-		const cases = [
-			[String.raw`(?im:^([a-z]+))(?-i:\1$)`, "!\nFoOFoO"],
-			[String.raw`(?<=(?i:\1)(a))!`, "Aa! AA!"],
-			[String.raw`(?s:.(?-s:.))`, "\n\n\né"],
-			[String.raw`(?<\u0061>x)\k<a>`, "xx"],
-		] as const;
-		for (const [source, text] of cases) {
-			const linear = new LinearRegExp(source, "dg");
-			const native = new RegExp(source, "dg");
-			expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-			const stream = linear.stream()!;
-			for (let i = 0; i < text.length; i++) {
-				stream.push(text[i]!);
-				native.lastIndex = 0;
-				const found = native.test(text.slice(0, i + 1));
-				expect(linear.streamsExactly ? stream.matched : !found || stream.matched).toBe(
-					linear.streamsExactly ? found : true,
-				);
-			}
-		}
+	it.each([
+		[String.raw`(?im:^([a-z]+))(?-i:\1$)`, "!\nFoOFoO"],
+		[String.raw`(?<=(?i:\1)(a))!`, "Aa! AA!"],
+		[String.raw`(?s:.(?-s:.))`, "\n\n\né"],
+		[String.raw`(?<\u0061>x)\k<a>`, "xx"],
+	])("keeps scoped case folding, dot and line semantics through captures and streaming: /%s/", (source, text) => {
+		expectStreamParity(expectParity(source, "dg", text), source, "dg", text);
 	});
 
 	it("matches Unicode code points with native capture and offset semantics", () => {
-		const cases = [
+		for (const [source, flags, text] of [
 			[String.raw`^(?<pair>\uD83D\uDE00)+$`, "dgu", "😀😀"],
 			[String.raw`[\u{1F3F0}-\u{1F410}]+`, "dgu", "🏯🏰🐀🐐🐑"],
 			[String.raw`(?<=(?<tail>\p{Script=Deseret}+))x`, "dgiu", "𐐀𐐨x"],
-			[String.raw`(?i:\bK)(?-i:\Bſ)`, "dgu", "Kſ"],
+			[String.raw`(?i:\bK)(?-i:\Bſ)`, "dgu", "Kſ"],
 			[String.raw`(\uD83D)\1`, "dgu", "\uD83D😀 \uD83D\uD83D"],
-			[String.raw`(?<letter>(?-i:𐐀|K))\k<letter>`, "dgiu", "𐐀𐐨 KK Kk"],
+			[String.raw`(?<letter>(?-i:𐐀|K))\k<letter>`, "dgiu", "𐐀𐐨 KK Kk"],
 			[String.raw`(?<=\1(𐐀))!`, "dgiu", "𐐨𐐀! 𐐀𐐨!"],
-		] as const;
-		for (const [source, flags, text] of cases) {
-			const linear = new LinearRegExp(source, flags);
-			const native = new RegExp(source, flags);
-			expect(linear.stream()).toBeDefined();
-			for (let from = 0; from <= text.length; from++) {
-				linear.lastIndex = native.lastIndex = from;
-				expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-			}
+		] as const) {
+			expect(expectParity(source, flags, text, "every").stream()).toBeDefined();
 		}
-		for (const source of [".", "a"]) {
-			const linear = new LinearRegExp(source, "duy");
-			const native = new RegExp(source, "duy");
-			linear.lastIndex = native.lastIndex = 1;
-			expect(linear.exec("😀a")).toEqual(native.exec("😀a"));
-			expect(linear.lastIndex).toBe(native.lastIndex);
-		}
+		for (const source of [".", "a"]) expectParity(source, "duy", "😀a", [1]);
 	});
 
 	it("revisits a streamed high surrogate once its low surrogate arrives", () => {
 		for (const source of [String.raw`\p{Surrogate}`, String.raw`\u{1F600}`]) {
 			const regex = new LinearRegExp(source, "u");
-			const native = new RegExp(source, "u");
-			const stream = regex.stream()!;
 			expect(regex.streamsExactly).toBe(true);
-			const text = "a😀";
-			for (let index = 0; index < text.length; index++) {
-				stream.push(text[index]!);
-				expect(stream.matched).toBe(native.test(text.slice(0, index + 1)));
-			}
+			expectStreamParity(regex, source, "u", "a😀");
 		}
 	});
 
 	it("lowers Unicode sets without changing folded complements, code-point offsets, or captures", () => {
-		const cases = [
+		for (const [source, flags, text] of [
 			[String.raw`(?<letter>[[\p{L}--[a-z]]&&[^\p{Script=Greek}]])+`, "dgv", "xÑÅΔ𐐀βb中"],
-			[String.raw`(\P{Lowercase_Letter})`, "dgiv", "kKKſ𐐀𐐨ǅ!123"],
+			[String.raw`(\P{Lowercase_Letter})`, "dgiv", "kKKſ𐐀𐐨ǅ!123"],
 			[String.raw`(?<symbol>[[\p{Emoji}&&[\u{1f600}-\u{1f64f}]]--[😀]])`, "dyv", "😁😀😃"],
 			[String.raw`(?<letter>[[A-Z]--[I]]+)\k<letter>`, "dgiv", "abcdefgh BCbc IKik"],
 			[String.raw`(?<word>[\q{a|ab}])b$`, "dgv", "abb"],
 			[String.raw`^[\q{ab|abc}--\q{ab}]$`, "dgv", "abc"],
 			[String.raw`(?<word>[\q{ab|a|}])`, "dgv", "ab a b"],
 			[String.raw`(?<word>[\q{😀x|😀}]+)!`, "dgv", "😀x😀!"],
-		] as const;
-		for (const [source, flags, text] of cases) {
-			const linear = new LinearRegExp(source, flags);
-			const native = new RegExp(source, flags);
-			const stream = linear.stream();
-			expect(stream).toBeDefined();
-			for (let from = 0; from <= text.length; from++) {
-				linear.lastIndex = native.lastIndex = from;
-				expect(linear.exec(text)).toEqual(native.exec(text));
-				expect(linear.lastIndex).toBe(native.lastIndex);
-			}
-			if (flags.includes("y")) continue;
-			for (let end = 1; end <= text.length; end++) {
-				stream!.push(text[end - 1]!);
-				native.lastIndex = 0;
-				const found = native.test(text.slice(0, end));
-				if (linear.streamsExactly || found) expect(stream!.matched).toBe(found);
-			}
+		] as const) {
+			const linear = expectParity(source, flags, text, "every");
+			expect(linear.stream()).toBeDefined();
+			if (!flags.includes("y")) expectStreamParity(linear, source, flags, text);
 		}
 	});
 
@@ -646,34 +423,25 @@ describe("LinearRegExp covers the RegExp surface", () => {
 			[String.raw`^(?<digits>\d{20000,})$`, "dgm", 0],
 		] as const) {
 			const input = flags.includes("m") ? `skip\n${text.slice(1, -1)}\nend` : text;
-			const linear = new LinearRegExp(source, flags);
-			const native = new RegExp(source, flags);
-			expect(linear.streamsExactly).toBe(true);
-			linear.lastIndex = native.lastIndex = from;
-			expect(linear.exec(input)).toEqual(native.exec(input));
-			expect(linear.lastIndex).toBe(native.lastIndex);
+			expect(expectParity(source, flags, input, [from]).streamsExactly).toBe(true);
 		}
 		const endAnchored = new LinearRegExp(String.raw`(?<tail>a{20000,30000})$`, "dg");
 		const longRun = "a".repeat(80_000);
 		expect(endAnchored.exec(`${longRun}!`)).toBeNull();
 		expect(endAnchored.exec(longRun)?.indices?.groups?.tail).toEqual([50_000, 80_000]);
 		const stream = new LinearRegExp(String.raw`^0{20000,20001}$`).stream()!;
-		stream.push("0".repeat(19_999));
-		expect(stream.matched).toBe(false);
-		stream.push("00");
-		expect(stream.matched).toBe(true);
-		stream.push("0");
-		expect(stream.matched).toBe(false);
+		const matchedAfter = (chunk: string) => {
+			stream.push(chunk);
+			return stream.matched;
+		};
+		expect(["0".repeat(19_999), "00", "0"].map(matchedAfter)).toEqual([false, true, false]);
 	});
 
 	it("keeps native priority and indices when a large vocabulary uses the literal matcher", () => {
 		const words = Array.from({ length: 1_200 }, (_, index) => `key-${String.fromCharCode(0x3400 + index)}-end`);
 		const source = `(?<key>${[...words, "abcd", "ab", "xyz", "xyz-more"].join("|")})`;
-		const text = `miss abcdef ${words[1199]} xyz-more`;
-		const linear = new LinearRegExp(source, "dgu");
-		const native = new RegExp(source, "dgu");
+		const linear = expectParity(source, "dgu", `miss abcdef ${words[1199]} xyz-more`);
 		expect(linear.streamsExactly).toBe(true);
-		expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
 		const stream = linear.stream()!;
 		stream.push("key-");
 		expect(stream.matched).toBe(false);
@@ -681,13 +449,13 @@ describe("LinearRegExp covers the RegExp surface", () => {
 		expect(stream.matched).toBe(true);
 		const sticky = new LinearRegExp(source, "dgy");
 		sticky.lastIndex = 4;
-		expect(sticky.exec(text)).toBeNull();
+		expect(sticky.exec(`miss abcdef`)).toBeNull();
 		expect(sticky.lastIndex).toBe(0);
 	});
 
 	it("keeps Unicode string-property capture order and can retry the shorter atom in either direction", () => {
 		const family = "👨‍👩‍👧‍👦";
-		const cases = [
+		for (const [source, text] of [
 			[String.raw`(?<emoji>\p{RGI_Emoji})`, `a${family}👍🏽b`],
 			[String.raw`(?<emoji>[\p{RGI_Emoji}--\q{👨‍👩‍👧‍👦}])+`, `a${family}👍🏽b`],
 			[String.raw`^(?<emoji>\p{RGI_Emoji})🏽x$`, "👍🏽x"],
@@ -697,55 +465,17 @@ describe("LinearRegExp covers the RegExp surface", () => {
 			[String.raw`(?<=^x([\p{RGI_Emoji}\q{xyz|yz}]))!`, "xyz!"],
 			[String.raw`^(?:[\p{RGI_Emoji}\q{|a}])*b$`, "ab"],
 			[String.raw`^([[\p{RGI_Emoji}]&&\q{👩‍🚀|x}])+!$`, "👩‍🚀👩‍🚀!"],
-		] as const;
-		for (const [source, text] of cases) {
-			const linear = new LinearRegExp(source, "dgv");
-			const native = new RegExp(source, "dgv");
-			const stream = linear.stream()!;
+		] as const) {
+			const linear = expectParity(source, "dgv", text, "every");
 			expect(linear.streamsExactly).toBe(false);
-			for (let index = 0; index <= text.length; index++) {
-				linear.lastIndex = native.lastIndex = index;
-				expect(linear.exec(text)).toEqual(native.exec(text));
-				expect(linear.lastIndex).toBe(native.lastIndex);
-				if (index > 0) stream.push(text[index - 1]!);
-				native.lastIndex = 0;
-				if (native.test(text.slice(0, index))) expect(stream.matched).toBe(true);
-			}
+			expectStreamParity(linear, source, "dgv", text);
 		}
 	});
 
 	it("rejects an ambiguous string-property repetition on a long failing input", () => {
-		const source = String.raw`^(?:\p{RGI_Emoji}+|\p{RGI_Emoji})+$`;
-		const regex = new LinearRegExp(source, "v");
+		const regex = new LinearRegExp(String.raw`^(?:\p{RGI_Emoji}+|\p{RGI_Emoji})+$`, "v");
 		expect(regex.test(`${"😀".repeat(2_000)}!`)).toBe(false);
 		expect(regex.test("😀".repeat(2_000))).toBe(true);
-	});
-
-	it("preserves delimiter replay across false leads, captures, and long leading runs", () => {
-		const text = `é invalid@. ok@host.example ${"a".repeat(160)}@host.example`;
-		for (const source of [
-			String.raw`[a-z]+@[a-z.]+\.[a-z]{2,}`,
-			String.raw`(?<local>[a-z]+)@(?<host>[a-z.]+\.[a-z]{2,})`,
-		]) {
-			const native = new RegExp(source, "gid");
-			const linear = new LinearRegExp(source, "gid");
-			for (const from of [0, 4, 20, 88]) {
-				native.lastIndex = linear.lastIndex = from;
-				expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-			}
-		}
-	});
-
-	it("keeps captures before a required suffix when the search starts partway through a run", () => {
-		const source = String.raw`(?<body>(?:ab|c)*)END`;
-		const text = "ccccEND abcabccEND abEND";
-		const linear = new LinearRegExp(source, "gd");
-		const native = new RegExp(source, "gd");
-		for (const from of [0, 2, 4, 9, 17, text.length]) {
-			linear.lastIndex = native.lastIndex = from;
-			expect(linear.exec(text)).toEqual(native.exec(text));
-			expect(linear.lastIndex).toBe(native.lastIndex);
-		}
 	});
 
 	it("handles many nonliteral alphabet classes without incorrect ASCII or UTF-16 transitions", () => {
@@ -756,7 +486,7 @@ describe("LinearRegExp covers the RegExp surface", () => {
 		expect(linear.streamsExactly).toBe(true);
 		for (const unit of ["", "é", "\uffff", "\u3400"]) {
 			const text = `abcdefghi acdefghi abdefghi? ${unit} `.repeat(100) + `abdefghi2 \uffff4 \u34099`;
-			expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
+			expect([...text.matchAll(linear)].map(report)).toEqual([...text.matchAll(native)].map(report));
 		}
 		const stream = linear.stream()!;
 		stream.push("\uffff");
@@ -768,12 +498,8 @@ describe("LinearRegExp covers the RegExp surface", () => {
 	it("keeps native captures and exact streaming for large fixed-width block counts", () => {
 		const source = String.raw`^(?<body>(?:ab|cd){12000,12002})$`;
 		const blocks = "abcd".repeat(6_000);
-		const linear = new LinearRegExp(source, "dg");
-		const native = new RegExp(source, "dg");
+		const linear = expectParity(source, "dg", [blocks, `${blocks}cdab`, `${blocks}c`, `${blocks}cdabcd`]);
 		expect(linear.streamsExactly).toBe(true);
-		for (const text of [blocks, `${blocks}cdab`, `${blocks}c`, `${blocks}cdabcd`]) {
-			expect([...text.matchAll(linear)]).toEqual([...text.matchAll(native)]);
-		}
 		const unanchored = new LinearRegExp(String.raw`(?<last>ab|cd){12000,12002}$`, "dg");
 		const long = "abcd".repeat(9_000);
 		expect(unanchored.exec(`${long}!`)).toBeNull();
@@ -781,14 +507,11 @@ describe("LinearRegExp covers the RegExp surface", () => {
 		expect(match.index).toBe(long.length - 24_004);
 		expect(match.indices?.groups?.last).toEqual([long.length - 2, long.length]);
 		const stream = linear.stream()!;
-		stream.push(blocks.slice(0, -1));
-		expect(stream.matched).toBe(false);
-		stream.push(blocks.slice(-1));
-		expect(stream.matched).toBe(true);
-		stream.push("aba");
-		expect(stream.matched).toBe(false);
-		stream.push("b");
-		expect(stream.matched).toBe(true);
+		const matchedAfter = (chunk: string) => {
+			stream.push(chunk);
+			return stream.matched;
+		};
+		expect([blocks.slice(0, -1), blocks.slice(-1), "aba", "b"].map(matchedAfter)).toEqual([false, true, false, true]);
 	});
 
 	it("keeps native fallback for oversized repetitions outside the fixed-width route", () => {
@@ -798,7 +521,7 @@ describe("LinearRegExp covers the RegExp surface", () => {
 		expect(linear.exec("abc")).toEqual(new RegExp(source).exec("abc"));
 	});
 
-	it("coerces lastIndex and the input, and feeds replace, split and search, like RegExp", () => {
+	it("coerces lastIndex and the input, and feeds replace, split, match, matchAll and search, like RegExp", () => {
 		for (const lastIndex of [-1, 1.7, "2", null, undefined, Number.NaN, Infinity, 2 ** 40, { valueOf: () => 2 }]) {
 			const results = [RegExp, LinearRegExp].map(Kind => {
 				const regex = new Kind("a", "g");
@@ -812,8 +535,13 @@ describe("LinearRegExp covers the RegExp surface", () => {
 			expect(
 				"john smith".replace(new Kind("(?<first>\\w+)\\s(?<last>\\w+)"), "$<last>, $<first> [$1|$&|$'|$$]"),
 			).toBe("smith, john [john|john smith||$]");
+			expect("a1 b c2".replace(new Kind("(\\w)(\\d)?", "g"), "[$2$1]")).toBe("[1a] [b] [2c]");
 			expect("a1b2c3".split(new Kind("(\\d)"), 3)).toEqual(["a", "1", "b"]);
 			expect("abc".match(new Kind("x*", "g"))).toEqual(["", "", "", ""]);
+			expect([..."a1 b".matchAll(new Kind("(\\w)(\\d)?", "g"))].map(match => JSON.stringify([...match]))).toEqual([
+				'["a1","a","1"]',
+				'["b","b",null]',
+			]);
 			const searched = new Kind("b", "g");
 			searched.lastIndex = 2;
 			expect(["abcb".search(searched), searched.lastIndex]).toEqual([1, 2]);

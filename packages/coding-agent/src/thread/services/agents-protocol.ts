@@ -46,7 +46,7 @@ export type AgentRegistryProtocol = {
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
-	list: RpcMethod<[], AgentRef[]>;
+	list: RpcMethod<[], readonly AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
 	isRunning: RpcMethod<[ref: AgentRef], boolean>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */

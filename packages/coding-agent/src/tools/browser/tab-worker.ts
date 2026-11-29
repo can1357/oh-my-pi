@@ -25,7 +25,6 @@ import type {
 } from "puppeteer-core";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
-import { resizeImage } from "../../utils/image-resize";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
@@ -211,7 +210,7 @@ import {
 import { normalizeSelectOptions, type SelectOptionInput } from "./select-options";
 import {
 	captureScreenshotBuffer,
-	createPngDiff,
+	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
@@ -4075,36 +4074,9 @@ export class WorkerCore {
 		opts: DiffScreenshotOptions = {},
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
-		const absoluteBaseline = resolveToCwd(baselinePath, session.cwd);
-		const baseline = await untilAborted(signal, () => fs.promises.readFile(absoluteBaseline));
-		const current = await whileDrawing(page, signal, () =>
-			captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, () =>
+			whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png")),
 		);
-		const diff = createPngDiff(baseline, current);
-		const threshold = screenshotThreshold(opts.threshold);
-		const changed = diff.pixelChangeRatio > threshold;
-		const diffPath = opts.output
-			? resolveToCwd(opts.output, session.cwd)
-			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
-		await fs.promises.mkdir(path.dirname(diffPath), { recursive: true });
-		await Bun.write(diffPath, diff.png);
-		const resized = await resizeImage(
-			{ type: "image", data: diff.png.toBase64(), mimeType: "image/png" },
-			{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70, excludeWebP: session.excludeWebP },
-		);
-		screenshots.push({
-			dest: diffPath,
-			mimeType: "image/png",
-			bytes: diff.png.length,
-			width: resized.width,
-			height: resized.height,
-		});
-		output.push({
-			type: "text",
-			text: `Screenshot diff: ${diff.pixelChangeRatio.toFixed(6)} changed-pixel ratio (${changed ? "changed" : "unchanged"}); saved to ${diffPath}`,
-		});
-		output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-		return { pixelChangeRatio: diff.pixelChangeRatio, changed, diffPath };
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {

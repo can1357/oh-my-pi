@@ -2,202 +2,118 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import {
 	resolveActiveRepoContext,
 	resolveActiveRepoContextSync,
 } from "@oh-my-pi/pi-coding-agent/utils/active-repo-context";
-import type { ActiveRepoContext } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/host";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 
-const itWithSymlinkPrivilege = process.platform === "win32" ? it.skip : it;
+let tempRoot: string;
+let cwd: string;
+
+beforeEach(() => {
+	tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "omp-active-repo-context-"));
+	cwd = path.join(tempRoot, "workspace");
+	fs.mkdirSync(cwd, { recursive: true });
+});
+
+afterEach(() => {
+	resetSettingsForTest();
+	fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+function write(file: string, content: string): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, content, "utf8");
+}
 
 function createGitDirectory(repoRoot: string): void {
-	const gitDir = path.join(repoRoot, ".git");
-	fs.mkdirSync(gitDir, { recursive: true });
-	fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n", "utf8");
+	write(path.join(repoRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
 }
 
-function createLinkedWorktreeGitFile(worktreeRoot: string, gitDir: string, commonDir: string): void {
-	fs.mkdirSync(worktreeRoot, { recursive: true });
-	fs.mkdirSync(gitDir, { recursive: true });
-	fs.mkdirSync(commonDir, { recursive: true });
-	fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n", "utf8");
-	fs.writeFileSync(path.join(gitDir, "commondir"), `${path.relative(gitDir, commonDir)}\n`, "utf8");
-	fs.writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n", "utf8");
-	fs.writeFileSync(path.join(worktreeRoot, ".git"), `gitdir: ${path.relative(worktreeRoot, gitDir)}\n`, "utf8");
+function writeGitFile(repoRoot: string, gitDir: string): void {
+	write(path.join(repoRoot, ".git"), `gitdir: ${path.relative(repoRoot, gitDir)}\n`);
 }
 
-async function expectResolvers(cwd: string, expected: ActiveRepoContext | null): Promise<void> {
-	expect(resolveActiveRepoContextSync(cwd)).toEqual(expected);
-	expect(await resolveActiveRepoContext(cwd)).toEqual(expected);
+async function expectResolvers(dir: string, relativeRepoRoot: string | null): Promise<void> {
+	const expected = relativeRepoRoot
+		? {
+				cwd: dir,
+				repoRoot: path.join(dir, relativeRepoRoot),
+				relativeRepoRoot,
+				source: "single-direct-child-repo" as const,
+			}
+		: null;
+	expect(resolveActiveRepoContextSync(dir)).toEqual(expected);
+	expect(await resolveActiveRepoContext(dir)).toEqual(expected);
 }
 
 describe("resolveActiveRepoContext", () => {
-	let tempRoot: string;
-
-	beforeEach(() => {
-		tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "omp-active-repo-context-"));
-	});
-
-	afterEach(() => {
-		fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-	});
-
 	it("returns null when cwd is already inside a repository", async () => {
-		const repoRoot = path.join(tempRoot, "repo");
-		const cwd = path.join(repoRoot, "nested");
-		fs.mkdirSync(cwd, { recursive: true });
-		createGitDirectory(repoRoot);
+		createGitDirectory(cwd);
+		fs.mkdirSync(path.join(cwd, "nested"));
+		await expectResolvers(path.join(cwd, "nested"), null);
+	});
 
+	it.each<[string, () => void]>([
+		["no direct child repository", () => write(path.join(cwd, "not-a-repo", "plain.txt"), "x")],
+		[
+			"child .git without HEAD",
+			() => fs.mkdirSync(path.join(cwd, "leftover", ".git", "objects"), { recursive: true }),
+		],
+		["HEAD is a directory", () => fs.mkdirSync(path.join(cwd, "leftover", ".git", "HEAD"), { recursive: true })],
+		["malformed .git file", () => write(path.join(cwd, "leftover", ".git"), "not a gitdir pointer\n")],
+		["gitfile target removed", () => write(path.join(cwd, "leftover", ".git"), "gitdir: ../../removed-admin\n")],
+		[
+			"gitfile target has no HEAD",
+			() => {
+				fs.mkdirSync(path.join(tempRoot, "admin"));
+				writeGitFile(path.join(cwd, "leftover"), path.join(tempRoot, "admin"));
+			},
+		],
+		[
+			"two child repositories",
+			() => {
+				createGitDirectory(path.join(cwd, "alpha"));
+				createGitDirectory(path.join(cwd, "beta"));
+			},
+		],
+	])("returns null: %s", async (_name, setup) => {
+		setup();
 		await expectResolvers(cwd, null);
 	});
 
-	it("returns null when no direct child repository exists", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		fs.mkdirSync(path.join(cwd, "not-a-repo"), { recursive: true });
-		fs.writeFileSync(path.join(cwd, "plain-file.txt"), "ignored\n", "utf8");
-
-		await expectResolvers(cwd, null);
-	});
-
-	it("ignores a leftover child .git directory without HEAD", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		fs.mkdirSync(path.join(cwd, "leftover", ".git", "objects"), { recursive: true });
-
-		await expectResolvers(cwd, null);
-	});
-
-	it("does not accept a directory named HEAD as repository metadata", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		fs.mkdirSync(path.join(cwd, "leftover", ".git", "HEAD"), { recursive: true });
-
-		await expectResolvers(cwd, null);
-	});
-
-	it("ignores malformed child .git files", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		const repoRoot = path.join(cwd, "leftover");
-		fs.mkdirSync(repoRoot, { recursive: true });
-		fs.writeFileSync(path.join(repoRoot, ".git"), "not a gitdir pointer\n", "utf8");
-
-		await expectResolvers(cwd, null);
-	});
-
-	it("ignores a child gitfile whose target has been removed", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		const repoRoot = path.join(cwd, "leftover");
-		fs.mkdirSync(repoRoot, { recursive: true });
-		fs.writeFileSync(path.join(repoRoot, ".git"), "gitdir: ../../removed-admin\n", "utf8");
-
-		await expectResolvers(cwd, null);
-	});
-
-	it("ignores a child gitfile whose target has no HEAD", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		const repoRoot = path.join(cwd, "leftover");
-		const gitDir = path.join(tempRoot, "admin");
-		fs.mkdirSync(repoRoot, { recursive: true });
-		fs.mkdirSync(gitDir, { recursive: true });
-		fs.writeFileSync(path.join(repoRoot, ".git"), `gitdir: ${path.relative(repoRoot, gitDir)}\n`, "utf8");
-
-		await expectResolvers(cwd, null);
-	});
-
-	it("selects a valid child when a leftover sibling also has a .git marker", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		const repoRoot = path.join(cwd, "repo");
+	it("selects the sole valid child even beside a leftover .git marker", async () => {
 		fs.mkdirSync(path.join(cwd, "leftover", ".git"), { recursive: true });
-		createGitDirectory(repoRoot);
-
-		await expectResolvers(cwd, {
-			cwd,
-			repoRoot,
-			relativeRepoRoot: "repo",
-			source: "single-direct-child-repo",
-		});
+		write(path.join(cwd, "plain-file.txt"), "ignored\n");
+		createGitDirectory(path.join(cwd, "repo"));
+		await expectResolvers(cwd, "repo");
 	});
 
-	it("returns the sole direct child repository context", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		const repoRoot = path.join(cwd, "repo");
-		fs.mkdirSync(path.join(cwd, "not-a-repo"), { recursive: true });
-		fs.writeFileSync(path.join(cwd, "plain-file.txt"), "ignored\n", "utf8");
-		createGitDirectory(repoRoot);
-
-		const expected = {
-			cwd,
-			repoRoot,
-			relativeRepoRoot: "repo",
-			source: "single-direct-child-repo",
-		} satisfies ActiveRepoContext;
-		await expectResolvers(cwd, expected);
-	});
-
-	itWithSymlinkPrivilege("treats a direct child symlink to a repository directory as that child", async () => {
-		const cwd = path.join(tempRoot, "workspace");
+	it.skipIf(process.platform === "win32")("treats a child symlink to a repository as that child", async () => {
 		const targetRoot = path.join(tempRoot, "target-repo");
-		const repoRoot = path.join(cwd, "linked-repo");
-		fs.mkdirSync(cwd, { recursive: true });
 		createGitDirectory(targetRoot);
-		fs.symlinkSync(targetRoot, repoRoot, "junction");
-
-		const expected = {
-			cwd,
-			repoRoot,
-			relativeRepoRoot: "linked-repo",
-			source: "single-direct-child-repo",
-		} satisfies ActiveRepoContext;
-		await expectResolvers(cwd, expected);
-	});
-
-	it("returns null when two direct child repositories exist", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		fs.mkdirSync(cwd, { recursive: true });
-		createGitDirectory(path.join(cwd, "alpha"));
-		createGitDirectory(path.join(cwd, "beta"));
-
-		await expectResolvers(cwd, null);
+		fs.symlinkSync(targetRoot, path.join(cwd, "linked-repo"), "junction");
+		await expectResolvers(cwd, "linked-repo");
 	});
 
 	it("accepts a direct child linked-worktree .git file", async () => {
-		const cwd = path.join(tempRoot, "workspace");
-		const repoRoot = path.join(cwd, "worktree");
 		const gitDir = path.join(tempRoot, "admin", "worktrees", "worktree");
 		const commonDir = path.join(tempRoot, "admin", "common.git");
-		fs.mkdirSync(cwd, { recursive: true });
-		createLinkedWorktreeGitFile(repoRoot, gitDir, commonDir);
-
-		const expected = {
-			cwd,
-			repoRoot,
-			relativeRepoRoot: "worktree",
-			source: "single-direct-child-repo",
-		} satisfies ActiveRepoContext;
-		await expectResolvers(cwd, expected);
+		write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+		write(path.join(gitDir, "commondir"), `${path.relative(gitDir, commonDir)}\n`);
+		write(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n");
+		writeGitFile(path.join(cwd, "worktree"), gitDir);
+		await expectResolvers(cwd, "worktree");
 	});
 });
 
 describe("statusLineHost.resolveActiveRepo", () => {
-	let tempRoot: string;
-
-	beforeEach(() => {
-		tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "omp-active-repo-host-"));
-	});
-
-	afterEach(() => {
-		resetSettingsForTest();
-		fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-	});
-
 	it("does not adopt a direct child repository when git.childRepoDiscovery is off", async () => {
-		const cwd = path.join(tempRoot, "workspace");
 		createGitDirectory(path.join(cwd, "repo"));
-
 		await Settings.init({ inMemory: true, cwd, overrides: { "git.childRepoDiscovery": false } });
 		expect(statusLineHost.resolveActiveRepo(cwd)).toBeNull();
-
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd });
 		expect(statusLineHost.resolveActiveRepo(cwd)?.relativeRepoRoot).toBe("repo");
