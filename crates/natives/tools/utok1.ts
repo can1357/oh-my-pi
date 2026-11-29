@@ -1,4 +1,4 @@
-// UTOK1 blob writer shared by the tiktoken-sourced pack scripts (pack-openai, pack-jev).
+// UTOK1 blob writer shared by the vocabulary pack scripts (pack-openai, pack-jev, pack-deepseek, pack-glm, pack-kimi, pack-qwen).
 //
 // Layout: magic "UTOK1\n", u32le entry count, then per rank varint(len) + raw bytes;
 // a zero-length entry is an unused slot the engine's parser skips.
