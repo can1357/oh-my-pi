@@ -556,20 +556,24 @@ ON CONFLICT(prompt) DO UPDATE SET
 
 	/**
 	 * The newest distinct sessions with a prompt holding every query term as words.
-	 * The resume picker runs this on keystrokes: use the existing prefix index,
-	 * never {@link search}'s infix scan. SQLite excerpts the winning stored rows without
-	 * moving their (potentially very large) prompt bodies onto the UI thread.
+	 * Uses the FTS5 prefix index (never {@link search}'s infix scan), optionally
+	 * limited to `sessionIds` so folder-scoped pickers never read prompts from
+	 * other projects, then fetches only the winning rows by primary key.
 	 */
-	matchingSessionExcerpts(query: string, limit = 500): Map<string, string> {
+	matchingSessionExcerpts(query: string, limit = 500, sessionIds?: ReadonlySet<string>): Map<string, string> {
 		const excerpts = new Map<string, string>();
 		const safeLimit = this.#normalizeLimit(limit);
-		if (!safeLimit) return excerpts;
+		if (!safeLimit || sessionIds?.size === 0) return excerpts;
 		const words = wordQuery(query);
 		if (!words) return excerpts;
 
 		const queued = this.#queued.length
 			? this.#queuedEntries()
-					.filter(entry => words.test(entry.prompt))
+					.filter(
+						entry =>
+							(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
+							words.test(entry.prompt),
+					)
 					.sort((a, b) => b.created_at - a.created_at)
 			: [];
 		const overridden = queued.length ? new Set(queued.map(entry => entry.id)) : undefined;
@@ -587,7 +591,12 @@ ON CONFLICT(prompt) DO UPDATE SET
 		try {
 			for (const row of this.#sessionMatchesStmt.iterate(words.match)) {
 				takeQueuedSince(row.created_at);
-				if (winners.size < safeLimit && !overridden?.has(row.id) && !winners.has(row.session_id)) {
+				if (
+					winners.size < safeLimit &&
+					(!sessionIds || sessionIds.has(row.session_id)) &&
+					!overridden?.has(row.id) &&
+					!winners.has(row.session_id)
+				) {
 					winners.set(row.session_id, row.id);
 					stored.push(row.id);
 				}
@@ -600,12 +609,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 		const snippets = new Map<number, string>();
 		if (stored.length) {
 			try {
-				const stmt = this.#db.query<{ id: number; passage: string }, [string, string]>(
-					`SELECT rowid AS id, snippet(history_fts, 0, '', '', '…', 18) AS passage
-					 FROM history_fts WHERE history_fts MATCH ?1 AND rowid IN (SELECT value FROM json_each(?2))`,
+				// Look up winning rows by primary key; FTS5 `snippet()` with a subquery
+				// `rowid IN (...)` cannot seek and rescans/retokenizes every FTS match.
+				const stmt = this.#db.query<{ id: number; prompt: string }, [string]>(
+					"SELECT id, prompt FROM history WHERE id IN (SELECT value FROM json_each(?1))",
 				);
-				for (const row of stmt.iterate(words.match, JSON.stringify(stored))) {
-					snippets.set(row.id, matchingExcerpt(row.passage, words));
+				for (const row of stmt.iterate(JSON.stringify(stored))) {
+					snippets.set(row.id, matchingExcerpt(row.prompt, words));
 				}
 			} catch (error) {
 				logger.debug("HistoryStorage matching passage lookup failed", { error: String(error) });

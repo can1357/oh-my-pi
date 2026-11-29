@@ -178,6 +178,18 @@ describe("HistoryStorage.matchingSessionExcerpts", () => {
 		]);
 	});
 
+	it("limits matches and prompt reads to the requested session ids when scoped", async () => {
+		const { storage } = await freshStorage();
+		await flush(
+			storage.add("apple design in other repo", "/other", "other-1"),
+			storage.add("apple design in another repo", "/other", "other-2"),
+			storage.add("apple design in target repo", "/target", "target-1"),
+		);
+		expect([...storage.matchingSessionExcerpts("apple design", 1, new Set(["target-1"]))]).toEqual([
+			["target-1", "apple design in target repo"],
+		]);
+	});
+
 	it("skips prompts that have no recorded session", async () => {
 		const { storage } = await freshStorage();
 		await flush(storage.add("orphan prompt", "/r"));

@@ -28,6 +28,17 @@ interface PlacedToken {
 
 const TOKEN = /[\p{L}\p{N}]+/gu;
 const ASCII = /^[\x00-\x7f]*$/;
+const ASCII_ALNUM = /^[a-z0-9]+$/;
+/** Latin letters with diacritics or combining marks that {@link ftsFold} can fold into ASCII tokens. */
+const LATIN_DIACRITIC = /[\u00c0-\u024f\u1e00-\u1eff\u0300-\u036f\u0130\u017f\u212a]/;
+const COMBINING_MARK = /^\p{M}/u;
+
+/** Build a single case-insensitive regex matching any ASCII phrase prefix at a token boundary. */
+function asciiPhraseRegex(folded: readonly (readonly string[])[]): RegExp | undefined {
+	if (!folded.every(phrase => phrase.every(token => ASCII_ALNUM.test(token)))) return undefined;
+	const parts = folded.map(phrase => `${phrase.join("[^\\p{L}\\p{N}]+")}[\\p{L}\\p{N}]*`);
+	return new RegExp(`(?<![\\p{L}\\p{N}])(?:${parts.join("|")})`, "iu");
+}
 
 /** A term's letter and digit runs, as FTS5's unicode61 tokenizer splits indexed text. */
 function ftsTokens(term: string): string[] {
@@ -68,6 +79,7 @@ export function wordQuery(query: string): WordQuery | undefined {
 	const phrases = terms.map(ftsTokens).filter(phrase => phrase.length > 0);
 	if (phrases.length === 0) return undefined;
 	const folded = terms.map(term => ftsTokens(ftsFold(term))).filter(phrase => phrase.length > 0);
+	const fastLocate = asciiPhraseRegex(folded);
 	return {
 		match: phrases.map(phrase => `"${phrase.join(" ")}"*`).join(" "),
 		test: text => {
@@ -75,6 +87,23 @@ export function wordQuery(query: string): WordQuery | undefined {
 			return folded.every(phrase => hasPhrasePrefix(tokens, phrase));
 		},
 		locate: text => {
+			if (fastLocate) {
+				const hit = fastLocate.exec(text);
+				if (hit) {
+					const end = hit.index + hit[0].length;
+					const endClean =
+						end === text.length || text.charCodeAt(end) < 0x80 || !COMBINING_MARK.test(text.slice(end, end + 2));
+					if (endClean) {
+						if (hit.index === 0) return { start: 0, end };
+						const prefix = text.slice(0, hit.index);
+						if (!LATIN_DIACRITIC.test(prefix) || !fastLocate.test(ftsFold(prefix))) {
+							return { start: hit.index, end };
+						}
+					}
+				} else if (!LATIN_DIACRITIC.test(text)) {
+					return undefined;
+				}
+			}
 			const longest = Math.max(...folded.map(phrase => phrase.length));
 			// The newest `longest` tokens: a hit is a phrase ending at the newest one.
 			const recent: PlacedToken[] = [];

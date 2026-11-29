@@ -31,7 +31,7 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 }
 
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
-export type SessionHistoryMatcher = (query: string) => ReadonlyMap<string, string>;
+export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;
 
 function sessionSearchText(session: SessionSelectorEntry): string {
 	const parts = [
@@ -56,15 +56,34 @@ function sessionSearchText(session: SessionSelectorEntry): string {
  * indexes are built transiently per scan visit instead (see
  * {@link scoreFuzzySession} callers).
  */
-const searchTextCache = new WeakMap<SessionSelectorEntry, string>();
+const kSearchText = Symbol("sessionSelector.searchText");
+const kFuzzyText = Symbol("sessionSelector.fuzzyText");
+/** Cap the first-message head used for typo/acronym matching so fuzzy scoring skips multi-KB tool transcripts. */
+const FUZZY_HEAD_CHARS = 240;
+
+interface CachedSessionEntry extends SessionSelectorEntry {
+	[kSearchText]?: string;
+	[kFuzzyText]?: string;
+}
+
+function cacheNonEnumerable(session: SessionSelectorEntry, key: symbol, value: string): string {
+	// Non-enumerable so object spread on rename (`{ ...session, title }`) never copies a stale haystack.
+	Object.defineProperty(session, key, { value, configurable: true });
+	return value;
+}
 
 function sessionTextLower(session: SessionSelectorEntry): string {
-	let textLower = searchTextCache.get(session);
-	if (textLower === undefined) {
-		textLower = sessionSearchText(session).toLowerCase();
-		searchTextCache.set(session, textLower);
-	}
-	return textLower;
+	const cached = (session as CachedSessionEntry)[kSearchText];
+	if (cached !== undefined) return cached;
+	return cacheNonEnumerable(session, kSearchText, sessionSearchText(session).toLowerCase());
+}
+
+function sessionFuzzyTextLower(session: SessionSelectorEntry): string {
+	const cached = (session as CachedSessionEntry)[kFuzzyText];
+	if (cached !== undefined) return cached;
+	const head = session.firstMessage ? session.firstMessage.slice(0, FUZZY_HEAD_CHARS) : "";
+	const textLower = [session.title ?? "", session.cwd ?? "", head].filter(Boolean).join(" ").toLowerCase();
+	return cacheNonEnumerable(session, kFuzzyText, textLower);
 }
 
 function tokenizeSessionQuery(query: string): string[] {
@@ -154,14 +173,22 @@ export class SessionSearch<T extends SessionSelectorEntry> {
 		this.#literal.sort(compareSessionRecency);
 	}
 
+	/** Number of exact, title, and body literal matches before history or fuzzy additions. */
+	get literalCount(): number {
+		return this.#exact.length + this.#titles.length + this.#literal.length;
+	}
+
 	/** Yields between candidates so input can interrupt an obsolete query without losing typo matches. */
 	*fuzzyMatches(): Generator<void, T[]> {
 		const ranked: RankedSessionMatch<T>[] = [];
 		const queries = this.tokens.map(token => new FuzzyQuery(token));
 		for (const index of this.#misses) {
 			const session = this.sessions[index]!;
-			const match = scoreFuzzySession(session, index, queries, new FuzzyText(sessionTextLower(session)));
-			if (match) ranked.push(match);
+			const haystack = sessionFuzzyTextLower(session);
+			if (haystack) {
+				const match = scoreFuzzySession(session, index, queries, new FuzzyText(haystack));
+				if (match) ranked.push(match);
+			}
 			yield;
 		}
 		return ranked
