@@ -8,6 +8,7 @@ import browserCoreDescription from "../../prompts/tools/browser-core.md" with { 
 import browserDescription from "../../prompts/tools/browser.md" with { type: "text" };
 import type { ToolSession } from "../../sdk";
 import { redactUrlForLog } from "../../utils/redact-url";
+import { isActEnabled } from "../act/decide";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import browserJavascript from "./prelude.js" with { type: "text" };
 import browserPython from "./prelude.py" with { type: "text" };
@@ -15,12 +16,22 @@ import type { BrowserKind } from "./registry";
 import { isLoopbackRelayUrl } from "./relay/kind";
 import { cfgBrowserCdpUrl, cfgBrowserEnabled, cfgBrowserRelayUrl } from "./settings";
 
+/** What the browser documentation covers beyond the settings: the host platform, and whether the act helpers are on. */
+export interface BrowserDocumentationOptions {
+	platform?: NodeJS.Platform;
+	/** `tab.act`/`tab.expect` are on ({@link isActEnabled}); default off. */
+	act?: boolean;
+}
+
 /**
  * The browser eval documentation. Its Linux X11 notes follow the browser's host: they reach agents on Linux, and
  * elsewhere when a configured browser (`browser.cdpUrl`, `browser.relayUrl`) is on another machine, which may be Linux.
  */
-export function browserDocumentation(settings: Settings, platform: NodeJS.Platform = process.platform): string {
-	return prompt.render(browserDescription, { x11Guidance: browserX11Guidance(settings, platform) });
+export function browserDocumentation(settings: Settings, options: BrowserDocumentationOptions = {}): string {
+	return prompt.render(browserDescription, {
+		x11Guidance: browserX11Guidance(settings, options.platform ?? process.platform),
+		act: options.act === true,
+	});
 }
 
 function browserX11Guidance(settings: Settings, platform: NodeJS.Platform = process.platform): string | undefined {
@@ -48,9 +59,11 @@ export function createBrowserPreludeDefinition(
 		name: "browser",
 		// Read per use: the definition is built once per session, while the browser settings it follows can change.
 		get documentation() {
-			return browserDocumentation(session.settings);
+			return browserDocumentation(session.settings, { act: isActEnabled(session) });
 		},
-		firstCallDocumentation: browserCoreDescription,
+		get firstCallDocumentation() {
+			return prompt.render(browserCoreDescription, { act: isActEnabled(session) });
+		},
 		get guidance() {
 			const mode = host.relay;
 			const fallback = mode?.mode === "default" ? mode.fallback : undefined;

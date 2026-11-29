@@ -1,4 +1,7 @@
-const INTERACTIVE_ROLES: Readonly<Record<string, true>> = {
+import { type ActNode, lineIndent, nestIndentedLines } from "../act/candidates";
+
+/** Roles a user operates directly; the snapshot's `interactive` filter keeps these and the path to them. */
+export const INTERACTIVE_ROLES: Readonly<Record<string, true>> = {
 	button: true,
 	link: true,
 	textbox: true,
@@ -59,16 +62,6 @@ interface SnapshotLine {
 	containsInteractive: boolean;
 }
 
-function lineIndent(line: string): number {
-	let width = 0;
-	for (const char of line) {
-		if (char === " ") width++;
-		else if (char === "\t") width += 2;
-		else break;
-	}
-	return width;
-}
-
 function parseSnapshotLine(text: string): SnapshotLine {
 	const body = text.trimStart().replace(/^-[ \t]*/, "");
 	const role = /^([a-z][\w-]*)\b/i.exec(body)?.[1]?.toLowerCase();
@@ -91,17 +84,7 @@ function parseSnapshotLine(text: string): SnapshotLine {
 }
 
 function parseSnapshot(snapshot: string): SnapshotLine[] {
-	const roots: SnapshotLine[] = [];
-	const stack: SnapshotLine[] = [];
-	for (const text of snapshot.split("\n")) {
-		if (!text.trim()) continue;
-		const node = parseSnapshotLine(text);
-		while (stack.length > 0 && stack[stack.length - 1]!.indent >= node.indent) stack.pop();
-		const parent = stack[stack.length - 1];
-		if (parent) parent.children.push(node);
-		else roots.push(node);
-		stack.push(node);
-	}
+	const roots = nestIndentedLines(snapshot, parseSnapshotLine);
 	const mark = (node: SnapshotLine): boolean => {
 		for (const child of node.children) node.containsInteractive = mark(child) || node.containsInteractive;
 		return node.containsInteractive;
@@ -159,6 +142,58 @@ export function postProcessAriaSnapshot(
 	if (roots.length === 0) return snapshot;
 	const rendered = renderSnapshot(roots, options, options.urls ? hrefs : {}, roots[0]!.indent);
 	return rendered.join("\n");
+}
+
+const NODE_KEY = /^(\/?[a-z][\w-]*)(?: ("(?:[^"\\]|\\.)*"))?((?: \[[^\]]*\])*)/i;
+
+/** A YAML scalar as Playwright writes it: double-quoted JSON-style, single-quoted with `''` escapes, or plain. */
+function yamlScalar(value: string): string {
+	if (value.startsWith('"')) {
+		try {
+			return String(JSON.parse(value));
+		} catch {
+			return value.slice(1, -1);
+		}
+	}
+	if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'");
+	return value;
+}
+
+function parseAriaNode(line: string): ActNode | undefined {
+	const body = line.trimStart().replace(/^-[ \t]*/, "");
+	let key = body;
+	let rest: string | undefined;
+	if (body.startsWith("'")) {
+		// Playwright single-quotes a key that YAML would misread (`'button "a: b" [ref=e3]'`), doubling inner quotes.
+		let end = 1;
+		while (end < body.length && !(body[end] === "'" && body[end + 1] !== "'")) end += body[end] === "'" ? 2 : 1;
+		key = body.slice(1, end).replaceAll("''", "'");
+		rest = body.slice(end + 1);
+	}
+	const match = NODE_KEY.exec(key);
+	if (!match) return undefined;
+	const [whole, role, quoted, brackets] = match;
+	rest ??= key.slice(whole.length);
+	let ref: string | undefined;
+	const attributes: string[] = [];
+	for (const [, attribute] of brackets!.matchAll(/\[([^\]]*)\]/g)) {
+		if (attribute!.startsWith("ref=")) ref = attribute!.slice(4);
+		else attributes.push(attribute!);
+	}
+	const colon = /^:\s*(.*)$/.exec(rest);
+	return {
+		role: role!.toLowerCase(),
+		name: quoted ? yamlScalar(quoted) : "",
+		...(ref === undefined ? {} : { ref }),
+		attributes,
+		text: colon ? yamlScalar(colon[1]!.trim()) : "",
+		children: [],
+	};
+}
+
+/** Parse rendered ARIA snapshot YAML into its node tree; lines that name no role or property are skipped. */
+export function parseAriaSnapshot(snapshot: string): ActNode[] {
+	return nestIndentedLines(snapshot, parseAriaNode);
 }
 
 /** Extract the distinct eN refs present in rendered snapshot YAML. */

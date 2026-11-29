@@ -9,6 +9,8 @@ import { callSessionTool } from "../eval/js/tool-bridge";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "text" };
 import { enforceInlineByteCap } from "./streaming-output";
+import { assertActEnabled, describeActDecision, describeExpectVerdict, isActEnabled } from "./act/decide";
+import { actInWindow, type ComputerCaller, expectInWindow, type WindowActOptions } from "./computer/act";
 import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } from "./computer/call";
 import {
 	type ComputerScreenshot,
@@ -69,7 +71,32 @@ interface ComputerCallParams {
 	timeout?: number;
 }
 
-type ComputerParams = ComputerRunParams | ComputerCallParams | { action: "capabilities" } | { action: "close" };
+interface ComputerActParams {
+	action: "act";
+	window: string | number;
+	intent: string;
+	type?: string;
+	setValue?: string;
+	threshold?: number;
+	dry_run?: boolean;
+	timeout?: number;
+}
+
+interface ComputerExpectParams {
+	action: "expect";
+	window: string | number;
+	condition: string;
+	threshold?: number;
+	timeout?: number;
+}
+
+type ComputerParams =
+	| ComputerRunParams
+	| ComputerCallParams
+	| ComputerActParams
+	| ComputerExpectParams
+	| { action: "capabilities" }
+	| { action: "close" };
 type ComputerParamsSchema = Type<ComputerParams>;
 
 const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
@@ -92,6 +119,25 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 				.array()
 				.describe("desktop helper invocation with at most one window/element handle hop"),
 			"timeout?": type("number").describe("run budget in seconds"),
+			"+": "reject",
+		})
+		.or({
+			action: "'act'",
+			window: type("string | number").describe("window id the intent acts in"),
+			intent: type("string > 0").describe("the element to act on, in words"),
+			"type?": type("string").describe("type this text into the element instead of pressing it"),
+			"setValue?": type("string").describe("set the element's value instead of pressing it"),
+			"threshold?": type("0 < number <= 1").describe("confidence needed"),
+			"dry_run?": type("boolean").describe("pick without acting"),
+			"timeout?": type("number").describe("budget in seconds"),
+			"+": "reject",
+		})
+		.or({
+			action: "'expect'",
+			window: type("string | number").describe("window id to check"),
+			condition: type("string > 0").describe("what the window should show, in words"),
+			"threshold?": type("0 < number <= 1").describe("probability needed"),
+			"timeout?": type("number").describe("budget in seconds"),
 			"+": "reject",
 		})
 		.or({ action: "'capabilities'", "+": "reject" })
@@ -125,25 +171,27 @@ export function computerApproval(args: unknown): ToolApprovalDecision {
 			return "exec";
 		}
 	}
+	if (args.action === "expect") return "read";
+	if (args.action === "act") return "dry_run" in args && args.dry_run === true ? "read" : "exec";
 	return args.action === "run" && "read_only" in args && args.read_only === true ? "read" : "exec";
 }
 
 /**
- * Computer prompts rendered for who decides takeover: the model, under the default `computer.takeover` modes, or
- * omp, under `foreground` and `always`. Each template has those two variants, rendered once.
+ * Computer prompts rendered for who decides takeover (the model, under the default `computer.takeover` modes, or
+ * omp, under `foreground` and `always`) and whether the act helpers are on. Each template's four variants are
+ * rendered once, at index `(ompTakeover ? 2 : 0) + (act ? 1 : 0)`.
  */
-const modelTakeoverRenders = new Map<string, string>();
-const ompTakeoverRenders = new Map<string, string>();
+const computerPromptRenders = new Map<string, (string | undefined)[]>();
 
-function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["takeover"]): string {
+function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["takeover"], act: boolean): string {
 	const ompTakeover = !modelChoosesTakeover(mode);
-	const renders = ompTakeover ? ompTakeoverRenders : modelTakeoverRenders;
-	let rendered = renders.get(template);
-	if (rendered === undefined) {
-		rendered = prompt.render(template, { ompTakeover });
-		renders.set(template, rendered);
+	let renders = computerPromptRenders.get(template);
+	if (!renders) {
+		renders = [];
+		computerPromptRenders.set(template, renders);
 	}
-	return rendered;
+	const slot = (ompTakeover ? 2 : 0) + (act ? 1 : 0);
+	return (renders[slot] ??= prompt.render(template, { ompTakeover, act }));
 }
 
 /** Create the enabled-only computer host prelude for one tool session. */
@@ -166,14 +214,22 @@ export function createComputerPrelude(
 		name: "computer",
 		// Read when the prompt is built, so a changed computer.takeover re-announces the prelude with the new text.
 		get documentation() {
-			return renderComputerPrompt(computerPreludeAssets.documentation, cfgComputerTakeover.get(session.settings));
+			return renderComputerPrompt(
+				computerPreludeAssets.documentation,
+				cfgComputerTakeover.get(session.settings),
+				isActEnabled(session),
+			);
 		},
 		inlineDocumentation: true,
 		javascript: computerPreludeAssets.javascript,
 		python: computerPreludeAssets.python,
 		exports: ["computer"],
 		get guidance() {
-			return renderComputerPrompt(computerUsePrompt, cfgComputerTakeover.get(session.settings));
+			return renderComputerPrompt(
+				computerUsePrompt,
+				cfgComputerTakeover.get(session.settings),
+				isActEnabled(session),
+			);
 		},
 		approval: computerApproval,
 		enabled: () => cfgComputerEnabled.get(session.settings) === true,
@@ -200,6 +256,10 @@ function describeComputerCall(parameters: unknown): string | undefined {
 			)}`;
 		case "run":
 			return `run(${parsed.fn !== undefined ? "fn" : (parsed.code?.trim().split("\n", 1)[0] ?? "")})`;
+		case "act":
+			return `desktop.window(${JSON.stringify(parsed.window)}).act(${JSON.stringify(parsed.intent)})`;
+		case "expect":
+			return `desktop.window(${JSON.stringify(parsed.window)}).expect(${JSON.stringify(parsed.condition)})`;
 		case "capabilities":
 		case "close":
 			return parsed.action;
@@ -218,6 +278,35 @@ async function invokeComputer(
 		case "run":
 		case "call":
 			return await runComputer(session, controller, params, context);
+		case "act": {
+			assertActEnabled(session, "win.act");
+			const options: WindowActOptions = { dryRun: params.dry_run === true };
+			if (params.type !== undefined) options.type = params.type;
+			if (params.setValue !== undefined) options.setValue = params.setValue;
+			if (params.threshold !== undefined) options.threshold = params.threshold;
+			const call = computerCaller(session, controller, params.timeout, context);
+			const decision = await actInWindow(session, call, params.window, params.intent, options, context.signal);
+			return {
+				content: [{ type: "text", text: describeActDecision(params.intent, decision) }],
+				details: { screenshots: [], value: decision } satisfies ComputerPreludeDetails,
+			};
+		}
+		case "expect": {
+			assertActEnabled(session, "win.expect");
+			const call = computerCaller(session, controller, params.timeout, context);
+			const verdict = await expectInWindow(
+				session,
+				call,
+				params.window,
+				params.condition,
+				params.threshold === undefined ? {} : { threshold: params.threshold },
+				context.signal,
+			);
+			return {
+				content: [{ type: "text", text: describeExpectVerdict(params.condition, verdict) }],
+				details: { screenshots: [], value: verdict.pass } satisfies ComputerPreludeDetails,
+			};
+		}
 		case "capabilities": {
 			const capabilities = await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
 			throwIfAborted(context.signal);
@@ -236,6 +325,30 @@ async function invokeComputer(
 			throwIfAborted(context.signal);
 			return { content: [{ type: "text", text: "Closed computer session" }] };
 	}
+}
+
+/**
+ * Direct-call runner for the calls one act helper makes, sharing one budget. Each call runs read-only when it
+ * only inspects, like a cell's direct call.
+ * @throws the call's own error, by name and message, when it fails.
+ */
+function computerCaller(
+	session: ToolSession,
+	controller: ComputerController,
+	timeout: number | undefined,
+	context: EvalPreludeContext,
+): ComputerCaller {
+	const budgetMs = clampTimeout("computer", timeout, cfgToolsMaxTimeout.get(session.settings)) * 1000;
+	const deadline = Date.now() + budgetMs;
+	return async chain => {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) throw new ToolError(`Computer act helper timed out after ${budgetMs}ms`);
+		const snapshot = buildComputerSnapshot(session, isReadOnlyComputerCall(chain));
+		const run = await controller.run(renderComputerCall(chain), remaining, snapshot, context.signal, context.context);
+		throwIfAborted(context.signal);
+		if (run.error) throw new ToolError(`${run.error.name}: ${run.error.message}`);
+		return run.returnValue;
+	};
 }
 
 const COMPUTER_RUN_SCOPE: readonly string[] = ["desktop", "wait", "assert"];
