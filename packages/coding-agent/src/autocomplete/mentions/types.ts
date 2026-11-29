@@ -166,6 +166,11 @@ export interface MentionPaletteView {
 	readonly trigger: "@" | "^" | "#";
 }
 
+/** The strongest match tier among `items` (`MATCH_TIER.None` when empty): a source result's `bestTier`. */
+export function bestMatchTier(items: readonly MentionItem[]): MatchTier {
+	return items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+}
+
 /**
  * Build a source result from matches already ranked best-first: shows the first `limit`, takes
  * `bestTier` from the shown items, and counts every match in `total`.
@@ -177,6 +182,5 @@ export function rankedSourceResult(
 	status: { readonly loading?: boolean; readonly available: boolean },
 ): MentionSourceResult {
 	const items = ranked.slice(0, limit).map(entry => entry.item);
-	const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-	return { category, items, bestTier, total: ranked.length, ...status };
+	return { category, items, bestTier: bestMatchTier(items), total: ranked.length, ...status };
 }
