@@ -2676,264 +2676,201 @@ describe("AgentSession retry fallback", () => {
 		expect(session.servingModel).toEqual(servedBy(SONNET, false));
 	});
 
-const FALLBACK_TEST_RETRY_AFTER_MS = 60_000;
+	const FALLBACK_TEST_RETRY_AFTER_MS = 60_000;
 
-function createFallbackAgent(
-	primaryModel: Model,
-	requestedModels: string[],
-	options: { retryAfterMs?: number; firstError?: string | Error } = {},
-): Agent {
-	const retryAfterMs = options.retryAfterMs ?? FALLBACK_TEST_RETRY_AFTER_MS;
-	const firstError = options.firstError ?? `rate limit exceeded retry-after-ms=${retryAfterMs}`;
-	const mock = createMockModel();
-	let primaryAttempts = 0;
-	return new Agent({
-		getApiKey: model => `${model.provider}-test-key`,
-		initialState: {
-			model: primaryModel,
-			systemPrompt: ["Test"],
-			tools: [],
-			messages: [],
-		},
-		streamFn: (model, context, options) => {
-			requestedModels.push(`${model.provider}/${model.id}`);
-			if (model.provider === primaryModel.provider && model.id === primaryModel.id && primaryAttempts === 0) {
-				primaryAttempts += 1;
-				mock.push({ throw: firstError });
-			} else {
-				mock.push({ content: [`ok:${model.provider}/${model.id}`] });
-			}
-			return mock.stream(model, context, options);
-		},
-	});
-}
-
-describe("retry fallback cancellation ownership", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let sharedRegistry: ModelRegistry;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
-
-	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-retry-fallback-cancel-");
-		initTheme();
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
-		authStorage.keys.setRuntime("openai", "openai-test-key");
-		sharedRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-	});
-
-	afterAll(() => {
-		authStorage.close();
-		tempDir.removeSync();
-	});
-
-	beforeEach(() => {
-		modelRegistry = sharedRegistry;
-		modelRegistry.clearSuppressedSelectors();
-	});
-
-	afterEach(async () => {
-		if (session) {
-			await session.dispose();
-			session = undefined;
-		}
-		vi.restoreAllMocks();
-		__resetDirsFromEnvForTests();
-	});
-
-	it("aborts an unresolved restore probe without swapping models or dispatching the prompt", async () => {
-		const primaryModel = bundled("anthropic/claude-sonnet-4-5");
-		const fallbackModel = bundled("openai/gpt-4o-mini");
-
-		const requestedModels: string[] = [];
-		const agent = createFallbackAgent(primaryModel, requestedModels, {
-			firstError: "usage limit exceeded retry-after-ms=60000",
-		});
-
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.fallbackChains": {
-				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+	function createFallbackAgent(
+		primaryModel: Model,
+		requestedModels: string[],
+		options: { retryAfterMs?: number; firstError?: string | Error } = {},
+	): Agent {
+		const retryAfterMs = options.retryAfterMs ?? FALLBACK_TEST_RETRY_AFTER_MS;
+		const firstError = options.firstError ?? `rate limit exceeded retry-after-ms=${retryAfterMs}`;
+		const mock = createMockModel();
+		let primaryAttempts = 0;
+		return new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model: primaryModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				if (model.provider === primaryModel.provider && model.id === primaryModel.id && primaryAttempts === 0) {
+					primaryAttempts += 1;
+					mock.push({ throw: firstError });
+				} else {
+					mock.push({ content: [`ok:${model.provider}/${model.id}`] });
+				}
+				return mock.stream(model, context, options);
+			},
 		});
-		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+	}
 
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-		});
-		const now = Date.now();
-		vi.spyOn(Date, "now").mockImplementation(() => now);
+	describe("retry fallback cancellation ownership", () => {
+		let tempDir: TempDir;
+		let authStorage: AuthStorage;
+		let sharedRegistry: ModelRegistry;
+		let modelRegistry: ModelRegistry;
+		let session: AgentSession | undefined;
 
-		await session.prompt("First prompt triggers fallback");
-		await session.waitForIdle();
-		expect(session.model?.id).toBe(fallbackModel.id);
-		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
-		expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(true);
-
-		let probeSignal: AbortSignal | undefined;
-		const probeStarted = Promise.withResolvers<void>();
-		const releaseProbe = Promise.withResolvers<ModelUsageHealth>();
-		vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) => {
-			probeSignal = options.signal;
-			probeStarted.resolve();
-			return await releaseProbe.promise;
+		beforeAll(async () => {
+			tempDir = TempDir.createSync("@pi-retry-fallback-cancel-");
+			initTheme();
+			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+			authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+			authStorage.keys.setRuntime("openai", "openai-test-key");
+			sharedRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		});
 
-		const promptPromise = session.prompt("Second prompt starts an abortable restore", { throwOnDrop: true });
-		await probeStarted.promise;
-		const aborted = session.abort();
-		releaseProbe.resolve({ state: "healthy", accounts: [] });
-		await aborted;
-		await expect(promptPromise).rejects.toThrow(PromptDroppedError);
+		afterAll(() => {
+			authStorage.close();
+			tempDir.removeSync();
+		});
 
-		expect(probeSignal?.aborted).toBe(true);
-		expect(requestedModels).toEqual([
-			`${primaryModel.provider}/${primaryModel.id}`,
-			`${fallbackModel.provider}/${fallbackModel.id}`,
-		]);
-		expect(session.model?.provider).toBe(fallbackModel.provider);
-		expect(session.model?.id).toBe(fallbackModel.id);
-		expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(true);
-	});
+		beforeEach(() => {
+			modelRegistry = sharedRegistry;
+			modelRegistry.clearSuppressedSelectors();
+		});
 
-	it.each(["usage", "credential"] as const)(
-		"cancels retry-candidate %s probes without switching or persisting a fallback",
-		async phase => {
+		afterEach(async () => {
+			if (session) {
+				await session.dispose();
+				session = undefined;
+			}
+			vi.restoreAllMocks();
+			__resetDirsFromEnvForTests();
+		});
+
+		it("aborts an unresolved restore probe without swapping models or dispatching the prompt", async () => {
 			const primaryModel = bundled("anthropic/claude-sonnet-4-5");
 			const fallbackModel = bundled("openai/gpt-4o-mini");
-			if (!primaryModel || !fallbackModel) throw new Error("Expected bundled cancellation models");
-			const primarySelector = primaryModel.provider + "/" + primaryModel.id;
-			const fallbackSelector = fallbackModel.provider + "/" + fallbackModel.id;
+
 			const requestedModels: string[] = [];
+			const agent = createFallbackAgent(primaryModel, requestedModels, {
+				firstError: "usage limit exceeded retry-after-ms=60000",
+			});
+
 			const settings = Settings.isolated({
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 5,
-				"retry.usageAwareFallback": false,
-				"retry.fallbackChains": { default: [fallbackSelector] },
+				"retry.fallbackChains": {
+					default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+				},
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			});
-			settings.setModelRole("default", primarySelector);
-			const sessionManager = SessionManager.inMemory();
+			settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+
 			session = new AgentSession({
-				agent: createFallbackAgent(primaryModel, requestedModels),
-				sessionManager,
+				agent,
+				sessionManager: SessionManager.inMemory(),
 				settings,
 				modelRegistry,
 			});
-			modelRegistry.suppressSelector(fallbackSelector, Date.now() + 60_000, Date.now() - 1);
-			const probeStarted = Promise.withResolvers<void>();
-			const releaseProbe = Promise.withResolvers<void>();
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+
+			await session.prompt("First prompt triggers fallback");
+			await session.waitForIdle();
+			expect(session.model?.id).toBe(fallbackModel.id);
+			const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
+			expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(true);
+
 			let probeSignal: AbortSignal | undefined;
+			const probeStarted = Promise.withResolvers<void>();
+			const releaseProbe = Promise.withResolvers<ModelUsageHealth>();
 			vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) => {
-				if (phase === "usage") {
-					probeSignal = options.signal;
-					probeStarted.resolve();
-					await releaseProbe.promise;
-				}
-				return { state: "healthy", accounts: [] };
+				probeSignal = options.signal;
+				probeStarted.resolve();
+				return await releaseProbe.promise;
 			});
-			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
-			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
-				if (phase === "credential" && model.id === fallbackModel.id) {
-					probeSignal = options?.signal;
-					probeStarted.resolve();
-					await releaseProbe.promise;
-				}
-				return getApiKey(model, sessionId, options);
-			});
-			const prompt = session.prompt("Cancel while selecting the retry model");
+
+			const promptPromise = session.prompt("Second prompt starts an abortable restore", { throwOnDrop: true });
 			await probeStarted.promise;
 			const aborted = session.abort();
-			releaseProbe.resolve();
+			releaseProbe.resolve({ state: "healthy", accounts: [] });
 			await aborted;
-			await prompt;
+			await expect(promptPromise).rejects.toThrow(PromptDroppedError);
 
-			expect(session.model?.id).toBe(primaryModel.id);
-			expect(requestedModels).toEqual([primarySelector]);
-			expect(
-				sessionManager
-					.getBranch()
-					.filter(entry => entry.type === "model_change" && entry.model === fallbackSelector),
-			).toEqual([]);
 			expect(probeSignal?.aborted).toBe(true);
-		},
-	);
+			expect(requestedModels).toEqual([
+				`${primaryModel.provider}/${primaryModel.id}`,
+				`${fallbackModel.provider}/${fallbackModel.id}`,
+			]);
+			expect(session.model?.provider).toBe(fallbackModel.provider);
+			expect(session.model?.id).toBe(fallbackModel.id);
+			expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(true);
+		});
 
-	it.each([
-		{ phase: "usage", choice: "primary" },
-		{ phase: "usage", choice: "candidate" },
-		{ phase: "credential", choice: "primary" },
-		{ phase: "credential", choice: "candidate" },
-	])("preserves explicit $choice selection during retry-candidate $phase recovery", async ({ phase, choice }) => {
-		const primaryModel = bundled("anthropic/claude-sonnet-4-5");
-		const fallbackModel = bundled("openai/gpt-4o-mini");
-		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled recovery models");
-		const primarySelector = primaryModel.provider + "/" + primaryModel.id;
-		const fallbackSelector = fallbackModel.provider + "/" + fallbackModel.id;
-		const requestedModels: string[] = [];
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 1,
-			"retry.usageAwareFallback": false,
-			"retry.fallbackChains": { default: [fallbackSelector] },
-		});
-		settings.setModelRole("default", primarySelector);
-		const sessionManager = SessionManager.inMemory();
-		session = new AgentSession({
-			agent: createFallbackAgent(primaryModel, requestedModels, { retryAfterMs: 2 }),
-			sessionManager,
-			settings,
-			modelRegistry,
-		});
-		modelRegistry.suppressSelector(fallbackSelector, Date.now() + 60_000, Date.now() - 1);
-		const probeStarted = Promise.withResolvers<void>();
-		const releaseProbe = Promise.withResolvers<void>();
-		let held = false;
-		vi.spyOn(authStorage.health, "model").mockImplementation(async provider => {
-			if (phase === "usage" && provider === fallbackModel.provider && !held) {
-				held = true;
-				probeStarted.resolve();
-				await releaseProbe.promise;
-			}
-			return { state: "healthy", accounts: [] };
-		});
-		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
-			if (phase === "credential" && model.id === fallbackModel.id && !held) {
-				held = true;
-				probeStarted.resolve();
-				await releaseProbe.promise;
-			}
-			return getApiKey(model, sessionId, options);
-		});
-		const prompt = session.prompt("Keep the explicit selection");
-		await probeStarted.promise;
-		const selectedModel = choice === "primary" ? primaryModel : fallbackModel;
-		try {
-			await session.setModel(selectedModel);
-		} finally {
-			releaseProbe.resolve();
-		}
-		await prompt;
-		await session.waitForIdle();
-		expect(session.model?.id).toBe(selectedModel.id);
-		expect(requestedModels).toEqual([primarySelector, selectedModel.provider + "/" + selectedModel.id]);
-		expect(
-			sessionManager
-				.getBranch()
-				.filter(entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE),
-		).toEqual([]);
-	});
+		it.each(["usage", "credential"] as const)(
+			"cancels retry-candidate %s probes without switching or persisting a fallback",
+			async phase => {
+				const primaryModel = bundled("anthropic/claude-sonnet-4-5");
+				const fallbackModel = bundled("openai/gpt-4o-mini");
+				if (!primaryModel || !fallbackModel) throw new Error("Expected bundled cancellation models");
+				const primarySelector = primaryModel.provider + "/" + primaryModel.id;
+				const fallbackSelector = fallbackModel.provider + "/" + fallbackModel.id;
+				const requestedModels: string[] = [];
+				const settings = Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 5,
+					"retry.usageAwareFallback": false,
+					"retry.fallbackChains": { default: [fallbackSelector] },
+				});
+				settings.setModelRole("default", primarySelector);
+				const sessionManager = SessionManager.inMemory();
+				session = new AgentSession({
+					agent: createFallbackAgent(primaryModel, requestedModels),
+					sessionManager,
+					settings,
+					modelRegistry,
+				});
+				modelRegistry.suppressSelector(fallbackSelector, Date.now() + 60_000, Date.now() - 1);
+				const probeStarted = Promise.withResolvers<void>();
+				const releaseProbe = Promise.withResolvers<void>();
+				let probeSignal: AbortSignal | undefined;
+				vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) => {
+					if (phase === "usage") {
+						probeSignal = options.signal;
+						probeStarted.resolve();
+						await releaseProbe.promise;
+					}
+					return { state: "healthy", accounts: [] };
+				});
+				const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+					if (phase === "credential" && model.id === fallbackModel.id) {
+						probeSignal = options?.signal;
+						probeStarted.resolve();
+						await releaseProbe.promise;
+					}
+					return getApiKey(model, sessionId, options);
+				});
+				const prompt = session.prompt("Cancel while selecting the retry model");
+				await probeStarted.promise;
+				const aborted = session.abort();
+				releaseProbe.resolve();
+				await aborted;
+				await prompt;
 
-	it.each([false, true])(
-		"preserves model ownership when abort interrupts the restore swap (explicit primary: %s)",
-		async explicitPrimary => {
+				expect(session.model?.id).toBe(primaryModel.id);
+				expect(requestedModels).toEqual([primarySelector]);
+				expect(
+					sessionManager
+						.getBranch()
+						.filter(entry => entry.type === "model_change" && entry.model === fallbackSelector),
+				).toEqual([]);
+				expect(probeSignal?.aborted).toBe(true);
+			},
+		);
+
+		it.each([
+			{ phase: "usage", choice: "primary" },
+			{ phase: "usage", choice: "candidate" },
+			{ phase: "credential", choice: "primary" },
+			{ phase: "credential", choice: "candidate" },
+		])("preserves explicit $choice selection during retry-candidate $phase recovery", async ({ phase, choice }) => {
 			const primaryModel = bundled("anthropic/claude-sonnet-4-5");
 			const fallbackModel = bundled("openai/gpt-4o-mini");
 			if (!primaryModel || !fallbackModel) throw new Error("Expected bundled recovery models");
@@ -2949,45 +2886,108 @@ describe("retry fallback cancellation ownership", () => {
 			settings.setModelRole("default", primarySelector);
 			const sessionManager = SessionManager.inMemory();
 			session = new AgentSession({
-				agent: createFallbackAgent(primaryModel, requestedModels, {
-					firstError: "usage limit exceeded retry-after-ms=60000",
-				}),
+				agent: createFallbackAgent(primaryModel, requestedModels, { retryAfterMs: 2 }),
 				sessionManager,
 				settings,
 				modelRegistry,
 			});
-			await session.prompt("Reach the fallback");
-			await session.waitForIdle();
-			expect(session.model?.id).toBe(fallbackModel.id);
-			vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
-			let aborted: Promise<void> | undefined;
-			let selected: Promise<{ switched: boolean }> | undefined;
-			const activeSession = session;
-			activeSession.subscribe(event => {
-				if (event.type !== "model_changed" || activeSession.model?.id !== primaryModel.id || aborted) return;
-				aborted = activeSession.abort();
-				if (explicitPrimary) selected = activeSession.setModel(primaryModel);
+			modelRegistry.suppressSelector(fallbackSelector, Date.now() + 60_000, Date.now() - 1);
+			const probeStarted = Promise.withResolvers<void>();
+			const releaseProbe = Promise.withResolvers<void>();
+			let held = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async provider => {
+				if (phase === "usage" && provider === fallbackModel.provider && !held) {
+					held = true;
+					probeStarted.resolve();
+					await releaseProbe.promise;
+				}
+				return { state: "healthy", accounts: [] };
 			});
-			await expect(session.prompt("Abort during model restore", { throwOnDrop: true })).rejects.toThrow(
-				PromptDroppedError,
-			);
-			await aborted;
-			await selected;
-			expect(session.model?.id).toBe(explicitPrimary ? primaryModel.id : fallbackModel.id);
-			expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+				if (phase === "credential" && model.id === fallbackModel.id && !held) {
+					held = true;
+					probeStarted.resolve();
+					await releaseProbe.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			});
+			const prompt = session.prompt("Keep the explicit selection");
+			await probeStarted.promise;
+			const selectedModel = choice === "primary" ? primaryModel : fallbackModel;
+			try {
+				await session.setModel(selectedModel);
+			} finally {
+				releaseProbe.resolve();
+			}
+			await prompt;
+			await session.waitForIdle();
+			expect(session.model?.id).toBe(selectedModel.id);
+			expect(requestedModels).toEqual([primarySelector, selectedModel.provider + "/" + selectedModel.id]);
 			expect(
 				sessionManager
 					.getBranch()
-					.filter(
-						entry =>
-							entry.type === "model_change" &&
-							entry.model === primarySelector &&
-							entry.role === EPHEMERAL_MODEL_CHANGE_ROLE,
-					),
+					.filter(entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE),
 			).toEqual([]);
-		},
-	);
-});
+		});
+
+		it.each([false, true])(
+			"preserves model ownership when abort interrupts the restore swap (explicit primary: %s)",
+			async explicitPrimary => {
+				const primaryModel = bundled("anthropic/claude-sonnet-4-5");
+				const fallbackModel = bundled("openai/gpt-4o-mini");
+				if (!primaryModel || !fallbackModel) throw new Error("Expected bundled recovery models");
+				const primarySelector = primaryModel.provider + "/" + primaryModel.id;
+				const fallbackSelector = fallbackModel.provider + "/" + fallbackModel.id;
+				const requestedModels: string[] = [];
+				const settings = Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 1,
+					"retry.usageAwareFallback": false,
+					"retry.fallbackChains": { default: [fallbackSelector] },
+				});
+				settings.setModelRole("default", primarySelector);
+				const sessionManager = SessionManager.inMemory();
+				session = new AgentSession({
+					agent: createFallbackAgent(primaryModel, requestedModels, {
+						firstError: "usage limit exceeded retry-after-ms=60000",
+					}),
+					sessionManager,
+					settings,
+					modelRegistry,
+				});
+				await session.prompt("Reach the fallback");
+				await session.waitForIdle();
+				expect(session.model?.id).toBe(fallbackModel.id);
+				vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+				let aborted: Promise<void> | undefined;
+				let selected: Promise<{ switched: boolean }> | undefined;
+				const activeSession = session;
+				activeSession.subscribe(event => {
+					if (event.type !== "model_changed" || activeSession.model?.id !== primaryModel.id || aborted) return;
+					aborted = activeSession.abort();
+					if (explicitPrimary) selected = activeSession.setModel(primaryModel);
+				});
+				await expect(session.prompt("Abort during model restore", { throwOnDrop: true })).rejects.toThrow(
+					PromptDroppedError,
+				);
+				await aborted;
+				await selected;
+				expect(session.model?.id).toBe(explicitPrimary ? primaryModel.id : fallbackModel.id);
+				expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+				expect(
+					sessionManager
+						.getBranch()
+						.filter(
+							entry =>
+								entry.type === "model_change" &&
+								entry.model === primarySelector &&
+								entry.role === EPHEMERAL_MODEL_CHANGE_ROLE,
+						),
+				).toEqual([]);
+			},
+		);
+	});
 	it("keeps credit with the fallback when a restored primary fails without serving", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
