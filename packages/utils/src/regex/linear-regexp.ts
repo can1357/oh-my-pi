@@ -296,17 +296,23 @@ function toLength(value: unknown): number {
 export class LinearRegExp extends RegExp {
 	#engine: CompiledPattern | null | undefined;
 	readonly #limits: EngineLimits;
+	/** The `LinearRegExp` this one copies with the same flags and limits; its engine, compiled once, is shared. */
+	readonly #origin: LinearRegExp | undefined;
 
 	/**
 	 * Like `RegExp`. `limits` overrides {@link EngineLimits} defaults; a copy of a
-	 * `LinearRegExp` with the same flags (as `matchAll` makes) shares its compiled engine.
+	 * `LinearRegExp` with the same flags (as `matchAll` makes) shares its compiled
+	 * engine, compiled when either first needs it.
 	 */
 	constructor(pattern: string | RegExp, flags?: string, limits?: Partial<EngineLimits>) {
 		super(pattern, flags);
 		const original = pattern instanceof LinearRegExp ? pattern : undefined;
 		if (limits) this.#limits = { ...DEFAULT_LIMITS, ...limits };
 		else this.#limits = original ? original.#limits : DEFAULT_LIMITS;
-		if (original && !limits && original.flags === this.flags) this.#engine = original.#compiled();
+		if (original && !limits && original.flags === this.flags) {
+			if (original.#engine !== undefined) this.#engine = original.#engine;
+			else this.#origin = original;
+		}
 	}
 
 	override exec(string: string): RegExpExecArray | null {
@@ -359,7 +365,9 @@ export class LinearRegExp extends RegExp {
 	}
 
 	#compiled(): CompiledPattern | null {
-		if (this.#engine === undefined) this.#engine = compile(this, this.#limits);
+		if (this.#engine === undefined) {
+			this.#engine = this.#origin ? this.#origin.#compiled() : compile(this, this.#limits);
+		}
 		return this.#engine;
 	}
 }
