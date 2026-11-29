@@ -241,7 +241,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 			loadPinnedIds: loadPinnedSessionIds,
 			loadHistoryMatcher: () => {
 				const history = HistoryStorage.open();
-				return query => history.matchingSessionExcerpts(query);
+				return (query, sessionIds) => history.matchingSessionExcerpts(query, 200, sessionIds);
 			},
 			deleteSession: async session => {
 				await storage.deleteSessionWithArtifacts(session.path);

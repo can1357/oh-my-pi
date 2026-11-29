@@ -136,7 +136,8 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 		ui.type("apple");
 		vi.advanceTimersByTime(300);
 		expect(shown().order).toEqual([docs.path, themes.path]);
-		const hit = shown().itemsAdd?.find(row => row.id === docs.path);
+		expect(shown().layout).toBe("cards");
+		const hit = shown().items?.find(row => row.id === docs.path);
 		expect(hit?.detail).toEqual([
 			{ t: "Review the " },
 			{ t: "Apple", s: "accent strong" },
@@ -163,7 +164,8 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 		expect(shown().order).toEqual([docs.path, themes.path]);
 		expect(shown().selected).toBe(themes.path);
 		ui.type("\x15");
-		expect(shown().itemsAdd?.find(row => row.id === docs.path)?.detail).toBeUndefined();
+		expect(shown().layout).toBe("cards");
+		expect(shown().items?.find(row => row.id === docs.path)?.detail).toBeUndefined();
 	} finally {
 		vi.useRealTimers();
 	}

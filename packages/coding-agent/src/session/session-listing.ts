@@ -1507,9 +1507,28 @@ function sessionIdFromSessionPath(file: string): string | undefined {
  * (removed between the scan and this call) is kept as it is: it was listed a
  * moment ago.
  */
+async function resolveStableRealPath(file: string, realDirs: Map<string, Promise<string>>): Promise<string> {
+	try {
+		const linkStat = await fs.promises.lstat(file);
+		if (linkStat.isSymbolicLink()) return await fs.promises.realpath(file);
+		// Resolve the parent directory, not the file itself: on macOS F_GETPATH on a
+		// hardlink can return a sibling hardlink's path when both are probed concurrently.
+		const dir = path.dirname(file);
+		let realDir = realDirs.get(dir);
+		if (!realDir) {
+			realDir = fs.promises.realpath(dir).catch(() => path.resolve(dir));
+			realDirs.set(dir, realDir);
+		}
+		return path.join(await realDir, path.basename(file));
+	} catch {
+		return path.resolve(file);
+	}
+}
+
 async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
+	const realDirs = new Map<string, Promise<string>>();
 	// Resolved concurrently: one realpath after another dominates a listing of every project.
-	const keys = await Promise.all(files.map(file => fs.promises.realpath(file).catch(() => path.resolve(file))));
+	const keys = await Promise.all(files.map(file => resolveStableRealPath(file, realDirs)));
 	const seen = new Set<string>();
 	return files.filter((_, index) => {
 		if (seen.has(keys[index])) return false;
