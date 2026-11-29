@@ -963,8 +963,9 @@ async function runInteractiveMode(
 	try {
 		while (true) {
 			if (autoRestart?.updatePending) {
+				autoRestart = undefined;
 				await mode.restart();
-				return;
+				if (mode.isShuttingDown) return;
 			}
 			const input = await mode.getUserInput();
 			if (autoRestart?.updatePending && input.cancelled) continue;
