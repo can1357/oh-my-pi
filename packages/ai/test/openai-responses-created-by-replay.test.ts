@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type as schemaType } from "@oh-my-pi/omptype";
-import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
 	AssistantMessage,
 	Context,
-	FetchImpl,
 	Message,
 	Model,
 	ProviderSessionState,
@@ -16,10 +14,10 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { endpoint, type ResponsesWireEvent, send, sse, textEvents } from "./fixtures/openai-responses-server";
+import { assistantMessage, captureRequest, responsesModel, toolResult, type WireItem } from "./helpers/tai4";
 
 // The Responses API sets `created_by` on output items (and on each entry of a
 // `shell_call_output` item's `output`) and refuses a request whose input item
@@ -34,15 +32,6 @@ const CREATED_BY_VALUES = [
 	["null", null],
 ] as const;
 const SYSTEM_PROMPT = ["You are a helpful assistant."];
-const USAGE = { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } };
-const ZERO_USAGE = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
 const LOOKUP_TOOL: Tool = {
 	name: "lookup",
 	description: "Look something up",
@@ -51,7 +40,6 @@ const LOOKUP_TOOL: Tool = {
 const httpModel = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
 
 const cleanups: Array<() => unknown> = [];
-const originalWebSocket = global.WebSocket;
 
 beforeEach(() => {
 	vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
@@ -59,11 +47,10 @@ beforeEach(() => {
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup();
-	global.WebSocket = originalWebSocket;
 	vi.restoreAllMocks();
 });
 
-function withCreatedBy<T extends Record<string, unknown>>(item: T, createdBy: CreatedBy): T {
+function withCreatedBy<T extends WireItem>(item: T, createdBy: CreatedBy): T {
 	return createdBy === undefined ? item : { ...item, created_by: createdBy };
 }
 
@@ -82,13 +69,12 @@ function createdByPaths(items: readonly unknown[]): string[] {
 	return paths;
 }
 
-function inputOf(request: Record<string, unknown> | undefined): Array<Record<string, unknown>> {
-	const input = request?.input;
-	if (!Array.isArray(input)) throw new Error("expected a request with an input list");
-	return input as Array<Record<string, unknown>>;
+function inputOf(request: WireItem | undefined): WireItem[] {
+	if (!Array.isArray(request?.input)) throw new Error("expected a request with an input list");
+	return request.input as WireItem[];
 }
 
-function expectOne(input: Array<Record<string, unknown>>, type: string, key: string, value: string): void {
+function expectOne(input: WireItem[], type: string, key: string, value: string): void {
 	expect(input.filter(item => item.type === type && item[key] === value)).toHaveLength(1);
 }
 
@@ -101,66 +87,39 @@ function storedItems(message: AssistantMessage): unknown[] {
 function toolResultFor(message: AssistantMessage, text: string): ToolResultMessage {
 	const call = message.content.find((block): block is ToolCall => block.type === "toolCall");
 	if (!call) throw new Error(`expected a tool call in the turn (stop reason ${message.stopReason})`);
-	return {
-		role: "toolResult",
-		toolCallId: call.id,
-		toolName: call.name,
-		content: [{ type: "text", text }],
-		isError: false,
-		timestamp: message.timestamp + 1,
-	};
+	return toolResult(call.id, call.name, text, { timestamp: message.timestamp + 1 });
 }
 
 /** One response's output as the API returns it: a hosted shell call and its output, then a function call. */
-function turnItems(tag: string, createdBy: CreatedBy): Array<Record<string, unknown>> {
+function turnItems(tag: string, createdBy: CreatedBy): WireItem[] {
 	const entry = withCreatedBy(
 		{ stdout: "README.md\n", stderr: "", outcome: { type: "exit", exit_code: 0 } },
 		createdBy,
 	);
-	const shell = { commands: ["ls"], max_output_length: null, timeout_ms: null };
+	const call_id = `call_shell_${tag}`;
 	return [
-		withCreatedBy(
-			{ id: `sh_${tag}`, type: "shell_call", call_id: `call_shell_${tag}`, action: shell, environment: null },
-			createdBy,
-		),
-		withCreatedBy(
-			{
-				id: `sho_${tag}`,
-				type: "shell_call_output",
-				call_id: `call_shell_${tag}`,
-				max_output_length: null,
-				output: [entry],
-			},
-			createdBy,
-		),
-		withCreatedBy(
-			{
-				id: `fc_${tag}`,
-				type: "function_call",
-				call_id: `call_${tag}`,
-				name: "lookup",
-				arguments: '{"query":"readme"}',
-				status: "completed",
-			},
-			createdBy,
-		),
-	];
+		{ id: `sh_${tag}`, type: "shell_call", call_id, action: { commands: ["ls"] } },
+		{ id: `sho_${tag}`, type: "shell_call_output", call_id, output: [entry] },
+		{
+			id: `fc_${tag}`,
+			type: "function_call",
+			call_id: `call_${tag}`,
+			name: "lookup",
+			arguments: '{"query":"readme"}',
+		},
+	].map(item => withCreatedBy(item, createdBy));
 }
 
-function outputEvents(responseId: string, items: Array<Record<string, unknown>>): ResponsesWireEvent[] {
-	const events: ResponsesWireEvent[] = [{ type: "response.created", response: { id: responseId } }];
-	for (const [outputIndex, item] of items.entries()) {
-		const added = item.type === "function_call" ? { ...item, arguments: "", status: "in_progress" } : item;
-		events.push({ type: "response.output_item.added", output_index: outputIndex, item: added });
-		if (item.type === "function_call") {
-			const delta = { output_index: outputIndex, item_id: item.id, delta: item.arguments };
-			events.push({ type: "response.function_call_arguments.delta", ...delta });
-		}
-		events.push({ type: "response.output_item.done", output_index: outputIndex, item });
-	}
-	const response = { id: responseId, status: "completed", output: items, usage: USAGE };
-	events.push({ type: "response.completed", response });
-	return events;
+function outputEvents(responseId: string, items: WireItem[]): ResponsesWireEvent[] {
+	const usage = { input_tokens: 5, output_tokens: 3, total_tokens: 8 };
+	return [
+		{ type: "response.created", response: { id: responseId } },
+		...items.flatMap((item, output_index) => [
+			{ type: "response.output_item.added", output_index, item },
+			{ type: "response.output_item.done", output_index, item },
+		]),
+		{ type: "response.completed", response: { id: responseId, status: "completed", output: items, usage } },
+	];
 }
 
 /** Turns 1 and 2 answer with items that carry `created_by`; turn 3 answers with text. */
@@ -169,20 +128,8 @@ function respond(index: number, createdBy: CreatedBy): ResponsesWireEvent[] {
 	return outputEvents(`resp_${index}`, turnItems(`t${index}`, createdBy));
 }
 
-/** A compaction's replacement history, as stored: an earlier call, its output and the compaction item. */
-function replacementHistory(provider: string, createdBy: CreatedBy): UserMessage {
-	const items = [
-		{ type: "message", role: "user", content: [{ type: "input_text", text: "Earlier request" }] },
-		withCreatedBy(
-			{ id: "fc_earlier", type: "function_call", call_id: "call_earlier", name: "lookup", arguments: "{}" },
-			createdBy,
-		),
-		withCreatedBy(
-			{ id: "fco_earlier", type: "function_call_output", call_id: "call_earlier", output: "earlier" },
-			createdBy,
-		),
-		withCreatedBy({ id: "cmp_earlier", type: "compaction", encrypted_content: "enc_earlier" }, createdBy),
-	];
+/** A summary message carrying stored items as its replacement history. */
+function summaryWith(provider: string, items: WireItem[]): UserMessage {
 	return {
 		role: "user",
 		content: "Summary of the earlier conversation",
@@ -191,123 +138,80 @@ function replacementHistory(provider: string, createdBy: CreatedBy): UserMessage
 	};
 }
 
-// ============================================================================
-// Routes that chain: the HTTP previous_response_id chain and both WebSocket sessions
-// ============================================================================
+/** A compaction's replacement history, as stored: an earlier call, its output and the compaction item. */
+function replacementHistory(provider: string, createdBy: CreatedBy): UserMessage {
+	return summaryWith(provider, [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "Earlier request" }] },
+		...[
+			{ id: "fc_earlier", type: "function_call", call_id: "call_earlier", name: "lookup", arguments: "{}" },
+			{ id: "fco_earlier", type: "function_call_output", call_id: "call_earlier", output: "earlier" },
+			{ id: "cmp_earlier", type: "compaction", encrypted_content: "enc_earlier" },
+		].map(item => withCreatedBy(item, createdBy)),
+	]);
+}
+
+// Routes that chain: the HTTP previous_response_id chain and both WebSocket sessions.
 
 interface ChainRoute {
 	provider: string;
 	turn(context: Context, providerSessionState: Map<string, ProviderSessionState>): Promise<AssistantMessage>;
-	requests(): Array<Record<string, unknown>>;
+	requests(): WireItem[];
 }
 
-function httpRoute(createdBy: CreatedBy): ChainRoute {
-	const requests: Array<Record<string, unknown>> = [];
-	const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-		requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-		return sse(respond(requests.length, createdBy));
-	}) as FetchImpl;
-	const options = { apiKey: "not-a-secret", sessionId: "created-by", statefulResponses: true, fetch };
-	return {
-		provider: "openai",
-		turn: (context, providerSessionState) =>
-			streamOpenAIResponses(httpModel, context, { ...options, providerSessionState }).result(),
-		requests: () => requests,
-	};
-}
+const chainOptions = { apiKey: "not-a-secret", sessionId: "created-by" };
 
-function webSocketRoute(createdBy: CreatedBy): ChainRoute {
-	const wire = endpoint((socket, _body, index) => send(socket, respond(index, createdBy)));
+/** A route answering over the loopback fixture on `transport`; `turn` streams against its base URL. */
+function loopbackRoute(
+	createdBy: CreatedBy,
+	provider: string,
+	transport: "http" | "ws",
+	turn: (origin: string, context: Context, options: typeof chainOptions & StateOption) => Promise<AssistantMessage>,
+): ChainRoute {
+	const wire = endpoint((socket, _body, index) => send(socket, respond(index, createdBy)), {
+		httpResponse: (_body, index) => sse(respond(index, createdBy)),
+	});
 	const sessions: Array<Map<string, ProviderSessionState>> = [];
 	cleanups.push(async () => {
 		for (const session of sessions) for (const state of session.values()) state.close();
 		await wire.server.stop(true);
 	});
-	const model: Model<"openai-responses"> = { ...httpModel, baseUrl: `http://127.0.0.1:${wire.server.port}/v1` };
-	const options = { apiKey: "not-a-secret", sessionId: "created-by", preferWebsockets: true };
 	return {
-		provider: "openai",
+		provider,
 		turn: (context, providerSessionState) => {
 			sessions.push(providerSessionState);
-			return streamOpenAIResponses(model, context, { ...options, providerSessionState }).result();
+			return turn(`http://127.0.0.1:${wire.server.port}`, context, { ...chainOptions, providerSessionState });
 		},
-		requests: () => wire.requests.map(request => request.body),
+		requests: () => (transport === "http" ? wire.httpRequests : wire.requests.map(request => request.body)),
 	};
 }
 
-/** The parts of a WebSocket the Codex transport uses; it answers each request frame at once. */
-class CodexStubSocket {
-	static readonly CONNECTING = 0;
-	static readonly OPEN = 1;
-	static readonly CLOSING = 2;
-	static readonly CLOSED = 3;
+type StateOption = { providerSessionState: Map<string, ProviderSessionState> };
 
-	readyState = CodexStubSocket.CONNECTING;
-	binaryType: "blob" | "arraybuffer" | "nodebuffer" = "blob";
-	onopen: ((event: Event) => void) | null = null;
-	onmessage: ((event: MessageEvent) => void) | null = null;
-	onerror: ((event: Event) => void) | null = null;
-	onclose: ((event: Event) => void) | null = null;
-
-	constructor(
-		readonly url: string,
-		readonly answer: (body: Record<string, unknown>) => ResponsesWireEvent[],
-	) {
-		// Open after the transport has attached its handlers, as a real socket does.
-		queueMicrotask(() => {
-			this.readyState = CodexStubSocket.OPEN;
-			this.onopen?.(new Event("open"));
-		});
-	}
-
-	send(data: string): void {
-		for (const event of this.answer(JSON.parse(data)))
-			this.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
-	}
-
-	close(): void {
-		this.readyState = CodexStubSocket.CLOSED;
-	}
-}
-
-function codexWebSocketRoute(createdBy: CreatedBy): ChainRoute {
-	const requests: Array<Record<string, unknown>> = [];
-	global.WebSocket = class extends CodexStubSocket {
-		constructor(url: string) {
-			super(url, body => {
-				requests.push(body);
-				return respond(requests.length, createdBy);
-			});
-		}
-	} as unknown as typeof WebSocket;
-	const model = buildModel({
-		id: "gpt-5.3-codex-spark",
-		name: "GPT-5.3 Codex Spark",
-		api: "openai-codex-responses",
-		provider: "openai-codex",
-		baseUrl: "https://chatgpt.com/backend-api",
-		reasoning: true,
-		preferWebsockets: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 128000,
+const httpRoute = (createdBy: CreatedBy) =>
+	loopbackRoute(createdBy, "openai", "http", (origin, context, options) => {
+		const model = { ...httpModel, baseUrl: `${origin}/v1` };
+		return streamOpenAIResponses(model, context, { ...options, statefulResponses: true }).result();
 	});
-	const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } };
-	const options = {
-		apiKey: `aaa.${Buffer.from(JSON.stringify(claims), "utf8").toBase64()}.bbb`,
-		sessionId: "created-by",
-		fetch: vi.fn(async () => {
-			throw new Error("the SSE fallback must not be called");
-		}) as FetchImpl,
-	};
-	return {
-		provider: "openai-codex",
-		turn: (context, providerSessionState) =>
-			streamOpenAICodexResponses(model, context, { ...options, providerSessionState }).result(),
-		requests: () => requests,
-	};
-}
+
+const webSocketRoute = (createdBy: CreatedBy) =>
+	loopbackRoute(createdBy, "openai", "ws", (origin, context, options) => {
+		const model = { ...httpModel, baseUrl: `${origin}/v1` };
+		return streamOpenAIResponses(model, context, { ...options, preferWebsockets: true }).result();
+	});
+
+const codexClaims = { "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } };
+const codexWebSocketRoute = (createdBy: CreatedBy) =>
+	loopbackRoute(createdBy, "openai-codex", "ws", (origin, context, options) => {
+		const model = responsesModel<"openai-codex-responses">({
+			id: "gpt-5.3-codex-spark",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: `${origin}/backend-api/codex`,
+			preferWebsockets: true,
+		});
+		const apiKey = `aaa.${Buffer.from(JSON.stringify(codexClaims), "utf8").toBase64()}.bbb`;
+		return streamOpenAICodexResponses(model, context, { ...options, apiKey }).result();
+	});
 
 /**
  * Turn 1 stores a response whose items carry `created_by`. In a new session,
@@ -358,54 +262,29 @@ describe.each([
 	);
 });
 
-// ============================================================================
-// Azure: no native history of its own, only replayed payloads
-// ============================================================================
+// Azure: no native history of its own, only replayed payloads.
 
-const azureModel: Model<"azure-openai-responses"> = buildModel({
+const azureModel = responsesModel<"azure-openai-responses">({
 	id: "gpt-5-mini",
-	name: "GPT-5 Mini",
 	api: "azure-openai-responses",
 	provider: "azure",
 	baseUrl: "https://example.openai.azure.com/openai/v1",
 	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 400000,
-	maxTokens: 128000,
 });
 
-async function azureInput(createdBy: CreatedBy): Promise<Array<Record<string, unknown>>> {
-	const assistant: AssistantMessage = {
-		role: "assistant",
-		content: [{ type: "toolCall", id: "call_t1|fc_t1", name: "lookup", arguments: { query: "readme" } }],
-		api: "azure-openai-responses",
-		provider: "azure",
-		model: "gpt-5-mini",
-		usage: ZERO_USAGE,
-		stopReason: "toolUse",
-		providerPayload: createOpenAIResponsesHistoryPayload("azure", turnItems("t1", createdBy)),
-		timestamp: 2,
-	};
+async function azureInput(createdBy: CreatedBy): Promise<WireItem[]> {
+	const assistant = assistantMessage(
+		azureModel,
+		[{ type: "toolCall", id: "call_t1|fc_t1", name: "lookup", arguments: { query: "readme" } }],
+		{ providerPayload: createOpenAIResponsesHistoryPayload("azure", turnItems("t1", createdBy)), timestamp: 2 },
+	);
 	const messages: Message[] = [
 		replacementHistory("azure", createdBy),
 		{ role: "user", content: "Find the readme", timestamp: 1 },
 		assistant,
 		toolResultFor(assistant, "one"),
 	];
-	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamAzureOpenAIResponses(
-		azureModel,
-		{ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] },
-		{
-			apiKey: "not-a-secret",
-			azureBaseUrl: azureModel.baseUrl,
-			azureApiVersion: "v1",
-			signal: AbortSignal.abort(),
-			onPayload: payload => resolve(payload as Record<string, unknown>),
-		},
-	);
-	return inputOf(await promise);
+	return inputOf(await captureRequest(azureModel, { systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] }));
 }
 
 it.each(CREATED_BY_VALUES)(
@@ -419,89 +298,41 @@ it.each(CREATED_BY_VALUES)(
 	},
 );
 
-// ============================================================================
-// Item types no adapter rebuilds, and a tool parameter named created_by
-// ============================================================================
+// Item types no adapter rebuilds, and a tool parameter named created_by.
 
 const SEARCHED_TOOLS = [
 	{
 		type: "function",
 		name: "find_owner",
 		description: "Find who created a record",
-		parameters: {
-			type: "object",
-			properties: { created_by: { type: "string", description: "The creator's id" } },
-			required: ["created_by"],
-		},
+		parameters: { type: "object", properties: { created_by: { type: "string" } }, required: ["created_by"] },
 		strict: false,
 	},
 ];
 
 /** Stored items of types that no replay adapter rebuilds for a model with freeform tools and computer use. */
-function otherTypeItems(createdBy: CreatedBy): Array<Record<string, unknown>> {
+function otherTypeItems(createdBy: CreatedBy): WireItem[] {
 	const screenshot = { type: "computer_screenshot", image_url: "data:image/png;base64,ZmFrZQ==" };
+	const tools = structuredClone(SEARCHED_TOOLS);
 	return [
-		{
-			id: "ctc_1",
-			type: "custom_tool_call",
-			call_id: "call_custom",
-			name: "apply_patch",
-			input: "*** Begin Patch\n",
-		},
-		{ id: "ctco_1", type: "custom_tool_call_output", call_id: "call_custom", output: "patched" },
-		{
-			id: "cu_1",
-			type: "computer_call",
-			call_id: "call_computer",
-			action: { type: "screenshot" },
-			pending_safety_checks: [],
-		},
-		{
-			id: "cuo_1",
-			type: "computer_call_output",
-			call_id: "call_computer",
-			output: screenshot,
-			acknowledged_safety_checks: [],
-		},
-		{
-			id: "tsc_1",
-			type: "tool_search_call",
-			call_id: "call_search",
-			arguments: { query: "owner" },
-			execution: "client",
-		},
-		{
-			id: "tso_1",
-			type: "tool_search_output",
-			call_id: "call_search",
-			execution: "client",
-			tools: structuredClone(SEARCHED_TOOLS),
-		},
-		{ id: "future_1", type: "future_output_item", detail: "kept as stored" },
+		{ type: "custom_tool_call", call_id: "call_custom", name: "apply_patch", input: "*** Begin Patch\n" },
+		{ type: "custom_tool_call_output", call_id: "call_custom", output: "patched" },
+		{ type: "computer_call", call_id: "call_computer", action: { type: "screenshot" }, pending_safety_checks: [] },
+		{ type: "computer_call_output", call_id: "call_computer", output: screenshot },
+		{ type: "tool_search_call", call_id: "call_search", arguments: { query: "owner" }, execution: "client" },
+		{ type: "tool_search_output", call_id: "call_search", execution: "client", tools },
+		{ type: "future_output_item", detail: "kept as stored" },
 	].map(item => withCreatedBy({ ...item, status: "completed" }, createdBy));
 }
 
-async function otherTypesInput(createdBy: CreatedBy): Promise<Array<Record<string, unknown>>> {
+async function otherTypesInput(createdBy: CreatedBy): Promise<WireItem[]> {
 	const model: Model<"openai-responses"> = { ...httpModel, applyPatchToolType: "freeform", supportsComputerUse: true };
-	const requests: Array<Record<string, unknown>> = [];
-	const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-		requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-		return sse(textEvents("Done", "resp_1"));
-	}) as FetchImpl;
-	const summary: UserMessage = {
-		role: "user",
-		content: "Summary of the earlier conversation",
-		providerPayload: createOpenAIResponsesHistoryPayload("openai", otherTypeItems(createdBy), false),
-		timestamp: 0,
-	};
-	const messages: Message[] = [summary, { role: "user", content: "Continue", timestamp: 1 }];
-	await streamOpenAIResponses(
-		model,
-		{ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] },
-		{ apiKey: "not-a-secret", sessionId: "created-by", fetch },
-	).result();
-	expect(requests).toHaveLength(1);
-	return inputOf(requests[0]);
+	const messages: Message[] = [
+		summaryWith("openai", otherTypeItems(createdBy)),
+		{ role: "user", content: "Continue", timestamp: 1 },
+	];
+	const context = { systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] };
+	return inputOf(await captureRequest(model, context, { sessionId: "created-by" }));
 }
 
 it.each(CREATED_BY_VALUES)(

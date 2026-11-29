@@ -8,24 +8,10 @@ import { formatHashlineHeader } from "@oh-my-pi/pi-coding-agent/tools/hashline-f
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { resultText, toolSession } from "./helpers/Ucodingagen27";
 
 const MODEL = "openai/gpt-5.6";
 const SOURCE = "export function value(): number {\n\treturn 1;\n}\n";
-
-function makeSession(cwd: string, settings: Settings): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getActiveModelString: () => MODEL,
-		enableLsp: false,
-		settings,
-		getArtifactsDir: () => null,
-		getSessionId: () => null,
-		getPlanModeState: () => undefined,
-	} as unknown as ToolSession;
-}
 
 let tempDir: string;
 let agentDir: string;
@@ -45,7 +31,7 @@ beforeEach(async () => {
 		inMemory: true,
 		overrides: { "edit.enforceSeenLines": false, "edit.blackbox.enabled": true },
 	});
-	session = makeSession(tempDir, settings);
+	session = toolSession(tempDir, { settings, getActiveModelString: () => MODEL });
 });
 
 afterEach(async () => {
@@ -67,7 +53,7 @@ describe("edit parse-regression blackbox", () => {
 			inMemory: true,
 			overrides: { "edit.enforceSeenLines": false },
 		});
-		const disabledSession = makeSession(tempDir, disabledSettings);
+		const disabledSession = toolSession(tempDir, { settings: disabledSettings, getActiveModelString: () => MODEL });
 		const filePath = await writeFixture("disabled.ts");
 
 		const result = await new EditTool(disabledSession, "replace").execute("disabled", {
@@ -79,22 +65,9 @@ describe("edit parse-regression blackbox", () => {
 		expect(await Bun.file(filePath).text()).toContain("return (;");
 		expect(await Bun.file(logPath).exists()).toBe(false);
 		// The parse-regression warning is independent of blackbox recording.
-		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+		const text = resultText(result);
 		expect(text).toMatch(/no longer parses after this edit/);
 	});
-	test("does not warn when the edit keeps the file parsing", async () => {
-		await writeFixture("clean.ts");
-
-		const result = await new EditTool(session, "replace").execute("clean", {
-			path: "clean.ts",
-			old_string: "return 1;",
-			new_string: "return 2;",
-		});
-
-		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
-		expect(text).not.toMatch(/no longer parses/);
-	});
-
 	test("does not warn when tree-sitter misreads valid Markdown", async () => {
 		const table = "| case | before | after |\n|---|---|---|\n| a | 1 | 2 |\n";
 		await Bun.write(path.join(tempDir, "notes.md"), table);
@@ -106,93 +79,35 @@ describe("edit parse-regression blackbox", () => {
 		});
 
 		expect(await Bun.file(path.join(tempDir, "notes.md")).text()).toBe(`${table}| b |||\n`);
-		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+		const text = resultText(result);
 		expect(text).not.toMatch(/no longer parses/);
 		expect(await Bun.file(logPath).exists()).toBe(false);
 	});
 
 	test("appends valid-to-invalid transitions from every edit variant", async () => {
 		await fs.appendFile(logPath, '{"seed":true}\n');
-		const expected: Array<{
-			prev: string;
-			new: string;
-			model: string;
-			variant: EditMode;
-			arg: unknown;
-		}> = [];
-
-		const replacePath = await writeFixture("replace.ts");
-		const replaceArg = { path: "replace.ts", old_string: "return 1;", new_string: "return (;" };
-		await new EditTool(session, "replace").execute("replace", replaceArg);
-		expected.push({
-			prev: SOURCE,
-			new: await Bun.file(replacePath).text(),
-			model: MODEL,
-			variant: "replace",
-			arg: replaceArg,
-		});
-
-		const patchPath = await writeFixture("patch.ts");
-		const patchArg = {
-			path: "patch.ts",
-			edits: [{ op: "update", diff: "@@\n-\treturn 1;\n+\treturn (;" }],
-		} satisfies PatchParams;
-		await new EditTool(session, "patch").execute("patch", patchArg);
-		expected.push({
-			prev: SOURCE,
-			new: await Bun.file(patchPath).text(),
-			model: MODEL,
-			variant: "patch",
-			arg: patchArg,
-		});
-
-		const applyPatchPath = await writeFixture("apply-patch.ts");
-		const applyPatchArg = {
-			input: [
-				"*** Begin Patch",
-				"*** Update File: apply-patch.ts",
-				"@@",
-				"-\treturn 1;",
-				"+\treturn (;",
-				"*** End Patch",
-				"",
-			].join("\n"),
+		const before = "return 1;";
+		const after = "return (;";
+		const tag = getEditStore(session).recordSnapshot(await writeFixture("hashline.ts"), SOURCE, undefined);
+		const variants = {
+			replace: { path: "replace.ts", old_string: before, new_string: after },
+			patch: {
+				path: "patch.ts",
+				edits: [{ op: "update", diff: `@@\n-\t${before}\n+\t${after}` }],
+			} satisfies PatchParams,
+			apply_patch: {
+				input: `*** Begin Patch\n*** Update File: apply_patch.ts\n@@\n-\t${before}\n+\t${after}\n*** End Patch\n`,
+			},
+			hashline: { input: `${formatHashlineHeader("hashline.ts", tag)}\nPUT 2-2:\n+\t${after}` },
+			sloppy: { input: `*** Edit File: sloppy.ts\n*** Find\n\t${before}\n*** Replace\n\t${after}` },
 		};
-		await new EditTool(session, "apply_patch").execute("apply-patch", applyPatchArg);
-		expected.push({
-			prev: SOURCE,
-			new: await Bun.file(applyPatchPath).text(),
-			model: MODEL,
-			variant: "apply_patch",
-			arg: applyPatchArg,
-		});
-
-		const hashlinePath = await writeFixture("hashline.ts");
-		const tag = getEditStore(session).recordSnapshot(hashlinePath, SOURCE, undefined);
-		const hashlineArg = {
-			input: `${formatHashlineHeader("hashline.ts", tag)}\nPUT 2-2:\n+\treturn (;`,
-		};
-		await new EditTool(session, "hashline").execute("hashline", hashlineArg);
-		expected.push({
-			prev: SOURCE,
-			new: await Bun.file(hashlinePath).text(),
-			model: MODEL,
-			variant: "hashline",
-			arg: hashlineArg,
-		});
-
-		const sloppyPath = await writeFixture("sloppy.ts");
-		const sloppyArg = {
-			input: "*** Edit File: sloppy.ts\n*** Find\n\treturn 1;\n*** Replace\n\treturn (;",
-		};
-		await new EditTool(session, "sloppy").execute("sloppy", sloppyArg);
-		expected.push({
-			prev: SOURCE,
-			new: await Bun.file(sloppyPath).text(),
-			model: MODEL,
-			variant: "sloppy",
-			arg: sloppyArg,
-		});
+		const expected = [];
+		for (const [variant, arg] of Object.entries(variants)) {
+			const filePath =
+				variant === "hashline" ? path.join(tempDir, "hashline.ts") : await writeFixture(`${variant}.ts`);
+			await new EditTool(session, variant as EditMode).execute(variant, arg);
+			expected.push({ prev: SOURCE, new: await Bun.file(filePath).text(), model: MODEL, variant, arg });
+		}
 
 		const lines = (await Bun.file(logPath).text()).trimEnd().split("\n");
 		expect(JSON.parse(lines[0])).toEqual({ seed: true });
@@ -201,11 +116,13 @@ describe("edit parse-regression blackbox", () => {
 
 	test("does not record valid or already-invalid transitions", async () => {
 		await writeFixture("valid.ts");
-		await new EditTool(session, "replace").execute("valid", {
+		const result = await new EditTool(session, "replace").execute("valid", {
 			path: "valid.ts",
 			old_string: "return 1;",
 			new_string: "return 2;",
 		});
+
+		expect(resultText(result)).not.toMatch(/no longer parses/);
 
 		await Bun.write(path.join(tempDir, "invalid.ts"), "export const value = (;\n");
 		await new EditTool(session, "replace").execute("already-invalid", {

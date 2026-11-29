@@ -35,15 +35,11 @@ describe("sealed credential rows", () => {
 		new SqliteAuthCredentialStore(new Database(dbPath), options);
 
 	function rawRows(): Array<{ data: string; salt: string | null }> {
-		const db = new Database(dbPath, { readonly: true });
-		try {
-			return db.query("SELECT data, salt FROM auth_credentials ORDER BY id").all() as Array<{
-				data: string;
-				salt: string | null;
-			}>;
-		} finally {
-			db.close();
-		}
+		using db = new Database(dbPath, { readonly: true });
+		return db.query("SELECT data, salt FROM auth_credentials ORDER BY id").all() as Array<{
+			data: string;
+			salt: string | null;
+		}>;
 	}
 
 	beforeEach(() => {
