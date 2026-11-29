@@ -962,7 +962,7 @@ export class SpeculativeOperationCoordinator {
 						return;
 					}
 				}
-				candidate.inputDigest = digestToolInput(executionContext.args);
+				candidate.inputDigest = digestToolInput(executionContext.args, this.environment?.loopConfig.inputDigestKey);
 				const outcome = await candidate.policy.execute(executionContext, signal);
 				if (candidate.state === "discarded") return;
 				candidate.finishedAt = Date.now();

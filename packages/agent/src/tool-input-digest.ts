@@ -42,12 +42,15 @@
  * it. Mutation afterwards, by the tool or anyone else, and global state the tool
  * reads (intrinsic prototypes included) are outside it.
  *
- * The digest is HMAC-SHA-256, truncated to 128 bits, under a random key that
- * lives only in this process. The input holds deobfuscated secrets, so an
- * unkeyed digest, or one keyed by anything the session file stores, would let
- * whoever holds that file brute-force low-entropy secrets offline. Digests from
- * different processes therefore never match: results recorded before a resume
- * are never deduped against results recorded after it.
+ * The digest is HMAC-SHA-256, truncated to 128 bits, under the host's key
+ * (`AgentLoopConfig.inputDigestKey`) or, without one, a random key that lives
+ * only in this process. The input holds deobfuscated secrets, so the key must
+ * never be stored in or derivable from anything the session file holds: an
+ * unkeyed digest, or one under a key the file carries, would let whoever holds
+ * the file (or a `/share` snapshot that redacts the secrets everywhere else)
+ * brute-force low-entropy secrets offline. Digests only match under one key: with
+ * the per-process fallback, results recorded before a restart never dedupe
+ * against results recorded after it.
  */
 import * as types from "node:util/types";
 
@@ -56,7 +59,7 @@ const MAX_ENCODED_LENGTH = 16 * 1024 * 1024;
 /** Inputs past this many values get no digest; bounds subtrees shared many times over. */
 const MAX_NODES = 10_000;
 
-const KEY = crypto.getRandomValues(new Uint8Array(32));
+const PROCESS_KEY = crypto.getRandomValues(new Uint8Array(32));
 
 /** Thrown inside the walk when the input has no canonical form. */
 const NO_CANONICAL_FORM = Symbol("no canonical form");
@@ -175,11 +178,15 @@ function sortStrings(keys: string[]): void {
  * token stream decodes back to one value.
  */
 class CanonicalEncoder {
-	readonly #hasher = new Bun.CryptoHasher("sha256", KEY);
+	readonly #hasher: Bun.CryptoHasher;
 	readonly #ancestors = new Set<object>();
 	#pending = "";
 	#length = 0;
 	#nodes = 0;
+
+	constructor(key: Uint8Array) {
+		this.#hasher = new Bun.CryptoHasher("sha256", key);
+	}
 
 	digest(value: unknown): string {
 		this.#value(value);
@@ -354,13 +361,15 @@ class CanonicalEncoder {
 
 /**
  * Digest of `input` as a tool receives it (see the module documentation for the
- * encoding and its boundaries), or `undefined` when it has no canonical form.
- * Equal digests mean equal inputs; digests are comparable only within one
- * process. Never throws and never runs host code.
+ * encoding and its boundaries), or `undefined` when it has no canonical form or
+ * `key` throws. `key` supplies the HMAC key (see
+ * `AgentLoopConfig.inputDigestKey`); without it the per-process key is used.
+ * Equal digests mean equal inputs under one key. Never throws, and runs no host
+ * code besides `key`.
  */
-export function digestToolInput(input: unknown): string | undefined {
+export function digestToolInput(input: unknown, key?: () => Uint8Array): string | undefined {
 	try {
-		return new CanonicalEncoder().digest(input);
+		return new CanonicalEncoder(key ? key() : PROCESS_KEY).digest(input);
 	} catch {
 		return undefined;
 	}

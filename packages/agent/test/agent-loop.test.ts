@@ -606,6 +606,43 @@ describe("agentLoop with AgentMessage", () => {
 		expect(calls[0]?.arguments).toEqual({ label: "x", i: "Look" });
 	});
 
+	it("keys each digest with the host's inputDigestKey", async () => {
+		const installKey = new Uint8Array(32).fill(5);
+		const tool: AgentTool = {
+			name: "plain",
+			label: "Plain",
+			description: "Tool without `i`",
+			parameters: type({ label: "string" }),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "plain", arguments: { label: "x" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			inputDigestKey: () => installKey,
+		};
+		const stream = agentLoop(
+			[createUserMessage("run")],
+			{ systemPrompt: [""], messages: [], tools: [tool] },
+			config,
+			undefined,
+			mock.stream,
+		);
+		for await (const _event of stream) {
+			// drain
+		}
+		const result = (await stream.result()).find(message => message.role === "toolResult") as
+			| ToolResultMessage
+			| undefined;
+		expect(result?.inputDigest).toBe(digestToolInput({ label: "x" }, () => installKey) as string);
+		expect(result?.inputDigest).not.toBe(digestToolInput({ label: "x" }) as string);
+	});
+
 	it("digests a beforeToolCall revision as the tool received it, its `i` included", async () => {
 		const executed: unknown[] = [];
 		const tool: AgentTool = {

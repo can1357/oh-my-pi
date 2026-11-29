@@ -63,6 +63,7 @@ describe("speculative transform reuse", () => {
 				{ content: ["done"] },
 			],
 		});
+		const installKey = new Uint8Array(32).fill(3);
 
 		const messages = await agentLoop(
 			[createUserMessage("run")],
@@ -74,6 +75,7 @@ describe("speculative transform reuse", () => {
 				beforeToolCall: async () => {
 					hookCalls++;
 				},
+				inputDigestKey: () => installKey,
 				speculativeToolExecution: {
 					enabled: true,
 					host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
@@ -90,9 +92,9 @@ describe("speculative transform reuse", () => {
 		expect(transformCalls).toBe(1);
 		expect(speculativePaths).toEqual(["/tmp/spec-once#t1"]);
 		expect(ordinaryPaths).toEqual([]);
-		// The committed result records the arguments speculation ran with.
+		// The committed result records the arguments speculation ran with, under the loop's key.
 		const result = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
-		expect(result?.inputDigest).toBe(digestToolInput({ path: "/tmp/spec-once#t1" }) as string);
+		expect(result?.inputDigest).toBe(digestToolInput({ path: "/tmp/spec-once#t1" }, () => installKey) as string);
 	});
 
 	it("revalidates an out-of-order speculative read after earlier shared effects settle", async () => {

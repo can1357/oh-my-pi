@@ -3851,12 +3851,14 @@ async function executeToolCalls(
 					}
 					let rawResult: unknown;
 					try {
+						// Digest at receipt: anything the tool does to its arguments
+						// afterwards is outside the input it was given. The host key
+						// provider runs here, ahead of the final cancellation check.
+						const inputDigest = digestToolInput(executionArgs, config.inputDigestKey);
 						// Context construction and stream cleanup can also cancel;
 						// nothing may await or call host code after this final check.
 						if (abortBeforeToolExecution()) return;
-						// Digest at receipt: anything the tool does to its arguments
-						// afterwards is outside the input it was given.
-						record.inputDigest = digestToolInput(executionArgs);
+						record.inputDigest = inputDigest;
 						executionStarted = true;
 						rawResult = await tool.execute(
 							toolCall.id,

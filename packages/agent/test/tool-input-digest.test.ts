@@ -17,6 +17,24 @@ describe("digestToolInput", () => {
 		);
 	});
 
+	test("digests only match under the same key", () => {
+		const input = { command: "git status", timeout: 300 };
+		const install = new Uint8Array(32).fill(7);
+		const other = new Uint8Array(32).fill(9);
+		const keyed = digestToolInput(input, () => install);
+
+		expect(keyed).toBeString();
+		expect(digestToolInput({ timeout: 300, command: "git status" }, () => install)).toBe(keyed as string);
+		expect(digestToolInput(input, () => other)).not.toBe(keyed as string);
+		// No host key: the per-process key, which matches neither.
+		expect(digestToolInput(input)).not.toBe(keyed as string);
+		expect(
+			digestToolInput(input, () => {
+				throw new Error("key store unavailable");
+			}),
+		).toBeUndefined();
+	});
+
 	test("tells apart every input a tool can tell apart, including those JSON merges", () => {
 		const holey: number[] = [1];
 		holey[2] = 2;

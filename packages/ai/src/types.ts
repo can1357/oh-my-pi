@@ -1548,11 +1548,12 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * loop at dispatch (after intent stripping, validation, `beforeToolCall`, and
 	 * the host argument transform). Equal digests mean the tool ran with equal
 	 * inputs, whatever the call's recorded `arguments` say; compaction dedupe
-	 * compares these. Opaque and comparable only within the process that wrote
-	 * it: the key is random per process and never persisted, so the secrets the
-	 * arguments may hold cannot be brute-forced from a session file. Absent when
-	 * the tool never ran, the input has no canonical form (functions, accessors,
-	 * cycles, class instances), or the result was written outside the loop.
+	 * compares these. Opaque and comparable only under the key that wrote it (the
+	 * host's, or one random per process when the host supplies none); that key is
+	 * never stored in the session, so the secrets the arguments may hold cannot be
+	 * brute-forced from a session file. Absent when the tool never ran, the input
+	 * has no canonical form (functions, accessors, cycles, class instances), or the
+	 * result was written outside the loop.
 	 */
 	inputDigest?: string;
 	timestamp: number; // Unix timestamp in milliseconds

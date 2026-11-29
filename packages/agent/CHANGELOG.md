@@ -17,6 +17,7 @@
 
 - Added `CompactionSettings.summaryMaxTokens` to set the output budget for regular compaction summaries; history that fits alongside the actual previous summary and requested output is retained ([#18688](https://github.com/can1357/oh-my-pi/issues/18688))
 - Added `SupersedePruneConfig.dedupeIdentical` to blank older copies of a tool result that a later call returned again for the same tool and input, writing `dedupedNotice()`; the agent loop writes `ToolResultMessage.inputDigest` on every result whose tool ran, and results without it (recorded before it existed, or with an input that has no canonical form) and results under `MIN_DEDUPE_TOKENS` are kept ([#20925](https://github.com/can1357/oh-my-pi/pull/20925) by [@Xytronix](https://github.com/Xytronix))
+- Added `AgentLoopConfig.inputDigestKey` (and the matching `Agent` option) to key `ToolResultMessage.inputDigest`; keep it out of the session file. Without it each process uses a random key, so dedupe never pairs results recorded before a restart with results recorded after it ([#20925](https://github.com/can1357/oh-my-pi/pull/20925) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

@@ -467,6 +467,18 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
 	/**
+	 * HMAC key for `ToolResultMessage.inputDigest`, resolved on each digest (so
+	 * memoize it; a throw only drops that digest). The arguments it digests may
+	 * hold secrets the transform above restored, so the key must never be stored
+	 * in or derivable from the session file: whoever holds a digest and its key can
+	 * test guesses offline. Persisting it outside the session (coding-agent
+	 * derives it from the per-install secret placeholder key) keeps digests
+	 * comparable across restarts. Without it each process uses a random key of
+	 * its own, so compaction dedupe never pairs results recorded before a restart
+	 * with results recorded after it.
+	 */
+	inputDigestKey?: () => Uint8Array;
+	/**
 	 * Opt-in speculative execution for finalized, discard-safe tool calls.
 	 *
 	 * Candidates remain invisible until ordinary dispatch commits their result.
