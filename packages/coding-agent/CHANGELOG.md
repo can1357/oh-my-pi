@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- `edit`: a `*** Replace Block:` with no body, followed by another operation, now deletes the block instead of failing the whole edit.
 - Daemons that bash commands launch and that detach themselves (such as `ovnfs serve` started by `ovnfs start`) are no longer reported as leftover background processes or killed when the session ends.
 - Large bursts of output from detached or adopted services no longer require loading the entire unread log into memory.
 - Detached services started by omp have their logs cleared at 25 MiB while the daemon is running. Adopted services' own log files are left untouched.
