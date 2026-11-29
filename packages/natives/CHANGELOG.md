@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- SQLite lock protection now installs under PRoot instead of warning that the Bun build lacks it ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
 - Fixed `PowerAssertion.start()` and desktop application listing and launching on Linux leaving one idle thread per CPU behind the first time they were used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal))
 - Leftover-process reaping no longer fails after every turn on Android/Termux, where `/proc/stat` is unreadable: the kernel boot time now comes from the system clock instead ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
 - On Linux, a PTY command waiting at a prompt is now detected when the shell polls the terminal before reading, as bash's timed `read` and BusyBox `sh` do ([#20219](https://github.com/can1357/oh-my-pi/issues/20219)).
