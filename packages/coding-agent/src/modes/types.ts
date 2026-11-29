@@ -35,6 +35,8 @@ import type {
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import type { MCPManager } from "../mcp";
+import type { PanelRunOptions, PanelRunResult } from "../panel/runtime";
+import type { PanelSettings, PanelTaskMode } from "../panel/types";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
@@ -1033,6 +1035,12 @@ export interface InteractiveModeContext {
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
+	showPanelRolePicker(settings: PanelSettings): Promise<string | undefined>;
+	runPanelWithConfirmation(
+		options: Omit<PanelRunOptions, "onProgress" | "plan" | "session" | "signal">,
+	): Promise<PanelRunResult | undefined>;
+	showPanelLineupBuilder(taskMode: PanelTaskMode, request: string): Promise<PanelRunResult | undefined>;
+	showPanelPersonaEditor(): void;
 	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;

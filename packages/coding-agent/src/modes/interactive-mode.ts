@@ -86,6 +86,8 @@ import {
 	type McpConnectionFailure,
 	type McpConnectionStatusEvent,
 } from "../mcp/startup-events";
+import type { PanelRunOptions, PanelRunResult } from "../panel/runtime";
+import type { PanelSettings, PanelTaskMode } from "../panel/types";
 import { humanizePlanTitle, type PlanApprovalDetails, resolvePlanTitle } from "../plan-mode/approved-plan";
 import {
 	isJudgmentBatchProgress,
@@ -6845,6 +6847,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	showGitUi = (revision?: string): void => void this.#selectorController.showGitTui(revision);
 	showModelSelector = (options?: { temporaryOnly?: boolean }): void =>
 		this.#selectorController.showModelSelector(options);
+	showPanelRolePicker = (settings: PanelSettings): Promise<string | undefined> =>
+		this.#selectorController.showPanelRolePicker(settings);
+	runPanelWithConfirmation = (
+		options: Omit<PanelRunOptions, "onProgress" | "plan" | "session" | "signal">,
+	): Promise<PanelRunResult | undefined> => this.#selectorController.runPanelWithConfirmation(options);
+	showPanelLineupBuilder = (taskMode: PanelTaskMode, request: string): Promise<PanelRunResult | undefined> =>
+		this.#selectorController.showPanelLineupBuilder(taskMode, request);
+	showPanelPersonaEditor = (): void => this.#selectorController.showPanelPersonaEditor();
 	switchSessionModel = (model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> =>
 		this.#selectorController.switchSessionModel(model, thinkingLevel);
 	showPluginSelector = (mode?: "install" | "uninstall"): Promise<void> =>
