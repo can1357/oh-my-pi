@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { sessionShellEnv } from "../../exec/bash-executor";
 import { ToolError } from "../../tools/tool-errors";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../../eval/preludes";
 import commitDocumentation from "../../prompts/tools/commit.md" with { type: "text" };
@@ -7,7 +8,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { ToolSession } from "../../tools";
 import { resolveOutputMaxColumns } from "../../tools/output-meta";
 import { resolveToCwd } from "../../tools/path-utils";
-import { sessionIdentityEnv } from "../../tools/session-env";
+import { owningSessionId } from "../../tools/session-id";
 import { cfgCommitEnabled } from "../../tools/settings";
 import { commitSelection } from "./apply";
 import { createDraft, type Draft, type ScopeSpec } from "./draft";
@@ -156,7 +157,10 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 					{
 						journal: artifactsDir ? ChangeJournal.at(artifactsDir) : null,
 						agent: { agent, parent: AgentRegistry.global().get(agent)?.parentId },
-						hookSession: sessionIdentityEnv(session, toolCallId),
+						hookSession: {
+							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+							PI_TOOL_CALL_ID: toolCallId,
+						},
 						signal,
 					},
 				);
