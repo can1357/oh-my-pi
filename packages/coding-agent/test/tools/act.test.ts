@@ -136,10 +136,11 @@ describe("win.act candidates", () => {
 		expect(byRef(candidates, "e16")).toMatchObject({ value: "Notify", states: ["actions=showMenu"] });
 		const refs = candidates.map(candidate => candidate.ref);
 		expect(refs).not.toContain("e6");
-		// The unnamed cell only wraps its button, and a scrollbar's position is no text around the button.
+		// The unnamed cell only wraps its button; the text beside the sidebar (a scrollbar's position, the pane next
+		// to it) is not the button's own surroundings.
 		expect(refs).not.toContain("e18");
 		expect(byRef(candidates, "e19")).toMatchObject({ label: "Appearance", in: 'outline "Sidebar"' });
-		expect(byRef(candidates, "e19").near).not.toBe("0");
+		expect(byRef(candidates, "e19").near).toBeUndefined();
 	});
 });
 

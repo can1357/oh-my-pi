@@ -138,36 +138,44 @@ export async function actInWindow(
 	options: WindowActOptions,
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
-	const tree = await call([
-		{ method: "window", args: [id] },
-		{ method: "ax", args: [] },
-	]);
-	if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
-	const decision = await pickTarget(
-		session,
-		{
-			intent,
-			page: await windowPage(call, id),
-			candidates: axCandidates(tree),
-			handle: "win",
-			verb: "press",
-			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
-			...(options.dryRun ? { dryRun: true } : {}),
-		},
-		signal,
-	);
-	if (options.dryRun) return decision;
-	const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
-	if (options.type !== undefined) {
-		await call([element, { method: "type", args: [options.type] }]);
-		return { ...decision, acted: "type" };
+	for (let attempt = 0; ; attempt++) {
+		const tree = await call([
+			{ method: "window", args: [id] },
+			{ method: "ax", args: [] },
+		]);
+		if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
+		const decision = await pickTarget(
+			session,
+			{
+				intent,
+				page: await windowPage(call, id),
+				candidates: axCandidates(tree),
+				handle: "win",
+				verb: "press",
+				...(options.threshold === undefined ? {} : { threshold: options.threshold }),
+				...(options.dryRun ? { dryRun: true } : {}),
+			},
+			signal,
+		);
+		if (options.dryRun) return decision;
+		const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
+		try {
+			if (options.type !== undefined) {
+				await call([element, { method: "type", args: [options.type] }]);
+				return { ...decision, acted: "type" };
+			}
+			if (options.setValue !== undefined) {
+				await call([element, { method: "setValue", args: [options.setValue] }]);
+				return { ...decision, acted: "setValue" };
+			}
+			await call([element, { method: "press", args: [] }]);
+			return { ...decision, acted: "press" };
+		} catch (error) {
+			// An app that rebuilds its tree between the read and the press (a settings pane still loading) leaves the
+			// pick's ref stale. `StaleRef` sends nothing, so one fresh read and pick is safe; anything else may have landed.
+			if (attempt > 0 || !(error instanceof ToolError) || !error.message.startsWith("StaleRef:")) throw error;
+		}
 	}
-	if (options.setValue !== undefined) {
-		await call([element, { method: "setValue", args: [options.setValue] }]);
-		return { ...decision, acted: "setValue" };
-	}
-	await call([element, { method: "press", args: [] }]);
-	return { ...decision, acted: "press" };
 }
 
 /**

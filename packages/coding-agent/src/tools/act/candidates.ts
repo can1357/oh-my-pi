@@ -229,8 +229,10 @@ function describe(
 				: `${label.slice(0, LABEL_HEAD).trimEnd()} … ${label.slice(-LABEL_TAIL).trimStart()}`,
 	};
 	// The closest text around the element: a card's title or a field's label just before it, else what follows it.
+	// It stays inside the element's named container: past a sidebar, the text is the pane beside it, not its own.
 	let branch = node;
 	for (let level = ancestors.length - 1; level >= Math.max(0, ancestors.length - NEAR_DEPTH); level--) {
+		if (branch !== node && SCOPE_ROLES[branch.role] && branch.name) break;
 		const siblings = ancestors[level]!.children;
 		const at = siblings.indexOf(branch);
 		const texts: string[] = [];
