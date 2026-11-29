@@ -28,20 +28,9 @@ def _identity(fn):
     return fn
 
 mods = {}
-for name in (
-    "harbor",
-    "harbor.agents",
-    "harbor.agents.installed",
-    "harbor.agents.installed.base",
-    "harbor.environments",
-    "harbor.environments.base",
-    "harbor.environments.apple_container",
-    "harbor.models",
-    "harbor.models.agent",
-    "harbor.models.agent.context",
-    "harbor.trial",
-    "harbor.trial.trial",
-):
+for name in """harbor harbor.agents harbor.agents.installed harbor.agents.installed.base
+    harbor.environments harbor.environments.base harbor.environments.apple_container
+    harbor.models harbor.models.agent harbor.models.agent.context harbor.trial harbor.trial.trial""".split():
     mods[name] = types.ModuleType(name)
     sys.modules[name] = mods[name]
 
@@ -70,166 +59,61 @@ for case in json.loads(sys.argv[1]):
 print(json.dumps(out))
 `;
 
-interface Case {
-	provider: string;
-	host?: Record<string, string>;
-	forward?: Record<string, string>;
-}
+type Env = Record<string, string>;
+/** `[provider, host env, --env forward, expected forwarded keys]` */
+type Case = [provider: string, host: Env, forward: Env, expected: Env];
 
-async function collect(cases: Case[]): Promise<unknown> {
-	if (!PYTHON) throw new Error("python3 is required to exercise agent/omp_local.py");
-	const result = await $`${PYTHON} -c ${DRIVER} ${JSON.stringify(cases)} ${AGENT_DIR}`.quiet().nothrow();
-	if (result.exitCode !== 0) {
-		throw new Error(`python driver failed (${result.exitCode}): ${result.stderr.toString()}`);
-	}
-	return JSON.parse(result.text());
-}
+const HF = { HUGGINGFACE_HUB_TOKEN: "hub-token", HF_TOKEN: "hf-token" };
+const ANTHROPIC = { ANTHROPIC_OAUTH_TOKEN: "oauth-token", ANTHROPIC_API_KEY: "api-key" };
+const OAUTH = { ANTHROPIC_OAUTH_TOKEN: "oauth-token" };
+const AWS = { AWS_ACCESS_KEY_ID: "id", AWS_SECRET_ACCESS_KEY: "secret", AWS_REGION: "us-east-1" };
+
+const CASES: Case[] = [
+	// omp reads only COPILOT_GITHUB_TOKEN for github-copilot and refuses a generic GitHub token.
+	[
+		"github-copilot",
+		{ COPILOT_GITHUB_TOKEN: "copilot-token", GITHUB_TOKEN: "x" },
+		{},
+		{ COPILOT_GITHUB_TOKEN: "copilot-token" },
+	],
+	// huggingface: HUGGINGFACE_HUB_TOKEN then HF_TOKEN, first non-blank wins; forwarding both would leak the shadowed token.
+	["huggingface", HF, {}, { HUGGINGFACE_HUB_TOKEN: "hub-token" }],
+	["huggingface", { HF_TOKEN: "hf-token" }, {}, { HF_TOKEN: "hf-token" }],
+	["huggingface", { ...HF, HUGGINGFACE_HUB_TOKEN: "   " }, {}, { HF_TOKEN: "hf-token" }],
+	// A non-blank --env credential under either name suppresses host tokens; JS-blank ones (incl. U+FEFF) do not.
+	["huggingface", HF, { HF_TOKEN: "user-token" }, {}],
+	["huggingface", { HF_TOKEN: "hf-token" }, { HUGGINGFACE_HUB_TOKEN: "user-token" }, {}],
+	...["", "   ", "\ufeff"].map((blank): Case => [
+		"huggingface",
+		{ HUGGINGFACE_HUB_TOKEN: "hub-token" },
+		{ HF_TOKEN: blank },
+		{ HUGGINGFACE_HUB_TOKEN: "hub-token" },
+	]),
+	// anthropic: ANTHROPIC_FOUNDRY_API_KEY in Foundry mode, else ANTHROPIC_OAUTH_TOKEN then ANTHROPIC_API_KEY,
+	// using JS trim() (U+FEFF is blank, unlike Python strip()).
+	["anthropic", ANTHROPIC, {}, OAUTH],
+	["anthropic", { ...ANTHROPIC, ANTHROPIC_OAUTH_TOKEN: "\ufeff" }, {}, { ANTHROPIC_API_KEY: "api-key" }],
+	["anthropic", OAUTH, { ANTHROPIC_API_KEY: "user-key" }, {}],
+	["anthropic", ANTHROPIC, { ANTHROPIC_OAUTH_TOKEN: "" }, { ANTHROPIC_API_KEY: "api-key" }],
+	["anthropic", ANTHROPIC, { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_API_KEY: "foundry-key" }, {}],
+	["anthropic", ANTHROPIC, { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_API_KEY: "\ufeff" }, OAUTH],
+	["anthropic", ANTHROPIC, { CLAUDE_CODE_USE_FOUNDRY: "1" }, OAUTH],
+	["anthropic", OAUTH, { ANTHROPIC_FOUNDRY_API_KEY: "foundry-key" }, OAUTH],
+	// Independent multi-var credentials are forwarded whole.
+	["amazon-bedrock", AWS, {}, AWS],
+];
 
 describe("OmpLocal._collect_provider_keys (direct-auth env forwarding)", () => {
-	it("forwards COPILOT_GITHUB_TOKEN, not GITHUB_TOKEN, for github-copilot", async () => {
-		// omp reads only COPILOT_GITHUB_TOKEN for github-copilot and refuses a
-		// generic GitHub token, so forwarding GITHUB_TOKEN leaves the container
-		// unauthenticated.
-		expect(
-			await collect([
-				{
-					provider: "github-copilot",
-					host: { COPILOT_GITHUB_TOKEN: "copilot-token", GITHUB_TOKEN: "generic-token" },
-				},
-			]),
-		).toEqual([{ COPILOT_GITHUB_TOKEN: "copilot-token" }]);
-	});
-
-	it("forwards only the alias omp would pick for huggingface", async () => {
-		// omp's env fallback for huggingface is HUGGINGFACE_HUB_TOKEN then
-		// HF_TOKEN (first non-blank wins, trimming whitespace); forwarding both
-		// lets the shadowed token leak permissions, and spaces must not block
-		// the fallback.
-		expect(
-			await collect([
-				{
-					provider: "huggingface",
-					host: { HUGGINGFACE_HUB_TOKEN: "hub-token", HF_TOKEN: "hf-token" },
-				},
-				{
-					provider: "huggingface",
-					host: { HF_TOKEN: "hf-token" },
-				},
-				{
-					provider: "huggingface",
-					host: { HUGGINGFACE_HUB_TOKEN: "   ", HF_TOKEN: "hf-token" },
-				},
-			]),
-		).toEqual([{ HUGGINGFACE_HUB_TOKEN: "hub-token" }, { HF_TOKEN: "hf-token" }, { HF_TOKEN: "hf-token" }]);
-	});
-
-	it("drops host huggingface tokens when --env supplies a non-blank credential under either name", async () => {
-		// --env lands in _forward_env and must win; without suppression a host
-		// HUGGINGFACE_HUB_TOKEN would silently shadow --env HF_TOKEN, while
-		// empty or JS-whitespace-only --env values (including U+FEFF) must not
-		// block the host token.
-		expect(
-			await collect([
-				{
-					provider: "huggingface",
-					host: { HUGGINGFACE_HUB_TOKEN: "hub-token", HF_TOKEN: "hf-token" },
-					forward: { HF_TOKEN: "user-token" },
-				},
-				{
-					provider: "huggingface",
-					host: { HF_TOKEN: "hf-token" },
-					forward: { HUGGINGFACE_HUB_TOKEN: "user-token" },
-				},
-				{
-					provider: "huggingface",
-					host: { HUGGINGFACE_HUB_TOKEN: "hub-token" },
-					forward: { HF_TOKEN: "" },
-				},
-				{
-					provider: "huggingface",
-					host: { HUGGINGFACE_HUB_TOKEN: "hub-token" },
-					forward: { HF_TOKEN: "   " },
-				},
-				{
-					provider: "huggingface",
-					host: { HUGGINGFACE_HUB_TOKEN: "hub-token" },
-					forward: { HF_TOKEN: "\ufeff" },
-				},
-			]),
-		).toEqual([
-			{},
-			{},
-			{ HUGGINGFACE_HUB_TOKEN: "hub-token" },
-			{ HUGGINGFACE_HUB_TOKEN: "hub-token" },
-			{ HUGGINGFACE_HUB_TOKEN: "hub-token" },
-		]);
-	});
-
-	it("forwards only omp's winning anthropic alias, handles cleared aliases, matches JS trim, and honors Foundry", async () => {
-		// omp's anthropic env hook picks ANTHROPIC_FOUNDRY_API_KEY when Foundry
-		// mode is enabled, otherwise ANTHROPIC_OAUTH_TOKEN then ANTHROPIC_API_KEY,
-		// using JS trim() (which treats U+FEFF as blank, unlike Python strip()).
-		expect(
-			await collect([
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_API_KEY: "api-key", ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "\ufeff", ANTHROPIC_API_KEY: "api-key" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-					forward: { ANTHROPIC_API_KEY: "user-key" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "oauth-token", ANTHROPIC_API_KEY: "api-key" },
-					forward: { ANTHROPIC_OAUTH_TOKEN: "" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "oauth-token", ANTHROPIC_API_KEY: "api-key" },
-					forward: { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_API_KEY: "foundry-key" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "oauth-token", ANTHROPIC_API_KEY: "api-key" },
-					forward: { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_API_KEY: "\ufeff" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "oauth-token", ANTHROPIC_API_KEY: "api-key" },
-					forward: { CLAUDE_CODE_USE_FOUNDRY: "1" },
-				},
-				{
-					provider: "anthropic",
-					host: { ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-					forward: { ANTHROPIC_FOUNDRY_API_KEY: "foundry-key" },
-				},
-			]),
-		).toEqual([
-			{ ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-			{ ANTHROPIC_API_KEY: "api-key" },
-			{},
-			{ ANTHROPIC_API_KEY: "api-key" },
-			{},
-			{ ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-			{ ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-			{ ANTHROPIC_OAUTH_TOKEN: "oauth-token" },
-		]);
-	});
-
-	it("still forwards independent multi-var credentials", async () => {
-		expect(
-			await collect([
-				{
-					provider: "amazon-bedrock",
-					host: { AWS_ACCESS_KEY_ID: "id", AWS_SECRET_ACCESS_KEY: "secret", AWS_REGION: "us-east-1" },
-				},
-			]),
-		).toEqual([{ AWS_ACCESS_KEY_ID: "id", AWS_SECRET_ACCESS_KEY: "secret", AWS_REGION: "us-east-1" }]);
+	it("forwards exactly the credential env vars omp would read for each provider", async () => {
+		if (!PYTHON) throw new Error("python3 is required to exercise agent/omp_local.py");
+		const payload = JSON.stringify(CASES.map(([provider, host, forward]) => ({ provider, host, forward })));
+		const result = await $`${PYTHON} -c ${DRIVER} ${payload} ${AGENT_DIR}`.quiet().nothrow();
+		if (result.exitCode !== 0) {
+			throw new Error(`python driver failed (${result.exitCode}): ${result.stderr.toString()}`);
+		}
+		const actual = JSON.parse(result.text()) as Env[];
+		expect(CASES.map(([provider, host, forward], i) => ({ provider, host, forward, keys: actual[i] }))).toEqual(
+			CASES.map(([provider, host, forward, keys]) => ({ provider, host, forward, keys })),
+		);
 	});
 });
