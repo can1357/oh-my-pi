@@ -46,13 +46,13 @@ import type {
 	SessionTreeEvent,
 	TodoReminderEvent,
 	ToolCallEventResult,
-	ToolResultEvent,
 	ToolResultEventResult,
 	TtsrTriggeredEvent,
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../shared-events";
 import type { SessionControlContext } from "../session-handler-types";
+import type * as Shared from "../shared-events";
 
 // Re-export for backward compatibility
 export type { ExecOptions, ExecResult } from "../../exec/exec";
@@ -276,16 +276,19 @@ export interface ToolCallEvent {
 	input: Record<string, unknown>;
 }
 
-export type {
-	BashToolResultEvent,
-	CustomToolResultEvent,
-	EditToolResultEvent,
-	GlobToolResultEvent,
-	GrepToolResultEvent,
-	ReadToolResultEvent,
-	ToolResultEvent,
-	WriteToolResultEvent,
-} from "../shared-events";
+/** Legacy hooks may omit the success flag; extensions always receive it. */
+type HookToolResult<T extends Shared.ToolResultEvent> = T extends Shared.ToolResultEvent
+	? Omit<T, "isError"> & { isError?: boolean }
+	: never;
+
+export type BashToolResultEvent = HookToolResult<Shared.BashToolResultEvent>;
+export type CustomToolResultEvent = HookToolResult<Shared.CustomToolResultEvent>;
+export type EditToolResultEvent = HookToolResult<Shared.EditToolResultEvent>;
+export type GlobToolResultEvent = HookToolResult<Shared.GlobToolResultEvent>;
+export type GrepToolResultEvent = HookToolResult<Shared.GrepToolResultEvent>;
+export type ReadToolResultEvent = HookToolResult<Shared.ReadToolResultEvent>;
+export type WriteToolResultEvent = HookToolResult<Shared.WriteToolResultEvent>;
+export type ToolResultEvent = HookToolResult<Shared.ToolResultEvent>;
 
 /**
  * Union of all hook event types.
