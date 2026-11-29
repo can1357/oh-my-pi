@@ -29,6 +29,7 @@ import {
 	type TranscriptDetails,
 	type TranscriptViewOptions,
 } from "../session/transcript-view";
+import { transcriptForCaller } from "./history-protocol";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -173,7 +174,10 @@ export class SessionProtocolHandler implements ProtocolHandler {
 
 		const messages = await loadSessionMessagesReadOnly(found.path);
 		const title = sessionDisplayName(found);
-		const content = renderTranscriptMessages(messages, sessionViewOptions(url, `# ${title} (${found.id})`)).text;
+		const content = renderTranscriptMessages(
+			transcriptForCaller(messages, context),
+			sessionViewOptions(url, `# ${title} (${found.id})`),
+		).text;
 		return {
 			url: url.href,
 			content,
