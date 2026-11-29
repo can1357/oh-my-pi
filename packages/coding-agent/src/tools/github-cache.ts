@@ -981,6 +981,22 @@ export function resolveCacheTtl(settings?: Settings): CacheTtl {
 	};
 }
 
+/** Live diff revision, or undefined when the probe cannot identify one (aborts still throw). */
+async function probeRevision<T>(options: CacheLookupOptions<T>): Promise<string | undefined> {
+	try {
+		return await options.fetchRevision?.();
+	} catch (err) {
+		if (err instanceof ToolAbortError) throw err;
+		logger.debug("github cache: diff revision probe failed; fetching live without cache", {
+			err: String(err),
+			repo: options.repo,
+			kind: options.kind,
+			number: options.number,
+		});
+		return undefined;
+	}
+}
+
 async function fetchAndStore<T>(
 	options: CacheLookupOptions<T>,
 	authKey: string,
@@ -992,10 +1008,13 @@ async function fetchAndStore<T>(
 	const fetchedAt = Date.now();
 	// The revision must bracket the separately fetched patch before it can be
 	// reused or pinned as the current review snapshot.
-	if (revision !== undefined && (await options.fetchRevision?.()) !== revision) {
-		throw new Error("Diff revision changed while fetching; try again.");
+	let store = true;
+	if (revision !== undefined) {
+		const after = await probeRevision(options);
+		if (after === undefined) store = false;
+		else if (after !== revision) throw new Error("Diff revision changed while fetching; try again.");
 	}
-	if (epoch === invalidationEpoch) {
+	if (store && epoch === invalidationEpoch) {
 		putCached({
 			authKey,
 			repo: options.repo,
@@ -1044,7 +1063,7 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 
 	const isDiff = options.kind === "pr-diff" || options.kind === "mr-diff";
 	if (isDiff && options.fetchRevision) {
-		const revision = await options.fetchRevision();
+		const revision = await probeRevision(options);
 		if (revision === undefined) {
 			const fresh = await options.fetchFresh();
 			return { ...fresh, status: "miss", fetchedAt: Date.now() };
