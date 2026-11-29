@@ -73,3 +73,42 @@ describe("embedding batch requests", () => {
 		expect(stored).toEqual([{ model, count: TEXTS.length }]);
 	});
 });
+
+// llama-server with `-ub 2048` on dense text rejects the whole request over any input above its window.
+function tokenCappedServer(maxChars: number) {
+	return embeddingServer(request => {
+		const big = request.input.find(text => text.length > maxChars);
+		if (big === undefined)
+			return Response.json({
+				data: request.input.map((text, index) => ({ index, embedding: [text.length, 1, 0] })),
+			});
+		const message = `input (${Math.ceil(big.length / 2.5)} tokens) is too large to process. increase the physical batch size`;
+		return Response.json({ error: { code: 500, message, type: "server_error" } }, { status: 500 });
+	});
+}
+
+describe("embedding inputs over a server's token limit (#20450)", () => {
+	it.each<[string, number, string[], number[][], number[] | null, number[]]>([
+		// The other input still embeds; the rejected one is re-clipped until it fits, never resent as is.
+		[
+			"re-clips the rejected input",
+			5120,
+			["short memory", "x".repeat(7000)],
+			[[12, 7000], [12], [7000], [3500]],
+			[12, 3500],
+			[],
+		],
+		// An input still too large at the shortest window fails once, reported once.
+		["gives up at the shortest window", 0, ["y".repeat(7000)], [[7000], [3500], [1750], [875], [437]], null, [500]],
+	])("%s", async (_name, maxChars, texts, requests, embedded, failures) => {
+		using server = tokenCappedServer(maxChars);
+		const reported: (number | undefined)[] = [];
+		const matrix = await withMnemopiRuntimeOptions(
+			{ embeddings: { ...options(server.url), onRequestFailed: failure => reported.push(failure.status) } },
+			() => embed(texts),
+		);
+		expect(server.requests.map(request => request.input.map(text => text.length))).toEqual(requests);
+		expect(matrix?.map(row => row[0]) ?? null).toEqual(embedded);
+		expect(reported).toEqual(failures);
+	});
+});
