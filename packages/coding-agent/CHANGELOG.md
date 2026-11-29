@@ -12,6 +12,7 @@
 - The checkpoint tool's summary no longer says it saves a git checkpoint; it marks a conversation checkpoint that rewind collapses into a report ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926))
 - **Agent Activity:** A subagent's first response now shows when the previous refresh found only its prompt ([#20989](https://github.com/can1357/oh-my-pi/pull/20989) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the raw SSE debug capture keeping events it had already dropped in memory ([#20982](https://github.com/can1357/oh-my-pi/pull/20982) by [@sjawhar](https://github.com/sjawhar))
+- SIGTERM or SIGHUP during an `omp acp` turn records `Previous OMP process exited before completing the turn.` That turn resumes with `omp --restore` ([#20446](https://github.com/can1357/oh-my-pi/pull/20446) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.3.0] - 2026-11-28
 
