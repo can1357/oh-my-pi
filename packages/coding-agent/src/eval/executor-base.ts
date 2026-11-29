@@ -1,6 +1,11 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { type ArtifactAllocator, type OutputArtifactError, OutputSink } from "../tools/streaming-output";
+import {
+	type ArtifactAllocator,
+	type OutputArtifactError,
+	OutputSink,
+	type OutputSummary,
+} from "../tools/streaming-output";
 import { statusEventKey } from "../tools/details/eval";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -149,6 +154,29 @@ export async function settleSessionReset(
 	} finally {
 		resettingSessions.delete(sessionKey);
 	}
+}
+
+/** Project a drained output sink plus the cell's outcome onto a {@link KernelExecutionResult}. */
+function kernelResultFromDump(
+	dumped: OutputSummary,
+	displayOutputs: EvalDisplayOutput[],
+	outcome: { exitCode: number | undefined; cancelled: boolean; stdinRequested: boolean },
+): KernelExecutionResult {
+	return {
+		exitCode: outcome.exitCode,
+		cancelled: outcome.cancelled,
+		truncated: dumped.truncated,
+		output: dumped.output,
+		artifactId: dumped.artifactId ?? undefined,
+		artifactElidedBytes: dumped.artifactElidedBytes,
+		artifactError: dumped.artifactError,
+		totalLines: dumped.totalLines,
+		totalBytes: dumped.totalBytes,
+		outputLines: dumped.outputLines,
+		outputBytes: dumped.outputBytes,
+		displayOutputs,
+		stdinRequested: outcome.stdinRequested,
+	};
 }
 
 /** Opens the first cell run on a replacement runtime: what earlier cells defined is gone. */
@@ -622,60 +650,26 @@ export async function executeWithKernelBase<
 				: result.kernelKilled && !abortShield.abortRequested
 					? "kernel died mid-cell; completion uncertain, not replayed"
 					: undefined;
-			const dumped = await sink.dump(annotation);
-			return {
+			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: !!result.stdinRequested,
-			};
+			});
 		}
 
 		if (result.stdinRequested) {
-			const dumped = await sink.dump("stdin unsupported");
-			return {
+			return kernelResultFromDump(await sink.dump("stdin unsupported"), displayOutputs, {
 				exitCode: 1,
 				cancelled: false,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: true,
-			};
+			});
 		}
 
-		const exitCode = result.status === "ok" ? 0 : 1;
-		const dumped = await sink.dump();
-		return {
-			exitCode,
+		return kernelResultFromDump(await sink.dump(), displayOutputs, {
+			exitCode: result.status === "ok" ? 0 : 1,
 			cancelled: false,
-			truncated: dumped.truncated,
-			output: dumped.output,
-			artifactId: dumped.artifactId ?? undefined,
-			artifactElidedBytes: dumped.artifactElidedBytes,
-			artifactError: dumped.artifactError,
-			totalLines: dumped.totalLines,
-			totalBytes: dumped.totalBytes,
-			outputLines: dumped.outputLines,
-			outputBytes: dumped.outputBytes,
-			displayOutputs,
 			stdinRequested: false,
-		};
+		});
 	} catch (err) {
 		if (
 			isCancellationError(err, cancelledErrorClass, { signal: abortShield.signal, deadlineMs }) ||
@@ -686,21 +680,11 @@ export async function executeWithKernelBase<
 			const dumped = await sink.dump(
 				timedOut ? formatTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs) : undefined,
 			);
-			return {
+			return kernelResultFromDump(dumped, displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: false,
-			};
+			});
 		}
 		const error = toError(err);
 		logger.error(`${errorLogLabel} execution failed`, { error: error.message });
