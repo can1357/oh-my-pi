@@ -464,7 +464,7 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
 	#classifierRefusalContinueCount = 0;
-	#discardActiveClassifierRefusalReminder: (() => void) | undefined;
+	#activeClassifierRefusalReminders: Array<() => void> = [];
 	/** The user cancelled a retry wait this prompt; a refusal follow-on must not undo that. */
 	#retryCancelledForPrompt = false;
 	#streamStallContinueCount = 0;
@@ -617,7 +617,7 @@ export class TurnRecovery {
 	/** Restores the classifier-refusal continuation budget for a new user-authored task. */
 	resetClassifierRefusalContinuations(): void {
 		this.#classifierRefusalContinueCount = 0;
-		this.#discardActiveClassifierRefusalReminder = undefined;
+		this.#activeClassifierRefusalReminders = [];
 		this.#retryCancelledForPrompt = false;
 	}
 
@@ -627,7 +627,7 @@ export class TurnRecovery {
 		this.#unexpectedStopRetryCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#classifierRefusalContinueCount = 0;
-		this.#discardActiveClassifierRefusalReminder = undefined;
+		this.#activeClassifierRefusalReminders = [];
 		this.#retryCancelledForPrompt = false;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
@@ -849,10 +849,9 @@ export class TurnRecovery {
 				model: message.model,
 				provider: message.provider,
 			});
-			// Retire any outstanding reminder from the previous continuation attempt
+			// Retire every outstanding reminder from earlier continuation attempts
 			// while keeping the counter saturated until the next prompt.
-			this.#discardActiveClassifierRefusalReminder?.();
-			this.#discardActiveClassifierRefusalReminder = undefined;
+			this.#discardAllClassifierRefusalReminders();
 			return false;
 		}
 
@@ -897,9 +896,6 @@ export class TurnRecovery {
 		const discardReminder = (): void => {
 			if (reminderDiscarded) return;
 			reminderDiscarded = true;
-			if (this.#discardActiveClassifierRefusalReminder === discardReminder) {
-				this.#discardActiveClassifierRefusalReminder = undefined;
-			}
 			const messages = this.#host.agent.state.messages;
 			const index = messages.lastIndexOf(reminder);
 			if (index !== -1) {
@@ -909,14 +905,23 @@ export class TurnRecovery {
 				void this.#host.sessionManager.discardEntryDurably?.(reminderEntryId);
 			}
 		};
-		this.#discardActiveClassifierRefusalReminder = discardReminder;
+		this.#activeClassifierRefusalReminders.push(discardReminder);
+		const retireAllReminders = (): void => this.#discardAllClassifierRefusalReminders();
 		this.#host.scheduleAgentContinue({
 			source: "classifier-refusal-continue",
 			generation: this.#host.promptGeneration(),
-			onSkip: discardReminder,
-			onError: discardReminder,
+			onSkip: retireAllReminders,
+			onError: retireAllReminders,
 		});
 		return true;
+	}
+
+	#discardAllClassifierRefusalReminders(): void {
+		const reminders = this.#activeClassifierRefusalReminders;
+		this.#activeClassifierRefusalReminders = [];
+		for (let i = reminders.length - 1; i >= 0; i--) {
+			reminders[i]!();
+		}
 	}
 
 	/**
