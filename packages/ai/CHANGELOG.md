@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Text that quotes `<think>` or `</think>` in inline code or a code block no longer splits at the quote: a reply no longer turns into a thinking block after an earlier unmatched backtick, and leaked reasoning no longer ends early and spills into the reply.
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
 - Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Context-window errors now trigger conversation compaction and a retry when the provider’s error code identifies the overflow, even if the message wording is unfamiliar ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
