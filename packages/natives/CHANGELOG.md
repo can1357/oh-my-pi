@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux process scans now derive the kernel boot time from the clock when `/proc/stat` is unreadable, so leftover-process maintenance no longer fails on systems such as Termux ([#20984](https://github.com/can1357/oh-my-pi/issues/20984)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
