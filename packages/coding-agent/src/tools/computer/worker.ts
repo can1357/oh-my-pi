@@ -840,7 +840,7 @@ const ELEMENT_CHECKS = {
 		strictOptions(options, menuForm ? [] : inputKeys, "press");
 		if (isMenuOptions(chord)) strictOptions(chord, menuKeys, "press");
 		guardRun(getContext(), "press");
-		if (!menuForm) chordKeys(chord);
+		return menuForm ? undefined : chordKeys(chord);
 	},
 	type: (getContext, [text, options]) => {
 		strictOptions(options, inputKeys, "type");
@@ -966,14 +966,13 @@ class El {
 	 * with one, that chord typed into the element.
 	 */
 	async press(chord?: string | string[] | MenuOptions, options?: InputOptions): Promise<void> {
-		ELEMENT_CHECKS.press(this.#getContext, [chord, options]);
-		if (chord !== undefined && !isMenuOptions(chord)) {
-			const keys = chordKeys(chord);
+		const keys = ELEMENT_CHECKS.press(this.#getContext, [chord, options]);
+		if (keys) {
 			await this.#input("press", options, opts => this.#session.axKeyChord(this.ref, keys, opts));
 			return;
 		}
 		const context = this.#getContext();
-		const menu = menuOption(chord);
+		const menu = isMenuOptions(chord) ? menuOption(chord) : undefined;
 		if (menu !== undefined)
 			refuseMenu(this.#session, context, "press with menu", "a menu", MENU_ROUTE, `element ${this.ref}`);
 		refuseControlMenu(this.#session, context, "press()", this.nativeRole, `element ${this.ref}`);
@@ -1898,7 +1897,7 @@ export class ComputerWorkerCore {
 				return { id: selector, ...screen(`display:${selector}`, "").screenHelpers() };
 			},
 			apps: {
-				list: (options?: ApplicationQuery): Promise<Application[]> => {
+				list: async (options?: ApplicationQuery): Promise<Application[]> => {
 					strictOptions(options, applicationQueryKeys, "apps.list");
 					return nativeRead(getContext, () => session.listApplications(options));
 				},
