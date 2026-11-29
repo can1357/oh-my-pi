@@ -54,6 +54,7 @@ import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
 import { formatModelSelectorValue } from "./config/model-selector";
+import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
@@ -241,7 +242,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 			loadPinnedIds: loadPinnedSessionIds,
 			loadHistoryMatcher: () => {
 				const history = HistoryStorage.open();
-				return query => history.matchingSessionIds(query);
+				return (query, sessionIds) => history.matchingSessionExcerpts(query, 200, sessionIds);
 			},
 			deleteSession: async session => {
 				await storage.deleteSessionWithArtifacts(session.path);
@@ -2073,7 +2074,11 @@ export async function runRootCommand(
 		if (parsedArgs.invalidFlagValues.length === 0) {
 			rejectNoUiWithoutRpc(parsedArgs);
 		}
-		if (!parsedArgs.help && !isBunTestRuntime()) syncRelayInstallsOnStartup();
+		if (!parsedArgs.help && !isBunTestRuntime()) {
+			syncRelayInstallsOnStartup();
+			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
+			registerDebugSignal();
+		}
 		const mode = parsedArgs.mode || "text";
 		// RPC owns stdin. Claim its singleton stream before plugin/extension discovery can load an in-process consumer.
 		const rpcInput = mode === "rpc" || mode === "rpc-ui" ? claimRpcInput() : undefined;
@@ -2190,8 +2195,6 @@ export async function runRootCommand(
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
 		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
 			applyProtocolDefaults("rpc", settingsInstance);
-			// RPC hosts own their processes: no leftover reminder, no session-end reaping.
-			cfgBashReapBackground.override(settingsInstance, false);
 		} else if (parsedArgs.mode === "acp") {
 			applyProtocolDefaults("acp", settingsInstance);
 		}
@@ -2259,9 +2262,11 @@ export async function runRootCommand(
 		}
 		// Print, RPC and ACP hosts serve a caller (script, harness, editor) that outlives the
 		// session and uses the servers a run leaves running; keep them past this process's
-		// exit, as `nohup cmd &` is.
+		// exit, as `nohup cmd &` is: services persist, and `cmd &` leftovers get no reminder
+		// and no session-end reaping.
 		if (!isInteractive) {
 			cfgLaunchPersist.override(settingsInstance, true);
+			cfgBashReapBackground.override(settingsInstance, false);
 		}
 		// Apply --hide-thinking CLI flag (ephemeral, not persisted)
 		if (parsedArgs.hideThinking) {
@@ -2484,7 +2489,7 @@ export async function runRootCommand(
 			);
 			let preloadedAllSessions: PickerListing | undefined;
 			// Preliminary rows are never empty while the full scan has sessions:
-			// with nothing indexed, the listing waits for the scan.
+			// with nothing indexed or cached, the listing scans until it finds a row.
 			if (folder.sessions.length === 0) {
 				// Probe globally so we can exit fast when the user has no sessions at
 				// all, but never auto-switch the picker into all-projects scope — that

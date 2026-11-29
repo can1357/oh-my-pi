@@ -4,7 +4,14 @@ import type { TabContext } from "../extension/messages";
 import { describeStep } from "../extension/panel/describe";
 import { parseTime } from "../extension/panel/schedule";
 import { composePrompt, parsePrompt, TAB_AUTHORIZATION, tabContextBlock } from "../extension/panel/tab-context";
-import { buildCommitted, buildTimeline, isStep, liveVerb, type TimelineItem } from "../extension/panel/timeline";
+import {
+	buildCommitted,
+	buildTimeline,
+	isStep,
+	liveVerb,
+	type TimelineItem,
+	workingLabel,
+} from "../extension/panel/timeline";
 
 const TAB: TabContext = {
 	tabId: 412,
@@ -166,6 +173,20 @@ describe("timeline", () => {
 		const merged = landed[1];
 		if (merged.kind !== "steps") throw new Error("expected a step group");
 		expect(merged.stepCount).toBe(2);
+	});
+
+	it("leaves the working row unlabeled while a running step already names the work", () => {
+		const active = new Map([
+			["c2", { toolCallId: "c2", toolName: "bash", args: { command: "bun test" }, startedAt: 1 }],
+		]);
+		const running = { activeTools: active, stream: null, streamDone: false, uiRequest: null };
+		const entries = [user, assistant("a1", [call("c1")]), result("r1", "c1"), assistant("a2", [call("c2")])];
+		expect(workingLabel(build(entries, running), running)).toBeNull();
+
+		// Between steps, nothing in the transcript says what the model is doing.
+		const idle = { activeTools: new Map(), stream: null, streamDone: false, uiRequest: null };
+		const settled = build([...entries, result("r2", "c2")], idle);
+		expect(workingLabel(settled, idle)).toBe("Thinking");
 	});
 });
 

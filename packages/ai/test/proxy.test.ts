@@ -15,6 +15,8 @@ import {
 	shouldBypassProxy,
 	wrapFetchForProxy,
 } from "@oh-my-pi/pi-ai/utils/proxy";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const PROXY = "http://127.0.0.1:24560";
 
@@ -177,6 +179,48 @@ describe("getProxyForUrl", () => {
 		Bun.env.NO_PROXY = "api.openai.com";
 
 		expect(getProxyForUrl("no-proxy-test", new URL("wss://api.openai.com/v1/live"))).toBeUndefined();
+	});
+});
+
+describe("Anthropic inference proxy", () => {
+	it.each(["HTTPS_PROXY", "https_proxy", "ALL_PROXY"])("sends CONNECT to %s for the dispatched URL", async key => {
+		const model = buildModel({
+			id: "proxy-test",
+			name: "Proxy test",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			baseUrl: "http://configured.invalid",
+			input: ["text"],
+			contextWindow: 4096,
+			maxTokens: 256,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		let connectRequest = "";
+		const proxy = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket, chunk) {
+					connectRequest += chunk.toString();
+					if (connectRequest.includes("\r\n\r\n")) {
+						socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+					}
+				},
+			},
+		});
+		try {
+			Bun.env[key] = `http://127.0.0.1:${proxy.port}`;
+			const response = transportFetch(model, undefined)("https://anthropic-proxy.invalid/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: "{}",
+				signal: AbortSignal.timeout(1500),
+			});
+			await expect(response).rejects.toThrow("407 Proxy Authentication Required");
+			expect(connectRequest.split("\r\n", 1)[0]).toBe("CONNECT anthropic-proxy.invalid:443 HTTP/1.1");
+		} finally {
+			proxy.stop(true);
+		}
 	});
 });
 

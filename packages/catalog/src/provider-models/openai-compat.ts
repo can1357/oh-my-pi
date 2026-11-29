@@ -1,4 +1,4 @@
-import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
+import { USER_AGENT, getInstallId, untilAborted } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
@@ -68,6 +68,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
+import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -4576,7 +4577,6 @@ export interface LmStudioModelManagerConfig {
 export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig): ModelManagerOptions<Api> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? Bun.env.LM_STUDIO_BASE_URL ?? "http://127.0.0.1:1234/v1";
-	const references = createBundledReferenceMap<"openai-completions">("lm-studio" as any);
 	return {
 		providerId: "lm-studio",
 		fetchDynamicModels: async () => {
@@ -4588,10 +4588,8 @@ export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig)
 				provider: "lm-studio",
 				baseUrl,
 				apiKey,
-				mapModel: (entry, defaults) => {
-					const reference = references.get(defaults.id);
-					return mapWithBundledReference(entry, defaults, reference);
-				},
+				// LM Studio ships no bundled rows: every id is local, so there is no reference to borrow.
+				mapModel: (entry, defaults) => mapWithBundledReference(entry, defaults, undefined),
 				fetch: config?.fetch,
 			});
 			if (!models) {
@@ -5941,7 +5939,15 @@ type LiteLLMRichEndpointModel<TApi extends Api> = {
 	hasCost: boolean;
 	/** Whether an endpoint reported a string `mode`, the only signal that selects a runner api. */
 	hasMode: boolean;
+	/** Whether a per-deployment endpoint (`/model/info` family) answered; `/model_group/info` omits `reasoning_effort_levels`. */
+	hasDeploymentModelInfo: boolean;
+	effortLevels: LiteLLMEffortLevels | undefined;
 	reportedCost: Partial<ModelSpec<Api>["cost"]>;
+};
+/** A deployment's declared `model_info.reasoning_effort_levels`, split into OMP tiers and the thinking-off value. */
+type LiteLLMEffortLevels = {
+	efforts: readonly Effort[];
+	acceptsNone: boolean;
 };
 type LiteLLMRichEndpointFailure = {
 	endpoint: string;
@@ -6081,6 +6087,66 @@ function getLiteLLMParams(entry: LiteLLMRichModelEntry): LiteLLMRichModelEntry |
 
 function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unknown {
 	return entry[key] ?? getLiteLLMModelInfo(entry)?.[key];
+}
+
+/**
+ * Read `model_info.reasoning_effort_levels` (LiteLLM v1.108+): the wire levels a
+ * deployment accepts, onto which the proxy rounds every other requested level.
+ * LiteLLM treats an empty list as no declaration, and so does this.
+ */
+function getLiteLLMEffortLevels(entry: LiteLLMRichModelEntry): LiteLLMEffortLevels | undefined {
+	const levels = getLiteLLMMetadataValue(entry, "reasoning_effort_levels");
+	if (!Array.isArray(levels) || levels.length === 0) {
+		return undefined;
+	}
+	return {
+		efforts: THINKING_EFFORTS.filter(effort => levels.includes(effort)),
+		acceptsNone: levels.includes("none"),
+	};
+}
+
+/**
+ * Make a deployment's declared effort levels the model's whole effort surface,
+ * through the same advertised-ladder contract as `/v1/models` discovery.
+ *
+ * The declaration outranks the bundled reference (whose ladder and wire map
+ * describe another host) and `supported_openai_params` (LiteLLM forwards
+ * `reasoning_effort` to any deployment declaring levels). `none` is LiteLLM's
+ * thinking-off value, never rounded, so it backs thinking-off rather than a
+ * tier and makes reasoning optional. Messages routes keep their Anthropic
+ * thinking mode and take only the tiers.
+ */
+function applyLiteLLMEffortLevels<TApi extends Api>(
+	model: ModelSpec<TApi>,
+	levels: LiteLLMEffortLevels,
+): ModelSpec<TApi> {
+	const isAnthropic = model.api === "anthropic-messages";
+	if (levels.efforts.length > 0) {
+		const advertised: AdvertisedReasoning = {
+			kind: "ladder",
+			efforts: [...levels.efforts],
+			acceptsNone: levels.acceptsNone,
+			...(levels.acceptsNone && { requiresEffort: false }),
+		};
+		return withAdvertisedEfforts(model, advertised, isAnthropic) as ModelSpec<TApi>;
+	}
+	// No OMP tier was declared (or the group's deployments share none): keep no
+	// dial rather than regrowing one from the reference, identity, or KDL. A
+	// declaration still means the deployment takes `reasoning_effort`, so the
+	// model reasons; thinking-off needs a mode that does not clamp to a tier.
+	if (isAnthropic) {
+		return { ...model, thinking: undefined };
+	}
+	return {
+		...model,
+		reasoning: true,
+		thinking: undefined,
+		compat: {
+			...stripBorrowedEffortCompat(model),
+			trustExplicitThinkingOnly: true,
+			reasoningDisableMode: levels.acceptsNone ? "none-effort" : "omit",
+		} as ModelSpec<TApi>["compat"],
+	};
 }
 /** Per-million USD cost from a positive `*_per_token` LiteLLM field. */
 function getLiteLLMPerMillionCost(entry: LiteLLMRichModelEntry, key: string): number | undefined {
@@ -6414,6 +6480,8 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 		...next,
 		apiRoute,
 		model,
+		effortLevels: next.effortLevels ?? existing.effortLevels,
+		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 		reportedCost: { ...existing.reportedCost, ...next.reportedCost },
 		hasContextWindow: existing.hasContextWindow || next.hasContextWindow,
 		hasMaxTokens: existing.hasMaxTokens || next.hasMaxTokens,
@@ -6421,6 +6489,40 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 		hasSupportedOpenAIParams: existing.hasSupportedOpenAIParams || next.hasSupportedOpenAIParams,
 		hasCost: existing.hasCost || next.hasCost,
 		hasMode: existing.hasMode || next.hasMode,
+	};
+}
+
+/** Whether a group still lacks an axis besides effort levels that a later endpoint may answer. */
+function liteLLMEntryNeedsMetadata<TApi extends Api>(
+	entry: LiteLLMRichEndpointModel<TApi>,
+	options: FetchLiteLLMRichModelsOptions<TApi>,
+): boolean {
+	const cost = entry.reportedCost;
+	return (
+		(entry.supportsVision !== true && entry.supportsVision !== false) ||
+		(options.resolveApi !== undefined && (entry.apiRoute === "unknown" || !entry.hasMode)) ||
+		(Object.keys(cost).length > 0 &&
+			(cost.input === undefined ||
+				cost.output === undefined ||
+				cost.cacheRead === undefined ||
+				cost.cacheWrite === undefined))
+	);
+}
+
+/**
+ * Take only a per-deployment endpoint's effort declaration. Used for groups
+ * whose other axes earlier endpoints already answered: `/model/info` lists one
+ * row per deployment, and those rows must not overwrite the group's aggregate
+ * limits, vision, cost, or mode.
+ */
+function mergeLiteLLMEffortLevels<TApi extends Api>(
+	existing: LiteLLMRichEndpointModel<TApi>,
+	next: LiteLLMRichEndpointModel<TApi>,
+): LiteLLMRichEndpointModel<TApi> {
+	return {
+		...existing,
+		effortLevels: next.effortLevels ?? existing.effortLevels,
+		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 	};
 }
 
@@ -6553,9 +6655,20 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 				hasSupportedOpenAIParams: supportedOpenAIParams !== undefined,
 				hasCost: getLiteLLMCost(entry) !== undefined,
 				hasMode: typeof getLiteLLMMetadataValue(entry, "mode") === "string",
+				hasDeploymentModelInfo: endpoint !== "/model_group/info",
+				effortLevels: getLiteLLMEffortLevels(entry),
 				reportedCost: getLiteLLMReportedCost(entry),
 			};
 			const existing = deduped.get(model.id);
+			if (existing?.effortLevels && next.effortLevels) {
+				// LiteLLM routes each call to any deployment of the group, so only
+				// levels every declaring deployment accepts are safe to offer.
+				const declared = existing.effortLevels;
+				next.effortLevels = {
+					efforts: next.effortLevels.efforts.filter(effort => declared.efforts.includes(effort)),
+					acceptsNone: next.effortLevels.acceptsNone && declared.acceptsNone,
+				};
+			}
 			deduped.set(model.id, existing ? mergeLiteLLMRichEndpointModels(existing, next) : next);
 		}
 	}
@@ -6585,7 +6698,19 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 		const excludedModelIds = new Set<string>();
 		let metadataFailure: LiteLLMRichEndpointFailure | undefined;
 		for (const endpoint of LITELLM_RICH_ENDPOINTS) {
-			const result = await fetchLiteLLMRichEndpoint(endpoint, options, managementBaseUrl, runtimeBaseUrl, signal);
+			let result: LiteLLMRichEndpointResult<TApi> | null;
+			try {
+				// A hard deadline: a transport that ignores abort must not hold
+				// discovery, or the metadata already gathered, past it.
+				result = await untilAborted(
+					signal,
+					fetchLiteLLMRichEndpoint(endpoint, options, managementBaseUrl, runtimeBaseUrl, signal),
+				);
+			} catch (error) {
+				if (!signal?.aborted) throw error;
+				metadataFailure ??= { endpoint, reason: "network-error", error };
+				break;
+			}
 			if (!result) {
 				continue;
 			}
@@ -6605,6 +6730,10 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 				continue;
 			}
 			for (const modelId of result.excludedModelIds) {
+				const existing = deduped.get(modelId);
+				if (existing && !liteLLMEntryNeedsMetadata(existing, options)) {
+					continue;
+				}
 				excludedModelIds.add(modelId);
 				deduped.delete(modelId);
 			}
@@ -6620,21 +6749,23 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 					}
 					continue;
 				}
-				deduped.set(next.model.id, mergeLiteLLMRichEndpointModels(existing, next));
+				deduped.set(
+					next.model.id,
+					liteLLMEntryNeedsMetadata(existing, options)
+						? mergeLiteLLMRichEndpointModels(existing, next)
+						: mergeLiteLLMEffortLevels(existing, next),
+				);
 			}
 			if (deduped.size === 0) {
 				continue;
 			}
+			// Effort levels live only in per-deployment `model_info`, and a
+			// declaration is itself reasoning evidence, so every group needs it.
 			let needsMoreMetadata = false;
 			for (const entry of deduped.values()) {
 				if (
-					(entry.supportsVision !== true && entry.supportsVision !== false) ||
-					(options.resolveApi !== undefined && (entry.apiRoute === "unknown" || !entry.hasMode)) ||
-					(Object.keys(entry.reportedCost).length > 0 &&
-						(entry.reportedCost.input === undefined ||
-							entry.reportedCost.output === undefined ||
-							entry.reportedCost.cacheRead === undefined ||
-							entry.reportedCost.cacheWrite === undefined))
+					liteLLMEntryNeedsMetadata(entry, options) ||
+					(!entry.hasDeploymentModelInfo && entry.effortLevels === undefined)
 				) {
 					needsMoreMetadata = true;
 					break;
@@ -6655,7 +6786,11 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 		}
 		return {
 			models: Array.from(deduped.values())
-				.map(entry => entry.model)
+				// Applied once, after every endpoint merged: the declaration owns the
+				// effort surface over the reference and the params-list verdict.
+				.map(entry =>
+					entry.effortLevels ? applyLiteLLMEffortLevels(entry.model, entry.effortLevels) : entry.model,
+				)
 				.sort((left, right) => left.id.localeCompare(right.id)),
 			excludedModelIds,
 		};
@@ -8627,6 +8762,28 @@ export function scalewayModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
 		filterModel: (_entry, model) => !isExcludedModel("scaleway", model.id),
+		mapModel: mapWithBundledReference,
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Verda
+// ---------------------------------------------------------------------------
+
+/** Verda discovery: authoritative per-project roster; the KDL seed is each live row's reference. */
+export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "verda",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("verda", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
 		mapModel: mapWithBundledReference,
 	});
 }

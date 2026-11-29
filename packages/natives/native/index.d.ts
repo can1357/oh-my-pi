@@ -4989,6 +4989,11 @@ export interface SvgCell {
 export interface TaggedProcess {
   pid: number
   ppid: number
+  /**
+   * Session id; equal to `pid` for a session leader, `-1` when the kernel
+   * does not say.
+   */
+  sid: number
   /** ms since the epoch */
   startedAt: number
   /** full command line, args joined by spaces */

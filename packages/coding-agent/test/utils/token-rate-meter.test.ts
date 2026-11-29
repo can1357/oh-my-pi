@@ -12,9 +12,11 @@
  *    Hidden reasoning learned from thinking turns is credited only while a
  *    message is thinking, never to a fully streamed write.
  * 4. Too few tokens is no reading, not a spurious one; reset blanks it.
+ * 5. A mirror fed a snapshot whenever the meter's revision moves, and the
+ *    streamed text otherwise, reads exactly what the meter reads.
  */
 import { describe, expect, it } from "bun:test";
-import { type TokenRateDelta, TokenRateMeter } from "../../src/utils/token-rate";
+import { type TokenRateDelta, TokenRateMeter, TokenRateMirror } from "../../src/utils/token-rate";
 
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
@@ -192,5 +194,38 @@ describe("TokenRateMeter", () => {
 		const blended = meter.rate(15_000) ?? 0;
 		expect(blended).toBeGreaterThan(30);
 		expect(blended).toBeLessThan(60);
+	});
+
+	it("a mirror following its revision reads exactly what the meter reads", () => {
+		const meter = new TokenRateMeter(words);
+		const mirror = new TokenRateMirror(words);
+		let revision = -1;
+		const sync = (delta?: string) => {
+			if (meter.revision !== revision) {
+				revision = meter.revision;
+				mirror.apply(meter.snapshot());
+			} else if (delta) mirror.append(delta);
+		};
+		const readings: Array<[number | null, number | null]> = [];
+		const read = (t: number) => readings.push([meter.rate(t), mirror.rate(t)]);
+		let clock = 0;
+		for (let i = 0; i < 3; i++) {
+			meter.begin(clock);
+			sync();
+			for (let t = clock; t < clock + 8_000; t += 70) {
+				// Words split across deltas exercise the carried bucket tail.
+				const delta = t % 490 === 0 ? "wo" : "rd w w w w w ";
+				meter.push(delta, t < clock + 2_000 ? "thinking_delta" : "text_delta", t);
+				sync(delta);
+				if (t % 350 === 0) read(t + 20);
+			}
+			clock += 8_000;
+			meter.end(900, clock);
+			sync();
+			read(clock + 3_000);
+			clock += 3_000;
+		}
+		expect(readings.filter(([rate]) => rate !== null).length).toBeGreaterThan(readings.length / 2);
+		for (const [rate, mirrored] of readings) expect(mirrored).toBe(rate);
 	});
 });

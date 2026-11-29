@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed OAuth logins failing with `getifaddrs returned an error` on Android/Termux before the browser callback started ([#16127](https://github.com/can1357/oh-my-pi/issues/16127), [#19972](https://github.com/can1357/oh-my-pi/pull/19972) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
 - Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Context-window errors now trigger conversation compaction and a retry when the provider’s error code identifies the overflow, even if the message wording is unfamiliar ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Unresolved image references are now replaced with text placeholders instead of causing invalid image requests in OpenAI Responses, Chat Completions, and Cursor ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).

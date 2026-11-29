@@ -269,8 +269,8 @@ describe("normalize", () => {
 		expect(snapcompact.normalize("⅓ cup")).toBe("1/3 cup"); // vulgar fraction
 		expect(snapcompact.normalize("𝐇𝐞𝐥𝐥𝐨")).toBe("Hello"); // math-styled alphanumerics
 		expect(snapcompact.normalize("™ ‹q› ′ ″ ⇐ ↑")).toBe(`TM <q> ' " <= ^`);
-		// Decorative emoji drops; an unsupported code point stays recoverable as text.
-		expect(snapcompact.normalize("emoji 🎞 \u{e000}")).toBe("emoji \u{e000}");
+		// Decoration drops, but a noncharacter still triggers the text fallback.
+		expect(snapcompact.normalize("emoji 🎞 \u{e000}\u{100000}\u{10ffff}")).toBe("emoji \u{10ffff}");
 	});
 });
 
@@ -1159,6 +1159,25 @@ describe("compact", () => {
 		expect(archive?.frames).toEqual([]);
 		expect(archive?.textHead).toContain(text);
 		expect(archive?.truncatedChars).toBe(0);
+	});
+
+	it("renders frames when current and archived terminal output contain Nerd Font icons", async () => {
+		const text = `\u{F0349} Session title ${"earlier output ".repeat(40)}`;
+		const messages = [
+			createToolResultMessage(`${"recent output ".repeat(40)}\n\u{F0AA5} Model\n\u{F12B7} Working...`),
+		];
+		const result = await snapcompact.compact(
+			makePreparation({
+				messagesToSummarize: messages,
+				previousPreserveData: { snapcompact: { frames: [], totalChars: text.length, truncatedChars: 0, text } },
+			}),
+			{ shape: snapcompact.SHAPES.openai, frameSize: 128, maxFrames: 3 },
+		);
+		const archive = snapcompact.getPreservedArchive(result.preserveData);
+		expect(archive?.frames[0]?.mimeType).toBe("image/png");
+		expect(archive?.textHead?.trimStart()).toStartWith("Session title");
+		expect(archive?.textTail).toContain(`Model${snapcompact.NEWLINE_GLYPH}Working...`);
+		expect(archive?.text).not.toMatch(/\p{Co}/u);
 	});
 
 	it("re-renders later compactions from the kept source text", async () => {

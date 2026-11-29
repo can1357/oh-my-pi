@@ -50,7 +50,7 @@ export async function resolveSqliteReadPath(
 ): Promise<ResolvedSqliteReadPath | null> {
 	const candidates = parseSqlitePathCandidates(readPath);
 	for (const candidate of candidates) {
-		let absolutePath = resolveReadPath(candidate.sqlitePath, session.cwd);
+		let absolutePath = await resolveReadPath(candidate.sqlitePath, session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		try {
@@ -94,7 +94,7 @@ export async function resolveSqliteReadPath(
 
 	// A SQLite file without a database extension is recognized by its header alone.
 	for (const candidate of parseSqliteSelectorBoundaryCandidates(readPath)) {
-		const absolutePath = resolveReadPath(candidate.sqlitePath, session.cwd);
+		const absolutePath = await resolveReadPath(candidate.sqlitePath, session.cwd);
 		const stat = await Bun.file(absolutePath)
 			.stat()
 			.catch(() => null);
