@@ -476,6 +476,26 @@ describe("executeBash", () => {
 		},
 	);
 
+	it.skipIf(!pty || !zshPath)(
+		"answers a terminal cursor query from a zsh shortcut command so the probe gets its reply (#10214)",
+		async () => {
+			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			pinShell(zshPath!, zshEnv(tempDir));
+			// The probe writes a cursor-position query and waits 3 s for the reply, as gh's terminal probe does.
+			const result = await run(
+				"printf '\\033[6n'; if read -t 3 -s -d R pos; then echo cursor-reply-ok; else echo no-cursor-reply; fi",
+				{
+					timeout: 15000,
+					sessionKey: "zsh-query",
+					useUserShell: true,
+					pty: { cols: 80, rows: 24, onChunk: () => {} },
+				},
+			);
+			expect(result.cancelled).toBe(false);
+			expect(result.output).toContain("cursor-reply-ok");
+		},
+	);
+
 	itUnix("returns a real PID for background external commands", async () => {
 		// Redirected so the job does not hold the output pipe open.
 		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`);
