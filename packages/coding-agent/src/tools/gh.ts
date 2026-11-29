@@ -6,22 +6,14 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 
-import {
-	BINARY_SNIFF_BYTES,
-	formatBytes,
-	isProbablyBinaryHeader,
-	parseImageMetadata,
-	prompt,
-	untilAborted,
-} from "@oh-my-pi/pi-utils";
+import { formatBytes, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import githubDescription from "../prompts/tools/github.md" with { type: "text" };
 import { github } from "../utils/github";
-import { loadImageAttachmentInput } from "../utils/image-loading";
-import { webpExclusionForModel } from "../utils/image-input";
 import type { ToolSession } from ".";
 import {
 	buildTextResult,
 	defaultGhHost,
+	forgeFileContentResult,
 	ghApiHostArgs,
 	normalizeOptionalString,
 	parseRepoRef,
@@ -41,9 +33,6 @@ import { type GithubInput, githubSchema } from "./gh-types";
 import { executeRepoView } from "./gh-view";
 
 import { ToolError } from "./tool-errors";
-import { toolResult } from "./tool-result";
-
-import { cfgImagesAutoResize } from "../modes/settings";
 
 export { formatRepoRef, parsePositiveDecimalInt, resolveDefaultRepoMemoized } from "./gh-common";
 export {
@@ -185,43 +174,7 @@ async function executeFileRead(
 		);
 	}
 
-	const encoded = response.content.replaceAll(/\s/g, "");
-	const bytes = Buffer.from(encoded, "base64");
-	const imageMetadata = parseImageMetadata(bytes);
-	const image =
-		imageMetadata &&
-		(await loadImageAttachmentInput({
-			image: { type: "image", data: encoded, mimeType: imageMetadata.mimeType },
-			label: filePath,
-			uri: sourceUrl,
-			autoResize: cfgImagesAutoResize.get(session.settings),
-			excludeWebP: webpExclusionForModel(session.getActiveModel?.()),
-		}));
-	if (imageMetadata && image) {
-		const dimensions =
-			imageMetadata.width !== undefined && imageMetadata.height !== undefined
-				? `\nDimensions: ${imageMetadata.width}x${imageMetadata.height}`
-				: "";
-		return toolResult(details)
-			.content([
-				{
-					type: "text",
-					text: `Image file: ${filePath}\nMIME: ${image.mimeType}\nSize: ${formatBytes(bytes.byteLength)}${dimensions}`,
-				},
-				{ type: "image", data: image.data, mimeType: image.mimeType },
-			])
-			.sourceUrl(sourceUrl)
-			.done();
-	}
-
-	if (!isProbablyBinaryHeader(bytes.subarray(0, BINARY_SNIFF_BYTES))) {
-		try {
-			return buildTextResult(new TextDecoder("utf-8", { fatal: true }).decode(bytes), sourceUrl, details);
-		} catch {}
-	}
-	return buildTextResult(
-		`[Cannot read binary file '${filePath}' (${formatBytes(bytes.byteLength)}); not valid UTF-8 text. Open ${sourceUrl} to view it.]`,
-		sourceUrl,
-		details,
+	return forgeFileContentResult(session, { filePath, base64: response.content, sourceUrl }, details, text =>
+		buildTextResult(text, sourceUrl, details),
 	);
 }
