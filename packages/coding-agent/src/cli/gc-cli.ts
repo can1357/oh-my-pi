@@ -32,7 +32,13 @@ import type { Setting } from "../config/registry";
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
-import { deleteHistoryRowsForSessions } from "../session/session-db-purge";
+import {
+	deleteHistoryRowsForSessions,
+	sessionArtifactsPath,
+	sqliteNumber,
+	tableExists,
+	tableHasColumn,
+} from "../session/session-db-purge";
 import { readSessionHeaderId } from "../session/session-loader";
 import { FileSessionStorage, SESSION_STAGING_RE, tryAcquireSessionLease } from "../session/session-storage";
 import {
@@ -979,13 +985,6 @@ async function movePath(source: string, destination: string): Promise<void> {
 	await fs.unlink(source);
 }
 
-function sessionArtifactsPath(sessionPath: string): string {
-	if (sessionPath.endsWith(COMPRESSED_SESSION_SUFFIX)) {
-		return sessionPath.slice(0, -COMPRESSED_SESSION_SUFFIX.length);
-	}
-	return sessionPath.slice(0, -SESSION_SUFFIX.length);
-}
-
 interface SessionLineageHeader {
 	id: string;
 	parentSession?: string;
@@ -1125,21 +1124,6 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 	}
 }
 
-function sqliteNumber(value: number | bigint | null | undefined): number {
-	if (typeof value === "bigint") return Number(value);
-	if (typeof value === "number") return value;
-	return 0;
-}
-
-// Every statement below is scoped with `using`: an unfinalized statement keeps the SQLite
-// connection (and its db/-wal/-shm files) open after close() until GC, and Windows refuses
-// to delete or replace a file that is still open.
-function tableExists(db: Database, table: string): boolean {
-	using stmt = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type IN ('table','view') AND name = ?");
-	const row = stmt.get(table) as { present?: number } | null;
-	return row?.present === 1;
-}
-
 async function collectArchivedSessionIds(archiveRoot: string, track: ProgressTracker): Promise<string[]> {
 	const ids = new Set<string>();
 	for (const file of track.each("Scanning archive for history ids", await collectCompressedJsonlFiles(archiveRoot))) {
@@ -1241,12 +1225,6 @@ function statsIdentityKeys(identities: Record<StatsEntryTable, StatsEntryIdentit
 		for (const identity of identities[table]) keys.add(statsIdentityKey(table, identity));
 	}
 	return keys;
-}
-
-function tableHasColumn(db: Database, table: string, column: string): boolean {
-	using stmt = db.prepare(`PRAGMA table_info(${table})`);
-	const rows = stmt.all() as Array<{ name?: string | null }>;
-	return rows.some(row => row.name === column);
 }
 
 function collectStoredStatsSessionPaths(db: Database): string[] {
