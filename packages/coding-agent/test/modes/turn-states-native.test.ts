@@ -9,6 +9,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
+import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -20,7 +21,6 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { todoReminderBlock } from "../../src/modes/controllers/event-blocks";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { nativeShell } from "../helpers/native-shell";
@@ -39,6 +39,13 @@ function parentOf(node: { readonly id: string; readonly parent: string | null })
 	if (node.parent === null) throw new Error(`${node.id} has no parent`);
 	return node.parent;
 }
+
+const reminder: TranscriptEvent = {
+	type: "todo_reminder",
+	todos: [{ content: "Add tests", status: "in_progress" }],
+	attempt: 1,
+	maxAttempts: 3,
+};
 
 describe("turn states", () => {
 	let tempDir: TempDir;
@@ -156,14 +163,7 @@ describe("turn states", () => {
 	});
 
 	it("sends the todo reminder as a checklist of its own in main, hidden with tool activity", async () => {
-		mode.present(() =>
-			todoReminderBlock(
-				[{ content: "Add tests", status: "in_progress" }],
-				1,
-				3,
-				() => mode.toolActivity !== "hidden",
-			),
-		);
+		mode.presentEvent(() => reminder);
 		await using ui = await nativeShell(mode.shell);
 		const checklist = ui.node("checklist");
 		expect(parentOf(checklist).endsWith("main")).toBe(true);
@@ -173,9 +173,7 @@ describe("turn states", () => {
 	});
 
 	it("keeps the todo reminder box’s filled padding rows in terminal rows", () => {
-		const block = mode.present(() =>
-			todoReminderBlock([{ content: "Add tests", status: "in_progress" }], 1, 3, () => true),
-		);
+		const block = mode.presentEvent(() => reminder);
 		const rows = paintNode(staticEnvironment(loadThemeSync("dark"), { now: 0 }), block.node, 60).rows;
 		// A filled row above the header and one below the list; the blank row above the box is the separator's.
 		expect(rows.map(row => stripEscapes(row).trim())).toEqual([

@@ -28,6 +28,7 @@ import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import type { Rule } from "../src/capability/rule";
 import type { PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import * as clipboard from "../src/utils/clipboard";
@@ -884,6 +885,44 @@ describe("extension transcript presenters", () => {
 		expect(chat()).not.toContain("MSG-");
 		expect(chat()).toContain("ADVISOR-NOTE");
 		expect(chat()).toContain("Background job completed");
+	});
+
+	it("presents TTSR hits and todo reminders as event blocks, asking again when merged rules grow", async () => {
+		// Regression guard: event notices mounted straight into the transcript, never asking presenters.
+		await installExtensions(
+			presenter(block => {
+				if (block.type !== "event") return undefined;
+				const { event } = block;
+				return event.type === "ttsr_triggered"
+					? { compact: { label: `EVT-ttsr-${event.rules.map(rule => rule.name).join("+")}` } }
+					: "hidden";
+			}),
+		);
+		await start();
+		const controller = mode.eventController;
+		const rule = (name: string, description: string): Rule => ({
+			name,
+			description,
+			path: `/rules/${name}.md`,
+			content: description,
+			_source: { provider: "test", providerName: "test", path: `/rules/${name}.md`, level: "project" },
+		});
+		await controller.handleEvent({ type: "ttsr_triggered", rules: [rule("rule-a", "RULE-A-BODY")] });
+		await controller.handleEvent({ type: "ttsr_triggered", rules: [rule("rule-b", "RULE-B-BODY")] });
+		await controller.handleEvent({
+			type: "todo_reminder",
+			todos: [{ content: "OPEN-TODO", status: "pending" }],
+			attempt: 1,
+			maxAttempts: 3,
+		});
+		expect(chat()).toContain("EVT-ttsr-rule-a+rule-b");
+		expect(chat()).not.toContain("RULE-A-BODY");
+		expect(chat()).not.toContain("OPEN-TODO");
+
+		mode.setToolsExpanded(true);
+		expect(chat()).not.toContain("EVT-ttsr");
+		expect(chat()).toContain("RULE-B-BODY");
+		expect(chat()).toContain("OPEN-TODO");
 	});
 
 	/** Answer every `!` run with `LIVE-OUT` instead of running a shell, once `ready` (if any) resolves. */
