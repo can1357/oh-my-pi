@@ -18,49 +18,30 @@ describe("powerAssertionOptions", () => {
 
 describe("startPowerAssertion", () => {
 	const options = powerAssertionOptions("idle")!;
-	const unavailable = () => {
-		throw new Error(
-			"PowerBackendUnavailable: Unable to connect to the system bus: I/O error: No such file or directory (os error 2)",
-		);
-	};
-
 	afterEach(() => {
 		vi.restoreAllMocks();
 		resetPowerBackendUnavailableForTests();
 	});
 
-	it("does not warn when the system bus is unavailable, logs debug once, and stops retrying the backend", () => {
+	it.each([
+		[
+			"PowerBackendUnavailable: Unable to connect to the system bus: I/O error: No such file or directory (os error 2)",
+			false,
+		],
+		["Unable to connect to the system bus: I/O error: Connection refused (os error 111)", true],
+		["login1 Inhibit failed: access denied", true],
+	] as const)("handles power backend error %s", (message, canRetry) => {
 		resetPowerBackendUnavailableForTests();
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
-		const start = vi.fn(unavailable);
+		const start = vi.fn(() => {
+			throw new Error(message);
+		});
 		expect(startPowerAssertion(options, start)).toBeUndefined();
 		expect(startPowerAssertion(options, start)).toBeUndefined();
-		expect(start).toHaveBeenCalledTimes(1);
-		expect(warn).toHaveBeenCalledTimes(0);
-		expect(debug).toHaveBeenCalledTimes(1);
-	});
-
-	it("still warns when the system bus exists but refuses the connection", () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
-		const refused = () => {
-			throw new Error("Unable to connect to the system bus: I/O error: Connection refused (os error 111)");
-		};
-		expect(startPowerAssertion(options, refused)).toBeUndefined();
-		expect(warn).toHaveBeenCalledTimes(1);
-		expect(debug).toHaveBeenCalledTimes(0);
-	});
-
-	it("still warns on other failures", () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
-		const failing = () => {
-			throw new Error("login1 Inhibit failed: access denied");
-		};
-		expect(startPowerAssertion(options, failing)).toBeUndefined();
-		expect(warn).toHaveBeenCalledTimes(1);
-		expect(debug).toHaveBeenCalledTimes(0);
+		expect(start).toHaveBeenCalledTimes(canRetry ? 2 : 1);
+		expect(warn).toHaveBeenCalledTimes(canRetry ? 2 : 0);
+		expect(debug).toHaveBeenCalledTimes(canRetry ? 0 : 1);
 	});
 
 	it("calls the native PowerAssertion.start with its class as the receiver by default", () => {
