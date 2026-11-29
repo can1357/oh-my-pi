@@ -246,8 +246,8 @@ export function defineAskCardLook(look: string, painter: Painter): void {
 	looks.set(look, painter);
 }
 
-// An ask takes room from the transcript but still fits the rows the rest of the dock leaves.
-defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fits: true }));
+// An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
+defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
 
 function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;

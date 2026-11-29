@@ -590,7 +590,7 @@ describe("TermBackend main surface", () => {
 
 	/**
 	 * A transcript (`a` settled, `b` live) over a dock of an optional cover (a docked report: every
-	 * row of it draws over the transcript; a `fits` or `plain` block takes room from it instead)
+	 * row of it draws over the transcript; a `fittable` or `plain` block takes room from it instead)
 	 * and a one-row composer.
 	 */
 	function covered(
@@ -598,7 +598,7 @@ describe("TermBackend main surface", () => {
 			rows?: number;
 			main?: () => unknown;
 			fit?: boolean;
-			block?: "fits" | "plain" | (() => "fits" | "plain");
+			block?: "fittable" | "plain" | (() => "fittable" | "plain");
 		} = {},
 	) {
 		const paints = { count: 0 };
@@ -609,7 +609,7 @@ describe("TermBackend main surface", () => {
 			const rows = options.fit && cx.height !== undefined ? all.slice(0, cx.height) : all;
 			const kind = typeof options.block === "function" ? options.block() : options.block;
 			if (kind === "plain") return { rows };
-			return kind === "fits" ? { rows, fits: true } : { rows, covering: rows.length };
+			return kind === "fittable" ? { rows, fittable: true } : { rows, covering: rows.length };
 		});
 		const driver = new FakeDriver();
 		if (options.rows) driver.rows = options.rows;
@@ -680,8 +680,8 @@ describe("TermBackend main surface", () => {
 		backend.stop();
 	});
 
-	it("paints a dock block marked fits in the rows the rest of the dock leaves it", () => {
-		const { driver, backend, show, screen } = covered({ fit: true, block: "fits" });
+	it("paints a fittable dock block in the rows the rest of the dock leaves it", () => {
+		const { driver, backend, show, screen } = covered({ fit: true, block: "fittable" });
 		show(lines("c", 8));
 		expect(screen()).toEqual([...lines("c", 5), ">"]);
 		// It takes room from the transcript: the settled rows it pushes off go into history.
@@ -698,8 +698,8 @@ describe("TermBackend main surface", () => {
 		backend.stop();
 	});
 
-	it("gives a block that stops fitting its natural height back", () => {
-		const kind = signal<"fits" | "plain">("fits");
+	it("gives a block that is no longer fittable its natural height back", () => {
+		const kind = signal<"fittable" | "plain">("fittable");
 		const { backend, show, screen, paints } = covered({ fit: true, block: kind });
 		show(lines("c", 8));
 		expect(screen()).toEqual([...lines("c", 5), ">"]);
