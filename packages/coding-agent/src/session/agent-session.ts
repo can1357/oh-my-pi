@@ -15874,7 +15874,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return "fallback-retargeted";
 		}
 		const current = this.model;
-		const sameModel = modelsAreEqual(current, target);
+		const sameModel = routedModelsAreEqual(current, target);
 		const thinkingMatches = desiredThinking === undefined || desiredThinking === this.configuredThinkingLevel();
 		if (sameModel && thinkingMatches) {
 			this.#roleBoundModel = target;
@@ -15921,6 +15921,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.setThinkingLevel(change.effort);
 		} else {
 			const generation = this.#sessionGeneration;
+			await this.#releaseDefaultRoleModel();
 			await this.#models.selectAgentModel(change, () => !this.#isDisposed && generation === this.#sessionGeneration);
 		}
 		const model = this.model;
