@@ -12,7 +12,9 @@
 //! buffer.
 //!
 //! Fragments are counted independently and summed, as `countTokens(string[])`
-//! sums them: a fragment boundary never merges tokens.
+//! sums them: a fragment boundary never merges tokens. Long fragments' counts
+//! are cached by content hash ([`CountCache`]), so the messages the caller's
+//! per-message memo cannot hold do not re-tokenize on every pass.
 //!
 //! Replay policy is the caller's: pi-ai decides what of an assistant turn a
 //! reader receives, and `Tokenizer` passes that verdict as a [`ReplayPlan`].
@@ -20,10 +22,15 @@
 //! JSON values beyond plain data go through the [`MessageCounterOptions`]
 //! hooks, so each rule keeps one implementation.
 
-use std::cell::Cell;
+use std::{
+	cell::{Cell, RefCell},
+	collections::HashMap,
+	mem, slice,
+};
 
 use napi::{Env, Error, JsValue, Result, Status, bindgen_prelude::Unknown, sys};
 use napi_derive::napi;
+use xxhash_rust::xxh64::xxh64;
 
 use super::{
 	Encoding,
@@ -111,12 +118,43 @@ enum Metric {
 	Bytes,
 }
 
-impl Metric {
-	fn count(self, units: &[u16]) -> u64 {
-		match self {
-			Self::Tokens(encoding) => u64::from(encoding.count(units)),
-			Self::Bytes => utf8_len(units).div_ceil(4) as u64,
+/// Fragments shorter than this are tokenized every time: that costs about
+/// what hashing and looking them up would.
+const CACHED_MIN_UNITS: usize = 256;
+
+/// Entries in one generation of a [`CountCache`].
+const CACHE_GENERATION: usize = 4096;
+
+/// Token counts of long fragments a counter tokenized recently, keyed by a
+/// hash of their code units, so no text is retained.
+///
+/// The caller memoizes settled messages, but a streaming, aborted or errored
+/// assistant turn is measured again on every pass, and its completed blocks —
+/// thinking signatures above all, kilobytes each — repeat from pass to pass.
+/// Two generations approximate an LRU: a full generation retires whole, and a
+/// hit in the retired one is promoted.
+#[derive(Default)]
+struct CountCache {
+	recent:  HashMap<u64, u32>,
+	retired: HashMap<u64, u32>,
+}
+
+impl CountCache {
+	fn get(&mut self, key: u64) -> Option<u32> {
+		if let Some(&tokens) = self.recent.get(&key) {
+			return Some(tokens);
 		}
+		let tokens = self.retired.remove(&key)?;
+		self.insert(key, tokens);
+		Some(tokens)
+	}
+
+	fn insert(&mut self, key: u64, tokens: u32) {
+		if self.recent.len() >= CACHE_GENERATION {
+			mem::swap(&mut self.recent, &mut self.retired);
+			self.recent.clear();
+		}
+		self.recent.insert(key, tokens);
 	}
 }
 
@@ -147,6 +185,7 @@ fn utf8_len(units: &[u16]) -> usize {
 #[napi]
 pub struct MessageCounter {
 	metric:         Metric,
+	counts:         RefCell<CountCache>,
 	image:          HookRef,
 	frame:          HookRef,
 	demote:         HookRef,
@@ -165,12 +204,34 @@ impl MessageCounter {
 		};
 		Ok(Self {
 			metric,
+			counts: RefCell::default(),
 			image: options.image.create_ref()?,
 			frame: options.frame.create_ref()?,
 			demote: options.demote.create_ref()?,
 			keeps_thinking: options.keeps_thinking.create_ref()?,
 			json: options.json.create_ref()?,
 		})
+	}
+
+	/// Tokens in one fragment; a long one seen before comes from the cache.
+	fn fragment(&self, units: &[u16]) -> u64 {
+		let encoding = match self.metric {
+			Metric::Bytes => return utf8_len(units).div_ceil(4) as u64,
+			Metric::Tokens(encoding) => encoding,
+		};
+		if units.len() < CACHED_MIN_UNITS {
+			return u64::from(encoding.count(units));
+		}
+		// SAFETY: any `u16` slice reads as `size_of_val` initialized bytes, and
+		// `u8` has no alignment requirement.
+		let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) };
+		let key = xxh64(bytes, 0);
+		if let Some(tokens) = self.counts.borrow_mut().get(key) {
+			return u64::from(tokens);
+		}
+		let tokens = encoding.count(units);
+		self.counts.borrow_mut().insert(key, tokens);
+		u64::from(tokens)
 	}
 
 	/// Tokens a request carrying `message` is charged for it.
@@ -257,7 +318,7 @@ impl Tally<'_, '_> {
 	/// Count `value` as one fragment when it is a string.
 	fn text(&mut self, value: sys::napi_value) -> Result<()> {
 		if let Some(text) = self.js.text(value)? {
-			self.tokens += self.counter.metric.count(&text);
+			self.tokens += self.counter.fragment(&text);
 		}
 		Ok(())
 	}
@@ -273,7 +334,7 @@ impl Tally<'_, '_> {
 		let written = json::write(self.js, value, &mut text);
 		let result = match written {
 			Ok(Json::Written) => {
-				self.tokens += self.counter.metric.count(&text);
+				self.tokens += self.counter.fragment(&text);
 				Ok(())
 			},
 			Ok(Json::Unsupported) => self
@@ -342,7 +403,7 @@ impl Tally<'_, '_> {
 				if let Some(text) = tally.js.text(tally.js.get(block, Key::Text)?)?
 					&& !text.is_empty()
 				{
-					tally.tokens += tally.counter.metric.count(&text);
+					tally.tokens += tally.counter.fragment(&text);
 				}
 				Ok(())
 			},
@@ -441,7 +502,7 @@ impl Tally<'_, '_> {
 								&& !text.is_empty()
 							{
 								if plan.signatures {
-									tally.tokens += tally.counter.metric.count(&text);
+									tally.tokens += tally.counter.fragment(&text);
 								}
 								signed_thinking |= untrusted != Some(index);
 							}
