@@ -545,11 +545,13 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 		if (!extensionRunner.hasHandlers("session_shutdown")) return false;
 		await extensionRunner.emit({
 			type: "session_shutdown",
+			reason: "shutdown",
 		});
 		return true;
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		for (const extension of extensionRunner.getLoadedExtensions()) extension.disposeEvents?.();
 	}
 }
 
@@ -591,6 +593,7 @@ interface ToolRegistrationScope {
 	signal?: AbortSignal;
 	closed: boolean;
 }
+type ToolRegistrationObserver = (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>;
 
 /** One extension's place in its delivery queue for one {@link ExtensionRunner.emit} call. */
 interface DeliveryTurn {
@@ -645,6 +648,11 @@ export interface ExtensionHostUIContext extends ExtensionUIContext {
 	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 }
 
+export interface ExtensionReloadResult {
+	loaded: number;
+	errors: Array<{ path: string; error: string }>;
+}
+
 export class ExtensionRunner {
 	#uiContext: ExtensionHostUIContext;
 	#ownedUi = new Map<string, ExtensionUIContext>();
@@ -686,6 +694,8 @@ export class ExtensionRunner {
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
 	#deliveryTails = new Map<Extension, Promise<void>>();
+	#toolRegistrationObservers = new Set<ToolRegistrationObserver>();
+	#toolRegistrationUnsubscribers = new Map<ToolRegistrationObserver, () => void>();
 	#initialized = false;
 	/** Full load order, captured on the first {@link setSuspendedExtensions} call. */
 	#loadOrder: Extension[] | undefined;
@@ -1082,12 +1092,10 @@ export class ExtensionRunner {
 		this.#mode = mode;
 		this.#initialized = true;
 
-		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
-		// accumulate duplicate global registrations — drop the prior generation before
-		// installing this one's trampolines.
-		this.disposeFileFallbacks();
-		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
-		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
+		// Re-initialize (for example, a mode switch rewiring runtime actions) must not
+		// accumulate process-wide registrations. Reload uses the same path after
+		// replacing the extension set.
+		this.#reinstallFileFallbacks();
 
 		// Drain events buffered by emitCredentialDisabled() before initialize ran. The
 		// spread adds the `type` discriminator — `event` is the pi-ai shape (no `type`).
@@ -1121,6 +1129,14 @@ export class ExtensionRunner {
 				});
 			}
 		});
+	}
+	#reinstallFileFallbacks(): void {
+		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
+		// accumulate duplicate global registrations — drop the prior generation before
+		// installing this one's trampolines.
+		this.disposeFileFallbacks();
+		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
+		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
 	}
 
 	/**
@@ -1427,6 +1443,64 @@ export class ExtensionRunner {
 		return { suspended, resumed };
 	}
 
+	#extensionReloader?: () => Promise<{ extensions: Extension[]; errors: Array<{ path: string; error: string }> }>;
+	#removeReloadedTools?: (names: string[]) => Promise<void>;
+
+	setExtensionReloader(
+		reloader: () => Promise<{ extensions: Extension[]; errors: Array<{ path: string; error: string }> }>,
+		removeTools?: (names: string[]) => Promise<void>,
+	): void {
+		this.#extensionReloader = reloader;
+		this.#removeReloadedTools = removeTools;
+	}
+
+	/** Restart the extension instances while retaining the session and its runtime. */
+	async reloadExtensions(beforeStart?: () => void): Promise<ExtensionReloadResult | null> {
+		const reloader = this.#extensionReloader;
+		if (!this.#initialized || !reloader) return null;
+
+		const previous = this.getLoadedExtensions();
+		try {
+			await this.#emitTo(previous, { type: "session_shutdown", reason: "reload" });
+		} finally {
+			this.clearManagedTimers();
+			this.disposeFileFallbacks();
+			for (const extension of previous) extension.disposeEvents?.();
+		}
+
+		const previousToolNames = new Set(this.getAllRegisteredTools().map(tool => tool.definition.name));
+		const result = await reloader();
+		for (const { path, error } of result.errors) logger.error("Failed to reload extension", { path, error });
+		this.#replaceExtensions(result.extensions);
+		this.#reinstallFileFallbacks();
+		await this.#refreshRegisteredTools();
+		beforeStart?.();
+		await this.emit(this.#sessionStartEvent ?? { type: "session_start" });
+		await this.#removeReloadedTools?.([...previousToolNames].filter(name => !this.getRegisteredTool(name)));
+		return { loaded: result.extensions.length, errors: result.errors };
+	}
+
+	#replaceExtensions(next: readonly Extension[]): void {
+		this.#loadOrder = undefined;
+		this.#suspendedExtensions.clear();
+		for (const unsubscribe of this.#toolRegistrationUnsubscribers.values()) unsubscribe();
+		this.#toolRegistrationUnsubscribers.clear();
+		this.extensions.length = 0;
+		this.extensions.push(...next);
+		for (const observer of this.#toolRegistrationObservers) {
+			this.#toolRegistrationUnsubscribers.set(observer, this.#bindToolRegistrationObserver(observer));
+		}
+		notifyTranscriptPresentersChanged();
+	}
+
+	async #refreshRegisteredTools(): Promise<void> {
+		for (const tool of this.getAllRegisteredTools()) {
+			for (const observer of this.#toolRegistrationObservers) {
+				await observer(tool, AbortSignal.timeout(extensionHandlerTimeoutMs));
+			}
+		}
+	}
+
 	/**
 	 * Call `listener` whenever {@link setSuspendedExtensions} suspends or resumes an extension, so
 	 * a UI can redraw what their renderers and link schemes drew. Returns the unsubscribe.
@@ -1461,7 +1535,17 @@ export class ExtensionRunner {
 	 * promises are drained before the lifecycle handler that registered them
 	 * completes, keeping the model tool snapshot and system prompt coherent.
 	 */
-	onToolRegistered(listener: (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>): () => void {
+	onToolRegistered(listener: ToolRegistrationObserver): () => void {
+		this.#toolRegistrationObservers.add(listener);
+		this.#toolRegistrationUnsubscribers.set(listener, this.#bindToolRegistrationObserver(listener));
+		return () => {
+			this.#toolRegistrationObservers.delete(listener);
+			this.#toolRegistrationUnsubscribers.get(listener)?.();
+			this.#toolRegistrationUnsubscribers.delete(listener);
+		};
+	}
+
+	#bindToolRegistrationObserver(listener: ToolRegistrationObserver): () => void {
 		const subscriptions: Array<{ extension: Extension; listener: ToolRegistrationListener }> = [];
 		const attach = (extension: Extension): ToolRegistrationListener => {
 			const trackRegistration = (pending: Promise<void>): void => {
