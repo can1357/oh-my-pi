@@ -10,6 +10,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
+import { assistantMessage } from "./helpers/tcodingagen17";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode live working label", () => {
@@ -84,5 +85,44 @@ describe("InteractiveMode live working label", () => {
 
 		h.mode.clearWorking("compaction");
 		expect(statusRows()).toEqual([]);
+	});
+
+	it("drops a finished tool's intent, falling back to the latest still-running one even after an ID change (#20313)", async () => {
+		h.mode.isInitialized = true;
+		const ec = h.mode.eventController;
+		const row = () => statusRows().join("\n");
+		const call = (id: string) => ({ type: "toolCall" as const, id, name: "bash", arguments: { command: "date -u" } });
+		const start = (id: string, intent: string) =>
+			ec.handleEvent({ type: "tool_execution_start", toolCallId: id, toolName: "bash", args: {}, intent });
+		const finish = (id: string) =>
+			ec.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "bash",
+				result: { content: [{ type: "text", text: "done" }], details: undefined },
+				isError: false,
+			});
+		await ec.handleEvent({ type: "agent_start" });
+		const streamed = assistantMessage([call("provisional"), call("second"), call("third")], {
+			stopReason: "toolUse",
+		});
+		await ec.handleEvent({ type: "message_start", message: streamed });
+		await ec.syncAssistantMessage(streamed);
+		await start("provisional", "Timing first command");
+		await start("second", "Timing second command");
+		await start("third", "Timing third command");
+		// The provider fills the first call's real id after it started.
+		await ec.handleEvent({
+			type: "message_end",
+			message: { ...streamed, content: [call("final"), call("second"), call("third")] },
+		});
+		expect(row()).toContain("Timing third command");
+
+		await finish("third");
+		expect(row()).toContain("Timing second command");
+		await finish("second");
+		expect(row()).toContain("Timing first command");
+		await finish("final");
+		expect(row()).not.toContain("Timing");
 	});
 });
