@@ -116,13 +116,17 @@ describe.skipIf(process.platform === "win32")("daemon adopted proc units", () =>
 
 			await daemon.kill();
 			const marker = "written while daemon was down";
-			await fs.truncate(out, 768 * 1024);
-			await fs.appendFile(out, `\n${marker}\n`);
+			const limit = 25 * 1024 * 1024;
+			const line = `\n${marker}\n`;
+			await fs.truncate(out, limit);
+			await fs.appendFile(out, line);
 			const conn = await daemon.spawn();
 			const wait = (pattern: string) =>
 				conn.request({ op: "wait", unit: unit.id, for: "ready", pattern, timeoutMs: 0 });
 			expect(await wait(marker)).toMatchObject({ matched: true, match: marker });
-			expect((await conn.describe(unit.id)).outputBytes).toBe((await fs.stat(out)).size);
+			const size = limit + Buffer.byteLength(line);
+			expect((await conn.describe(unit.id)).outputBytes).toBe(size);
+			expect((await fs.stat(out)).size).toBe(size);
 
 			await fs.truncate(out, 384 * 1024);
 			await fs.appendFile(out, "\nrotated log\n");

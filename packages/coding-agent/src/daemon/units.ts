@@ -1968,49 +1968,62 @@ export class UnitTable {
 		const read = (runtime.detachedRead ?? Promise.resolve()).then(async () => {
 			if (launch !== runtime.launch) return;
 			const logPath = path.join(unitLogDir(entry.snapshot.id), LOG_FILE);
+			const ownedLog = !entry.snapshot.adopted;
 			try {
-				const file = await fsp.open(logPath, "r");
+				const file = await fsp.open(logPath, ownedLog ? "r+" : "r");
 				try {
 					const { size } = await file.stat();
 					if (launch !== runtime.launch) return;
 					const truncated = size < entry.outputOffset;
 					if (truncated) {
 						entry.outputOffset = 0;
-						entry.snapshot.outputBytes = 0;
+						if (!ownedLog) entry.snapshot.outputBytes = 0;
 						runtime.readinessBuffer = "";
 					}
-					if (entry.outputOffset === size) return;
 
 					// Recovery and truncation need only a recent window, not a replay of the file.
 					if (mode === "restore" || truncated) {
-						entry.outputOffset = Math.max(entry.outputOffset, size - DETACHED_TAIL_BYTES);
+						const start = Math.max(entry.outputOffset, size - DETACHED_TAIL_BYTES);
+						entry.snapshot.outputBytes += start - entry.outputOffset;
+						entry.outputOffset = start;
 					}
-					const buffer = Buffer.allocUnsafe(Math.min(DETACHED_READ_BYTES, size - entry.outputOffset));
-					const decoder = new TextDecoder();
-					while (launch === runtime.launch && entry.outputOffset < size) {
-						const length = Math.min(buffer.length, size - entry.outputOffset);
-						const { bytesRead } = await file.read(buffer, 0, length, entry.outputOffset);
-						if (launch !== runtime.launch || bytesRead === 0) return;
-						entry.outputOffset += bytesRead;
-						entry.snapshot.outputBytes = entry.outputOffset;
-						const chunk = buffer.subarray(0, bytesRead);
-						const text = sanitizeText(decoder.decode(chunk, { stream: entry.outputOffset < size }));
-						if (mode === "restore") {
-							runtime.readinessBuffer = (runtime.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
-							continue;
+					if (entry.outputOffset < size) {
+						const buffer = Buffer.allocUnsafe(Math.min(DETACHED_READ_BYTES, size - entry.outputOffset));
+						const decoder = new TextDecoder();
+						while (launch === runtime.launch && entry.outputOffset < size) {
+							const length = Math.min(buffer.length, size - entry.outputOffset);
+							const { bytesRead } = await file.read(buffer, 0, length, entry.outputOffset);
+							if (launch !== runtime.launch || bytesRead === 0) return;
+							entry.outputOffset += bytesRead;
+							entry.snapshot.outputBytes += bytesRead;
+							const chunk = buffer.subarray(0, bytesRead);
+							const text = sanitizeText(decoder.decode(chunk, { stream: entry.outputOffset < size }));
+							if (mode === "restore") {
+								runtime.readinessBuffer = (runtime.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
+								continue;
+							}
+							let drains: Promise<void>[] | undefined;
+							for (const tunnel of entry.tunnels) {
+								if (tunnel.send(chunk)) continue;
+								// A slow reader must not queue the backlog or stall the unit indefinitely.
+								(drains ??= []).push(
+									withTimeout(
+										tunnel.drained(),
+										DETACHED_TUNNEL_DRAIN_MS,
+										"Service output tunnel stalled",
+									).catch(() => tunnel.close()),
+								);
+							}
+							this.#trackOutput(entry, launch, text);
+							if (drains) await Promise.all(drains);
 						}
-						let drains: Promise<void>[] | undefined;
-						for (const tunnel of entry.tunnels) {
-							if (tunnel.send(chunk)) continue;
-							// A slow reader must not queue the backlog or stall the unit indefinitely.
-							(drains ??= []).push(
-								withTimeout(tunnel.drained(), DETACHED_TUNNEL_DRAIN_MS, "Service output tunnel stalled").catch(
-									() => tunnel.close(),
-								),
-							);
-						}
-						this.#trackOutput(entry, launch, text);
-						if (drains) await Promise.all(drains);
+					}
+					if (ownedLog && size >= MAX_LOG_BYTES && launch === runtime.launch) {
+						// The child keeps its append fd. Rewind the file offset, not the client cursor.
+						await file.truncate(0);
+						if (launch !== runtime.launch) return;
+						entry.outputOffset = 0;
+						this.#persist(entry);
 					}
 				} finally {
 					await file.close();
