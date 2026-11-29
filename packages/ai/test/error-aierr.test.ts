@@ -154,3 +154,21 @@ it.each<[string | Error, boolean]>([
 ])("matches transient parse diagnostics (%s)", (input, expected) => {
 	expect(AIError.isTransientStreamParseError(input)).toBe(expected);
 });
+
+describe("AIError.isSignedContentRejection (#15377)", () => {
+	const mismatch = "400 invalid_request_error: compaction_content_mismatch: unexpected EOF; quota exceeded";
+	it.each([
+		["an Anthropic compaction mismatch, whatever wording rides along", "anthropic-messages", 400, mismatch, true],
+		[
+			"modified latest-turn thinking",
+			"anthropic-messages",
+			400,
+			"messages.1.content.5: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified",
+			true,
+		],
+		["the same text on a 429", "anthropic-messages", 429, "compaction_content_mismatch", false],
+		["the same text from another API", "openai-responses", 400, mismatch, false],
+	] as const)("%s", (_name, api, errorStatus, errorMessage, expected) => {
+		expect(AIError.isSignedContentRejection(api, { errorStatus, errorMessage })).toBe(expected);
+	});
+});
