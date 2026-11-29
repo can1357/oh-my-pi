@@ -103,4 +103,34 @@ describe("prepareCompaction reset boundary", () => {
 		expect(summarized).toContain("MID assistant");
 		expect(summarized).not.toContain("PRE user");
 	});
+
+	// The context sends a compaction's retained tail from where that tail starts, before an older reset
+	// too, so the next compaction must cover the tail and the turns between the reset and the compaction.
+	test("a compaction whose kept tail starts before the reset still covers that tail", () => {
+		const keptBeforeReset = assistantEntry("PRE kept answer");
+		const entries: SessionEntry[] = [
+			userEntry("PRE request"),
+			keptBeforeReset,
+			resetBoundary(),
+			userEntry("LIVE request"),
+			assistantEntry("LIVE answer"),
+			compaction("KEEP SUMMARY", keptBeforeReset.id),
+			userEntry("TAIL one"),
+			assistantEntry("TAIL one answer"),
+			userEntry("TAIL two"),
+			assistantEntry("TAIL two answer"),
+		];
+		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
+		expect(prep?.previousSummary).toBe("KEEP SUMMARY");
+		const covered = JSON.stringify([
+			...(prep?.messagesToSummarize ?? []),
+			...(prep?.turnPrefixMessages ?? []),
+			...(prep?.recentMessages ?? []),
+		]);
+		expect(covered).toContain("LIVE request");
+		expect(covered).toContain("LIVE answer");
+		expect(covered).toContain("PRE kept answer");
+		// The previous summary already covers what came before the kept tail.
+		expect(covered).not.toContain("PRE request");
+	});
 });
