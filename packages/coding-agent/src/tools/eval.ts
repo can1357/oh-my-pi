@@ -25,7 +25,7 @@ import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
 import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
-import { canSpawnAtDepth } from "../task/types";
+import { canSpawnAtDepth, spawnDepthOf } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import type { ToolSession } from ".";
@@ -303,7 +303,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const backends = resolveAdvertisedEvalBackends(session);
 		const depthAllowsSpawning = canSpawnAtDepth(
 			cfgTaskMaxRecursionDepth.get(session.settings),
-			session.taskDepth ?? 0,
+			spawnDepthOf(session),
 		);
 		const perCallModel = perCallModelEnabled(session.settings, "eval");
 		const perCallModelAdvertisement =

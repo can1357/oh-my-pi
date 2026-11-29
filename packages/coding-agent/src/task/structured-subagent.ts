@@ -62,7 +62,7 @@ import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
-import type { AgentDefinition } from "./types";
+import { type AgentDefinition, spawnDepthOf } from "./types";
 import type {
 	AgentProgress,
 	SingleResult,
@@ -757,6 +757,7 @@ function buildExecutorOptions(
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,
+		parentSpawnDepth: spawnDepthOf(session),
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
