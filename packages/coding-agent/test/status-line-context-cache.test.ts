@@ -92,7 +92,7 @@ describe("status line context usage", () => {
 			getContextUsage: () => ({ tokens, contextWindow: window, percent: 0 }),
 			getPromptCacheStatus: (_now: number, nextTokens: number) => ({ nextTokens }),
 		});
-		const line = statusLine(session, { leftSegments: ["cache"], rightSegments: [] });
+		const line = statusLine(session, { preset: "custom", leftSegments: ["cache"], rightSegments: [] });
 		const delta = async () => {
 			emit("message_update");
 			vi.advanceTimersByTime(100);
@@ -169,6 +169,18 @@ describe("status line context usage", () => {
 		tokens = 420;
 		await step("message_end");
 		expect(live.facts()).toMatchObject({ jobs: 0, context: { tokens } });
+	});
+
+	it("reads the prompt-cache status for a built-in preset that shows the cache segment (#20911)", () => {
+		const session = statusSession({
+			getContextUsage: () => ({ tokens: 300, contextWindow: 20_000, percent: 1.5 }),
+			getPromptCacheStatus: (_now: number, nextTokens: number) => ({ nextTokens }),
+		});
+		// Stored custom lists without `cache` must not hide the preset's own `cache` segment.
+		const line = statusLine(session, { preset: "nerd", leftSegments: ["model"], rightSegments: [] });
+		expect(line.facts()).toMatchObject({ promptCache: { nextTokens: 300 } });
+		line.previewSettings({ preset: "custom" });
+		expect(line.facts().promptCache).toBeUndefined();
 	});
 
 	it.each([

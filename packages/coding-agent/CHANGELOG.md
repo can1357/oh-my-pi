@@ -77,6 +77,7 @@
 - Tall SVG figures and charts no longer render as a blank gap on short SIXEL and iTerm2 terminals: they are sized to fit above the composer ([#20977](https://github.com/can1357/oh-my-pi/issues/20977)).
 - `--resume <id>`, `/resume <id>` and other explicit id lookups now find Chrome side panel sessions, which only the picker, `--continue` and session lists hide ([#20865](https://github.com/can1357/oh-my-pi/issues/20865)).
 - Selective commits: a bare `take(path)` now refuses, naming the units, when it would add `pre-existing` lines or another agent's lines to the commit ([#20036](https://github.com/can1357/oh-my-pi/issues/20036), [#20221](https://github.com/can1357/oh-my-pi/pull/20221) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- The `cache` status segment shows again under the built-in `nerd` and `full` presets, and the preset's `hostname`, `time` and `time_spent` segments update on their own again ([#20911](https://github.com/can1357/oh-my-pi/issues/20911)).
 
 ## [19.3.0] - 2026-11-28
 
