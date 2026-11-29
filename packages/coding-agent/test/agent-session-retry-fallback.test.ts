@@ -1865,13 +1865,17 @@ describe("AgentSession retry fallback", () => {
 		},
 	);
 
-	it("surfaces immutable Anthropic thinking errors without retry fallback", async () => {
-		const immutableThinkingError =
-			"400 invalid_request_error: messages.1.content.5: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified";
+	// Signed content Anthropic rejects as modified fails identically on retry, fallback or compaction (#15377).
+	it.each([
+		"400 invalid_request_error: messages.1.content.5: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified",
+		"400 invalid_request_error: compaction_content_mismatch: signed compaction content was modified",
+		"400 invalid_request_error: compaction_content_mismatch: prompt is too long",
+		"400 invalid_request_error: compaction_content_mismatch: signed compaction content was modified; quota exceeded",
+	])("surfaces a signed-content rejection without retry, fallback or compaction: %s", async immutableThinkingError => {
 		const run = h.fallback({
 			chains: { "anthropic/*": [OPUS] },
 			roles: {},
-			settings: { "retry.baseDelayMs": 1 },
+			settings: { "retry.baseDelayMs": 1, "compaction.enabled": true },
 			respond: (_model, { attempt }) => (attempt === 0 ? SIGNED_SEED : { throw: immutableThinkingError }),
 		});
 
