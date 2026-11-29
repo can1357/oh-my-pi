@@ -5,6 +5,7 @@
 ### Added
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Added `getPrivateTempDir(prefix, uid)` for an account's own directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir; `getTestTempDir()` builds on it ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 

@@ -5,6 +5,12 @@
 ### Added
 
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
+- Indexed session storage backends can implement `writeFullStream` to receive session rewrites as a stream instead of one transcript-sized string ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
+- Indexed session storage backends can implement `appendBatch` to store queued transcript lines in one write ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
+
+### Changed
+
+- On SQL, Redis and SDK indexed session storage, a turn pauses before its next model request or tool result while its store has more than 64 MiB of transcript appends queued; custom session storages can opt in with `waitForAppendAdmission` ([#20735](https://github.com/can1357/oh-my-pi/pull/20735) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
