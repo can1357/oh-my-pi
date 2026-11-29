@@ -594,7 +594,12 @@ describe("TermBackend main surface", () => {
 	 * and a one-row composer.
 	 */
 	function covered(
-		options: { rows?: number; main?: () => unknown; fit?: boolean; block?: "fits" | "plain" } = {},
+		options: {
+			rows?: number;
+			main?: () => unknown;
+			fit?: boolean;
+			block?: "fits" | "plain" | (() => "fits" | "plain");
+		} = {},
 	) {
 		const paints = { count: 0 };
 		defineRolePainter("rows", "test.cover", (node, cx) => {
@@ -602,8 +607,9 @@ describe("TermBackend main surface", () => {
 			const all = (node.props() as { lines: readonly string[] }).lines;
 			// A fitting cover keeps its top rows when the dock gives it a height.
 			const rows = options.fit && cx.height !== undefined ? all.slice(0, cx.height) : all;
-			if (options.block === "plain") return { rows };
-			return options.block === "fits" ? { rows, fits: true } : { rows, covering: rows.length };
+			const kind = typeof options.block === "function" ? options.block() : options.block;
+			if (kind === "plain") return { rows };
+			return kind === "fits" ? { rows, fits: true } : { rows, covering: rows.length };
 		});
 		const driver = new FakeDriver();
 		if (options.rows) driver.rows = options.rows;
@@ -686,6 +692,17 @@ describe("TermBackend main surface", () => {
 		const before = paints.count;
 		show(lines("c", 8));
 		expect(paints.count - before).toBe(1);
+		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);
+		backend.stop();
+	});
+
+	it("gives a block that stops fitting its natural height back", () => {
+		const kind = signal<"fits" | "plain">("fits");
+		const { backend, show, screen } = covered({ fit: true, block: kind });
+		show(lines("c", 8));
+		expect(screen()).toEqual([...lines("c", 5), ">"]);
+		kind.set("plain");
+		backend.renderNow();
 		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);
 		backend.stop();
 	});
