@@ -139,6 +139,13 @@ describe("scanRenderability", () => {
 		expect(res.unrenderableRatio).toBe(0);
 	});
 
+	it("drops several uncoverable glyphs scattered among covered ones", () => {
+		const text = `${"a".repeat(250)}\u{378}${"b".repeat(250)}\u{380}${"c".repeat(250)}\u{381}`;
+		const res = snapcompact.scanRenderability(text);
+		expect(res.isSafe).toBe(true);
+		expect(res.unrenderableRatio).toBeCloseTo(3 / 753, 5);
+	});
+
 	it("ignores whitespace, ANSI, and zero-width markers in ratio calculations", () => {
 		// \u001b[31m is ANSI.
 		// \u000e \u000f are DIM markers.
@@ -1180,7 +1187,7 @@ describe("compact", () => {
 		expect(archive?.truncatedChars).toBe(0);
 	});
 
-	it("frames a history whose few uncoverable characters print as ?", async () => {
+	it("frames a history whose few uncoverable characters print as ? without rewriting its text", async () => {
 		const text = `${"readable history ".repeat(200)}\u{378} tail`;
 		const result = await snapcompact.compact(makePreparation({ messagesToSummarize: [createUserMessage(text)] }), {
 			frameSize: TEST_FRAME_SIZE,
@@ -1188,8 +1195,10 @@ describe("compact", () => {
 		});
 		const archive = snapcompact.getPreservedArchive(result.preserveData);
 		expect(archive?.frames.length).toBeGreaterThan(0);
-		expect(archive?.text).toContain("? tail");
-		expect(archive?.text).not.toContain("\u{378}");
+		// The stored source and the plain-text edge keep the character; only frame pixels fall back.
+		expect(archive?.text).toContain("\u{378} tail");
+		expect(archive?.textTail).toContain("\u{378} tail");
+		expect(archive?.text).not.toContain("? tail");
 	});
 
 	it("re-renders later compactions from the kept source text", async () => {

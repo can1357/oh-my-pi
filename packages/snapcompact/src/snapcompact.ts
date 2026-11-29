@@ -1343,26 +1343,30 @@ const FALLBACK_GLYPH = "?";
 /** Largest share of graphic characters that may degrade to {@link FALLBACK_GLYPH} before the transcript stays text. */
 const MAX_FALLBACK_RATIO = 0.05;
 
-/** Text drawable with one installed face, after unreachable characters fell back to `?`. */
-interface FittedText {
-	text: string;
-	fontId: number;
-	/** Share of graphic characters replaced by the fallback glyph. */
-	fallbackRatio: number;
-}
-
 /** Layout and ink-toggle characters: they take no glyph from the face. */
 const LAYOUT_CHARS: ReadonlySet<string> = new Set([" ", "\n", DIM_ON, DIM_OFF, NEWLINE_GLYPH]);
 
+/** One installed face for a transcript, and the characters it cannot draw. Built by {@link fitToSingleFont}; applied to text by {@link applyFit}. */
+interface FontFit {
+	fontId: number;
+	/** Characters printed as {@link FALLBACK_GLYPH}. */
+	dropped: ReadonlySet<string>;
+	/** Whether {@link applyFit} changes text: a character falls back, or an undrawable scalar is removed. */
+	rewrites: boolean;
+	/** Share of graphic characters that fell back to {@link FALLBACK_GLYPH}. */
+	fallbackRatio: number;
+}
+
 /**
- * Fit normalized text to one installed face. A face that covers every character
- * is used as is. Otherwise the characters are admitted most frequent first (ASCII
- * always first), each only if some face still covers the admitted set, and the
- * rest print as `?`: a handful of stray glyphs must not veto the whole transcript.
- * Marks and other scalars the cell renderer cannot draw are dropped. Null when
- * no face covers even plain ASCII.
+ * Pick one installed face for normalized text. A face that covers every character
+ * is used as is. Otherwise ASCII is admitted first, then the other characters most
+ * frequent first, each only while some face still covers the admitted set; the rest
+ * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.
+ * Noncharacters and other scalars the renderer cannot draw are removed without
+ * counting (`normalize` already folds combining marks away). Null when no face
+ * covers even plain ASCII.
  */
-function fitToSingleFont(normalized: string): FittedText | null {
+function fitToSingleFont(normalized: string): FontFit | null {
 	const counts = new Map<string, number>();
 	let graphics = 0;
 	let undrawable = false;
@@ -1375,50 +1379,60 @@ function fitToSingleFont(normalized: string): FittedText | null {
 		graphics++;
 		counts.set(ch, (counts.get(ch) ?? 0) + 1);
 	}
-	if (counts.size === 0) counts.set(FALLBACK_GLYPH, 0);
 
+	let admitted = FALLBACK_GLYPH;
+	const rest: string[] = [];
+	for (const ch of counts.keys()) {
+		if (ch.codePointAt(0)! < 0x80) admitted += ch;
+		else rest.push(ch);
+	}
+	let fontId = resolveSnapcompactFont(admitted);
+	if (fontId == null) return null;
+	rest.sort((a, b) => counts.get(b)! - counts.get(a)!);
+
+	// Coverable sets are closed under subsets, so admitting a whole chunk at once
+	// picks exactly what one-by-one admission would; only a chunk that fails is split.
 	const dropped = new Set<string>();
-	let fontId = resolveSnapcompactFont([...counts.keys()].join(""));
-	if (fontId == null) {
-		const ascii = [FALLBACK_GLYPH];
-		const rest: string[] = [];
-		for (const ch of counts.keys()) {
-			if (ch === FALLBACK_GLYPH) continue;
-			(ch.codePointAt(0)! < 0x80 ? ascii : rest).push(ch);
-		}
-		fontId = resolveSnapcompactFont(ascii.join(""));
-		if (fontId == null) return null;
-		rest.sort((a, b) => counts.get(b)! - counts.get(a)!);
-		let admitted = ascii.join("");
-		for (const ch of rest) {
-			const next = resolveSnapcompactFont(admitted + ch);
-			if (next == null) dropped.add(ch);
-			else {
-				admitted += ch;
-				fontId = next;
-			}
+	const pending: string[][] = rest.length > 0 ? [rest] : [];
+	for (let chunk = pending.pop(); chunk; chunk = pending.pop()) {
+		const covering = resolveSnapcompactFont(admitted + chunk.join(""));
+		if (covering != null) {
+			admitted += chunk.join("");
+			fontId = covering;
+		} else if (chunk.length === 1) {
+			dropped.add(chunk[0]);
+		} else {
+			const mid = chunk.length >> 1;
+			pending.push(chunk.slice(mid), chunk.slice(0, mid));
 		}
 	}
 
 	let fallbackCount = 0;
 	for (const ch of dropped) fallbackCount += counts.get(ch)!;
-	let text = normalized;
-	if (dropped.size > 0 || undrawable) {
-		const out: string[] = [];
-		for (const ch of normalized) {
-			if (LAYOUT_CHARS.has(ch)) out.push(ch);
-			else if (UNRENDERABLE.test(ch)) continue;
-			else out.push(dropped.has(ch) ? FALLBACK_GLYPH : ch);
-		}
-		text = out.join("");
-	}
-	return { text, fontId, fallbackRatio: graphics > 0 ? fallbackCount / graphics : 0 };
+	return {
+		fontId,
+		dropped,
+		rewrites: dropped.size > 0 || undrawable,
+		fallbackRatio: graphics > 0 ? fallbackCount / graphics : 0,
+	};
 }
 
 /** {@link fitToSingleFont} that also refuses a transcript too degraded to read. */
-function fitForFrames(normalized: string): FittedText | null {
-	const fitted = fitToSingleFont(normalized);
-	return fitted && fitted.fallbackRatio <= MAX_FALLBACK_RATIO ? fitted : null;
+function fitForFrames(normalized: string): FontFit | null {
+	const fit = fitToSingleFont(normalized);
+	return fit && fit.fallbackRatio <= MAX_FALLBACK_RATIO ? fit : null;
+}
+
+/** Text as the fit's face will draw it. Only for text headed into a frame: stored and plain text keeps every character. */
+function applyFit(text: string, fit: FontFit): string {
+	if (!fit.rewrites) return text;
+	const out: string[] = [];
+	for (const ch of text) {
+		if (LAYOUT_CHARS.has(ch)) out.push(ch);
+		else if (UNRENDERABLE.test(ch)) continue;
+		else out.push(fit.dropped.has(ch) ? FALLBACK_GLYPH : ch);
+	}
+	return out.join("");
 }
 
 /** Whether the printable text can be drawn with one installed face. */
@@ -1433,9 +1447,9 @@ export interface RenderabilityScan {
 export function scanRenderability(text: string): RenderabilityScan {
 	const normalized = normalize(text);
 	if (normalized.length === 0) return { isSafe: true, unrenderableRatio: 0 };
-	const fitted = fitToSingleFont(normalized);
-	if (!fitted) return { isSafe: false, unrenderableRatio: 1 };
-	return { isSafe: fitted.fallbackRatio <= MAX_FALLBACK_RATIO, unrenderableRatio: fitted.fallbackRatio };
+	const fit = fitToSingleFont(normalized);
+	if (!fit) return { isSafe: false, unrenderableRatio: 1 };
+	return { isSafe: fit.fallbackRatio <= MAX_FALLBACK_RATIO, unrenderableRatio: fit.fallbackRatio };
 }
 
 // ============================================================================
@@ -1691,8 +1705,9 @@ function renderedChars(text: string, shape: Shape, geo: Geometry): number {
 	return count;
 }
 
-/** Render one snapcompact frame from already-normalized text. Doc shapes
- *  (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
+/** Render one snapcompact frame from already-normalized text. Unlike {@link renderMany} and
+ *  {@link compact}, nothing falls back to `?` here: the text must be covered by one installed
+ *  face as is. Doc shapes (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
 export async function render(text: string, shape: Shape, size: number = shape.frameSize): Promise<RenderedFrame> {
 	const fontId = fontForText(text);
 	if (fontId == null) throw new Error("No installed font covers the snapcompact text");
@@ -1739,9 +1754,12 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 	const shape = options?.shape ?? resolveShapeForText(text, options?.model);
 	const frameSize = options?.frameSize ?? shape.frameSize;
 	const geo = geometry(shape, frameSize);
-	const fitted = fitForFrames(normalize(text));
-	if (!fitted?.text) return [];
-	const { text: normalized, fontId } = fitted;
+	const normalizedText = normalize(text);
+	const fit = normalizedText ? fitForFrames(normalizedText) : null;
+	if (!fit) return [];
+	const normalized = applyFit(normalizedText, fit);
+	if (!normalized) return [];
+	const { fontId } = fit;
 	const cap = options?.maxFrames;
 	// Build the per-frame texts in order first (cheap, synchronous), then fan
 	// the native PNG renders out concurrently — render() is async/off-thread,
@@ -1775,9 +1793,11 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 export function frames(text: string, options?: Pick<RenderManyOptions, "shape" | "model" | "frameSize">): number {
 	const shape = options?.shape ?? resolveShapeForText(text, options?.model);
 	const geo = geometry(shape, options?.frameSize ?? shape.frameSize);
-	const fitted = fitForFrames(normalize(text));
-	if (!fitted?.text) return 0;
-	const normalized = fitted.text;
+	const normalizedText = normalize(text);
+	const fit = normalizedText ? fitForFrames(normalizedText) : null;
+	if (!fit) return 0;
+	const normalized = applyFit(normalizedText, fit);
+	if (!normalized) return 0;
 	const wideCells = usesWideCells(shape);
 	if (shape.columns === 2) return Math.ceil(wrap(normalized, geo.cols, wideCells).length / (2 * geo.rows));
 	return paginateCells(normalized, geo.capacity, geo.cols, wideCells).length;
@@ -2570,15 +2590,12 @@ export async function compact<TMessage = Message>(
 		const serialized = serializeConversation(llmMessages, options);
 		const previousArchive = getPreservedArchive(previousPreserveData);
 		const excludeThinking = options?.includeThinking === false;
-		const { text: archiveSourceText, includedPreviousSummary } = archiveSource(
+		const { text: archiveText, includedPreviousSummary } = archiveSource(
 			serialized,
 			previousArchive,
 			previousSummary,
 			excludeThinking,
 		);
-		// Characters no single face shares with the rest print as `?`; a history too degraded for that stays text.
-		const fitted = archiveSourceText ? fitForFrames(archiveSourceText) : null;
-		const archiveText = fitted?.text ?? archiveSourceText;
 		const baseShape = options?.shape ?? resolveShapeForText(archiveText, options?.model);
 		const frameSize = options?.frameSize ?? baseShape.frameSize;
 		const high = frameSize === baseShape.frameSize ? baseShape : { ...baseShape, frameSize };
@@ -2598,33 +2615,25 @@ export async function compact<TMessage = Message>(
 					(excludeThinking ? unscopedTailLength(previousArchive) : 0)
 				: 0);
 
-		return {
-			archiveText,
-			fontId: fitted?.fontId ?? null,
-			high,
-			low,
-			maxFrames,
-			droppedChars,
-			includedPreviousSummary,
-		};
+		return { archiveText, high, low, maxFrames, droppedChars, includedPreviousSummary };
 	});
 	await Bun.sleep(0);
 
 	const { high, includedPreviousSummary } = source;
 	const planned = withLoopPhase(COMPACT_LOOP_PHASE, () => {
-		const { archiveText, fontId } = source;
+		const { archiveText } = source;
 		const newFrames: Promise<Frame>[] = [];
-		if (fontId == null) {
-			const layout: ArchiveLayout = {
-				frames: [],
-				textHead: archiveText,
-				textTail: "",
-				keptText: archiveText,
-				truncatedChars: 0,
-			};
-			return { layout, newFrames, dimOpen: false };
-		}
+		const textOnly = (): { layout: ArchiveLayout; newFrames: Promise<Frame>[]; dimOpen: boolean } => ({
+			layout: { frames: [], textHead: archiveText, textTail: "", keptText: archiveText, truncatedChars: 0 },
+			newFrames,
+			dimOpen: false,
+		});
+		if (!archiveText) return textOnly();
 		const layout = planArchive(archiveText, high, source.low, source.maxFrames);
+		// Only the imaged middle needs a face. The text edges and the stored source keep every
+		// character, so a later compaction on a machine with more fonts still sees the original.
+		const fit = fitForFrames(layout.frames.map(frame => frame.text).join(""));
+		if (!fit) return textOnly();
 		// Re-render the planned frames, carrying any open dim span across every
 		// boundary: textHead → frames → textTail.
 		let dimOpen = layout.textHead.lastIndexOf(DIM_ON) > layout.textHead.lastIndexOf(DIM_OFF);
@@ -2633,18 +2642,20 @@ export async function compact<TMessage = Message>(
 			dimOpen = pageText.lastIndexOf(DIM_ON) > pageText.lastIndexOf(DIM_OFF);
 			if (planned.shape.stopwordDim) pageText = dimStopwords(pageText);
 			newFrames.push(
-				renderWithFont(pageText, planned.shape, planned.shape.frameSize, fontId).then(rendered => ({
-					data: rendered.data,
-					mimeType: "image/png",
-					cols: rendered.cols,
-					rows: rendered.rows,
-					chars: rendered.chars,
-					variant: planned.shape.variant,
-					lineRepeat: planned.shape.lineRepeat,
-					...(planned.shape.columns === 2 ? { columns: 2 } : {}),
-					...(planned.shape.stopwordDim ? { stopwordDim: true } : {}),
-					...(planned.shape.imageDetail ? { detail: planned.shape.imageDetail } : {}),
-				})),
+				renderWithFont(applyFit(pageText, fit), planned.shape, planned.shape.frameSize, fit.fontId).then(
+					rendered => ({
+						data: rendered.data,
+						mimeType: "image/png",
+						cols: rendered.cols,
+						rows: rendered.rows,
+						chars: rendered.chars,
+						variant: planned.shape.variant,
+						lineRepeat: planned.shape.lineRepeat,
+						...(planned.shape.columns === 2 ? { columns: 2 } : {}),
+						...(planned.shape.stopwordDim ? { stopwordDim: true } : {}),
+						...(planned.shape.imageDetail ? { detail: planned.shape.imageDetail } : {}),
+					}),
+				),
 			);
 		}
 		return { layout, newFrames, dimOpen };
