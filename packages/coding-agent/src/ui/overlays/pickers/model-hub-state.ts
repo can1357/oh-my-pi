@@ -1185,17 +1185,18 @@ export class ModelHubState {
 			}
 		}
 		// Fallback chains are consumed by chat-section roles, so `fallbacks:*`
-		// (keyed by a model or its whole provider) and `retry-fallback` are only
-		// offered when any chat-section role accepts the model. A kind-section
-		// model (image, judge, …) must never become a chat-section fallback or a
-		// chain key. Regression: #20897.
+		// (keyed by a model or its whole provider) is only offered when any
+		// chat-section role accepts the model. A kind-section model (image,
+		// judge, …) must never become a chat-section fallback or a chain key.
+		// Regression: #20897.
 		if (this.#acceptedByChatSectionRole(item.model)) {
 			chips.push(
 				{ label: `fallbacks:${item.model.id}`, action: "fallbackModel" },
 				{ label: `fallbacks:${item.model.provider}/*`, action: "fallbackProvider" },
-				{ label: "fallback", action: "fallback" },
 			);
 		}
+		// `retry-fallback` appends to the default chain: only models `default` accepts.
+		if (this.source.getRoleInfo("default").accepts(item.model)) chips.push({ label: "fallback", action: "fallback" });
 		this.#strip = { kind: "role", item, chips, index: 0, returnToRoles: false };
 	}
 
