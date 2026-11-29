@@ -104,16 +104,12 @@ describe("session status line", () => {
 		expect(line.facts().context).toEqual({ window: 128000, tokens: 42, percent: (42 / 128000) * 100 });
 	});
 
-	it("shows primary and advisor costs separately", () => {
+	it("shows primary and advisor costs separately, omitting an advisor that was never active", () => {
 		const text = statusText(makeSession(false, { cost: 2.67, advisorCost: 0.41, usingSubscription: true }));
-		expect(text).toContain("2.67");
-		expect(text).toContain("0.41");
+		expect(text.indexOf("2.67")).toBeGreaterThanOrEqual(0);
 		expect(text.indexOf("2.67")).toBeLessThan(text.indexOf("0.41"));
-	});
-
-	it("omits advisor cost when the advisor has never been active", () => {
-		const text = statusText(makeSession(false, { cost: 2.67, usingSubscription: true }));
-		expect(text).toContain("2.67");
-		expect(text).not.toContain("0.41");
+		const solo = statusText(makeSession(false, { cost: 2.67, usingSubscription: true }));
+		expect(solo).toContain("2.67");
+		expect(solo).not.toContain("0.41");
 	});
 });
