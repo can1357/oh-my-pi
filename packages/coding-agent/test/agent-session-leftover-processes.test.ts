@@ -315,6 +315,27 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(alive(leaf)).toBe(true);
 	});
 
+	it("leaves a daemon that detached itself out of the reminder and the session-end kill", async () => {
+		const session = createSession({});
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const dir = tempDir.path();
+		await Bun.write(path.join(dir, "sleeper.ts"), "await Bun.sleep(300_000);\n");
+		// As `ovnfs start` does: setsid the daemon and exit. The daemon keeps the inherited tag.
+		await Bun.write(
+			path.join(dir, "daemonize.ts"),
+			'Bun.spawn([process.execPath, `${import.meta.dir}/sleeper.ts`, "daemon"], { detached: true, stdio: ["ignore", "ignore", "ignore"] }).unref();\n',
+		);
+		await runTagged(`'${process.execPath}' daemonize.ts`);
+		const daemon = await pidOf(command => command.endsWith("sleeper.ts daemon"), "the detached daemon");
+
+		textOnlyStop(session);
+		await session.waitForIdle();
+		expect(reminders()).toEqual([]);
+
+		await session.dispose();
+		expect(alive(daemon)).toBe(true);
+	});
+
 	it("does not remind subagents", async () => {
 		const session = createSession({ agentKind: "sub" });
 		vi.spyOn(session.agent, "continue").mockResolvedValue();

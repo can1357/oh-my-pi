@@ -3,7 +3,7 @@ import { ownedTagged } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import type { TaggedProcess } from "@oh-my-pi/pi-natives";
 
 function proc(pid: number, startedAt: number, envValue?: string): TaggedProcess {
-	return { pid, ppid: 1, startedAt, command: `cmd ${pid}`, ignoresHangup: false, stopped: false, envValue };
+	return { pid, ppid: 1, sid: pid, startedAt, command: `cmd ${pid}`, ignoresHangup: false, stopped: false, envValue };
 }
 
 describe("ownedTagged", () => {
