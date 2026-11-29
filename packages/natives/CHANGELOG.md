@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the bash tool's built-in `grep` with a context option (`-A`, `-B`, `-C`, a count of 0 too) printing no `--` between the groups of lines of two inputs; as GNU grep does, an input's first group now follows the group separator whenever an earlier input selected a line ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the shell's built-in `grep -P` matching a digit outside ASCII, such as `٣`, with `\d`: `\d` now matches only the ASCII digits 0–9 in every locale, as in GNU grep ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
