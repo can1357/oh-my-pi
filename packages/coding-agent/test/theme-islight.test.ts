@@ -99,9 +99,14 @@ describe("getResolvedThemeColors HTML export defaults", () => {
 
 		const { export: _ignoredExport, ...themeWithoutExport } = builtinThemes().porcelain;
 		const customThemeName = "light-status-dark-export-derived";
+		// A light theme whose user-message background is dark enough to derive dark export surfaces.
 		await Bun.write(
 			path.join(getCustomThemesDir(), `${customThemeName}.json`),
-			JSON.stringify({ ...themeWithoutExport, name: customThemeName }),
+			JSON.stringify({
+				...themeWithoutExport,
+				name: customThemeName,
+				colors: { ...themeWithoutExport.colors, userMessageBg: "#5070a0" },
+			}),
 		);
 
 		const vars = await generateThemeVars(customThemeName);
