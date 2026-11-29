@@ -102,10 +102,26 @@ function rosterScanError(error: unknown): string {
 
 /** Whether `sessionFile` is the root transcript or lives in its artifacts tree. */
 export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: string): boolean {
-	const file = path.resolve(sessionFile);
-	const root = path.resolve(rootSessionFile);
-	const artifactRoot = root.slice(0, -".jsonl".length);
-	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
+	return resolvedFileInSessionTree(path.resolve(sessionFile), sessionTreeRoot(rootSessionFile));
+}
+
+/** A root transcript resolved once, to test many transcripts against it; see {@link resolvedFileInSessionTree}. */
+export interface SessionTreeRoot {
+	/** The resolved root transcript. */
+	readonly file: string;
+	/** Its artifacts directory, with a trailing separator. */
+	readonly artifactsPrefix: string;
+}
+
+/** Resolve `rootSessionFile` for {@link resolvedFileInSessionTree}. */
+export function sessionTreeRoot(rootSessionFile: string): SessionTreeRoot {
+	const file = path.resolve(rootSessionFile);
+	return { file, artifactsPrefix: `${file.slice(0, -".jsonl".length)}${path.sep}` };
+}
+
+/** {@link sessionFileBelongsToRoot} for an already-resolved `file` and root. */
+export function resolvedFileInSessionTree(file: string, root: SessionTreeRoot): boolean {
+	return file === root.file || file.startsWith(root.artifactsPrefix);
 }
 
 /**

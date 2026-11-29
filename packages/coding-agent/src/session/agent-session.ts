@@ -548,8 +548,8 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
-import { type AiuTotals, sessionAiu } from "./aiu-billing";
-import { sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import type { AiuTotals } from "./aiu-billing";
+import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
@@ -1119,6 +1119,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
 		return this.#extensionRoots();
+	}
+
+	/**
+	 * The provider behind {@link effectiveExtensionRoots}: on a worker, a main-thread
+	 * function's proxy when the policy is inherited across threads (main evaluates it itself).
+	 */
+	get extensionRootsProvider(): () => EffectiveExtensionRoots {
+		return this.#extensionRoots;
 	}
 
 	/** Parent-imported extension factories, forwarded to session forks (`/tan`) to rebind runtime providers. */
@@ -16121,14 +16129,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return aiu ? { ...stats, aiu } : stats;
 	}
 
+	/** {@link getSessionStats} without `aiu`, the one part that reads the registry (see {@link getSessionAiu}). */
+	getSessionStatsWithoutAiu(): SessionStats {
+		return this.#stats.getSessionStats();
+	}
+
 	/**
 	 * The session's server-reported AI credits: its own recorded calls (assistant messages and
 	 * `model_usage`, from the usage index) plus its subagent tree's (see {@link getSubagentTreeSpend}).
 	 * Advisors bill apart, as their dollars do. Undefined until a call reported a charge or missed its frame.
 	 */
 	getSessionAiu(): AiuTotals | undefined {
-		const usage = this.sessionManager.getUsageStatistics();
-		return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, this.getSubagentTreeSpend().aiu);
+		return sessionTreeAiu(this.sessionManager.getUsageStatistics(), this.getSubagentTreeSpend());
 	}
 
 	/**

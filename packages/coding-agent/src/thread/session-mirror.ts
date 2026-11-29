@@ -1,9 +1,10 @@
 /**
  * Wire model of agent sessions homed on another thread.
  *
- * A worker's `SessionPublisher` pushes a {@link SessionMirrorState} (plus the
+ * A worker's `SessionPublisher` pushes a {@link PublishedSessionState} (plus the
  * message list and, while watched, the event stream) to the main thread, where
- * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it.
+ * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it,
+ * deriving on main what reads main-owned data (see {@link PublishedSessionState}).
  * Workers reach sessions homed elsewhere through `PeerAgentSession`, which
  * reads the same fields from main through {@link SessionBridgeProtocol.read}.
  *
@@ -16,8 +17,8 @@
  * {@link toWireData}, which strips functions and flattens foreign class
  * instances so a session's state never drags live objects across a link. The
  * exceptions are main-owned objects a worker session was built over (its
- * model registry, async job manager, settings), which travel back to main as
- * references to the originals.
+ * model registry, async job manager, settings, extension-root provider), which
+ * travel back to main as references to the originals.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
@@ -195,6 +196,24 @@ export interface SessionMirrorState {
 	effectiveExtensionRoots: EffectiveExtensionRoots;
 }
 
+/**
+ * What a worker's publisher keeps main's mirror of one session current with:
+ * {@link SessionMirrorState} minus what main derives from its own data, so a
+ * flush never reads main synchronously. The mirror adds the subagent tree's AI
+ * credits to `ownSessionStats` from main's registry, and evaluates a main-owned
+ * extension-root provider on main.
+ */
+export interface PublishedSessionState extends Omit<SessionMirrorState, "sessionStats" | "effectiveExtensionRoots"> {
+	/** `getSessionStats()` without `aiu`, whose subagent-tree part main sums from its registry. */
+	ownSessionStats: SessionStats;
+	/**
+	 * The session's extension roots: the provider itself when it is main's own
+	 * (a worker spawn's or revive's inherited policy, sent back as the original),
+	 * otherwise the value the worker-local provider returned.
+	 */
+	extensionRoots: EffectiveExtensionRoots | (() => EffectiveExtensionRoots);
+}
+
 /** One field of {@link SessionMirrorState}. */
 export type SessionStateField = keyof SessionMirrorState;
 
@@ -313,7 +332,7 @@ export interface SessionOpened {
 	readonly agentId: string | undefined;
 	/** The worker's publisher, imported on main as a `SessionHostClient`. */
 	readonly host: object;
-	readonly state: SessionMirrorState;
+	readonly state: PublishedSessionState;
 	readonly messages: AgentMessage[];
 	/** Main registry the session's registry mirrors; null when the worker built its own. */
 	readonly modelRegistry: ModelRegistry | null;
@@ -389,7 +408,7 @@ export type SessionHostProtocol = {
  */
 export type SessionBridgeProtocol = {
 	opened: RpcMethod<[opened: SessionOpened], void>;
-	patch: RpcMethod<[key: string, patch: Partial<SessionMirrorState>], void>;
+	patch: RpcMethod<[key: string, patch: Partial<PublishedSessionState>], void>;
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
 	event: RpcMethod<

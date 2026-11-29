@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import type { AgentRecordLike } from "../registry/agent-hub-types";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
@@ -10,7 +11,14 @@ import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { isSessionTreeRef, registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	isSessionTreeRef,
+	registerPersistedSubagents,
+	resolvedFileInSessionTree,
+	sessionTreeRoot,
+} from "../registry/persisted-agents";
+import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
@@ -82,7 +90,8 @@ export function sumSubagentTreeCost(args: {
 	rootSessionFile: string | undefined;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
 }): AgentTreeSpend {
-	const { observers, rootSessionFile, sessionCosts } = args;
+	const { observers, sessionCosts } = args;
+	const root = args.rootSessionFile === undefined ? undefined : sessionTreeRoot(args.rootSessionFile);
 	const rows: AgentRef[] = [];
 	const observedById = new Map<string, ObservableSession>();
 	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
@@ -95,11 +104,40 @@ export function sumSubagentTreeCost(args: {
 		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
 		const observed = observers?.getSession(ref.id);
 		const inTree = ref.sessionFile
-			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+			? root !== undefined && resolvedFileInSessionTree(resolvedSessionFile(ref, ref.sessionFile), root)
 			: observed !== undefined;
 		if (!inTree) continue;
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);
 	}
 	return aggregateCost({ rows, observedById, sessionCosts });
+}
+
+/** Resolved transcript of a ref, reused while its `sessionFile` is the same absolute path. */
+const kResolvedSessionFile = Symbol("agent-hub.resolved-session-file");
+
+interface ResolvedSessionFileRef extends AgentRef {
+	[kResolvedSessionFile]?: { sessionFile: string; resolved: string };
+}
+
+/** `path.resolve(sessionFile)` of `ref`, without re-resolving an absolute path already seen. */
+function resolvedSessionFile(ref: ResolvedSessionFileRef, sessionFile: string): string {
+	const cached = ref[kResolvedSessionFile];
+	if (cached?.sessionFile === sessionFile) return cached.resolved;
+	const resolved = path.resolve(sessionFile);
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(sessionFile)) ref[kResolvedSessionFile] = { sessionFile, resolved };
+	return resolved;
+}
+
+/**
+ * A session's server-reported AI credits: its own recorded calls (`usage`, its usage index) plus
+ * its subagent tree's (`tree`, from {@link sumSubagentTreeCost}). Undefined until a call reported
+ * a charge or missed its frame.
+ */
+export function sessionTreeAiu(
+	usage: Pick<UsageStatistics, "aiuNano" | "aiuUnknownCalls">,
+	tree: AgentTreeSpend,
+): AiuTotals | undefined {
+	return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, tree.aiu);
 }
