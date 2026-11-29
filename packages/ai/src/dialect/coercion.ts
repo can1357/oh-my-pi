@@ -1,5 +1,5 @@
 import { toolWireSchema } from "../utils/schema";
-import type { InbandTool } from "./types";
+import type { InbandScanEvent, InbandTool } from "./types";
 
 export interface ToolArgShape {
 	stringArgs: Set<string>;
@@ -123,6 +123,22 @@ export function partialSuffixOverlapAny(text: string, tags: readonly string[]): 
 	let best = 0;
 	for (const tag of tags) best = Math.max(best, partialSuffixOverlap(text, tag));
 	return best;
+}
+
+/**
+ * Emits `buffer` as visible text except a trailing partial of any `tags` (held
+ * for the next chunk unless `final`); returns the held tail. Shared by the
+ * scanners' outside-of-markup state.
+ */
+export function emitTextHolding(
+	buffer: string,
+	tags: readonly string[],
+	final: boolean,
+	events: InbandScanEvent[],
+): string {
+	const keep = buffer.length - (final ? 0 : partialSuffixOverlapAny(buffer, tags));
+	if (keep > 0) events.push({ type: "text", text: buffer.slice(0, keep) });
+	return buffer.slice(keep);
 }
 
 export function normalizeKimiFunctionName(rawId: string): string {
