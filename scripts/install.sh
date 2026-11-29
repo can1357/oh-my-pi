@@ -591,14 +591,22 @@ assert_safe_state_root() {
 
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
-# root (absolute PI_CONFIG_DIR used as-is, otherwise $HOME/$PI_CONFIG_DIR,
-# default ~/.omp) and any $XDG_*_HOME/omp that `omp config init-xdg` moved
+# root (absolute PI_CONFIG_DIR used as-is, ~user/... as a sibling of $HOME,
+# otherwise $HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that `omp config init-xdg` moved
 # state to.
 remove_state() {
     set --
     case "${PI_CONFIG_DIR:-.omp}" in
         /*) state_root="$PI_CONFIG_DIR" ;;
-        ~/*) state_root="$HOME/${PI_CONFIG_DIR#~/}" ;;
+        # NOTE: the leading ~ in these patterns is quoted. An unquoted ~
+        # would tilde-expand to $HOME inside case patterns and ${} strips,
+        # silently misrouting ~/... values (bash performs tilde expansion on
+        # both). Quoting the ~ (but not the ? glob) keeps it literal.
+        "~"/*) state_root="$HOME/${PI_CONFIG_DIR#"~/"}" ;;
+        # ~user/... is a sibling of $HOME, mirroring the CLI's expandTilde
+        # rule. A lone ~ keeps the old $HOME/~ resolution: the true root
+        # would be $HOME itself, which the safety guard must refuse.
+        "~"*/*) state_root="$(dirname "$HOME")/${PI_CONFIG_DIR#?}" ;;
         *) state_root="$HOME/${PI_CONFIG_DIR:-.omp}" ;;
     esac
     if [ -d "$state_root" ]; then
