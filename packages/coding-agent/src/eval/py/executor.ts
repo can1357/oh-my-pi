@@ -575,6 +575,11 @@ export async function callPythonTool(
 	return { ok: true, value: envelope.value };
 }
 
+/** Live retained kernels `ownerId` holds; the session's {@link PythonMemoryGuard} watches them. */
+export function livePythonKernelsOwnedBy(ownerId: string): PythonKernel[] {
+	return sessionRegistry.liveKernelsOwnedBy(ownerId);
+}
+
 export async function disposeAllKernelSessions(): Promise<void> {
 	await sessionRegistry.disposeAll();
 }
