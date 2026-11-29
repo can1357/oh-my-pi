@@ -2,6 +2,7 @@ import { Menu } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { rangeMeta, TIME_RANGES } from "../data/range";
 import { useLiveStatus } from "../data/live";
+import { createThemeStore } from "../theme-store";
 import type { TimeRange } from "../types";
 import { Segmented } from "../ui";
 import { CloseButton } from "./CloseButton";
@@ -9,6 +10,8 @@ import { isDialogOpen, isTypingTarget } from "./keys";
 import { LiveChip } from "./LiveChip";
 import { type DashboardSection, NAV } from "./nav";
 import { ThemeToggle } from "./ThemeToggle";
+
+const statsTheme = createThemeStore("omp-stats-theme");
 
 export interface ShellProps {
 	section: DashboardSection;
@@ -78,7 +81,7 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 						<LiveChip />
 					</span>
 					<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
-					<ThemeToggle />
+					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
 					<CloseButton />
 				</div>
 				{progress !== undefined && (
