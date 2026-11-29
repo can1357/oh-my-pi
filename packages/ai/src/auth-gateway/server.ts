@@ -65,6 +65,7 @@ import {
 	json,
 	noStoreErrorResponse,
 	readBearerToken,
+	readGatewayJsonBody,
 	resolveClientIdentity,
 	withCors,
 } from "./http";
@@ -318,16 +319,9 @@ async function handleFormatEndpoint(
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
-	if (controller.signal.aborted) return clientClosedResponse(route);
-
-	let body: unknown;
-	try {
-		body = await req.json();
-	} catch (error) {
-		if (controller.signal.aborted) return clientClosedResponse(route);
-		return route.module.formatError(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
-	}
-	if (controller.signal.aborted) return clientClosedResponse(route);
+	const read = await readGatewayJsonBody(req, controller.signal, route.module.formatError);
+	if (read instanceof Response) return read;
+	const { body } = read;
 
 	// All three supported wire formats put the model id on a top-level `model`
 	// field. Read it without running the full strict schema so the route can
@@ -575,20 +569,12 @@ async function handlePiNative(
 	const requestId = crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => noStoreErrorResponse(499, "request_aborted", "client closed request");
-	if (controller.signal.aborted) return aborted();
-
-	let body: unknown;
-	try {
-		body = await req.json();
-	} catch (error) {
-		if (controller.signal.aborted) return aborted();
-		return noStoreErrorResponse(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
-	}
-	if (controller.signal.aborted) return aborted();
+	const read = await readGatewayJsonBody(req, controller.signal, noStoreErrorResponse);
+	if (read instanceof Response) return read;
 
 	let parsed: piNative.PiNativeParsedRequest;
 	try {
-		parsed = piNative.parseRequest(body, req.headers);
+		parsed = piNative.parseRequest(read.body, req.headers);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
 		const message = error instanceof Error ? error.message : String(error);

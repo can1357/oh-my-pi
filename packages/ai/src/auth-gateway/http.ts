@@ -42,6 +42,27 @@ export function noStoreErrorResponse(status: number, type: string, message: stri
 	return new Response(JSON.stringify({ error: { type, message } }), { status, headers: NO_STORE_JSON_HEADERS });
 }
 
+/**
+ * Reads a gateway request's JSON body, answering a client abort (before or after the read) with a 499
+ * and malformed JSON with a 400, both shaped by the route's own `errorResponse` envelope.
+ */
+export async function readGatewayJsonBody(
+	req: Request,
+	signal: AbortSignal,
+	errorResponse: (status: number, type: string, message: string) => Response,
+): Promise<{ body: unknown } | Response> {
+	if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
+	let body: unknown;
+	try {
+		body = await req.json();
+	} catch (error) {
+		if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
+		return errorResponse(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
+	}
+	if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
+	return { body };
+}
+
 /** OpenAI wire error body: `{ error: { message, type } }`. */
 export function openAIErrorResponse(status: number, type: string, message: string): Response {
 	return new Response(JSON.stringify({ error: { message, type } }), {
