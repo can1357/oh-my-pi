@@ -2582,7 +2582,6 @@ export async function compact<TMessage = Message>(
 	} else {
 		summary = prompt.render(snapcompactSummaryPrompt, {
 			frameCount: frames.length,
-			multipleFrames: frames.length > 1,
 			docColumns: high.columns === 2,
 			grids,
 			sentenceInk: high.variant === "sent",

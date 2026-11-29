@@ -1184,7 +1184,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		return prompt.render(readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
 			HAS_LINE_NUMBERS: displayMode.lineNumbers,
-			BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
 		});
 	}
 	/**

@@ -1,4 +1,2 @@
-{{goalContext}}
-{{#if todoContext}}
-{{todoContext}}
-{{/if}}
+{% block goalContext %}{% endblock %}
+{% block todoContext %}{% endblock %}
