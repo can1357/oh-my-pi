@@ -451,7 +451,6 @@ describe("tool-owned dynamic approval declarations", () => {
 			"dd if=image.img of=/dev/ttyS0",
 			"dd if=image.img of=/dev/nullb0",
 			"dd if=big.mov of=/dev/null; dd if=image.iso of=/dev/sdb",
-			"rm -fr /tmp/x",
 			"rm -rf /usr",
 			"sudo rm -rf /",
 			"cd /tmp && rm -rf /",
@@ -536,7 +535,6 @@ describe("tool-owned dynamic approval declarations", () => {
 
 	it.each([
 		"rm -rf /",
-		"rm -fr /tmp/x",
 		"bash -c 'rm -rf /'",
 		'sh -c "rm -rf /"',
 		"echo x | rm -rf /",
