@@ -8,7 +8,7 @@
  * provider module.
  */
 
-import { compareVersions } from "@oh-my-pi/pi-utils";
+import { compareVersions } from "@oh-my-pi/pi-utils/version";
 
 /**
  * Pinned Claude Code CLI version: the offline fallback for {@link getClaudeCodeVersion}.
@@ -20,6 +20,7 @@ export const claudeCodeSdkVersion = "0.128.0";
 /** `axios` version bundled by Claude Code 2.1.332; its default User-Agent signs the OAuth token refresh. */
 export const claudeCodeAxiosVersion = "1.15.2";
 
+const RELEASE_VERSION = /^\d+\.\d+\.\d+$/;
 const VERSION_TOO_OLD_CODE = "claude_code_version_too_old";
 const REQUIRED_VERSION_PATTERN = /version (\d+\.\d+\.\d+) or newer is required/i;
 
@@ -59,7 +60,7 @@ export function adoptRequiredClaudeCodeVersion(error: unknown, sentVersion: stri
 	const message = error instanceof Error ? error.message : String(error);
 	if (!message.includes(VERSION_TOO_OLD_CODE)) return false;
 	const required = REQUIRED_VERSION_PATTERN.exec(message)?.[1];
-	if (!required || compareVersions(required, sentVersion) <= 0) return false;
+	if (!required || !RELEASE_VERSION.test(sentVersion) || compareVersions(required, sentVersion) <= 0) return false;
 	if (adoptedClaudeCodeVersion === null || compareVersions(required, adoptedClaudeCodeVersion) > 0) {
 		adoptedClaudeCodeVersion = required;
 	}
