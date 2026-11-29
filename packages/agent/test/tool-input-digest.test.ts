@@ -1,0 +1,146 @@
+import { describe, expect, test } from "bun:test";
+import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
+
+const T0 = Date.UTC(2026, 10, 28, 12, 0, 0);
+
+describe("digestToolInput", () => {
+	test("equal inputs digest alike, whatever their key order or sharing", () => {
+		const shared = { path: "src", list: [1, 2] };
+		expect(digestToolInput({ a: 1, b: "x", c: [true, null] })).toBe(
+			digestToolInput({ c: [true, null], b: "x", a: 1 }) as string,
+		);
+		expect(digestToolInput({ p: shared, q: shared })).toBe(
+			digestToolInput({ p: { path: "src", list: [1, 2] }, q: { list: [1, 2], path: "src" } }) as string,
+		);
+		expect(digestToolInput({ at: new Date(T0), tags: new Set(["a"]), bytes: new Uint8Array([1, 2]) })).toBe(
+			digestToolInput({ bytes: new Uint8Array([1, 2]), tags: new Set(["a"]), at: new Date(T0) }) as string,
+		);
+	});
+
+	test("tells apart every input a tool can tell apart, including those JSON merges", () => {
+		const holey: number[] = [1];
+		holey[2] = 2;
+		const withExtra = Object.assign([1, 2], { extra: true });
+		const hidden = Object.defineProperty({ path: "src" }, "mode", { value: "fast" });
+		const detached = new Uint8Array([1, 2]);
+		detached.buffer.transfer();
+		const viewed = new Uint8Array([0, 1, 2, 3]);
+		const inputs: unknown[] = [
+			{ path: "src" },
+			{ path: "src", flag: undefined },
+			{ path: "src", flag: null },
+			{ path: "src", flag: Number.NaN },
+			{ path: "src", flag: Number.POSITIVE_INFINITY },
+			{ path: "src", flag: Number.NEGATIVE_INFINITY },
+			{ path: "src", flag: 0 },
+			{ path: "src", flag: -0 },
+			{ path: "src", flag: "0" },
+			{ path: "src", flag: 0n },
+			{ path: "src", flag: false },
+			{ path: "src", list: holey },
+			{ path: "src", list: [1, undefined, 2] },
+			{ path: "src", list: [1, null, 2] },
+			{ path: "src", list: withExtra },
+			{ path: "src", list: [1, 2] },
+			{ path: "src", list: [2, 1] },
+			Object.assign(Object.create(null), { path: "src" }),
+			hidden,
+			Object.defineProperty({ path: "src" }, "mode", { value: "slow" }),
+			Object.defineProperty({ path: "src" }, "mode", { value: "fast", enumerable: true }),
+			Object.freeze({ path: "src" }),
+			Object.preventExtensions({ path: "src" }),
+			{ path: "src", [Symbol.for("tag")]: 1 },
+			{ path: "src", "Symbol(tag)": 1 },
+			{ path: "\uD800" },
+			{ path: "\uFFFD" },
+			{ path: "src", at: new Date(T0) },
+			{ path: "src", at: new Date(T0 + 1) },
+			{ path: "src", at: new Date(T0).toISOString() },
+			{ path: "src", at: new Date(Number.NaN) },
+			{ path: "src", pattern: /a/g },
+			{ path: "src", pattern: /a/i },
+			{ path: "src", pattern: /b/g },
+			{
+				path: "src",
+				entries: new Map([
+					[1, "a"],
+					[2, "b"],
+				]),
+			},
+			{
+				path: "src",
+				entries: new Map([
+					[2, "b"],
+					[1, "a"],
+				]),
+			},
+			{
+				path: "src",
+				entries: new Map([
+					["1", "a"],
+					["2", "b"],
+				]),
+			},
+			{ path: "src", entries: new Set([1, 2]) },
+			{ path: "src", entries: new Set([2, 1]) },
+			{ path: "src", bytes: new Uint8Array([1, 2]) },
+			{ path: "src", bytes: new Int8Array([1, 2]) },
+			{ path: "src", bytes: Buffer.from([1, 2]) },
+			{ path: "src", bytes: new Uint8Array([1, 2]).buffer },
+			{ path: "src", bytes: new Uint8Array(viewed.buffer, 1, 2) },
+			{ path: "src", bytes: new Uint8Array(viewed.buffer, 2, 2) },
+			{ path: "src", bytes: detached },
+			{ path: "src", bytes: new Uint8Array(0) },
+		];
+		const digests = inputs.map(input => digestToolInput(input));
+		for (const digest of digests) expect(digest).toBeString();
+		expect(new Set(digests).size).toBe(inputs.length);
+	});
+
+	test("has no digest when the input's identity is unprovable", () => {
+		const cyclic: Record<string, unknown> = { path: "src" };
+		cyclic.self = cyclic;
+		class Range {
+			readonly #start: number;
+			constructor(start: number) {
+				this.#start = start;
+			}
+			get start(): number {
+				return this.#start;
+			}
+		}
+		let node: unknown = "leaf";
+		for (let level = 0; level < 40; level++) node = [node, node];
+		let deep: unknown = [];
+		for (let level = 0; level < 200_000; level++) deep = [deep];
+		const inputs: unknown[] = [
+			{ path: "src", run: () => "x" },
+			{
+				get path() {
+					return "src";
+				},
+			},
+			Object.defineProperty({}, "path", { set() {}, enumerable: true }),
+			Object.defineProperty([1, 2], 0, { get: () => 1 }),
+			new Proxy({ path: "src" }, {}),
+			{ path: "src", tag: Symbol("tag") },
+			{ path: "src", [Symbol("tag")]: 1 },
+			{ path: "src", [Symbol.iterator]: 1 },
+			cyclic,
+			{ range: new Range(1) },
+			Object.setPrototypeOf({ path: "src" }, { limit: 5 }),
+			Object.setPrototypeOf(new Map([[1, 2]]), Object.prototype),
+			Object.setPrototypeOf([1, 2], null),
+			new Error("boom"),
+			Promise.resolve(1),
+			new WeakMap(),
+			new DataView(new ArrayBuffer(2)),
+			new ArrayBuffer(2, { maxByteLength: 4 }),
+			new SharedArrayBuffer(2),
+			Object(1),
+			node,
+			deep,
+		];
+		for (const input of inputs) expect(digestToolInput(input)).toBeUndefined();
+	});
+});
