@@ -24,7 +24,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
 import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
-import { SubagentWorker } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
+import {
+	SubagentWorker,
+	SubagentWorkerPool,
+	setSubagentWorkerPoolForTests,
+} from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -32,6 +36,8 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 import { initWorktreeFixture } from "../helpers/git-worktree";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { FakeChatServer } from "../helpers/fake-chat-server";
+import { reservedToken, whenReleased, within } from "../helpers/launch-reservation";
 import type { IsolationLaunchProbe, IsolationLaunchProbeGlobals } from "../fixtures/isolation-launch-worker";
 
 const tempRoots: string[] = [];
@@ -380,6 +386,8 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		subagentEventBus?: EventBus;
 		keepAlive?: boolean;
 		signal?: AbortSignal;
+		cleanupGraceMs?: number;
+		onCleanupDeferred?: (completion: Promise<void>) => void;
 	}): Promise<SingleResult> {
 		const id = args.agentId ?? OWNER_ID;
 		return runIsolatedSubprocess({
@@ -415,6 +423,8 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				enableIrc: false,
 				keepAlive: args.keepAlive,
 				signal: args.signal,
+				cleanupGraceMs: args.cleanupGraceMs,
+				onCleanupDeferred: args.onCleanupDeferred,
 				eventBus: args.eventBus,
 				subagentEventBus: args.subagentEventBus,
 			},
@@ -804,4 +814,289 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			}
 		}, 60_000);
 	}
+
+	/**
+	 * A subagent worker, as a worker-homed parent's thread, whose agent registry and lifecycle are main's, with the
+	 * isolated-launch probe; `end` ends it.
+	 */
+	async function launchWorker(): Promise<{ worker: SubagentWorker; onWorker: IsolationLaunchProbe; end: () => void }> {
+		const probe = Promise.withResolvers<IsolationLaunchProbe>();
+		const probeService: ThreadService = {
+			name: "isolation-launch-probe",
+			globals: (): IsolationLaunchProbeGlobals => ({ ready: received => probe.resolve(received) }),
+		};
+		const worker = new SubagentWorker({
+			entry: new URL("../fixtures/isolation-launch-worker.ts", import.meta.url),
+			services: [identityThreadService, agentsThreadService, probeService],
+			initTimeoutMs: 30_000,
+		});
+		try {
+			await worker.ready;
+			return { worker, onWorker: await probe.promise, end: () => worker.terminate("test end") };
+		} catch (error) {
+			worker.terminate("test end");
+			throw error;
+		}
+	}
+
+	it("releases a worker-homed launch's id reservation when its worker ends while the launch holds it", async () => {
+		const id = "HeldOnWorker";
+		const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const registry = AgentRegistry.global();
+		const { worker, onWorker, end } = await launchWorker();
+		try {
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			// The launch waits where it would open its workspace, holding the reservation it took on main.
+			const launched = onWorker
+				.launchIsolated({ agentId: id, repoRoot, artifactsDir, proceed: { hold: true } })
+				.then(
+					() => "settled",
+					() => "lost with its worker",
+				);
+			await within(onWorker.whenHeld(), 30_000, "The worker launch's hold");
+			const token = reservedToken(reserve);
+			const heldMidLaunch = token && registry.reserveLaunch(id, token);
+			worker.terminate("worker ended during its launch");
+
+			expect({
+				launch: await launched,
+				heldMidLaunch,
+				heldAfterExit: token && registry.reserveLaunch(id, token),
+			}).toEqual({ launch: "lost with its worker", heldMidLaunch: token, heldAfterExit: undefined });
+			expect(token).toBeString();
+			const reservation = registry.reserveLaunch(id);
+			expect(reservation).toBeString();
+			if (reservation) registry.releaseLaunch(id, reservation);
+		} finally {
+			end();
+		}
+	}, 60_000);
+
+	it("releases a worker-homed launch's id reservation when the launch ends on its worker", async () => {
+		const id = "EndsOnWorker";
+		const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const registry = AgentRegistry.global();
+		const server = new FakeChatServer();
+		const { onWorker, end } = await launchWorker();
+		try {
+			const modelsPath = await server.writeModelsYml(temp.join(".omp", "agent"));
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+
+			const launched = await onWorker.launchIsolated({
+				agentId: id,
+				repoRoot,
+				artifactsDir,
+				proceed: { complete: { modelsPath, model: FakeChatServer.MODEL } },
+			});
+
+			const token = reservedToken(reserve);
+			expect({
+				launched,
+				held: token && registry.reserveLaunch(id, token),
+				record: registry.get(id),
+			}).toEqual({
+				launched: { exitCode: 0, error: undefined, openedWorkspace: true },
+				held: undefined,
+				record: undefined,
+			});
+			expect(token).toBeString();
+			const reservation = registry.reserveLaunch(id);
+			expect(reservation).toBeString();
+			if (reservation) registry.releaseLaunch(id, reservation);
+		} finally {
+			end();
+			server.stop();
+		}
+	}, 120_000);
+
+	it("keeps the runner's reservation through a worker's end mid-run until the runner's finally", async () => {
+		const id = "PlacedOnWorker";
+		const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const registry = AgentRegistry.global();
+		const server = new FakeChatServer();
+		const pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(pool);
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, await server.writeModelsYml(temp.join(".omp", "agent")));
+			await modelRegistry.refresh();
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			let heldWhenTheRunEnded: string | undefined;
+			// A main-thread parent's isolated launch: the runner reserves the id on main and its run goes to the worker.
+			const launched = runIsolatedSubprocess({
+				baseOptions: {
+					cwd: repoRoot,
+					artifactsDir,
+					agent: {
+						name: "task",
+						description: "Task agent",
+						systemPrompt: server.marker,
+						tools: ["read"],
+						source: "bundled",
+					},
+					task: server.holdTask,
+					index: 0,
+					id,
+					modelOverride: FakeChatServer.MODEL,
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({
+						"async.enabled": false,
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						"todo.enabled": false,
+						"todo.reminders": false,
+						"advisor.enabled": false,
+						"task.completionProbe": false,
+						modelRoles: { default: FakeChatServer.MODEL },
+					}),
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+					keepAlive: false,
+				},
+				context: { repoRoot },
+				openWorkspace: nativeWorkspace(undefined),
+				agentId: id,
+				mergeMode: "patch",
+				artifactsDir,
+				buildFailureResult: error => ({
+					...taskResult(id, "task", { output: "done", durationMs: 1, requests: 0 }),
+					exitCode: 1,
+					error: String(error),
+				}),
+				onSubprocessResult: () => {
+					const token = reservedToken(reserve);
+					heldWhenTheRunEnded = token && registry.reserveLaunch(id, token);
+				},
+			});
+			// The run reached the model on the worker: its executor took the runner's reservation as its own.
+			await within(server.held(), 60_000, "The placed run's model request");
+			const token = reservedToken(reserve);
+			const confirmedOnWorker = reserve.mock.calls.some(
+				([calledId, calledToken], call) =>
+					calledId === id && calledToken === token && reservedToken(reserve, call) === token,
+			);
+			const [worker] = pool.workers();
+			if (!worker) throw new Error("The pool placed the run on the main thread.");
+			worker.terminate("worker ended during the placed run");
+			const ended = await launched;
+
+			expect({
+				confirmedOnWorker,
+				exitCode: ended.exitCode,
+				heldWhenTheRunEnded,
+				heldAfterTheRunner: token && registry.reserveLaunch(id, token),
+			}).toEqual({
+				confirmedOnWorker: true,
+				exitCode: 1,
+				heldWhenTheRunEnded: token,
+				heldAfterTheRunner: undefined,
+			});
+			expect(token).toBeString();
+		} finally {
+			setSubagentWorkerPoolForTests(undefined);
+			pool.dispose();
+			server.stop();
+			authStorage.close();
+		}
+	}, 120_000);
+
+	it("holds its id reservation until a failed one-shot run's deferred cleanup removes its workspace", async () => {
+		const id = "DeferredCleanup";
+		const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, id);
+		const registry = AgentRegistry.global();
+		const authStorage = createInMemoryAuthStorage();
+		const disposal = Promise.withResolvers<void>();
+		try {
+			let modelCalls = 0;
+			const modelRegistry = stubModels(authStorage, () =>
+				modelCalls++ === 0 ? { throw: "provider error after registration" } : { content: ["The launch's reply."] },
+			);
+			// The first run's session takes until the test lets it go to dispose: past the run's cleanup grace.
+			const createAgentSession = sdkModule.createAgentSession;
+			let sessions = 0;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				const created = await createAgentSession(options);
+				if (sessions++ === 0) {
+					const dispose = created.session.dispose.bind(created.session);
+					vi.spyOn(created.session, "dispose").mockImplementation(async disposeOptions => {
+						await disposal.promise;
+						await dispose(disposeOptions);
+					});
+				}
+				return created;
+			});
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			const released = whenReleased(registry, id, () => reservedToken(reserve));
+			let deferred = false;
+			const launch = (onCleanupDeferred?: (completion: Promise<void>) => void) =>
+				launchIsolated({
+					agentId: id,
+					repoRoot,
+					artifactsDir,
+					mergeMode: "patch",
+					authStorage,
+					modelRegistry,
+					keepAlive: false,
+					cleanupGraceMs: 200,
+					onCleanupDeferred,
+				});
+			const first = await launch(() => {
+				deferred = true;
+			});
+			const token = reservedToken(reserve);
+			if (!deferred || !token) throw new Error("The first run did not reserve its id and defer its cleanup.");
+			// The first run's workspace, still at its slot while its cleanup waits.
+			const firstWorkspace = async () => ({
+				workspace: await treeEntries(workspaceDir),
+				marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+			});
+			const inTheWindow = await firstWorkspace();
+
+			const second = await launch();
+			const afterTheSecond = await firstWorkspace();
+			disposal.resolve();
+			await within(released, 10_000, "The release of the first launch's reservation");
+
+			expect({
+				first: { exitCode: first.exitCode, error: first.error?.includes("provider error after registration") },
+				second: {
+					exitCode: second.exitCode,
+					refused: second.error?.includes(`Agent "${id}" is already owned by another session generation.`),
+				},
+				workspaceInTheWindow: inTheWindow.marker !== null,
+				afterTheSecond,
+				afterTheCleanup: await treeEntries(workspaceDir),
+				held: registry.reserveLaunch(id, token),
+			}).toEqual({
+				first: { exitCode: 1, error: true },
+				second: { exitCode: 1, refused: true },
+				workspaceInTheWindow: true,
+				afterTheSecond: inTheWindow,
+				afterTheCleanup: null,
+				held: undefined,
+			});
+			const reservation = registry.reserveLaunch(id);
+			expect(reservation).toBeString();
+			if (reservation) registry.releaseLaunch(id, reservation);
+		} finally {
+			disposal.resolve();
+			authStorage.close();
+		}
+	}, 60_000);
 });
