@@ -17,6 +17,7 @@ import {
 	getUpdateStateDir,
 	isCompiledBinary,
 	isEnoent,
+	isRecord,
 	logger,
 	pathIsWithinLexical,
 	VERSION,
@@ -130,10 +131,6 @@ export interface ReleaseInfo {
 	 * so the install sees the same catalog as the check. See #1686.
 	 */
 	registry: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /**

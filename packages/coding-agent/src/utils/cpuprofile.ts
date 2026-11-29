@@ -15,6 +15,7 @@
  * `:raw` and line selectors read the original JSON.
  */
 
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { formatPct, mergeInto, type ProfileNode, type RenderTreeContext, renderProfileNode } from "./profile-tree";
 
 /** Matches paths the read tool should treat as V8 CPU profiles. */
@@ -44,10 +45,6 @@ export interface CpuProfile {
 	endTime: number;
 	samples?: number[];
 	timeDeltas?: number[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /**
