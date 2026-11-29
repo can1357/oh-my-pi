@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Anthropic rate limits and overloads sent inside a streaming response now honor that response's retry and slow-mode headers, and a rate limit after a block that showed no output is retried instead of failing the turn ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar)).
+- When an Anthropic stream fails after a server tool ran, such as an Umans gateway web search or a code execution, the automatic provider retry no longer resends the request, which ran and billed the tool again ([#20885](https://github.com/can1357/oh-my-pi/pull/20885) by [@sjawhar](https://github.com/sjawhar)).
 - When the auth broker URL answers an error (e.g. a proxy's 403 during a DNS blip), omp drops that connection and reconnects, so sessions recover once the broker is reachable instead of failing until restart ([#19236](https://github.com/can1357/oh-my-pi/issues/19236))
 - Text that quotes `<think>` or `</think>` in inline code or a code block no longer splits at the quote: a reply no longer turns into a thinking block after an earlier unmatched backtick, and leaked reasoning no longer ends early and spills into the reply.
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
