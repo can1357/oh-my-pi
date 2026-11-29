@@ -37,6 +37,8 @@ import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
+import classifierRefusalContinueTemplate from "../prompts/system/classifier-refusal-continue.md" with { type: "text" };
+import classifierRefusalRetryTemplate from "../prompts/system/classifier-refusal-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
@@ -342,6 +344,7 @@ export interface TurnRecoveryHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		onSkip?: (reason: string) => void;
 		onError?: (error: unknown) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -460,6 +463,16 @@ export class TurnRecovery {
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
+	#classifierRefusalContinueCount = 0;
+	#activeClassifierRefusalReminders: Array<{
+		message: AgentMessage;
+		entryId: string | undefined;
+		partialText: string;
+		templateMessage: AssistantMessage;
+	}> = [];
+	#pendingReminderCleanup: Promise<void> | undefined;
+	/** The user cancelled a retry wait this prompt; a refusal follow-on must not undo that. */
+	#retryCancelledForPrompt = false;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
 	// Three fields sit near the word "serve" and are deliberately distinct:
@@ -607,11 +620,21 @@ export class TurnRecovery {
 		}
 	}
 
+	/** Restores the classifier-refusal continuation budget for a new user-authored task. */
+	resetClassifierRefusalContinuations(): void {
+		this.#classifierRefusalContinueCount = 0;
+		this.#activeClassifierRefusalReminders = [];
+		this.#retryCancelledForPrompt = false;
+	}
+
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
 	resetForNewPrompt(): void {
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
+		this.#classifierRefusalContinueCount = 0;
+		this.#activeClassifierRefusalReminders = [];
+		this.#retryCancelledForPrompt = false;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
@@ -783,6 +806,207 @@ export class TurnRecovery {
 			generation: this.#host.promptGeneration(),
 		});
 		return true;
+	}
+
+	/**
+	 * Continue a classifier-refused turn on the same model without exposing the
+	 * provider refusal to the next request. Useful committed text is carried in
+	 * a hidden developer reminder; empty and thinking-only refusals receive a
+	 * neutral retry reminder. Tool and media output remain terminal.
+	 */
+	async handleClassifierRefusalContinuation(message: AssistantMessage): Promise<boolean> {
+		if (!this.isClassifierRefusal(message)) return false;
+		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.continueClassifierRefusals) return false;
+		if (this.#activeRetryFallback) return false;
+		if (this.#retryCancelledForPrompt) return false;
+
+		const text: string[] = [];
+		for (const block of message.content) {
+			if (block.type === "text") {
+				if (hasNonWhitespace(block.text)) text.push(block.text);
+				continue;
+			}
+			// Narration is prose the user already saw; ordinary and redacted thinking stays private.
+			if (block.type === "thinking" && block.narration) {
+				if (hasNonWhitespace(block.thinking)) text.push(block.thinking);
+				continue;
+			}
+			if (block.type === "thinking" || block.type === "redactedThinking") continue;
+			await this.discardPendingClassifierRefusalReminders();
+			return false;
+		}
+		let partialText = text.join("\n\n").trim();
+		if (partialText && !this.#host.textOutputCommitted()) partialText = "";
+		const explanation = message.stopDetails?.explanation?.trim();
+		if (
+			partialText === explanation ||
+			message.errorMessage?.trim() === partialText ||
+			message.errorMessage?.trim().endsWith(partialText)
+		) {
+			partialText = "";
+		}
+
+		const maxContinuations = retrySettings.maxClassifierRefusalContinuations;
+		this.#classifierRefusalContinueCount++;
+		if (this.#classifierRefusalContinueCount > maxContinuations) {
+			logger.warn("Classifier refusals continued past retry cap", {
+				attempts: this.#classifierRefusalContinueCount - 1,
+				model: message.model,
+				provider: message.provider,
+			});
+			// Retire every outstanding reminder from earlier continuation attempts
+			// while keeping the counter saturated until the next prompt.
+			await this.discardPendingClassifierRefusalReminders();
+			return false;
+		}
+
+		logger.info("Classifier refusal ended the turn; continuing with neutral reminder", {
+			attempt: this.#classifierRefusalContinueCount,
+			model: message.model,
+			provider: message.provider,
+			preservedText: partialText.length > 0,
+		});
+		const reminder: AgentMessage = {
+			role: "developer",
+			content: [
+				{
+					type: "text",
+					text: partialText
+						? prompt.render(classifierRefusalContinueTemplate, {
+								partialText: partialText
+									.replaceAll("&", "&amp;")
+									.replaceAll("<", "&lt;")
+									.replaceAll(">", "&gt;")
+									.replaceAll('"', "&quot;")
+									.replaceAll("'", "&apos;"),
+								retryCount: this.#classifierRefusalContinueCount,
+								maxRetries: maxContinuations,
+							})
+						: prompt.render(classifierRefusalRetryTemplate, {
+								retryCount: this.#classifierRefusalContinueCount,
+								maxRetries: maxContinuations,
+							}),
+				},
+			],
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		// A retry saga can have persisted the refused turn; drop it from the branch too,
+		// so the reminder is appended to the refusal's parent and reloads never see it.
+		const generation = this.#host.promptGeneration();
+		await this.#dropAssistantTurnDurably(message);
+		// An abort, disposal or new prompt may land during the durable rewrite; the
+		// refused turn is already gone, so stop without leaving a reminder behind.
+		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) {
+			return false;
+		}
+		this.#host.agent.appendMessage(reminder);
+		const reminderEntryId = this.#host.sessionManager.appendMessage(reminder);
+		this.#activeClassifierRefusalReminders.push({
+			message: reminder,
+			entryId: reminderEntryId,
+			partialText,
+			templateMessage: message,
+		});
+		const retireAllReminders = (): void => {
+			void this.discardPendingClassifierRefusalReminders();
+		};
+		this.#host.scheduleAgentContinue({
+			source: "classifier-refusal-continue",
+			generation: this.#host.promptGeneration(),
+			onSkip: retireAllReminders,
+			onError: retireAllReminders,
+		});
+		return true;
+	}
+
+	hasPendingClassifierRefusalReminders(): boolean {
+		return this.#activeClassifierRefusalReminders.length > 0;
+	}
+
+	async waitForPendingReminderCleanup(): Promise<void> {
+		if (this.#pendingReminderCleanup) {
+			await this.#pendingReminderCleanup;
+		}
+	}
+
+	async discardPendingClassifierRefusalReminders(): Promise<void> {
+		const reminders = this.#activeClassifierRefusalReminders;
+		if (reminders.length === 0) {
+			await this.waitForPendingReminderCleanup();
+			return;
+		}
+		this.#activeClassifierRefusalReminders = [];
+		const reminderSet = new Set(reminders.map(entry => entry.message));
+		const before = this.#host.agent.state.messages;
+		const lastReminderIndex = before.findLastIndex(message => reminderSet.has(message));
+		const trailingMessages =
+			lastReminderIndex !== -1
+				? before
+						.slice(lastReminderIndex + 1)
+						.filter(message => !(message.role === "assistant" && this.isClassifierRefusal(message)))
+				: [];
+		const zeroUsage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const carriedTexts = reminders.map(entry => entry.partialText).filter(text => text.length > 0);
+		const template = reminders[reminders.length - 1]!.templateMessage;
+		const carriedAssistant: AssistantMessage | undefined =
+			carriedTexts.length > 0
+				? {
+						role: "assistant",
+						content: [{ type: "text", text: carriedTexts.join("\n\n") }],
+						api: template.api,
+						provider: template.provider,
+						model: template.model,
+						usage: zeroUsage,
+						stopReason: "stop",
+						timestamp: Date.now(),
+					}
+				: undefined;
+		const filtered = before.filter(message => !reminderSet.has(message));
+		if (carriedAssistant) {
+			const insertAt = Math.max(0, filtered.length - trailingMessages.length);
+			filtered.splice(insertAt, 0, carriedAssistant);
+		}
+		if (filtered.length !== before.length || carriedAssistant) {
+			this.#host.agent.replaceMessages(filtered);
+		}
+		const entryIds = reminders
+			.map(entry => entry.entryId)
+			.filter((id): id is string => typeof id === "string" && id.length > 0)
+			.reverse();
+		if (entryIds.length === 0 || !this.#host.sessionManager.discardEntryDurably) return;
+		const previous = this.#pendingReminderCleanup;
+		const cleanup = (async () => {
+			if (previous) await previous;
+			for (const entryId of entryIds) {
+				await this.#host.sessionManager.discardEntryDurably?.(entryId);
+			}
+			if (carriedAssistant) {
+				this.#host.sessionManager.appendMessage(carriedAssistant);
+			}
+			for (const trailing of trailingMessages) {
+				this.#host.sessionManager.appendMessage(
+					trailing.role === "assistant" ? { ...trailing, usage: zeroUsage } : trailing,
+				);
+			}
+		})();
+		this.#pendingReminderCleanup = cleanup;
+		try {
+			await cleanup;
+		} finally {
+			if (this.#pendingReminderCleanup === cleanup) {
+				this.#pendingReminderCleanup = undefined;
+			}
+		}
 	}
 
 	/**
@@ -3488,6 +3712,7 @@ export class TurnRecovery {
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
+		this.#retryCancelledForPrompt = true;
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
 			success: false,

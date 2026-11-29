@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added opt-in `retry.continueClassifierRefusals` recovery: without an active fallback, classifier refusals can continue on the same model with a hidden neutral reminder that preserves useful visible text and narration while excluding refusal metadata and private thinking. Empty refusals use the same path, bounded separately by `retry.maxClassifierRefusalContinuations` (default 2); turns with tools or media remain terminal ([#21034](https://github.com/can1357/oh-my-pi/pull/21034) by [@szybnev](https://github.com/szybnev)).
 - `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
 - `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.

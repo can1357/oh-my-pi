@@ -1417,6 +1417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queueDrainPauseDepth = 0;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
+	#usagePreflightSuppressedForClassifierContinuation = false;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/** Claude account lane (`cred:<id>`/`key:<hash>`) that served the latest Anthropic request. */
@@ -2602,6 +2603,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
+				this.#usagePreflightSuppressedForClassifierContinuation ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
@@ -2614,6 +2616,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
+			if (this.#usagePreflightSuppressedForClassifierContinuation) {
+				this.#usagePreflightSuppressedForClassifierContinuation = false;
+				return;
+			}
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
 				this.#usagePreflightReadyForNextModelCall = false;
@@ -5694,7 +5700,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
-			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
+			const retryableTurn =
+				!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg));
+			if (retryableTurn) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
 					resumeResolvedStreamStall ? { preserveFailedTurn: true } : undefined,
@@ -5703,21 +5711,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleMalformedFunctionCallStop(msg)) {
+			}
+			if (!requestBodyTimeoutTerminal && (await this.#recovery.handleClassifierRefusalContinuation(msg))) {
+				// Carry useful text or a neutral retry reminder so the next request
+				// sees neither the failed assistant nor its refusal metadata.
+				maintenanceRoute("classifier-refusal-continued");
+				endLoop({ continuing: true });
+				return;
+			} else if (
+				!requestBodyTimeoutTerminal &&
+				!retryableTurn &&
+				this.#recovery.handleMalformedFunctionCallStop(msg)
+			) {
 				// A malformed call with committed text cannot be replayed, but it
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
 				endLoop({ continuing: true });
 				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+			} else if (
+				!requestBodyTimeoutTerminal &&
+				!retryableTurn &&
+				this.#recovery.handleCommittedTextStreamStall(msg)
+			) {
 				// The stream died after text rendered: replay would duplicate it and
 				// a trailing assistant prefill is rejected, so keep the partial turn
 				// and continue from where it stopped.
 				maintenanceRoute("committed-text-stream-stall-continued");
 				endLoop({ continuing: true });
 				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
+			} else if (!requestBodyTimeoutTerminal && !retryableTurn && this.#recovery.isHardErrorFallbackEligible(msg)) {
 				// A non-retryable hard error on a model covered by a configured
 				// fallback chain: retrying the SAME model is pointless, but a
 				// DIFFERENT model is a fresh chance — consult the chain before
@@ -5908,14 +5931,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
 		try {
-			// During an automatic-retry saga the primary model's selector cooldown
-			// can expire while a chain-tail fallback is still mid-backoff. Restoring
-			// the primary then would reset the retry budget and re-enter a model
-			// that just failed — an unbounded loop. Skip the cooldown-expiry revert
-			// for retries; the primary can still be restored on the next user
-			// prompt or after the saga terminates.
-			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			// Retry and classifier-refusal continuations must stay on the model
+			// whose turn they are recovering. A cooldown-expiry restore here can
+			// either re-enter the model that just failed or move a partial response
+			// to a different model before it finishes.
+			await this.#recovery.waitForPendingReminderCleanup();
+			const classifierRefusalContinue = request.options.source === "classifier-refusal-continue";
+			const keepCurrentModel = request.options.source === "automatic-retry" || classifierRefusalContinue;
+			const reverted = keepCurrentModel ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -5930,7 +5953,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { status: "skipped", reason: "post-restore-unavailable" };
 				}
 			}
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			// Usage-aware model substitution would split one partial response across models.
+			if (!classifierRefusalContinue && cfgRetryUsageAwareFallback.get(this.settings)) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
@@ -5941,7 +5965,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
-					await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					if (classifierRefusalContinue) this.#usagePreflightSuppressedForClassifierContinuation = true;
+					try {
+						await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					} finally {
+						if (classifierRefusalContinue) this.#usagePreflightSuppressedForClassifierContinuation = false;
+					}
+					const lastMessage = this.agent.state.messages.at(-1);
+					const abortedOrDisposed = signal.aborted || this.#isDisposed || this.#abortInProgress;
+					const ownsClassifierRefusalReminders =
+						classifierRefusalContinue || this.#recovery.hasPendingClassifierRefusalReminders();
+					if (
+						ownsClassifierRefusalReminders &&
+						((lastMessage?.role === "assistant" && lastMessage.stopReason === "aborted") ||
+							(lastMessage?.role === "assistant" &&
+								lastMessage.stopReason === "error" &&
+								(abortedOrDisposed || this.#pendingAgentContinueCount === 0)) ||
+							(abortedOrDisposed && lastMessage?.role === "developer"))
+					) {
+						await this.#recovery.discardPendingClassifierRefusalReminders();
+						return { status: "skipped", reason: "session-unavailable" };
+					}
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -9913,7 +9957,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#commitOnDelivery(preparation, messages, promptText);
+		const delivered = this.#commitOnDelivery(preparation, messages, promptText);
+		if (queue !== "followUp") return delivered;
+		// A delivered follow-up is a new user-authored task: it gets its own refusal-continuation budget.
+		return delivered.then(prepared => ({
+			...prepared,
+			commit: () => {
+				const additional = prepared.commit();
+				if (additional !== undefined) this.#recovery.resetClassifierRefusalContinuations();
+				return additional;
+			},
+		}));
 	};
 
 	/**
@@ -10154,6 +10208,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
+			await this.#recovery.waitForPendingReminderCleanup();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
