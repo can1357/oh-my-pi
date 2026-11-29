@@ -102,6 +102,35 @@ describe("image painter", () => {
 	});
 });
 
+test("the first Ghostty history write includes images from above the viewport (#20523)", async () => {
+	const term = await startProcessDriver({ env: { TERM_PROGRAM: "ghostty" } });
+	const tail = Array.from({ length: term.driver.rows + 1 }, (_, i) => `later row ${i}`);
+	const surface = createSurface(() => ({
+		main: [
+			<rows key="caption" lines={["restored image"]} />,
+			<image key="image" blob={BLOB} w={100} h={100} max={{ w: "4ch" }} />,
+			<rows key="tail" lines={tail} />,
+		],
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: driverImages(term.driver.images, () => term.driver.capabilities),
+	});
+	try {
+		term.output.length = 0;
+		backend.start();
+		const bytes = term.output.join("");
+		expect(bytes).toContain("restored image");
+		expect(bytes).toMatch(/\x1b_Ga=t,[^;]*\bi=(\d+);[\s\S]*\x1b_Ga=p,[^\x1b]*\bi=\1,/);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
 test("the backend paints images through its supplied image store", async () => {
 	const term = await startProcessDriver();
 	const surface = createSurface(() => ({
