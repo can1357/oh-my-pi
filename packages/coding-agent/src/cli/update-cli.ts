@@ -380,7 +380,7 @@ function isManagerOwnedBinEntry(linkTarget: string | undefined, nodeModulesDir: 
 
 type UpdateMethod = "brew" | "mise" | "nix" | "bun" | "npm" | "binary";
 
-interface UpdateMethodResolutionOptions {
+export interface UpdateMethodResolutionOptions {
 	homebrewPrefix?: string;
 	miseBinDirs?: readonly string[];
 	miseDataDir?: string;
