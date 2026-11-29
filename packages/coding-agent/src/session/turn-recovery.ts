@@ -851,7 +851,7 @@ export class TurnRecovery {
 			});
 			// Retire every outstanding reminder from earlier continuation attempts
 			// while keeping the counter saturated until the next prompt.
-			this.#discardAllClassifierRefusalReminders();
+			await this.discardPendingClassifierRefusalReminders();
 			return false;
 		}
 
@@ -893,7 +893,9 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(reminder);
 		const reminderEntryId = this.#host.sessionManager.appendMessage(reminder);
 		this.#activeClassifierRefusalReminders.push({ message: reminder, entryId: reminderEntryId });
-		const retireAllReminders = (): void => this.#discardAllClassifierRefusalReminders();
+		const retireAllReminders = (): void => {
+			void this.discardPendingClassifierRefusalReminders();
+		};
 		this.#host.scheduleAgentContinue({
 			source: "classifier-refusal-continue",
 			generation: this.#host.promptGeneration(),
@@ -903,7 +905,7 @@ export class TurnRecovery {
 		return true;
 	}
 
-	#discardAllClassifierRefusalReminders(): void {
+	async discardPendingClassifierRefusalReminders(): Promise<void> {
 		const reminders = this.#activeClassifierRefusalReminders;
 		if (reminders.length === 0) return;
 		this.#activeClassifierRefusalReminders = [];
@@ -912,7 +914,12 @@ export class TurnRecovery {
 		const lastReminderIndex = before.findLastIndex(message => reminderSet.has(message));
 		const trailingAssistants =
 			lastReminderIndex !== -1
-				? before.slice(lastReminderIndex + 1).filter(message => message.role === "assistant")
+				? before
+						.slice(lastReminderIndex + 1)
+						.filter(
+							(message): message is AssistantMessage =>
+								message.role === "assistant" && !this.isClassifierRefusal(message),
+						)
 				: [];
 		const filtered = before.filter(message => !reminderSet.has(message));
 		if (filtered.length !== before.length) {
@@ -923,14 +930,21 @@ export class TurnRecovery {
 			.filter((id): id is string => typeof id === "string" && id.length > 0)
 			.reverse();
 		if (entryIds.length === 0 || !this.#host.sessionManager.discardEntryDurably) return;
-		void (async () => {
-			for (const entryId of entryIds) {
-				await this.#host.sessionManager.discardEntryDurably?.(entryId);
-			}
-			for (const assistant of trailingAssistants) {
-				this.#host.sessionManager.appendMessage(assistant);
-			}
-		})();
+		for (const entryId of entryIds) {
+			await this.#host.sessionManager.discardEntryDurably(entryId);
+		}
+		if (trailingAssistants.length === 0) return;
+		const zeroUsage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		for (const assistant of trailingAssistants) {
+			this.#host.sessionManager.appendMessage({ ...assistant, usage: zeroUsage });
+		}
 	}
 
 	/**

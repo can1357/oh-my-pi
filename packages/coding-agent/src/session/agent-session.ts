@@ -1402,6 +1402,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	#usagePreflightSuppressedForClassifierContinuation = false;
+	#sessionStopContinuationPending = false;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/** Claude account lane (`cred:<id>`/`key:<hash>`) that served the latest Anthropic request. */
@@ -5804,6 +5805,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
+			if (sessionStopWillContinue) this.#sessionStopContinuationPending = true;
 			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
 		}
 	};
@@ -5922,6 +5924,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
+					this.#sessionStopContinuationPending = false;
 					if (classifierRefusalContinue) this.#usagePreflightSuppressedForClassifierContinuation = true;
 					try {
 						await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
@@ -5936,9 +5939,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							(lastMessage?.role === "assistant" &&
 								lastMessage.stopReason === "error" &&
 								(abortedOrDisposed ||
-									(this.#pendingAgentContinueCount === 0 && !this.agent.hasQueuedMessages()))) ||
+									(this.#pendingAgentContinueCount === 0 && !this.#sessionStopContinuationPending))) ||
 							(abortedOrDisposed && lastMessage?.role === "developer"))
 					) {
+						await this.#recovery.discardPendingClassifierRefusalReminders();
 						return { status: "skipped", reason: "session-unavailable" };
 					}
 					return { status: "completed" };
