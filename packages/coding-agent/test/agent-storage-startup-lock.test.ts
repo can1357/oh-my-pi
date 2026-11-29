@@ -25,6 +25,8 @@ describe("agent.db opens under a peer's write lock", () => {
 		const dbPath = path.join(tempDir.path(), "agent.db");
 		const created = await AgentStorage.open(dbPath);
 		created.recordModelUsage("anthropic/claude-test");
+		// The credential store opens lazily; create its schema now so the locked open below finds it current.
+		expect(await created.listAuthCredentials()).toEqual([]);
 		AgentStorage.close();
 		closeMemoryDb(openMemoryDb(dbPath));
 
@@ -36,7 +38,7 @@ describe("agent.db opens under a peer's write lock", () => {
 
 			const storage = await AgentStorage.open(dbPath);
 			expect(storage.getModelUsageOrder()).toEqual(["anthropic/claude-test"]);
-			expect(storage.listAuthCredentials()).toEqual([]);
+			expect(await storage.listAuthCredentials()).toEqual([]);
 			closeMemoryDb(openMemoryDb(dbPath));
 		} finally {
 			peer.run("ROLLBACK");
