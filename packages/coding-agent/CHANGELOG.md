@@ -20,6 +20,7 @@
 - Partly fixed the first request after resume missing the prompt cache when a context notebook was written mid-session: a new notebook is now injected where it was written instead of at the head of the context, which can keep more of the cached prefix; replacing a notebook already loaded still misses ([#18836](https://github.com/can1357/oh-my-pi/issues/18836), [#20391](https://github.com/can1357/oh-my-pi/pull/20391) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed reading a large SQLite table freezing the harness for seconds while counting the rows behind a paged `read`; the continuation footer now shows a bounded lower bound like `[50000+ more rows]` ([#17554](https://github.com/can1357/oh-my-pi/pull/17554) by [@Bensonluo](https://github.com/Bensonluo)).
 - On macOS, background-process reminders and session-end reaping no longer flag or kill processes a service started through a wrapper such as `/bin/bash script.sh` ([#20572](https://github.com/can1357/oh-my-pi/issues/20572), [#20828](https://github.com/can1357/oh-my-pi/pull/20828) by [@koeria](https://github.com/koeria))
+- Fixed model discovery that timed out still replacing the cached model list afterwards, which could hide available models until the cache expired ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113))
 
 ## [19.3.0] - 2026-11-28
 
