@@ -3,13 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	AuthBrokerError,
 	type AuthBrokerStartupRetry,
 	openAuthCredentialStore,
 	readAuthBrokerSnapshotCache,
 	type SnapshotResponse,
 	writeAuthBrokerSnapshotCache,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { removeWithRetries, setInteractiveHost } from "@oh-my-pi/pi-utils";
 import { flush } from "./helpers/fake-clock";

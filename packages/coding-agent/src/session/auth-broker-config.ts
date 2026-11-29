@@ -20,7 +20,7 @@
  */
 
 import * as path from "node:path";
-import { AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker/client";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import {
 	type AuthAccountPolicyConfig,
 	type AuthBrokerClientConfig,
