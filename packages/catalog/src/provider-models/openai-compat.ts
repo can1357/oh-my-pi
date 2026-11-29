@@ -6131,14 +6131,21 @@ function applyLiteLLMEffortLevels<TApi extends Api>(
 		return withAdvertisedEfforts(model, advertised, isAnthropic) as ModelSpec<TApi>;
 	}
 	// No OMP tier was declared (or the group's deployments share none): keep no
-	// dial rather than regrowing one from the reference, identity, or KDL.
+	// dial rather than regrowing one from the reference, identity, or KDL. A
+	// declaration still means the deployment takes `reasoning_effort`, so the
+	// model reasons; thinking-off needs a mode that does not clamp to a tier.
 	if (isAnthropic) {
 		return { ...model, thinking: undefined };
 	}
 	return {
 		...model,
+		reasoning: true,
 		thinking: undefined,
-		compat: { ...stripBorrowedEffortCompat(model), trustExplicitThinkingOnly: true } as ModelSpec<TApi>["compat"],
+		compat: {
+			...stripBorrowedEffortCompat(model),
+			trustExplicitThinkingOnly: true,
+			reasoningDisableMode: levels.acceptsNone ? "none-effort" : "omit",
+		} as ModelSpec<TApi>["compat"],
 	};
 }
 /** Per-million USD cost from a positive `*_per_token` LiteLLM field. */
