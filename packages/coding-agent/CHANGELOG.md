@@ -34,6 +34,7 @@
 - Fixed SQL and Redis sessions reporting `Session file changed before rewrite` and refusing later writes when an entry was recorded during a transcript rewrite ([#20740](https://github.com/can1357/oh-my-pi/pull/20740) by [@sjawhar](https://github.com/sjawhar)).
 - A session kept in a `SqlSessionStorage` or `RedisSessionStorage` now journals its idle recaps in history.db as a file-backed session does. Before, none was journaled, so the `archive` prelude's `recaps()` listed none for it and a resumed session did not show its last recap again. Only an in-memory session journals none ([#20743](https://github.com/can1357/oh-my-pi/pull/20743) by [@sjawhar](https://github.com/sjawhar)).
 - A skill minted by an automatic auto-learn capture now shows in the session as a notice, the same as a foreground `manage_skill` call, instead of writing to disk invisibly
+- A resumed or refocused chat shows the real output of tool calls that ran before a Cursor turn was cut short, instead of the turn's error ([#20356](https://github.com/can1357/oh-my-pi/pull/20356) by [@morali](https://github.com/morali))
 
 ## [19.3.0] - 2026-11-28
 
