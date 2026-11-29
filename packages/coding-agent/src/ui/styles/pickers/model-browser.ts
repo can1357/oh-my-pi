@@ -19,19 +19,19 @@
  * whose `term.browser` is its {@link ModelBrowserState}; its widget routes
  * the pointer (wheel pans, motion hovers, a press selects then activates).
  */
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type {
-	DetailView,
-	ModelBrowserState,
-	ModelBrowserView,
-	ModelRowView,
-	PerfMode,
+import {
+	type DetailView,
+	type ModelBrowserState,
+	type ModelBrowserView,
+	type ModelRowView,
+	type PerfMode,
+	thinkingGlyph,
 } from "../../overlays/pickers/model-browser-state";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { caretField } from "./common";
@@ -122,11 +122,7 @@ function padLeft(text: string, width: number): string {
 
 /** The thinking glyph of a role chip in `theme`: ⦸ for off, the level's own (its first word) otherwise. */
 export function themeThinkingGlyph(theme: Theme, level: ConfiguredThinkingLevel): string {
-	if (level === ThinkingLevel.Inherit) return "";
-	if (level === ThinkingLevel.Off) return theme.symbols.symbol("status.disabled");
-	const symbol = theme.symbols.symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
-	const space = symbol.indexOf(" ");
-	return space < 0 ? symbol : symbol.slice(0, space);
+	return thinkingGlyph(level, key => theme.symbols.symbol(key));
 }
 
 /** `🧠 71` intelligence cell. */

@@ -18,7 +18,8 @@ import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import {
 	buildBrowserItems,
@@ -1093,6 +1094,24 @@ describe("ModelHub", () => {
 			expect(thinking).toContain("inherit");
 			expect(thinking).toContain("xhigh");
 			expect(thinking).not.toContain("max");
+		});
+		test("thinking strip chips draw the active symbol preset's glyphs", () => {
+			const model = getBundledModel("openai", "gpt-5.5");
+			if (!model) throw new Error("Expected bundled model openai/gpt-5.5");
+			const restore = currentTheme();
+			setCurrentTheme(loadThemeSync("dark", { symbolPreset: "ascii" }));
+			try {
+				const { hub } = createHub({ models: [model], scoped: true });
+				hub.handleInput("\n"); // sidebar → model list
+				hub.handleInput("\n"); // role strip
+				hub.handleInput("\n"); // assign default → thinking strip
+				const thinking = footerLine(hub.render(220));
+				expect(thinking).toContain("[med] medium");
+				expect(thinking).toContain("[ ] off");
+				expect(thinking).not.toContain("◑");
+			} finally {
+				setCurrentTheme(restore);
+			}
 		});
 		test("a model with no reasoning surface is assigned without a thinking strip", () => {
 			// inherit/off/auto are all no-ops for an STT/TTS/image model, so the
