@@ -34,6 +34,7 @@
 - Servers an agent starts with `cmd &` in print, JSON or ACP mode now keep running after omp exits, as they already did in RPC mode; non-interactive runs no longer remind the agent about leftover background processes.
 - `@` completion for a folder (such as `@src/`) now lists every entry in it, so you can scroll past the first 20.
 - The `@` list no longer flashes unrelated changed files on each keystroke before the real matches arrive; it narrows as you type.
+- In cmux browser tabs, `tab.requests({ filter })` now accepts `*` glob patterns, as other browser backends do ([#21007](https://github.com/can1357/oh-my-pi/pull/21007) by [@H4vC](https://github.com/H4vC)).
 - llama.cpp discovery now makes decision models available to the `judge` role without a custom provider entry ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - The checkpoint tool now clarifies that it marks a conversation checkpoint for rewind, not a Git checkpoint ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926)).
