@@ -1,10 +1,4 @@
-/**
- * The plan review's terminal look: the whole review drawn as one fullscreen
- * box by {@link PlanReviewModel.frame} (the plan scrolled beside its
- * Contents, the options, the hints or the note editor), and its pointer:
- * the wheel scrolls, motion lights an option, a click runs an option, jumps
- * to a Contents entry or focuses the plan.
- */
+/** The plan review: one fullscreen box drawn by {@link PlanReviewModel.frame}, with its pointer handling. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";

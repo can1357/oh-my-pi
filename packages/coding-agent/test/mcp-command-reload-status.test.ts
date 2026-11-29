@@ -11,9 +11,7 @@ import { initTheme } from "../src/ui/theme/service";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "delayed-tool-mcp.ts");
 
-beforeAll(() => {
-	initTheme();
-});
+beforeAll(initTheme);
 
 // The server must be one the host has never seen: a known one answers from the
 // host's store inside the reload window, however slowly it starts.
@@ -22,21 +20,16 @@ afterEach(disposeLocalMcpHost);
 
 describe("/mcp reload status", () => {
 	it("reports servers still connecting after the bounded reload window", async () => {
-		const config: MCPStdioServerConfig = {
-			type: "stdio",
-			command: process.execPath,
-			args: [FIXTURE_PATH],
-		};
+		const config: MCPStdioServerConfig = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
 		const manager = new MCPManager(process.cwd(), async () => ({
 			configs: { delayed: config },
 			sources: {},
 			exaApiKeys: [],
 		}));
 		const ctx = createInteractiveModeContext({ mcpManager: manager });
-		const controller = new MCPCommandController(ctx);
 
 		try {
-			await controller.handle("/mcp reload");
+			await new MCPCommandController(ctx).handle("/mcp reload");
 
 			const output = renderTranscript(ctx).join("\n");
 			expect(output).toContain("Connected servers: 0");

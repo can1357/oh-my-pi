@@ -1,37 +1,34 @@
+import { assistant as replayedAssistant } from "./helpers/tai7";
 /**
  * Contracts for replay-safe provider retries: empty and transient pre-output
  * attempts are bounded and discarded, while emitted content commits an attempt
  * so output is never duplicated.
  */
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, AssistantMessageEvent, Context, Usage } from "@oh-my-pi/pi-ai/types";
-import { MAX_EMPTY_COMPLETION_RETRIES, withReplaySafeStreamRetry } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
+import type { AssistantMessage, AssistantMessageEvent, Context, ToolCall } from "@oh-my-pi/pi-ai/types";
+import {
+	MAX_EMPTY_COMPLETION_RETRIES,
+	type ReplaySafeStreamRetryPolicy,
+	type StreamRetryOptions,
+	withReplaySafeStreamRetry,
+} from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
-const CTX = {} as Context;
+import { usage } from "./helpers/tai7";
 
-function usage(): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-}
+const context: Context = { messages: [] };
 
 function assistant(texts: string[] = []): AssistantMessage {
-	return {
-		role: "assistant",
-		content: texts.map(text => ({ type: "text" as const, text })),
-		api: "openai-completions",
-		provider: "test",
-		model: "test-model",
-		timestamp: 1,
-		stopReason: "stop",
-		usage: usage(),
-	};
+	return replayedAssistant(
+		texts.map(text => ({ type: "text" as const, text })),
+		{
+			api: "openai-completions",
+			provider: "test",
+			model: "test-model",
+			timestamp: 1,
+			usage: usage(),
+		},
+	);
 }
 
 function streamFromEvents(events: AssistantMessageEvent[]): AssistantMessageEventStream {
@@ -40,35 +37,77 @@ function streamFromEvents(events: AssistantMessageEvent[]): AssistantMessageEven
 	return stream;
 }
 
-/** start + stop with no content/usage — the flaky-gateway empty completion. */
-function emptyAttempt(): AssistantMessageEventStream {
-	const message = assistant();
-	return streamFromEvents([
-		{ type: "start", partial: message },
-		{ type: "done", reason: "stop", message },
-	] as unknown as AssistantMessageEvent[]);
+type Attempt = () => AssistantMessageEventStream;
+const providerErrors = { retryProviderErrors: true, maxProviderErrorRetries: 1 };
+const emptyRetries = { retryEmptyCompletion: true };
+const hello: AssistantMessage["content"] = [{ type: "text", text: "hello" }];
+
+function retry(
+	factory: (attempt: number) => AssistantMessageEventStream,
+	policy: ReplaySafeStreamRetryPolicy = emptyRetries,
+	options: StreamRetryOptions = {},
+) {
+	let attempts = 0;
+	const waits: number[] = [];
+	const stream = withReplaySafeStreamRetry(
+		{},
+		context,
+		{
+			providerRetryWait: async ms => void waits.push(ms),
+			...options,
+		},
+		() => factory(++attempts),
+		policy,
+	);
+	return { stream, waits, attempts: () => attempts };
 }
 
-/** start + stop with no visible content and a single EOS output token. */
-function eosOnlyAttempt(): AssistantMessageEventStream {
-	const message = assistant();
-	message.usage.output = 1;
-	message.usage.totalTokens = 1;
+function attempt(message: AssistantMessage, events: AssistantMessageEvent[] = []): AssistantMessageEventStream {
 	return streamFromEvents([
 		{ type: "start", partial: message },
-		{ type: "done", reason: "stop", message },
-	] as unknown as AssistantMessageEvent[]);
+		...events,
+		message.stopReason === "error"
+			? { type: "error", reason: "error", error: message }
+			: { type: "done", reason: "stop", message },
+	]);
+}
+
+function emptyAttempt(): AssistantMessageEventStream {
+	return attempt(assistant());
+}
+
+function eosOnlyAttempt(): AssistantMessageEventStream {
+	return attempt({ ...assistant(), usage: usage({ output: 1, totalTokens: 1 }) });
+}
+
+function textEvents(message: AssistantMessage, text: string): AssistantMessageEvent[] {
+	return [
+		{ type: "text_start", contentIndex: 0, partial: message },
+		{ type: "text_delta", contentIndex: 0, delta: text, partial: message },
+		{ type: "text_end", contentIndex: 0, content: text, partial: message },
+	];
 }
 
 function contentAttempt(): AssistantMessageEventStream {
 	const message = assistant(["hello"]);
-	return streamFromEvents([
-		{ type: "start", partial: message },
-		{ type: "text_start", contentIndex: 0, partial: message },
-		{ type: "text_delta", contentIndex: 0, delta: "hello", partial: message },
-		{ type: "text_end", contentIndex: 0, content: "hello", partial: message },
-		{ type: "done", reason: "stop", message },
-	] as unknown as AssistantMessageEvent[]);
+	return attempt(message, textEvents(message, "hello"));
+}
+
+function socketFailure(texts?: string[], billed = usage()): AssistantMessage {
+	return {
+		...assistant(texts),
+		usage: billed,
+		stopReason: "error",
+		errorMessage: "The socket connection was closed unexpectedly",
+	};
+}
+
+function toolEvents(message: AssistantMessage, toolCall: ToolCall, delta: string): AssistantMessageEvent[] {
+	return [
+		{ type: "toolcall_start", contentIndex: 0, partial: message },
+		{ type: "toolcall_delta", contentIndex: 0, delta, partial: message },
+		{ type: "toolcall_end", contentIndex: 0, toolCall, partial: message },
+	];
 }
 
 async function drain(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
@@ -78,531 +117,178 @@ async function drain(stream: AssistantMessageEventStream): Promise<AssistantMess
 }
 
 describe("withReplaySafeStreamRetry", () => {
-	it("retries past empty attempts and delivers the first non-empty one", async () => {
-		let attempts = 0;
-		const waits: number[] = [];
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async ms => void waits.push(ms) },
-			() => {
-				attempts++;
-				return attempts <= MAX_EMPTY_COMPLETION_RETRIES ? emptyAttempt() : contentAttempt();
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(MAX_EMPTY_COMPLETION_RETRIES + 1);
-		expect(waits).toHaveLength(MAX_EMPTY_COMPLETION_RETRIES);
-		// Discarded attempts' `start` events must not leak — exactly one survives.
-		expect(events.filter(e => e.type === "start")).toHaveLength(1);
-		expect(events.some(e => e.type === "text_delta")).toBe(true);
-		expect(events.at(-1)?.type).toBe("done");
-		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+	it.each([
+		["empty completions", emptyAttempt, MAX_EMPTY_COMPLETION_RETRIES],
+		["an EOS-only completion", eosOnlyAttempt, 1],
+	] as const)("discards %s and delivers the first content", async (_label, scenario, failures) => {
+		const run = retry(n => (n <= failures ? scenario() : contentAttempt()));
+		const events = await drain(run.stream);
+		expect(run.attempts()).toBe(failures + 1);
+		expect(run.waits).toHaveLength(failures);
+		if (scenario === eosOnlyAttempt) expect(run.waits).toEqual([500]);
+		expect(events.map(event => event.type)).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
+		expect((await run.stream.result()).content).toEqual(hello);
 	});
 
-	it("retries an EOS-only empty stop that reports one output token", async () => {
-		let attempts = 0;
-		const waits: number[] = [];
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async ms => void waits.push(ms) },
-			() => {
-				attempts++;
-				return attempts === 1 ? eosOnlyAttempt() : contentAttempt();
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(2);
-		expect(waits).toEqual([500]);
-		expect(events.filter(e => e.type === "start")).toHaveLength(1);
-		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+	it("delivers the empty completion after exhausting the retry cap", async () => {
+		const run = retry(emptyAttempt);
+		expect((await drain(run.stream)).map(event => event.type)).toEqual(["start", "done"]);
+		expect(run.attempts()).toBe(MAX_EMPTY_COMPLETION_RETRIES + 1);
+		expect(run.waits).toHaveLength(MAX_EMPTY_COMPLETION_RETRIES);
+		expect((await run.stream.result()).content).toEqual([]);
 	});
 
-	it("delivers the empty result after exhausting the retry cap", async () => {
-		let attempts = 0;
-		const waits: number[] = [];
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async ms => void waits.push(ms) },
-			() => {
-				attempts++;
-				return emptyAttempt();
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(MAX_EMPTY_COMPLETION_RETRIES + 1);
-		expect(waits).toHaveLength(MAX_EMPTY_COMPLETION_RETRIES);
-		expect(events.filter(e => e.type === "start")).toHaveLength(1);
-		expect(events.at(-1)?.type).toBe("done");
-		expect(result.content).toEqual([]);
+	it("does not retry an empty pause_turn", async () => {
+		const run = retry(() => attempt({ ...assistant(), stopDetails: { type: "pause_turn" } }));
+		expect((await drain(run.stream)).map(event => event.type)).toEqual(["start", "done"]);
+		expect(run.attempts()).toBe(1);
+		expect(run.waits).toEqual([]);
+		expect((await run.stream.result()).stopDetails).toEqual({ type: "pause_turn" });
 	});
 
-	it("does not retry an empty pause_turn completion", async () => {
-		let attempts = 0;
-		const waits: number[] = [];
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async ms => void waits.push(ms) },
-			() => {
-				attempts++;
-				const message = assistant();
-				message.stopDetails = { type: "pause_turn" };
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "done", reason: "stop", message },
-				] as unknown as AssistantMessageEvent[]);
-			},
-			{ retryEmptyCompletion: true },
+	it("commits on a thinking delta, even without visible text", async () => {
+		const message = assistant();
+		const run = retry(() =>
+			attempt(message, [{ type: "thinking_delta", contentIndex: 0, delta: "pondering", partial: message }]),
 		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(1);
-		expect(waits).toEqual([]);
-		expect(events.filter(event => event.type === "start")).toHaveLength(1);
-		expect(result.stopDetails).toEqual({ type: "pause_turn" });
+		expect((await drain(run.stream)).map(event => event.type)).toEqual(["start", "thinking_delta", "done"]);
+		expect(run.attempts()).toBe(1);
 	});
 
-	it("does not retry when the first attempt streams content", async () => {
-		let attempts = 0;
-		let waited = false;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{
-				providerRetryWait: async () => {
-					waited = true;
-				},
+	it("propagates a non-abort backoff failure instead of masking it as an empty result", async () => {
+		const run = retry(emptyAttempt, emptyRetries, {
+			providerRetryWait: async () => {
+				throw new Error("wait boom");
 			},
-			() => {
-				attempts++;
-				return contentAttempt();
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		await drain(stream);
-
-		expect(attempts).toBe(1);
-		expect(waited).toBe(false);
+		});
+		await expect(drain(run.stream)).rejects.toThrow("wait boom");
 	});
 
-	it("commits on streamed thinking and does not retry a thinking-only stop", async () => {
-		let attempts = 0;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{},
-			() => {
-				attempts++;
-				const message = assistant(); // no visible content; only thinking streams
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "thinking_delta", contentIndex: 0, delta: "pondering", partial: message },
-					{ type: "done", reason: "stop", message },
-				] as unknown as AssistantMessageEvent[]);
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		const events = await drain(stream);
-
-		expect(attempts).toBe(1);
-		expect(events.some(e => e.type === "thinking_delta")).toBe(true);
-	});
-
-	it("propagates a non-abort backoff failure instead of masking the empty result", async () => {
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{
-				providerRetryWait: async () => {
-					throw new Error("wait boom");
-				},
-			},
-			() => emptyAttempt(),
-			{ retryEmptyCompletion: true },
-		);
-
-		let caught: unknown;
-		try {
-			await drain(stream);
-		} catch (error) {
-			caught = error;
-		}
-		expect((caught as Error | undefined)?.message).toBe("wait boom");
-	});
-
-	it("delivers the empty result when aborted during backoff", async () => {
+	it("delivers an empty result aborted during backoff without counting it twice", async () => {
 		const controller = new AbortController();
-		let attempts = 0;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{
-				signal: controller.signal,
-				providerRetryWait: async () => {
-					controller.abort();
-					throw new Error("aborted");
-				},
+		const discarded: AssistantMessage[] = [];
+		const run = retry(eosOnlyAttempt, emptyRetries, {
+			signal: controller.signal,
+			providerRetryWait: async () => {
+				controller.abort();
+				throw new Error("aborted");
 			},
-			() => {
-				attempts++;
-				return emptyAttempt();
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(1);
-		expect(events.at(-1)?.type).toBe("done");
-		expect(result.content).toEqual([]);
+			onDiscardedAttempt: message => void discarded.push(message),
+		});
+		expect((await drain(run.stream)).at(-1)?.type).toBe("done");
+		expect((await run.stream.result()).content).toEqual([]);
+		expect(run.attempts()).toBe(1);
+		expect(discarded).toEqual([]);
 	});
 
-	it("discards buffered pre-content markers from a retried empty attempt", async () => {
-		let attempts = 0;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				attempts++;
-				if (attempts === 1) {
-					const message = assistant();
-					return streamFromEvents([
-						{ type: "start", partial: message },
-						{ type: "thinking_start", contentIndex: 0, partial: message },
-						{ type: "done", reason: "stop", message },
-					] as unknown as AssistantMessageEvent[]);
-				}
-				return contentAttempt();
-			},
-			{ retryEmptyCompletion: true },
+	it("discards buffered thinking markers from a retried empty attempt", async () => {
+		const partial = assistant();
+		const run = retry(n =>
+			n === 1 ? attempt(partial, [{ type: "thinking_start", contentIndex: 0, partial }]) : contentAttempt(),
 		);
-
-		const events = await drain(stream);
-
-		expect(attempts).toBe(2);
-		// The empty attempt's start + thinking_start were discarded; only the
-		// successful attempt's events reach the consumer.
-		expect(events.filter(e => e.type === "start")).toHaveLength(1);
-		expect(events.some(e => e.type === "thinking_start")).toBe(false);
-		expect(events.some(e => e.type === "text_delta")).toBe(true);
+		expect((await drain(run.stream)).map(event => event.type)).toEqual([
+			"start",
+			"text_start",
+			"text_delta",
+			"text_end",
+			"done",
+		]);
+		expect(run.attempts()).toBe(2);
 	});
 
-	it("streams content as it arrives without waiting for the terminal event", async () => {
-		let waited = false;
+	it("yields committed output before the provider emits a terminal event", async () => {
 		const message = assistant(["streamed"]);
 		const inner = new AssistantMessageEventStream();
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{
-				providerRetryWait: async () => {
-					waited = true;
-				},
-			},
-			() => inner,
-			{ retryEmptyCompletion: true },
-		);
-
-		const iterator = stream[Symbol.asyncIterator]();
-		// Push content with no terminal yet: the buffered start then the delta must
-		// surface before any `done` exists, proving the wrapper does not buffer
-		// meaningful content until completion.
-		inner.push({ type: "start", partial: message } as unknown as AssistantMessageEvent);
-		inner.push({
-			type: "text_delta",
-			contentIndex: 0,
-			delta: "streamed",
-			partial: message,
-		} as unknown as AssistantMessageEvent);
-
+		const run = retry(() => inner);
+		const iterator = run.stream[Symbol.asyncIterator]();
+		inner.push({ type: "start", partial: message });
+		inner.push({ type: "text_delta", contentIndex: 0, delta: "streamed", partial: message });
 		expect((await iterator.next()).value?.type).toBe("start");
 		expect((await iterator.next()).value?.type).toBe("text_delta");
-
-		inner.push({ type: "done", reason: "stop", message } as unknown as AssistantMessageEvent);
+		inner.push({ type: "done", reason: "stop", message });
 		expect((await iterator.next()).value?.type).toBe("done");
-		expect(waited).toBe(false);
+		expect(run.waits).toEqual([]);
 	});
 
-	it("retries a transient provider error before output commits", async () => {
-		let attempts = 0;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				attempts++;
-				if (attempts > 1) return contentAttempt();
-				const message = assistant();
-				message.stopReason = "error";
-				message.errorMessage = "The socket connection was closed unexpectedly";
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "error", reason: "error", error: message },
-				]);
-			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(2);
-		expect(events.filter(event => event.type === "start")).toHaveLength(1);
-		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
-	});
-
-	it("does not retry a transient provider error after output commits", async () => {
-		let attempts = 0;
-		const message = assistant(["partial"]);
-		message.stopReason = "error";
-		message.errorMessage = "The socket connection was closed unexpectedly";
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				attempts++;
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "text_start", contentIndex: 0, partial: message },
-					{ type: "text_delta", contentIndex: 0, delta: "partial", partial: message },
-					{ type: "error", reason: "error", error: message },
-				]);
-			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(1);
-		expect(events.at(-1)?.type).toBe("error");
-		expect(result.stopReason).toBe("error");
-		expect(result.content).toEqual([{ type: "text", text: "partial" }]);
+	it.each([false, true])("transient error replay after text is committed: %s", async committed => {
+		const message = socketFailure(committed ? ["partial"] : []);
+		const events = committed ? textEvents(message, "partial").slice(0, 2) : [];
+		const run = retry(n => (n === 1 ? attempt(message, events) : contentAttempt()), providerErrors);
+		const received = await drain(run.stream);
+		const result = await run.stream.result();
+		expect(run.attempts()).toBe(committed ? 1 : 2);
+		expect(received.filter(event => event.type === "start")).toHaveLength(1);
+		expect(received.at(-1)?.type).toBe(committed ? "error" : "done");
+		expect(result.stopReason).toBe(committed ? "error" : "stop");
+		expect(result.content).toEqual(committed ? [{ type: "text", text: "partial" }] : hello);
 	});
 
 	it("settles the outer stream when the attempt factory throws synchronously", async () => {
-		const configError = new Error("explicit prompt caching is unsupported");
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				throw configError;
-			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
-		);
-
-		await expect(stream.result()).rejects.toBe(configError);
+		const error = new Error("explicit prompt caching is unsupported");
+		const run = retry(() => {
+			throw error;
+		}, providerErrors);
+		await expect(run.stream.result()).rejects.toBe(error);
 	});
 
-	it("retries when a tool call emits start and an empty end with no argument content before an error", async () => {
-		let attempts = 0;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				attempts++;
-				if (attempts > 1) return contentAttempt();
-				// Mirror the object-args producer branch: a delta event is pushed
-				// per chunk even when empty, the `{}` flush is suppressed, and the
-				// error sweep finalizes through the same finishToolCallBlock, so a
-				// completed call there is event-identical to this unfilled one.
-				const message = assistant();
-				message.stopReason = "error";
-				message.errorMessage = "The socket connection was closed unexpectedly";
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "toolcall_start", contentIndex: 0, partial: message },
-					{ type: "toolcall_delta", contentIndex: 0, delta: "", partial: message },
-					{
-						type: "toolcall_end",
-						contentIndex: 0,
-						toolCall: { type: "toolCall", id: "call-1", name: "read", arguments: {} },
-						partial: message,
-					},
-					{ type: "error", reason: "error", error: message },
-				] as unknown as AssistantMessageEvent[]);
-			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
+	// String-arg hosts emit `{}` as a delta, unlike hosts that stream an empty placeholder.
+	it.each(["", "{}"])("handles a transient failure after tool arguments %j", async delta => {
+		const tool: ToolCall = { type: "toolCall", id: "call-1", name: "read", arguments: {} };
+		const committed = delta !== "";
+		const message = { ...socketFailure(), content: committed ? [tool] : [] };
+		const run = retry(
+			n => (n === 1 ? attempt(message, toolEvents(message, tool, delta)) : contentAttempt()),
+			providerErrors,
 		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(2);
-		// The failed attempt's toolcall lifecycle markers must not reach the consumer.
-		expect(events.some(e => e.type === "toolcall_start")).toBe(false);
-		expect(events.some(e => e.type === "toolcall_end")).toBe(false);
-		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+		const types = (await drain(run.stream)).map(event => event.type);
+		const result = await run.stream.result();
+		expect(run.attempts()).toBe(committed ? 1 : 2);
+		expect(types.includes("toolcall_start")).toBe(committed);
+		expect(types.includes("toolcall_end")).toBe(committed);
+		expect(types.at(-1)).toBe(committed ? "error" : "done");
+		expect(result.stopReason).toBe(committed ? "error" : "stop");
+		expect(result.content).toEqual(committed ? [tool] : hello);
 	});
 
-	it("commits on a toolcall_delta with content and does not retry", async () => {
-		let attempts = 0;
-		const message = assistant();
-		message.content = [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "/x" } }];
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				attempts++;
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "toolcall_start", contentIndex: 0, partial: message },
-					{ type: "toolcall_delta", contentIndex: 0, delta: '{"path":"/x"}', partial: message },
-					{ type: "toolcall_end", contentIndex: 0, toolCall: message.content[0], partial: message },
-					{ type: "done", reason: "stop", message },
-				] as unknown as AssistantMessageEvent[]);
-			},
-			{ retryEmptyCompletion: true },
-		);
-
-		await drain(stream);
-
-		expect(attempts).toBe(1);
+	it("treats non-empty tool arguments as content even without text", async () => {
+		const tool: ToolCall = { type: "toolCall", id: "call-1", name: "read", arguments: { path: "/x" } };
+		const message = { ...assistant(), content: [tool] };
+		const run = retry(() => attempt(message, toolEvents(message, tool, '{"path":"/x"}')));
+		await drain(run.stream);
+		expect(run.attempts()).toBe(1);
+		expect((await run.stream.result()).content).toEqual([tool]);
 	});
 
-	it("does not retry a completed zero-argument tool call when the transport fails after toolcall_end", async () => {
-		let attempts = 0;
-		const message = assistant();
-		message.content = [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }];
-		message.stopReason = "error";
-		message.errorMessage = "The socket connection was closed unexpectedly";
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {} },
-			() => {
-				attempts++;
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "toolcall_start", contentIndex: 0, partial: message },
-					// String-arg hosts emit `{}` itself as a non-empty delta, which
-					// commits the attempt before toolcall_end arrives.
-					{ type: "toolcall_delta", contentIndex: 0, delta: "{}", partial: message },
-					{ type: "toolcall_end", contentIndex: 0, toolCall: message.content[0], partial: message },
-					{ type: "error", reason: "error", error: message },
-				] as unknown as AssistantMessageEvent[]);
-			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
-		);
-
-		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(1);
-		expect(events.at(-1)?.type).toBe("error");
-		// The completed call reaches the consumer instead of being discarded.
-		expect(events.some(e => e.type === "toolcall_end")).toBe(true);
-		expect(result.stopReason).toBe("error");
-	});
-
-	it("reports each discarded attempt, and none when an abort delivers it instead", async () => {
-		// The discarded attempts were billed: a consumer that loses them under-counts the turn.
+	it("reports usage from each discarded attempt", async () => {
 		const discarded: Array<{ reason: string; message: AssistantMessage }> = [];
-		let attempts = 0;
-		const failed = assistant();
-		failed.stopReason = "error";
-		failed.errorMessage = "The socket connection was closed unexpectedly";
-		failed.usage.input = 12;
-		failed.usage.totalTokens = 12;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
+		const failed = socketFailure([], usage({ input: 12, totalTokens: 12 }));
+		const script: Attempt[] = [eosOnlyAttempt, () => attempt(failed), contentAttempt];
+		const run = retry(
+			n => script[n - 1]!(),
+			{ ...providerErrors, ...emptyRetries },
 			{
-				providerRetryWait: async () => {},
 				onDiscardedAttempt: (message, reason) => void discarded.push({ reason, message }),
 			},
-			() => {
-				attempts++;
-				if (attempts === 1) return eosOnlyAttempt();
-				if (attempts === 2)
-					return streamFromEvents([
-						{ type: "start", partial: failed },
-						{ type: "error", reason: "error", error: failed },
-					]);
-				return contentAttempt();
-			},
-			{ retryEmptyCompletion: true, retryProviderErrors: true, maxProviderErrorRetries: 1 },
 		);
-		await drain(stream);
+		await drain(run.stream);
 		expect(discarded.map(entry => entry.reason)).toEqual(["empty-completion", "provider-error"]);
 		expect(discarded[0]?.message.usage.output).toBe(1);
 		expect(discarded[1]?.message).toBe(failed);
-
-		const controller = new AbortController();
-		const delivered: AssistantMessage[] = [];
-		const aborted = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{
-				signal: controller.signal,
-				providerRetryWait: async () => {
-					controller.abort();
-					throw new Error("aborted");
-				},
-				onDiscardedAttempt: message => void delivered.push(message),
-			},
-			() => emptyAttempt(),
-			{ retryEmptyCompletion: true },
-		);
-		await drain(aborted);
-		// The aborted backoff delivers the attempt as the result, so it is not reported a second time.
-		expect(delivered).toEqual([]);
 	});
 
-	it("skips a discarded attempt that billed nothing, but reports a tokenless one that carried a charge", async () => {
-		const failure = (aiuNano?: number): AssistantMessage => {
-			const message = assistant();
-			message.stopReason = "error";
-			message.errorMessage = "The socket connection was closed unexpectedly";
-			if (aiuNano !== undefined) message.usage.aiu = { nano: aiuNano };
-			return message;
-		};
-		const bare = failure();
-		const charged = failure(5_000);
+	it("reports tokenless discarded attempts only if they carry a charge", async () => {
+		const charged = socketFailure([], usage({ aiu: { nano: 5_000 } }));
 		const discarded: AssistantMessage[] = [];
-		let attempts = 0;
-		const stream = withReplaySafeStreamRetry(
-			{},
-			CTX,
-			{ providerRetryWait: async () => {}, onDiscardedAttempt: message => void discarded.push(message) },
-			() => {
-				attempts++;
-				const failed = attempts === 1 ? bare : attempts === 2 ? charged : undefined;
-				if (!failed) return contentAttempt();
-				return streamFromEvents([
-					{ type: "start", partial: failed },
-					{ type: "error", reason: "error", error: failed },
-				]);
+		const script: Attempt[] = [() => attempt(socketFailure()), () => attempt(charged), contentAttempt];
+		const run = retry(
+			n => script[n - 1]!(),
+			{ ...providerErrors, maxProviderErrorRetries: 2 },
+			{
+				onDiscardedAttempt: message => void discarded.push(message),
 			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 2 },
 		);
-		await drain(stream);
-		expect(attempts).toBe(3);
+		await drain(run.stream);
+		expect(run.attempts()).toBe(3);
 		expect(discarded).toEqual([charged]);
 	});
 });
