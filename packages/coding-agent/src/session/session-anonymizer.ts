@@ -108,6 +108,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"fromExtension",
 		"readOnly",
 		"restrictToolNames",
+		"strictToolAllowlist",
 		"readSummarize",
 		"memory",
 		"isolated",
