@@ -871,9 +871,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!name) return undefined;
 		const theme = currentTheme();
 		const pin = this.#sessionPinned ? theme.symbols.symbol("icon.pin") : undefined;
-		const title = `\x1b[2;3m${sanitizeStatusText(name)}\x1b[23;22m`;
+		const memo = this.#workingTitle;
+		const title =
+			memo?.name === name
+				? memo.title
+				: (this.#workingTitle = { name, title: `\x1b[2;3m${sanitizeStatusText(name)}\x1b[23;22m` }).title;
 		return pin ? `${theme.fg("accent", pin)} ${title}` : title;
 	}
+	/** The band trailer's styled title for the session name it was built from; the working row repaints it every frame. */
+	#workingTitle: { readonly name: string; readonly title: string } | undefined;
 	/** Live gen tok/s for the working row: the viewed session's own meter, so a
 	 * focused subagent shows its own reading and the main session's survives
 	 * focus round-trips. */
