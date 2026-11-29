@@ -464,7 +464,7 @@ function lowerBound(values: readonly number[], value: number): number {
 	return lo;
 }
 
-/** Drop a covering block's caches together with the child blocks it composes. */
+/** Drop a fitted dock block's caches together with the child blocks it composes. */
 function releasePaintTree(node: UiNode): void {
 	releasePaintCache(node);
 	for (const child of node.children()) releasePaintTree(child);
@@ -502,7 +502,7 @@ export class TermBackend {
 	readonly #emitted = new Map<UiNode, Emitted>();
 	/** Main nodes with rows of their own in terminal history: a separator alone does not count. */
 	readonly #withContent = new Set<UiNode>();
-	/** Covering dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
+	/** Covering or `fits` dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
 	readonly #dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
 	/** The next frame is the shutdown flush (see {@link flush}). */
 	#flushing = false;
