@@ -8,6 +8,15 @@
 
 ### Added
 
+- Added `stringifyDeepJson` and `stringifyJsonIteratively`, which write `JSON.stringify`'s bytes for a value nested deeper than it can reach ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added a `bigintAsString` option to `stringifyDeepJson` and `stringifyJsonIteratively`, which writes a bigint as its decimal string ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added `jsonDeepEquals`, `Bun.deepEquals` for JSON-shaped values of any depth, including a cycle through arrays and plain objects ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added a `space` option to `stringifyDeepJson`, which indents a value up to `INDENTED_JSON_LEVELS` (1,000) levels deep and writes a deeper one on one line, and `nestsDeeperThan`, the depth check it uses ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added `probeDepth` and `deep` options to `stringifyDeepJson`, which write a value nested past `DEEP_JSON_LEVELS` (10,000), or one the caller knows is deep, without first trying `JSON.stringify` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added a `limit` option to `stringifyJsonIteratively`, which stops writing once the text passes that many characters ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added `structuredCloneDeep`, `structuredClone` for a value nested deeper than it can reach; a `Map`, `Set`, `Date` or class instance in such a value is copied by a `structuredClone` call of its own, so an object it shares with the rest of the value becomes two copies ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added `isStackOverflow`, which tells the engine's stack overflow from a `RangeError` a value's own code throws ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Added the `isNonNullObject` and `isJsonRecord` type guards ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - Added `prompt.fragment`, `prompt.doc` and named `{% block %}` anchors for composing prompts from fragments, plus `prompt.filter` for custom template filters.
 - Added the `convertEol` option to the `vterm` terminal, as in xterm: each `\n` also returns the cursor to column 0, and `discardScrollback()` for readers that copy rows out as they scroll off the screen.
 - Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
@@ -16,6 +25,9 @@
 
 ### Fixed
 
+- Fixed `cloneJsonTree` failing with `Maximum call stack size exceeded` on a tree nested more than about 22,500 levels deep; a cycle now throws a `TypeError` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `structuredCloneJSON` failing with `Maximum call stack size exceeded` on a value nested more than about 40,000 levels deep ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the ACP `ndJsonStream` transport failing with `Maximum call stack size exceeded` on a message nested more than about 40,000 levels deep ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 - Fixed `readSalvageableRows()` so recovery from a damaged store preserves readable input history, session titles, and recaps even when those records lie between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.3.0] - 2026-11-28

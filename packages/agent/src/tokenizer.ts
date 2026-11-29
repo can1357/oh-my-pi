@@ -17,12 +17,19 @@ import { replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-sour
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
+
+/**
+ * The message counter hands its `json` hook each tool-call argument value (and replayed server-tool
+ * block) its native writer leaves to JS, among them one nested past that writer's depth limit; that is
+ * any JSON, as deep as a transcript line holds. A bigint is written as its decimal string.
+ */
+const COUNTED_JSON = { bigintAsString: true } as const;
 
 const testEnv = Bun.env.NODE_ENV === "test";
 
@@ -369,7 +376,7 @@ export class Tokenizer {
 			frame: data => this.#frameTokens(data),
 			demote: thinking => this.#demoteThinking(thinking),
 			keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
-			json: value => stringifyJson(value) ?? "null",
+			json: value => stringifyDeepJson(value, COUNTED_JSON) ?? "null",
 		});
 	}
 

@@ -44,6 +44,7 @@ import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
@@ -685,6 +686,53 @@ describe("agentLoop with AgentMessage", () => {
 		expect(eventsOf(events, "tool_execution_end")).toHaveLength(1);
 		// Start args drop __rawJson but keep __parseError so the failure stays visible.
 		expect(start.args).toEqual({ __parseError: parseError.__parseError });
+	});
+
+	// A tool call's arguments are any JSON, as deep as JSON.parse reads; validation walks them before the tool runs.
+	it("runs a strict tool whose valid arguments nest past JSON.stringify's reach", async () => {
+		const received: unknown[] = [];
+		const toolSchema = type({ data: "object" });
+		const store = tool<typeof toolSchema>({
+			name: "store",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				received.push(params.data);
+				return { content: [{ type: "text", text: "stored" }] };
+			},
+		});
+		const { messages } = await runLoop({
+			prompt: "store it",
+			tools: [store],
+			responses: [{ content: [call("store", { data: nestedChain() }, "tool-1")] }, DONE],
+		});
+
+		const [result] = toolResults(messages);
+		expect(result.isError).toBe(false);
+		expect(received.map(nestingOf)).toEqual([{ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } }]);
+	});
+
+	it("reports a schema failure of arguments nested past JSON.stringify's reach as the validation error", async () => {
+		const count = tool({
+			name: "count",
+			parameters: type({ count: "number" }),
+			async execute() {
+				return { content: [] };
+			},
+		});
+		const { messages } = await runLoop({
+			prompt: "count it",
+			tools: [count],
+			responses: [{ content: [call("count", { count: nestedChain() }, "tool-1")] }, DONE],
+		});
+
+		const [result] = toolResults(messages);
+		expect(result.isError).toBe(true);
+		const text = toolResultText(result);
+		expect(text).toStartWith(
+			'Validation failed for tool "count":\n  - count: count must be a number (was an object)',
+		);
+		// The received arguments are written whole, on one line past the depth indentation would square.
+		expect(text).toEndWith(`Received arguments:\n{"count":${nestedChainJson()}}`);
 	});
 
 	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {

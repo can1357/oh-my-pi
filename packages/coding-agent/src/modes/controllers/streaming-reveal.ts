@@ -2,7 +2,9 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { batch } from "@oh-my-pi/pi-tui";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { jsonDeepEquals } from "@oh-my-pi/pi-utils/json";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { structuredCloneDeep } from "@oh-my-pi/pi-utils/structured-clone";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
 import type { AssistantView } from "../types";
 
@@ -345,7 +347,7 @@ export class StreamingRevealController {
 				const blocks = this.#snappedToolBoundaryBlocks;
 				if (blocks !== undefined && unchangedSinceSnap(blocks, message.content)) {
 					alreadySnapped = true;
-				} else if (Bun.deepEquals(this.#snappedToolBoundaryContent, message.content)) {
+				} else if (jsonDeepEquals(this.#snappedToolBoundaryContent, message.content)) {
 					alreadySnapped = true;
 					// Equal by value, not by reference (e.g. a block object was
 					// replaced): re-anchor the fast check on the live blocks.
@@ -394,7 +396,9 @@ export class StreamingRevealController {
 	}
 
 	#snapToolBoundary(content: AssistantMessage["content"]): void {
-		this.#snappedToolBoundaryContent = structuredClone(content);
+		// A server tool's input before the tool call is any JSON the model wrote, as deep as `JSON.parse` reads, so
+		// this copy and `setTarget`'s comparison with it walk on a stack of their own.
+		this.#snappedToolBoundaryContent = structuredCloneDeep(content);
 		this.#snappedToolBoundaryBlocks = snapBlockFields(content);
 	}
 

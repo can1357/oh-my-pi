@@ -34,6 +34,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -431,6 +432,43 @@ it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persi
 	);
 	expect(bridge.requests).toHaveLength(3);
 	expect(editTool.executeCalls).toBe(0);
+});
+
+// A tool call's arguments are any JSON, as deep as JSON.parse reads: the gate snapshots them and the inner wrapper compares.
+it("an ACP grant covers a call whose arguments nest past JSON.stringify's reach", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge(selected("allow_once"));
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	const approvalSettings: Record<string, unknown> = {
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { bash: "prompt" },
+	};
+	await gate([wrapWithoutUi(bashTool)], bridge, approvalSettings);
+	const ctx = { settings: Settings.isolated(approvalSettings) } as never;
+
+	await run("bash", { command: "echo hi", note: nestedChain() }, { id: "call-1", ctx });
+
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(1);
+});
+
+// The gate snapshots the approved arguments and the inner wrapper compares the call with them: a snapshot that turns
+// an in-process caller's `Date` into a string no longer equals the call, so the grant stops covering it.
+it("an ACP grant covers a call whose arguments hold a Date", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge(selected("allow_once"));
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	const approvalSettings: Record<string, unknown> = {
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { bash: "prompt" },
+	};
+	await gate([wrapWithoutUi(bashTool)], bridge, approvalSettings);
+	const ctx = { settings: Settings.isolated(approvalSettings) } as never;
+
+	await run("bash", { command: "echo hi", since: new Date(0) }, { id: "call-1", ctx });
+
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(1);
 });
 
 // Destructive operations: request shape and delete-over-move precedence
