@@ -352,6 +352,24 @@ describe("resolveActiveProjectRegistryPath", () => {
 		expect(await resolveActiveProjectRegistryPath(project)).toBe(current);
 	});
 
+	it("keeps reading a registry an older mangled build wrote with an absolute config dir", async () => {
+		const project = path.join(tmpDir, "legacy-project-abs");
+		const absConfigDir = path.join(tmpDir, "omp-abs-config");
+		fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+		restoreEnvValue("PI_CONFIG_DIR", absConfigDir);
+		vi.spyOn(os, "homedir").mockReturnValue(path.join(tmpDir, "isolated-home"));
+		// Old builds computed path.join(root, PI_CONFIG_DIR), which keeps an
+		// absolute override nested under the project root.
+		const legacy = path.join(project, absConfigDir, "plugins", "installed_plugins.json");
+		const current = path.join(project, ".omp", "plugins", "installed_plugins.json");
+		await writeInstalledPluginsRegistry(legacy, { version: 2, plugins: {} });
+		expect(await resolveActiveProjectRegistryPath(project)).toBe(legacy);
+		expect(await resolveOrDefaultProjectRegistryPath(project)).toBe(legacy);
+
+		await writeInstalledPluginsRegistry(current, { version: 2, plugins: {} });
+		expect(await resolveActiveProjectRegistryPath(project)).toBe(current);
+	});
+
 	it("keeps a custom-home plugin in user scope during discovery", async () => {
 		const home = path.join(tmpDir, "sdk-home");
 		const cwd = path.join(home, "work");

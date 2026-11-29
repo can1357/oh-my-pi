@@ -591,11 +591,16 @@ assert_safe_state_root() {
 
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
-# root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
-# `omp config init-xdg` moved state to.
+# root (absolute PI_CONFIG_DIR used as-is, otherwise $HOME/$PI_CONFIG_DIR,
+# default ~/.omp) and any $XDG_*_HOME/omp that `omp config init-xdg` moved
+# state to.
 remove_state() {
     set --
-    state_root="$HOME/${PI_CONFIG_DIR:-.omp}"
+    case "${PI_CONFIG_DIR:-.omp}" in
+        /*) state_root="$PI_CONFIG_DIR" ;;
+        ~/*) state_root="$HOME/${PI_CONFIG_DIR#~/}" ;;
+        *) state_root="$HOME/${PI_CONFIG_DIR:-.omp}" ;;
+    esac
     if [ -d "$state_root" ]; then
         assert_safe_state_root "$state_root"
         set -- "$state_root"

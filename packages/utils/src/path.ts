@@ -56,15 +56,45 @@ export function isFullyQualifiedPath(filePath: string, platform: NodeJS.Platform
 	return true;
 }
 
-/** Expands a leading `~` (`~`, `~/…`, `~\…`, `~name`) to `home`, the user's home directory by default. */
+/** Expands a leading `~` (`~`, `~/…`, `~\…`, `~user/…`) to a home directory, without spawning a shell.
+ *
+ * - `~`, `~/…`, `~\…` resolve under `home`, the current user's home directory.
+ * - `~user/…` (forward slash, every platform) resolves under that user's home,
+ *   derived as a sibling of the current home (`dirname(home)/user/…`), so
+ *   standard layouts work without a user-database lookup. A bare `~name` with
+ *   no trailing path stays literal: it is usually a filename (`~foo.txt`).
+ * - Anything else (absolute, relative, empty) passes through unchanged.
+ */
 export function expandTilde(filePath: string, home?: string): string {
 	const h = home ?? os.homedir();
 	if (filePath === "~") return h;
 	if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
 		return h + filePath.slice(1);
 	}
-	if (filePath.startsWith("~")) {
-		return path.join(h, filePath.slice(1));
+	const userMatch = /^~([^/]+)\/(.*)$/.exec(filePath);
+	if (userMatch) {
+		return path.join(path.dirname(h), userMatch[1]!, userMatch[2]!);
 	}
+	return filePath;
+}
+
+export interface ExpandTildeSlashOptions {
+	/** Also expand a lone `~` to home. Default false: only `~/` is expanded. */
+	bare?: boolean;
+}
+
+/** Strict subset of {@link expandTilde} for inputs where `~name` must stay
+ * literal (shell arguments, config file references, move destinations,
+ * interpreter paths, completion prefixes): expands only `~/…`, plus a lone
+ * `~` when `bare` is set. Never touches `~name`, `~user/`, or backslashes,
+ * and always normalizes the joined result.
+ */
+export function expandTildeSlash(
+	filePath: string,
+	home: string = os.homedir(),
+	options: ExpandTildeSlashOptions = {},
+): string {
+	if (filePath === "~") return options.bare ? home : filePath;
+	if (filePath.startsWith("~/")) return path.join(home, filePath.slice(2));
 	return filePath;
 }

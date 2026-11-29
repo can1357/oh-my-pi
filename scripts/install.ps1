@@ -494,7 +494,19 @@ function Uninstall-NpmPackage {
 # confirms; otherwise keep it and say how to delete it.
 function Remove-OmpState {
     $dirName = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { ".omp" }
-    $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName))
+    # An absolute override names the state root directly; otherwise it is a
+    # name under the profile directory. Only drive-qualified absolutes and UNC
+    # paths pass through as-is — a drive-relative path like \omp keeps the old
+    # profile-joined resolution.
+    $isUnc = $dirName.StartsWith("\\")
+    $isDriveQualified = $dirName.Length -ge 3 -and $dirName[1] -eq ':' -and ($dirName[2] -eq '\' -or $dirName[2] -eq '/')
+    if ($isUnc -or $isDriveQualified) {
+        $stateRoot = [System.IO.Path]::GetFullPath($dirName)
+    } elseif ($dirName.StartsWith("~/")) {
+        $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName.Substring(2)))
+    } else {
+        $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName))
+    }
     if (-not (Test-Path -LiteralPath $stateRoot -PathType Container)) {
         return
     }

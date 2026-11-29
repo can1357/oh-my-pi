@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`); relative values still resolve against home.
+- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) and `~`-prefixed paths (expanded via the shared `expandTilde`, including `~user/`, while a bare `~name` stays literal); relative values still resolve against home. The uninstaller `--purge` and the native crash reporter honor the same root ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
 
 ## [19.3.0] - 2026-11-28
 

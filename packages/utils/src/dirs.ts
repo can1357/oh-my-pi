@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
+import { expandTilde, isFullyQualifiedPath } from "./path";
 import { isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -114,13 +115,15 @@ function readProfileFromEnvSafe(): string | undefined {
 
 /**
  * Profile-independent config root. `PI_CONFIG_DIR` accepts an absolute path
- * (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) or a name relative to home
- * (default ".omp"). Absolute mirrors `PI_CODING_AGENT_DIR` semantics; relative
- * values keep resolving against home, and `~` is not expanded.
+ * (used as-is, e.g. `$XDG_CONFIG_HOME/omp`), a `~`-prefixed path (expanded
+ * via the shared `expandTilde`, including `~user/…`), or a name relative to
+ * home (default ".omp"). Only drive-qualified absolutes pass through as-is
+ * (mirroring `PI_CODING_AGENT_DIR` semantics); bare names, `~name` literals,
+ * and drive-relative paths like `\omp` keep resolving against home.
  */
 export function getBaseConfigRoot(): string {
-	const raw = process.env.PI_CONFIG_DIR || CONFIG_DIR_NAME;
-	return path.isAbsolute(raw) ? path.normalize(raw) : path.join(os.homedir(), raw);
+	const expanded = expandTilde(process.env.PI_CONFIG_DIR || CONFIG_DIR_NAME);
+	return isFullyQualifiedPath(expanded) ? path.normalize(expanded) : path.join(os.homedir(), expanded);
 }
 
 function getProfileConfigRoot(profile: string | undefined): string {
@@ -734,9 +737,9 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
  */
 export function getPluginsDir(home?: string): string {
 	if (home !== undefined && home !== RESOLVER_HOME) {
-		const name = getConfigDirName();
-		// An absolute PI_CONFIG_DIR is a full root, not a name under the home.
-		return path.isAbsolute(name) ? path.join(name, "plugins") : path.join(home, name, "plugins");
+		const expanded = expandTilde(getConfigDirName());
+		// A qualified absolute PI_CONFIG_DIR is a full root, not a name under the home.
+		return isFullyQualifiedPath(expanded) ? path.join(expanded, "plugins") : path.join(home, expanded, "plugins");
 	}
 	return dirs.rootSubdir("plugins", "data");
 }

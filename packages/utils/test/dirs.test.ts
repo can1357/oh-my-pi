@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
 import {
+	__resetDirsFromEnvForTests,
 	__resetProjectDirCacheForTests,
 	directoryExists,
 	directoryIsMissing,
@@ -208,10 +209,24 @@ describe("resolveEquivalentPath", () => {
 
 describe("absolute PI_CONFIG_DIR", () => {
 	const original = process.env.PI_CONFIG_DIR;
+	const originalOmpProfile = process.env.OMP_PROFILE;
+	const originalPiProfile = process.env.PI_PROFILE;
+	beforeEach(() => {
+		// refreshDirsFromEnv() reuses the module-level active profile, so
+		// isolate from the caller's OMP_PROFILE/PI_PROFILE (e.g. OMP_PROFILE=work
+		// would otherwise append /profiles/work to every absolute assertion).
+		delete process.env.OMP_PROFILE;
+		delete process.env.PI_PROFILE;
+		__resetDirsFromEnvForTests();
+	});
 	afterEach(() => {
 		if (original === undefined) delete process.env.PI_CONFIG_DIR;
 		else process.env.PI_CONFIG_DIR = original;
-		refreshDirsFromEnv();
+		if (originalOmpProfile === undefined) delete process.env.OMP_PROFILE;
+		else process.env.OMP_PROFILE = originalOmpProfile;
+		if (originalPiProfile === undefined) delete process.env.PI_PROFILE;
+		else process.env.PI_PROFILE = originalPiProfile;
+		__resetDirsFromEnvForTests();
 	});
 
 	it("uses an absolute PI_CONFIG_DIR as-is instead of joining it onto home", () => {
@@ -236,10 +251,20 @@ describe("absolute PI_CONFIG_DIR", () => {
 		expect(getConfigRootDir()).toBe(path.join(os.homedir(), ".omp-custom-name"));
 	});
 
-	it("does not expand a leading ~ (preserved behavior)", () => {
+	it("expands a leading ~ against home", () => {
 		process.env.PI_CONFIG_DIR = "~/omp-custom-name";
-		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "~/omp-custom-name"));
+		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "omp-custom-name"));
 		expect(getConfigDirName()).toBe("~/omp-custom-name");
+	});
+
+	it("expands ~user/ against that user's home", () => {
+		process.env.PI_CONFIG_DIR = "~otheruser/omp";
+		expect(getBaseConfigRoot()).toBe(path.join(path.dirname(os.homedir()), "otheruser", "omp"));
+	});
+
+	it("leaves a bare ~name literal", () => {
+		process.env.PI_CONFIG_DIR = "~foo.txt";
+		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "~foo.txt"));
 	});
 
 	it("ignores the home override in getPluginsDir when PI_CONFIG_DIR is absolute", () => {
