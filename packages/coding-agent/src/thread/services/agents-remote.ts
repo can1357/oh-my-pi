@@ -164,7 +164,7 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("get", id);
 	}
 
-	list(): AgentRef[] {
+	list(): readonly AgentRef[] {
 		return this.#remote.callSync("list");
 	}
 
