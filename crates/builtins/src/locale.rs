@@ -7,8 +7,9 @@
 //! change the C locale of the whole host process.
 //!
 //! Used by `sort` and `comm` (collation), `sort` (numerics), `uniq`, `date`,
-//! `du`, `df`, `env`, `fold`, `column` (tree art), `grep` (bytes or characters
-//! and case-insensitive matching), and `sed` (case-insensitive matching).
+//! `du`, `df`, `env`, `fold`, `column` (tree art), `grep` (bytes or
+//! characters, case-insensitive matching and letter classes), and `sed`
+//! (case-insensitive matching).
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
