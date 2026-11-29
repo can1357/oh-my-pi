@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { assertByteRange, readUInt16BE, readUInt16LE } from "./bytes";
 import { ensureParentDirectories, upsertArchiveEntry } from "./entries";
-import { ArchiveError } from "./error";
+import { ArchiveError, toArchiveError } from "./error";
 import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
 import { assertArchivePathBytes, normalizeArchiveEntryPath, normalizeArchiveLookupPath } from "./paths";
 import { readAllBytes } from "./source";
@@ -359,8 +359,7 @@ export const readCpio: FormatReader = async (source, options) => {
 		assertInMemorySize(source.size, options.limits);
 		return readCpioEntriesFromBuffer(await readAllBytes(source), options);
 	} catch (error) {
-		if (error instanceof ArchiveError) throw error;
-		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+		throw toArchiveError(error);
 	}
 };
 
