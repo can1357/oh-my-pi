@@ -1,12 +1,6 @@
-/**
- * The fallback commit path (agent failed / no proposal) must be signalled to
- * callers so a degraded numstat commit is distinguishable from a legitimate
- * single-commit decision (issue #7835).
- */
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { runAgenticCommit } from "@oh-my-pi/pi-coding-agent/commit/agentic";
 import * as agentModule from "@oh-my-pi/pi-coding-agent/commit/agentic/agent";
 import * as modelSelection from "@oh-my-pi/pi-coding-agent/commit/model-selection";
@@ -20,8 +14,6 @@ const NUMSTAT = [{ path: "src/a.ts", added: 1, removed: 0 }];
 let authStorage: AuthStorage | undefined;
 
 function mockModelResolution() {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 	vi.spyOn(sdkModule, "loadCliExtensionProviders").mockResolvedValue(undefined);
 	vi.spyOn(modelSelection, "resolvePrimaryModel").mockResolvedValue({
 		model: { name: "test-primary", provider: "test", id: "test" } as never,
@@ -32,7 +24,6 @@ function mockModelResolution() {
 		apiKey: "test-key",
 		thinkingLevel: undefined,
 	});
-	return model;
 }
 
 async function setupRepoMocks() {
@@ -60,59 +51,30 @@ afterEach(() => {
 });
 
 describe("runAgenticCommit fallback signalling (issue #7835)", () => {
-	it("reports usedFallback when the fallback commit path is forced", async () => {
-		mockModelResolution();
-		const commitCreateSpy = await setupRepoMocks();
-		process.env.PI_COMMIT_TEST_FALLBACK = "true";
+	it.each(["forced", "agent throws", "no proposal", "valid proposal"] as const)(
+		"reports %s to the caller",
+		async scenario => {
+			mockModelResolution();
+			const create = await setupRepoMocks();
+			const proposal = {
+				analysis: { type: "fix", scope: "test", details: [], issueRefs: [] },
+				summary: "fixed the thing",
+				warnings: [],
+			};
+			if (scenario === "forced") process.env.PI_COMMIT_TEST_FALLBACK = "true";
+			else if (scenario === "agent throws") {
+				vi.spyOn(agentModule, "runCommitAgentSession").mockRejectedValue(new Error("model unreachable"));
+			} else {
+				vi.spyOn(agentModule, "runCommitAgentSession").mockImplementation(async input => {
+					const state = (scenario === "valid proposal" ? { proposal } : {}) as never;
+					await input.onComplete?.(state);
+					return state;
+				});
+			}
 
-		const result = await runAgenticCommit({ noChangelog: true, push: false, dryRun: false });
-
-		expect(commitCreateSpy).toHaveBeenCalledTimes(1);
-		expect(result).toEqual({ usedFallback: true });
-	});
-
-	it("reports usedFallback when the commit agent throws before completing", async () => {
-		mockModelResolution();
-		const commitCreateSpy = await setupRepoMocks();
-		vi.spyOn(agentModule, "runCommitAgentSession").mockRejectedValue(new Error("model unreachable"));
-
-		const result = await runAgenticCommit({ noChangelog: true, push: false, dryRun: false });
-
-		expect(commitCreateSpy).toHaveBeenCalledTimes(1);
-		expect(result).toEqual({ usedFallback: true });
-	});
-
-	it("reports usedFallback when the agent completes without a proposal", async () => {
-		mockModelResolution();
-		const commitCreateSpy = await setupRepoMocks();
-		vi.spyOn(agentModule, "runCommitAgentSession").mockImplementation((async (input: never) => {
-			const { onComplete } = input as { onComplete: (state: never) => Promise<void> };
-			await onComplete({} as never);
-		}) as never);
-
-		const result = await runAgenticCommit({ noChangelog: true, push: false, dryRun: false });
-
-		expect(commitCreateSpy).toHaveBeenCalledTimes(1);
-		expect(result).toEqual({ usedFallback: true });
-	});
-
-	it("reports a clean run when the agent produces a proposal", async () => {
-		mockModelResolution();
-		const commitCreateSpy = await setupRepoMocks();
-		vi.spyOn(agentModule, "runCommitAgentSession").mockImplementation((async (input: never) => {
-			const { onComplete } = input as { onComplete: (state: never) => Promise<void> };
-			await onComplete({
-				proposal: {
-					analysis: { type: "fix", scope: "test", details: [], issueRefs: [] },
-					summary: "fixed the thing",
-					warnings: [],
-				},
-			} as never);
-		}) as never);
-
-		const result = await runAgenticCommit({ noChangelog: true, push: false, dryRun: false });
-
-		expect(commitCreateSpy).toHaveBeenCalledTimes(1);
-		expect(result).toEqual({ usedFallback: false });
-	});
+			const result = await runAgenticCommit({ noChangelog: true, push: false, dryRun: false });
+			expect(create).toHaveBeenCalledTimes(1);
+			expect(result).toEqual({ usedFallback: scenario !== "valid proposal" });
+		},
+	);
 });
