@@ -51,6 +51,7 @@ import {
 	type IrcBusProtocol,
 } from "./agents-protocol";
 import { RemoteAgentLifecycle, RemoteAgentRegistry, RemoteIrcBus } from "./agents-remote";
+import { ownWorkerToolScope } from "./integrations";
 import { trackWorkerSubscription } from "./support";
 
 /** Boot globals of {@link agentsThreadService}: main's singletons and this worker's session bridge. */
@@ -102,7 +103,10 @@ export class MainSessionBridge {
 		return this.#open.get(key)?.session;
 	}
 
-	/** A publisher opened a session: create and hold its canonical mirror. */
+	/**
+	 * A publisher opened a session: create and hold its canonical mirror, and make its agent the owner of the MCP
+	 * tool view the worker opened for it (the session's id), whose grants the worker's exit keeps on the record.
+	 */
 	opened(opened: SessionOpened): void {
 		if (!(opened.host instanceof SessionHostClient)) throw new Error("Session opened without a host");
 		const session = new RemoteAgentSession({
@@ -117,6 +121,7 @@ export class MainSessionBridge {
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
+		if (opened.agentId !== undefined) ownWorkerToolScope(this.#peer.link, opened.state.sessionId, opened.agentId);
 	}
 
 	/** A publisher closed its session (dispose began). */
