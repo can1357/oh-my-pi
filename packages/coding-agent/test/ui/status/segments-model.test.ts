@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
 import type { StatusFacts } from "../../../src/ui/status/facts";
 import { effectiveStatusSettings, segmentView } from "../../../src/ui/status/segments";
@@ -53,9 +54,10 @@ describe("status line model segment", () => {
 
 	it("marks blocked priority in the model status, then clears the icon when priority is off", () => {
 		const settings = effectiveStatusSettings({ sessionAccent: false });
+		const icon = ` ${currentTheme().symbols.icon("fast")}`;
 		const blocked = segmentView("model", { ...opus, fastBlocked: true }, settings);
-		expect(blocked?.spans).toContainEqual({ t: " >>", s: "error" });
-		expect(segmentView("model", opus, settings)?.spans).not.toContainEqual({ t: " >>", s: "error" });
+		expect(blocked?.spans).toContainEqual({ t: icon, s: "error" });
+		expect(segmentView("model", opus, settings)?.spans.map(part => part.t)).not.toContain(icon);
 	});
 
 	const dirty: StatusFacts = {

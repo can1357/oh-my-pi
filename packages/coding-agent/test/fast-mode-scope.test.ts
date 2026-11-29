@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Model, ModelSpec, ProviderSessionState, ServiceTier, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Model,
+	ModelSpec,
+	ProviderSessionState,
+	ServiceTier,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";

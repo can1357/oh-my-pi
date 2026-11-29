@@ -15027,7 +15027,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const notice =
 				source === "auto"
 					? `Auto fast mode rejected for ${priorityKey}; retried without it. Other models keep auto fast mode; /fast on re-arms this one.`
-					: `Priority was not served for ${priorityKey}.`;
+					: message.provider === "anthropic"
+						? "Priority/fast mode was rejected for this request and retried without it."
+						: `Priority was not served for ${priorityKey}.`;
 			this.emitNotice("warning", notice, "priority");
 		}
 		const model = this.model;
