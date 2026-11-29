@@ -24,7 +24,7 @@ import questionFile from "../../prompts/judge/act.json" with { type: "json" };
 import type { ToolSession } from "../index";
 import { cfgActEnabled } from "../settings";
 import { ToolError } from "../tool-errors";
-import { type ActCandidate, destinationOf, shortlistCandidates, unresolvedLookAlikes } from "./candidates";
+import { type ActCandidate, destinationOf, picturedBy, shortlistCandidates, unresolvedLookAlikes } from "./candidates";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -163,16 +163,20 @@ interface Weighed {
 	none: number;
 	rivals: ActAlternative[];
 	lookAlikes: ActCandidate[];
+	/** The intent asks for a picture and the pick shows one ({@link picturedBy}). */
+	picture: boolean;
 }
 
 /**
- * Whether to act on a pick: told apart from look-alikes, and confident or confirmed by the screenshot. A box does not
- * settle look-alikes: on Multimodal-Mind2Web, letting it choose between twins got 90% right.
+ * Whether to act on a pick: told apart from look-alikes, and confident or confirmed by the screenshot. A box settles
+ * look-alikes only between pictures: on Multimodal-Mind2Web, letting it choose between twins (duplicate search
+ * boxes, unlabeled dropdowns) got 90% right.
  */
-function acts({ decision, none, lookAlikes }: Weighed, threshold: number): boolean {
+function acts({ decision, none, lookAlikes, picture }: Weighed, threshold: number): boolean {
 	const { probability, confirmed } = decision;
-	if (none > probability || lookAlikes.length > 0) return false;
-	return probability >= threshold || (confirmed === true && probability >= CONFIRMED_FLOOR);
+	if (none > probability) return false;
+	if (confirmed === true && probability >= CONFIRMED_FLOOR && (lookAlikes.length === 0 || picture)) return true;
+	return probability >= threshold && lookAlikes.length === 0;
 }
 
 /**
@@ -236,7 +240,8 @@ export async function pickTarget(
 			alternatives: rivals.slice(0, 3),
 			candidates: candidates.length,
 		};
-		return { decision, pick, none, rivals, lookAlikes: unresolvedLookAlikes(pick, candidates, intent) };
+		const lookAlikes = unresolvedLookAlikes(pick, candidates, intent);
+		return { decision, pick, none, rivals, lookAlikes, picture: picturedBy(pick, intent) };
 	};
 	let weighed = weigh((await judge.judge({ state, questions: { target } }, { signal })).answers.target);
 	// The screenshot comes only now: asked every time, it also made confident picks of links below the fold unsure,
