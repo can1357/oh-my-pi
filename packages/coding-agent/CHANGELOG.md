@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Python `eval` kernels watch their memory: above 2GB and unused for five turns they clear the caches of functions defined in cells and collect garbage; at 4GB the agent is asked to reset the kernel. On macOS, kernels now return freed memory to the system (`MallocLargeCache=0`, unless set in the environment).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
