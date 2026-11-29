@@ -1,6 +1,6 @@
 import { Args, type CommandMetadata, Flags } from "@oh-my-pi/pi-utils/cli";
 import { APP_NAME } from "@oh-my-pi/pi-utils/dirs";
-import { formatKey, keyHintPlatform } from "../ui/keys/format";
+import { formatKey, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { CLI_THINKING_LEVELS } from "../thinking/levels";
 import { SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
 import { PREPAINT_MODES } from "../cli/prepaint";
@@ -110,7 +110,7 @@ export const launchHelp = {
 		}),
 		"wait-async": Flags.boolean({
 			description:
-				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result (async.printWake); no time limit unless --max-time is set",
+				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result, even when async.printWake is off; no time limit unless --max-time is set",
 		}),
 		"external-thinking": Flags.boolean({
 			description:
