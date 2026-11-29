@@ -884,9 +884,19 @@ export interface TspPickerProps {
 	/**
 	 * Where the search sits: the head (default), `"list"` (inline in the list head), `"none"` (no search box;
 	 * query lives in the composer), or `"bar"`: a pill beside the list with the `scopes` as round buttons after
-	 * it; a click on one sends `action {act:"scope", value}` with the scope's id. Ignored on a phone.
+	 * it; a click on one sends `action {act:"scope", value}` with the scope's id. The bar's pill completes the
+	 * `query` with the `selected` item (its `completion`, else its label) and shows that item's icon in place of the
+	 * search glyph (an active scope's stays) and its last text fact in place of the scope's count. Ignored on a phone.
 	 */
 	search?: "head" | "list" | "none" | "bar";
+	/**
+	 * Which way the list reads from a `"bar"` search: `"down"` (default), or `"up"`: the first item is the bottom row,
+	 * by the bar, the entries going up from it, groups and their items last first, and the sheet always rises from its
+	 * anchor. The program's up key then walks away from the bar, down back toward it.
+	 */
+	flow?: "down" | "up";
+	/** What accepting the `selected` item adds after `query` as typed (`crat` → `es/`): a `"bar"` search draws it dim after the query. */
+	completion?: string;
 	/** How tall rows run: regular (default), or `"snug"`: 30px rows and 26px group headers, the chrome tightened to match. Ignored on a phone. */
 	density?: "regular" | "snug";
 	/**

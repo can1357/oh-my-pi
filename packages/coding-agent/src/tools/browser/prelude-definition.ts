@@ -54,16 +54,22 @@ export function createBrowserPreludeDefinition(
 		get guidance() {
 			const mode = host.relay;
 			const fallback = mode?.mode === "default" ? mode.fallback : undefined;
-			const relay = mode
-				? prompt.render(relayGuidance, {
+			const guidance = prompt.doc(userSessionGuidance, {});
+			if (mode) {
+				guidance.block("relay").append(
+					prompt.fragment(relayGuidance, {
 						only: mode.mode === "only",
 						// The block reaches the model provider: never echo userinfo or token params.
 						cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
 						tern: fallback?.kind === "tern",
 						cmux: fallback?.kind === "cmux",
-					})
-				: undefined;
-			return prompt.render(userSessionGuidance, { relay, x11: browserX11Guidance(session.settings) }).trim();
+					}),
+					{ level: 1 },
+				);
+			}
+			const x11 = browserX11Guidance(session.settings);
+			if (x11) guidance.block("x11").append(x11);
+			return guidance.render().trim();
 		},
 		javascript: browserJavascript,
 		python: browserPython,

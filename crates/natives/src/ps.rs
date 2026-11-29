@@ -288,6 +288,9 @@ fn start_time_ms(_pid: i32) -> Option<f64> {
 pub struct TaggedProcess {
 	pub pid:            i32,
 	pub ppid:           i32,
+	/// Session id; equal to `pid` for a session leader, `-1` when the kernel
+	/// does not say.
+	pub sid:            i32,
 	/// ms since the epoch
 	pub started_at:     f64,
 	/// full command line, args joined by spaces
@@ -405,6 +408,7 @@ mod scan {
 			.map(|(p, env_value)| TaggedProcess {
 				pid: p.pid,
 				ppid: p.ppid,
+				sid: p.sid,
 				started_at: epoch_ms(p.start),
 				command: command_line(&p),
 				ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),

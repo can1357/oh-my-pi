@@ -236,6 +236,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			...baseOptions,
 			id: "spawning-child",
 			agent: { ...baseAgent, tools: ["read"], spawns: ["scout"] },
+			settings: Settings.isolated({ "task.maxRecursionDepth": 2 }),
 		});
 		const restrictedResult = await runSubprocess({
 			...baseOptions,

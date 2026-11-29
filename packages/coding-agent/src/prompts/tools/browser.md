@@ -124,7 +124,7 @@ Relay (`app: "relay"`: the user's Chrome through the omp relay):
 - `target` borrows an existing tab by URL/title substring. Reopening an open name keeps its tab.
 - `app: "auto"` skips the relay however it is enabled; the next default applies.
 - It is the user's real logged-in browser: sites attribute actions to the user. NEVER navigate a borrowed tab without authorization.
-{{{x11Guidance}}}
+{{ x11Guidance ?? "" }}
 
 Tern:
 - Inside a Tern pane a tab opens as a browser picture-in-picture (PiP; native WKWebView, not Chromium) over your own pane,

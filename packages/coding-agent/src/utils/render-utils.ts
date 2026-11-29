@@ -196,11 +196,20 @@ function defaultHomeDir(): string {
 interface HomePattern {
 	leading: RegExp;
 	embedded: RegExp;
+	/** Any spelling of home anywhere in a string: without one, no rewrite applies. */
+	present: RegExp;
+	/** Any spelling of home starting exactly at `lastIndex` (sticky). */
+	at: RegExp;
 }
 
 const homePatternCache = new Map<string, HomePattern>();
 
-function homePatternFor(homeDir: string, windowsStyle: boolean): HomePattern {
+/** The last home resolved, so repeated calls skip the style probe and key building. */
+let lastHomePattern: { home: string; pattern: HomePattern } | undefined;
+
+function homePatternFor(homeDir: string): HomePattern {
+	if (lastHomePattern?.home === homeDir) return lastHomePattern.pattern;
+	const windowsStyle = /^[A-Za-z]:[\\/]/.test(homeDir) || homeDir.startsWith("\\\\");
 	const key = `${windowsStyle ? 1 : 0} ${homeDir}`;
 	let pattern = homePatternCache.get(key);
 	if (pattern === undefined) {
@@ -238,11 +247,105 @@ function homePatternFor(homeDir: string, windowsStyle: boolean): HomePattern {
 					`|((?:^|\\s)[*_]{1,3})(${escapedHome})(?=$|${end}|[*_]{1,3}(?=$|[\\s.,;:!?)\\]}"'\\x60]))`,
 				windowsStyle ? "gi" : "g",
 			),
+			present: new RegExp(escapedHome, windowsStyle ? "i" : ""),
+			at: new RegExp(escapedHome, windowsStyle ? "iy" : "y"),
 		};
 		if (homePatternCache.size >= 16) homePatternCache.clear();
 		homePatternCache.set(key, pattern);
 	}
+	lastHomePattern = { home: homeDir, pattern };
 	return pattern;
+}
+
+/** `filePath` with a leading home replaced by `~` and its separators made `/`; unchanged without one. */
+function shortenLeadingHome(filePath: string, pattern: HomePattern): string {
+	const match = pattern.leading.exec(filePath);
+	if (!match) return filePath;
+	return `~${filePath.slice(match[0].length).replaceAll(path.win32.sep, path.posix.sep)}`;
+}
+
+/** Punctuation that may open a space-separated path segment (see {@link shortenSegment}). */
+const SEGMENT_OPENERS = "(\"'`[";
+
+/** One space-separated segment with its wrapping punctuation kept and a home-relative path made `~/…`. */
+function shortenSegment(segment: string, pattern: HomePattern): string {
+	const leading = segment.match(/^[("'`[]*/)?.[0] ?? "";
+	const trailing = segment.match(/[)"'`,.;:\]]*$/)?.[0] ?? "";
+	const end = segment.length - trailing.length;
+	if (leading.length >= end) return segment;
+	const shortened = shortenLeadingHome(segment.slice(leading.length, end), pattern);
+	const normalized = shortened.startsWith("~") ? shortened.replaceAll(path.win32.sep, path.posix.sep) : shortened;
+	return `${leading}${normalized}${trailing}`;
+}
+
+/**
+ * Rewrite the space-separated segments that start (after opening punctuation) with home or `~`; every other
+ * segment is left as is, so text without such a segment comes back unchanged without being split.
+ */
+function shortenSegments(text: string, pattern: HomePattern): string {
+	const at = pattern.at;
+	let out: string | undefined;
+	let copied = 0;
+	for (let start = 0; start <= text.length;) {
+		let stop = text.indexOf(" ", start);
+		if (stop < 0) stop = text.length;
+		let i = start;
+		while (i < stop && SEGMENT_OPENERS.includes(text[i]!)) i++;
+		if (i < stop) {
+			at.lastIndex = i;
+			if (text.charCodeAt(i) === 0x7e || at.test(text)) {
+				const segment = text.slice(start, stop);
+				const rewritten = shortenSegment(segment, pattern);
+				if (rewritten !== segment) {
+					out = `${out ?? ""}${text.slice(copied, start)}${rewritten}`;
+					copied = stop;
+				}
+			}
+		}
+		start = stop + 1;
+	}
+	return out === undefined ? text : out + text.slice(copied);
+}
+
+/** Entries, and characters of source and derived text, a {@link HomeTextMemo} keeps before it starts over. */
+const HOME_TEXT_MEMO_LIMIT = 4096;
+const HOME_TEXT_MEMO_CHARS = 1 << 22;
+
+/**
+ * A pure derivation of display text that shortens home paths (see {@link shortenEmbeddedPaths}), memoised
+ * by its source so text redrawn on every rebuild is derived once; forgotten when the home directory changes.
+ */
+export class HomeTextMemo {
+	readonly #derive: (source: string) => string;
+	readonly #entries = new Map<string, string>();
+	#chars = 0;
+	#home: string | undefined;
+
+	constructor(derive: (source: string) => string) {
+		this.#derive = derive;
+	}
+
+	/** The derived text for `source`. */
+	get(source: string): string {
+		const home = defaultHomeDir();
+		if (home !== this.#home) {
+			this.#entries.clear();
+			this.#chars = 0;
+			this.#home = home;
+		}
+		let text = this.#entries.get(source);
+		if (text === undefined) {
+			text = this.#derive(source);
+			const chars = source.length + text.length;
+			if (this.#entries.size >= HOME_TEXT_MEMO_LIMIT || this.#chars + chars > HOME_TEXT_MEMO_CHARS) {
+				this.#entries.clear();
+				this.#chars = 0;
+			}
+			this.#entries.set(source, text);
+			this.#chars += chars;
+		}
+		return text;
+	}
 }
 
 /** Replace a leading home directory with a portable tilde prefix. */
@@ -252,21 +355,16 @@ export function shortenPath(filePath: unknown, homeDir?: string): string {
 	}
 	const home = homeDir ?? defaultHomeDir();
 	if (!home) return filePath;
-	const windowsStyle = /^[A-Za-z]:[\\/]/.test(home) || home.startsWith("\\\\");
-	const match = homePatternFor(home, windowsStyle).leading.exec(filePath);
-	if (match) {
-		const suffix = filePath.slice(match[0].length);
-		return `~${suffix.replaceAll(path.win32.sep, path.posix.sep)}`;
-	}
-	return filePath;
+	return shortenLeadingHome(filePath, homePatternFor(home));
 }
 
 /** Shorten embedded home paths; normalize Windows separators unless the caller preserves native error text. */
 export function shortenEmbeddedPaths(text: string, homeDir?: string, preserveSeparators = false): string {
 	const resolvedHome = homeDir ?? defaultHomeDir();
 	if (!resolvedHome || resolvedHome.length <= 1) return text;
-	const windowsStyle = /^[A-Za-z]:[\\/]/.test(resolvedHome) || resolvedHome.startsWith("\\\\");
-	const homePattern = homePatternFor(resolvedHome, windowsStyle);
+	const homePattern = homePatternFor(resolvedHome);
+	// Without home in the text the embedded pass rewrites nothing (URLs it matches are kept verbatim).
+	if (!homePattern.present.test(text)) return preserveSeparators ? text : shortenSegments(text, homePattern);
 	const textWithShortenedHome = text.replace(
 		homePattern.embedded,
 		(
@@ -278,20 +376,7 @@ export function shortenEmbeddedPaths(text: string, homeDir?: string, preserveSep
 		) => (candidate !== undefined ? `${boundary}~` : emphasized !== undefined ? `${emphasis}~` : match),
 	);
 	if (preserveSeparators) return textWithShortenedHome;
-	return textWithShortenedHome
-		.split(" ")
-		.map(segment => {
-			const leading = segment.match(/^[("'`[]*/)?.[0] ?? "";
-			const trailing = segment.match(/[)"'`,.;:\]]*$/)?.[0] ?? "";
-			const end = segment.length - trailing.length;
-			if (leading.length >= end) return segment;
-			const shortened = shortenPath(segment.slice(leading.length, end), resolvedHome);
-			const normalized = shortened.startsWith("~")
-				? shortened.replaceAll(path.win32.sep, path.posix.sep)
-				: shortened;
-			return `${leading}${normalized}${trailing}`;
-		})
-		.join(" ");
+	return shortenSegments(textWithShortenedHome, homePattern);
 }
 
 /**

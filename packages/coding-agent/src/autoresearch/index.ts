@@ -7,7 +7,7 @@ import type { ExtensionContext, ExtensionFactory } from "../extensibility/extens
 import { shouldShowDashboard } from "../ui/apps/autoresearch/model";
 import commandResumeTemplate from "./command-resume.md" with { type: "text" };
 import { createDashboardController } from "./dashboard";
-import { currentResults, findBaselineMetric, findBaselineRunNumber } from "./results-data";
+import { currentResults, findBaselineMetric } from "./results-data";
 import { ensureAutoresearchBranch } from "./git";
 import { formatNum } from "./tool-details";
 import promptTemplate from "./prompt.md" with { type: "text" };
@@ -324,7 +324,6 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		const basePrompt = Array.isArray(event.systemPrompt) ? event.systemPrompt.join("\n\n") : "";
 		const currentSegmentResults = currentResults(state.results, state.currentSegment);
 		const baselineMetric = findBaselineMetric(state.results, state.currentSegment);
-		const baselineRunNumber = findBaselineRunNumber(state.results, state.currentSegment);
 		const bestMetric = findBestKeptMetric(state.results, state.currentSegment, state.bestDirection);
 		const bestResult = bestKeptResult(state.results, state.currentSegment, state.bestDirection);
 		const goal = runtime.goal ?? state.goal ?? state.name ?? "";
@@ -333,11 +332,11 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			return {
 				asi_summary: asiSummary,
 				description: result.description,
-				has_asi_summary: Boolean(asiSummary),
+
 				metric_display: formatNum(result.metric, state.metricUnit),
 				run_number: result.runNumber ?? state.results.indexOf(result) + 1,
 				status: result.status,
-				has_deviations: result.scopeDeviations.length > 0,
+
 				deviations: result.scopeDeviations.join(", "),
 				justified: Boolean(result.justification),
 				flagged: result.flagged,
@@ -361,12 +360,12 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 				systemPrompt: [
 					prompt.render(setupPromptTemplate, {
 						base_system_prompt: basePrompt,
-						has_goal: goal.trim().length > 0,
+
 						goal,
 						working_dir: ctx.cwd,
-						has_branch: Boolean(currentBranch),
+
 						branch: currentBranch ?? "",
-						has_baseline_warning: baselineWarning !== null,
+
 						baseline_warning: baselineWarning ?? "",
 					}),
 				],
@@ -376,34 +375,31 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			systemPrompt: [
 				prompt.render(promptTemplate, {
 					base_system_prompt: basePrompt,
-					has_goal: goal.trim().length > 0,
+
 					goal,
 					working_dir: ctx.cwd,
-					default_metric_name: state.metricName,
 					metric_name: state.metricName,
-					has_branch: Boolean(state.branch),
 					branch: state.branch,
-					has_baseline_commit: Boolean(state.baselineCommit),
 					baseline_commit: state.baselineCommit ? state.baselineCommit.slice(0, 12) : "",
-					has_notes: state.notes.trim().length > 0,
+
 					notes: state.notes,
 					current_segment: state.currentSegment + 1,
 					current_segment_run_count: currentSegmentResults.length,
-					has_baseline_metric: baselineMetric !== null,
-					baseline_metric_display: formatNum(baselineMetric, state.metricUnit),
-					baseline_run_number: baselineRunNumber,
-					has_best_result: bestResult !== null && bestMetric !== null,
-					best_metric_display: bestMetric !== null ? formatNum(bestMetric, state.metricUnit) : "-",
+
+					baseline_metric_display: baselineMetric === null ? null : formatNum(baselineMetric, state.metricUnit),
+
+					best_metric_display:
+						bestResult !== null && bestMetric !== null ? formatNum(bestMetric, state.metricUnit) : null,
 					best_run_number: bestResult ? (bestResult.runNumber ?? state.results.indexOf(bestResult) + 1) : null,
-					has_recent_results: recentResults.length > 0,
+
 					recent_results: recentResults,
-					has_unjustified_runs: unjustifiedRuns.length > 0,
+
 					unjustified_runs: unjustifiedRuns,
-					has_pending_run: Boolean(pendingRun),
+
 					pending_run_number: pendingRun?.runNumber,
 					pending_run_command: pendingRun?.command,
 					pending_run_passed: pendingRun?.passed ?? false,
-					has_pending_run_metric: pendingRun?.parsedPrimary !== null && pendingRun?.parsedPrimary !== undefined,
+
 					pending_run_metric_display:
 						pendingRun?.parsedPrimary !== null && pendingRun?.parsedPrimary !== undefined
 							? formatNum(pendingRun.parsedPrimary, state.metricUnit)

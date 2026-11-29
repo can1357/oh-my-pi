@@ -92,7 +92,7 @@ function normalizeDataUrl(data: string): { data: string; mimeType?: string } {
 }
 
 async function loadImageFromPath(imagePath: string, cwd: string): Promise<{ data: string; mimeType: string }> {
-	const resolved = resolveReadPath(imagePath, cwd);
+	const resolved = await resolveReadPath(imagePath, cwd);
 	try {
 		const stat = await fs.stat(resolved);
 		const kind = specialFileKind(stat);

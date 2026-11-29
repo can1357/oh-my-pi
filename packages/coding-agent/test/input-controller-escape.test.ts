@@ -388,7 +388,7 @@ describe("InputController escape behavior", () => {
 
 		it("leaves a non-side command with a malformed template to the main session", async () => {
 			const { ctx, editor, spies } = createContext();
-			withFileCommands(ctx, [{ ...plain, content: "Report {{#if focus}} unclosed" }]);
+			withFileCommands(ctx, [{ ...plain, content: "Report {% if focus %} unclosed" }]);
 			const controller = new InputController(ctx);
 
 			controller.setupEditorSubmitHandler();
@@ -400,7 +400,7 @@ describe("InputController escape behavior", () => {
 
 		it("reports a malformed side template and hands the submission back on Enter and Ctrl+Enter", async () => {
 			const { ctx, editor, spies } = createContext();
-			withFileCommands(ctx, [{ ...sitrep, content: "Report {{#if focus}} unclosed" }]);
+			withFileCommands(ctx, [{ ...sitrep, content: "Report {% if focus %} unclosed" }]);
 			const showError = vi.fn();
 			Object.assign(ctx, { showError });
 			const controller = new InputController(ctx);

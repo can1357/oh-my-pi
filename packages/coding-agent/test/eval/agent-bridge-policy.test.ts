@@ -317,8 +317,8 @@ describe("runEvalAgent", () => {
 				"async.enabled": false,
 				"task.isolation.enabled": false,
 				"task.enableLsp": true,
-				// Default task.maxRecursionDepth is 2, which would now (correctly)
-				// block depth=2 — widen it so the test still exercises depth=2.
+				// The default task.maxRecursionDepth blocks depth=2; widen it so the
+				// test still exercises depth=2.
 				"task.maxRecursionDepth": -1,
 			}),
 		});

@@ -31,7 +31,13 @@ import { formatCost } from "./view-model/overlays/agent-hub-renderer";
 import { type AgentRecordLike, MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import type { ObservableSession } from "../task/session-observer-registry";
-import { previewLine, shortenEmbeddedPaths, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import {
+	HomeTextMemo,
+	previewLine,
+	shortenEmbeddedPaths,
+	shortenToolArgumentPaths,
+	TRUNCATE_LENGTHS,
+} from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
 import { jobWidgetGlance } from "../ui/tools/jobs/widget";
 import { type JobWidgetView } from "../tools/details/job-widget";
@@ -204,9 +210,29 @@ function agentStatus(session: ObservableSession | undefined, running: boolean): 
 	}
 }
 
+/**
+ * The memo in `memos` for `key`, made on first use: card text is rebuilt for every agent on every
+ * refresh, so each derivation runs once per distinct source instead.
+ */
+function memoFor<K>(memos: Map<K, HomeTextMemo>, key: K, derive: (source: string, key: K) => string): HomeTextMemo {
+	let memo = memos.get(key);
+	if (!memo) {
+		memo = new HomeTextMemo(source => derive(source, key));
+		memos.set(key, memo);
+	}
+	return memo;
+}
+
+/** {@link line}'s memos, by width. */
+const lineMemos = new Map<number, HomeTextMemo>();
+
+function deriveLine(value: string, width: number): string {
+	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
+}
+
 /** One line of model-written or tool text, sanitised for a card. */
 function line(value: string, width: number = TRUNCATE_LENGTHS.CONTENT): string {
-	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
+	return memoFor(lineMemos, width, deriveLine).get(value);
 }
 
 /** The first non-blank line of `value`. */
@@ -239,6 +265,9 @@ function plainLine(lines: readonly string[]): string {
 	return "";
 }
 
+/** {@link plainLine} of multi-line `text`, memoised by it. */
+const plainTexts = new HomeTextMemo(text => plainLine(text.split("\n")));
+
 /**
  * What a finished agent last said: its newest output line (the observer keeps
  * them newest first), else, for one restored from disk, its saved summary
@@ -249,18 +278,29 @@ function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLik
 	const progress = session?.progress;
 	const said = progress?.recentOutput.length
 		? plainLine(progress.recentOutput)
-		: session
+		: session || !ref?.activity
 			? ""
-			: plainLine(ref?.activity?.split("\n") ?? []);
+			: plainTexts.get(ref.activity);
 	if (said) return said;
 	const asked = session?.description ?? progress?.description ?? progress?.assignment;
-	return asked ? plainLine(asked.split("\n")) : "";
+	return asked ? plainTexts.get(asked) : "";
+}
+
+/** {@link callDetail} of a call's intent. */
+const intentDetails = new HomeTextMemo(intent =>
+	previewLine(shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))), TRUNCATE_LENGTHS.CONTENT),
+);
+/** {@link callDetail} of a call's arguments, by argument key. */
+const argsDetails = new Map<string | undefined, HomeTextMemo>();
+
+function deriveArgsDetail(args: string, argsKey: string | undefined): string {
+	return previewLine(shortenToolArgumentPaths(replaceTabs(args), argsKey), TRUNCATE_LENGTHS.CONTENT);
 }
 
 /** A call's detail as the ANSI live preview words it: its own intent, else its arguments, paths shortened. */
 function callDetail(intent: string | undefined, args: string | undefined, argsKey: string | undefined): string {
-	if (intent) return previewLine(shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))), TRUNCATE_LENGTHS.CONTENT);
-	if (args) return previewLine(shortenToolArgumentPaths(replaceTabs(args), argsKey), TRUNCATE_LENGTHS.CONTENT);
+	if (intent) return intentDetails.get(intent);
+	if (args) return memoFor(argsDetails, argsKey, deriveArgsDetail).get(args);
 	return "";
 }
 
@@ -270,14 +310,15 @@ function plainDoing(text: string): TrayDoing {
 }
 
 /** A tool's name as a card's verb: `edit` → `Edit`, `ast_grep` → `Ast grep`. */
-function callVerb(tool: string): string {
+const callVerbs = new HomeTextMemo(tool => {
 	const words = line(tool.replace(/_+/g, " "), TRUNCATE_LENGTHS.SHORT);
 	return words.charAt(0).toUpperCase() + words.slice(1);
-}
+});
 
-/** What a call acts on, for a card: the file names a path argument lists, else the argument. */
-function callSubject(args: string | undefined, argsKey: string | undefined): string {
-	if (!args) return "";
+/** {@link callSubject}'s memos, by argument key. */
+const callSubjects = new Map<string | undefined, HomeTextMemo>();
+
+function deriveCallSubject(args: string, argsKey: string | undefined): string {
 	const text = replaceTabs(args);
 	const shown =
 		argsKey === "path" || argsKey === "file_path"
@@ -289,6 +330,11 @@ function callSubject(args: string | undefined, argsKey: string | undefined): str
 	return previewLine(shown, TRUNCATE_LENGTHS.CONTENT);
 }
 
+/** What a call acts on, for a card: the file names a path argument lists, else the argument. */
+function callSubject(args: string | undefined, argsKey: string | undefined): string {
+	return args ? memoFor(callSubjects, argsKey, deriveCallSubject).get(args) : "";
+}
+
 /** A call as a card's line; a finished one carries the lines it changed, or its failure. */
 function callDoing(
 	tool: string,
@@ -297,7 +343,7 @@ function callDoing(
 	outcome?: { readonly added?: number; readonly removed?: number; readonly isError?: boolean },
 ): TrayDoing {
 	return {
-		tool: callVerb(tool),
+		tool: callVerbs.get(tool),
 		text: callSubject(args, argsKey),
 		added: outcome?.added ?? 0,
 		removed: outcome?.removed ?? 0,
@@ -852,8 +898,8 @@ function isLive(status: TspTrayStatus): boolean {
 /** An agent's task and last operations, from its observer session. */
 export function trayAgentDetail(session: ObservableSession | undefined, now: number): TrayAgentDetail {
 	const progress = session?.progress;
-	const task = plainLine(
-		(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "").split("\n"),
+	const task = plainTexts.get(
+		session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "",
 	);
 	if (!progress) return { task, tail: [] };
 	const active = session?.status === "active";

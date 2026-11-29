@@ -519,6 +519,37 @@ describe("system prompt tool inventory", () => {
 		expect(text).toContain("MUST run `lsp` references first");
 	});
 
+	it.each([
+		{ toolNames: ["bash"], mountedCommands: [], expected: null },
+		{ toolNames: ["edit"], mountedCommands: [], expected: "`apply_patch`" },
+		{
+			toolNames: ["edit", "read", "bash"],
+			mountedCommands: [{ name: "grep", summary: "Search files." }],
+			expected: "`read`/`grep`/`apply_patch`",
+		},
+	])(
+		"lists only available workspace path tools in guidance: $toolNames",
+		async ({ toolNames, mountedCommands, expected }) => {
+			const tools = new Map(TOOLS);
+			tools.set("edit", { label: "Edit", description: "Edits files.", wireName: "apply_patch" });
+			const { systemPrompt } = await buildSystemPrompt({
+				cwd: tempDir,
+				contextFiles: [],
+				skills: [],
+				rules: [],
+				toolNames: [...toolNames],
+				tools,
+				mountedCommands: [...mountedCommands],
+				additionalWorkspaceRoots: [tempHomeDir],
+				workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
+			});
+			const project = systemPrompt.at(-1);
+			expect(project).toContain("<workspace-roots>");
+			if (expected === null) expect(project).not.toContain("Use absolute paths under these roots");
+			else expect(project).toContain(`Use absolute paths under these roots to ${expected}.`);
+		},
+	);
+
 	it("renders exactly one of the map-unknown-code, explore and inline-first delegation rules per bias", async () => {
 		const renderDelegation = async (delegationBias: DelegationBias, eagerTasks: boolean) => {
 			const { systemPrompt } = await buildSystemPrompt({
@@ -559,7 +590,7 @@ describe("system prompt tool inventory", () => {
 		expect(systemPrompt[1]).toBe("COMPUTER-GUIDANCE");
 		expect(systemPrompt.filter(block => block.includes("COMPUTER-GUIDANCE"))).toHaveLength(1);
 		// Prelude names still drive the verification bullets.
-		expect(systemPrompt[0]).toContain("Native desktop: JS/Python eval `computer` helpers");
+		expect(systemPrompt[0]).toContain("Desktop: eval `computer` helpers");
 		expect(systemPrompt[0]).not.toContain("No runtime for changed surface");
 	});
 

@@ -21,6 +21,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -79,6 +80,74 @@ async function run(tool: BashTool, command: string) {
 }
 
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
+	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
+		const daemon = await IsolatedDaemon.create();
+		const output = path.join(cwd, "service.log");
+		await Bun.write(output, "");
+		const child = Bun.spawn(["/bin/sh", "-c", "printf 'earlier\\nlatest\\n'; exec sleep 30"], {
+			stdout: Bun.file(output),
+			stderr: "ignore",
+		});
+		try {
+			await waitFor(async () => (await Bun.file(output).text()).includes("latest"), "service output", 1_000);
+			const tool = new BashTool(
+				bashSession([], {
+					settings: Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false }),
+				}),
+			);
+
+			const added = await run(tool, `o2ctl services add adopted ${child.pid}`);
+			expect(added.text).toContain(`pid ${child.pid}`);
+			const status = await run(tool, "o2ctl services status adopted");
+			expect(status.text).toContain(`pid ${child.pid}`);
+			const tail = await run(tool, "o2ctl services logs adopted --lines 1 | sed 's/^/tail: /'");
+			expect(tail.text).toContain("tail: latest");
+			expect(tail.text).not.toContain("earlier");
+			const invalid = await run(tool, "o2ctl services logs adopted --lines 0");
+			expect(invalid.result.isError).toBe(true);
+
+			const detached = await run(tool, "o2ctl services detach adopted");
+			expect(detached.result.isError).not.toBe(true);
+			expect((await run(tool, "o2ctl services list")).text).not.toContain("adopted");
+			expect(isAlive(child.pid)).toBe(true);
+			expect(await Bun.file(output).text()).toBe("earlier\nlatest\n");
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+			await daemon.dispose();
+		}
+	});
+
+	it("restarts a managed service from its command and can stop its replacement", async () => {
+		const daemon = await IsolatedDaemon.create();
+		try {
+			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
+			const tool = new BashTool(bashSession([], { settings }));
+			const launched = await tool.execute("test-launch", {
+				name: "managed",
+				command: "printf 'ready\\n'; exec sleep 30",
+				pty: false,
+				ready: { log: "^ready$", timeout: 2 },
+			});
+			const firstPid = launched.details?.service?.pid;
+			if (firstPid === undefined) throw new Error("Managed service did not start");
+			daemon.track(firstPid);
+			const restarted = await run(tool, "o2ctl services restart managed");
+			const secondPid = Number(/\bpid (\d+)/.exec(restarted.text)?.[1]);
+			if (!secondPid) throw new Error(`Managed service did not restart: ${restarted.text}`);
+			daemon.track(secondPid);
+			expect(secondPid).not.toBe(firstPid);
+			expect(isAlive(firstPid)).toBe(false);
+			expect(isAlive(secondPid)).toBe(true);
+
+			const stopped = await run(tool, "o2ctl services stop managed");
+			expect(stopped.text).toContain("exited");
+			expect(isAlive(secondPid)).toBe(false);
+		} finally {
+			await daemon.dispose();
+		}
+	});
+
 	it("runs a mounted tool and records one dispatch", async () => {
 		const executed: unknown[] = [];
 		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --flag v");

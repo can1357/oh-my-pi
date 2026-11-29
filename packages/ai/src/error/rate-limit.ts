@@ -1,3 +1,4 @@
+import { asRecord } from "@oh-my-pi/pi-utils";
 import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
 
 /**
@@ -163,12 +164,6 @@ const GOOGLE_RPC_QUOTA_FAILURE_TYPE = "type.googleapis.com/google.rpc.QuotaFailu
 const GOOGLE_RPC_RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
 const LONG_RATE_LIMIT_DELAY_MS = 5 * 60 * 1000;
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
 /** Parse an embedded JSON object from an error message. */
 export function parseJsonBody(errorMessage: string): Record<string, unknown> | undefined {
 	const start = errorMessage.indexOf("{");
@@ -176,7 +171,7 @@ export function parseJsonBody(errorMessage: string): Record<string, unknown> | u
 	if (start < 0 || end < start) return undefined;
 	try {
 		const parsed: unknown = JSON.parse(errorMessage.slice(start, end + 1));
-		return asRecord(parsed);
+		return asRecord(parsed) ?? undefined;
 	} catch {
 		return undefined;
 	}

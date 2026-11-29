@@ -13,6 +13,7 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/sessi
 import {
 	findSessionFiles,
 	listAllSessions,
+	listAllSessionsForPicker,
 	listRecentSessions,
 	listSessions,
 	resolveResumableSession,
@@ -107,6 +108,19 @@ describe("a transcript that is a symlink", () => {
 			path.join(realBucket, SESSION_NAME),
 		]);
 		expect((await listRecentSessions({ limit: 10, sessionsRoot: sessionsDir })).map(s => s.id)).toEqual([SESSION_ID]);
+	});
+
+	it.skipIf(!symlinksAvailable)("keeps distinct hardlinks but collapses symlinks in the all-projects picker", async () => {
+		const bucket = path.join(sessionsDir, "project");
+		await fs.promises.mkdir(bucket);
+		const hardlink = path.join(bucket, "hard.jsonl");
+		await fs.promises.link(real, hardlink);
+		await fs.promises.symlink(real, path.join(bucket, "alias-a.jsonl"));
+		await fs.promises.symlink(real, path.join(bucket, "alias-b.jsonl"));
+
+		const listing = await listAllSessionsForPicker(new FileSessionStorage(), new Set(), sessionsDir);
+		const paths = (await listing.complete).map(session => fs.realpathSync(session.path)).sort();
+		expect(paths).toEqual([fs.realpathSync(real), fs.realpathSync(hardlink)].sort());
 	});
 
 	it.skipIf(!symlinksAvailable)("does not follow a bucket symlink out of the sessions root", async () => {
