@@ -805,7 +805,7 @@ export interface ExtensionLiveStartOptions {
 	/** Realtime voice; defaults to the `live.voice` setting. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions, rendered with
+	 * Template replacing the bundled live instructions, rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;

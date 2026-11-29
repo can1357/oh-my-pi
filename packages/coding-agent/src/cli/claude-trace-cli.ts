@@ -9,6 +9,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import * as tls from "node:tls";
 import * as zlib from "node:zlib";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { PtySession } from "@oh-my-pi/pi-natives";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import xterm from "@oh-my-pi/pi-utils/vterm";
@@ -387,7 +388,10 @@ function isMessagesRequest(message: ParsedHttpMessage): boolean {
 function isBackgroundModelRequest(message: ParsedHttpMessage): boolean {
 	try {
 		const parsed = JSON.parse(decodeBody(message.headers, message.body)) as { model?: unknown };
-		return typeof parsed.model === "string" && parsed.model.toLowerCase().includes("haiku");
+		return (
+			typeof parsed.model === "string" &&
+			classifyModel("anthropic", parsed.model, { lenient: true }).family === "haiku"
+		);
 	} catch {
 		return false;
 	}

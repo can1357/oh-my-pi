@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { rankSessionSearchMatches } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import { rankSessionSearchMatches } from "./helpers/session-selector";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
 import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 /**
- * Contracts of the session picker's search: a keystroke ranks every session
- * exactly like the reference ranking, and the prompt-history SQLite lookup is
+ * A keystroke shows literal matches immediately; cancellable fuzzy work adds typo
+ * matches. The prompt-history SQLite lookup is
  * debounced off the keystroke path, merged once typing pauses, skipped once the
  * user moves the selection, and cancelled when the picker closes.
  */
@@ -49,7 +49,10 @@ interface Harness {
 
 const open: LayerTerminal[] = [];
 
-function makeHarness(sessions: SessionInfo[], historyMatcher?: (query: string) => string[]): Harness {
+function makeHarness(
+	sessions: SessionInfo[],
+	historyMatcher?: (query: string) => ReadonlyMap<string, string>,
+): Harness {
 	const selector = mountLayer(() =>
 		SessionSelector({
 			sessions,
@@ -86,7 +89,7 @@ afterEach(() => {
 });
 
 describe("session picker search", () => {
-	it("ranks literal and typo queries exactly like the reference ranking within the keystroke", () => {
+	it("shows literal results immediately and finds typo matches once typing pauses", () => {
 		const sessions = makeCorpus();
 		const harness = makeHarness(sessions);
 
@@ -98,6 +101,7 @@ describe("session picker search", () => {
 
 		harness.type("\x7f\x7f"); // "zzmarker" -> "zzmark"
 		harness.type("r"); // "zzmarkr"
+		vi.runAllTimers();
 		const reference = rankSessionSearchMatches(sessions, "zzmarkr");
 		expect(reference.length).toBe(80);
 		expect(harness.filtered()).toEqual(ids(reference));
@@ -120,7 +124,7 @@ describe("session picker search", () => {
 		const calls: string[] = [];
 		const harness = makeHarness(sessions, query => {
 			calls.push(query);
-			return ["s-105"];
+			return new Map([["s-105", "later zzmarker prompt"]]);
 		});
 
 		harness.type("zzmarker");
@@ -162,15 +166,31 @@ describe("session picker search", () => {
 				modified: new Date(2),
 				created: new Date(1),
 			}),
-			makeSession("history"),
+			makeSession("history", { modified: new Date(8) }),
 		];
-		const harness = makeHarness(sessions, () => ["history", "exact-a", "body"]);
+		const harness = makeHarness(
+			sessions,
+			() =>
+				new Map([
+					["history", "dashboard request"],
+					["exact-a", "dashboard request"],
+					["body", "dashboard request"],
+				]),
+		);
 		harness.type("dashboard");
 		const before = harness.filtered();
 		expect(before).toEqual(["exact-c", "exact-a", "exact-b", "partial-new", "partial-old", "body"]);
 		expect(ids(rankSessionSearchMatches(sessions, "dashboard"))).toEqual(before);
 		vi.runAllTimers();
-		expect(harness.filtered()).toEqual([...before.slice(0, 5), "history", "body"]);
+		expect(harness.filtered()).toEqual([
+			"exact-c",
+			"exact-a",
+			"exact-b",
+			"history",
+			"body",
+			"partial-new",
+			"partial-old",
+		]);
 	});
 
 	it("preserves imported exact and partial title ties in source order", () => {
@@ -194,7 +214,7 @@ describe("session picker search", () => {
 		expect(ids(rankSessionSearchMatches(sessions, "dashboard"))).toEqual(expected);
 	});
 
-	it("prioritizes titles containing every query token even without a full-title match", () => {
+	it("ranks a recent matching prompt above an old partial title, but not other recent metadata", () => {
 		const sessions = [
 			makeSession("body", {
 				title: "textcom",
@@ -207,11 +227,18 @@ describe("session picker search", () => {
 			}),
 			makeSession("history"),
 		];
-		const harness = makeHarness(sessions, () => ["history", "body"]);
+		const harness = makeHarness(
+			sessions,
+			() =>
+				new Map([
+					["history", "textcom dashboard"],
+					["body", "textcom dashboard"],
+				]),
+		);
 		harness.type("  TEXTCOM   dashb ");
 		expect(harness.filtered()).toEqual(["title", "body"]);
 		vi.runAllTimers();
-		expect(harness.filtered()).toEqual(["title", "history", "body"]);
+		expect(harness.filtered()).toEqual(["body", "title", "history"]);
 	});
 
 	it("skips the history merge after the user moves the selection", () => {
@@ -219,7 +246,7 @@ describe("session picker search", () => {
 		const calls: string[] = [];
 		const harness = makeHarness(sessions, query => {
 			calls.push(query);
-			return ["s-105"];
+			return new Map([["s-105", "later zzmarker prompt"]]);
 		});
 
 		harness.type("zzmarker");
@@ -235,7 +262,7 @@ describe("session picker search", () => {
 		const calls: string[] = [];
 		const harness = makeHarness(makeCorpus(), query => {
 			calls.push(query);
-			return ["s-105"];
+			return new Map([["s-105", "later zzmarker prompt"]]);
 		});
 
 		harness.type("zzmarkr");

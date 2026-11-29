@@ -102,7 +102,7 @@ import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../sess
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
-import { TokenRateMeter } from "../utils/token-rate";
+import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
 import {
@@ -115,7 +115,11 @@ import {
 	type SessionRestorableQueue,
 	type SessionRunState,
 	type SessionViewState,
+	applyWirePatch,
+	meteredDelta,
+	type TokenRateUpdate,
 	toWireData,
+	type WireStreamUpdate,
 } from "./session-mirror";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
@@ -255,7 +259,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly agent: AgentViewLoop;
 	readonly state: AgentViewState;
 	readonly sessionManager: AgentViewSessionManager;
-	readonly tokenRate: TokenRateMeter;
+	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
+	readonly tokenRate: TokenRateMirror;
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
@@ -275,6 +280,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
+	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
 	/** Custom entries appended here and not yet echoed back by the home worker. */
@@ -298,7 +305,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
-		this.tokenRate = new TokenRateMeter(text => this.#countTokens(text));
+		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
 		const mirror = this;
 		const loopState = {
@@ -871,7 +878,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * Bridge only: a watch started; replace the view state with the publisher's
 	 * snapshot and catch the entry list (kept across watches) up with `entries`.
 	 */
-	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined): void {
+	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
@@ -880,7 +887,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
-		this.#reseedTokenRate();
+		this.tokenRate.apply(tokenRate);
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
@@ -910,9 +917,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(event: AgentSessionEvent): void {
+	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
 		if (this.#closed !== undefined) return;
-		this.#trackEvent(event);
+		const event = this.#rebuildEvent(forwarded);
+		this.#trackEvent(event, tokenRate);
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
@@ -965,32 +973,47 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#runStateListeners.clear();
 	}
 
+	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
+	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+		if ("patch" in forwarded) {
+			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
+			this.#streamBase = message;
+			return {
+				type: "message_update",
+				message,
+				assistantMessageEvent: { ...forwarded.assistantMessageEvent, partial: message },
+			} as AgentSessionEvent;
+		}
+		switch (forwarded.type) {
+			case "message_start":
+				this.#streamBase = forwarded.message.role === "assistant" ? forwarded.message : undefined;
+				break;
+			case "message_update":
+				this.#streamBase = forwarded.message;
+				break;
+			case "message_end":
+				this.#streamBase = undefined;
+				break;
+		}
+		return forwarded;
+	}
+
 	/** Keep the event-derived mirror (stream message, running tool updates, tok/s meter) current. */
-	#trackEvent(event: AgentSessionEvent): void {
+	#trackEvent(event: AgentSessionEvent, tokenRate: TokenRateUpdate | undefined): void {
+		if (tokenRate === true) this.tokenRate.append(meteredDelta(event) ?? "");
+		else if (typeof tokenRate === "string") this.tokenRate.append(tokenRate);
+		else if (tokenRate) this.tokenRate.apply(tokenRate);
 		switch (event.type) {
 			case "message_start":
 				if (event.message.role !== "assistant") return;
 				this.#state = { ...this.#state, streamMessage: event.message };
-				this.tokenRate.begin(event.message.timestamp);
 				return;
-			case "message_update": {
+			case "message_update":
 				if (event.message.role !== "assistant") return;
 				this.#state = { ...this.#state, streamMessage: event.message };
-				const delta = event.assistantMessageEvent;
-				if (delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta") {
-					this.tokenRate.push(delta.delta, delta.type);
-				}
 				return;
-			}
 			case "message_end":
 				this.#state = { ...this.#state, streamMessage: null };
-				if (event.message.role === "assistant") {
-					const message = event.message;
-					this.tokenRate.end(
-						message.usage.output,
-						message.duration !== undefined ? message.timestamp + message.duration : undefined,
-					);
-				}
 				return;
 			case "tool_execution_update":
 				this.#activeUpdates.set(event.toolCallId, event);

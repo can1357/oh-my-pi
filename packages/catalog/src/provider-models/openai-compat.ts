@@ -4576,7 +4576,6 @@ export interface LmStudioModelManagerConfig {
 export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig): ModelManagerOptions<Api> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? Bun.env.LM_STUDIO_BASE_URL ?? "http://127.0.0.1:1234/v1";
-	const references = createBundledReferenceMap<"openai-completions">("lm-studio" as any);
 	return {
 		providerId: "lm-studio",
 		fetchDynamicModels: async () => {
@@ -4588,10 +4587,8 @@ export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig)
 				provider: "lm-studio",
 				baseUrl,
 				apiKey,
-				mapModel: (entry, defaults) => {
-					const reference = references.get(defaults.id);
-					return mapWithBundledReference(entry, defaults, reference);
-				},
+				// LM Studio ships no bundled rows: every id is local, so there is no reference to borrow.
+				mapModel: (entry, defaults) => mapWithBundledReference(entry, defaults, undefined),
 				fetch: config?.fetch,
 			});
 			if (!models) {
@@ -8627,6 +8624,28 @@ export function scalewayModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
 		filterModel: (_entry, model) => !isExcludedModel("scaleway", model.id),
+		mapModel: mapWithBundledReference,
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Verda
+// ---------------------------------------------------------------------------
+
+/** Verda discovery: authoritative per-project roster; the KDL seed is each live row's reference. */
+export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "verda",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("verda", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
 		mapModel: mapWithBundledReference,
 	});
 }

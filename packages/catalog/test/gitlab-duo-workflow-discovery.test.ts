@@ -9,6 +9,7 @@ import {
 	discoverGitLabDuoWorkflowRuntimeNamespace,
 	fetchGitLabDuoWorkflowModels,
 } from "@oh-my-pi/pi-catalog/discovery/gitlab-duo-workflow";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isCatalogDescriptor } from "@oh-my-pi/pi-catalog/provider-models/descriptor-types";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
@@ -496,15 +497,14 @@ describe("GitLab Duo Workflow discovery", () => {
 		expect(models?.[0]?.gitlabDuoWorkflowRootNamespaceId).toBe("root");
 	});
 
-	it("matches contextWindow to the model ref family with a 200k default fallback", () => {
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Opus", ref: "claude_opus_4_8" }).contextWindow).toBe(1_000_000);
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Sonnet", ref: "claude_sonnet_4_6" }).contextWindow).toBe(
-			1_000_000,
-		);
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Gemini", ref: "gemini_2_5_pro" }).contextWindow).toBe(1_000_000);
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Mystery", ref: "some_unknown_model" }).contextWindow).toBe(
-			200_000,
-		);
+	it("builds contextWindow from the model ref family with a 200k default fallback", () => {
+		const window = (ref: string) => buildModel(buildGitLabDuoWorkflowModelSpec({ name: ref, ref })).contextWindow;
+		expect(window("claude_opus_4_8")).toBe(1_000_000);
+		expect(window("claude_sonnet_4_6")).toBe(1_000_000);
+		expect(window("claude_haiku_4_5")).toBe(200_000);
+		expect(window("gemini_2_5_pro")).toBe(1_000_000);
+		expect(window("gpt_5_codex")).toBe(400_000);
+		expect(window("some_unknown_model")).toBe(200_000);
 	});
 	it("marks models as non-reasoning so the thinking-effort selector stays hidden", () => {
 		const spec = buildGitLabDuoWorkflowModelSpec({ name: "Opus", ref: "claude_opus_4_8" });
