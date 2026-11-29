@@ -19,7 +19,9 @@ const STREAMING_STRING_KEYS_BY_TOOL: Record<string, readonly string[]> = {
 
 /** String fields the streamed-args decode reads incrementally for `toolName`. */
 export function streamingStringKeysForTool(toolName: string, rawInput: boolean): readonly string[] | undefined {
-	return rawInput ? undefined : STREAMING_STRING_KEYS_BY_TOOL[toolName];
+	return !rawInput && Object.hasOwn(STREAMING_STRING_KEYS_BY_TOOL, toolName)
+		? STREAMING_STRING_KEYS_BY_TOOL[toolName]
+		: undefined;
 }
 
 /** Single-character JSON escapes that decode to something other than the character itself. */
