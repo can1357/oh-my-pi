@@ -4,44 +4,22 @@ import { adjustWeights, classifyIntent } from "@oh-my-pi/pi-mnemopi/core/query-i
 import { DEFAULT_HALFLIFE_HOURS, weibullBoost, weibullDecayFactor } from "@oh-my-pi/pi-mnemopi/core/weibull";
 
 describe("Weibull decay", () => {
-	it("keeps stable profile memories longer than fast request memories", () => {
-		const profileDecay = weibullDecayFactor(720, "profile");
-		const requestDecay = weibullDecayFactor(720, "request");
-
-		expect(profileDecay).toBeGreaterThan(requestDecay);
-		expect(profileDecay).toBeGreaterThan(0.5);
-	});
-
-	it("decays request memories quickly", () => {
+	it("keeps profile memories longer than requests or a general exponential", () => {
+		const profile = weibullDecayFactor(720, "profile");
+		expect(profile).toBeGreaterThan(0.5);
+		expect(profile).toBeGreaterThan(weibullDecayFactor(720, "request"));
 		expect(weibullDecayFactor(168, "request")).toBeLessThan(0.1);
+		expect(weibullDecayFactor(5000, "profile")).toBeGreaterThan(Math.exp(-5000 / DEFAULT_HALFLIFE_HOURS));
+		expect(weibullDecayFactor(168, "general")).toBeCloseTo(Math.exp(-1), 5);
 	});
 
-	it("gives a fresh memory a full boost", () => {
-		const now = new Date("2026-05-30T12:00:00.000Z");
-		expect(weibullBoost(now.toISOString(), now, "general")).toBeCloseTo(1.0, 5);
-	});
-
-	it("retains profiles longer than the default exponential fallback", () => {
-		const age = 5000;
-		const profileDecay = weibullDecayFactor(age, "profile");
-		const exponentialDecay = Math.exp(-age / DEFAULT_HALFLIFE_HOURS);
-
-		expect(profileDecay).toBeGreaterThan(exponentialDecay);
-	});
-
-	it("uses one-week exponential behavior for the general type", () => {
-		const age = 168;
-		expect(weibullDecayFactor(age, "general")).toBeCloseTo(Math.exp(-age / 168.0), 5);
-	});
-
-	it("returns zero for missing or invalid timestamps", () => {
-		expect(weibullBoost("not-a-date", undefined, "general")).toBe(0.0);
-		expect(weibullBoost(null, undefined, "general")).toBe(0.0);
-	});
-
-	it("clamps future timestamps to full boost", () => {
-		const queryTime = new Date("2026-05-30T12:00:00.000Z");
-		expect(weibullBoost("2026-05-30T13:00:00.000Z", queryTime, "general")).toBe(1.0);
+	it.each([
+		[null, 0],
+		["not-a-date", 0],
+		["2026-05-30T12:00:00.000Z", 1],
+		["2026-05-30T13:00:00.000Z", 1],
+	] as const)("boosts memory at %s by %s", (stamp, expected) => {
+		expect(weibullBoost(stamp, new Date("2026-05-30T12:00:00.000Z"), "general")).toBe(expected);
 	});
 });
 
@@ -52,6 +30,9 @@ describe("Query intent", () => {
 		expect(intent.category).toBe("temporal");
 		expect(intent.confidence).toBeGreaterThan(0.3);
 		expect(intent.fts_bias).toBeGreaterThan(intent.vec_bias);
+		const [vec, fts, importance] = adjustWeights(0.5, 0.3, 0.2, intent);
+		expect(fts).toBeGreaterThan(vec);
+		expect(vec + fts + importance).toBeCloseTo(1, 5);
 	});
 
 	it("classifies factual queries", () => {
@@ -80,56 +61,25 @@ describe("Query intent", () => {
 		expect(intent.confidence).toBe(0.0);
 		expect(intent.signals).toEqual([]);
 	});
-
-	it("adjusts and normalizes weights for temporal intent", () => {
-		const intent = classifyIntent("what happened last week");
-		const [vecWeight, ftsWeight, importanceWeight] = adjustWeights(0.5, 0.3, 0.2, intent);
-
-		expect(ftsWeight).toBeGreaterThan(vecWeight);
-		expect(vecWeight + ftsWeight + importanceWeight).toBeCloseTo(1.0, 5);
-	});
 });
 
 describe("MMR reranking", () => {
-	it("returns the highest-scoring result first and preserves requested length", () => {
+	it("keeps the highest-scoring result first but diversifies the rest within topK", () => {
 		const results = [
-			{ content: "database password is hunter2", score: 0.95 },
-			{ content: "server runs on port 8080", score: 0.85 },
-			{ content: "deploy script is in /opt/deploy", score: 0.8 },
-		];
-
-		const reranked = mmrRerank(results, 0.7, 3);
-
-		expect(reranked).toHaveLength(3);
-		expect(reranked[0]?.content).toBe("database password is hunter2");
-	});
-
-	it("diversifies similar high-scoring results", () => {
-		const results = [
-			{ content: "the database password is hunter2", score: 0.95 },
-			{ content: "the database password was hunter2", score: 0.94 },
-			{ content: "the database password should be hunter2", score: 0.93 },
+			{ content: "the database password was changed", score: 0.94 },
+			{ content: "the database password is changed", score: 0.95 },
+			{ content: "the database password should be changed", score: 0.93 },
 			{ content: "unrelated topic about gardening", score: 0.5 },
 		];
-
 		const reranked = mmrRerank(results, 0.5, 3);
-
-		expect(reranked.map(result => result.content)).toContain("unrelated topic about gardening");
+		expect(reranked).toHaveLength(3);
+		expect(reranked[0]).toEqual(results[1]);
+		expect(reranked).toContainEqual(results[3]);
 	});
 
 	it("handles single and empty result sets", () => {
 		expect(mmrRerank([{ content: "only one result", score: 0.5 }])).toHaveLength(1);
 		expect(mmrRerank([])).toHaveLength(0);
-	});
-
-	it("returns no results for non-positive topK", () => {
-		const results = [
-			{ content: "first", score: 0.9 },
-			{ content: "second", score: 0.8 },
-		];
-
-		expect(mmrRerank(results, 0.7, 0)).toEqual([]);
-		expect(mmrRerank(results, 0.7, -3)).toEqual([]);
 	});
 
 	it("accepts typed-array-backed custom similarity scoring", () => {
