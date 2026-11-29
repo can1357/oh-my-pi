@@ -67,9 +67,12 @@ export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvi
 }
 
 /** Resolve a `<provider>/<model-id>` spec (e.g. a CLI `--model` value) to a bundled model; throws when malformed or unknown. */
-export function resolveBundledModelSpec(spec: string): { provider: GeneratedProvider; model: Model<Api> } {
+export function resolveBundledModelSpec(
+	spec: string,
+	label = "model",
+): { provider: GeneratedProvider; model: Model<Api> } {
 	const slash = spec.indexOf("/");
-	if (slash <= 0) throw new Error(`model must be <provider>/<model-id>, got "${spec}"`);
+	if (slash <= 0) throw new Error(`${label} must be <provider>/<model-id>, got "${spec}"`);
 	const provider = spec.slice(0, slash);
 	const model = getBundledModel(provider, spec.slice(slash + 1));
 	if (!model) throw new Error(`unknown model "${spec}" (not in bundled catalog)`);

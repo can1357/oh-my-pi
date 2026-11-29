@@ -118,7 +118,7 @@ interface RewriteModel {
  * also reports revoked tokens back to the auth broker.
  */
 async function openModel(modelSpec: string, storage: AuthStorage): Promise<RewriteModel> {
-	const { provider, model } = resolveBundledModelSpec(modelSpec);
+	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
 	if (!(await storage.keys.get(provider))) {
 		throw new Error(
 			`no credentials for provider "${provider}" via ${SOURCE_LABEL} (check broker or run \`omp login\`)`,
