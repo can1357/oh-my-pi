@@ -1044,34 +1044,28 @@ describe("Venice Gemini tool schemas (issue #12269)", () => {
 		},
 	};
 
-	function veniceModel(id: string): Model<"openai-completions"> {
-		return buildModel({
-			...gpt4oMiniSpec,
-			provider: "venice",
-			baseUrl: "https://api.venice.ai/api/v1",
-			id,
-			name: id,
-		});
-	}
-
-	async function wireProperties(model: Model<"openai-completions">): Promise<Record<string, unknown>> {
-		const payload = await captureOpenAICompletionsPayload(model, { ...baseContext(), tools: [mcpTool] });
-		const tools = toObject(payload)?.tools;
-		if (!Array.isArray(tools)) throw new Error("payload tools missing");
-		const properties = getNestedObject(getNestedObject(tools[0], "function")?.parameters, "properties");
-		if (!properties) throw new Error("tool parameters missing");
-		return properties;
-	}
+	const wireProperties = async (id: string) =>
+		toolProps(
+			await capturePayload(
+				fromGpt4oMini({
+					provider: "venice",
+					baseUrl: "https://api.venice.ai/api/v1",
+					id,
+					name: id,
+				}),
+				userContext("go", { tools: [mcpTool] }),
+			),
+			mcpTool.name,
+		).properties;
 
 	it("scalarizes type arrays for Gemini models", async () => {
-		const properties = await wireProperties(veniceModel("gemini-3.8-flash"));
+		const properties = await wireProperties("gemini-3.8-flash");
 		expect(JSON.stringify(properties)).not.toContain('"type":[');
 		expect(properties.folder).toEqual({ type: "string", nullable: true });
 	});
 
 	it("keeps standard JSON Schema for non-Gemini Venice models", async () => {
-		const properties = await wireProperties(veniceModel("llama-3.3-70b"));
-		expect(properties.folder).toEqual({ type: ["string", "null"] });
+		expect((await wireProperties("llama-3.3-70b")).folder).toEqual({ type: ["string", "null"] });
 	});
 });
 
