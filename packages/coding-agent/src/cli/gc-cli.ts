@@ -453,31 +453,10 @@ async function scanSessionLinesIfPresent(file: string, onLine: (line: Uint8Array
 	}
 }
 
-async function collectJsonlFiles(root: string): Promise<string[]> {
+/** Sorted absolute paths of the files under `root` that `glob` matches; none when `root` is missing. */
+async function collectGlobFiles(glob: Bun.Glob, root: string): Promise<string[]> {
 	try {
-		const files = await Array.fromAsync(JSONL_GLOB.scan(root), name => path.join(root, name));
-		files.sort();
-		return files;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
-}
-
-async function collectCompressedJsonlFiles(root: string): Promise<string[]> {
-	try {
-		const files = await Array.fromAsync(JSONL_GZ_GLOB.scan(root), name => path.join(root, name));
-		files.sort();
-		return files;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
-}
-
-async function collectBackupJsonlFiles(root: string): Promise<string[]> {
-	try {
-		const files = await Array.fromAsync(JSONL_BACKUP_GLOB.scan(root), name => path.join(root, name));
+		const files = await Array.fromAsync(glob.scan(root), name => path.join(root, name));
 		files.sort();
 		return files;
 	} catch (error) {
@@ -495,9 +474,9 @@ async function collectReferencedBlobHashes(
 	const decoder = new TextDecoder();
 	for (const root of sessionRoots) {
 		for (const file of [
-			...(await collectJsonlFiles(root)),
-			...(await collectCompressedJsonlFiles(root)),
-			...(await collectBackupJsonlFiles(root)),
+			...(await collectGlobFiles(JSONL_GLOB, root)),
+			...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
+			...(await collectGlobFiles(JSONL_BACKUP_GLOB, root)),
 		]) {
 			files.set(normalizePathForComparison(file), file);
 		}
@@ -928,7 +907,7 @@ async function isIdleTranscript(transcript: string, idleBeforeMs: number): Promi
 }
 
 async function listNestedSessionsReadOnly(artifactsRoot: string): Promise<SessionInfo[]> {
-	const files = await collectJsonlFiles(artifactsRoot);
+	const files = await collectGlobFiles(JSONL_GLOB, artifactsRoot);
 	const dirs = [...new Set(files.map(file => path.dirname(file)))].sort();
 	const storage = new FileSessionStorage();
 	const sessions: SessionInfo[] = [];
@@ -1126,7 +1105,10 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 
 async function collectArchivedSessionIds(archiveRoot: string, track: ProgressTracker): Promise<string[]> {
 	const ids = new Set<string>();
-	for (const file of track.each("Scanning archive for history ids", await collectCompressedJsonlFiles(archiveRoot))) {
+	for (const file of track.each(
+		"Scanning archive for history ids",
+		await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot),
+	)) {
 		const id = (await scanArchivedSession(file))?.id;
 		if (id) ids.add(id);
 	}
@@ -1680,7 +1662,7 @@ async function collectArchivedStatsSessions(
 	onError: (file: string, error: unknown) => void,
 ): Promise<StatsSession[]> {
 	const sessions: StatsSession[] = [];
-	for (const file of track.each("Scanning archive for stats", await collectCompressedJsonlFiles(archiveRoot))) {
+	for (const file of track.each("Scanning archive for stats", await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot))) {
 		const relative = path.relative(archiveRoot, file);
 		if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
 		const sourcePath = path.join(sessionsRoot, relative.slice(0, -".gz".length));
@@ -2175,8 +2157,8 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	});
 
 	const archived = [
-		...(await collectCompressedJsonlFiles(archiveRoot)),
-		...(await collectJsonlFiles(archiveRoot)),
+		...(await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot)),
+		...(await collectGlobFiles(JSONL_GLOB, archiveRoot)),
 	].filter(file => !isCompressScratchPath(path.relative(archiveRoot, file)));
 	await options.track.pool(`${verb} archive`, archived, pool, async file => {
 		const [plan] = await planStrips(
