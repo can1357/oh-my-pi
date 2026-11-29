@@ -117,9 +117,9 @@ function readProfileFromEnvSafe(): string | undefined {
  * Profile-independent config root. `PI_CONFIG_DIR` accepts an absolute path
  * (used as-is, e.g. `$XDG_CONFIG_HOME/omp`), a `~`-prefixed path (expanded
  * via the shared `expandTilde`, including `~user/…`), or a name relative to
- * home (default ".omp"). Only drive-qualified absolutes pass through as-is
- * (mirroring `PI_CODING_AGENT_DIR` semantics); bare names, `~name` literals,
- * and drive-relative paths like `\omp` keep resolving against home.
+ * home (default ".omp"). Only drive-qualified absolutes and UNC paths pass
+ * through as-is; bare names, `~name` literals, and drive-relative paths like
+ * `\omp` keep resolving against home.
  */
 export function getBaseConfigRoot(): string {
 	const expanded = expandTilde(process.env.PI_CONFIG_DIR || CONFIG_DIR_NAME);

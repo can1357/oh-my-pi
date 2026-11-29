@@ -649,7 +649,13 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 	if is_qualified_root(path) {
 		return normalize_absolute(path);
 	}
-	// `~` and `~/...`: current user's home (JS `expandTilde`).
+	// `~` and `~/...`: current user's home (JS `expandTilde`). The component
+	// strip below cannot see a `~\...` prefix (single component on POSIX),
+	// so handle the backslash separator explicitly first: JS treats both
+	// separators alike.
+	if let Some(rest) = config_dir.to_str().filter(|s| s.starts_with("~\\")) {
+		return home.join(&rest[1..]);
+	}
 	if let Ok(rest) = path.strip_prefix("~") {
 		return home.join(rest);
 	}
@@ -664,11 +670,13 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 	base
 }
 
-/// Mirrors the JS `isFullyQualifiedPath` gate.
+/// Mirrors the JS `isFullyQualifiedPath` gate: a leading prefix alone is not
+/// enough — a drive-relative `C:foo` carries `Prefix(Disk)` but no root, and
+/// JS home-joins it. Require the root too so both sides agree.
 fn is_qualified_root(path: &Path) -> bool {
 	#[cfg(windows)]
 	{
-		matches!(path.components().next(), Some(std::path::Component::Prefix(_)))
+		matches!(path.components().next(), Some(std::path::Component::Prefix(_))) && path.has_root()
 	}
 	#[cfg(not(windows))]
 	{
@@ -903,6 +911,29 @@ mod tests {
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_expands_tilde_backslash_like_js() {
+		// JS `expandTilde` treats `~\` like `~/`; the component-wise strip
+		// cannot see the backslash form, so it is handled explicitly.
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~\\state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn is_qualified_root_rejects_drive_relative_paths() {
+		// Mirrors the JS `isFullyQualifiedPath` gate: only drive-qualified
+		// absolutes and UNC paths pass; `C:foo` home-joins on both sides.
+		assert!(is_qualified_root(Path::new(r"C:\omp")));
+		assert!(is_qualified_root(Path::new(r"\\server\share\omp")));
+		assert!(!is_qualified_root(Path::new(r"C:foo")));
+		assert!(!is_qualified_root(Path::new(r"\omp")));
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]

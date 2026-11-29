@@ -494,16 +494,24 @@ function Uninstall-NpmPackage {
 # confirms; otherwise keep it and say how to delete it.
 function Remove-OmpState {
     $dirName = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { ".omp" }
-    # An absolute override names the state root directly; otherwise it is a
-    # name under the profile directory. Only drive-qualified absolutes and UNC
-    # paths pass through as-is — a drive-relative path like \omp keeps the old
-    # profile-joined resolution.
+    # An absolute override names the state root directly; ~user/... is a
+    # sibling of the profile directory (CLI expandTilde rule); otherwise it
+    # is a name under the profile directory. Only drive-qualified absolutes
+    # and UNC paths pass through as-is — a drive-relative path like \omp
+    # keeps the old profile-joined resolution.
     $isUnc = $dirName.StartsWith("\\")
     $isDriveQualified = $dirName.Length -ge 3 -and $dirName[1] -eq ':' -and ($dirName[2] -eq '\' -or $dirName[2] -eq '/')
     if ($isUnc -or $isDriveQualified) {
         $stateRoot = [System.IO.Path]::GetFullPath($dirName)
     } elseif ($dirName.StartsWith("~/")) {
         $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName.Substring(2)))
+    } elseif ($dirName.StartsWith("~") -and $dirName.Contains("/")) {
+        # ~user/... is a sibling of the profile directory (CLI expandTilde
+        # rule). A lone ~ keeps the old profile-joined resolution: the true
+        # root would be the profile itself, which the guard below must refuse.
+        $rel = $dirName.Substring(1)
+        $slash = $rel.IndexOf('/')
+        $stateRoot = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $env:USERPROFILE) (Join-Path $rel.Substring(0, $slash) $rel.Substring($slash + 1))))
     } else {
         $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName))
     }
