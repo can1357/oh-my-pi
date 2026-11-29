@@ -96,7 +96,7 @@ import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import type * as SetupWizardModule from "./modes/setup";
-import { invokeSkillCommandFromText, isKnownSkillCommand } from "./modes/skill-command";
+import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
 import {
 	applyStartupComposerPreferences,
 	type ComposerLease,
@@ -114,7 +114,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { describePendingToolCalls } from "./session/exit-diagnostics";
+import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -679,6 +679,7 @@ async function runInteractiveMode(
 	subagentEventBus?: EventBus,
 	initialMessage?: string,
 	initialImages?: ImageContent[],
+	initialCommandStart?: number,
 	joinLink?: string,
 	startDeferredStartupWork?: (mode: InteractiveMode) => void,
 	startupLease?: ComposerLease,
@@ -856,11 +857,18 @@ async function runInteractiveMode(
 		});
 	}
 	// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
+	const cliPromptHost = { skillCommands: mode.skillCommands, session };
 	if (initialMessage !== undefined) {
-		await reportErrors(() => session.prompt(initialMessage, { images: initialImages, streamingBehavior: "steer" }));
+		await reportErrors(() =>
+			submitCliPrompt(cliPromptHost, initialMessage, {
+				images: initialImages,
+				streamingBehavior: "steer",
+				commandStart: initialCommandStart,
+			}),
+		);
 	}
 	for (const message of initialMessages) {
-		await reportErrors(() => session.prompt(message, { streamingBehavior: "steer" }));
+		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
 	mode.settleStartupRun();
 
@@ -2232,7 +2240,11 @@ export async function runRootCommand(
 						});
 					})
 				: undefined;
-		const { initialMessage, initialImages } = buildInitialMessage({
+		const {
+			initialMessage,
+			initialImages,
+			commandStart: initialCommandStart,
+		} = buildInitialMessage({
 			parsed: initialArgs,
 			fileText: processedFiles?.text,
 			fileImages: processedFiles?.images,
@@ -2358,6 +2370,7 @@ export async function runRootCommand(
 			}
 			throw error;
 		}
+		recordSessionActivation(session.sessionManager);
 		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to
@@ -2547,6 +2560,7 @@ export async function runRootCommand(
 					subagentEventBus,
 					initialMessage,
 					initialImages,
+					initialCommandStart,
 					parsedArgs.join,
 					startDeferredStartupWork,
 					startupLease,
@@ -2572,6 +2586,7 @@ export async function runRootCommand(
 				messages: initialArgs.messages,
 				initialMessage,
 				initialImages,
+				initialCommandStart,
 				printThoughts: initialArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,
 				mcpManager,
