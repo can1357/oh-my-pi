@@ -1304,7 +1304,7 @@ function normalizeOpenAIResponsesSchemaNode(
 		} else if (OPENAI_RESPONSES_SCHEMA_MAP_KEYS.has(key) && isJsonObject(child)) {
 			next = normalizeOpenAIResponsesSchemaMap(child, cache, false, repairArrayItems);
 		} else if (OPENAI_RESPONSES_SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(child)) {
-			next = normalizeOpenAIResponsesSchemaArray(child, cache, repairArrayItems);
+			next = mapArrayIfChanged(child, item => normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems));
 		} else if (OPENAI_RESPONSES_SCHEMA_VALUE_KEYS.has(key) && isJsonObject(child)) {
 			next = normalizeOpenAIResponsesSchemaNode(child, cache, repairArrayItems);
 		}
@@ -1320,7 +1320,9 @@ function normalizeOpenAIResponsesSchemaNode(
 	}
 
 	if (Array.isArray(value.oneOf)) {
-		const rewrittenOneOf = normalizeOpenAIResponsesSchemaArray(value.oneOf, cache, repairArrayItems);
+		const rewrittenOneOf = mapArrayIfChanged(value.oneOf, item =>
+			normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems),
+		);
 		const existingAnyOf = output.anyOf;
 		output.anyOf = Array.isArray(existingAnyOf)
 			? [...existingAnyOf, ...(rewrittenOneOf as unknown[])]
@@ -1383,20 +1385,6 @@ function isBareOpenObject(schema: Record<string, unknown>): boolean {
 		!Object.hasOwn(schema, "$ref") &&
 		!COMBINATOR_KEYS.some(key => Array.isArray(schema[key]))
 	);
-}
-
-function normalizeOpenAIResponsesSchemaArray(
-	value: unknown[],
-	cache: WeakMap<JsonObject, unknown>,
-	repairArrayItems: boolean,
-): unknown[] {
-	let changed = false;
-	const output = value.map(item => {
-		const next = normalizeOpenAIResponsesSchemaNode(item, cache, repairArrayItems);
-		if (next !== item) changed = true;
-		return next;
-	});
-	return changed ? output : value;
 }
 
 function normalizeOpenAIResponsesSchemaMap(
