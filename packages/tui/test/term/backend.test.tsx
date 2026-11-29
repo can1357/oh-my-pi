@@ -590,14 +590,20 @@ describe("TermBackend main surface", () => {
 
 	/**
 	 * A transcript (`a` settled, `b` live) over a dock of an optional cover (a docked report: every
-	 * row of it draws over the transcript, unless `overlay` is false) and a one-row composer.
+	 * row of it draws over the transcript; a `fits` or `plain` block takes room from it instead)
+	 * and a one-row composer.
 	 */
-	function covered(options: { rows?: number; main?: () => unknown; fit?: boolean; overlay?: boolean } = {}) {
+	function covered(
+		options: { rows?: number; main?: () => unknown; fit?: boolean; block?: "fits" | "plain" } = {},
+	) {
+		const paints = { count: 0 };
 		defineRolePainter("rows", "test.cover", (node, cx) => {
+			paints.count++;
 			const all = (node.props() as { lines: readonly string[] }).lines;
 			// A fitting cover keeps its top rows when the dock gives it a height.
 			const rows = options.fit && cx.height !== undefined ? all.slice(0, cx.height) : all;
-			return options.overlay === false ? { rows } : { rows, covering: rows.length };
+			if (options.block === "plain") return { rows };
+			return options.block === "fits" ? { rows, fits: true } : { rows, covering: rows.length };
 		});
 		const driver = new FakeDriver();
 		if (options.rows) driver.rows = options.rows;
@@ -622,7 +628,7 @@ describe("TermBackend main surface", () => {
 		};
 		/** What the terminal shows: the frame's last rows (a taller frame scrolls its top away). */
 		const screen = (): string[] => driver.viewport.slice(-driver.rows);
-		return { driver, surface, backend, show, screen };
+		return { driver, surface, backend, show, screen, paints };
 	}
 
 	it("keeps the transcript drawn above a covering dock block, clipped off the top", () => {
@@ -668,10 +674,19 @@ describe("TermBackend main surface", () => {
 		backend.stop();
 	});
 
-	it("paints a dock block that takes room from the transcript in the rows the rest of the dock leaves it", () => {
-		const { backend, show, screen } = covered({ fit: true, overlay: false });
+	it("paints a dock block marked fits in the rows the rest of the dock leaves it", () => {
+		const { backend, show, screen } = covered({ fit: true, block: "fits" });
 		show(lines("c", 8));
 		expect(screen()).toEqual([...lines("c", 5), ">"]);
+		backend.stop();
+	});
+
+	it("leaves any other dock block at its natural height when the dock overflows, painted once", () => {
+		const { backend, show, screen, paints } = covered({ fit: true, block: "plain" });
+		const before = paints.count;
+		show(lines("c", 8));
+		expect(paints.count - before).toBe(1);
+		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);
 		backend.stop();
 	});
 
