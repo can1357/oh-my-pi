@@ -24,10 +24,8 @@ import { type ComputerController, ComputerSupervisor } from "./computer/supervis
 import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
-import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "./tool-errors";
+import { ToolError, throwIfAborted } from "./tool-errors";
 import { clampTimeout } from "./tool-timeouts";
-
 import {
 	cfgComputerTakeover,
 	cfgComputerDisplay,
@@ -144,16 +142,14 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 		.or({ action: "'close'", "+": "reject" }),
 );
 
-interface ComputerPreludeDetails {
+interface ComputerPreludeDetails extends Partial<
+	Pick<DesktopCapabilities, "backend" | "capturePermission" | "inputPermission" | "axPermission">
+> {
 	code?: string;
 	readOnly?: boolean;
 	screenshots: ComputerScreenshot[];
 	error?: RunErrorPayload;
 	value?: unknown;
-	backend?: string;
-	capturePermission?: string;
-	inputPermission?: string;
-	axPermission?: string;
 }
 
 /** Creates the session-scoped controller used by the computer prelude. */
@@ -186,10 +182,7 @@ const computerPromptRenders = new Map<string, (string | undefined)[]>();
 function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["takeover"], act: boolean): string {
 	const ompTakeover = !modelChoosesTakeover(mode);
 	let renders = computerPromptRenders.get(template);
-	if (!renders) {
-		renders = [];
-		computerPromptRenders.set(template, renders);
-	}
+	if (!renders) computerPromptRenders.set(template, (renders = []));
 	const slot = (ompTakeover ? 2 : 0) + (act ? 1 : 0);
 	return (renders[slot] ??= prompt.render(template, { ompTakeover, act }));
 }
@@ -357,33 +350,20 @@ function resolveComputerRunCode(params: ComputerRunParams | ComputerCallParams):
 	if (params.action === "call") return renderComputerCall(params.chain);
 	const code = params.code?.trim();
 	const fn = params.fn?.trim();
-	const hasCode = code !== undefined && code.length > 0;
-	const hasFunction = fn !== undefined && fn.length > 0;
-	if (hasCode === hasFunction) {
-		throw new ToolError("Action 'run' requires exactly one of 'code' or 'fn'.");
-	}
-	if (hasFunction && fn !== undefined) {
-		return renderFunctionRun(fn, COMPUTER_RUN_SCOPE, params.args ?? []);
-	}
-	if (hasCode && code !== undefined) return code;
-	throw new ToolError("Action 'run' requires exactly one of 'code' or 'fn'.");
+	if (!code === !fn) throw new ToolError("Action 'run' requires exactly one of 'code' or 'fn'.");
+	return fn ? renderFunctionRun(fn, COMPUTER_RUN_SCOPE, params.args ?? []) : code!;
 }
 
 /** Freezes the current session settings into the snapshot every worker command carries. */
 function buildComputerSnapshot(session: ToolSession, readOnly: boolean): ComputerSessionSnapshot {
 	const coordinateSafe = usesCoordinateSafeImageSizing(session.getActiveModel?.());
-	const configuredMaxWidth = cfgComputerMaxWidth.get(session.settings);
-	const configuredMaxHeight = cfgComputerMaxHeight.get(session.settings);
+	const cap = (configured: number, safe: number) => (coordinateSafe ? Math.min(configured, safe) : configured);
 	return {
 		cwd: session.cwd,
 		sessionId: session.getEvalSessionId?.() ?? session.getSessionId?.() ?? "computer",
 		agentId: session.getAgentId?.() ?? undefined,
-		captureMaxWidth: coordinateSafe
-			? Math.min(configuredMaxWidth, COORDINATE_SAFE_MAX_CAPTURE_WIDTH)
-			: configuredMaxWidth,
-		captureMaxHeight: coordinateSafe
-			? Math.min(configuredMaxHeight, COORDINATE_SAFE_MAX_CAPTURE_HEIGHT)
-			: configuredMaxHeight,
+		captureMaxWidth: cap(cfgComputerMaxWidth.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_WIDTH),
+		captureMaxHeight: cap(cfgComputerMaxHeight.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_HEIGHT),
 		display: cfgComputerDisplay.get(session.settings),
 		readOnly,
 		takeover: cfgComputerTakeover.get(session.settings),
@@ -413,7 +393,13 @@ async function runComputer(
 		error: run.error,
 	};
 	if (run.returnValue !== undefined) details.value = run.returnValue;
-	populateCapabilityDetails(details, run.capabilities);
+	const capabilities = run.capabilities;
+	if (capabilities) {
+		details.backend = capabilities.backend;
+		details.capturePermission = capabilities.capturePermission;
+		details.inputPermission = capabilities.inputPermission;
+		details.axPermission = capabilities.axPermission;
+	}
 
 	const text = run.displays
 		.filter((content): content is { type: "text"; text: string } => content.type === "text")
@@ -423,11 +409,9 @@ async function runComputer(
 		saveArtifact: full => saveComputerOutputArtifact(session, full),
 	});
 	const content: AgentToolResult<ComputerPreludeDetails>["content"] = [];
-	const notice = screenStateNotice(run.capabilities);
-	if (notice) content.push({ type: "text", text: notice });
-	const secure = secureInputNotice(run.capabilities);
-	if (secure) content.push({ type: "text", text: secure });
-	if (cappedText) content.push({ type: "text", text: cappedText });
+	for (const text of [screenStateNotice(capabilities), secureInputNotice(capabilities), cappedText]) {
+		if (text) content.push({ type: "text", text });
+	}
 	for (const image of run.displays) {
 		if (image.type === "image") content.push({ ...image, detail: "original" });
 	}
@@ -442,17 +426,6 @@ function stringifyReturnValue(value: unknown): string {
 	} catch {
 		return String(value);
 	}
-}
-
-function populateCapabilityDetails(
-	details: ComputerPreludeDetails,
-	capabilities: DesktopCapabilities | undefined,
-): void {
-	if (!capabilities) return;
-	details.backend = capabilities.backend;
-	details.capturePermission = capabilities.capturePermission;
-	details.inputPermission = capabilities.inputPermission;
-	details.axPermission = capabilities.axPermission;
 }
 
 /** Persist over-cap computer run output as a session artifact; mirrors the browser run save path. */
