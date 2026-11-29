@@ -128,7 +128,8 @@ describe("CollabSocket send backpressure", () => {
 			socket.connect();
 			const ws = BackpressuredWebSocket.instances[0]!;
 			ws.open();
-			for (let i = 0; i < 300; i++) socket.send({ t: "prompt", text: `effect ${i}` });
+			// Tiny frames: each entry's fixed overhead charge, not its payload, is what fills the budget.
+			for (let i = 0; i < 20_000; i++) socket.send({ t: "prompt", text: `effect ${i}` });
 			const result = await Promise.race([closed.promise, Bun.sleep(250).then(() => undefined)]);
 			expect(result).toMatchObject({ reconnect: false });
 			expect(result?.reason).toContain("resync");
@@ -154,11 +155,13 @@ describe("CollabSocket send backpressure", () => {
 		try {
 			socket.connect();
 			BackpressuredWebSocket.instances[0]!.open();
-			// 16 guests × 32 frames fills the 256-frame queue with targeted work.
+			// 16 guests × 32 frames of 64 KiB: the first eight guests fill the byte budget with
+			// targeted work, leaving no room for a broadcast of the same size.
+			const filler = "x".repeat(64 * 1024);
 			for (let peer = 1; peer <= 16; peer++) {
-				for (let i = 0; i < 32; i++) socket.send({ t: "error", message: `p${peer}-${i}` }, peer);
+				for (let i = 0; i < 32; i++) socket.send({ t: "error", message: `p${peer}-${i}${filler}` }, peer);
 			}
-			for (let i = 0; i < 8; i++) socket.send({ t: "bye", reason: `broadcast ${i}` });
+			for (let i = 0; i < 8; i++) socket.send({ t: "bye", reason: `broadcast ${i}${filler}` });
 			const ws = BackpressuredWebSocket.instances[0]!;
 			const deadline = Date.now() + 3000;
 			while (Date.now() < deadline && !ws.sent.some(bytes => unpackEnvelope(bytes)?.peerId === 0)) {
