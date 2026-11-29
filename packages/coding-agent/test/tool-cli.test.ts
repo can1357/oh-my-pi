@@ -87,6 +87,17 @@ describe("parseToolArgs", () => {
 			{ foo_bar: "1", "foo-bar": "2", "a.b": "3", a: { b: "4" } },
 		],
 		[["--mode", "fast", "--settings.label", "x"], schema, { mode: "fast", settings }],
+		// An array flag takes every word up to the next flag, as its `<STRING>...` usage says (#20271).
+		[
+			["safe", "--tags", "one", "two", "one", "--settings.label=x"],
+			schema,
+			{ mode: "safe", tags: ["one", "two", "one"], settings },
+		],
+		[
+			["safe", "--tags", "one", "--count", "2", "--settings.label=x"],
+			schema,
+			{ mode: "safe", tags: ["one"], count: 2, settings },
+		],
 		[["--", "--not-a-flag"], text, { text: "--not-a-flag" }],
 		// Raw JSON deep-merges; flags win regardless of order.
 		[
