@@ -38,7 +38,7 @@ describe("a session's task tool after another session in its directory discovere
 	let authStorage: AuthStorage | undefined;
 	let homedirSpy: Mock<typeof os.homedir> | undefined;
 	let first: AgentSession | undefined;
-	let firstView: TaskToolView | undefined;
+
 	const sessions: AgentSession[] = [];
 	const originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 
@@ -104,23 +104,21 @@ describe("a session's task tool after another session in its directory discovere
 		// and restore them when the test ends.
 		setAgentDir(tempDir.join("home/.omp/agent"));
 		homedirSpy = spyOn(os, "homedir").mockReturnValue(tempDir.join("home"));
-		await Promise.all([
-			Bun.write(
-				tempDir.join(`explicit-root/agents/${EXPLICIT_AGENT}.md`),
-				`---\nname: ${EXPLICIT_AGENT}\ndescription: Agent of the explicit root.\n---\n\nCheck the rows.\n`,
-			),
-			Bun.write(
-				tempDir.join(`callback-root/agents/${CALLBACK_AGENT}.md`),
-				`---\nname: ${CALLBACK_AGENT}\ndescription: Agent of the callback root.\n---\n\nCheck the rows.\n`,
-			),
-			Bun.write(tempDir.join("project/README.md"), "The shared directory.\n"),
-		]);
+		for (const [root, agent] of [
+			["explicit-root", EXPLICIT_AGENT],
+			["callback-root", CALLBACK_AGENT],
+		]) {
+			await Bun.write(
+				tempDir.join(root, "agents", `${agent}.md`),
+				`---\nname: ${agent}\ndescription: Check rows.\n---\n\nCheck the rows.\n`,
+			);
+		}
+		await Bun.write(tempDir.join("project/README.md"), "The shared directory.\n");
 		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		// The first task tool built in the directory: merge mode, with the explicit root.
 		first = await build({ additionalExtensionPaths: [tempDir.join("explicit-root")] });
-		firstView = await view(first, false);
 	}, 60_000);
 
 	afterEach(async () => {
@@ -140,28 +138,23 @@ describe("a session's task tool after another session in its directory discovere
 			if (tempDir) await tempDir.remove();
 			tempDir = undefined;
 			first = undefined;
-			firstView = undefined;
 		}
 	});
 
-	it("explicit-only with no explicit root: its task tool neither offers nor spawns the first session's explicit agent", async () => {
-		const explicitOnly = await build({ disableExtensionDiscovery: true });
-		expect({ first: firstView, explicitOnly: await view(explicitOnly, true) }).toEqual({
-			first: { offers: true, callback: false },
-			explicitOnly: { offers: false, callback: false, spawn: "unknown agent" },
-		});
-	}, 60_000);
-
-	it("a session's task tool offers its own callback roots, not the first session's explicit root", async () => {
-		if (!first || !tempDir) throw new Error("The first session was not built");
-		const firstRoots = first.effectiveExtensionRoots;
-		const callbackRoot = tempDir.join("callback-root");
-		const ownRoots = await build({
-			extensionRoots: () => ({ ...firstRoots, explicit: [callbackRoot] }),
-		});
-		expect({ first: firstView, ownRoots: await view(ownRoots, true) }).toEqual({
-			first: { offers: true, callback: false },
-			ownRoots: { offers: false, callback: true, spawn: "unknown agent" },
-		});
-	}, 60_000);
+	it.each([false, true])(
+		"does not offer or launch a stale explicit agent (use callback roots: %s)",
+		async callback => {
+			if (!first || !tempDir) throw new Error("The first session was not built");
+			expect(await view(first, false)).toEqual({ offers: true, callback: false });
+			const firstRoots = first.effectiveExtensionRoots;
+			const callbackRoot = tempDir.join("callback-root");
+			const second = await build(
+				callback
+					? { extensionRoots: () => ({ ...firstRoots, explicit: [callbackRoot] }) }
+					: { disableExtensionDiscovery: true },
+			);
+			expect(await view(second, true)).toEqual({ offers: false, callback, spawn: "unknown agent" });
+		},
+		60_000,
+	);
 });
