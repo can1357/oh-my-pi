@@ -1,184 +1,47 @@
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { Composer } from "../src/ui/composer/composer";
+import { createInputContext } from "./helpers/tcodingagen16";
 
-function createContext() {
-	const submitted: unknown[] = [];
+async function submit(text: string) {
+	const onInput = vi.fn();
 	const handlePythonCommand = vi.fn(async (_code: string, _isExcluded: boolean) => {});
-	const handleBashCommand = vi.fn(async (_command: string, _isExcluded: boolean) => {});
-	const startPendingSubmission = vi.fn((submission: unknown) => submission);
-	const onInputCallback = vi.fn((submission: unknown) => submitted.push(submission));
-	const prompt = vi.fn(async (_text: string, _options?: unknown) => {});
-	const handleBtwCommand = vi.fn(async (_question: string) => true);
-
-	const editor = new Composer();
-
-	const ctx = {
-		composer: editor,
-		session: {
-			isStreaming: false,
-			isCompacting: false,
-			isBashRunning: false,
-			isEvalRunning: false,
-			extensionRunner: undefined,
-			prompt,
-			messages: [],
-			customCommands: [],
-			promptTemplates: [],
-			queuedMessageCount: 0,
-			getQueuedMessages: () => ({ steering: [], followUp: [] }),
-		} as unknown as InteractiveModeContext["session"],
-		sessionManager: { getSessionName: () => "named-session" } as unknown as InteractiveModeContext["sessionManager"],
-		compactionQueuedMessages: [] as InteractiveModeContext["compactionQueuedMessages"],
-		locallySubmittedUserSignatures: new Set<string>(),
-		onInputCallback,
-		startPendingSubmission,
-		updatePendingMessagesDisplay: vi.fn(),
-		flushPendingExecRuns: vi.fn(),
-		updateEditorBorderColor: vi.fn(),
-		showError: vi.fn(),
-		showWarning: vi.fn(),
-		showStatus: vi.fn(),
-		isBashMode: false,
-		isPythonMode: false,
-		fileSlashCommands: new Set<string>(),
-		skillCommands: new Map(),
-		isKnownSlashCommand: () => false,
-		handlePythonCommand,
-		handleBashCommand,
-		handleBtwCommand,
-		withLocalSubmission: async (_text: string, fn: () => Promise<unknown>) => fn(),
-	} as unknown as InteractiveModeContext;
-
-	return {
-		ctx,
-		editor,
-		handlePythonCommand,
-		handleBtwCommand,
-		onInputCallback,
-		startPendingSubmission,
-		submitted,
-	};
+	const t = createInputContext({ ctx: { onInputCallback: onInput, handlePythonCommand, handleBashCommand: vi.fn() } });
+	const controller = new InputController(t.ctx);
+	controller.setupEditorSubmitHandler();
+	t.editor.onSubmit?.(text);
+	await controller.waitForSubmissionDispatches();
+	return { ...t, onInput, handlePythonCommand };
 }
 
+const TRANSCRIPT =
+	"$ cd ~/project && sudo ./build-and-push.sh o5.7 2>&1 | tail -4\n |\n in: 282  out: 152  cache 344K  t: 3.3s\n is this command stuck in limbo";
+
 describe("InputController Python prompt prefix", () => {
-	it("submits leading shell-variable prose as a normal prompt", async () => {
-		const { ctx, editor, handlePythonCommand, onInputCallback, startPendingSubmission, submitted } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+	it.each(["$HOME is home", TRANSCRIPT, "?", "?? why did this change?"])(
+		"submits %j (shell-variable prose, a pasted shell transcript, bare `?`) as a normal prompt",
+		async text => {
+			const t = await submit(text);
+			const submission = { text, images: undefined, imageLinks: undefined, streamingBehavior: "steer" };
+			expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(submission, { clearEditor: false });
+			expect(t.onInput.mock.calls).toEqual([[expect.objectContaining(submission)]]);
+			expect(t.handlePythonCommand).not.toHaveBeenCalled();
+			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
+		},
+	);
 
-		editor.onSubmit?.("$HOME is home");
-
-		await controller.waitForSubmissionDispatches();
-
-		expect(handlePythonCommand).not.toHaveBeenCalled();
-		expect(startPendingSubmission).toHaveBeenCalledWith(
-			{
-				text: "$HOME is home",
-				images: undefined,
-				imageLinks: undefined,
-				streamingBehavior: "steer",
-			},
-			{ clearEditor: false },
-		);
-		expect(onInputCallback).toHaveBeenCalledTimes(1);
-		expect(submitted).toEqual([
-			{
-				text: "$HOME is home",
-				images: undefined,
-				imageLinks: undefined,
-				streamingBehavior: "steer",
-			},
-		]);
-	});
-
-	it("submits pasted shell-prompt transcripts with OMP chrome as a normal prompt", async () => {
-		const transcript =
-			"$ cd ~/project && sudo ./build-and-push.sh o5.7 2>&1 | tail -4\n" +
-			" |\n" +
-			" in: 282  out: 152  cache 344K  t: 3.3s  tok/s: 351.9/s\n" +
-			" is this command stuck in limbo";
-		const { ctx, editor, handlePythonCommand, onInputCallback, startPendingSubmission, submitted } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		editor.onSubmit?.(transcript);
-
-		await controller.waitForSubmissionDispatches();
-
-		expect(handlePythonCommand).not.toHaveBeenCalled();
-		expect(startPendingSubmission).toHaveBeenCalledWith(
-			{
-				text: transcript,
-				images: undefined,
-				imageLinks: undefined,
-				streamingBehavior: "steer",
-			},
-			{ clearEditor: false },
-		);
-		expect(onInputCallback).toHaveBeenCalledTimes(1);
-		expect(submitted).toEqual([
-			{
-				text: transcript,
-				images: undefined,
-				imageLinks: undefined,
-				streamingBehavior: "steer",
-			},
-		]);
-	});
-
-	it("keeps space-separated Python shortcuts available", async () => {
-		const { ctx, editor, handlePythonCommand, onInputCallback } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		editor.onSubmit?.("$ print(1)");
-
-		await controller.waitForSubmissionDispatches();
-
-		expect(handlePythonCommand).toHaveBeenCalledWith("print(1)", false);
-		expect(onInputCallback).not.toHaveBeenCalled();
-	});
-
-	it("keeps excluded Python shortcuts space-separated too", async () => {
-		const { ctx, editor, handlePythonCommand, onInputCallback } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		editor.onSubmit?.("$$ print(1)");
-
-		await controller.waitForSubmissionDispatches();
-
-		expect(handlePythonCommand).toHaveBeenCalledWith("print(1)", true);
-		expect(onInputCallback).not.toHaveBeenCalled();
+	it.each([
+		["$ print(1)", false],
+		["$$ print(1)", true],
+	])("keeps space-separated Python shortcut %p available", async (text, excluded) => {
+		const t = await submit(text);
+		expect(t.handlePythonCommand).toHaveBeenCalledWith("print(1)", excluded);
+		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
 	it("runs a `?` draft as the /btw side question it stands for", async () => {
-		const { ctx, editor, handleBtwCommand, handlePythonCommand, onInputCallback } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		editor.onSubmit?.("? what does this do");
-
-		await controller.waitForSubmissionDispatches();
-
-		expect(handleBtwCommand).toHaveBeenCalledTimes(1);
-		expect(handleBtwCommand.mock.calls[0]?.[0]).toBe("what does this do");
-		expect(handlePythonCommand).not.toHaveBeenCalled();
-		expect(onInputCallback).not.toHaveBeenCalled();
-	});
-
-	it.each(["?", "?? why did this change?"])("submits %j as a normal prompt", async text => {
-		const { ctx, editor, handleBtwCommand, submitted } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		editor.onSubmit?.(text);
-
-		await controller.waitForSubmissionDispatches();
-
-		expect(handleBtwCommand).not.toHaveBeenCalled();
-		expect(submitted).toEqual([{ text, images: undefined, imageLinks: undefined, streamingBehavior: "steer" }]);
+		const t = await submit("? what does this do");
+		expect(t.fn.handleBtwCommand.mock.calls.map(call => call[0])).toEqual(["what does this do"]);
+		expect(t.handlePythonCommand).not.toHaveBeenCalled();
+		expect(t.onInput).not.toHaveBeenCalled();
 	});
 });

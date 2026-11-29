@@ -7,32 +7,21 @@ import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executo
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
-function toolSession(overrides: Partial<ToolSession> = {}): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
-		...overrides,
-	};
-}
-
-const wakeAgent: AgentDefinition = {
-	name: "task",
-	description: "test",
-	systemPrompt: "test",
-	source: "bundled",
-};
+const wakeAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 
 describe("IRC wake turn yield reset", () => {
 	it("re-arms the data-less terminal yield guard at the start of an autonomous wake turn", async () => {
-		// The same kept-alive session tool that runSubagentFollowUpTurn reuses is
-		// also driven by autonomous IRC wake turns through this observer. A prior
-		// run that submitted incremental sections leaves #hasIncrementalSections
-		// set; without a per-wake reset a later data-less {type:"result"} would
-		// finalize those stale sections instead of being rejected as empty.
-		const yieldTool = new YieldTool(toolSession({ outputSchema: {} }));
+		// Autonomous IRC wake turns drive the same kept-alive yield tool through this observer. A prior
+		// run's incremental sections must not let a later data-less {type:"result"} finalize stale state.
+		const toolSession: ToolSession = {
+			cwd: "/tmp",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			outputSchema: {},
+		};
+		const yieldTool = new YieldTool(toolSession);
 		let observer: ((records: unknown[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined;
 		const session = {
 			...createSessionDefaults(),
