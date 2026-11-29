@@ -2,6 +2,7 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { validateAgentToolArguments } from "./tool-arguments";
+import { digestToolInput } from "./tool-input-digest";
 import type {
 	AgentContext,
 	AgentLoopConfig,
@@ -28,6 +29,8 @@ import type {
 export type SpeculativeRawOutcome = {
 	result: AgentToolResult<unknown>;
 	isError: boolean;
+	/** Digest of the arguments the speculative execution received (see `ToolResultMessage.inputDigest`). */
+	inputDigest?: string;
 };
 
 export type CoerceToolResult = (raw: unknown) => { result: AgentToolResult<unknown>; malformed: boolean };
@@ -46,6 +49,8 @@ type SpeculativeToolCandidate = {
 	tool: AgentTool;
 	policy: FinalizedPolicy;
 	executionArgs: Record<string, unknown>;
+	// Digest of `executionArgs` as the policy's `execute` received them.
+	inputDigest?: string;
 	// Immutable snapshot of the raw admitted arguments. `toolCall` aliases the
 	// finalized assistant message block, which `prepareToolCallDispatch()`
 	// mutates in place when `beforeToolCall` returns replacement arguments —
@@ -628,6 +633,7 @@ export class SpeculativeOperationCoordinator {
 			return {
 				result: decision.result,
 				isError: decision.result.isError === true || physicalOutcome.isError,
+				inputDigest: candidate.inputDigest,
 			};
 		} catch (error) {
 			const reason = error instanceof Error ? error.message : String(error);
@@ -956,6 +962,7 @@ export class SpeculativeOperationCoordinator {
 						return;
 					}
 				}
+				candidate.inputDigest = digestToolInput(executionContext.args);
 				const outcome = await candidate.policy.execute(executionContext, signal);
 				if (candidate.state === "discarded") return;
 				candidate.finishedAt = Date.now();

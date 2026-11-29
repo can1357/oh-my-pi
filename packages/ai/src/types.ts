@@ -1146,21 +1146,6 @@ export interface ToolCall {
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	intent?: string; // Harness-level intent metadata extracted from traced tool arguments
 	/**
-	 * Set by intent tracing when it stripped this call's top-level `i` as harness
-	 * intent before execution: the dispatched tool's schema did not own `i`, so
-	 * the tool never received it (the recorded `arguments` keep it). Absent when
-	 * `i` was a tool argument, tracing was off, or the call carried no `i`.
-	 */
-	intentStripped?: true;
-	/**
-	 * Set by the agent loop when a `beforeToolCall` hook edited this call's
-	 * arguments in place, so its tool was dispatched with arguments other than
-	 * what the recorded `arguments` (beyond an `i` recorded as `intentStripped`)
-	 * validate to. The record then does not show what the tool ran with.
-	 * Validation normalization alone never sets it.
-	 */
-	argumentsDiverged?: true;
-	/**
 	 * Verbatim in-band syntax block that produced this synthetic `ptc_*` call.
 	 * Present only for owned prompt/tool-call formats; provider-native calls omit it.
 	 */
@@ -1559,16 +1544,17 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 */
 	useless?: boolean;
 	/**
-	 * Written by the agent loop on every result it emits: `true` when the host
-	 * argument transform changed the call's validated arguments before this tool
-	 * ran, so the call's recorded `arguments` do not show the tool's input;
-	 * `false` when it did not. A transform may read live state and runs at
-	 * execution, after the call is persisted, so the result carries this
-	 * (`ToolCall.argumentsDiverged` covers divergence known before then).
-	 * Absent on results recorded before the loop tracked divergence or written
-	 * outside it: nothing shows what their tool ran with.
+	 * Keyed digest of the exact arguments the tool received, written by the agent
+	 * loop at dispatch (after intent stripping, validation, `beforeToolCall`, and
+	 * the host argument transform). Equal digests mean the tool ran with equal
+	 * inputs, whatever the call's recorded `arguments` say; compaction dedupe
+	 * compares these. Opaque and comparable only within the process that wrote
+	 * it: the key is random per process and never persisted, so the secrets the
+	 * arguments may hold cannot be brute-forced from a session file. Absent when
+	 * the tool never ran, the input has no canonical form (functions, accessors,
+	 * cycles, class instances), or the result was written outside the loop.
 	 */
-	argumentsDiverged?: boolean;
+	inputDigest?: string;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 

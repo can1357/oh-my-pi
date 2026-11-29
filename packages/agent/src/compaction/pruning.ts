@@ -4,7 +4,6 @@
 
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { stableStringifyJson } from "@oh-my-pi/pi-utils";
-import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage, AgentToolCall } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -125,7 +124,7 @@ export const USELESS_NOTICE = "[Uneventful result elided]";
 
 /**
  * Exact placeholder written over an older tool result whose content is
- * identical to a newer result of the same call (same tool, same arguments).
+ * identical to a newer result of the same call (same tool, same input).
  */
 export function dedupedNotice(toolName: string): string {
 	return `[Result identical to newer ${toolName} call - see the most recent result]`;
@@ -167,9 +166,9 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	/** Also prune results flagged useless by their tool. Default false. */
 	pruneUseless?: boolean;
 	/**
-	 * Also prune an older successful result whose call (tool name + arguments,
-	 * harness intent aside) and content are identical to a newer successful
-	 * result issued by a later assistant turn (see {@link collectDuplicateResults}).
+	 * Also prune an older successful result whose tool, input (as the tool
+	 * received it), and content are identical to a newer successful result
+	 * issued by a later assistant turn (see {@link collectDuplicateResults}).
 	 * Default false.
 	 */
 	dedupeIdentical?: boolean;
@@ -467,34 +466,26 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
 
 /**
  * Collect older copies of repeated tool results. A result is a duplicate when
- * a NEWER result shares its tool name, call arguments (object keys sorted,
- * harness intent dropped, see below) and byte-identical content blocks (text
- * and images, as the model sees them), and that newer result came from a later
- * assistant turn: parallel duplicates within one turn are left alone. Only
- * unpruned, non-error results at/after `start` and not in `exclude` qualify,
- * both as candidates and as the newer reference: a notice is never a result,
- * and a reference this pass blanks for another reason cannot vouch for the
- * copy. Protected results and spill recovery reads
- * ({@link isArtifactRecoveryToolResult}) may serve as the reference but are
- * never blanked. The newest copy of every group always survives. Returned in
- * message order.
+ * a NEWER result shares its tool name, its `inputDigest` (the agent loop's
+ * keyed digest of the exact arguments the tool received, taken at dispatch),
+ * and byte-identical content blocks (text and images, as the model sees them),
+ * and that newer result came from a later assistant turn: parallel duplicates
+ * within one turn are left alone. Only unpruned, non-error results at/after
+ * `start` and not in `exclude` qualify, both as candidates and as the newer
+ * reference: a notice is never a result, and a reference this pass blanks for
+ * another reason cannot vouch for the copy. Protected results and spill
+ * recovery reads ({@link isArtifactRecoveryToolResult}) may serve as the
+ * reference but are never blanked. The newest copy of every group always
+ * survives. Returned in message order.
  *
- * A top-level `i` is dropped from the identity only when the call records that
- * intent tracing stripped it before execution (`toolCall.intentStripped`, set
- * by the agent loop against the tool the call was dispatched to): the tool
- * never received it. Every other `i` stays: a schema-owned `i` (an MCP server
- * may declare one) is a real input, and two calls that differ in it are
- * different calls. The live tools are never consulted, since an MCP
- * `tools/list_changed` can replace a schema after its calls ran. Nested `i`
- * keys are never harness intent. A call whose arguments JSON cannot encode
- * losslessly ({@link isLosslessJsonTree}) is never deduped, nor is one the loop
- * marked `argumentsDiverged` on the call or its result: a `beforeToolCall` hook
- * edited its arguments in place or the host argument transform changed them,
- * so its tool ran with arguments its record does not show and two equal
- * records may stand for different inputs. Nor is a result that records no
- * `argumentsDiverged` at all: the loop writes it on every result, so its
- * absence marks one recorded before the loop tracked divergence (a resumed
- * older session) or outside the loop, whose inputs nothing vouches for.
+ * Recorded call arguments never decide identity: they show what the model
+ * asked for, not what the tool received after intent stripping, validation,
+ * `beforeToolCall`, and the host argument transform, any of which can depend on
+ * state the record does not keep (a replaced MCP schema, a live setting, an
+ * in-place edit). The digest captured that input when the tool received it. A
+ * result without one is never deduped, neither blanked nor used as the newer
+ * reference: it was recorded before digests existed (a resumed older session),
+ * by a producer outside the loop, or for an input with no canonical form.
  */
 function collectDuplicateResults(
 	entries: readonly SessionEntry[],
@@ -511,11 +502,11 @@ function collectDuplicateResults(
 		/** Entry index of the issuing assistant turn (-1: issued before `start`). */
 		turn: number;
 	}
-	// This pass runs every turn, so it buckets by a cheap shape key first (tool
-	// name, block types and text/image lengths). Identical calls with identical
-	// content always share a shape, so arguments are canonicalized and content
-	// serialized only for results whose shape repeats.
-	const byShape = new Map<string, Occurrence[]>();
+	// This pass runs every turn, so it buckets by a cheap key first (input
+	// digest, tool name, block types and text/image lengths). Identical results
+	// always share it, so content is serialized only for results whose key
+	// repeats.
+	const byInput = new Map<string, Occurrence[]>();
 	let turn = -1;
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i];
@@ -525,54 +516,40 @@ function collectDuplicateResults(
 		}
 		const message = getToolResultMessage(entry);
 		if (!message || message.prunedAt !== undefined || message.isError === true || exclude.has(message)) continue;
+		if (typeof message.inputDigest !== "string") continue;
 		const toolCall = toolCalls.get(message.toolCallId);
-		if (!toolCall || toolCall.argumentsDiverged === true || message.argumentsDiverged !== false) continue;
-		const shapeKey = contentShapeKey(message);
-		let bucket = byShape.get(shapeKey);
+		if (!toolCall) continue;
+		const key = `${message.inputDigest}\0${contentShapeKey(message)}`;
+		let bucket = byInput.get(key);
 		if (!bucket) {
 			bucket = [];
-			byShape.set(shapeKey, bucket);
+			byInput.set(key, bucket);
 		}
 		bucket.push({ index: i, message, toolCall, turn });
 	}
 
 	const candidates: SupersedeCandidate[] = [];
-	for (const bucket of byShape.values()) {
+	for (const bucket of byInput.values()) {
 		if (bucket.length < 2) continue;
-		// Exact identity inside the bucket: call arguments plus content.
-		const byIdentity = new Map<string, Occurrence[]>();
+		// Exact identity inside the bucket: content blocks are what the model
+		// sees, so their JSON spelling is their identity; only an unserializable
+		// block (a stray bigint in an extra field) is skipped.
+		const byContent = new Map<string, Occurrence[]>();
 		for (const occurrence of bucket) {
-			const { toolCall } = occurrence;
-			let args = toolCall.arguments;
-			if (toolCall.intentStripped === true && Object.hasOwn(args, INTENT_FIELD)) {
-				const { [INTENT_FIELD]: _intent, ...rest } = args;
-				args = rest;
-			}
-			// Arguments from extension hooks or host integrations reach the tool
-			// as raw JavaScript values, never through a JSON round-trip, so a tree
-			// JSON cannot spell losslessly (own `undefined`, NaN, a bigint, a
-			// cycle, a class instance) may mean something its JSON encoding does
-			// not: `{ v: undefined }` and `{}` stringify alike. Such a call is
-			// never deduped; skipping it cannot abort this per-turn pass and
-			// cannot merge two distinct calls.
-			if (!isLosslessJsonTree(args, [])) continue;
-			// Content blocks are what the model sees, so their JSON spelling is
-			// their identity; only an unserializable block (a stray bigint in an
-			// extra field) is skipped.
 			let identity: string;
 			try {
-				identity = stableStringifyJson([args, occurrence.message.content]);
+				identity = stableStringifyJson(occurrence.message.content);
 			} catch {
 				continue;
 			}
-			let group = byIdentity.get(identity);
+			let group = byContent.get(identity);
 			if (!group) {
 				group = [];
-				byIdentity.set(identity, group);
+				byContent.set(identity, group);
 			}
 			group.push(occurrence);
 		}
-		for (const group of byIdentity.values()) {
+		for (const group of byContent.values()) {
 			if (group.length < 2) continue;
 			// The newest copy is the reference for every older one.
 			const newestTurn = group[group.length - 1].turn;
@@ -601,48 +578,6 @@ function collectDuplicateResults(
 		}
 	}
 	return candidates.sort((a, b) => a.index - b.index);
-}
-
-/**
- * Whether `JSON.stringify` encodes `value` without losing information a tool
- * could observe: only strings, booleans, null, finite numbers other than -0,
- * dense arrays without extra properties, and plain objects (prototype
- * `Object.prototype` or null, no symbol keys) whose own values all qualify.
- * Cycles are rejected via the `ancestors` stack; shared acyclic references are
- * fine.
- */
-function isLosslessJsonTree(value: unknown, ancestors: object[]): boolean {
-	if (value === null) return true;
-	switch (typeof value) {
-		case "string":
-		case "boolean":
-			return true;
-		case "number":
-			return Number.isFinite(value) && !Object.is(value, -0);
-		case "object":
-			break;
-		default:
-			return false;
-	}
-	const node = value as object;
-	if (ancestors.includes(node)) return false;
-	let children: unknown[];
-	if (Array.isArray(node)) {
-		// Holes and extra own keys both make the key count differ from length.
-		if (Object.keys(node).length !== node.length) return false;
-		children = node;
-	} else {
-		const proto = Object.getPrototypeOf(node);
-		if (proto !== Object.prototype && proto !== null) return false;
-		children = Object.values(node);
-	}
-	if (Object.getOwnPropertySymbols(node).length > 0) return false;
-	ancestors.push(node);
-	for (const child of children) {
-		if (!isLosslessJsonTree(child, ancestors)) return false;
-	}
-	ancestors.pop();
-	return true;
 }
 
 /**

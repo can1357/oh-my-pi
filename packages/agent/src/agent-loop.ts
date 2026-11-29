@@ -85,6 +85,7 @@ import {
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 } from "./tool-context";
+import { digestToolInput } from "./tool-input-digest";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
@@ -3032,8 +3033,6 @@ interface PreparedToolCall {
 	executionArgs?: Record<string, unknown>;
 	/** Transform failure retained for execution's scheduled error result. */
 	transformError?: unknown;
-	/** Whether `executionArgs` differ from `args` (see {@link applyArgumentTransform}). */
-	executionArgsDiverged?: boolean;
 	validationErrorMessage?: string;
 	blocked?: boolean;
 	blockReason?: string;
@@ -3260,10 +3259,7 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
  * `message_start`/`message_end` (the streamed path) that makes the revision the
  * single source of truth — history, execution events, persistence, provider
  * replay, concurrency scheduling, and `tool.execute` all agree. Id repair in
- * {@link ensureUniqueToolCallIds} follows the same rule. A hook that edits the
- * arguments in place instead marks the call `argumentsDiverged` when its tool
- * then runs with arguments its record does not validate to; validation
- * normalization alone never does. Failures are recorded
+ * {@link ensureUniqueToolCallIds} follows the same rule. Failures are recorded
  * per call and surfaced by `executeToolCalls` at the record's scheduled slot.
  */
 async function prepareToolCallDispatch(
@@ -3297,10 +3293,6 @@ async function prepareToolCallDispatch(
 			const { intent, strippedArgs } = ownsIntent
 				? { intent: undefined, strippedArgs: argsForExecution }
 				: extractIntent(toolCall.arguments);
-			// Record the split on the call itself: a later reader of this history
-			// (compaction dedupe) cannot recover it from the live tools, whose
-			// schemas an MCP `tools/list_changed` may have replaced since.
-			if (!ownsIntent && Object.hasOwn(toolCall.arguments, INTENT_FIELD)) toolCall.intentStripped = true;
 			argsForExecution = strippedArgs;
 			if (intent) {
 				toolCall.intent = intent;
@@ -3361,48 +3353,10 @@ async function prepareToolCallDispatch(
 			// precedes every consumer snapshot, so there is exactly one version of
 			// the call anywhere downstream.
 			toolCall.arguments = beforeResult.args;
-			// The revision reaches the tool unstripped, so an `i` in it is no
-			// longer provably harness intent.
-			delete toolCall.intentStripped;
 			entry.args = revised;
-		} else {
-			markInPlaceArgumentEdit(tool, toolCall, entry.args);
 		}
 	}
 	return prepared;
-}
-
-/**
- * Mark `toolCall` when a `beforeToolCall` hook that returned no revision left
- * its tool dispatched with arguments other than what its recorded `arguments`
- * (minus a top-level `i` intent tracing stripped) validate to: the hook edited
- * the arguments, or the record, in place, and validation or intent extraction
- * had handed it a copy. Validation normalization alone never marks a call: it
- * is a pure function of the record and the tool schema, so equal records under
- * one schema dispatch equal arguments. Readers that key on recorded arguments
- * (compaction dedupe) cannot see what a marked call ran with.
- */
-function markInPlaceArgumentEdit(
-	tool: AgentTool<any>,
-	toolCall: AgentToolCall,
-	dispatched: Record<string, unknown>,
-): void {
-	let recorded = toolCall.arguments as Record<string, unknown>;
-	if (toolCall.intentStripped === true) {
-		const { [INTENT_FIELD]: _intent, ...rest } = recorded;
-		recorded = rest;
-	}
-	// Common case: the tool runs with exactly the record, so nothing to re-derive.
-	if (Bun.deepEquals(dispatched, recorded, true)) return;
-	let expected: unknown;
-	try {
-		expected = validateAgentToolArguments(tool, { ...toolCall, arguments: recorded });
-	} catch {
-		// The hook edited the record into a shape that no longer validates.
-		toolCall.argumentsDiverged = true;
-		return;
-	}
-	if (!Bun.deepEquals(dispatched, expected, true)) toolCall.argumentsDiverged = true;
 }
 
 /**
@@ -3418,40 +3372,15 @@ function transformedExecutionArgs(
 	if (prepared.transformError !== undefined) return undefined;
 	if (prepared.executionArgs !== undefined) return prepared.executionArgs;
 	try {
-		let args = prepared.args;
-		if (transformToolCallArguments) {
-			const transformed = applyArgumentTransform(transformToolCallArguments, args, toolCall.name);
-			args = transformed.args;
-			prepared.executionArgsDiverged = transformed.changed;
-		}
+		const args = transformToolCallArguments
+			? transformToolCallArguments(prepared.args, toolCall.name)
+			: prepared.args;
 		prepared.executionArgs = args;
 		return args;
 	} catch (error) {
 		prepared.transformError = error;
 		return undefined;
 	}
-}
-
-/**
- * Apply the host argument transform to a call's validated `args`, reporting
- * whether the arguments it returns differ from the ones it was given. A
- * transform may rewrite its input in place and return it, so the comparison is
- * against a snapshot taken before the call, never the input reference.
- */
-function applyArgumentTransform(
-	transform: NonNullable<AgentLoopConfig["transformToolCallArguments"]>,
-	args: Record<string, unknown>,
-	toolName: string,
-): { args: Record<string, unknown>; changed: boolean } {
-	let snapshot: Record<string, unknown> | undefined;
-	try {
-		snapshot = structuredClone(args);
-	} catch {
-		// A value structured clone rejects (a function in a hook revision)
-		// leaves no snapshot to prove the transform kept the arguments.
-	}
-	const transformed = transform(args, toolName);
-	return { args: transformed, changed: snapshot === undefined || !Bun.deepEquals(transformed, snapshot, true) };
 }
 
 async function speculativeFinalCalls(
@@ -3488,10 +3417,7 @@ async function speculativeFinalCalls(
 		);
 		let executionArgs: Record<string, unknown> | undefined;
 		if (reused !== undefined) {
-			// Admission transformed its own validation of the raw call, so `args`
-			// is still the untransformed input to compare against.
 			prepared.executionArgs = reused;
-			prepared.executionArgsDiverged = !Bun.deepEquals(reused, prepared.args, true);
 			executionArgs = reused;
 		} else {
 			executionArgs = transformedExecutionArgs(prepared, content, transformToolCallArguments);
@@ -3620,7 +3546,7 @@ async function executeToolCalls(
 			reportedContext: [] as string[],
 			executionArgs: prepared.executionArgs,
 			transformError: prepared.transformError,
-			argumentsDiverged: prepared.executionArgsDiverged === true,
+			inputDigest: undefined as string | undefined,
 		};
 	});
 
@@ -3757,9 +3683,7 @@ async function executeToolCalls(
 			providerMetadata: result.providerMetadata,
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
-			// Written on every result: its absence marks a record from before the
-			// loop tracked divergence, whose effective arguments are unknown.
-			argumentsDiverged: record.argumentsDiverged,
+			...(record.inputDigest !== undefined ? { inputDigest: record.inputDigest } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -3873,18 +3797,9 @@ async function executeToolCalls(
 					throw new ToolCallBlockedError(record.blockReason);
 				}
 				if (record.transformError !== undefined) throw record.transformError;
-				let executionArgs = record.executionArgs;
-				if (executionArgs === undefined) {
-					executionArgs = effectiveArgs;
-					// The host transform may read live state, so equal records can run
-					// with different arguments. It runs after the call was persisted,
-					// so the divergence is recorded on the result instead.
-					if (transformToolCallArguments) {
-						const transformed = applyArgumentTransform(transformToolCallArguments, effectiveArgs, toolCall.name);
-						executionArgs = transformed.args;
-						record.argumentsDiverged = transformed.changed;
-					}
-				}
+				const executionArgs =
+					record.executionArgs ??
+					(transformToolCallArguments ? transformToolCallArguments(effectiveArgs, toolCall.name) : effectiveArgs);
 				record.args = executionArgs;
 				// A transform or awaited claim can cancel the external run after
 				// a queued wake already fixed the combined signal's reason.
@@ -3902,6 +3817,9 @@ async function executeToolCalls(
 					if (coerced.malformed || result.isError) isError = true;
 					completedToolExecution = true;
 					executionStarted = true;
+					// The committed result came from the arguments speculation ran
+					// with, which the claim matched to these only in JSON form.
+					record.inputDigest = speculativeOutcome.inputDigest;
 				}
 
 				if (!completedToolExecution) {
@@ -3936,6 +3854,9 @@ async function executeToolCalls(
 						// Context construction and stream cleanup can also cancel;
 						// nothing may await or call host code after this final check.
 						if (abortBeforeToolExecution()) return;
+						// Digest at receipt: anything the tool does to its arguments
+						// afterwards is outside the input it was given.
+						record.inputDigest = digestToolInput(executionArgs);
 						executionStarted = true;
 						rawResult = await tool.execute(
 							toolCall.id,

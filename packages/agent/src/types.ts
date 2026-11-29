@@ -640,9 +640,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * tool-call block, making it the single source of truth: history, execution
 	 * events, persistence, provider replay, concurrency scheduling, and
 	 * `tool.execute` all see the revised arguments. Mutating `context.args` in
-	 * place also survives into execution, but a returned `args` object wins; an
-	 * in-place edit the tool-call block does not reflect marks the block
-	 * `argumentsDiverged`.
+	 * place also survives into execution, but a returned `args` object wins.
 	 *
 	 * The hook receives the run's request abort signal and is responsible for
 	 * honoring it. Throwing surfaces as a tool-error result and does not abort the

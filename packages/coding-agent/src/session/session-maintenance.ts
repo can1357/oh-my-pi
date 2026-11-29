@@ -875,7 +875,7 @@ export class SessionMaintenance {
 	 * Per-turn stale-result pass: prune older `read` results that a newer read
 	 * of the same file has made stale, results their tool flagged contextually
 	 * useless, and older copies of a result a later turn repeated verbatim (same
-	 * tool, same arguments, identical content). Cache-aware (only fires when the
+	 * tool, same input, identical content). Cache-aware (only fires when the
 	 * suffix after a candidate is small or the session has been idle long enough
 	 * that the provider prompt cache is cold), so it is cheap to run every turn.
 	 * Gated on the `compaction.supersedeReads`, `compaction.dropUseless` and

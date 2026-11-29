@@ -9,6 +9,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
+import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -553,7 +554,7 @@ describe("agentLoop with AgentMessage", () => {
 		expect(tracedToolCall?.type === "toolCall" && tracedToolCall.intent).toBe("Labeling x at INDEX");
 	});
 
-	it("records intentStripped only on a call whose `i` it stripped before execution", async () => {
+	it("writes on each result the digest of the arguments its tool received", async () => {
 		const execute = async () => ({ content: [{ type: "text" as const, text: "ok" }] });
 		const plain: AgentTool = {
 			name: "plain",
@@ -577,6 +578,7 @@ describe("agentLoop with AgentMessage", () => {
 						{ type: "toolCall", id: "tool-1", name: "plain", arguments: { label: "x", i: "Look" } },
 						{ type: "toolCall", id: "tool-2", name: "owner", arguments: { label: "x", i: "INDEX" } },
 						{ type: "toolCall", id: "tool-3", name: "plain", arguments: { label: "x" } },
+						{ type: "toolCall", id: "tool-4", name: "plain", arguments: {} },
 					],
 				},
 				{ content: ["done"] },
@@ -588,19 +590,23 @@ describe("agentLoop with AgentMessage", () => {
 			// drain
 		}
 		const messages = await stream.result();
+		const results = messages.filter(message => message.role === "toolResult") as ToolResultMessage[];
+		expect(results.map(result => [result.toolCallId, result.inputDigest])).toEqual([
+			// Intent tracing stripped `i` before the tool received the arguments.
+			["tool-1", digestToolInput({ label: "x" })],
+			["tool-2", digestToolInput({ label: "x", i: "INDEX" })],
+			["tool-3", digestToolInput({ label: "x" })],
+			// Validation failed: the tool never ran.
+			["tool-4", undefined],
+		]);
 		const calls = messages.flatMap(message =>
 			message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
 		);
-		expect(calls.map(call => [call.id, call.intentStripped])).toEqual([
-			["tool-1", true],
-			["tool-2", undefined],
-			["tool-3", undefined],
-		]);
 		// The record keeps `i`; only the tool's arguments lost it.
 		expect(calls[0]?.arguments).toEqual({ label: "x", i: "Look" });
 	});
 
-	it("drops intentStripped when a beforeToolCall revision replaces the arguments", async () => {
+	it("digests a beforeToolCall revision as the tool received it, its `i` included", async () => {
 		const executed: unknown[] = [];
 		const tool: AgentTool = {
 			name: "plain",
@@ -633,13 +639,14 @@ describe("agentLoop with AgentMessage", () => {
 		const call = messages
 			.flatMap(message => (message.role === "assistant" ? message.content : []))
 			.find(block => block.type === "toolCall");
-		// A revision is not re-stripped, so its `i` may reach the tool.
+		const result = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+		// A revision is not re-stripped, so its `i` reaches the tool.
 		expect(executed).toEqual([{ label: "y", i: "hook" }]);
 		expect(call?.type === "toolCall" && call.arguments).toEqual({ label: "y", i: "hook" });
-		expect(call?.type === "toolCall" && call.intentStripped).toBeUndefined();
+		expect(result?.inputDigest).toBe(digestToolInput({ label: "y", i: "hook" }) as string);
 	});
 
-	it("records argumentsDiverged only when the tool runs with arguments other than the record", async () => {
+	it("digests exactly what each tool received, never what its record says", async () => {
 		const executed: Record<string, unknown> = {};
 		const execute: AgentTool["execute"] = async (toolCallId, params) => {
 			executed[toolCallId] = structuredClone(params);
@@ -663,7 +670,18 @@ describe("agentLoop with AgentMessage", () => {
 			} as unknown as AgentTool["parameters"],
 			execute,
 		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [plain, json] };
+		const mutating: AgentTool = {
+			name: "mutating",
+			label: "Mutating",
+			description: "Tool that rewrites its arguments while it runs",
+			parameters: type({ label: "string" }),
+			async execute(toolCallId, params) {
+				(params as Record<string, unknown>).label = "after";
+				executed[toolCallId] = structuredClone(params);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [plain, json, mutating] };
 		const mock = createMockModel({
 			responses: [
 				{
@@ -678,6 +696,7 @@ describe("agentLoop with AgentMessage", () => {
 							name: "json",
 							arguments: { label: "x", note: null },
 						},
+						{ type: "toolCall", id: "mutated", name: "mutating", arguments: { label: "x" } },
 					],
 				},
 				{ content: ["done"] },
@@ -698,25 +717,23 @@ describe("agentLoop with AgentMessage", () => {
 			// drain
 		}
 		const messages = await stream.result();
-		const calls = messages.flatMap(message =>
-			message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
-		);
+		const results = messages.filter(message => message.role === "toolResult") as ToolResultMessage[];
 		expect(executed).toEqual({
 			edited: { label: "y" },
 			untouched: { label: "x" },
 			revised: { label: "z" },
 			normalized: { label: "x" },
 			normalizedEdited: { label: "y" },
+			mutated: { label: "after" },
 		});
-		expect(calls.map(call => [call.id, call.arguments, call.argumentsDiverged])).toEqual([
-			["edited", { label: "x", i: "Look" }, true],
-			// Only the stripped `i` differs, and the record says so.
-			["untouched", { label: "x", i: "Look" }, undefined],
-			// A revision is written back, so the record shows what ran.
-			["revised", { label: "z" }, undefined],
-			// Validation normalization is a function of the record and schema alone.
-			["normalized", { label: "x", note: null }, undefined],
-			["normalizedEdited", { label: "x", note: null }, true],
+		expect(results.map(result => [result.toolCallId, result.inputDigest])).toEqual([
+			["edited", digestToolInput({ label: "y" })],
+			["untouched", digestToolInput({ label: "x" })],
+			["revised", digestToolInput({ label: "z" })],
+			["normalized", digestToolInput({ label: "x" })],
+			["normalizedEdited", digestToolInput({ label: "y" })],
+			// Captured at receipt, before the tool rewrote its arguments.
+			["mutated", digestToolInput({ label: "x" })],
 		]);
 	});
 

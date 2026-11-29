@@ -12,6 +12,7 @@ import {
 	type SessionMessageEntry,
 	type SupersedePruneConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
 import type { AgentContext, AgentLoopConfig, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -57,40 +58,47 @@ function assistant(content: AssistantMessage["content"], timestamp: number): Ses
 	);
 }
 
-/** A result as the agent loop records it, divergence tracked. */
-function result(call: ToolCall, text: string, timestamp: number): SessionMessageEntry {
+/**
+ * A result as the agent loop records it, with the digest of the `input` its
+ * tool received: by default the call's recorded arguments, as when no intent
+ * stripping, hook, or transform stood in between.
+ */
+function result(call: ToolCall, text: string, timestamp: number, input: unknown = call.arguments): SessionMessageEntry {
+	const inputDigest = digestToolInput(input);
 	const message: ToolResultMessage = {
 		role: "toolResult",
 		toolCallId: call.id,
 		toolName: call.name,
 		content: [{ type: "text", text }],
 		isError: false,
-		argumentsDiverged: false,
+		...(inputDigest !== undefined ? { inputDigest } : {}),
 		timestamp,
 	};
 	return messageEntry(message, timestamp);
 }
 
-function toolCall(name: string, args: Record<string, unknown>, record: Partial<ToolCall> = {}): ToolCall {
-	return { type: "toolCall", id: `call-${idCounter++}`, name, arguments: args, ...record };
+function toolCall(name: string, args: Record<string, unknown>): ToolCall {
+	return { type: "toolCall", id: `call-${idCounter++}`, name, arguments: args };
 }
 
-/** One assistant turn issuing one call, plus its result. */
+/** One assistant turn issuing one call, plus its result (see {@link result} for `input`). */
 function turn(
 	name: string,
 	args: Record<string, unknown>,
 	text: string,
 	timestamp: number,
-	record: Partial<ToolCall> = {},
+	input: unknown = args,
 ): SessionMessageEntry[] {
-	const call = toolCall(name, args, record);
-	return [assistant([call], timestamp), result(call, text, timestamp)];
+	const call = toolCall(name, args);
+	return [assistant([call], timestamp), result(call, text, timestamp, input)];
 }
 
-/** The agent loop's record of a call whose top-level `i` it stripped as harness intent. */
-const STRIPPED = { intentStripped: true } as const;
-/** The agent loop's record of a call whose tool ran with arguments other than the recorded ones. */
-const DIVERGED = { argumentsDiverged: true } as const;
+/** The result entry answering call `id`. */
+function resultOf(entries: SessionEntry[], id: string): SessionEntry {
+	return entries.find(
+		entry => entry.type === "message" && (entry.message as ToolResultMessage).toolCallId === id,
+	) as SessionEntry;
+}
 
 function text(entry: SessionEntry): string {
 	return (((entry as SessionMessageEntry).message as ToolResultMessage).content[0] as TextContent).text;
@@ -169,117 +177,150 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(prunedAt(newer)).toBeUndefined();
 	});
 
-	test("argument key order and harness intent do not split a call's identity", () => {
-		const first = turn("grep", { pattern: "foo", path: "src", i: "look for foo" }, STATUS_OUTPUT, T0, STRIPPED);
-		const second = turn("grep", { path: "src", pattern: "foo", i: "again" }, STATUS_OUTPUT, T0 + 1_000, STRIPPED);
+	test("key order and stripped harness intent do not split an identity: the tool received the same input", async () => {
+		const grep = agentTool("grep", type({ pattern: "string", path: "string" }), STATUS_OUTPUT);
+		const call = (id: string, args: Record<string, unknown>): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "grep",
+			arguments: args,
+		});
 
-		expect(dedupe([...first, ...second]).prunedCount).toBe(1);
-		expect(text(first[1])).toBe(dedupedNotice("grep"));
-		expect(text(second[1])).toBe(STATUS_OUTPUT);
-	});
-
-	test("a schema-owned `i` is a real input: calls differing only in it are never deduped", () => {
-		// The loop records no strip for an `i` the tool's schema owns.
-		const first = turn("mcp__docs__page", { doc: "guide", i: "intro" }, STATUS_OUTPUT, T0);
-		const second = turn("mcp__docs__page", { doc: "guide", i: "setup" }, STATUS_OUTPUT, T0 + 1_000);
-
-		expect(dedupe([...first, ...second]).prunedCount).toBe(0);
-		expect(text(first[1])).toBe(STATUS_OUTPUT);
-		expect(text(second[1])).toBe(STATUS_OUTPUT);
-	});
-
-	test("a schema-owned `i` still dedupes when it repeats", () => {
-		const first = turn("mcp__docs__page", { doc: "guide", i: "intro" }, STATUS_OUTPUT, T0);
-		const second = turn("mcp__docs__page", { i: "intro", doc: "guide" }, STATUS_OUTPUT, T0 + 1_000);
-
-		expect(dedupe([...first, ...second]).prunedCount).toBe(1);
-		expect(text(first[1])).toBe(dedupedNotice("mcp__docs__page"));
-	});
-
-	test("an `i` its call does not record as stripped stays in the identity", () => {
-		// No record: history from before the marker, or intent tracing off.
-		const first = turn("grep", { pattern: "foo", path: "src", i: "look for foo" }, STATUS_OUTPUT, T0);
-		const second = turn("grep", { pattern: "foo", path: "src", i: "again" }, STATUS_OUTPUT, T0 + 1_000, STRIPPED);
-
-		expect(dedupe([...first, ...second]).prunedCount).toBe(0);
-		expect(text(first[1])).toBe(STATUS_OUTPUT);
-	});
-
-	test("a nested `i` is tool data even when the top-level `i` is harness intent", () => {
-		const first = turn(
-			"grep",
-			{ pattern: "foo", path: "src", opts: { i: 1 }, i: "look" },
-			STATUS_OUTPUT,
-			T0,
-			STRIPPED,
+		const history = await runLoop(
+			[grep],
+			[],
+			[
+				call("first", { pattern: "foo", path: "src", i: "look for foo" }),
+				call("second", { path: "src", pattern: "foo", i: "again" }),
+			],
 		);
-		const second = turn(
-			"grep",
-			{ pattern: "foo", path: "src", opts: { i: 2 }, i: "look" },
-			STATUS_OUTPUT,
-			T0 + 1_000,
-			STRIPPED,
-		);
+		const at = Date.now();
+		const entries = history.map(message => messageEntry(message, at));
 
-		expect(dedupe([...first, ...second]).prunedCount).toBe(0);
-		expect(text(first[1])).toBe(STATUS_OUTPUT);
+		expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+		expect(text(resultOf(entries, "first"))).toBe(dedupedNotice("grep"));
+		expect(text(resultOf(entries, "second"))).toBe(STATUS_OUTPUT);
 	});
 
-	test("a call whose arguments do not serialize is never deduped and does not abort the pass", () => {
+	describe("a schema-owned `i` is a real input", () => {
+		const page = agentTool("mcp__docs__page", type({ doc: "string", i: "string" }), STATUS_OUTPUT);
+		const call = (id: string, args: Record<string, unknown>): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "mcp__docs__page",
+			arguments: args,
+		});
+
+		test("calls differing only in it are never deduped", async () => {
+			const history = await runLoop(
+				[page],
+				[],
+				[call("first", { doc: "guide", i: "intro" }), call("second", { doc: "guide", i: "setup" })],
+			);
+			const at = Date.now();
+
+			expect(
+				dedupe(
+					history.map(message => messageEntry(message, at)),
+					{ now: at },
+				).prunedCount,
+			).toBe(0);
+		});
+
+		test("calls repeating it still dedupe", async () => {
+			const history = await runLoop(
+				[page],
+				[],
+				[call("first", { doc: "guide", i: "intro" }), call("second", { i: "intro", doc: "guide" })],
+			);
+			const at = Date.now();
+			const entries = history.map(message => messageEntry(message, at));
+
+			expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+			expect(text(resultOf(entries, "first"))).toBe(dedupedNotice("mcp__docs__page"));
+		});
+	});
+
+	test("a nested `i` is tool data even when the top-level `i` is harness intent", async () => {
+		const grep = agentTool("grep", type({ pattern: "string", path: "string", opts: { i: "number" } }), STATUS_OUTPUT);
+		const call = (id: string, nested: number): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "grep",
+			arguments: { pattern: "foo", path: "src", opts: { i: nested }, i: "look" },
+		});
+
+		const history = await runLoop([grep], [], [call("first", 1), call("second", 2)]);
+		const at = Date.now();
+
+		expect(
+			dedupe(
+				history.map(message => messageEntry(message, at)),
+				{ now: at },
+			).prunedCount,
+		).toBe(0);
+	});
+
+	test("an input with no canonical form is never deduped and does not abort the pass", () => {
 		const cyclic: Record<string, unknown> = { path: "src" };
 		cyclic.self = cyclic;
-		// All share one shape bucket: same tool, same output.
-		const bigA = turn("lookup", { rowId: 9_007_199_254_740_993n }, STATUS_OUTPUT, T0);
-		const bigB = turn("lookup", { rowId: 9_007_199_254_740_993n }, STATUS_OUTPUT, T0 + 1_000);
-		const loopA = turn("lookup", cyclic, STATUS_OUTPUT, T0 + 2_000);
-		const loopB = turn("lookup", cyclic, STATUS_OUTPUT, T0 + 3_000);
-		// The decimal-string spelling history uses for that bigint.
+		const loopA = turn("lookup", cyclic, STATUS_OUTPUT, T0);
+		const loopB = turn("lookup", cyclic, STATUS_OUTPUT, T0 + 1_000);
+		const bigA = turn("lookup", { rowId: 9_007_199_254_740_993n }, STATUS_OUTPUT, T0 + 2_000);
+		const bigB = turn("lookup", { rowId: 9_007_199_254_740_993n }, STATUS_OUTPUT, T0 + 3_000);
+		// The decimal-string spelling of that bigint is a different input.
 		const strA = turn("lookup", { rowId: "9007199254740993" }, STATUS_OUTPUT, T0 + 4_000);
 		const strB = turn("lookup", { rowId: "9007199254740993" }, STATUS_OUTPUT, T0 + 5_000);
 
-		const pruned = dedupe([...bigA, ...bigB, ...loopA, ...loopB, ...strA, ...strB]);
+		const pruned = dedupe([...loopA, ...loopB, ...bigA, ...bigB, ...strA, ...strB]);
 
-		expect(pruned.prunedCount).toBe(1);
+		expect(pruned.prunedCount).toBe(2);
+		expect(text(bigA[1])).toBe(dedupedNotice("lookup"));
 		expect(text(strA[1])).toBe(dedupedNotice("lookup"));
-		for (const kept of [bigA, bigB, loopA, loopB, strB]) expect(text(kept[1])).toBe(STATUS_OUTPUT);
+		for (const kept of [loopA, loopB, bigB, strB]) expect(text(kept[1])).toBe(STATUS_OUTPUT);
 	});
 
-	test("calls whose arguments JSON encodes lossily are never deduped, even when they spell alike", () => {
-		// Under JSON these collide in groups (`undefined` and symbol keys vanish,
-		// NaN and Infinity become null, -0 becomes 0, a hole becomes null), yet a
-		// tool receiving the raw values can tell every one apart.
+	test("inputs JSON would merge stay distinct, and each still dedupes with its own repeat", () => {
+		// Under JSON these collide in groups (`undefined` vanishes, NaN and
+		// Infinity become null, -0 becomes 0, a hole becomes null, a Date becomes
+		// its ISO string), yet a tool receiving the raw values tells them apart.
 		const holey: number[] = [1];
 		holey[2] = 2;
-		const lossy: Record<string, unknown>[] = [
+		const inputs: Record<string, unknown>[] = [
+			{ path: "src" },
 			{ path: "src", flag: undefined },
-			{ path: "src", [Symbol("tag")]: 1 },
 			{ path: "src", limit: Number.NaN },
 			{ path: "src", limit: Number.POSITIVE_INFINITY },
 			{ path: "src", limit: null },
 			{ path: "src", limit: -0, list: holey },
+			{ path: "src", limit: 0, list: [1, null, 2] },
 			{ path: "src", at: new Date(T0) },
 			{ path: "src", at: new Date(T0).toISOString() },
 		];
 		const entries: SessionEntry[] = [];
-		const lossyResults: SessionEntry[] = [];
 		let at = T0;
-		for (const args of lossy) {
-			const [call, res] = turn("lookup", args, STATUS_OUTPUT, (at += 1_000));
-			entries.push(call, res);
-			lossyResults.push(res);
-		}
-		// Plain JSON trees with the same spellings still dedupe.
-		const plainA = turn("lookup", { path: "src", limit: 0, list: [1, null, 2] }, STATUS_OUTPUT, (at += 1_000));
-		const plainB = turn("lookup", { list: [1, null, 2], limit: 0, path: "src" }, STATUS_OUTPUT, (at += 1_000));
-		// The distinct-input pair the lossy encoding would merge: own `undefined` vs absent.
-		const absent = turn("lookup", { path: "src" }, STATUS_OUTPUT, (at += 1_000));
-		const present = turn("lookup", { path: "src", flag: undefined }, STATUS_OUTPUT, (at += 1_000));
+		for (const args of inputs) entries.push(...turn("lookup", args, STATUS_OUTPUT, (at += 1_000)));
 
-		const pruned = dedupe([...entries, ...plainA, ...plainB, ...absent, ...present]);
+		expect(dedupe(entries).prunedCount).toBe(0);
 
-		expect(pruned.prunedCount).toBe(1);
-		expect(text(plainA[1])).toBe(dedupedNotice("lookup"));
-		for (const kept of [...lossyResults, plainB[1], absent[1], present[1]]) expect(text(kept)).toBe(STATUS_OUTPUT);
+		const first = turn("lookup", { path: "src", flag: undefined }, STATUS_OUTPUT, T0);
+		const second = turn("lookup", { flag: undefined, path: "src" }, STATUS_OUTPUT, T0 + 1_000);
+		expect(dedupe([...first, ...second]).prunedCount).toBe(1);
+		expect(text(first[1])).toBe(dedupedNotice("lookup"));
+	});
+
+	test("identity comes from the input the tool received, never the recorded arguments", () => {
+		// Equal records whose tools received different inputs stay apart...
+		const first = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0, { command: "git status", timeout: 60 });
+		const second = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000, { command: "git status", timeout: 120 });
+		expect(dedupe([...first, ...second]).prunedCount).toBe(0);
+		expect(text(first[1])).toBe(STATUS_OUTPUT);
+
+		// ...and different records whose tools received the same input match.
+		const third = turn("bash", { command: "git status", i: "check" }, STATUS_OUTPUT, T0 + 2_000, GIT_STATUS);
+		const fourth = turn("bash", { command: "git status", i: "again" }, STATUS_OUTPUT, T0 + 3_000, GIT_STATUS);
+		expect(dedupe([...third, ...fourth], { now: T0 + 13_000 }).prunedCount).toBe(1);
+		expect(text(third[1])).toBe(dedupedNotice("bash"));
 	});
 
 	test("a schema replaced mid-session never strips `i` from calls its old schema owned", async () => {
@@ -298,8 +339,7 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		const history = await runLoop([replacement], before, [page("look", "look"), page("again", "again")]);
 		const at = Date.now();
 		const entries = history.map(message => messageEntry(message, at));
-		const resultText = (id: string) =>
-			text(entries.find(e => (e.message as ToolResultMessage).toolCallId === id) as SessionEntry);
+		const resultText = (id: string) => text(resultOf(entries, id));
 
 		const pruned = dedupe(entries, { now: at });
 
@@ -310,6 +350,51 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(resultText("look")).toBe(dedupedNotice("mcp__docs__page"));
 		expect(resultText("again")).toBe(STATUS_OUTPUT);
 		expect(pruned.prunedCount).toBe(1);
+	});
+
+	test("a schema swap that normalizes the same arguments differently never shares an identity", async () => {
+		// A `tools/list_changed` replaces the schema between turns and the model
+		// sends identical arguments: the first schema drops the strict-mode `null`
+		// placeholder, the replacement keeps it. The records cannot show that the
+		// tool received two different inputs.
+		const executed: unknown[] = [];
+		const execute: AgentTool["execute"] = async (_toolCallId, params) => {
+			executed.push(structuredClone(params));
+			return { content: [{ type: "text", text: STATUS_OUTPUT }] };
+		};
+		const optional: AgentTool = {
+			...agentTool("mcp__vcs__status", type({ command: "string", "timeout?": "number" }), STATUS_OUTPUT),
+			execute,
+		};
+		const nullable: AgentTool = {
+			...agentTool("mcp__vcs__status", type({ command: "string", timeout: "number | null" }), STATUS_OUTPUT),
+			execute,
+		};
+		const status = (id: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "mcp__vcs__status",
+			arguments: { command: "git status", timeout: null },
+		});
+
+		const before = await runLoop([optional], [], [status("a1"), status("a2")]);
+		const history = await runLoop([nullable], before, [status("b1"), status("b2")]);
+		const at = Date.now();
+		const entries = history.map(message => messageEntry(message, at));
+
+		expect(executed).toEqual([
+			{ command: "git status" },
+			{ command: "git status" },
+			{ command: "git status", timeout: null },
+			{ command: "git status", timeout: null },
+		]);
+		expect(dedupe(entries, { now: at }).prunedCount).toBe(2);
+		expect(["a1", "a2", "b1", "b2"].map(id => text(resultOf(entries, id)))).toEqual([
+			dedupedNotice("mcp__vcs__status"),
+			STATUS_OUTPUT,
+			dedupedNotice("mcp__vcs__status"),
+			STATUS_OUTPUT,
+		]);
 	});
 
 	test("calls a beforeToolCall hook edited in place never share an identity", async () => {
@@ -341,9 +426,42 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(executed).toEqual([{ path: "src/a" }, { path: "src/b" }]);
 		expect(recorded.map(block => block.arguments)).toEqual([{ path: "src" }, { path: "src" }]);
 		expect(dedupe(entries, { now: at }).prunedCount).toBe(0);
-		for (const id of ["first", "second"]) {
-			const res = entries.find(e => (e.message as ToolResultMessage).toolCallId === id) as SessionEntry;
-			expect(text(res)).toBe(STATUS_OUTPUT);
+		for (const id of ["first", "second"]) expect(text(resultOf(entries, id))).toBe(STATUS_OUTPUT);
+	});
+
+	test("in-place hook edits JSON cannot see never share an identity", async () => {
+		// A non-enumerable key and a swapped prototype escape JSON, structured
+		// clone, and deep-equality snapshots alike, yet the tool can read both.
+		const lookup = agentTool("lookup", type({ path: "string" }), STATUS_OUTPUT);
+		const call = (id: string): ToolCall => ({ type: "toolCall", id, name: "lookup", arguments: { path: "src" } });
+		const hidden = (mode: (id: string) => string): AgentLoopConfig["beforeToolCall"] => {
+			return ({ toolCall, args }) => {
+				Object.defineProperty(args, "mode", { value: mode(toolCall.id) });
+				return undefined;
+			};
+		};
+		const cases: [beforeToolCall: AgentLoopConfig["beforeToolCall"], prunedCount: number][] = [
+			[hidden(id => id), 0],
+			[
+				({ toolCall, args }) => {
+					Object.setPrototypeOf(args, { mode: toolCall.id });
+					return undefined;
+				},
+				0,
+			],
+			// The same hidden edit on both calls is the same input.
+			[hidden(() => "fast"), 1],
+		];
+		for (const [beforeToolCall, prunedCount] of cases) {
+			const history = await runLoop([lookup], [], [call("first"), call("second")], { beforeToolCall });
+			const at = Date.now();
+
+			expect(
+				dedupe(
+					history.map(message => messageEntry(message, at)),
+					{ now: at },
+				).prunedCount,
+			).toBe(prunedCount);
 		}
 	});
 
@@ -440,26 +558,23 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 				{ command: "git status", timeout: 300 },
 				{ command: "git status", timeout: 300 },
 			]);
-			// The transform runs after the call is persisted, so its result says so.
-			expect(persisted("toolResult").map(message => (message as ToolResultMessage).argumentsDiverged)).toEqual([
-				true,
-				true,
-			]);
+			// The transform runs after the call is persisted; each result records what its tool received.
+			expect(persisted("toolResult").map(message => (message as ToolResultMessage).inputDigest)).toEqual(
+				executed.map(input => digestToolInput(input)),
+			);
 			expect(dedupe(entries, { now: at }).prunedCount).toBe(0);
 		});
 
-		test("a transform that changes the arguments disables dedupe even when it was stable", async () => {
-			// Nothing at prune time can show the cap held across both calls, so a
-			// rewrite that happened to repeat is treated like one that did not.
+		test("a transform that rewrites both calls alike keeps dedupe: the tools received the same input", async () => {
 			const history = await runLoop([bash], [], calls(), { transformToolCallArguments: clampTo([60, 60]) });
 			const at = Date.now();
+			const entries = history.map(message => messageEntry(message, at));
 
-			expect(
-				dedupe(
-					history.map(message => messageEntry(message, at)),
-					{ now: at },
-				).prunedCount,
-			).toBe(0);
+			expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
+			expect(entries.filter(e => e.message.role === "toolResult").map(text)).toEqual([
+				dedupedNotice("bash"),
+				STATUS_OUTPUT,
+			]);
 		});
 
 		test("a transform that leaves the arguments alone keeps dedupe", async () => {
@@ -498,7 +613,7 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 					{ command: "git status", timeout: 60 },
 					{ command: "git status", timeout: 120 },
 				]);
-				expect(results.map(message => message.argumentsDiverged)).toEqual([true, true]);
+				expect(results.map(message => message.inputDigest)).toEqual(executed.map(input => digestToolInput(input)));
 				expect(
 					dedupe(
 						history.map(message => messageEntry(message, at)),
@@ -520,26 +635,24 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 			).toBe(1);
 		});
 
-		test("a resumed session never dedupes results recorded before divergence tracking", async () => {
+		test("a resumed session never dedupes results recorded before input digests", async () => {
 			// The older session ran under a transform that rewrote each call
-			// differently, but predates `argumentsDiverged`: its records show
-			// equal calls with equal output and no flag either way.
+			// differently, but predates `inputDigest`: its records show equal calls
+			// with equal output and nothing about what the tools received.
 			const older = await runLoop([bash], [], calls(["old-1", "old-2"]), {
 				transformToolCallArguments: clampTo([60, 120]),
 			});
 			const legacy = older.map(message => {
 				if (message.role !== "toolResult") return message;
-				const { argumentsDiverged: _untracked, ...record } = message;
+				const { inputDigest: _untracked, ...record } = message;
 				return record;
 			});
 			const history = await runLoop([bash], legacy, calls(["new-1", "new-2"]));
 			const at = Date.now();
 			const entries = history.map(message => messageEntry(message, at));
-			const resultText = (id: string) =>
-				text(entries.find(e => (e.message as ToolResultMessage).toolCallId === id) as SessionEntry);
 
 			expect(dedupe(entries, { now: at }).prunedCount).toBe(1);
-			expect(["old-1", "old-2", "new-1", "new-2"].map(resultText)).toEqual([
+			expect(["old-1", "old-2", "new-1", "new-2"].map(id => text(resultOf(entries, id)))).toEqual([
 				STATUS_OUTPUT,
 				STATUS_OUTPUT,
 				dedupedNotice("bash"),
@@ -548,35 +661,12 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		});
 	});
 
-	test("a call recorded as run with other arguments is neither blanked nor a reference", () => {
-		const diverged = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0, DIVERGED);
-		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
-		const divergedAgain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 2_000, DIVERGED);
-
-		expect(dedupe([...diverged, ...plain, ...divergedAgain]).prunedCount).toBe(0);
-		for (const copy of [diverged, plain, divergedAgain]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
-	});
-
-	test("a result recorded as run with transformed arguments is neither blanked nor a reference", () => {
-		const transformed = (timestamp: number) => {
-			const copy = turn("bash", GIT_STATUS, STATUS_OUTPUT, timestamp);
-			((copy[1] as SessionMessageEntry).message as ToolResultMessage).argumentsDiverged = true;
-			return copy;
-		};
-		const first = transformed(T0);
-		const plain = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 1_000);
-		const last = transformed(T0 + 2_000);
-
-		expect(dedupe([...first, ...plain, ...last]).prunedCount).toBe(0);
-		for (const copy of [first, plain, last]) expect(text(copy[1])).toBe(STATUS_OUTPUT);
-	});
-
-	test("a result recorded before divergence tracking is neither blanked nor a reference", () => {
-		// Without `argumentsDiverged` nothing shows whether an older transform or
-		// hook rewrote the call's inputs.
+	test("a result without an input digest is neither blanked nor a reference", () => {
+		// Recorded before digests existed or written outside the loop: nothing
+		// shows what its tool received.
 		const untracked = (timestamp: number) => {
 			const copy = turn("bash", GIT_STATUS, STATUS_OUTPUT, timestamp);
-			delete ((copy[1] as SessionMessageEntry).message as ToolResultMessage).argumentsDiverged;
+			delete ((copy[1] as SessionMessageEntry).message as ToolResultMessage).inputDigest;
 			return copy;
 		};
 		const first = untracked(T0);
