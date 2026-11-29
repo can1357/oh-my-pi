@@ -64,8 +64,14 @@ import {
 	paintNode,
 	type PointerHover,
 } from "./paint";
+import { plainTranscriptText } from "./transcript-cells";
+import {
+	type TranscriptDocument,
+	type TranscriptEntry,
+	type TranscriptIndex,
+	transcriptIndex,
+} from "./transcript-document";
 import { TranscriptSearch } from "./transcript-search";
-import { type TranscriptDocument, type TranscriptIndex, transcriptIndex } from "./transcript-document";
 import { TranscriptPointer } from "./transcript-pointer";
 import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
 import "./painters";
@@ -96,6 +102,10 @@ export type TranscriptScroll =
 interface ScrollAnchor {
 	readonly node: UiNode;
 	readonly row: number;
+	/** Width at which `row` was last placed. */
+	readonly width?: number;
+	/** The reader's original position, not the start of a row it later reflows into. */
+	readonly basis?: { readonly row: number; readonly rows: readonly string[] };
 }
 
 /** The fullscreen transcript window as the last frame drew it. */
@@ -383,6 +393,62 @@ function remapEmitted(
 		trailing--;
 	}
 	return { count: mapped, exact: matched === history.length };
+}
+
+/** Map the reading row only if its visible text, or the text before its blank run, still matches. */
+function remapReadingRow(before: readonly string[], row: number, after: readonly string[]): number | undefined {
+	const ink = (line: string): string => plainTranscriptText(line).replace(/\s+/gu, "");
+	let prefix = "";
+	let point = 0;
+	let gap = 0;
+	for (let i = 0; i <= row; i++) {
+		const text = ink(before[i]!);
+		if (text) {
+			point = prefix.length;
+			prefix += text;
+			gap = 0;
+		} else gap++;
+	}
+	if (!prefix) return undefined;
+	let matched = 0;
+	let mapped: number | undefined;
+	for (let i = 0; i < after.length; i++) {
+		const text = ink(after[i]!);
+		const next = matched + text.length;
+		if (!prefix.startsWith(next <= prefix.length ? text : text.slice(0, prefix.length - matched), matched))
+			return undefined;
+		if (mapped === undefined && next > point) mapped = i;
+		if (next >= prefix.length) {
+			if (!gap) return mapped;
+			// Use the end of the preceding text, not its first wrapped row, to locate the gap.
+			if (next !== prefix.length || i + gap >= after.length) return undefined;
+			for (let j = 1; j <= gap; j++) {
+				if (ink(after[i + j]!)) return undefined;
+			}
+			return i + gap;
+		}
+		matched = next;
+	}
+	return undefined;
+}
+
+function placeReadingAnchor(
+	anchor: ScrollAnchor,
+	entry: TranscriptEntry,
+	doc: TranscriptDocument,
+	width: number,
+): ScrollAnchor {
+	if (anchor.width === width) return anchor;
+	const row = Math.min(anchor.row, entry.size - 1);
+	if (row <= entry.lead && !anchor.basis) return anchor;
+	const rows = doc.lines(entry.node);
+	const basis = anchor.basis;
+	if (basis) {
+		const mapped = remapReadingRow(basis.rows, basis.row, rows);
+		if (mapped !== undefined) return { node: anchor.node, row: entry.lead + mapped, width, basis };
+	}
+	// If the old text no longer matches, keep the last displayed row and start from this paint.
+	return { node: anchor.node, row, width, basis: { row: Math.max(0, row - entry.lead), rows } };
 }
 
 /** The first index of ascending `values` holding at least `value`. */
@@ -1395,7 +1461,9 @@ export class TermBackend {
 		if (!doc || !this.#window) return;
 		const target = Math.max(0, Math.trunc(offset));
 		const entry = target < doc.rows - this.#window.rows ? doc.at(target) : undefined;
-		this.#anchor = entry ? { node: entry.node, row: target - entry.top } : undefined;
+		this.#anchor = entry
+			? placeReadingAnchor({ node: entry.node, row: target - entry.top }, entry, doc, this.#window.width)
+			: undefined;
 		this.requestRender();
 	}
 
@@ -1475,14 +1543,21 @@ export class TermBackend {
 		}
 
 		const maxTop = Math.max(0, doc.rows - room);
-		const anchored = this.#anchor && doc.entry(this.#anchor.node);
+		const anchor = this.#anchor;
+		const anchored = anchor && doc.entry(anchor.node);
+		const placed = anchored && placeReadingAnchor(anchor, anchored, doc, width);
 		const offset =
-			room && anchored ? Math.min(maxTop, anchored.top + Math.min(this.#anchor!.row, anchored.size - 1)) : maxTop;
+			room && anchored && placed ? Math.min(maxTop, anchored.top + Math.min(placed.row, anchored.size - 1)) : maxTop;
 		const first = doc.at(offset);
 		const index = first?.index ?? main.length;
 		const skip = first ? offset - first.top : 0;
 		const below = offset < maxTop ? maxTop - offset + 1 : 0; // The indicator replaces the last content row.
-		this.#anchor = below && first ? { node: first.node, row: skip } : undefined;
+		this.#anchor =
+			below && first
+				? placed?.node === first.node && placed.row === skip
+					? placed
+					: placeReadingAnchor({ node: first.node, row: skip }, first, doc, width)
+				: undefined;
 
 		// The window: entry rows from the top down, the indicator taking its last row while anchored.
 		const indicator = below > 0 && !lane && room > 1;
