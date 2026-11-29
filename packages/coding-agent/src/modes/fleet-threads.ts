@@ -15,7 +15,6 @@
 import { type Accessor, batch, createRoot, effect, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { jobDisplayLabel } from "../async/job-label";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { ObservableSession } from "../task/session-observer-registry";
@@ -355,14 +354,15 @@ export class FleetThreads implements FleetView {
 		return tally;
 	}
 
-	/** Follow the main agent's background jobs: one that settles after it was seen running gets a receipt. */
+	/** Follow the main agent's background agents: one that settles after it was seen running gets a receipt. */
 	#syncJobs(jobs: AsyncJobManagerApi): void {
-		const settled: AsyncJob[] = [];
+		const settled: [AsyncJob, string][] = [];
 		for (const job of jobs.getAllJobs()) {
-			if (job.foreground || job.request !== undefined) continue;
+			const agent = job.agentId;
+			if (job.foreground || job.request !== undefined || agent === undefined) continue;
 			if (job.ownerId !== undefined && job.ownerId !== MAIN_AGENT_ID) continue;
 			if (job.status === "running") this.#running.add(job.id);
-			else if (this.#running.delete(job.id)) settled.push(job);
+			else if (this.#running.delete(job.id)) settled.push([job, agent]);
 		}
 		batch(() => {
 			for (const [id, thread] of this.#jobThreads) {
@@ -371,18 +371,16 @@ export class FleetThreads implements FleetView {
 			}
 		});
 		if (settled.length === 0 || !this.#host.receipts()) return;
-		for (const job of settled) this.#receipt(job);
+		for (const [job, agent] of settled) this.#receipt(job, agent);
 	}
 
-	#receipt(job: AsyncJob): void {
-		const agent = job.agentId;
-		const session = agent === undefined ? undefined : this.#host.observers.getSession(agent);
+	#receipt(job: AsyncJob, agent: string): void {
+		const session = this.#host.observers.getSession(agent);
 		let status = settledStatus(job);
 		if (session?.status === "failed") status = "failed";
 		else if (session?.status === "aborted") status = "stopped";
-		const tally = agent === undefined ? undefined : this.#tallyEdits(agent);
-		const item = agent === undefined ? undefined : this.#agentItem(agent);
-		const why = item?.why ?? "";
+		const tally = this.#tallyEdits(agent);
+		const why = this.#agentItem(agent)?.why ?? "";
 		const output = session?.progress?.recentOutput.at(-1);
 		const summary =
 			status === "failed"
@@ -390,9 +388,9 @@ export class FleetThreads implements FleetView {
 				: lastLine(output) || lastLine(job.resultText) || lastLine(job.errorText);
 		const details: FleetReceiptDetails = {
 			fleetId: `receipt:${job.id}:${++this.#seq}`,
-			ref: agent ?? job.id,
-			kind: agent === undefined ? "job" : "agent",
-			name: agent ?? jobDisplayLabel(job).replace(/\s+/g, " ").trim(),
+			ref: agent,
+			kind: "agent",
+			name: agent,
 			status,
 			...(tally && (tally.added || tally.removed) ? { added: tally.added, removed: tally.removed } : {}),
 			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),

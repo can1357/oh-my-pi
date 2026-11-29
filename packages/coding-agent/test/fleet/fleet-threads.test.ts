@@ -274,7 +274,7 @@ describe("mention marks", () => {
 });
 
 describe("receipts", () => {
-	it("record one receipt when a main-owned background job settles, none for others", () => {
+	it("record one receipt when a main-owned background agent settles, none for plain jobs or others", () => {
 		const jobs = jobManager([
 			job("bg_2", "running"),
 			job("bg_9", "running", { ownerId: "Worker" }),
@@ -310,7 +310,6 @@ describe("receipts", () => {
 		]);
 		const receipts = rows.map(row => row.details as FleetReceiptDetails);
 		expect(receipts.map(({ fleetId: _, ...rest }) => rest)).toEqual([
-			{ ref: "bg_2", kind: "job", name: "bg_2", status: "failed", durationMs: 60_000, summary: "bench: regression" },
 			{
 				ref: "UxSettings",
 				kind: "agent",
@@ -325,13 +324,13 @@ describe("receipts", () => {
 		]);
 		// Settled already: a later change records nothing more.
 		jobs.set([...jobs.manager.getAllJobs()]);
-		expect(rows.length).toBe(2);
+		expect(rows.length).toBe(1);
 	});
 
 	it("record none where the tray is not drawn", () => {
-		const jobs = jobManager([job("bg_2", "running")]);
+		const jobs = jobManager([job("task-1", "running", { type: "task", agentId: "UxSettings" })]);
 		const { rows } = fleet({ jobs: () => jobs.manager, receipts: () => false });
-		jobs.set([job("bg_2", "completed", { endTime: 2_000 })]);
+		jobs.set([job("task-1", "completed", { type: "task", agentId: "UxSettings", endTime: 2_000 })]);
 		expect(rows).toEqual([]);
 	});
 

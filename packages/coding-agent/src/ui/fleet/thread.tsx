@@ -113,21 +113,19 @@ export function receiptText(details: FleetReceiptDetails): string {
 	return details.summary ? `${head}\n${details.summary}` : head;
 }
 
-/** A finished agent's or job's receipt. */
+/** A finished background agent's receipt. */
 export function FleetReceipt(props: { readonly details: FleetReceiptDetails }): JSXNode {
 	const details = props.details;
 	const meta = receiptMeta(details);
 	const buttons: FleetButton[] = [{ key: "unfold", text: "Unfold", act: `tray.thread=${details.ref}` }];
 	if (details.status === "failed") {
-		const text = details.kind === "job" ? "Re-run" : "Retry";
-		buttons.push({ key: "retry", text, act: `tray.retry=${details.ref}`, variant: "primary" });
+		buttons.push({ key: "retry", text: "Retry", act: `tray.retry=${details.ref}`, variant: "primary" });
 	}
 	return (
 		<col
 			role="omp.fleet.receipt"
 			propRef={details.ref}
 			status={details.status}
-			kind={details.kind}
 			gap="xs"
 			aria={receiptText(details).replace("\n", ", ")}
 		>
