@@ -10,48 +10,38 @@ import { SessionManager } from "../src/session/session-manager";
 import { collectSubSessions } from "../src/session/sub-sessions";
 import { ensureDevelopmentViewer } from "./fixtures/development-export-viewer";
 
-/**
- * Contract: a session at `<dir>/<name>.jsonl` embeds subagent transcripts from
- * `<dir>/<name>/<AgentId>.jsonl` (recursively) under slash-joined keys, with
- * parent links and replayed leaf ids. Corrupt/empty/backup files are skipped.
- */
-
 function sessionJsonl(
 	id: string,
 	entryIds: string[],
 	previousSessionFiles?: string[],
 	cacheKeys?: Pick<SessionHeader, "providerPromptCacheKey" | "taskPromptCacheKey">,
 ): string {
-	const lines = [
-		JSON.stringify({
-			type: "session",
-			version: 3,
-			id,
-			timestamp: "2026-06-12T00:00:00.000Z",
-			cwd: "/tmp",
-			title: `Session ${id}`,
-			previousSessionFiles,
-			...cacheKeys,
-		}),
-	];
-	let parent: string | null = null;
-	for (const entryId of entryIds) {
-		lines.push(
-			JSON.stringify({
-				type: "model_change",
-				id: entryId,
-				parentId: parent,
-				timestamp: "2026-06-12T00:00:01.000Z",
-				model: "test/model",
-			}),
-		);
-		parent = entryId;
-	}
-	return `${lines.join("\n")}\n`;
+	const timestamp = "2026-06-12T00:00:00.000Z";
+	const header = {
+		type: "session",
+		version: 3,
+		id,
+		timestamp,
+		cwd: "/tmp",
+		title: `Session ${id}`,
+		previousSessionFiles,
+		...cacheKeys,
+	};
+	const entries = entryIds.map((entryId, index) => ({
+		type: "model_change",
+		id: entryId,
+		parentId: entryIds[index - 1] ?? null,
+		timestamp,
+		model: "test/model",
+	}));
+	return `${[header, ...entries].map(entry => JSON.stringify(entry)).join("\n")}\n`;
 }
 
 async function readExportData(outputPath: string): Promise<SessionData> {
-	const html = await Bun.file(outputPath).text();
+	return parseExportData(await Bun.file(outputPath).text());
+}
+
+function parseExportData(html: string): SessionData {
 	const encoded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)?.[1];
 	expect(encoded).toBeDefined();
 	return JSON.parse(Buffer.from(encoded!, "base64").toString("utf8")) as SessionData;
@@ -72,6 +62,14 @@ describe("collectSubSessions", () => {
 	afterEach(async () => {
 		await removeWithRetries(root);
 	});
+
+	async function writeSubs(files: Record<string, string>): Promise<void> {
+		await Promise.all(
+			Object.entries(files).map(([name, text]) =>
+				Bun.write(path.join(root, "main", name), name.endsWith(".gz") ? Bun.gzipSync(text) : text),
+			),
+		);
+	}
 
 	test("collects nested subagent sessions with parent links and leaf ids", async () => {
 		await Bun.write(path.join(root, "main/Alpha.jsonl"), sessionJsonl("alpha", ["a1", "a2"]));
@@ -120,22 +118,17 @@ describe("collectSubSessions", () => {
 		await exportFromFile(mainFile, { outputPath });
 
 		const html = await Bun.file(outputPath).text();
-		const encoded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)?.[1];
-		expect(encoded).toBeDefined();
-		const data = JSON.parse(Buffer.from(encoded!, "base64").toString("utf8")) as {
-			header: SessionHeader;
-			subSessions: Record<string, { header: SessionHeader }>;
-			trace: NonNullable<SessionData["trace"]>;
-		};
-		expect(data.header.previousSessionFiles).toBeUndefined();
-		expect(data.subSessions.Alpha.header.previousSessionFiles).toBeUndefined();
-		for (const header of [data.header, data.subSessions.Alpha.header]) {
-			expect(header.providerPromptCacheKey).toBeUndefined();
-			expect(header.taskPromptCacheKey).toBeUndefined();
+		const data = parseExportData(html);
+		const alpha = data.subSessions?.Alpha;
+		expect(data.header?.previousSessionFiles).toBeUndefined();
+		expect(alpha?.header?.previousSessionFiles).toBeUndefined();
+		for (const header of [data.header, alpha?.header]) {
+			expect(header?.providerPromptCacheKey).toBeUndefined();
+			expect(header?.taskPromptCacheKey).toBeUndefined();
 		}
 		expect(JSON.stringify(data)).not.toContain("private-");
-		expect(data.header.id).toBe("main");
-		expect(data.subSessions.Alpha.header.id).toBe("alpha");
+		expect(data.header?.id).toBe("main");
+		expect(alpha?.header?.id).toBe("alpha");
 		expect(data.trace).toMatchObject({
 			title: "Session main",
 			startedAt: Date.parse("2026-06-12T00:00:00.000Z"),
@@ -191,16 +184,12 @@ describe("collectSubSessions", () => {
 				})}\n`;
 			};
 			await Bun.write(mainFile, timedSession("main", 1000));
-			await Bun.write(path.join(root, "main/Alpha.jsonl.gz"), Bun.gzipSync(timedSession("alpha", 2000)));
-			await Bun.write(
-				path.join(root, "main/Alpha/Child.jsonl.gz"),
-				Bun.gzipSync(`${timedSession("child", 3000)}{partial\n`),
-			);
-			await Bun.write(path.join(root, "main/Alpha/Child.jsonl.tombstone"), "");
-			await Bun.write(
-				path.join(root, "main/__advisor.reviewer.jsonl.gz"),
-				Bun.gzipSync(timedSession("advisor", 2500)),
-			);
+			await writeSubs({
+				"Alpha.jsonl.gz": timedSession("alpha", 2000),
+				"Alpha/Child.jsonl.gz": `${timedSession("child", 3000)}{partial\n`,
+				"Alpha/Child.jsonl.tombstone": "",
+				"__advisor.reviewer.jsonl.gz": timedSession("advisor", 2500),
+			});
 
 			const exportWith = async (options: { outputPath: string; includeSubSessions: boolean }) => {
 				if (source === "file") await exportFromFile(mainFile, options);
@@ -246,9 +235,7 @@ describe("collectSubSessions", () => {
 			expect(mainOnly.subSessions).toBeUndefined();
 			expect(mainOnly.trace?.tracks.map(track => track.id)).toEqual(["main"]);
 			expect(mainOnly.trace?.summary).toMatchObject({ requests: 1, toolCalls: 1, subagents: 0, totalTokens: 15 });
-			expect(JSON.stringify(mainOnly)).not.toContain("alpha-model");
-			expect(JSON.stringify(mainOnly)).not.toContain("child-model");
-			expect(JSON.stringify(mainOnly)).not.toContain("advisor-model");
+			expect(JSON.stringify(mainOnly)).not.toMatch(/(?:alpha|child|advisor)-model/);
 		});
 	}
 
@@ -261,24 +248,31 @@ describe("collectSubSessions", () => {
 		expect(await Bun.file(outputPath).exists()).toBe(false);
 	});
 
-	test("skips corrupt, empty, backup, and non-jsonl files", async () => {
-		await Bun.write(path.join(root, "main/Good.jsonl"), sessionJsonl("good", ["g1"]));
-		await Bun.write(path.join(root, "main/corrupt.jsonl"), "{not json\n");
-		await Bun.write(path.join(root, "main/empty.jsonl"), "");
-		await Bun.write(path.join(root, "main/Good.jsonl.123.bak"), sessionJsonl("bak", ["x1"]));
-		await Bun.write(path.join(root, "main/notes.md"), "# notes\n");
-
+	test("filters invalid transcripts, marks tombstones and does not recurse into a dot stem", async () => {
+		await writeSubs({
+			"..jsonl": sessionJsonl("dot", ["d1"]),
+			"Killed.jsonl": sessionJsonl("killed", ["k1"]),
+			"Killed.jsonl.tombstone": "",
+			"Live.jsonl": sessionJsonl("live", ["l1"]),
+			"Live.jsonl.123.bak": sessionJsonl("bak", ["x1"]),
+			"corrupt.jsonl": "{not json\n",
+			"empty.jsonl": "",
+			"notes.md": "# notes\n",
+		});
 		const subs = await collectSubSessions(mainFile);
-
-		expect(Object.keys(subs)).toEqual(["Good"]);
+		expect(Object.keys(subs).sort()).toEqual([".", "Killed", "Live"]);
+		expect(subs.Killed.aborted).toBe(true);
+		expect(subs.Live.aborted).toBe(false);
 	});
 
 	test("keeps advisor and compressed transcript discovery opt-in", async () => {
-		await Bun.write(path.join(root, "main/Scout.jsonl"), sessionJsonl("scout", ["s1"]));
-		await Bun.write(path.join(root, "main/__advisor.jsonl"), sessionJsonl("adv", ["v1"]));
-		await Bun.write(path.join(root, "main/__advisor.reviewer.jsonl"), sessionJsonl("adv2", ["v2"]));
-		await Bun.write(path.join(root, "main/Scout/__advisor.jsonl"), sessionJsonl("adv3", ["v3"]));
-		await Bun.write(path.join(root, "main/Archived.jsonl.gz"), Bun.gzipSync(sessionJsonl("archived", ["g1"])));
+		await writeSubs({
+			"Scout.jsonl": sessionJsonl("scout", ["s1"]),
+			"__advisor.jsonl": sessionJsonl("adv", ["v1"]),
+			"__advisor.reviewer.jsonl": sessionJsonl("adv2", ["v2"]),
+			"Scout/__advisor.jsonl": sessionJsonl("adv3", ["v3"]),
+			"Archived.jsonl.gz": sessionJsonl("archived", ["g1"]),
+		});
 
 		const subs = await collectSubSessions(mainFile);
 		expect(Object.keys(subs)).toEqual(["Scout"]);
@@ -294,14 +288,13 @@ describe("collectSubSessions", () => {
 	});
 
 	test("validates archived headers and keeps corruption diagnostics through the central parser", async () => {
-		await Bun.write(
-			path.join(root, "main/Partial.jsonl.gz"),
-			Bun.gzipSync(`${sessionJsonl("partial", ["p1"])}{bad\n`),
-		);
-		await Bun.write(path.join(root, "main/NoHeader.jsonl.gz"), Bun.gzipSync('{"type":"message","id":"orphan"}\n'));
-		await Bun.write(path.join(root, "main/Empty.jsonl.gz"), Bun.gzipSync(""));
-		await Bun.write(path.join(root, "main/Current.jsonl"), sessionJsonl("current", ["c1"]));
-		await Bun.write(path.join(root, "main/Current.jsonl.gz"), Bun.gzipSync(sessionJsonl("old", ["old1"])));
+		await writeSubs({
+			"Partial.jsonl.gz": `${sessionJsonl("partial", ["p1"])}{bad\n`,
+			"NoHeader.jsonl.gz": '{"type":"message","id":"orphan"}\n',
+			"Empty.jsonl.gz": "",
+			"Current.jsonl": sessionJsonl("current", ["c1"]),
+			"Current.jsonl.gz": sessionJsonl("old", ["old1"]),
+		});
 		const unreadable: string[] = [];
 
 		const subs = await collectSubSessions(mainFile, {
@@ -317,27 +310,6 @@ describe("collectSubSessions", () => {
 		});
 		expect(subs.Current.header?.id).toBe("current");
 		expect(unreadable).toEqual(["NoHeader"]);
-	});
-
-	test("terminates when a transcript stem names the directory itself", async () => {
-		// "..jsonl" has the stem "."; descending into `<dir>/.` used to rescan the same directory forever.
-		await Bun.write(path.join(root, "main/..jsonl"), sessionJsonl("dot", ["d1"]));
-		await Bun.write(path.join(root, "main/Scout.jsonl"), sessionJsonl("scout", ["s1"]));
-
-		const subs = await collectSubSessions(mainFile);
-
-		expect(Object.keys(subs).sort()).toEqual([".", "Scout"]);
-	});
-
-	test("flags subagents killed with a tombstone sidecar as aborted", async () => {
-		await Bun.write(path.join(root, "main/Killed.jsonl"), sessionJsonl("killed", ["k1"]));
-		await Bun.write(path.join(root, "main/Killed.jsonl.tombstone"), "");
-		await Bun.write(path.join(root, "main/Live.jsonl"), sessionJsonl("live", ["l1"]));
-
-		const subs = await collectSubSessions(mainFile);
-
-		expect(subs.Killed.aborted).toBe(true);
-		expect(subs.Live.aborted).toBe(false);
 	});
 
 	test("returns empty record when no subagent dir exists", async () => {
