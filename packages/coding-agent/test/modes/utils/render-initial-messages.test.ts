@@ -739,7 +739,7 @@ describe("UiHelpers.renderSessionContext — error-stop tool calls", () => {
 		await harness.helpers.renderInitialMessages();
 
 		const rendered = harness.text();
-		expect(rendered).toContain("✔ Read /tmp/file.txt");
+		expect(rendered).toContain(`${currentTheme().symbols.symbol("status.success")} Read /tmp/file.txt`);
 		expect(rendered).toContain("grep output saved before the abort");
 		expect(rendered).not.toContain("placeholder for the call that never ran");
 		expect(countOccurrences(rendered, "Deadline exceeded")).toBe(1);
