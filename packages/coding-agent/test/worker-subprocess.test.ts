@@ -1,11 +1,3 @@
-/**
- * `createWorkerSubprocess` failure surfaces.
- *
- * Worker stderr is piped without a live read while the worker is idle; after
- * `onExit` the wrapper drains it, keeps the last 16 KiB in a bounded ring, and
- * appends that tail to the `Error` surfaced to `errors` handlers, so a native
- * crash (ONNX Runtime traceback, glibc assertion, segfault) is diagnosable.
- */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -76,38 +68,17 @@ afterEach(() => {
 });
 
 describe("worker subprocess stderr survives to the exit error", () => {
-	it("surfaces stderr in the onExit error when the worker exits non-zero", async () => {
-		const stderr =
-			"onnxruntime[Native]: Non-zero status code returned while executing Add node.\n" +
-			"terminate called after throwing an instance of 'std::runtime_error'\n" +
-			"  what():  cudaMemcpy failed\n";
+	it.each([0, 64 * 1024])("surfaces the bounded stderr tail after %s bytes of noise", async bytes => {
+		const stderr = "onnxruntime[Native]: cudaMemcpy failed";
 		const worker = fakeWorkerSpawn();
 		const sub = createWorkerSubprocess<FakeWorkerOutbound>({ spawnCommand, env: {}, exitLabel: "tts subprocess" });
 		const error = firstWorkerError(sub);
-		worker.writeStderr(stderr);
+		worker.writeStderr(`${"A".repeat(bytes)}${stderr}\n`);
 		worker.exit(7, null);
-		const err = await error;
-		// The exit-code prefix is preserved so existing log parsers keep working.
-		expect(err.message).toStartWith("tts subprocess exited with code 7");
-		// The actual native crash reason must be part of the error.
-		expect(err.message).toContain("onnxruntime[Native]");
-		expect(err.message).toContain("cudaMemcpy failed");
-	});
-
-	it("truncates a large stderr to the last ~16 KiB so a chatty runtime can't blow the parent up", async () => {
-		// Write well past the 16 KiB tail limit. A recognisable trailer must
-		// still land at the end so the diagnostic tail is what survives.
-		const trailer = "FATAL: onnxruntime session run failed\n";
-		const worker = fakeWorkerSpawn();
-		const sub = createWorkerSubprocess<FakeWorkerOutbound>({ spawnCommand, env: {}, exitLabel: "tts subprocess" });
-		const error = firstWorkerError(sub);
-		worker.writeStderr(`${"A".repeat(64 * 1024)}${trailer}`);
-		worker.exit(7, null);
-		const err = await error;
-		// Trailer wins.
-		expect(err.message).toContain("FATAL: onnxruntime session run failed");
-		// Truncation happened — we did not append the whole 64 KiB.
-		expect(err.message.length).toBeLessThan(20_000);
+		const { message } = await error;
+		expect(message).toStartWith("tts subprocess exited with code 7");
+		expect(message).toContain(stderr);
+		expect(message.length).toBeLessThan(20_000);
 	});
 
 	it("does not surface intentional terminate() SIGKILLs as worker errors", async () => {

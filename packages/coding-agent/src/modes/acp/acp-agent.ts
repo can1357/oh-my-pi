@@ -76,6 +76,8 @@ import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
 import { refreshAgentDiscovery } from "../../task";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
+	cardContext,
+	cardQuestion,
 	choiceValue,
 	defaultFormData,
 	fieldQuestions,
@@ -679,7 +681,8 @@ function otherProperties(form: HtmlForm): Map<ChoiceField, string> {
  * multi-selects as an array, number inputs as numbers, other text as strings.
  * Radio and checkbox groups get an extra optional string for their free-text
  * "Other" answer ({@link otherProperties}). Preselected options and prefilled
- * text are the properties' defaults.
+ * text are the properties' defaults. Each `<booldeck>` card is an optional
+ * boolean without a default (left unanswered, a card is skipped).
  */
 function formElicitationSchema(form: HtmlForm): {
 	properties: Record<string, ElicitationPropertySchema>;
@@ -751,6 +754,15 @@ function formElicitationSchema(form: HtmlForm): {
 			...(field.value ? { default: field.value } : {}),
 		};
 	}
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		const context = cardContext(card);
+		properties[card.name] = {
+			type: "boolean",
+			title: cardQuestion(card),
+			...(context ? { description: context } : {}),
+		};
+	}
 	return { properties, required };
 }
 
@@ -781,6 +793,10 @@ function formDataFromElicitation(form: HtmlForm, content: Record<string, Elicita
 			formValue = textValue(field, value === undefined || Array.isArray(value) ? "" : String(value));
 		}
 		if (formValue !== undefined) data[field.name] = formValue;
+	}
+	for (const card of form.cards) {
+		const value = card.name ? content[card.name] : undefined;
+		if (typeof value === "boolean") data[card.name] = value;
 	}
 	return data;
 }

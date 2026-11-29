@@ -4,6 +4,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { type UsageFetchParams, usageReportSchema } from "@oh-my-pi/pi-ai/usage";
 import { veniceUsageProvider } from "@oh-my-pi/pi-ai/usage/venice";
+import { captureFetch, expectBearerProbe } from "./helpers/uai9";
 
 const RATE_LIMITS_FIXTURE = {
 	data: {
@@ -22,13 +23,9 @@ function makeParams(provider: "venice" | "openai" = "venice", type: "api_key" | 
 
 describe("venice usage provider", () => {
 	it("reads balances from the regular key endpoint without requesting billing data", async () => {
-		const requests: Array<[string, string, string | null]> = [];
-		const fetch: FetchImpl = async (url, init) => {
-			requests.push([String(url), init?.method ?? "GET", new Headers(init?.headers).get("Authorization")]);
-			return Response.json(RATE_LIMITS_FIXTURE);
-		};
+		const { fetch, requests } = captureFetch(() => Response.json(RATE_LIMITS_FIXTURE));
 		const report = await veniceUsageProvider.fetchUsage(makeParams(), { fetch });
-		expect(requests).toEqual([["https://api.venice.ai/api/v1/api_keys/rate_limits", "GET", "Bearer vapi_test"]]);
+		expectBearerProbe(requests, "https://api.venice.ai/api/v1/api_keys/rate_limits", "vapi_test");
 		expect(report?.limits).toMatchObject([
 			{ id: "venice:usd", label: "USD balance", amount: { remaining: 0, unit: "usd" }, status: "ok" },
 			{
@@ -72,31 +69,17 @@ describe("venice usage provider", () => {
 		},
 	);
 
-	it("returns no fresh usage report on a temporary server error", async () => {
-		const fetch: FetchImpl = async () => new Response("boom", { status: 500 });
-		const report = await veniceUsageProvider.fetchUsage(makeParams(), { fetch });
-		expect(report).toBeNull();
-	});
-
-	it("non-venice provider → null", async () => {
-		const report = await veniceUsageProvider.fetchUsage(makeParams("openai"), {
-			fetch: async () => Response.json(RATE_LIMITS_FIXTURE),
+	it.each([
+		["other provider", makeParams("openai")],
+		["OAuth credential", makeParams("venice", "oauth")],
+		["HTTP 500", makeParams()],
+		["network error", makeParams()],
+	] as const)("does not publish a fresh Venice report for %s", async (scenario, params) => {
+		const { fetch, requests } = captureFetch(() => {
+			if (scenario === "network error") throw new Error("Network error");
+			return new Response("boom", { status: 500 });
 		});
-		expect(report).toBeNull();
-	});
-
-	it("oauth credential → null", async () => {
-		const report = await veniceUsageProvider.fetchUsage(makeParams("venice", "oauth"), {
-			fetch: async () => Response.json(RATE_LIMITS_FIXTURE),
-		});
-		expect(report).toBeNull();
-	});
-
-	it("thrown fetch → null", async () => {
-		const fetch: FetchImpl = async () => {
-			throw new Error("Network error");
-		};
-		const report = await veniceUsageProvider.fetchUsage(makeParams(), { fetch });
-		expect(report).toBeNull();
+		expect(await veniceUsageProvider.fetchUsage(params, { fetch })).toBeNull();
+		expect(requests).toHaveLength(scenario === "network error" || scenario === "HTTP 500" ? 1 : 0);
 	});
 });

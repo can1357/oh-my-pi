@@ -9,7 +9,9 @@
 
 use std::ops::{ControlFlow, Range};
 
-use crate::utok::{scan, utf::Unit};
+use xutf::Unit;
+
+use crate::utok::scan;
 
 /// A family's piece splitter.
 pub enum Splitter {
@@ -72,7 +74,8 @@ impl Splitter {
 			Self::Qwen => scan_loop_until(units, f, scan::qwen::next_piece),
 			#[cfg(test)]
 			Self::Regex(_) => {
-				let bytes = U::as_utf8(units).expect("utoken: regex splitter requires UTF-8 input");
+				let bytes =
+					crate::utok::utf8_units(units).expect("utoken: regex splitter requires UTF-8 input");
 				let text =
 					std::str::from_utf8(bytes).expect("utoken: regex splitter requires valid UTF-8");
 				for piece in self.split(text) {
