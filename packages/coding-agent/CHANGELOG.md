@@ -40,6 +40,7 @@
 - The bash visualization draws an executed script file (an npm global shim such as `codex` on Windows) as the command that ran it, instead of expanding the shim's internals ([#19627](https://github.com/can1357/oh-my-pi/issues/19627))
 - `frame.ariaSnapshot({ diff: true })` returns revisioned results per frame instead of ignoring `diff` ([#16622](https://github.com/can1357/oh-my-pi/issues/16622))
 - Python and JS eval start after the session's working directory was deleted (e.g. a removed worktree), running from the project or home directory instead of failing to spawn ([#16376](https://github.com/can1357/oh-my-pi/issues/16376))
+- A `/tan` clone of a vibe-mode session sends the parent's tool schemas (including `vibe_*`, which fail in the clone), so its first request reuses the parent's prompt cache ([#16855](https://github.com/can1357/oh-my-pi/issues/16855))
 - LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 - In Tern, Copy message on a sent prompt copies its images too: pasted into another omp composer, they attach again instead of leaving `[Image #1, …]` markers.
 - Service logs (`o2ctl services logs`, `read proc://<name>`, `omp ps logs`), `notify` lines and `ready.log` matches now read a line the service redrew in place (progress bars, spinners) once, in its last state, instead of piling every redraw and escape sequence onto one line.
