@@ -547,6 +547,163 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		}, 60_000);
 	}
 
+	it("for a parked owner that can still be revived, before it opens a workspace, and lets its reservation go", async () => {
+		// Regression: a parked owner with no session lets the launch's reservation through, so only the free-id check
+		// refuses the launch. Without it, the refused launch rebuilds the id's workspace over the one the parked owner
+		// keeps: when the owner is revived, its uncommitted work is gone and its edits are undone.
+		const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
+		const repo = vcs.requireGit(repoRoot);
+		const base = await repo.headSha();
+		if (!base) throw new Error("The fixture repository has no commit.");
+		const taskBranch = `omp/task/${OWNER_ID}`;
+		await repo.createBranch(taskBranch, base, false);
+		// The owner's workspace, which stays open at its slot while the owner is parked, holds work it has not committed.
+		ownerWorkspace = await worktreeModule.ensureIsolation(repoRoot, OWNER_ID);
+		await Bun.write(path.join(ownerWorkspace.mergedDir, "lesson.txt"), "after\n");
+		await Bun.write(path.join(ownerWorkspace.mergedDir, "owner-work.txt"), "The owner's uncommitted work.\n");
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, OWNER_ID);
+		// Beside it: the owner's transcript, output, sidecar, root patch and one nested patch, each with known bytes.
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const artifact = (suffix: string) => path.join(artifactsDir, `${OWNER_ID}.${suffix}`);
+		const header = {
+			type: "session",
+			version: 3,
+			id: OWNER_SESSION_ID,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			cwd: ownerWorkspace.mergedDir,
+		};
+		await Bun.write(artifact("jsonl"), `${JSON.stringify(header)}\n`);
+		await Bun.write(artifact("md"), "The owner's report.\n");
+		await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
+		await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");
+		await Bun.write(artifact("nested-0-vendor_lib.patch"), "diff --git a/lib.txt b/lib.txt\n-old\n+new\n");
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const eventBus = new EventBus();
+		const subagentEventBus = new EventBus();
+		const authStorage = createInMemoryAuthStorage();
+		let releaseOwnerLease: (() => void) | null = null;
+		let ownerRegistered = false;
+		let stopRegistryEvents: (() => void) | undefined;
+		try {
+			// The owner's session holds its transcript's lease until the park disposes it, as a live session does.
+			const releaseLease = new FileSessionStorage().claimSession(OWNER_SESSION_ID, artifact("jsonl"));
+			if (!releaseLease) throw new Error("The owner could not take its session lease.");
+			releaseOwnerLease = releaseLease;
+			// The session a revive of the owner brings back, and the record each revive was asked to revive.
+			const revived = { ...createSessionDefaults() } as unknown as AgentSession;
+			const revivedFrom: AgentRef[] = [];
+			let reviverDropped = 0;
+			// The owner finished its run and stays alive: idle, adopted with its reviver, then parked.
+			const owner = registry.register({
+				id: OWNER_ID,
+				displayName: "task",
+				kind: "sub",
+				session: { ...createSessionDefaults(), dispose: async () => releaseLease() } as unknown as AgentSession,
+				sessionFile: artifact("jsonl"),
+				status: "idle",
+				history: {
+					agent: "task",
+					outputPath: artifact("md"),
+					patchPath: artifact("patch"),
+					branchName: taskBranch,
+					nestedPatchPaths: [artifact("nested-0-vendor_lib.patch")],
+				},
+			});
+			ownerRegistered = true;
+			lifecycle.adopt(
+				OWNER_ID,
+				{
+					idleTtlMs: 0,
+					revive: async expected => {
+						revivedFrom.push(expected);
+						return revived;
+					},
+					onReviverDropped: () => {
+						reviverDropped++;
+					},
+				},
+				owner,
+			);
+			await lifecycle.park(OWNER_ID);
+			const modelRegistry = stubModels(authStorage);
+			/** Each resource keyed by the id, and whether the owner can still be revived as the park left it. */
+			const ownerState = async () => ({
+				workspace: await treeEntries(workspaceDir),
+				// The marker's bytes do not tell a rewrite with the same owner from the marker the owner wrote.
+				marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				taskBranch: await repo.resolveRef(`refs/heads/${taskBranch}`),
+				record: recordOf(registry.get(OWNER_ID)),
+				lease: await leaseOf(ownersDir, OWNER_SESSION_ID),
+				adopted: lifecycle.has(OWNER_ID, owner),
+				revives: revivedFrom.length,
+				reviverDropped,
+			});
+			const before = await ownerState();
+			// Parked with no session and still adopted with its reviver.
+			expect({
+				session: before.record?.session,
+				status: before.record?.fields.status,
+				adopted: before.adopted,
+			}).toEqual({ session: null, status: "parked", adopted: true });
+			const openedWorkspaces = vi.spyOn(worktreeModule, "ensureIsolation");
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			const registryEvents: string[] = [];
+			stopRegistryEvents = registry.onChange(event => {
+				if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+			});
+			const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+
+			const launched = await launchIsolated({
+				repoRoot,
+				artifactsDir,
+				mergeMode: "branch",
+				authStorage,
+				modelRegistry,
+				eventBus,
+				subagentEventBus,
+			});
+
+			expect({ exitCode: launched.exitCode, error: launched.error }).toEqual({
+				exitCode: 1,
+				error: expect.stringContaining(`Agent "${OWNER_ID}" is already owned by another session generation.`),
+			});
+			// It opened no workspace, and each resource keyed by the id is as it was before the launch.
+			expect({
+				outputPath: launched.outputPath,
+				openedWorkspaces: openedWorkspaces.mock.calls.length,
+				...(await ownerState()),
+				registryEvents,
+				frames: framesUnder(OWNER_ID),
+			}).toEqual({ outputPath: undefined, openedWorkspaces: 0, ...before, registryEvents: [], frames: [] });
+			// The launch let its reservation go: its token holds nothing, and the id can be reserved again.
+			const token = reservedToken(reserve);
+			const heldAfter = token && registry.reserveLaunch(OWNER_ID, token);
+			const again = registry.reserveLaunch(OWNER_ID);
+			if (again) registry.releaseLaunch(OWNER_ID, again);
+			expect({ token: typeof token, heldAfter, again: typeof again }).toEqual({
+				token: "string",
+				heldAfter: undefined,
+				again: "string",
+			});
+			// The owner can still be revived: its reviver brings it back on the same record.
+			const live = await lifecycle.ensureLive(OWNER_ID);
+			expect({
+				live: live === revived,
+				revivedFrom: revivedFrom.map(ref => ref === owner),
+				current: registry.get(OWNER_ID) === owner,
+				status: owner.status,
+			}).toEqual({ live: true, revivedFrom: [true], current: true, status: "idle" });
+		} finally {
+			stopRegistryEvents?.();
+			if (ownerRegistered) await lifecycle.release(OWNER_ID);
+			releaseOwnerLease?.();
+			authStorage.close();
+		}
+	}, 60_000);
+
 	it("while an isolated launch of the same id is still on its way to registering it", async () => {
 		const { cwd: repoRoot } = await initWorktreeFixture(temp, []);
 		const artifactsDir = temp.join("artifacts");

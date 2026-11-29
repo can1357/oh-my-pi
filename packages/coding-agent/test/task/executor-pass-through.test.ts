@@ -29,7 +29,7 @@ import { LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -773,6 +773,8 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		launchReservation?: string;
 		cleanupGraceMs?: number;
 		onCleanupDeferred?: (completion: Promise<void>) => void;
+		eventBus?: EventBus;
+		subagentEventBus?: EventBus;
 	}): Promise<SingleResult> {
 		const model = args.model ?? "mock/mock-model";
 		return runSubprocess({
@@ -803,6 +805,8 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 			launchReservation: args.launchReservation,
 			cleanupGraceMs: args.cleanupGraceMs,
 			onCleanupDeferred: args.onCleanupDeferred,
+			eventBus: args.eventBus,
+			subagentEventBus: args.subagentEventBus,
 		});
 	}
 
@@ -1233,6 +1237,208 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 			expect(reservation).toBeString();
 			if (reservation) registry.releaseLaunch(OWNER_ID, reservation);
 		} finally {
+			authStorage.close();
+		}
+	}, 60_000);
+
+	it("a launch whose id another agent takes while it creates its session writes no output under the id", async () => {
+		// Regression: the id was free when the launch reserved it, but another agent took it during session creation
+		// (a revive or a `register`, which do not read launch reservations). The refused launch then writes `<id>.md`
+		// and reports its path, so the owner's `agent://<id>` serves the refused launch's output.
+		const { cwd, artifactsDir } = await launchDirs();
+		const id = "TakenMidLaunch";
+		const registry = AgentRegistry.global();
+		const ownerHistory = { agent: "task", modelRole: "smol" };
+		const authStorage = createInMemoryAuthStorage();
+		let owner: AgentRef | undefined;
+		let sessionCreations = 0;
+		try {
+			const modelRegistry = stubModels(authStorage);
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+				sessionCreations++;
+				// Another agent takes the id first; the SDK's claim of it for this fresh spawn then fails.
+				owner = registry.register({
+					id,
+					displayName: "task",
+					kind: "sub",
+					session: null,
+					status: "idle",
+					history: structuredClone(ownerHistory),
+				});
+				throw new AgentIdOwnedError(id);
+			});
+
+			const refused = await launchOnce({ id, cwd, artifactsDir, authStorage, modelRegistry });
+
+			expect({
+				sessionCreations,
+				exitCode: refused.exitCode,
+				error: refused.error,
+				outputPath: refused.outputPath,
+				written: [`${id}.md`, `${id}.json`].filter(name => fs.existsSync(path.join(artifactsDir, name))),
+				ownerHoldsId: owner !== undefined && registry.get(id) === owner,
+				ownerHistory: owner?.history,
+			}).toEqual({
+				sessionCreations: 1,
+				exitCode: 1,
+				error: expect.stringContaining(`Agent "${id}" is already owned by another session generation`),
+				outputPath: undefined,
+				written: [],
+				ownerHoldsId: true,
+				ownerHistory,
+			});
+		} finally {
+			authStorage.close();
+		}
+	}, 15_000);
+
+	it("a launch refused for a parked owner that can still be revived writes nothing under the id and lets its reservation go", async () => {
+		// Regression: a parked owner with no session lets the launch's reservation through, so only the free-id check
+		// refuses the launch. Without it, the refused launch leaves a new session's transcript `<id>.jsonl`, and that
+		// session's lease file, in its artifacts directory: a transcript under the owner's id that belongs to no agent.
+		const { cwd, artifactsDir } = await launchDirs();
+		// The owner keeps its files in another directory (another parent spawned it): the launch's artifacts
+		// directory has nothing under the id.
+		const ownerDir = path.join(scratch, "owner");
+		await fs.promises.mkdir(ownerDir, { recursive: true });
+		const sessionFile = path.join(ownerDir, `${OWNER_ID}.jsonl`);
+		const outputPath = path.join(ownerDir, `${OWNER_ID}.md`);
+		// The owner's transcript, output and structured sidecar, each with known bytes.
+		const header = { type: "session", version: 3, id: OWNER_SESSION_ID, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+		await Bun.write(sessionFile, `${JSON.stringify(header)}\n`);
+		await Bun.write(outputPath, "The owner's report.\n");
+		await Bun.write(path.join(ownerDir, `${OWNER_ID}.json`), '{\n  "owner": true\n}\n');
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const eventBus = new EventBus();
+		const subagentEventBus = new EventBus();
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(eventBus, subagentEventBus);
+		const authStorage = createInMemoryAuthStorage();
+		let releaseOwnerLease: (() => void) | null = null;
+		let ownerRegistered = false;
+		let stopRegistryEvents: (() => void) | undefined;
+		try {
+			// The owner's session holds its transcript's lease until the park disposes it, as a live session does.
+			const releaseLease = new FileSessionStorage().claimSession(OWNER_SESSION_ID, sessionFile);
+			if (!releaseLease) throw new Error("The owner could not take its session lease.");
+			releaseOwnerLease = releaseLease;
+			const ownerSession = fakeSession({ extra: { dispose: async () => releaseLease() } });
+			// The session a revive of the owner brings back, and the record each revive was asked to revive.
+			const revived = fakeSession();
+			const revivedFrom: AgentRef[] = [];
+			let reviverDropped = 0;
+			// The owner finished its run and stays alive: idle, adopted with its reviver, then parked.
+			const owner = registry.register({
+				id: OWNER_ID,
+				displayName: "task",
+				kind: "sub",
+				session: ownerSession.session,
+				sessionFile,
+				status: "idle",
+				history: { agent: "task", outputPath },
+			});
+			ownerRegistered = true;
+			lifecycle.adopt(
+				OWNER_ID,
+				{
+					idleTtlMs: 0,
+					revive: async expected => {
+						revivedFrom.push(expected);
+						return revived.session;
+					},
+					onReviverDropped: () => {
+						reviverDropped++;
+					},
+				},
+				owner,
+			);
+			// The owner's observer row, built from its own frames: its run started, then completed.
+			for (const status of ["started", "completed"] as const) {
+				subagentEventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+					id: OWNER_ID,
+					agent: "task",
+					agentSource: "bundled",
+					description: "The owner's label",
+					status,
+					sessionFile,
+					parentToolCallId: "owner-call",
+					index: 0,
+				} satisfies SubagentLifecyclePayload);
+			}
+			await lifecycle.park(OWNER_ID);
+			const modelRegistry = stubModels(authStorage);
+			/** Each resource keyed by the id, and whether the owner can still be revived as the park left it. */
+			const ownerState = async () => ({
+				files: await filesKeyedBy(artifactsDir, OWNER_ID),
+				ownerFiles: await filesKeyedBy(ownerDir, OWNER_ID),
+				record: recordOf(registry.get(OWNER_ID)),
+				observerRow: structuredClone(observers.getSession(OWNER_ID)),
+				// Every lock file a lease ever took stays: a lease the launch took for a new session adds one.
+				lease: await leaseOf(ownersDir, OWNER_SESSION_ID),
+				adopted: lifecycle.has(OWNER_ID, owner),
+				revives: revivedFrom.length,
+				reviverDropped,
+			});
+			const before = await ownerState();
+			// Parked with no session and still adopted with its reviver.
+			expect({
+				files: before.files,
+				session: before.record?.session,
+				status: before.record?.fields.status,
+				adopted: before.adopted,
+			}).toEqual({ files: {}, session: null, status: "parked", adopted: true });
+			const reserve = vi.spyOn(registry, "reserveLaunch");
+			const registryEvents: string[] = [];
+			stopRegistryEvents = registry.onChange(event => {
+				if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+			});
+			const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+
+			const refused = await launchOnce({
+				id: OWNER_ID,
+				cwd,
+				artifactsDir,
+				authStorage,
+				modelRegistry,
+				eventBus,
+				subagentEventBus,
+			});
+
+			expect({ exitCode: refused.exitCode, error: refused.error }).toEqual({
+				exitCode: 1,
+				error: expect.stringContaining(`Agent "${OWNER_ID}" is already owned by another session generation.`),
+			});
+			// Each resource keyed by the id, after the refused launch, against the same resource before it.
+			expect({
+				outputPath: refused.outputPath,
+				...(await ownerState()),
+				registryEvents,
+				frames: framesUnder(OWNER_ID),
+			}).toEqual({ outputPath: undefined, ...before, registryEvents: [], frames: [] });
+			// The launch let its reservation go: its token holds nothing, and the id can be reserved again.
+			const token = reservedToken(reserve);
+			const heldAfter = token && registry.reserveLaunch(OWNER_ID, token);
+			const again = registry.reserveLaunch(OWNER_ID);
+			if (again) registry.releaseLaunch(OWNER_ID, again);
+			expect({ token: typeof token, heldAfter, again: typeof again }).toEqual({
+				token: "string",
+				heldAfter: undefined,
+				again: "string",
+			});
+			// The owner can still be revived: its reviver brings it back on the same record.
+			const live = await lifecycle.ensureLive(OWNER_ID);
+			expect({
+				live: live === revived.session,
+				revivedFrom: revivedFrom.map(ref => ref === owner),
+				current: registry.get(OWNER_ID) === owner,
+				status: owner.status,
+			}).toEqual({ live: true, revivedFrom: [true], current: true, status: "idle" });
+		} finally {
+			stopRegistryEvents?.();
+			if (ownerRegistered) await lifecycle.release(OWNER_ID);
+			releaseOwnerLease?.();
+			observers.dispose();
 			authStorage.close();
 		}
 	}, 60_000);
