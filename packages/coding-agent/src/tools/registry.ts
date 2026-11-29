@@ -17,6 +17,7 @@ import type {
 	BeforeSubagentSpawnEventResult,
 	PreparedExtension,
 	TodoBackendChange,
+	ToolCallEventResult,
 } from "../extensibility/extensions/types";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
@@ -448,6 +449,17 @@ export interface ToolSession {
 		event: BeforeSubagentSpawnEvent,
 		signal?: AbortSignal,
 	): Promise<BeforeSubagentSpawnEventResult | undefined>;
+	/**
+	 * Fires the extension `tool_call` event for a call that bypasses the tool
+	 * wrapper (eval `sh()`), so handlers can block or revise the command exactly
+	 * as they would a `bash` tool call. Undefined when the session has no
+	 * extension runner or no `tool_call` handlers.
+	 */
+	emitExtensionToolCall?(
+		tool: AgentTool,
+		input: Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<ToolCallEventResult | undefined>;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */
