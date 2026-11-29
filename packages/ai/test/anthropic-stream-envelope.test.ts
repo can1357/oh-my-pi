@@ -98,8 +98,11 @@ const textFrames = (text: string) => textEvents(text).map(sseFrame);
 const openMessageFrames = (text: string) => textFrames(text).slice(0, 4);
 const withoutMessageStop = (frames: string[]) => frames.filter(frame => !frame.includes("event: message_stop"));
 
-/** Raw-SSE request the provider parses itself; `neverClose` keeps the body open after the last frame. */
-function rawSse(frames: string[], neverClose = false) {
+/**
+ * Raw-SSE request the provider parses itself; `neverClose` keeps the body open after the last frame,
+ * and `headers` adds response headers.
+ */
+function rawSse(frames: string[], neverClose = false, headers: Record<string, string> = {}) {
 	return {
 		async asResponse() {
 			const encoder = new TextEncoder();
@@ -112,7 +115,7 @@ function rawSse(frames: string[], neverClose = false) {
 				: encoder.encode(frames.join(""));
 			return new Response(body, {
 				status: 200,
-				headers: { "content-type": "text/event-stream", "request-id": "req_raw" },
+				headers: { "content-type": "text/event-stream", "request-id": "req_raw", ...headers },
 			});
 		},
 	};
@@ -730,6 +733,182 @@ describe("anthropic stream envelope handling", () => {
 			expect(contentOf(result)).toEqual(content);
 		},
 	);
+
+	it("resends an in-band rate limit that follows a content block showing nothing", async () => {
+		// Any content block start, an ignored one included, marks the first token,
+		// which ends the resend of an HTTP refusal. An ignored block shows the caller
+		// nothing, so a rate limit after it is as safe to resend as one before any
+		// block; without the resend the caller gets an empty failed turn.
+		const bodies = stubCreate(attempt =>
+			rawSse(
+				attempt === 1
+					? [
+							sseFrame(startEvent),
+							sseFrame({ type: "content_block_start", index: 0, content_block: { type: "future_block" } }),
+							sseFrame({ type: "error", error: rateLimited }),
+						]
+					: textFrames("recovered"),
+			),
+		);
+
+		const { result, count } = await run({ providerRetryWait: async () => {} });
+
+		expect(bodies).toHaveLength(2);
+		expect(count("error")).toBe(0);
+		expect(count("done")).toBe(1);
+		expect(result.stopReason).toBe("stop");
+		expect(contentOf(result)).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
+	it("does not resend a request whose gateway web search already ran", async () => {
+		// The Umans gateway runs `web_search` itself and streams the call and its
+		// result as blocks the turn leaves out. They show the caller nothing, but the
+		// search ran: a resend after a rate limit or a cut stream runs and bills it
+		// again, up to the provider retry budget.
+		const searched = [
+			messageStart(),
+			...wholeBlock(0, { type: "server_tool_use", id: "srv_1", name: "web_search", input: { query: "5+54" } }),
+			...wholeBlock(1, { type: "web_search_tool_result", tool_use_id: "srv_1", content: [] }),
+		].map(sseFrame);
+		for (const ending of [
+			[sseFrame({ type: "error", error: { type: "rate_limit_error", message: "Rate limited" } })],
+			// The stream ends before `message_stop`.
+			[],
+		]) {
+			const bodies = stubCreate(attempt =>
+				rawSse(attempt === 1 ? [...searched, ...ending] : textFrames("recovered")),
+			);
+
+			const { result } = await run(
+				{ headers: { "X-Umans-Websearch-Provider": "exa" }, providerRetryWait: async () => {} },
+				umansModel,
+			);
+
+			expect(bodies).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("does not resend a request whose server tool ran, even when the turn cannot keep its blocks", async () => {
+		// The turn keeps only web-search and tool-search server-tool blocks. A code
+		// execution's call and result stay out of it and show the caller nothing, but
+		// the command ran: a resend after a rate limit or a cut stream runs it again,
+		// up to the provider retry budget.
+		const codeCall = toolUseBlock(0, "srvtoolu_code", "bash_code_execution", '{"command":"printf ok"}', {
+			type: "server_tool_use",
+		});
+		const codeResult = wholeBlock(1, {
+			type: "bash_code_execution_tool_result",
+			tool_use_id: "srvtoolu_code",
+			content: { type: "bash_code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [] },
+		});
+		const mcpCall = wholeBlock(0, {
+			type: "mcp_tool_use",
+			id: "mcptoolu_1",
+			name: "echo",
+			server_name: "s",
+			input: {},
+		});
+		const rateLimit = { type: "error", error: { type: "rate_limit_error", message: "Rate limited" } };
+		for (const events of [
+			[messageStart(), ...codeCall, rateLimit],
+			[messageStart(), ...mcpCall, rateLimit],
+			// The stream ends before `message_stop`.
+			[messageStart(), ...codeCall, ...codeResult],
+		]) {
+			const bodies = stubCreate(attempt => rawSse(attempt === 1 ? events.map(sseFrame) : textFrames("recovered")));
+
+			const { result } = await run({ providerRetryWait: async () => {} });
+
+			expect(bodies).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("reads the retry headers of the 200 response that streamed a rate limit", async () => {
+		// An in-band rate limit arrives in a 200 response whose headers carry the
+		// server's wait (`retry-after-ms`) and retry verdict (`x-should-retry`), as an
+		// HTTP 429's do. Dropped, the resend fires before the window clears, and a
+		// refusal the server marked final is sent again ten times.
+		const rateLimitFrame = sseFrame({ type: "error", error: rateLimited });
+
+		// The stated wait paces the resend.
+		const paced = stubCreate(attempt =>
+			attempt === 1
+				? rawSse([rateLimitFrame], false, { "retry-after-ms": "4321" })
+				: rawSse(textFrames("recovered")),
+		);
+		const waits: number[] = [];
+		const { result: recovered } = await run({ providerRetryWait: async delayMs => void waits.push(delayMs) });
+
+		expect(recovered.stopReason).toBe("stop");
+		expect(paced).toHaveLength(2);
+		expect(waits).toEqual([4321]);
+
+		// `x-should-retry: false` surfaces the 429 at once, carrying the stated wait
+		// for the caller's own retry.
+		const vetoed = stubCreate(() =>
+			rawSse([rateLimitFrame], false, { "retry-after-ms": "4321", "x-should-retry": "false" }),
+		);
+		const { result: refused } = await run({ providerRetryWait: async () => {} });
+
+		expect(vetoed).toHaveLength(1);
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorStatus).toBe(429);
+		expect(refused.errorMessage).toBe(
+			`Anthropic stream error (rate_limit_error): ${rateLimitMessage} retry-after-ms=4321`,
+		);
+	});
+
+	it("keeps the 529 and its retry headers for an overload inside the message before any output", async () => {
+		// An overload frame after `message_start` ends a message that showed the
+		// caller nothing, so it is the same refusal as an HTTP 529: the resend waits
+		// the 200 response's `retry-after-ms`, and a wait over the cap surfaces the
+		// 529 at once. As a stream cut without the headers, it waited the generic
+		// backoff and was resent past the cap.
+		const opened = sseFrame(startEvent);
+		const ignoredBlock = sseFrame({ type: "content_block_start", index: 0, content_block: { type: "future_block" } });
+		const overloadFrame = sseFrame({ type: "error", error: overloaded });
+		const retryAfter = { "retry-after-ms": "4321" };
+		for (const preamble of [[opened], [opened, ignoredBlock]]) {
+			const bodies = stubCreate(attempt =>
+				attempt === 1 ? rawSse([...preamble, overloadFrame], false, retryAfter) : rawSse(textFrames("recovered")),
+			);
+			const waits: number[] = [];
+			const { result } = await run({ providerRetryWait: async delayMs => void waits.push(delayMs) });
+
+			expect(result.stopReason).toBe("stop");
+			expect(bodies).toHaveLength(2);
+			expect(waits).toEqual([4321]);
+		}
+
+		const overCap = stubCreate(() => rawSse([opened, overloadFrame], false, retryAfter));
+		const { result: refused } = await run({ maxRetryDelayMs: 1_000, providerRetryWait: async () => {} });
+
+		expect(overCap).toHaveLength(1);
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorStatus).toBe(529);
+		expect(refused.errorMessage).toBe("Anthropic stream error (overloaded_error): Overloaded retry-after-ms=4321");
+	});
+
+	it("reports an overload after committed text as a stream truncation, even when marked `x-should-retry: false`", async () => {
+		// Turn recovery continues a stream truncation from the text the caller
+		// already shows; a 529 ends the turn. `x-should-retry: false` refuses a
+		// resend of the request, which never happens after committed text, so it
+		// must not turn the cut stream into a 529.
+		const frames = [...openMessageFrames("Here is the first half"), sseFrame({ type: "error", error: overloaded })];
+		const bodies = stubCreate(() => rawSse(frames, false, { "x-should-retry": "false" }));
+
+		const { result } = await run({ providerRetryWait: async () => {} });
+
+		expect(bodies).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		const errorMessage = result.errorMessage ?? "";
+		expect(errorMessage).toContain("error frame received before message_stop (type=overloaded_error): Overloaded");
+		expect(AIError.isStreamEnvelopeTruncationText(errorMessage)).toBe(true);
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+		expect(contentOf(result)).toEqual([{ type: "text", text: "Here is the first half" }]);
+	});
 
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		// Only message_start arrived. (Any content_block_start already marks the stream replay-unsafe.)
