@@ -202,7 +202,8 @@ export const cfgStatusLineSeparator = register({
 		tab: "appearance",
 		group: "Status Line",
 		label: "Status Line Separator",
-		description: "Style of separators between segments",
+		description:
+			"Style of separators between segments (built-in box and band layouts, or top-border/top-band attachments)",
 		options: [
 			{ value: "powerline", label: "Powerline", description: "Solid arrows (Nerd Font)" },
 			{ value: "powerline-thin", label: "Thin chevron", description: "Thin arrows (Nerd Font)" },
@@ -1444,6 +1445,19 @@ export const cfgStartupQuiet = register({
 		group: "Startup & Updates",
 		label: "Quiet Startup",
 		description: "Skip welcome screen and startup status messages",
+	},
+});
+
+export const cfgStartupModelScopeNotice = register({
+	id: "startup.modelScopeNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Model Scope Notice",
+		description:
+			"On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it.",
 	},
 });
 
