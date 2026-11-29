@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- Auto-discovered Ollama models whose `/api/show` capabilities lack `tools` now use the text tool-call dialect under dialect `auto`, so their tool calls run instead of being printed as plain text ([#21041](https://github.com/can1357/oh-my-pi/issues/21041))
 - Models hub thinking-level chips now use the configured symbol preset (NerdFont, ascii) instead of always drawing unicode glyphs ([#21016](https://github.com/can1357/oh-my-pi/issues/21016))
 - Extensions loaded by the compiled binary can import `@oh-my-pi/pi-coding-agent/autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454))
 - The todo reminder no longer auto-continues a turn that ends a question round with a recommendation (`➡️ Recommended: …`, `I recommend …`) ([#17253](https://github.com/can1357/oh-my-pi/issues/17253))
