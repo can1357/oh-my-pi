@@ -262,9 +262,9 @@ describe("inline selectors in a Tern terminal", () => {
 	});
 
 	it("tells a user whose reset lookup failed that nothing was spent, not that no resets are usable", async () => {
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(h.mode.shell);
 		const spent: string[] = [];
-		const reset = mode.showEditorAreaDialog(() => (
+		const reset = h.mode.showEditorAreaDialog(() => (
 			<ResetUsageSelector
 				accounts={[
 					{
