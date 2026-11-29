@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `initializeSqliteSchema(db, apply)`, which runs an idempotent schema initializer and takes the write lock only when the schema needs a change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed `readSalvageableRows()` skipping every readable row trapped between two separate damaged regions, so damaged-store recovery of input history, session titles, and recaps keeps the rows that were still readable ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023))
@@ -15,8 +19,6 @@
 
 ### Added
 
-- Added `getBunStubDir()` to expose the cache directory used for the `bun` executable stub in compiled applications.
-- Added `initializeSqliteSchema(db, apply)`, which runs an idempotent schema initializer and takes the write lock only when the schema needs a change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar))
 - Added `getBunStubDir()` to locate the cache directory for the `bun` executable stub used by compiled applications.
 
 ### Fixed
