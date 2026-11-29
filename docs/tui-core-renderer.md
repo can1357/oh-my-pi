@@ -187,9 +187,13 @@ is left as it was.
   natural height (what inline history would hold): no allocation, no summary
   row, no retirement, no history batch. Layers composite over the frame;
   a fullscreen layer replaces it as it does inline.
-- The window follows the tail, or is anchored to a `main` node and a row of its
-  entry (its separator rows first). Output below an anchored window never moves
-  it. The scrollbar shows the position without taking a transcript row.
+- The window follows the tail or stays anchored to a row of a `main` block.
+  When a width change rewraps matching plain text, the window keeps the original
+  reading point or paragraph gap until you scroll again. If the rows no longer
+  match, for example when a tool card adds a gutter on each wrapped row, the
+  window keeps the last displayed row number within that block. Output below
+  the window never moves it. The scrollbar shows the position without taking
+  a transcript row.
   With the scrollbar off, its last row reads `↓ N lines below` if room allows.
   Leading blank dock padding yields to transcript rows. An anchor whose rows from
   there on fit (scrolled to the end, a taller screen, the blocks below
