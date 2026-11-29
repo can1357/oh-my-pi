@@ -5893,6 +5893,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// whose turn they are recovering. A cooldown-expiry restore here can
 			// either re-enter the model that just failed or move a partial response
 			// to a different model before it finishes.
+			await this.#recovery.waitForPendingReminderCleanup();
 			const classifierRefusalContinue = request.options.source === "classifier-refusal-continue";
 			const keepCurrentModel = request.options.source === "automatic-retry" || classifierRefusalContinue;
 			const reverted = keepCurrentModel ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -5930,8 +5931,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					const lastMessage = this.agent.state.messages.at(-1);
 					const abortedOrDisposed = signal.aborted || this.#isDisposed || this.#abortInProgress;
+					const ownsClassifierRefusalReminders =
+						classifierRefusalContinue || this.#recovery.hasPendingClassifierRefusalReminders();
 					if (
-						classifierRefusalContinue &&
+						ownsClassifierRefusalReminders &&
 						((lastMessage?.role === "assistant" && lastMessage.stopReason === "aborted") ||
 							(lastMessage?.role === "assistant" &&
 								lastMessage.stopReason === "error" &&

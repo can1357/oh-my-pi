@@ -917,6 +917,10 @@ export class TurnRecovery {
 		return true;
 	}
 
+	hasPendingClassifierRefusalReminders(): boolean {
+		return this.#activeClassifierRefusalReminders.length > 0;
+	}
+
 	async waitForPendingReminderCleanup(): Promise<void> {
 		if (this.#pendingReminderCleanup) {
 			await this.#pendingReminderCleanup;
@@ -933,14 +937,11 @@ export class TurnRecovery {
 		const reminderSet = new Set(reminders.map(entry => entry.message));
 		const before = this.#host.agent.state.messages;
 		const lastReminderIndex = before.findLastIndex(message => reminderSet.has(message));
-		const trailingAssistants =
+		const trailingMessages =
 			lastReminderIndex !== -1
 				? before
 						.slice(lastReminderIndex + 1)
-						.filter(
-							(message): message is AssistantMessage =>
-								message.role === "assistant" && !this.isClassifierRefusal(message),
-						)
+						.filter(message => !(message.role === "assistant" && this.isClassifierRefusal(message)))
 				: [];
 		const zeroUsage = {
 			input: 0,
@@ -951,21 +952,23 @@ export class TurnRecovery {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
 		const carriedTexts = reminders.map(entry => entry.partialText).filter(text => text.length > 0);
+		const template = reminders[reminders.length - 1]!.templateMessage;
 		const carriedAssistant: AssistantMessage | undefined =
 			carriedTexts.length > 0
 				? {
-						...reminders[reminders.length - 1]!.templateMessage,
+						role: "assistant",
 						content: [{ type: "text", text: carriedTexts.join("\n\n") }],
-						stopReason: "stop",
-						errorMessage: undefined,
-						stopDetails: undefined,
+						api: template.api,
+						provider: template.provider,
+						model: template.model,
 						usage: zeroUsage,
+						stopReason: "stop",
 						timestamp: Date.now(),
 					}
 				: undefined;
 		const filtered = before.filter(message => !reminderSet.has(message));
 		if (carriedAssistant) {
-			const insertAt = Math.max(0, filtered.length - trailingAssistants.length);
+			const insertAt = Math.max(0, filtered.length - trailingMessages.length);
 			filtered.splice(insertAt, 0, carriedAssistant);
 		}
 		if (filtered.length !== before.length || carriedAssistant) {
@@ -985,8 +988,10 @@ export class TurnRecovery {
 			if (carriedAssistant) {
 				this.#host.sessionManager.appendMessage(carriedAssistant);
 			}
-			for (const assistant of trailingAssistants) {
-				this.#host.sessionManager.appendMessage({ ...assistant, usage: zeroUsage });
+			for (const trailing of trailingMessages) {
+				this.#host.sessionManager.appendMessage(
+					trailing.role === "assistant" ? { ...trailing, usage: zeroUsage } : trailing,
+				);
 			}
 		})();
 		this.#pendingReminderCleanup = cleanup;
