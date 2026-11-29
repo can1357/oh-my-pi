@@ -21,16 +21,11 @@ provider "verda" {
 		}
 	}
 
-	thinking-mode "effort"
-	reasoning-content-field "reasoning_content"
-	requires-reasoning-content-for-tool-calls #true
-
-	// The dashed id does not match the DeepSeek flash family rules.
+	// The taxonomy override gives this id DeepSeek Flash 4.1's ladder and image
+	// carve-out; Verda's deployment adds the `none` off switch and image input.
 	models "deepseek-4-1-flash-1017" {
 		thinking-upgrade-neutral #true
-		thinking-efforts "low" "high" "max"
 		reasoning-disable-mode "none-effort"
 		input-modalities "text" "image"
-		strip-image-input #false
 	}
 }
