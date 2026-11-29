@@ -5,11 +5,10 @@
 //! send it — role by role, block by block — and counts each string a request
 //! carries as one fragment as soon as it reaches it: read into the JS thread's
 //! scratch (the arena of [`crate::js`], or its recycled spill buffer for long
-//! text), counted, released before the next read. Nothing accumulates: no
-//! fragment list, no concatenation, and no allocation once the scratch is
-//! warm. Tool-call arguments count as their `JSON.stringify` text, written by
-//! enumerating the object graph natively ([`super::json`]) into a recycled
-//! buffer.
+//! text), counted, released before the next read. No fragment list or
+//! concatenation is needed. Tool-call arguments count as their `JSON.stringify`
+//! text, written by enumerating the object graph natively ([`super::json`])
+//! into a recycled buffer.
 //!
 //! Fragments are counted independently and summed, as `countTokens(string[])`
 //! sums them: a fragment boundary never merges tokens. Long fragments' counts
@@ -125,8 +124,17 @@ const CACHED_MIN_UNITS: usize = 256;
 /// Entries in one generation of a [`CountCache`].
 const CACHE_GENERATION: usize = 4096;
 
-/// Token counts of long fragments a counter tokenized recently, keyed by a
-/// hash of their code units, so no text is retained.
+/// Bound the text retained in each cache generation like a recycled scratch
+/// buffer.
+const CACHE_GENERATION_UNITS: usize = js::SPILL_RETAIN / size_of::<u16>();
+
+struct CachedCount {
+	units:  Box<[u16]>,
+	tokens: u32,
+}
+
+/// Token counts of long fragments a counter tokenized recently. The hash
+/// locates a candidate; only equal UTF-16 code units may reuse its count.
 ///
 /// The caller memoizes settled messages, but a streaming, aborted or errored
 /// assistant turn is measured again on every pass, and its completed blocks —
@@ -135,26 +143,40 @@ const CACHE_GENERATION: usize = 4096;
 /// hit in the retired one is promoted.
 #[derive(Default)]
 struct CountCache {
-	recent:  HashMap<u64, u32>,
-	retired: HashMap<u64, u32>,
+	recent:       HashMap<u64, CachedCount>,
+	retired:      HashMap<u64, CachedCount>,
+	recent_units: usize,
 }
 
 impl CountCache {
-	fn get(&mut self, key: u64) -> Option<u32> {
-		if let Some(&tokens) = self.recent.get(&key) {
-			return Some(tokens);
+	fn count(&mut self, encoding: utok::Encoding, units: &[u16]) -> u32 {
+		// SAFETY: any `u16` slice reads as `size_of_val` initialized bytes, and
+		// `u8` has no alignment requirement.
+		let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) };
+		let key = xxh64(bytes, 0);
+		if let Some(entry) = self.recent.get(&key)
+			&& entry.units.as_ref() == units
+		{
+			return entry.tokens;
 		}
-		let tokens = self.retired.remove(&key)?;
-		self.insert(key, tokens);
-		Some(tokens)
-	}
-
-	fn insert(&mut self, key: u64, tokens: u32) {
-		if self.recent.len() >= CACHE_GENERATION {
+		let entry = self
+			.retired
+			.remove(&key)
+			.filter(|entry| entry.units.as_ref() == units)
+			.unwrap_or_else(|| CachedCount { units: units.into(), tokens: encoding.count(units) });
+		if self.recent.len() >= CACHE_GENERATION
+			|| self.recent_units + units.len() > CACHE_GENERATION_UNITS
+		{
 			mem::swap(&mut self.recent, &mut self.retired);
 			self.recent.clear();
+			self.recent_units = 0;
 		}
-		self.recent.insert(key, tokens);
+		self.recent_units += units.len();
+		let tokens = entry.tokens;
+		if let Some(replaced) = self.recent.insert(key, entry) {
+			self.recent_units -= replaced.units.len();
+		}
+		tokens
 	}
 }
 
@@ -219,19 +241,10 @@ impl MessageCounter {
 			Metric::Bytes => return utf8_len(units).div_ceil(4) as u64,
 			Metric::Tokens(encoding) => encoding,
 		};
-		if units.len() < CACHED_MIN_UNITS {
+		if !(CACHED_MIN_UNITS..=CACHE_GENERATION_UNITS).contains(&units.len()) {
 			return u64::from(encoding.count(units));
 		}
-		// SAFETY: any `u16` slice reads as `size_of_val` initialized bytes, and
-		// `u8` has no alignment requirement.
-		let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) };
-		let key = xxh64(bytes, 0);
-		if let Some(tokens) = self.counts.borrow_mut().get(key) {
-			return u64::from(tokens);
-		}
-		let tokens = encoding.count(units);
-		self.counts.borrow_mut().insert(key, tokens);
-		u64::from(tokens)
+		u64::from(self.counts.borrow_mut().count(encoding, units))
 	}
 
 	/// Tokens a request carrying `message` is charged for it.
@@ -537,5 +550,26 @@ impl Tally<'_, '_> {
 			&& stop.as_bytes() != b"toolUse";
 		let signed = redacted || (signed_thinking && !abandoned);
 		Ok(if signed { total.max(floor) } else { total })
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn colliding_fragments_keep_their_own_token_counts() {
+		// Same seed-0 xxh64 on little-endian hosts, different BPE token counts.
+		let plain = [97; 264];
+		let mut mixed = plain;
+		mixed[256..].copy_from_slice(&[33, 49, 64, 42, 3796, 9373, 1301, 25784]);
+		let encoding = utok::Encoding::O200kBase;
+		let mut cache = CountCache::default();
+		let a = encoding.count(plain.as_slice());
+		let b = encoding.count(mixed.as_slice());
+		assert_ne!(a, b);
+		assert_eq!(cache.count(encoding, &plain), a);
+		assert_eq!(cache.count(encoding, &mixed), b);
+		assert_eq!(cache.count(encoding, &plain), a);
 	}
 }
