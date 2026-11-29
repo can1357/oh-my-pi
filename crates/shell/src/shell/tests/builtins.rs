@@ -1697,7 +1697,10 @@ async fn umask_is_scoped_to_the_shell() {
 			.args(["-c", "umask"])
 			.output()
 			.expect("run /bin/sh");
-		String::from_utf8(out.stdout).expect("utf-8 umask").trim().to_owned()
+		String::from_utf8(out.stdout)
+			.expect("utf-8 umask")
+			.trim()
+			.to_owned()
 	};
 	let before = host_umask();
 	let dir = tempfile::tempdir().expect("temp dir");
