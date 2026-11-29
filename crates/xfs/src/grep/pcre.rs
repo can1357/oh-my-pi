@@ -11,19 +11,25 @@
 //! needs a mutable match-data block per search, so one is taken from a
 //! small pool and returned when the search finishes.
 
-use std::{collections::HashMap, ffi::c_void, ptr, slice, sync::Arc};
+use std::{
+	collections::HashMap,
+	ffi::{CStr, c_void},
+	ptr, slice,
+	sync::{Arc, LazyLock},
+};
 
 use grep_matcher::{Captures, Match, Matcher};
 use parking_lot::Mutex;
 use pcre2_sys::{
-	PCRE2_CASELESS, PCRE2_DOTALL, PCRE2_ERROR_NOMATCH, PCRE2_INFO_CAPTURECOUNT,
-	PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE, PCRE2_JIT_COMPLETE,
-	PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET,
-	PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8, pcre2_compile_context_8,
-	pcre2_compile_context_create_8, pcre2_compile_context_free_8, pcre2_get_error_message_8,
-	pcre2_get_ovector_count_8, pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8,
-	pcre2_match_data_8, pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8,
-	pcre2_pattern_info_8, pcre2_set_newline_8,
+	PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD,
+	PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE,
+	PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP,
+	PCRE2_UNSET, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8,
+	pcre2_compile_context_8, pcre2_compile_context_create_8, pcre2_compile_context_free_8,
+	pcre2_config_8, pcre2_get_error_message_8, pcre2_get_ovector_count_8,
+	pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8, pcre2_match_data_8,
+	pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8, pcre2_pattern_info_8,
+	pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
 };
 
 /// A PCRE2 error.
@@ -161,6 +167,43 @@ fn has_uppercase_literal(pattern: &str) -> bool {
 	}
 	false
 }
+
+/// Whether PCRE2 of version `version` has `PCRE2_EXTRA_ASCII_BSD`, which
+/// PCRE2 10.43 added; `false` for a version it cannot read.
+fn has_ascii_bsd(version: &str) -> bool {
+	let Some((major, rest)) = version.split_once('.') else {
+		return false;
+	};
+	let end = rest
+		.find(|c: char| !c.is_ascii_digit())
+		.unwrap_or(rest.len());
+	match (major.parse::<u32>(), rest[..end].parse::<u32>()) {
+		(Ok(major), Ok(minor)) => (major, minor) >= (10, 43),
+		_ => false,
+	}
+}
+
+/// Whether the PCRE2 this binary links has `PCRE2_EXTRA_ASCII_BSD`, asked of
+/// the library itself: `pcre2-sys` links a system PCRE2, which can be older
+/// than its bundled copy, when its build is not static. An older library
+/// takes the option on the compile context, then refuses to compile any
+/// pattern with it set.
+static LINKED_HAS_ASCII_BSD: LazyLock<bool> = LazyLock::new(|| {
+	// SAFETY: with no buffer PCRE2 only reports the length its version string
+	// (such as `10.42 2022-12-11`) needs.
+	let len = unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, ptr::null_mut()) };
+	let Ok(len) = usize::try_from(len) else {
+		return false;
+	};
+	let mut buf = vec![0u8; len];
+	// SAFETY: `buf` is writable and as long as PCRE2 said the string needs.
+	let rc = unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, buf.as_mut_ptr().cast::<c_void>()) };
+	rc >= 0
+		&& CStr::from_bytes_until_nul(&buf)
+			.ok()
+			.and_then(|version| version.to_str().ok())
+			.is_some_and(has_ascii_bsd)
+});
 
 /// A compiled PCRE2 code object.
 struct Code {
@@ -347,6 +390,17 @@ impl CompileContext {
 	fn set_newline(&mut self, value: u32) -> Result<(), Error> {
 		// SAFETY: `self.0` is a valid compile context.
 		let rc = unsafe { pcre2_set_newline_8(self.0, value) };
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(Error::option(rc))
+		}
+	}
+
+	/// Sets the extra compile options, or reports an option error.
+	fn set_extra_options(&mut self, value: u32) -> Result<(), Error> {
+		// SAFETY: `self.0` is a valid compile context.
+		let rc = unsafe { pcre2_set_compile_extra_options_8(self.0, value) };
 		if rc == 0 {
 			Ok(())
 		} else {
@@ -598,6 +652,8 @@ pub struct RegexMatcherBuilder {
 	utf:           bool,
 	/// `PCRE2_UCP` (implies UTF).
 	ucp:           bool,
+	/// `PCRE2_EXTRA_ASCII_BSD`.
+	ascii_bsd:     bool,
 	/// Attempt JIT compilation.
 	jit:           bool,
 }
@@ -658,6 +714,10 @@ impl RegexMatcherBuilder {
 		if self.crlf {
 			ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
 				.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
+		}
+		if self.ascii_bsd && *LINKED_HAS_ASCII_BSD {
+			ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
+				.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
 		}
 
 		let mut code = Code::new(&singlepat, options, ctx)?;
@@ -738,6 +798,14 @@ impl RegexMatcherBuilder {
 		self
 	}
 
+	/// Makes `\d` match an ASCII digit alone, also under Unicode properties
+	/// (`PCRE2_EXTRA_ASCII_BSD`). A linked PCRE2 older than 10.43 lacks the
+	/// option, so there it is left off and `\d` follows the other options.
+	pub const fn ascii_bsd(&mut self, yes: bool) -> &mut Self {
+		self.ascii_bsd = yes;
+		self
+	}
+
 	/// Attempts JIT compilation when the regex is built, silently falling
 	/// back to non-JIT matching on failure.
 	pub const fn jit_if_available(&mut self, yes: bool) -> &mut Self {
@@ -795,5 +863,38 @@ mod tests {
 			.unwrap();
 		let result = matcher.find_at(b"\xff\xfe", 0);
 		assert!(result.is_ok(), "invalid UTF-8 should not error: {result:?}");
+	}
+
+	/// Under UCP, `ascii_bsd` makes `٣` (an Arabic-Indic digit) no `\d` where
+	/// the linked PCRE2 has the option. An older library leaves the option off,
+	/// so there `\d` matches `٣`, as without the setter.
+	#[test]
+	fn ascii_bsd_keeps_d_ascii_under_ucp() {
+		let mut builder = RegexMatcherBuilder::new();
+		builder.utf(true).ucp(true);
+		let unicode = builder.build(r"\d").unwrap();
+		assert!(unicode.is_match("\u{663}".as_bytes()).unwrap());
+		let ascii = builder.ascii_bsd(true).build(r"\d").unwrap();
+		assert_eq!(
+			ascii.is_match("\u{663}".as_bytes()).unwrap(),
+			!*LINKED_HAS_ASCII_BSD,
+			"LINKED_HAS_ASCII_BSD is {}",
+			*LINKED_HAS_ASCII_BSD
+		);
+		assert!(ascii.is_match(b"7").unwrap());
+	}
+
+	/// Failure mode: a linked PCRE2 older than 10.43 got the extra option, and
+	/// then every `ascii_bsd` pattern failed to compile.
+	#[test]
+	fn ascii_bsd_needs_pcre2_10_43() {
+		for (version, has) in [
+			("10.42 2022-12-11", false),
+			("10.43 2024-02-16", true),
+			("11.0 2030-01-01", true),
+			("unknown", false),
+		] {
+			assert_eq!(has_ascii_bsd(version), has, "{version}");
+		}
 	}
 }

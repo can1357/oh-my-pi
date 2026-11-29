@@ -866,6 +866,10 @@ fn build_matcher(
 		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
+		// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with
+		// `\d` under `-P` in every locale. The builtin turns UCP on where it
+		// reads the input as UTF-8, and sets `PCRE2_EXTRA_ASCII_BSD` in every
+		// locale, save where the linked PCRE2 is older than 10.43 and lacks it.
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
@@ -873,6 +877,7 @@ fn build_matcher(
 			.whole_line(cli.line_regexp)
 			.utf(utf8)
 			.ucp(utf8)
+			.ascii_bsd(true)
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
 		return builder
 			.build_many(patterns)
@@ -3051,6 +3056,37 @@ mod tests {
 		let (code, out, err) = run(&["-P", "(?<=foo)bar"], "foobar\nbar\n").await;
 		assert_eq!(code, 0, "{err}");
 		assert_eq!(out, "foobar\n");
+	}
+
+	/// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with
+	/// `\d` under `-P` in every locale. `٣` (an Arabic-Indic digit) is
+	/// no `\d` and is a `\D`, also where the pattern's own `)` closes the group
+	/// grep wraps it in. Failure mode: PCRE2's Unicode properties, which grep
+	/// turns on in a UTF-8 locale, made `\d` match `٣`. Each count and exit
+	/// status is GNU grep 3.11's, in C.UTF-8 and in C.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn perl_mode_matches_only_ascii_digits_with_d() {
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		for locale in ["C.UTF-8", "C"] {
+			for (args, stdin, expected) in [
+				(&["-Pc", r"\d"][..], "\u{663}\n", (1, "0\n")),
+				(&["-Pc", r"\D"], "\u{663}\n", (0, "1\n")),
+				(&["-Pc", r"[\d]"], "\u{663}\n", (1, "0\n")),
+				(&["-Pc", r"[^\d]"], "\u{663}\n", (0, "1\n")),
+				(&["-Po", r"\d+"], "1\u{663}2\n", (0, "1\n2\n")),
+				(&["-Pc", r"\d"], "7\n", (0, "1\n")),
+				(&["-Pcw", r"x)|(\d"], "\u{663}\n", (1, "0\n")),
+			] {
+				let (code, out, err) = run_in_locale(args, stdin.as_bytes(), locale).await;
+				let out = String::from_utf8_lossy(&out);
+				assert_eq!((code, &*out), expected, "LC_ALL={locale} grep {args:?}: {err}");
+			}
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
