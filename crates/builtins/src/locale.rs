@@ -254,6 +254,31 @@ pub(crate) fn numeric_symbols(host: &Host) -> NumericSymbols {
 	}
 }
 
+/// Whether the system loads a locale it does not have (`xx_YY.UTF-8`), as
+/// musl does: the rows of a test that carry GNU's answers for a name that
+/// loads nothing need a system that refuses one.
+#[cfg(all(test, unix))]
+pub(crate) fn loads_a_locale_it_lacks() -> bool {
+	locale_loadable("xx_YY.UTF-8", libc::LC_COLLATE_MASK)
+}
+
+/// A directory for a test's `LOCPATH` that holds an `LC_COLLATE` for the
+/// locale `name`: a copy of the system's `C.UTF-8` one, in a directory named
+/// `name`. The system has no such locale otherwise. `None` where it has no
+/// `C.UTF-8` file to copy.
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+pub(crate) fn locpath_with_collate(name: &str) -> Option<tempfile::TempDir> {
+	let source = ["/usr/lib/locale/C.utf8", "/usr/lib/locale/C.UTF-8", "/usr/lib64/locale/C.utf8"]
+		.iter()
+		.map(|dir| std::path::Path::new(dir).join("LC_COLLATE"))
+		.find(|path| path.is_file())?;
+	let tree = tempfile::tempdir().ok()?;
+	let locale = tree.path().join(name);
+	std::fs::create_dir(&locale).ok()?;
+	std::fs::copy(source, locale.join("LC_COLLATE")).ok()?;
+	Some(tree)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::codeset_is_utf8;
@@ -269,6 +294,110 @@ mod tests {
 		}
 		for name in ["en_US", "en_US.ISO-8859-1", "de_DE@euro"] {
 			assert!(!codeset_is_utf8(name), "{name}");
+		}
+	}
+
+	/// What `locale_is_utf8` answers for each environment, asked in turn and
+	/// asked twice, so that an answer given for one is not given for another
+	/// that differs in one variable: `LC_ALL`, one of the `LC_*`, `LANG`, or
+	/// the shell's `LOCPATH` (an empty one is none). With `LC_CTYPE=C.UTF-8`,
+	/// a category the system cannot load (`xx_YY.UTF-8`) puts grep in the C
+	/// locale, `LC_ALL=C.UTF-8` ends the search, and a locale that only the
+	/// shell's `LOCPATH` holds is asked about as little as `main` asked about
+	/// `LC_CTYPE`, so it loads. Failure mode: an answer kept for an
+	/// environment was given for the next, so `é` was a letter in one grep
+	/// and not in another.
+	#[cfg(unix)]
+	#[test]
+	fn the_probe_answers_each_environment_it_is_asked_about_in_turn() {
+		use super::locale_is_utf8;
+		use crate::host::Host;
+
+		const MISSING: &str = "xx_YY.UTF-8";
+		let ask = |env: &[(&str, &str)]| {
+			let (mut host, _) = Host::for_test("probe", "", "/");
+			for (key, value) in env {
+				host.set_test_var(key, value);
+			}
+			locale_is_utf8(&host)
+		};
+		if !ask(&[("LC_ALL", "C.UTF-8")]) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		if super::locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
+			eprintln!("skipping: the system loads {MISSING}, a locale it should lack");
+			return;
+		}
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		let locpath = if std::env::var_os("LOCPATH").is_none() {
+			super::locpath_with_collate("xx_YY.utf8")
+		} else {
+			None
+		};
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		let locpath = locpath.as_ref().map(|tree| tree.path().to_str().unwrap().to_owned());
+		#[allow(unused_mut, reason = "only the C library on Linux adds the LOCPATH rows")]
+		let mut rows: Vec<(Vec<(&str, &str)>, bool)> = vec![
+			(vec![("LC_CTYPE", "C.UTF-8")], true),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING)], false),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_NUMERIC", MISSING)], false),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_MESSAGES", MISSING)], false),
+			(vec![("LC_ALL", "C.UTF-8"), ("LC_COLLATE", MISSING)], true),
+			(vec![("LC_ALL", MISSING), ("LC_CTYPE", "C.UTF-8")], false),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LANG", MISSING)], false),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LANG", "C.UTF-8")], true),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LANG", "C")], true),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "")], true),
+			(vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LOCPATH", "")], false),
+		];
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		if let Some(dir) = &locpath {
+			rows.push((vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LOCPATH", dir)], true));
+			rows.push((vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING)], false));
+			// Another `LOCPATH` is the shell's, not the process's, whatever it holds.
+			rows.push((vec![("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING), ("LOCPATH", "/nonexistent")], true));
+		}
+		let mut failed = Vec::new();
+		for pass in 1..=2 {
+			for (env, expected) in &rows {
+				let answer = ask(env);
+				if answer != *expected {
+					failed.push(format!("pass {pass} {env:?}: {answer}, expected {expected}"));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// What `locale_is_utf8` answers when it has been asked about more
+	/// different environments than it can keep an answer for: 200 `LC_ALL`
+	/// values that name no locale, each asked between two about `C.UTF-8`.
+	/// Failure mode: a table that grows with each environment a script names,
+	/// or one that gives up its answers wrongly when it is full.
+	#[cfg(unix)]
+	#[test]
+	fn the_probe_answers_after_more_environments_than_it_keeps() {
+		use super::locale_is_utf8;
+		use crate::host::Host;
+
+		let ask = |locale: &str| {
+			let (mut host, _) = Host::for_test("probe", "", "/");
+			host.set_test_var("LC_ALL", locale);
+			locale_is_utf8(&host)
+		};
+		if !ask("C.UTF-8") {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		for i in 0..200 {
+			let missing = format!("xx_YY{i}.UTF-8");
+			if super::locale_loadable(&missing, libc::LC_COLLATE_MASK) {
+				eprintln!("skipping: the system loads {missing}, a locale it should lack");
+				return;
+			}
+			assert!(!ask(&missing), "{missing}");
+			assert!(ask("C.UTF-8"), "C.UTF-8 after {missing}");
 		}
 	}
 }
