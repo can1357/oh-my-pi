@@ -2207,7 +2207,11 @@ fn refresh_clean_index_stats(
 			if entry.mode == gix::index::entry::Mode::FILE
 				|| entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE
 			{
-				set_executable_bit(root, &full, entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE)?;
+				set_executable_bit(
+					root,
+					&full,
+					entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
+				)?;
 			}
 		}
 		let Ok(metadata) = gix::index::fs::Metadata::from_path_no_follow(&full) else {
@@ -2245,9 +2249,9 @@ fn set_index_executable_bits(
 
 /// Set or clear the executable bit of a regular file under `root`, the way
 /// git's checkout does: an executable file's readers also execute, and its
-/// owner always does. A missing file, a non-regular file, or a path whose parent
-/// under `root` is a symlink is left alone, so the chmod never reaches outside
-/// the clone.
+/// owner always does. A missing file, a non-regular file, or a path whose
+/// parent under `root` is a symlink is left alone, so the chmod never reaches
+/// outside the clone.
 #[cfg(unix)]
 fn set_executable_bit(root: &Path, path: &Path, executable: bool) -> std::io::Result<()> {
 	use std::os::unix::fs::PermissionsExt;
@@ -3878,9 +3882,19 @@ mod tests {
 				keep_changes: false,
 			})
 			.unwrap();
-		assert!(added.cloned_with.is_some(), "worktree add took the checkout path, not the clone: {:?}", added.clone_error);
+		assert!(
+			added.cloned_with.is_some(),
+			"worktree add took the checkout path, not the clone: {:?}",
+			added.clone_error
+		);
 
-		let mode_of = |name: &str| fs::metadata(linked.join(name)).unwrap().permissions().mode() & 0o777;
+		let mode_of = |name: &str| {
+			fs::metadata(linked.join(name))
+				.unwrap()
+				.permissions()
+				.mode()
+				& 0o777
+		};
 		assert_eq!(mode_of("a") & 0o111, 0, "a is 100644 in the index");
 		assert_eq!(mode_of("run.sh") & 0o111, 0o111, "run.sh is 100755 in the index");
 		let _ = repo.worktree_remove(&linked, true);
@@ -3910,12 +3924,16 @@ mod tests {
 		let clone = TempDir::new().unwrap();
 		let outside = TempDir::new().unwrap();
 		fs::write(outside.path().join("run.sh"), "echo\n").unwrap();
-		fs::set_permissions(outside.path().join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+		fs::set_permissions(outside.path().join("run.sh"), fs::Permissions::from_mode(0o644))
+			.unwrap();
 		symlink(outside.path(), clone.path().join("link")).unwrap();
 
 		set_executable_bit(clone.path(), &clone.path().join("link/run.sh"), true).unwrap();
 
-		let mode = fs::metadata(outside.path().join("run.sh")).unwrap().permissions().mode();
+		let mode = fs::metadata(outside.path().join("run.sh"))
+			.unwrap()
+			.permissions()
+			.mode();
 		assert_eq!(mode & 0o777, 0o644, "the chmod reached a file outside the clone");
 	}
 
