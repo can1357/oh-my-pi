@@ -211,6 +211,31 @@ function showsImage(node: ActNode): boolean {
 	return !node.children.some(holdsText) && image;
 }
 
+/**
+ * `node`'s name without the names of pictures in it, when the name is its content: a link showing "Creators" and
+ * an arrow image named "navArrow" reads "Creators navArrow", and is the page's "Creators" link like any other. A name
+ * set apart from the content (`aria-label`) stays whole, and so does one that is all picture.
+ */
+function shownName(node: ActNode): string {
+	const all: string[] = [];
+	const shown: string[] = [];
+	const visit = (child: ActNode, picture: boolean): void => {
+		if (child.role.startsWith("/") || POSITION_ROLES[child.role]) return;
+		const inPicture = picture || IMAGE_ROLES[child.role] === true;
+		for (const value of [child.name, child.text]) {
+			const text = value.replace(/\s+/g, " ").trim();
+			if (!text || all.at(-1) === text) continue;
+			all.push(text);
+			if (!inPicture) shown.push(text);
+		}
+		for (const grandchild of child.children) visit(grandchild, inPicture);
+	};
+	for (const child of node.children) visit(child, false);
+	const squashed = (text: string) => text.replace(/\s+/g, "");
+	const fromContent = squashed(all.join("")) === squashed(node.name);
+	return fromContent && shown.length > 0 && shown.length < all.length ? shown.join(" ") : node.name;
+}
+
 function clip(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
 }
@@ -268,7 +293,7 @@ function describe(
 ): ActCandidate {
 	const own: string[] = [];
 	if (!node.name) collectText(node, own, undefined, { left: LABEL_READ });
-	const label = node.name || own.join(" ");
+	const label = node.name ? shownName(node) : own.join(" ");
 	const candidate: ActCandidate = {
 		ref: node.ref!,
 		role: node.role,

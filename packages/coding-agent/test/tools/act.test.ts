@@ -122,14 +122,28 @@ describe("tab.act look-alikes", () => {
 		const candidates = snapshotCandidates(PHOTOS);
 		const photo = byRef(candidates, "e2");
 		expect(photo).toMatchObject({ image: true, in: 'figure "A cup of espresso served in Ventimiglia, Italy"' });
-		const [arrowed] = snapshotCandidates(`- link "Creators navArrow" [ref=e1] [cursor=pointer]:
-  - text: Creators
-  - img "navArrow" [ref=e2]`);
-		expect(arrowed!.image).toBeUndefined();
 		expect(shortlistCandidates(candidates, "the photo at the top", 1).map(c => c.ref)).toEqual(["e2"]);
 		// The unnamed button reads as alike as the photo does, but shows no picture; the other photo stays alike.
 		expect(unresolvedLookAlikes(photo, candidates, "the photo at the top").map(c => c.ref)).toEqual(["e8"]);
 		expect(unresolvedLookAlikes(photo, candidates, "the unnamed control").map(c => c.ref)).toEqual(["e6", "e8"]);
+	});
+
+	it("reads a text link without its decorative picture, so it looks like its twin", () => {
+		const candidates = snapshotCandidates(`- navigation "Main" [ref=e1]:
+  - link "Creators navArrow" [ref=e2] [cursor=pointer]:
+    - text: Creators
+    - img "navArrow" [ref=e3]
+- contentinfo [ref=e4]:
+  - link "Creators" [ref=e5] [cursor=pointer]
+- button "Close dialog" [ref=e6]:
+  - img "Close" [ref=e7]`);
+		const nav = byRef(candidates, "e2");
+		expect(nav.label).toBe("Creators");
+		expect(nav.image).toBeUndefined();
+		// An aria-label is the element's own name, not its content.
+		expect(byRef(candidates, "e6").label).toBe("Close dialog");
+		expect(unresolvedLookAlikes(nav, candidates, '"Creators"').map(c => c.ref)).toEqual(["e5"]);
+		expect(unresolvedLookAlikes(nav, candidates, "Creators in the Main navigation")).toEqual([]);
 	});
 
 	it("treats links to one destination as the same action", () => {
