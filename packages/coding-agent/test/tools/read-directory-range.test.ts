@@ -2,22 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-
-function getTextOutput(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(c => c.type === "text" && typeof c.text === "string")
-		.map(c => c.text as string)
-		.join("\n");
-}
+import { resultText as getTextOutput, toolSession } from "../helpers/ucodingagen7";
 
 function makeSession(cwd: string): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
+	return toolSession(cwd, {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(cwd, "session"),
@@ -25,8 +16,7 @@ function makeSession(cwd: string): ToolSession {
 			id: "a1",
 			path: path.join(cwd, "session", `a1.log`),
 		}),
-		settings: Settings.isolated(),
-	};
+	});
 }
 
 describe("read tool directory listings honor line selectors (regression: was silently dropping offset)", () => {
@@ -46,64 +36,40 @@ describe("read tool directory listings honor line selectors (regression: was sil
 		removeSyncWithRetries(testDir);
 	});
 
-	it("returns the full listing when no selector is given", async () => {
-		const result = await tool.execute("call-bare", { path: testDir });
-		const output = getTextOutput(result);
+	async function read(suffix = "") {
+		return getTextOutput(await tool.execute("read-dir", { path: `${testDir}${suffix}` }));
+	}
 
-		expect(result.details?.isDirectory).toBe(true);
-		expect(output).toContain("file-001.txt");
-		expect(output).toContain("file-060.txt");
-	});
-
-	it("returns a slice of the listing for `:start-end`", async () => {
-		const result = await tool.execute("call-range", { path: `${testDir}:30-40` });
-		const output = getTextOutput(result);
-		const lines = output.split("\n").filter(line => line.includes("file-"));
-
-		// 11-line window (30..40 inclusive) — every line in the slice must be a file row.
-		expect(lines.length).toBeLessThanOrEqual(11);
-		// "Use :N to continue" pagination hint when more entries remain.
-		expect(output).toContain("more lines in listing");
-		expect(output).toContain("Use :41- to continue");
-	});
-
-	it("returns from offset to end for `:start-`", async () => {
-		const result = await tool.execute("call-offset", { path: `${testDir}:30-` });
-		const output = getTextOutput(result);
-		const lines = output.split("\n").filter(line => line.includes("file-"));
-
-		// 60 files + a header line; offset 30 leaves roughly 31 trailing lines.
-		expect(lines.length).toBeGreaterThan(10);
-		// No "continue" footer when we reach EOF.
-		expect(output).not.toContain("Use :");
-	});
-
-	it("returns the last N listing lines for `:-N`", async () => {
-		const full = getTextOutput(await tool.execute("call-full", { path: testDir })).split("\n");
-		const output = getTextOutput(await tool.execute("call-tail", { path: `${testDir}:-5` }));
-
-		expect(output.split("\n")).toEqual(full.slice(-5));
-		expect(output).not.toContain("Use :");
+	it("returns the complete listing and slices ranges, offsets and tails relative to it", async () => {
+		const fullResult = await tool.execute("full", { path: testDir });
+		const full = getTextOutput(fullResult).split("\n");
+		expect(fullResult.details?.isDirectory).toBe(true);
+		const paths = (lines: string[]) => lines.filter(line => line.includes("file-"));
+		expect(paths(full)).toHaveLength(60);
+		const range = await read(":30-40");
+		expect(paths(range.split("\n"))).toEqual(paths(full.slice(29, 40)));
+		expect(range).toContain("Use :41- to continue");
+		const offset = await read(":30-");
+		expect(paths(offset.split("\n"))).toEqual(paths(full.slice(29)));
+		expect(offset).not.toContain("Use :");
+		expect(await read(":-5")).toBe(full.slice(-5).join("\n"));
 	});
 
 	it("marks capped child directories inline instead of appending a `limit=` notice (regression)", async () => {
-		// Child dirs cap at 12 entries. The cap used to surface as
-		// "[1 results limit reached. Use limit=2 for more]" — read has no
-		// `limit` parameter, so the hint was unactionable. The inline marker
-		// plus reading the sub-path is the whole contract.
+		// The read schema has no `limit`; the inline marker directs callers to read the child.
 		const child = path.join(testDir, "child");
 		fs.mkdirSync(child);
-		for (let i = 1; i <= 40; i++) fs.writeFileSync(path.join(child, `c-${i}.txt`), "");
+		for (let i = 1; i <= 13; i++) fs.writeFileSync(path.join(child, `c-${i}.txt`), "");
 
 		const result = await tool.execute("call-capped", { path: testDir });
 		const output = getTextOutput(result);
 
-		expect(output).toContain("… 28 more");
+		expect(output).toContain("… 1 more");
 		expect(output).not.toContain("limit reached");
 		expect(result.details?.meta?.limits).toBeUndefined();
 
 		const expanded = getTextOutput(await tool.execute("call-child", { path: child }));
-		expect(expanded).toContain("c-40.txt");
+		expect(expanded).toContain("c-13.txt");
 		expect(expanded).not.toContain("more");
 	});
 
