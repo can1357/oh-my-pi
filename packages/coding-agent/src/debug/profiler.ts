@@ -3,6 +3,7 @@
  */
 
 import { type HeapStats, heapStats } from "bun:jsc";
+import { holdLoopSampling } from "@oh-my-pi/pi-tui/diag/loop-sampler";
 
 export interface CpuProfile {
 	data: string;
@@ -128,18 +129,28 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 	const session = new Session();
 	session.connect();
 
-	await session.post("Profiler.enable");
-	// Default CDP interval is 1ms, which mis-attributes await-resumption samples
-	// to the line after `await` (one sparse sample inherits the entire wait). 100µs
-	// scatters samples enough to keep CPU vs. async-wait attribution honest.
-	await session.post("Profiler.setSamplingInterval", { interval: 100 });
-	await session.post("Profiler.start");
+	// The inspector profiler shares JSC's sampler with the loop watchdog's;
+	// hold it so watchdog drains don't steal this profile's samples.
+	const release = holdLoopSampling();
+	try {
+		await session.post("Profiler.enable");
+		// Default CDP interval is 1ms, which mis-attributes await-resumption samples
+		// to the line after `await` (one sparse sample inherits the entire wait). 100µs
+		// scatters samples enough to keep CPU vs. async-wait attribution honest.
+		await session.post("Profiler.setSamplingInterval", { interval: 100 });
+		await session.post("Profiler.start");
+	} catch (err) {
+		session.disconnect();
+		release();
+		throw err;
+	}
 
 	return {
 		async stop(): Promise<CpuProfile> {
 			const result = await session.post("Profiler.stop");
 			await session.post("Profiler.disable");
 			session.disconnect();
+			release();
 
 			const data = JSON.stringify(result.profile, null, 2);
 			const markdown = formatProfileAsMarkdown(data);
