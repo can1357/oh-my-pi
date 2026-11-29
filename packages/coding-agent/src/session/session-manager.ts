@@ -1062,6 +1062,31 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
+/** Fields {@link SessionManager.appendSessionInit} records on a `session_init` entry. */
+export type SessionInitInput = {
+	systemPrompt: string[];
+	task: string;
+	tools: string[];
+	mountedTools?: string[];
+	agent?: string;
+	modelRole?: string;
+	resolvedModel?: string;
+	perCallModel?: boolean;
+	perCallModelIdentity?: string;
+	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	retryFallback?: RetryFallbackRole;
+	readOnly?: boolean;
+	outputSchema?: unknown;
+	outputSchemaMode?: StructuredSubagentSchemaMode;
+	restrictToolNames?: boolean;
+	spawns?: string;
+	readSummarize?: boolean;
+	advisor?: string;
+	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
+	isolated?: boolean;
+	workPoolYieldItems?: WorkPoolYieldItem[];
+};
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -3983,29 +4008,7 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	appendSessionInit(init: {
-		systemPrompt: string[];
-		task: string;
-		tools: string[];
-		mountedTools?: string[];
-		agent?: string;
-		modelRole?: string;
-		resolvedModel?: string;
-		perCallModel?: boolean;
-		perCallModelIdentity?: string;
-		perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-		retryFallback?: RetryFallbackRole;
-		readOnly?: boolean;
-		outputSchema?: unknown;
-		outputSchemaMode?: StructuredSubagentSchemaMode;
-		restrictToolNames?: boolean;
-		spawns?: string;
-		readSummarize?: boolean;
-		advisor?: string;
-		compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
-		isolated?: boolean;
-		workPoolYieldItems?: WorkPoolYieldItem[];
-	}): string {
+	appendSessionInit(init: SessionInitInput): string {
 		const entry: SessionInitEntry = { type: "session_init", ...this.#freshEntryFields(), ...init };
 		this.#recordEntry(entry);
 		return entry.id;
