@@ -1,9 +1,4 @@
-/**
- * The session-info box in the terminal: the report text as written, wrapped
- * and scrolled inside a box titled `Session Info` (a scrollbar column when
- * it overflows), a rule, and the key hint. The box takes at most the
- * terminal's rows.
- */
+/** The session-info box: the report text wrapped and scrolled inside a `Session Info` box, then the key hint. */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { bindingGlyph, boxRows, selectNavGlyphs, termOf } from "./common";

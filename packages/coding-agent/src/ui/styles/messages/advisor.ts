@@ -1,13 +1,4 @@
-/**
- * Advisor notes (`card` role `omp.advisor`), one cell in:
- *
- * - `ⓘ Advisor` (bold, `customMessageLabel`) and a dim `N notes · K blockers`.
- * - Each note on a rail tinted by its severity (`error` blocker, `warning`
- *   concern, `muted` otherwise): `⟦severity⟧`, `T-n` and `[advisor]` lead its
- *   first row; paragraphs wrap at most 110 cells wide.
- * - Collapsed: the first three notes and a dim `… +N more notes` row, cut
- *   to `collapsedLines` rows when that is set (`display.advisorCollapsedLines`).
- */
+/** Advisor notes (`card` `omp.advisor`): a header, then each note on a severity-tinted rail, capped while collapsed. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
