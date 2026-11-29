@@ -13,7 +13,7 @@ function shouldAutoEnableAppendOnlyContext(model: AppendOnlyContextModel | null 
 	if (!model) return false;
 	if (prefersAppendOnlyContext(model.provider)) return true;
 	if (hostMatchesUrl(model.baseUrl, "xiaomi")) return true;
-	if (hasLocalLoopbackBaseUrl(model.baseUrl)) return true;
+	if (hasLocalLoopbackBaseUrl(model.baseUrl, { stripTrailingDot: false })) return true;
 	return !!model.compatConfig && "supportsStore" in model.compatConfig && model.compatConfig.supportsStore === true;
 }
 
