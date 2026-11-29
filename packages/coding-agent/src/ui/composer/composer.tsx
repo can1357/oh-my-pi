@@ -97,6 +97,7 @@ import {
 	inSubmittedSlashContext,
 } from "./autocomplete";
 import type { VimMode } from "./vim";
+import { type Addressee, addressTo, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
@@ -782,6 +783,39 @@ export class Composer {
 			const at = this.#actionHandlers.indexOf(handler);
 			if (at !== -1) this.#actionHandlers.splice(at, 1);
 		};
+	}
+
+	/** Who a leading agent mention addresses (the app's fleet); unset: drafts address nobody. */
+	readonly #addressee = signal<((id: string) => Addressee | undefined) | undefined>(undefined);
+
+	/**
+	 * The agent the draft is addressed to (it starts with that agent's mention) and what the
+	 * composer shows of it (`omp.composer.to`); undefined when it addresses nobody.
+	 */
+	readonly address: Accessor<(DraftAddress & Addressee) | undefined> = computed(() => {
+		// The mention is a chip in the field: read the draft as it is sent.
+		const address = draftAddress(this.expandedText());
+		const who = address && this.#addressee()?.(address.id);
+		return address && who ? { ...address, ...who } : undefined;
+	});
+
+	/** Address the draft to agent `id` (a Steer), keeping its message; its mention becomes a chip. */
+	addressTo(id: string): void {
+		const draft = untrack(() => this.expandedText());
+		this.setCollapsedText(addressTo(draft, id));
+	}
+
+	/** How the app resolves a draft's addressee (reactive: the address part follows its state). */
+	setAddressee(resolve: ((id: string) => Addressee | undefined) | undefined): void {
+		this.#addressee.set(resolve);
+	}
+
+	/** Drop the draft's address (Esc, the part's clear button), keeping the message; false when it had none. */
+	clearAddress(): boolean {
+		const address = untrack(this.address);
+		if (!address) return false;
+		this.setCollapsedText(untrack(() => this.expandedText()).slice(address.bodyFrom));
+		return true;
 	}
 
 	readonly #passthrough = signal(false);
@@ -2229,6 +2263,38 @@ export class Composer {
 				</row>
 			);
 		};
+		// The addressee of a draft that starts with an agent's mention: sending goes to it, the
+		// viewed session stays (`omp.composer.to`; Esc or its clear button drops the address).
+		const addressPart = (): JSXNode => {
+			const to = this.address();
+			if (!to) return null;
+			const back = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+			return (
+				<row
+					key="to"
+					role="omp.composer.to"
+					propRef={to.id}
+					status={to.status}
+					align="center"
+					gap="xs"
+					title={`Sending to ${to.id} without leaving this view  ·  ${back} clears it`}
+				>
+					<text key="name" role="omp.composer.to.name" text={to.id} wrap="none" />
+					{to.doing !== "" && (
+						<text key="doing" role="omp.composer.to.doing" text={to.doing} wrap="none" truncate="end" />
+					)}
+					<button
+						key="clear"
+						text="Main"
+						size="sm"
+						variant="quiet"
+						keys={actionKbd("app.interrupt", "escape")}
+						title={`Back to the main session: clear the address  ${back}`}
+						actions={{ click: "composer.to.clear" }}
+					/>
+				</row>
+			);
+		};
 		const submitControl = (): JSXNode =>
 			this.#state().skipsAsk ? (
 				<text
@@ -2496,6 +2562,8 @@ export class Composer {
 				onAction={(act, event) => {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
+					} else if (act === "composer.to.clear") {
+						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {
 						logger.debug("Unhandled composer action", { action: act, key: event.key });
 					}
@@ -2503,6 +2571,7 @@ export class Composer {
 			>
 				{() => this.#slots().context}
 				{viewingHeader}
+				{addressPart}
 				{() => this.#slots().chips}
 				<row key="line" role="omp.composer.line" align="start" gap="sm">
 					{modeChip}

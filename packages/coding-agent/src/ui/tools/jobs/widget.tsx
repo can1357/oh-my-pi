@@ -487,9 +487,14 @@ function tileNotes(tile: JobTile, view: JobWidgetView | undefined, lead: boolean
 /**
  * One job as a tile (role `omp.job.tile`): a head line (status dot, name,
  * id, completion ring, clock), then what a live widget shows (its figure,
- * primary block and notes) and the stage.
+ * primary block and notes) and the stage. A `thread` tile opens its job's thread on a click
+ * (`tray.thread=<id>`).
  */
-export function JobTileNode(props: { readonly tile: JobTile; readonly nodeKey?: string }): JSXNode {
+export function JobTileNode(props: {
+	readonly tile: JobTile;
+	readonly nodeKey?: string;
+	readonly thread?: boolean;
+}): JSXNode {
 	const tile = props.tile;
 	const view = tile.widget?.state === "live" ? tile.widget : undefined;
 	const glance = view ? jobWidgetGlance(view) : undefined;
@@ -500,7 +505,15 @@ export function JobTileNode(props: { readonly tile: JobTile; readonly nodeKey?: 
 	const visual = tileVisual(view?.blocks[0]);
 	const clock = tile.durationMs === undefined ? undefined : Math.max(0, Math.round(tile.durationMs));
 	return (
-		<col key={props.nodeKey} role="omp.job.tile" tone={TILE_TONE[tile.status]} gap="xs" term={{ tile }}>
+		<col
+			key={props.nodeKey}
+			role="omp.job.tile"
+			tone={TILE_TONE[tile.status]}
+			gap="xs"
+			term={{ tile }}
+			actions={props.thread ? { click: `tray.thread=${tile.id}` } : undefined}
+			title={props.thread ? "Open its thread" : undefined}
+		>
 			<row key="head" role="omp.job.tile.head" gap="xs" align="center">
 				<text
 					role="omp.job.tile.dot"
@@ -541,12 +554,16 @@ export function JobTileNode(props: { readonly tile: JobTile; readonly nodeKey?: 
 	);
 }
 
-/** Jobs as one wrapping row of equal tiles (role `omp.job.tiles`), keyed by job id. */
-export function JobTiles(props: { readonly tiles: readonly JobTile[]; readonly nodeKey?: string }): JSXNode {
+/** Jobs as one wrapping row of equal tiles (role `omp.job.tiles`), keyed by job id; `thread` tiles open their job's thread. */
+export function JobTiles(props: {
+	readonly tiles: readonly JobTile[];
+	readonly nodeKey?: string;
+	readonly thread?: boolean;
+}): JSXNode {
 	return (
 		<row key={props.nodeKey} role="omp.job.tiles" gap="none" wrap>
 			{props.tiles.map(tile => (
-				<JobTileNode nodeKey={Bun.hash(tile.id).toString(36)} tile={tile} />
+				<JobTileNode nodeKey={Bun.hash(tile.id).toString(36)} tile={tile} thread={props.thread} />
 			))}
 		</row>
 	);
