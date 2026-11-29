@@ -1,8 +1,4 @@
-/**
- * The report panel's terminal look: a box titled with the report, its body
- * scrolled to the panel's offset (with a scrollbar when it overflows), and
- * the key hint; cut to the panel's most rows.
- */
+/** The report panel: a titled box with its scrolled body and key hint, cut to the panel's rows. */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { boxRows, termOf } from "./common";

@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { hasFsCode, isEnoent, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
@@ -15,10 +15,11 @@ export interface BrowserDownload {
 	bytes: number;
 }
 
-interface DownloadStarted {
+interface PendingDownload {
 	guid: string;
 	url: string;
 	suggestedFilename: string;
+	receivedBytes: number;
 }
 
 interface DownloadProgress {
@@ -29,16 +30,14 @@ interface DownloadProgress {
 	filePath?: string;
 }
 
-interface PendingDownload extends DownloadStarted {
-	receivedBytes: number;
-}
-
 interface DownloadWaiter {
 	resolve(value: BrowserDownload): void;
 	reject(error: unknown): void;
-	signal?: AbortSignal;
-	onAbort?: () => void;
+	/** Stop listening for the caller's abort. */
+	release(): void;
 }
+
+type DownloadDomain = "Browser" | "Page";
 
 /** Chromium names an `allowAndName` download after its GUID, a lowercase UUID. */
 const DOWNLOAD_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,8 +68,6 @@ export class DownloadManager {
 	readonly #waiters: DownloadWaiter[] = [];
 	/** Ended downloads, settled one after another. */
 	#settling: Promise<void> = Promise.resolve();
-	#willBegin?: (event: DownloadStarted & { frameId: string }) => void;
-	#progress?: (event: DownloadProgress) => void;
 
 	/**
 	 * `perTab` gives each tab its own folder by saving under download GUIDs and moving each tab's own files. Leave it off
@@ -106,9 +103,12 @@ export class DownloadManager {
 		}
 		const resolved = path.resolve(directory ?? this.#defaultDirectory);
 		await fs.mkdir(resolved, { recursive: true });
-		if (!this.#session) await this.#attach();
+		if (!this.#session) {
+			this.#session = await this.#browser.target().createCDPSession();
+			this.#subscribe(this.#session, "Browser");
+		}
 		const context = this.#page.browserContext() as { id?: string };
-		await this.#session!.send("Browser.setDownloadBehavior", {
+		await this.#session.send("Browser.setDownloadBehavior", {
 			behavior: this.#perTab ? "allowAndName" : "allow",
 			downloadPath: resolved,
 			eventsEnabled: true,
@@ -143,17 +143,16 @@ export class DownloadManager {
 		if (ready instanceof ToolError) throw ready;
 		if (ready) return { ...ready };
 		if (signal?.aborted) throw signal.reason;
-		return await new Promise<BrowserDownload>((resolve, reject) => {
-			const waiter: DownloadWaiter = { resolve, reject, signal };
-			if (signal) {
-				waiter.onAbort = () => {
-					this.#removeWaiter(waiter);
-					reject(signal.reason);
-				};
-				signal.addEventListener("abort", waiter.onAbort, { once: true });
-			}
-			this.#waiters.push(waiter);
-		});
+		const { promise, resolve, reject } = Promise.withResolvers<BrowserDownload>();
+		const onAbort = () => {
+			const index = this.#waiters.indexOf(waiter);
+			if (index >= 0) this.#waiters.splice(index, 1);
+			reject(signal?.reason);
+		};
+		const waiter: DownloadWaiter = { resolve, reject, release: () => signal?.removeEventListener("abort", onAbort) };
+		signal?.addEventListener("abort", onAbort, { once: true });
+		this.#waiters.push(waiter);
+		return await promise;
 	}
 
 	/** Return every completed download for this tab. */
@@ -172,18 +171,12 @@ export class DownloadManager {
 		const session = this.#session;
 		if (session) this.#unsubscribe(session, "Browser");
 		for (const waiter of this.#waiters.splice(0)) {
-			if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+			waiter.release();
 			waiter.reject(new ToolError("Tab closed while waiting for a download"));
 		}
 		if (!session) return;
 		this.#session = undefined;
 		await session.detach().catch(() => undefined);
-	}
-
-	async #attach(): Promise<void> {
-		const session = await this.#browser.target().createCDPSession();
-		this.#subscribe(session, "Browser");
-		this.#session = session;
 	}
 
 	/**
@@ -209,37 +202,39 @@ export class DownloadManager {
 		this.#onFrame();
 	}
 
-	#subscribe(session: CDPSession, domain: "Browser" | "Page"): void {
-		this.#willBegin ??= event => {
-			// Every browser session hears every download in the browser; keep the ones this tab's frames started.
-			if (!this.#page.frames().some(frame => devtoolsFrameId(frame) === event.frameId)) return;
-			this.#pending.set(event.guid, { ...event, receivedBytes: 0 });
-		};
-		this.#progress ??= event => {
-			const pending = this.#pending.get(event.guid);
-			if (!pending) return;
-			pending.receivedBytes = event.receivedBytes;
-			if (event.state === "inProgress") return;
-			this.#pending.delete(event.guid);
-			// Settle downloads in the order they ended: finding a relay download's file takes a round trip, and a later
-			// cancellation must not take the waiter of a completion still being looked up.
-			this.#settling = this.#settling.then(async () => {
-				if (event.state === "canceled") {
-					this.#rejectNext(new ToolError(`Download canceled: ${pending.url}`));
-					return;
-				}
-				await this.#complete(pending, event.filePath).catch(error => {
-					this.#rejectNext(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`));
-				});
+	readonly #willBegin = (event: Omit<PendingDownload, "receivedBytes"> & { frameId: string }): void => {
+		// Every browser session hears every download in the browser; keep the ones this tab's frames started.
+		if (!this.#page.frames().some(frame => devtoolsFrameId(frame) === event.frameId)) return;
+		this.#pending.set(event.guid, { ...event, receivedBytes: 0 });
+	};
+
+	readonly #progress = (event: DownloadProgress): void => {
+		const pending = this.#pending.get(event.guid);
+		if (!pending) return;
+		pending.receivedBytes = event.receivedBytes;
+		if (event.state === "inProgress") return;
+		this.#pending.delete(event.guid);
+		// Settle downloads in the order they ended: finding a relay download's file takes a round trip, and a later
+		// cancellation must not take the waiter of a completion still being looked up.
+		this.#settling = this.#settling.then(async () => {
+			if (event.state === "canceled") {
+				this.#settle(new ToolError(`Download canceled: ${pending.url}`), false);
+				return;
+			}
+			await this.#complete(pending, event.filePath).catch(error => {
+				this.#settle(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`), false);
 			});
-		};
+		});
+	};
+
+	#subscribe(session: CDPSession, domain: DownloadDomain): void {
 		session.on(`${domain}.downloadWillBegin`, this.#willBegin);
 		session.on(`${domain}.downloadProgress`, this.#progress);
 	}
 
-	#unsubscribe(session: CDPSession, domain: "Browser" | "Page"): void {
-		if (this.#willBegin) session.off(`${domain}.downloadWillBegin`, this.#willBegin);
-		if (this.#progress) session.off(`${domain}.downloadProgress`, this.#progress);
+	#unsubscribe(session: CDPSession, domain: DownloadDomain): void {
+		session.off(`${domain}.downloadWillBegin`, this.#willBegin);
+		session.off(`${domain}.downloadProgress`, this.#progress);
 	}
 
 	/** Where Chrome saved a download its page reported, which the omp relay looks up in Chrome's download list. */
@@ -249,9 +244,7 @@ export class DownloadManager {
 			send(method: string, params: { guid: string }): Promise<unknown>;
 		};
 		const reply = await session.send("OMP.downloadPath", { guid });
-		if (reply && typeof reply === "object" && "filePath" in reply && typeof reply.filePath === "string") {
-			return reply.filePath;
-		}
+		if (isRecord(reply) && typeof reply.filePath === "string") return reply.filePath;
 		throw new Error("the browser did not say where it saved the file");
 	}
 
@@ -263,13 +256,13 @@ export class DownloadManager {
 				source = await this.#savedPath(pending.guid);
 			} catch (error) {
 				// A relay tab tracks downloads from the moment it opens, so this can fail before any wait: keep it for the next.
-				this.#settleFailure(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`));
+				this.#settle(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`));
 				return;
 			}
 		}
 		// Chromium saves on its own machine: a browser reached through an `app` CDP URL may run on another one.
 		if (!(await savedFileAppears(source))) {
-			this.#settleFailure(
+			this.#settle(
 				new ToolError(
 					`Download failed: ${pending.url}: the browser finished it, but no file is at ${source} on this machine`,
 				),
@@ -281,54 +274,29 @@ export class DownloadManager {
 		// Only the last segment of the suggested name is used; anything else, or a download that cannot be moved, is
 		// reported where Chromium saved it.
 		const movable =
-			this.#perTab &&
-			name !== "" &&
-			name !== "." &&
-			name !== ".." &&
-			(await canMoveDownload(source, pending.guid, target));
+			this.#perTab && !["", ".", ".."].includes(name) && (await canMoveDownload(source, pending.guid, target));
 		const downloadPath = movable
 			? await moveDownload(source, target).then(
 					() => target,
 					() => source,
 				)
 			: source;
-		const download: BrowserDownload = {
-			path: downloadPath,
-			suggestedFilename: pending.suggestedFilename,
-			url: pending.url,
-			bytes: pending.receivedBytes,
-		};
+		const { suggestedFilename, url, receivedBytes: bytes } = pending;
+		const download: BrowserDownload = { path: downloadPath, suggestedFilename, url, bytes };
 		this.#completed.push(download);
+		this.#settle(download);
+	}
+
+	/** Hand `result` to the next wait; with none waiting, keep it for the next one unless `keep` is off. */
+	#settle(result: BrowserDownload | ToolError, keep = true): void {
 		const waiter = this.#waiters.shift();
 		if (!waiter) {
-			this.#unclaimed.push(download);
+			if (keep) this.#unclaimed.push(result);
 			return;
 		}
-		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-		waiter.resolve({ ...download });
-	}
-
-	/** Fail the next wait with `failure`, or keep it for the next wait when none is waiting yet. */
-	#settleFailure(failure: ToolError): void {
-		const waiter = this.#waiters.shift();
-		if (!waiter) {
-			this.#unclaimed.push(failure);
-			return;
-		}
-		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-		waiter.reject(failure);
-	}
-
-	#rejectNext(error: ToolError): void {
-		const waiter = this.#waiters.shift();
-		if (!waiter) return;
-		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-		waiter.reject(error);
-	}
-
-	#removeWaiter(waiter: DownloadWaiter): void {
-		const index = this.#waiters.indexOf(waiter);
-		if (index >= 0) this.#waiters.splice(index, 1);
+		waiter.release();
+		if (result instanceof ToolError) waiter.reject(result);
+		else waiter.resolve({ ...result });
 	}
 }
 

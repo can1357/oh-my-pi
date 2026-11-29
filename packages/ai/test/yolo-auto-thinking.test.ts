@@ -4,13 +4,14 @@ import { buildModel } from "../../catalog/src/build";
 import { Effort } from "../../catalog/src/effort";
 import { seedModels } from "../../catalog/src/compat/providers";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { userMessage } from "./helpers/uai7";
 
 const seed = seedModels("yolo-auto").find(entry => entry.id === "qwen3.8-27b");
 if (!seed) throw new Error("Yolo-Auto qwen3.8-27b seed missing");
 const model = buildModel(seed) as Model<"openai-completions">;
 
 const context: Context = {
-	messages: [{ role: "user", content: "hello", timestamp: 0 }],
+	messages: [userMessage("hello")],
 };
 
 function captureRequest(): { bodies: Record<string, unknown>[]; fetch: FetchImpl } {

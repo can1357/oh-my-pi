@@ -1,19 +1,12 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
+import { seededAuthStore } from "./helpers/uai1";
 
-/**
- * A session that is already running must see credentials another process
- * committed. `omp auth` in a second terminal writes to the shared SQLite store;
- * without a reload the running session ranks a stale in-memory pool for its
- * whole lifetime, so rotation reports "no usable sibling" while a freshly added
- * account sits unblocked in the database and the turn degrades to the fallback
- * chain instead of switching accounts.
- */
 function oauthRow(id: number): StoredAuthCredential {
 	const credential: AuthCredential = {
 		type: "oauth",
@@ -36,33 +29,14 @@ interface ExternalStore {
 }
 
 function makeExternallyMutableStore(rows: StoredAuthCredential[]): ExternalStore {
-	const cache = new Map<string, { value: string; expiresAtSec: number }>();
 	const blocks = new Map<string, number>();
 	let externalCommitPending = false;
-	const store: AuthCredentialStore = {
-		close() {},
-		listAuthCredentials: provider => rows.filter(row => provider === undefined || row.provider === provider),
-		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches: () => false,
-		replaceAuthCredentials: async () => rows,
-		upsertAuthCredential: async () => rows,
-		async deleteAuthCredentials() {},
+	const store = seededAuthStore(rows, {
 		getCredentialBlock: (credentialId: number, _providerKey: string, blockScope: string) =>
 			blocks.get(`${credentialId}:${blockScope}`),
 		upsertCredentialBlock: block => {
 			blocks.set(`${block.credentialId}:${block.blockScope}`, block.blockedUntilMs);
 		},
-		getCache(key) {
-			const entry = cache.get(key);
-			return entry && entry.expiresAtSec * 1000 > Date.now() ? entry.value : null;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
 		// Mirrors SqliteAuthCredentialStore: true exactly once per external commit.
 		pollExternalChanges: () => {
 			if (!externalCommitPending) return false;
@@ -70,7 +44,7 @@ function makeExternallyMutableStore(rows: StoredAuthCredential[]): ExternalStore
 			return true;
 		},
 		acknowledgeLocalChanges() {},
-	};
+	});
 	return {
 		store,
 		blocks,
@@ -93,137 +67,70 @@ describe("credential pool visibility across processes", () => {
 		storages.length = 0;
 	});
 
+	const provider = "anthropic";
+	const session = "session-1";
+	const error = Object.assign(new Error("429 usage limit reached"), { status: 429 });
+
+	async function setup(ids: number[] = [], options: ConstructorParameters<typeof AuthStorage>[1] = {}) {
+		const db = makeExternallyMutableStore(ids.map(oauthRow));
+		const list = spyOn(db.store, "listAuthCredentials");
+		const storage = new AuthStorage(db.store, { configValueResolver: async value => value, ...options });
+		storages.push(storage);
+		await storage.credentials.reload();
+		return {
+			...db,
+			storage,
+			list,
+			key: () => storage.keys.get(provider, session),
+			rotate: () => storage.limits.rotate(provider, session, { error }),
+		};
+	}
+
 	it("rotates onto an account another process added mid-session", async () => {
-		const rows = [oauthRow(1)];
-		const { store, commitExternally } = makeExternallyMutableStore(rows);
-		const storage = new AuthStorage(store, { configValueResolver: async value => value });
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		// Rotation attributes the failure to the session's pinned credential, so
-		// establish the pin the way a real turn does.
-		expect(await storage.keys.get("anthropic", "session-1")).toBe("access-1");
-
-		const usageLimitError = Object.assign(new Error("429 usage limit reached"), { status: 429 });
-
-		// Sole account is spent: nothing to rotate onto.
-		expect((await storage.limits.rotate("anthropic", "session-1", { error: usageLimitError })).switched).toBe(false);
-
+		const { key, rotate, commitExternally } = await setup([1]);
+		expect(await key()).toBe("access-1"); // Pin the failing session to account 1.
+		expect((await rotate()).switched).toBe(false);
 		commitExternally(oauthRow(2));
-
-		// The new account is usable, so the same session must switch to it rather
-		// than report the provider exhausted.
-		expect((await storage.limits.rotate("anthropic", "session-1", { error: usageLimitError })).switched).toBe(true);
-		expect(await storage.keys.get("anthropic", "session-1")).toBe("access-2");
+		expect((await rotate()).switched).toBe(true);
+		expect(await key()).toBe("access-2");
 	});
 
-	it("selects an account another process added, with no rotation in between", async () => {
-		const rows: StoredAuthCredential[] = [];
-		const { store, commitExternally } = makeExternallyMutableStore(rows);
-		const storage = new AuthStorage(store, { configValueResolver: async value => value });
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		// A session that started before any account existed.
-		expect(await storage.oauth.access("anthropic", "session-1")).toBeUndefined();
-
+	it.each<[string, (storage: AuthStorage) => Promise<string | undefined>]>([
+		["key selection", storage => storage.keys.get(provider, session)],
+		["non-refreshing discovery", async storage => storage.keys.peek(provider)],
+		["OAuth access", async storage => (await storage.oauth.access(provider, session))?.accessToken],
+	])("sees an externally added account through %s", async (_name, get) => {
+		const { storage, commitExternally } = await setup();
+		expect(await get(storage)).toBeUndefined();
 		commitExternally(oauthRow(1));
-
-		// Selection alone must see the new row: no usage-limit error, no rotation.
-		expect(await storage.keys.get("anthropic", "session-1")).toBe("access-1");
-	});
-
-	it("makes an externally added account visible to non-refreshing discovery", async () => {
-		const rows: StoredAuthCredential[] = [];
-		const { store, commitExternally } = makeExternallyMutableStore(rows);
-		const storage = new AuthStorage(store, { configValueResolver: async value => value });
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		commitExternally(oauthRow(1));
-
-		expect(await storage.keys.peek("anthropic")).toBe("access-1");
-	});
-
-	it("resolves OAuth access for an account another process added", async () => {
-		const rows: StoredAuthCredential[] = [];
-		const { store, commitExternally } = makeExternallyMutableStore(rows);
-		const storage = new AuthStorage(store, { configValueResolver: async value => value });
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		// `withOAuthAccess` consumers start here rather than at `getApiKey`.
-		expect(await storage.oauth.access("anthropic", "session-1")).toBeUndefined();
-
-		commitExternally(oauthRow(1));
-
-		const resolved = await storage.oauth.access("anthropic", "session-1");
-		expect(resolved?.accessToken).toBe("access-1");
+		expect(await get(storage)).toBe("access-1");
 	});
 
 	it("does not reload when no other process committed", async () => {
-		const rows = [oauthRow(1), oauthRow(2)];
-		const { store } = makeExternallyMutableStore(rows);
-		let listCalls = 0;
-		const listAuthCredentials = store.listAuthCredentials;
-		store.listAuthCredentials = provider => {
-			listCalls += 1;
-			return listAuthCredentials(provider);
-		};
-		const storage = new AuthStorage(store, { configValueResolver: async value => value });
-		storages.push(storage);
-		await storage.credentials.reload();
-		const afterInitialLoad = listCalls;
-
-		const usageLimitError = Object.assign(new Error("429 usage limit reached"), { status: 429 });
-		await storage.limits.rotate("anthropic", "session-1", { error: usageLimitError });
-
-		// An unchanged store is a `PRAGMA data_version` read, never a re-list.
-		expect(listCalls).toBe(afterInitialLoad);
+		const { list, rotate } = await setup([1, 2]);
+		const afterInitialLoad = list.mock.calls.length;
+		await rotate();
+		// An unchanged store only reads PRAGMA data_version; it does not re-list.
+		expect(list).toHaveBeenCalledTimes(afterInitialLoad);
 	});
 
 	it("does not blame a sibling when another process deletes the pinned account", async () => {
-		const rows = [oauthRow(1), oauthRow(2)];
-		const { store, removeExternally, blocks } = makeExternallyMutableStore(rows);
-		const storage = new AuthStorage(store, { configValueResolver: async value => value });
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		// Pin the session to the first row, the way a real turn does.
-		expect(await storage.keys.get("anthropic", "session-1")).toBe("access-1");
-
-		// The pool is an index-ordered snapshot, so deleting the pinned row moves
-		// the sibling into its slot.
+		const { key, rotate, removeExternally, blocks } = await setup([1, 2]);
+		expect(await key()).toBe("access-1");
 		removeExternally(1);
-
-		const usageLimitError = Object.assign(new Error("429 usage limit reached"), { status: 429 });
-		const switched = await storage.limits.rotate("anthropic", "session-1", { error: usageLimitError });
-
-		// The failure belongs to an account that is gone; the sibling that took
-		// index 0 must not be blocked for it.
-		expect(switched.switched).toBe(false);
+		expect((await rotate()).switched).toBe(false);
 		expect([...blocks.keys()].filter(key => key.startsWith("2:"))).toEqual([]);
 	});
 
 	it("keeps a block on its own account after another process removes an earlier row", async () => {
-		const rows = [oauthRow(1), oauthRow(2), oauthRow(3)];
-		const { store, removeExternally } = makeExternallyMutableStore(rows);
-		const storage = new AuthStorage(store, {
-			configValueResolver: async value => value,
+		const { storage, removeExternally } = await setup([1, 2, 3], {
 			usageProviderResolver: () => undefined,
 			rankingStrategyResolver: () => undefined,
 		});
-		storages.push(storage);
-		await storage.credentials.reload();
-
 		const limited = { retryAfterMs: 60 * 60_000, credentialId: 2 };
-		expect((await storage.limits.markReached("anthropic", undefined, limited)).switched).toBe(true);
-
-		// Removing row 1 shifts rows 2 and 3 down one slot in the snapshot.
-		removeExternally(1);
-
-		// Row 3 was never limited: row 2's block must not follow its old slot onto it.
-		expect((await storage.limits.markReached("anthropic", undefined, limited)).switched).toBe(true);
-		expect(await storage.keys.get("anthropic")).toBe("access-3");
+		expect((await storage.limits.markReached(provider, undefined, limited)).switched).toBe(true);
+		removeExternally(1); // The pool shifts, but account 2's block must not shift to account 3.
+		expect((await storage.limits.markReached(provider, undefined, limited)).switched).toBe(true);
+		expect(await storage.keys.get(provider)).toBe("access-3");
 	});
 });

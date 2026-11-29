@@ -1,9 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Turns of a transcript selector (`/rewind`, `/copy`) drawn by the
- * transcript's own blocks: a prompt's bubble, a reply then a card per tool
- * call with its result (consecutive reads as one read group). The terminal
- * looks paint these nodes; they never join the screen's native tree.
+ * Turns of a transcript selector (`/rewind`, `/copy`) drawn by the transcript's own blocks (prompt bubble, reply,
+ * tool cards, read groups); only the terminal looks paint them, never the screen's native tree.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
@@ -44,18 +42,16 @@ function TurnBlocks(props: {
 	}
 	if (message?.role !== "assistant") return null;
 	const expanded = untrack(props.expanded);
-	const resultOf = (id: string) =>
-		results.find(
-			(entry): entry is Extract<AgentMessage, { role: "toolResult" }> =>
-				entry.role === "toolResult" && entry.toolCallId === id,
-		);
 	const blocks: JSXNode[] = [
 		<AssistantMessageBlock model={{ message, finalized: true, expandThinking: props.expanded }} />,
 	];
 	let reads: ReadGroup | undefined;
 	for (const part of message.content) {
 		if (part.type !== "toolCall") continue;
-		const result = resultOf(part.id);
+		const result = results.find(
+			(entry): entry is Extract<AgentMessage, { role: "toolResult" }> =>
+				entry.role === "toolResult" && entry.toolCallId === part.id,
+		);
 		if (part.name === "read" && readArgsCollapseIntoGroup(part.arguments)) {
 			if (!reads) {
 				const group = new ReadGroup();
@@ -84,11 +80,7 @@ function TurnBlocks(props: {
 	return blocks;
 }
 
-/**
- * The nodes a selector's look draws (turns, block previews), built on first
- * draw and owned by the screen that created this (not by the draw that
- * needed them); ^O expands every turn.
- */
+/** The nodes a selector's look draws, built on first draw and owned by the creating screen; ^O expands every turn. */
 export class TurnViews {
 	readonly #owner: Owner | null = getOwner();
 	readonly #views = new Map<string, Accessor<readonly UiNode[]>>();

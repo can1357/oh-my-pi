@@ -3,6 +3,7 @@ import { stream } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, OptionsForApi } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
+import { userMessage } from "./helpers/uai7";
 
 // Resolve OAuth tokens at module level (async, runs before tests)
 const oauthTokens = await Promise.all([
@@ -14,13 +15,7 @@ const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = oauthTokens;
 
 async function testTokensOnAbort<TApi extends Api>(llm: Model<TApi>, options: OptionsForApi<TApi> = {}) {
 	const context: Context = {
-		messages: [
-			{
-				role: "user",
-				content: "Write a long poem with 20 stanzas about the beauty of nature.",
-				timestamp: Date.now(),
-			},
-		],
+		messages: [userMessage("Write a long poem with 20 stanzas about the beauty of nature.", Date.now())],
 	};
 
 	const controller = new AbortController();
@@ -61,157 +56,29 @@ async function testTokensOnAbort<TApi extends Api>(llm: Model<TApi>, options: Op
 }
 
 describe("Token Statistics on Abort", () => {
-	describe.skipIf(!e2eApiKey("GEMINI_API_KEY"))("Google Provider", () => {
-		const llm = getBundledModel("google", "gemini-2.5-flash");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm, { thinking: { enabled: true } });
+	const cases = [
+		["google", "gemini-2.5-flash", e2eApiKey("GEMINI_API_KEY"), { thinking: { enabled: true } }],
+		["openai", "gpt-4o-mini", e2eApiKey("OPENAI_API_KEY"), {}, "openai-completions"],
+		["openai", "gpt-5-mini", e2eApiKey("OPENAI_API_KEY")],
+		["anthropic", "claude-haiku-4-5-20251001", e2eApiKey("ANTHROPIC_API_KEY")],
+		["xai", "grok-3-fast", e2eApiKey("XAI_API_KEY")],
+		["groq", "openai/gpt-oss-20b", e2eApiKey("GROQ_API_KEY")],
+		["cerebras", "gpt-oss-120b", e2eApiKey("CEREBRAS_API_KEY")],
+		["zai", "glm-4.5-flash", e2eApiKey("ZAI_API_KEY")],
+		["mistral", "devstral-medium-latest", e2eApiKey("MISTRAL_API_KEY")],
+		["anthropic", "claude-haiku-4-5-20251001", anthropicOAuthToken, { apiKey: anthropicOAuthToken }],
+		["github-copilot", "gpt-4o", githubCopilotToken, { apiKey: githubCopilotToken }],
+		["github-copilot", "claude-sonnet-4", githubCopilotToken, { apiKey: githubCopilotToken }],
+		["openai-codex", "gpt-5.2-codex", openaiCodexToken, { apiKey: openaiCodexToken }],
+	] as const;
+	for (const [provider, id, available, options, api] of cases) {
+		it.skipIf(!available)(
+			`${provider}/${id}${options && "apiKey" in options ? " (OAuth)" : ""} reports abort usage`,
+			() => {
+				const model = getBundledModel(provider, id);
+				return testTokensOnAbort(api ? { ...model, api } : model, options);
 			},
-			{ retry: 3, timeout: 30000 },
+			{ retry: 3, timeout: 30_000 },
 		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Completions Provider", () => {
-		const llm: Model<"openai-completions"> = {
-			...(getBundledModel("openai", "gpt-4o-mini") as Model<"openai-completions">)!,
-			api: "openai-completions",
-		};
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Responses Provider", () => {
-		const llm = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Anthropic Provider", () => {
-		const llm = getBundledModel("anthropic", "claude-haiku-4-5-20251001");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("XAI_API_KEY"))("xAI Provider", () => {
-		const llm = getBundledModel("xai", "grok-3-fast");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("GROQ_API_KEY"))("Groq Provider", () => {
-		const llm = getBundledModel("groq", "openai/gpt-oss-20b");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("CEREBRAS_API_KEY"))("Cerebras Provider", () => {
-		const llm = getBundledModel("cerebras", "gpt-oss-120b");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("ZAI_API_KEY"))("zAI Provider", () => {
-		const llm = getBundledModel("zai", "glm-4.5-flash");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider", () => {
-		const llm = getBundledModel("mistral", "devstral-medium-latest");
-
-		it(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Anthropic OAuth Provider", () => {
-		const llm = getBundledModel("anthropic", "claude-haiku-4-5-20251001");
-
-		it.skipIf(!anthropicOAuthToken)(
-			"should include token stats when aborted mid-stream",
-			async () => {
-				await testTokensOnAbort(llm, { apiKey: anthropicOAuthToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("GitHub Copilot Provider", () => {
-		it.skipIf(!githubCopilotToken)(
-			"gpt-4o - should include token stats when aborted mid-stream",
-			async () => {
-				const llm = getBundledModel("github-copilot", "gpt-4o");
-				await testTokensOnAbort(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!githubCopilotToken)(
-			"claude-sonnet-4 - should include token stats when aborted mid-stream",
-			async () => {
-				const llm = getBundledModel("github-copilot", "claude-sonnet-4");
-				await testTokensOnAbort(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("OpenAI Codex Provider", () => {
-		it.skipIf(!openaiCodexToken)(
-			"gpt-5.2-codex - should include token stats when aborted mid-stream",
-			async () => {
-				const llm = getBundledModel("openai-codex", "gpt-5.2-codex");
-				await testTokensOnAbort(llm, { apiKey: openaiCodexToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
+	}
 });

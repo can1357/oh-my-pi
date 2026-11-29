@@ -1,10 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import {
-	type BlockState,
-	handleServerMessage,
-	processInteractionUpdate,
-	type ToolCallState,
-} from "@oh-my-pi/pi-ai/providers/cursor";
+import { handleServerMessage, processInteractionUpdate, type ToolCallState } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { InteractionQuery, InteractionResponse } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
@@ -17,56 +12,7 @@ import {
 	WebFetchRequestQuerySchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
-
-function cursorAssistantMessage(): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "cursor-agent",
-		provider: "cursor",
-		model: "cursor-grok-4.6-xhigh-fast",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
-
-function newBlockState(): BlockState {
-	let textBlock: BlockState["currentTextBlock"] = null;
-	let thinkingBlock: BlockState["currentThinkingBlock"] = null;
-	let toolCall: ToolCallState | null = null;
-	return {
-		get currentTextBlock() {
-			return textBlock;
-		},
-		get currentThinkingBlock() {
-			return thinkingBlock;
-		},
-		get currentToolCall() {
-			return toolCall;
-		},
-		openToolCalls: new Map(),
-		resolvedMcpToolCallIds: new Set(),
-		firstTokenTime: undefined,
-		setTextBlock: b => {
-			textBlock = b;
-		},
-		setThinkingBlock: b => {
-			thinkingBlock = b;
-		},
-		setToolCall: t => {
-			toolCall = t;
-		},
-		setFirstTokenTime: () => {},
-	};
-}
+import { cursorAssistant, cursorBlockState } from "./helpers/tai9";
 
 function decodeClientFrame(frame: Buffer): AgentClientMessage {
 	const length = frame.readUInt32BE(1);
@@ -98,9 +44,9 @@ async function dispatchQuery(query: InteractionQuery): Promise<AgentClientMessag
 				value: query,
 			},
 		}),
-		cursorAssistantMessage(),
+		cursorAssistant(),
 		new AssistantMessageEventStream(),
-		newBlockState(),
+		cursorBlockState(),
 		new Map(),
 		h2Request,
 		undefined,
@@ -114,23 +60,19 @@ async function dispatchQuery(query: InteractionQuery): Promise<AgentClientMessag
 
 describe("Cursor interaction queries", () => {
 	it("approves hosted WebFetch permission queries", async () => {
-		const response = expectInteractionResponse(
-			await dispatchQuery(
-				create(InteractionQuerySchema, {
-					id: 18,
-					query: {
-						case: "webFetchRequestQuery",
-						value: create(WebFetchRequestQuerySchema, {
-							args: create(FetchArgsSchema, { url: "https://example.com", toolCallId: "fetch-2" }),
-						}),
-					},
+		const query = create(InteractionQuerySchema, {
+			id: 18,
+			query: {
+				case: "webFetchRequestQuery",
+				value: create(WebFetchRequestQuerySchema, {
+					args: create(FetchArgsSchema, { url: "https://example.com", toolCallId: "fetch-2" }),
 				}),
-			),
-		);
-		expect(response.id).toBe(18);
-		expect(response.result.case).toBe("webFetchRequestResponse");
-		if (response.result.case !== "webFetchRequestResponse") return;
-		expect(response.result.value.result.case).toBe("approved");
+			},
+		});
+		expect(expectInteractionResponse(await dispatchQuery(query))).toMatchObject({
+			id: 18,
+			result: { case: "webFetchRequestResponse", value: { result: { case: "approved" } } },
+		});
 	});
 
 	it("approves an unknown permission-shaped query variant with a decodable frame", async () => {
@@ -155,12 +97,12 @@ describe("Cursor interaction queries", () => {
 
 describe("Cursor hosted fetch tool calls", () => {
 	function startToolCall(toolCall: object): AssistantMessage {
-		const output = cursorAssistantMessage();
+		const output = cursorAssistant();
 		processInteractionUpdate(
 			{ message: { case: "toolCallStarted", value: { callId: "envelope-fetch", toolCall } } } as never,
 			output,
 			new AssistantMessageEventStream(),
-			newBlockState(),
+			cursorBlockState(),
 			{ sawTokenDelta: false },
 		);
 		return output;

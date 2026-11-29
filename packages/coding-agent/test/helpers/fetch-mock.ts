@@ -1,6 +1,6 @@
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 
-type FetchHandler = (input: string | URL | Request, init?: RequestInit) => Response | Promise<Response>;
+export type FetchHandler = (input: string | URL | Request, init?: RequestInit) => Response | Promise<Response>;
 
 /** Wrap a fetch handler as a {@link FetchImpl}, normalizing sync `Response` returns. */
 export function mockFetch(fn: FetchHandler): FetchImpl {
