@@ -1,9 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Move the session to another directory: a path field with directory
- * suggestions under it. Typing filters them, ↑/↓ choose, Tab accepts the
- * highlighted suggestion into the field, Enter confirms the highlighted
- * suggestion (the typed path when none match), ctrl+g cancels.
+ * Move the session to another directory: a path field over filtered directory suggestions. ↑/↓ choose, Tab
+ * accepts the highlighted one into the field, Enter confirms it (the typed path when none match), ctrl+g cancels.
  */
 import { type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type {
@@ -11,14 +9,13 @@ import type {
 	MoveDirectorySource,
 	MoveOverlayResult,
 } from "../../../modes/view-model/overlays/move-overlay";
-import { ActionButton, applyEdit } from "./common";
+import { ActionButton, applyEdit, type LineValue } from "./common";
 import { editLine } from "../settings/line-edit";
 import "../../styles/panels/move-overlay";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 
-/** Suggestions listed at most. */
 const MAX_RESULTS = 8;
 
 export interface MoveOverlayProps {
@@ -29,23 +26,27 @@ export interface MoveOverlayProps {
 }
 
 export function MoveOverlay(props: MoveOverlayProps): JSXNode {
-	const text = signal("");
-	const cursor = signal(0);
+	const line = signal<LineValue>({ text: "", cursor: 0 });
 	const search = (query: string): MoveDirectoryEntry[] => props.source.search(query, props.cwd, MAX_RESULTS);
 	const results = signal<readonly MoveDirectoryEntry[]>(search(""));
 	const selected = signal<string | null>(untrack(results)[0]?.value ?? null);
 	const setText = (value: string, at: number) => {
-		text.set(value);
-		cursor.set(at);
+		line.set({ text: value, cursor: at });
 		const found = search(value);
 		results.set(found);
 		selected.set(found[0]?.value ?? null);
 	};
+	/** Apply an edited line: a text change re-searches, a cursor move only moves. */
+	const edit = (next: LineValue | undefined): boolean => {
+		if (!next) return false;
+		if (next.text !== untrack(line).text) setText(next.text, next.cursor);
+		else line.set(next);
+		return true;
+	};
 	const move = (delta: number) => {
 		const list = untrack(results);
 		const at = list.findIndex(entry => entry.value === untrack(selected));
-		if (list.length === 0 || at < 0) return;
-		selected.set(list[Math.max(0, Math.min(list.length - 1, at + delta))]!.value);
+		if (at >= 0) selected.set(list[Math.max(0, Math.min(list.length - 1, at + delta))]!.value);
 	};
 	const selectResult = (value: string): boolean => {
 		if (!untrack(results).some(entry => entry.value === value)) return false;
@@ -57,10 +58,10 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 		if (value !== null) setText(value, value.length);
 	};
 	const confirm = () => {
-		const typed = untrack(text).trim();
-		const directory = untrack(selected) ?? typed;
+		const directory = untrack(selected) ?? untrack(line).text.trim();
 		props.onDone(directory ? { directory } : undefined);
 	};
+	const keys: Record<string, () => void> = { up: () => move(-1), down: () => move(1), tab: accept, enter: confirm };
 	return (
 		<card
 			role="omp.dialog.move"
@@ -70,29 +71,15 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 					props.onDone(undefined);
 					return true;
 				}
-				switch (selectKeyId(key)) {
-					case "up":
-						move(-1);
-						return true;
-					case "down":
-						move(1);
-						return true;
-					case "tab":
-						accept();
-						return true;
-					case "enter":
-						confirm();
-						return true;
+				const run = keys[selectKeyId(key)];
+				if (run) {
+					run();
+					return true;
 				}
-				const next = editLine({ text: untrack(text), cursor: untrack(cursor) }, key);
-				if (!next) return false;
-				if (next.text !== untrack(text)) setText(next.text, next.cursor);
-				else cursor.set(next.cursor);
-				return true;
+				return edit(editLine(untrack(line), key));
 			}}
 			onPaste={paste => {
-				const value = untrack(text);
-				const at = untrack(cursor);
+				const { text: value, cursor: at } = untrack(line);
 				const clean = paste.text.replace(/[\r\n]+/g, "");
 				setText(`${value.slice(0, at)}${clean}${value.slice(at)}`, at + clean.length);
 				return true;
@@ -107,13 +94,10 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 				<input
 					prompt="Path: "
 					sendable={false}
-					text={text}
-					cursor={cursor}
-					onEdit={edit => {
-						const next = applyEdit({ text: untrack(text), cursor: untrack(cursor) }, edit);
-						if (!next) return;
-						if (next.text !== untrack(text)) setText(next.text, next.cursor);
-						else cursor.set(next.cursor);
+					text={() => line().text}
+					cursor={() => line().cursor}
+					onEdit={change => {
+						edit(applyEdit(untrack(line), change));
 					}}
 				/>
 				<text hidden text="" />
@@ -125,7 +109,7 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 				onActivate={item => {
 					if (selectResult(item)) confirm();
 				}}
-				empty={() => (text() === "" ? undefined : [{ s: "dim", t: "No matching directories" }])}
+				empty={() => (line().text === "" ? undefined : [{ s: "dim", t: "No matching directories" }])}
 			>
 				{() =>
 					results().map(entry => (
