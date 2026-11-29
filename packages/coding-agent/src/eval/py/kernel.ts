@@ -9,7 +9,7 @@
  * timeout.
  */
 import * as path from "node:path";
-import { $env, $flag, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
 import {
@@ -177,7 +177,10 @@ async function probePythonKernelAvailability(
 				label: runtime.pythonPath,
 				describeExit: describePythonProbeExit,
 			})),
-			{ cwd, signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
+			// A removed session cwd makes posix_spawn fail with ENOENT; spawn from a
+			// directory that still exists. runner.py keeps it when the per-request
+			// chdir into the session cwd fails.
+			{ cwd: getSafeProjectCwd(cwd), signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
 		);
 		if (result.ok) {
 			const runtime = runtimes[result.index];
@@ -424,7 +427,8 @@ export class PythonKernel extends BaseKernel {
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
 
 		const proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-			cwd: options.cwd,
+			// See probePythonKernelAvailability: survive a removed session cwd.
+			cwd: getSafeProjectCwd(options.cwd),
 			detached: shouldDetachKernel(process.platform),
 			env: spawnEnv,
 			stdin: "pipe",
@@ -468,7 +472,6 @@ function buildInitScript(cwd: string, env?: Record<string, string | undefined>):
 	return [
 		"import os, sys",
 		`__omp_cwd = ${JSON.stringify(cwd)}`,
-		"os.chdir(__omp_cwd)",
 		`__omp_env = ${JSON.stringify(envPayload)}`,
 		"for __omp_key, __omp_val in __omp_env.items():\n    os.environ[__omp_key] = __omp_val",
 		"if __omp_cwd not in sys.path:\n    sys.path.insert(0, __omp_cwd)",
