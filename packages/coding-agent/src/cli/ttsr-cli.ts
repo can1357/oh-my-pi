@@ -164,6 +164,16 @@ interface ScanFileCandidate {
 	size?: number;
 }
 
+/** Reports a fatal `omp ttsr` error (a JSON `error` record or yellow stderr text) and exits 1. */
+function exitWithTtsrError(message: string, json: boolean): never {
+	if (json) {
+		process.stdout.write(`${JSON.stringify({ error: message })}\n`);
+	} else {
+		process.stderr.write(`${chalk.yellow(message)}\n`);
+	}
+	process.exit(1);
+}
+
 async function readSnippet(opts: { snippet?: string; file?: string }): Promise<string> {
 	if (opts.file) {
 		if (opts.file === STDIN_MARKER) {
@@ -398,12 +408,7 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
 		: { ok: true as const, ...(await loadProjectTtsrRules(cwd, agent)) };
 
 	if (!loaded.ok) {
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: loaded.unavailableMsg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(loaded.unavailableMsg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(loaded.unavailableMsg, json);
 	}
 
 	const { rules, manager } = loaded;
@@ -412,12 +417,7 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no TTSR entry."
 			: `No TTSR rules registered for this project as agent "${agent}". Rules scoped to other agents via \`agents\` are excluded — run \`omp ttsr list\` to see every rule, or pass --agent <name>.`;
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const { triggered, notTriggered } = await evaluate(manager, rules, snippet, context);
@@ -810,12 +810,7 @@ async function runScan(args: TtsrScanArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no TTSR entry."
 			: "No TTSR rules registered for this project.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const scanRulePlans = compileScanRulePlans(rules).filter(
@@ -825,12 +820,7 @@ async function runScan(args: TtsrScanArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no usable TTSR condition."
 			: "No usable TTSR rules registered for this project.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const gitignore = args.gitignore ?? true;
