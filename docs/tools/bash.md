@@ -159,9 +159,9 @@ bash:
 
 Use this setting for safety and user control. It remains useful for commands with no appropriate replacement tool, such as destructive removal, network access, deployment scripts, or project-specific scripts.
 
-### `bashInterceptor.patterns`: dedicated-tool routing
+### `bashInterceptor.patterns`: dedicated-tool routing and custom policy hints
 
-`bashInterceptor` is an opt-in routing layer (`bashInterceptor.enabled` defaults to `false`). It is for commands that are technically valid Bash but are better expressed through an available dedicated tool. Each pattern is a regular expression and includes the name of that replacement tool and the explanation shown to the model.
+`bashInterceptor` is an opt-in routing and hint layer (`bashInterceptor.enabled` defaults to `false`). Each pattern is a regular expression with a model-facing `message` and an optional replacement `tool`:
 
 ```yaml
 bashInterceptor:
@@ -173,9 +173,11 @@ bashInterceptor:
     - pattern: '^\s*(grep|rg)\s+'
       tool: grep
       message: "Use the grep tool instead; it respects .gitignore and returns structured results."
+    - pattern: '^\s*sleep\s+[1-9]\d+\b'
+      message: "Do not poll with sleep; use wait or an event listener instead."
 ```
 
-An interceptor rule only applies when its `tool` is available in the current session. If `read` is disabled, a `cat` rule targeting `read` does not block the Bash call. This makes the interceptor a best-effort capability preference rather than an execution-security boundary.
+When `tool` is specified, the rule only applies when that tool is available in the current session (and downstream piped stages are exempted because dedicated tools cannot replace piped stdin). When `tool` is omitted or empty, the rule applies unconditionally across flat shell segments — including piped stages and shell segments following a mounted tool command — while pure mounted tool-command invocations remain exempt. Unlike `bash.patterns`, `bashInterceptor` is a best-effort behavioral hint layer rather than an approval policy or containment boundary.
 
 The built-in default rules route common operations such as `cat` to `read`, `rg` to `grep`, in-place `sed` to `edit`, shell redirection to `write`, and unmanaged services/watchers to named `bash` service mode. See `DEFAULT_BASH_INTERCEPTOR_RULES` in `packages/coding-agent/src/exec/settings.ts` for the complete list. Project and `--config` overlay `bashInterceptor.patterns` entries are prepended ahead of the global list (or `DEFAULT_BASH_INTERCEPTOR_RULES` when the global config leaves `bashInterceptor.patterns` unset). A global list of only path-scoped entries keeps the built-in rules after its own, so prepending onto it keeps them too.
 

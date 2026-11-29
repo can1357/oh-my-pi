@@ -4,6 +4,7 @@
 
 ### Added
 
+- `bashInterceptor.patterns` rules may now omit `tool` (or leave it empty) to define unconditional shell policy hints (such as blocking `sleep` polling loops), checked across flat shell segments including piped stages and non-tool remainders after mounted tool commands ([#20949](https://github.com/can1357/oh-my-pi/pull/20949) by [@jerryfane](https://github.com/jerryfane))
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
 
 ### Fixed

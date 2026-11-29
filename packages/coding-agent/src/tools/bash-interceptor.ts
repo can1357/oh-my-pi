@@ -27,15 +27,31 @@ export interface InterceptionResult {
 	suggestedTool?: string;
 }
 
+interface CompiledRule {
+	rule: BashInterceptorRule;
+	regex: RegExp;
+	requiredTool: string;
+}
+
 /**
- * Compile bash interceptor rules into regexes, skipping invalid patterns.
+ * Compile bash interceptor rules into regexes, skipping invalid or malformed entries.
  */
-function compileRules(rules: BashInterceptorRule[]): Array<{ rule: BashInterceptorRule; regex: RegExp }> {
-	const compiled: Array<{ rule: BashInterceptorRule; regex: RegExp }> = [];
+function compileRules(rules: BashInterceptorRule[]): CompiledRule[] {
+	const compiled: CompiledRule[] = [];
 	for (const rule of rules) {
+		if (!rule || typeof rule.pattern !== "string" || typeof rule.message !== "string") {
+			continue;
+		}
+		if (rule.flags !== undefined && typeof rule.flags !== "string") {
+			continue;
+		}
+		if (rule.tool !== undefined && typeof rule.tool !== "string") {
+			continue;
+		}
 		const flags = rule.flags ?? "";
+		const requiredTool = rule.tool ? rule.tool.trim() : "";
 		try {
-			compiled.push({ rule, regex: new RegExp(rule.pattern, flags) });
+			compiled.push({ rule, regex: new RegExp(rule.pattern, flags), requiredTool });
 		} catch {
 			// Skip invalid regex patterns
 		}
@@ -43,18 +59,57 @@ function compileRules(rules: BashInterceptorRule[]): Array<{ rule: BashIntercept
 	return compiled;
 }
 
-function interceptionCandidates(command: string): string[] {
-	const candidates = [command.trim()];
-	for (const segment of extractFlatShellCommandSegments(command)) {
-		// A segment that consumes the previous stage's stdout via `|` reads piped
-		// stdin, which no path-based dedicated tool (read/grep/glob) — nor any
-		// other dedicated tool — can replace, so it is not an interception
-		// candidate. Standalone and first-stage commands still match.
-		if (segment.pipedStdin) continue;
+/** Whether the normalized command head (after any leading env assignments) is a mounted session tool command. */
+function isMountedToolCommand(command: string, names: ReadonlySet<string>): boolean {
+	const normalized = withoutLeadingEnvironmentAssignments(command) ?? command;
+	const first = tokenizeShellSegments(normalized)[0]?.[0];
+	return first !== undefined && names.has(first);
+}
+
+function interceptionCandidates(
+	command: string,
+	options: { includePipedStdin: boolean; skipToolCommands?: ReadonlySet<string> },
+): string[] {
+	const { includePipedStdin, skipToolCommands } = options;
+	const candidates: string[] = [];
+	const hasToolCommands = skipToolCommands !== undefined && skipToolCommands.size > 0;
+	const segments = extractFlatShellCommandSegments(command);
+	const hasMountedTool =
+		hasToolCommands &&
+		(segments.length > 0
+			? segments.some(segment => isMountedToolCommand(segment.text, skipToolCommands))
+			: isMountedToolCommand(command, skipToolCommands));
+
+	if (!hasMountedTool) {
+		candidates.push(command.trim());
+	}
+
+	let nonToolRun: string[] = [];
+	const flushNonToolRun = () => {
+		if (hasMountedTool && nonToolRun.length > 1) {
+			candidates.push(nonToolRun.join("; "));
+		}
+		nonToolRun = [];
+	};
+
+	for (const segment of segments) {
+		if (hasToolCommands && isMountedToolCommand(segment.text, skipToolCommands)) {
+			flushNonToolRun();
+			continue;
+		}
+		// Dedicated-tool redirects cannot replace a downstream pipe stage reading
+		// piped stdin, so redirect rules skip `pipedStdin` segments. Unconditional
+		// tool-less policy rules still inspect piped stages.
+		if (!includePipedStdin && segment.pipedStdin) {
+			flushNonToolRun();
+			continue;
+		}
 		candidates.push(segment.text);
+		nonToolRun.push(segment.text);
 		const withoutAssignments = withoutLeadingEnvironmentAssignments(segment.text);
 		if (withoutAssignments) candidates.push(withoutAssignments);
 	}
+	flushNonToolRun();
 	return candidates;
 }
 
@@ -70,14 +125,32 @@ export function checkBashInterception(
 	availableTools: string[],
 	rules: BashInterceptorRule[] = DEFAULT_BASH_INTERCEPTOR_RULES,
 	originalCommand = command,
+	toolCommands?: ReadonlySet<string>,
 ): InterceptionResult {
 	const compiled = compileRules(rules);
-	const candidates = interceptionCandidates(command);
+	let redirectCandidates: string[] | undefined;
+	let policyCandidates: string[] | undefined;
 
-	for (const { rule, regex } of compiled) {
-		// Only block if the suggested tool is actually available
-		if (!availableTools.includes(rule.tool)) {
+	for (const { rule, regex, requiredTool } of compiled) {
+		// Tool-scoped rules only block when their suggested tool is available.
+		// Rules without a `tool` apply unconditionally as custom policy blocks.
+		if (requiredTool.length > 0 && !availableTools.includes(requiredTool)) {
 			continue;
+		}
+
+		let candidates: string[];
+		if (requiredTool.length > 0) {
+			redirectCandidates ??= interceptionCandidates(command, {
+				includePipedStdin: false,
+				skipToolCommands: toolCommands,
+			});
+			candidates = redirectCandidates;
+		} else {
+			policyCandidates ??= interceptionCandidates(command, {
+				includePipedStdin: true,
+				skipToolCommands: toolCommands,
+			});
+			candidates = policyCandidates;
 		}
 
 		for (const candidate of candidates) {
@@ -87,7 +160,7 @@ export function checkBashInterception(
 				return {
 					block: true,
 					message: `Blocked: ${rule.message}\n\nOriginal command: ${originalCommand}`,
-					suggestedTool: rule.tool,
+					...(requiredTool.length > 0 ? { suggestedTool: requiredTool } : {}),
 				};
 			}
 		}
@@ -96,17 +169,12 @@ export function checkBashInterception(
 	return { block: false };
 }
 
-/** Whether the first simple command of `command` is a session tool command. */
-function startsWithToolCommand(command: string, names: ReadonlySet<string>): boolean {
-	const first = tokenizeShellSegments(command)[0]?.[0];
-	return first !== undefined && names.has(first);
-}
-
 /**
  * The configured interceptor's message for a shell command (bash tool and eval `sh()`), or
  * undefined when it may run. Checks the raw command and the one after a leading `cd … &&`
  * (`command`) so the wrapper hides neither shell-navigation rules nor the dedicated-tool command.
- * A command led by a session tool command is that tool's own call and is never intercepted.
+ * Pure session tool-command invocations are exempt; later shell segments in a compound command
+ * are still checked against tool-less policy rules.
  * `name` set (a bash service) drops rules redirecting to `bash` itself.
  */
 export function bashInterception(
@@ -118,10 +186,26 @@ export function bashInterception(
 	toolCommands: ReadonlySet<string>,
 ): string | undefined {
 	if (!cfgBashInterceptorEnabled.get(settings)) return undefined;
-	const rules = cfgBashInterceptorPatterns.get(settings).filter(rule => !name || rule.tool !== "bash");
+	const configured = cfgBashInterceptorPatterns.get(settings);
+	const rules = name
+		? configured.filter(rule => !rule || typeof rule.tool !== "string" || rule.tool.trim() !== "bash")
+		: configured;
 	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
-		if (startsWithToolCommand(commandToCheck, toolCommands)) continue;
-		const interception = checkBashInterception(commandToCheck, toolNames, rules, rawCommand);
+		const leadIsToolCommand = isMountedToolCommand(commandToCheck, toolCommands);
+		const activeRules = leadIsToolCommand
+			? rules.filter(
+					rule =>
+						rule && (rule.tool === undefined || (typeof rule.tool === "string" && rule.tool.trim().length === 0)),
+				)
+			: rules;
+		if (activeRules.length === 0) continue;
+		const interception = checkBashInterception(
+			commandToCheck,
+			toolNames,
+			activeRules,
+			rawCommand,
+			toolCommands.size > 0 ? toolCommands : undefined,
+		);
 		if (interception.block) return interception.message ?? "Command blocked";
 	}
 	return undefined;
