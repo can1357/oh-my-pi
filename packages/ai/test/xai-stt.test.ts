@@ -1,21 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import { ValidationError } from "@oh-my-pi/pi-ai/error";
 import { TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
+import { testModel } from "./helpers/uai7";
 
 const AUDIO = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x01]);
 
 function xaiSttModel(): Model<Api> {
-	return buildModel({
+	return testModel({
 		id: "grok-voice-transcribe-2.0",
 		name: "Grok Voice Transcribe 2.0",
 		api: "xai-stt",
 		provider: "xai-oauth",
 		baseUrl: "https://api.x.ai/v1/",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: null,
 		maxTokens: null,
 		kind: "stt",

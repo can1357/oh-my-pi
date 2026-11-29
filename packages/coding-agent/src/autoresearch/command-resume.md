@@ -1,12 +1,12 @@
 Resume autoresearch on the active session.
 
 {{branch_status_line}}
-{{#if has_resume_context}}
+{% if has_resume_context %}
 
 Additional context from the user:
 
 {{resume_context}}
-{{/if}}
+{% endif %}
 
 - Use the active session context above as the source of truth for goal, scope, constraints, and run history.
 - Inspect recent git history for context.

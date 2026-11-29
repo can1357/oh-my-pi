@@ -1,7 +1,4 @@
-/**
- * `propose`: `⏳ Propose: subject` (the mark stays still while working),
- * then the body's text rows.
- */
+/** `propose`: the status head, then the body's text rows. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";

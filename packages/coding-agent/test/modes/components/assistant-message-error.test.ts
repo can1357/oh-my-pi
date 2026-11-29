@@ -1,275 +1,158 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type Signal, signal } from "@oh-my-pi/pi-tui";
-import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { signal } from "@oh-my-pi/pi-tui";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/messages";
 import { printRows } from "../../../src/ui/print-rows";
 import {
 	AssistantMessageBlock,
 	type AssistantMessageModel,
 } from "../../../src/ui/transcript/messages/assistant-message";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { assistantMessage } from "../../helpers/ucodingagen12";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
-
-const RENDER_WIDTH = 120;
-
-function erroredMessage(errorMessage: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "error",
-		errorMessage,
-		timestamp: Date.now(),
-	};
-}
-
-/** A settled assistant block's plain rows. */
-function renderLines(message: AssistantMessage, hideThinkingBlock = false): string[] {
-	const model: AssistantMessageModel = {
-		message: signal(message),
-		finalized: signal(true),
-		hideThinking: signal(hideThinkingBlock),
-	};
-	return printRows(() => AssistantMessageBlock({ model }), RENDER_WIDTH).map(line => Bun.stripANSI(line).trimEnd());
-}
 
 beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 });
+afterEach(() => resetSettingsForTest());
 
-afterEach(() => {
-	resetSettingsForTest();
-});
+const WIDTH = 120;
+const THINKING = { type: "thinking", thinking: "private reasoning" } as const;
+const ANSWER = { type: "text", text: "Visible answer" } as const;
+
+/**
+ * The in-flight streaming partial always carries stopReason "stop" (proxy.ts seeds it), so
+ * "still streaming" is keyed off the block not yet being finalized.
+ */
+const message = (content: AssistantMessage["content"], extra: Partial<AssistantMessage> = {}) =>
+	assistantMessage(content, { timestamp: Date.now(), ...extra });
+
+/** A settled assistant block's plain rows. */
+function settledLines(value: AssistantMessage, hideThinking = false): string[] {
+	const model: AssistantMessageModel = {
+		message: signal(value),
+		finalized: signal(true),
+		hideThinking: signal(hideThinking),
+	};
+	return printRows(() => AssistantMessageBlock({ model }), WIDTH).map(line => Bun.stripANSI(line).trimEnd());
+}
 
 describe("assistant message block error rendering", () => {
-	// A proxy 502 returns its own HTML page as the body; AnthropicApiError folds
-	// that whole document into `errorMessage`. The inline transcript render must
-	// not faithfully reprint every line, or the scrollback fills with the HTML
-	// page's blank lines (the reported "weird terminal state").
-	const longLine = "x".repeat(300);
-	const body = Array.from({ length: 25 }, (_, i) => `marker-${i} <div>content</div>`).join("\n\n");
-	const proxy502 = `${longLine}\n\n${body}`;
-
-	it("drops the blank-line flood from a multi-line HTML error body", () => {
-		const lines = renderLines(erroredMessage(proxy502));
-		// The body interleaves 25 markers with blank lines (~50 source lines). If
-		// blanks leaked through, the rendered block would be dozens of lines tall.
-		const blankRun = lines.reduce(
-			(acc, line) => {
-				const run = line === "" ? acc.run + 1 : 0;
-				return { run, max: Math.max(acc.max, run) };
-			},
-			{ run: 0, max: 0 },
-		);
-		expect(blankRun.max).toBeLessThanOrEqual(1);
+	// A proxy 502 returns its own HTML page as the body; AnthropicApiError folds that whole
+	// document into `errorMessage`. Reprinting every line floods scrollback with its blank lines.
+	it("renders a multi-line HTML error body without the blank-line flood, clamped and wrapped", () => {
+		const body = Array.from({ length: 25 }, (_, i) => `marker-${i} <div>content</div>`).join("\n\n");
+		const lines = settledLines(message([], { stopReason: "error", errorMessage: `${"x".repeat(300)}\n\n${body}` }));
+		let run = 0;
+		for (const line of lines) {
+			run = line === "" ? run + 1 : 0;
+			expect(run).toBeLessThanOrEqual(1);
+		}
 		expect(lines.length).toBeLessThan(15);
-	});
-
-	it("clamps the row count of a runaway error body", () => {
-		const lines = renderLines(erroredMessage(proxy502));
-		const markerLines = lines.filter(line => line.includes("marker-"));
-		// MAX_TRANSCRIPT_ERROR_ROWS is 8; the wrapped long line spends several of
-		// them, so only the first few markers survive — the late ones are gone.
-		expect(markerLines.length).toBeLessThanOrEqual(7);
+		// MAX_TRANSCRIPT_ERROR_ROWS is 8 and the wrapped long line spends several: only early markers survive.
+		expect(lines.filter(line => line.includes("marker-")).length).toBeLessThanOrEqual(7);
 		expect(lines.some(line => line.includes("marker-0"))).toBe(true);
 		expect(lines.some(line => line.includes("marker-24"))).toBe(false);
-	});
-
-	it("wraps an overlong error line within the render width instead of cutting it", () => {
-		const lines = renderLines(erroredMessage(proxy502));
-		// Every row fits the terminal, and the 300-char line is fully readable
-		// across rows rather than ending in an ellipsis at a fixed column.
-		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(RENDER_WIDTH);
-		const body = lines.filter(line => !line.includes("more lines"));
-		expect((body.join("").match(/x/g) ?? []).length).toBe(300);
-		expect(body.some(line => line.includes("…"))).toBe(false);
+		// Every row fits, and the 300-char line wraps fully readable rather than ending in an ellipsis.
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(WIDTH);
+		const kept = lines.filter(line => !line.includes("more lines"));
+		expect((kept.join("").match(/x/g) ?? []).length).toBe(300);
+		expect(kept.some(line => line.includes("…"))).toBe(false);
 	});
 
 	it("renders a short single-line error unchanged", () => {
-		const lines = renderLines(erroredMessage("overloaded_error: Overloaded"));
+		const lines = settledLines(message([], { stopReason: "error", errorMessage: "overloaded_error: Overloaded" }));
 		expect(lines.some(line => line.includes("Error: overloaded_error: Overloaded"))).toBe(true);
 	});
 });
 
-describe("assistant message block hidden thinking rendering", () => {
-	function thinkingMessage(): AssistantMessage {
-		return {
-			role: "assistant",
-			content: [
-				{ type: "thinking", thinking: "private reasoning" },
-				{ type: "text", text: "Visible answer" },
-			],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
-	}
-
-	it("omits hidden thinking instead of rendering a placeholder", () => {
-		const lines = renderLines(thinkingMessage(), true);
-		expect(lines.some(line => line.includes("Thinking..."))).toBe(false);
-		expect(lines.some(line => line.includes("private reasoning"))).toBe(false);
-		expect(lines.some(line => line.includes("Visible answer"))).toBe(true);
-	});
-
-	it("still renders thinking when it is not hidden", () => {
-		const lines = renderLines(thinkingMessage());
-		expect(lines.some(line => line.includes("private reasoning"))).toBe(true);
-	});
+it.each([
+	[true, false],
+	[false, true],
+])("settled thinking with hideThinking=%p shows the reasoning: %p, never a placeholder", (hide, shown) => {
+	const text = settledLines(message([THINKING, ANSWER]), hide).join("\n");
+	expect(text.includes("private reasoning")).toBe(shown);
+	expect(text).not.toContain("Thinking...");
+	expect(text).toContain("Visible answer");
 });
 
 describe("assistant message block streaming thinking pulse", () => {
-	// The in-flight streaming partial always carries stopReason "stop" (proxy.ts
-	// seeds it), so "still streaming" is keyed off the block not yet being
-	// finalized — a live component is constructed with no message.
-	function streaming(content: AssistantMessage["content"], output = 0): AssistantMessage {
-		return {
-			role: "assistant",
-			content,
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			usage: {
-				input: 0,
-				output,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: output,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
-	}
+	// First frame of the expanding/shrinking ✻ pulse; deterministic right after updateContent.
+	const PULSE = "✻";
 
 	/** A live (streaming) block on a terminal whose clock stays at 0. */
-	interface LiveBlock {
-		readonly term: TestTerminal;
-		readonly message: Signal<AssistantMessage | undefined>;
-		readonly finalized: Signal<boolean>;
-		/** `tui.motion` reduced or none: decorative motion off. */
-		readonly reduceMotion: Signal<boolean>;
-		text(): string;
-	}
-
-	function liveBlock(hideThinkingBlock = true): LiveBlock {
-		const message = signal<AssistantMessage | undefined>(undefined);
+	function liveBlock(hideThinking = true) {
+		const value = signal<AssistantMessage | undefined>(undefined);
 		const finalized = signal(false);
 		const reduceMotion = signal(false);
 		const model: AssistantMessageModel = {
-			message,
+			message: value,
 			transient: signal(true),
 			finalized,
-			hideThinking: signal(hideThinkingBlock),
+			hideThinking: signal(hideThinking),
 		};
 		const term = createTestTerminal(() => ({ main: AssistantMessageBlock({ model }) }), {
-			columns: RENDER_WIDTH,
+			columns: WIDTH,
 			rows: 40,
 			theme: loadThemeSync("dark"),
 			reduceMotion,
 		});
-		return { term, message, finalized, reduceMotion, text: () => term.screen().join("\n") };
+		const render = (content?: AssistantMessage["content"]) => {
+			if (content) value.set(message(content));
+			term.render();
+			return term.screen().join("\n");
+		};
+		return { term, finalized, reduceMotion, value, render };
 	}
 
-	function liveLines(message: AssistantMessage, hideThinkingBlock = true): string[] {
-		const block = liveBlock(hideThinkingBlock);
+	it.each([
+		["shows a described pulse in place of hidden reasoning", [THINKING], true, true],
+		["hides the pulse when thinking is visible", [THINKING], false, false],
+		[
+			"hides the pulse once a tool call streams",
+			[THINKING, { type: "toolCall", id: "t1", name: "read", arguments: {} }],
+			true,
+			false,
+		],
+	] as const)("%s", (_, content, hide, pulse) => {
+		const block = liveBlock(hide);
 		try {
-			block.message.set(message);
-			block.term.render();
-			return block.term.screen().map(line => line.trimEnd());
+			const text = block.render([...content]);
+			expect(text.includes(`${PULSE} Thinking`)).toBe(pulse);
+			expect(text.includes("private reasoning")).toBe(!hide);
+			// Never a bare glyph on its own row.
+			expect(text.split("\n").some(line => /^[✻✼❉❊✺✹✸✶]$/.test(line.trim()))).toBe(false);
 		} finally {
 			block.term.dispose();
 		}
-	}
-
-	// First frame of the expanding/shrinking ✻ pulse; deterministic right after updateContent.
-	const PULSE = "✻";
-	const THINKING_LABEL = "Thinking";
-	const THINKING_GLYPH_ONLY_LINE = /^[✻✼❉❊✺✹✸✶]\s*$/;
-
-	it("shows a described pulse in place of hidden reasoning while thinking streams", () => {
-		const lines = liveLines(streaming([{ type: "thinking", thinking: "private reasoning" }]));
-		expect(lines.some(line => line.includes(PULSE) && line.includes(THINKING_LABEL))).toBe(true);
-		expect(lines.map(line => line.trim()).some(line => THINKING_GLYPH_ONLY_LINE.test(line))).toBe(false);
-		expect(lines.some(line => line.includes("private reasoning"))).toBe(false);
 	});
 
 	it("holds the pulse on its first facet while motion is reduced (tui.motion: none)", () => {
 		const block = liveBlock();
 		try {
 			block.reduceMotion.set(true);
-			block.message.set(streaming([{ type: "thinking", thinking: "private reasoning" }]));
+			block.value.set(message([THINKING]));
 			block.term.tick(5_000);
-			expect(block.text()).toContain(`${PULSE} ${THINKING_LABEL}`);
+			expect(block.term.screen().join("\n")).toContain(`${PULSE} Thinking`);
 		} finally {
 			block.term.dispose();
 		}
 	});
 
-	it("drops the pulse once visible text starts streaming", () => {
-		const lines = liveLines(
-			streaming([
-				{ type: "thinking", thinking: "private reasoning" },
-				{ type: "text", text: "Visible answer" },
-			]),
-		);
-		expect(lines.some(line => line.includes(PULSE))).toBe(false);
-		expect(lines.some(line => line.includes("Visible answer"))).toBe(true);
-	});
-
-	it("does not show the pulse when thinking is visible", () => {
-		const lines = liveLines(streaming([{ type: "thinking", thinking: "private reasoning" }]), false);
-		expect(lines.some(line => line.includes(PULSE))).toBe(false);
-		expect(lines.some(line => line.includes("private reasoning"))).toBe(true);
-	});
-
-	it("does not show the pulse once a tool call streams", () => {
-		const lines = liveLines(
-			streaming([
-				{ type: "thinking", thinking: "private reasoning" },
-				{ type: "toolCall", id: "t1", name: "read", arguments: { path: "x" } },
-			]),
-		);
-		expect(lines.some(line => line.includes(PULSE))).toBe(false);
-	});
-
 	it("removes the pulse when the block is finalized", () => {
 		const block = liveBlock();
 		try {
-			block.message.set(streaming([{ type: "thinking", thinking: "private reasoning" }]));
-			block.term.render();
-			expect(block.text().includes(PULSE)).toBe(true);
-
+			expect(block.render([THINKING])).toContain(PULSE);
 			block.finalized.set(true);
-			block.term.render();
-			expect(block.text().includes(PULSE)).toBe(false);
-			expect(block.text().includes("private reasoning")).toBe(false);
+			const text = block.render();
+			expect(text).not.toContain(PULSE);
+			expect(text).not.toContain("private reasoning");
 		} finally {
 			block.term.dispose();
 		}
@@ -277,23 +160,12 @@ describe("assistant message block streaming thinking pulse", () => {
 
 	it("keeps the pulse across thinking deltas on a live block, then yields to text", () => {
 		const block = liveBlock();
-		const rendered = (): string => {
-			block.term.render();
-			return block.text();
-		};
 		try {
-			block.message.set(streaming([{ type: "thinking", thinking: "a" }]));
-			expect(rendered().includes(PULSE)).toBe(true);
-			block.message.set(streaming([{ type: "thinking", thinking: "ab" }]));
-			expect(rendered().includes(PULSE)).toBe(true);
-			block.message.set(
-				streaming([
-					{ type: "thinking", thinking: "abc" },
-					{ type: "text", text: "Answer" },
-				]),
-			);
-			expect(rendered().includes(PULSE)).toBe(false);
-			expect(rendered().includes("Answer")).toBe(true);
+			expect(block.render([{ type: "thinking", thinking: "a" }])).toContain(PULSE);
+			expect(block.render([{ type: "thinking", thinking: "ab" }])).toContain(PULSE);
+			const text = block.render([{ type: "thinking", thinking: "abc" }, ANSWER]);
+			expect(text).not.toContain(PULSE);
+			expect(text).toContain("Visible answer");
 		} finally {
 			block.term.dispose();
 		}

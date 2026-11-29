@@ -1,51 +1,42 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { CompletionProbeInput, Provider } from "@oh-my-pi/pi-ai";
+import type { Provider } from "@oh-my-pi/pi-ai";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { decodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import { createStrictCompletionProbe } from "../../src/cli/auth-gateway-cli";
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
+afterEach(() => vi.restoreAllMocks());
 
-function oauthProbeInput(provider: Provider): CompletionProbeInput {
-	return {
-		provider,
-		credentialId: 1,
-		credential: {
-			type: "oauth",
-			accessToken: "access-token",
-			refreshToken: "refresh-token",
-			expiresAt: 1_900_000_000_000,
-			projectId: "project-1",
-		},
-		signal: new AbortController().signal,
-	};
-}
-
-/** Runs one strict probe and returns the apiKey the chat request received. */
-async function probeApiKey(provider: Provider): Promise<string | undefined> {
-	const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+const mockPong = () =>
+	vi.spyOn(ai, "completeSimple").mockResolvedValue({
 		stopReason: "stop",
 		content: [{ type: "text", text: "pong" }],
 	} as never);
-	const result = await createStrictCompletionProbe()(oauthProbeInput(provider));
-	expect(result.ok).toBe(true);
-	const apiKey = complete.mock.calls[0]?.[2]?.apiKey;
-	return typeof apiKey === "string" ? apiKey : undefined;
-}
 
 describe("auth-gateway check --strict completion probe", () => {
-	test("sends the structured credential blob for a structured-format OAuth provider", async () => {
-		const apiKey = await probeApiKey("alibaba-coding-plan" as Provider);
-		expect(JSON.parse(apiKey ?? "")).toMatchObject({ token: "access-token", projectId: "project-1" });
-	});
-
-	test("sends the raw access token for a bearer-format OAuth provider", async () => {
-		expect(await probeApiKey("anthropic" as Provider)).toBe("access-token");
+	test.each([
+		["the structured credential blob for a structured-format", "alibaba-coding-plan"],
+		["the raw access token for a bearer-format", "anthropic"],
+	])("sends %s OAuth provider", async (_label, provider) => {
+		const complete = mockPong();
+		const result = await createStrictCompletionProbe()({
+			provider: provider as Provider,
+			credentialId: 1,
+			credential: {
+				type: "oauth",
+				accessToken: "access-token",
+				refreshToken: "refresh-token",
+				expiresAt: 1_900_000_000_000,
+				projectId: "project-1",
+			},
+			signal: new AbortController().signal,
+		});
+		expect(result.ok).toBe(true);
+		const apiKey = String(complete.mock.calls[0]?.[2]?.apiKey);
+		if (provider === "anthropic") expect(apiKey).toBe("access-token");
+		else expect(JSON.parse(apiKey)).toMatchObject({ token: "access-token", projectId: "project-1" });
 	});
 
 	test("probes a Kiro login with the key its requests send", async () => {
@@ -64,10 +55,7 @@ describe("auth-gateway check --strict completion probe", () => {
 		});
 		// Kiro's roster is discovered per account, never bundled; give the probe a model to try.
 		vi.spyOn(catalogModels, "getBundledModels").mockImplementation((() => [model]) as never);
-		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "pong" }],
-		} as never);
+		const complete = mockPong();
 		const storage = await AuthStorage.create(":memory:");
 		try {
 			await storage.credentials.set("kiro", {

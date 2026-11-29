@@ -18,17 +18,22 @@ afterEach(async () => {
 	daemon = undefined;
 });
 
+async function setup(...args: Parameters<typeof startFakeDaemon>) {
+	daemon = await startFakeDaemon(...args);
+	client = new TernSocketClient({ socketPath: daemon.socketPath });
+	return { daemon, client };
+}
+
 describe("TernSocketClient", () => {
 	it("greets with a JSON hello and correlates answers by id", async () => {
 		const held: number[] = [];
-		daemon = await startFakeDaemon((op, id) => {
+		const { daemon, client } = await setup((op, id) => {
 			if (op.op === "slow") {
 				held.push(id);
 				return null;
 			}
 			return { ok: { echo: op.value } };
 		});
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		const slow = client.request({ op: "slow" });
 		const fast = await client.request({ op: "fast", value: 7 });
 		expect(fast).toEqual({ echo: 7 });
@@ -72,8 +77,7 @@ describe("TernSocketClient", () => {
 	});
 
 	it("turns an error envelope into a TernError carrying its kind", async () => {
-		daemon = await startFakeDaemon(() => ({ error: { kind: "no_window", message: "no Tern window is open" } }));
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const { client } = await setup(() => ({ error: { kind: "no_window", message: "no Tern window is open" } }));
 		const failure = await client.request({ op: "open" }).catch((error: unknown) => error);
 		expect(failure).toBeInstanceOf(TernError);
 		expect((failure as TernError).kind).toBe("no_window");
@@ -82,8 +86,7 @@ describe("TernSocketClient", () => {
 	});
 
 	it("treats a Tern from before the JSON protocol, which hangs up on the hello, as unavailable", async () => {
-		daemon = await startFakeDaemon(() => ({ ok: {} }), { hangUp: true });
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const { client } = await setup(() => ({ ok: {} }), { hangUp: true });
 		const failure = await client.connect().catch((error: unknown) => error);
 		expect(failure).toBeInstanceOf(TernError);
 		expect((failure as TernError).kind).toBe("connect");
@@ -99,8 +102,7 @@ describe("TernSocketClient", () => {
 	});
 
 	it("rejects an op whose fields are not JSON without leaving it pending", async () => {
-		daemon = await startFakeDaemon(() => ({ ok: "fine" }));
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const { daemon, client } = await setup(() => ({ ok: "fine" }));
 		const cyclic: Record<string, unknown> = { op: "eval" };
 		cyclic.self = cyclic;
 		const failure = await client.request(cyclic, { timeoutMs: 20 }).catch((error: unknown) => error);
@@ -112,11 +114,10 @@ describe("TernSocketClient", () => {
 
 	it("hands a late answer of an abandoned op to its onLateAnswer hook", async () => {
 		const received = Promise.withResolvers<number>();
-		daemon = await startFakeDaemon((_op, id) => {
+		const { daemon, client } = await setup((_op, id) => {
 			received.resolve(id);
 			return null;
 		});
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		const late = Promise.withResolvers<unknown>();
 		const aborter = new AbortController();
 		const pending = client.request({ op: "open" }, { signal: aborter.signal, onLateAnswer: late.resolve });
@@ -141,18 +142,16 @@ describe("TernSocketClient", () => {
 	});
 
 	it("reports fork unsupported by a Tern whose welcome lists no ops", async () => {
-		daemon = await startFakeDaemon(() => ({ ok: {} }));
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const { client } = await setup(() => ({ ok: {} }));
 		await client.connect();
 		expect(client.supports("fork")).toBe(false);
 	});
 
 	it("sends a fork to a Tern that lists it and resolves the block and tab it opened", async () => {
-		daemon = await startFakeDaemon(() => ({ ok: {} }), {
+		const { daemon, client } = await setup(() => ({ ok: {} }), {
 			welcome: { ops: ["browser", "fork"] },
 			fork: () => ({ ok: { block: 9, tab: 4 } }),
 		});
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		await client.connect();
 		expect(client.supports("fork")).toBe(true);
 		expect(await client.fork({ block: 5, tab: true })).toEqual({ block: 9, tab: 4 });
@@ -160,19 +159,17 @@ describe("TernSocketClient", () => {
 	});
 
 	it("turns a fork error answer into a TernError carrying its kind", async () => {
-		daemon = await startFakeDaemon(() => ({ ok: {} }), {
+		const { client } = await setup(() => ({ ok: {} }), {
 			welcome: { ops: ["browser", "fork"] },
 			fork: () => ({ error: { kind: "not_agent", message: "block 5 reported no session file" } }),
 		});
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		const failure = await client.fork({ block: 5 }).catch((error: unknown) => error);
 		expect(failure).toBeInstanceOf(TernError);
 		expect((failure as TernError).kind).toBe("not_agent");
 	});
 
 	it("rejects pending ops on close, on timeout and on abort", async () => {
-		daemon = await startFakeDaemon(() => null);
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const { client } = await setup(() => null);
 		const timedOut = await client.request({ op: "state" }, { timeoutMs: 30 }).catch((error: unknown) => error);
 		expect((timedOut as TernError).kind).toBe("timeout");
 		const aborter = new AbortController();

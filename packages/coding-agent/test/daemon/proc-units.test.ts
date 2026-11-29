@@ -126,6 +126,31 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 	);
 
 	it(
+		"tail reads after the first stay current once unread output outgrows a quarter of the read window",
+		async () => {
+			const { conn, root } = await startDaemon();
+			const pad = "x".repeat(64);
+			await conn.openProc(
+				"chatty",
+				shProc(
+					`echo ready; read go; i=0; while [ $i -lt 8000 ]; do echo "line $i ${pad}"; i=$((i+1)); done; printf 'saving 10%%\\rdone\\033[K\\n'; exec sleep 30`,
+					root,
+					{ ready: { log: "^ready$", timeoutMs: 5_000 } },
+				),
+			);
+			expect(visibleLines((await logs(conn, "chatty")).text)).toEqual(["ready"]);
+
+			await conn.request({ op: "send", unit: "chatty", data: "go\n" });
+			await conn.request({ op: "wait", unit: "chatty", for: "ready", pattern: "^done$", timeoutMs: 10_000 });
+			const tail = await logs(conn, "chatty", { lines: 3 });
+			expect(visibleLines(tail.text)).toEqual([`line 7998 ${pad}`, `line 7999 ${pad}`, "done"]);
+			const lines = Array.from({ length: 8000 }, (_, index) => `line ${index} ${pad}\n`).join("");
+			expect(tail.cursor).toBe(Buffer.byteLength(`ready\n${lines}saving 10%\rdone\x1b[K\n`));
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"follow-logs from a cursor returns as soon as new output lands, and returns the unchanged cursor when nothing arrives in time",
 		async () => {
 			const { conn, root } = await startDaemon();
@@ -405,6 +430,59 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 	);
 
 	it(
+		"detached readiness sees a UTF-8 marker split across chunks even when one burst outgrows the readiness buffer",
+		async () => {
+			const { conn, daemon: d, root } = await startDaemon();
+			const marker = "🟢 listening";
+			const { unit } = await conn.openProc(
+				"burst",
+				shProc("exec sleep 30", root, { ready: { log: marker, timeoutMs: 5_000 } }),
+				{ policy: { hold: "detached" }, awaitReady: false },
+			);
+
+			// Publish the whole burst before any poll can see only its prefix.
+			const payload = `${"x".repeat(32 * 1024 - 1)}${marker}\n${"x".repeat(128 * 1024)}\nlast\n`;
+			const staged = path.join(root, "burst.log");
+			await Bun.write(staged, payload);
+			await fs.rename(staged, path.join(d.dir, "units", unit.id, "output.log"));
+
+			const tail = await logs(conn, unit.id, { lines: 1 });
+			expect(tail.cursor).toBe(Buffer.byteLength(payload));
+			expect(tail.unit).toMatchObject({ state: "ready", readyMatch: marker });
+			expect(tail.text).toBe("last\n");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"clears a full detached log in place without breaking the child's output or a follow cursor",
+		async () => {
+			const { conn, daemon: d, root } = await startDaemon();
+			const go = path.join(root, "go");
+			const line = "after truncate\n";
+			const { unit } = await conn.openProc(
+				"trim",
+				shProc(`while [ ! -e "${go}" ]; do sleep 0.05; done; echo "after truncate"; exec sleep 30`, root),
+				{ policy: { hold: "detached" } },
+			);
+			const logPath = path.join(d.dir, "units", unit.id, "output.log");
+			const limit = 25 * 1024 * 1024;
+			await fs.truncate(logPath, limit);
+
+			const { cursor } = await logs(conn, unit.id);
+			expect(cursor).toBe(limit);
+			expect((await fs.stat(logPath)).size).toBe(0);
+
+			const following = logs(conn, unit.id, { follow: true, cursor, timeoutMs: 2_000 });
+			await Bun.write(go, "");
+			const next = await following;
+			expect(next.cursor).toBe(cursor + Buffer.byteLength(line));
+			expect(next.text).toBe(line);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"a detached unit asking for a PTY is rejected at open and never reaches the board",
 		async () => {
 			const { conn, root } = await startDaemon();
@@ -475,6 +553,30 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 			expect(notice.pattern).toBe("ERROR");
 			expect(notice.lines.some(line => line.includes("ERROR disk full"))).toBe(true);
 			expect(notice.lines.some(line => line.includes("ok"))).toBe(false);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"readiness, notify, and logs see a line a PTY service redrew in place once, in its last state",
+		async () => {
+			const { daemon: d, conn: opener, root } = await startDaemon();
+			const watcher = await d.connect();
+			await watcher.request({ op: "subscribe", subscriptionId: "sub-r", owners: ["owner-r"] });
+			const opened = await opener.openProc(
+				"redraw",
+				shProc(
+					String.raw`printf 'boot 10%%\rboot 60%%\r\033[2K\033[32mlistening on 8123\033[0m\n'; exec sleep 30`,
+					root,
+					{ pty: true, ready: { log: "^listening on \\d+$", timeoutMs: 5_000 }, notify: "boot|listening" },
+				),
+				{ owner: "owner-r" },
+			);
+
+			expect(opened.unit.readyMatch).toBe("listening on 8123");
+			const notice = await watcher.event(notifyOf("redraw"), "notify event");
+			expect(notice.lines).toEqual(["listening on 8123"]);
+			expect(visibleLines((await logs(opener, "redraw")).text)).toEqual(["listening on 8123"]);
 		},
 		TEST_TIMEOUT_MS,
 	);

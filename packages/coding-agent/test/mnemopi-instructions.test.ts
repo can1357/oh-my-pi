@@ -1,10 +1,7 @@
 /**
- * The Mnemopi memory instructions tell the model whether automatic retention of its
- * completed turns is enabled. It is only when `mnemopi.autoRetain` is on and the session
- * is top-level: a subagent aliases its parent's banks and retains nothing of its own. The
- * line states that policy, not that a turn was saved. A session renders its first system
- * prompt before its Mnemopi state exists, so these tests read the line in the system
- * prompt each real request carries.
+ * The Mnemopi instructions state whether automatic retention is enabled: only with `mnemopi.autoRetain`
+ * on in a top-level session (a subagent aliases its parent's banks). A session renders its first system
+ * prompt before its Mnemopi state exists, so these tests read the prompt each real request carries.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -16,10 +13,11 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const model = getBundledModel("muse-code", "muse-spark-1.3-contributor");
 
@@ -29,10 +27,7 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-/**
- * What one request's system prompt says about automatic retention: that the session's
- * policy is on, that it is off, or a promise that turns are retained.
- */
+/** What one request's system prompt says about automatic retention. */
 function retentionClaim(systemPrompt: readonly string[]): "enabled" | "off" | "promised" | "silent" {
 	const text = systemPrompt.join("\n");
 	if (/\bnot retained automatically\b/.test(text)) return "off";
@@ -42,12 +37,19 @@ function retentionClaim(systemPrompt: readonly string[]): "enabled" | "off" | "p
 }
 
 /**
- * Real SDK sessions on one Mnemopi store, every model request's system prompt captured.
- * Each session starts Mnemopi in the background, as in production; `started(n)` settles
- * when the n-th start has finished.
+ * Runs `body` with real SDK sessions on one Mnemopi store, capturing every request's system prompt.
+ * Mnemopi starts in the background as in production; `started(n)` settles once the n-th start finished.
  */
-async function sdkHarness(dir: TempDir, overrides: Record<string, unknown>) {
-	const auth = await AuthStorage.create(dir.join("auth.db"));
+async function withHarness(
+	overrides: Record<string, unknown>,
+	body: (harness: {
+		systemPrompts: string[][];
+		open: (name: string, subagentOf?: AgentSession) => Promise<AgentSession>;
+		started: (n: number) => Promise<void>;
+	}) => Promise<void>,
+): Promise<void> {
+	using dir = TempDir.createSync("@mnemopi-instructions-");
+	const auth = createInMemoryAuthStorage();
 	auth.keys.setRuntime("muse-code", "test-key");
 	const systemPrompts: string[][] = [];
 	const mock = createMockModel({ handler: { content: [{ type: "text", text: "ok" }] } });
@@ -97,27 +99,19 @@ async function sdkHarness(dir: TempDir, overrides: Record<string, unknown>) {
 			settings,
 			sessionManager: SessionManager.create(dir.path(), dir.join(name)),
 			toolNames: [],
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
+			...LEAN_STARTUP,
 			rules: [],
-			enableMCP: false,
-			enableLsp: false,
 			...(subagentOf ? { taskDepth: 1, parentMnemopiSessionState: parentState } : {}),
 		});
 		sessions.push(session);
 		return session;
 	};
-	return {
-		systemPrompts,
-		open,
-		started: (n: number) => starts[n]!.promise,
-		async close() {
-			for (const session of sessions.reverse()) await session.dispose();
-			auth.close();
-		},
-	};
+	try {
+		await body({ systemPrompts, open, started: n => starts[n].promise });
+	} finally {
+		for (const session of sessions.reverse()) await session.dispose();
+		auth.close();
+	}
 }
 
 /** Sends one prompt and waits for the turn's auto-retain, so `lastRetainedTurn` shows whether it ran. */
@@ -149,9 +143,7 @@ function transcriptRowSessions(session: AgentSession): string[] {
 
 describe("Mnemopi memory instructions in the system prompt a real session sends", () => {
 	it("say automatic retention is enabled in a top-level session with the default settings", async () => {
-		using dir = TempDir.createSync("@mnemopi-instructions-");
-		const harness = await sdkHarness(dir, {});
-		try {
+		await withHarness({}, async harness => {
 			const session = await harness.open("main");
 			await harness.started(0);
 			await promptAndRetain(session, "Say ok.");
@@ -161,41 +153,31 @@ describe("Mnemopi memory instructions in the system prompt a real session sends"
 			await promptAndRetain(session, "Say ok again.");
 			// The first request's prompt was built before the Mnemopi state existed, the second after it.
 			expect(harness.systemPrompts.map(retentionClaim)).toEqual(["enabled", "enabled"]);
-		} finally {
-			await harness.close();
-		}
+		});
 	}, 60_000);
 
 	it("say turns are not retained automatically with autoRetain off", async () => {
-		using dir = TempDir.createSync("@mnemopi-instructions-");
-		const harness = await sdkHarness(dir, { "mnemopi.autoRetain": false });
-		try {
+		await withHarness({ "mnemopi.autoRetain": false }, async harness => {
 			const session = await harness.open("main");
 			await harness.started(0);
 			await promptAndRetain(session, "Say ok.");
 			expect(getMnemopiSessionState(session)?.lastRetainedTurn).toBe(0);
 			expect(harness.systemPrompts.map(retentionClaim)).toEqual(["off"]);
-		} finally {
-			await harness.close();
-		}
+		});
 	}, 60_000);
 
 	it("say a subagent's turns are not retained automatically, and retain none of them", async () => {
-		using dir = TempDir.createSync("@mnemopi-instructions-");
-		const harness = await sdkHarness(dir, {});
-		try {
+		await withHarness({}, async harness => {
 			const parent = await harness.open("main");
 			await harness.started(0);
 			// The parent's turn writes a transcript row, so the count below can see one.
 			await promptAndRetain(parent, "Say ok.");
 			const child = await harness.open("child", parent);
 			await harness.started(1);
-			// Another text than the parent's: Mnemopi folds a transcript identical to a stored one into that row.
+			// Another text than the parent's: Mnemopi folds an identical transcript into the stored row.
 			await promptAndRetain(child, "Say ok as the subagent.");
 			expect(harness.systemPrompts.map(retentionClaim)).toEqual(["enabled", "off"]);
 			expect(transcriptRowSessions(parent)).toEqual([parent.sessionId]);
-		} finally {
-			await harness.close();
-		}
+		});
 	}, 60_000);
 });
