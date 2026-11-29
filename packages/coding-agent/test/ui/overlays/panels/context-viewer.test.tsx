@@ -2,7 +2,6 @@
 import { expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { reportSheetView } from "../../../../src/modes/controllers/command-views";
 import { nativeShell } from "../../../helpers/native-shell";
 import type { ContextViewData } from "../../../../src/session/context-view-model";
@@ -83,30 +82,17 @@ function fixture(window = 200_000): unknown {
 	};
 }
 
-test("activating the category list and an entry inside the shell opens the clicked entry", async () => {
-	await using ui = await nativeShell();
-	const model = new ContextViewerModel(
+const viewer = () =>
+	new ContextViewerModel(
 		fixture() as ContextViewData,
 		() => 24,
 		() => {},
 	);
-	ui.shell.overlays.show(() => fullscreenMenuView("context", <ContextViewer model={model} />));
-	const sf = ui.sf;
-	ui.send({ ev: "activate", sf, id: ui.node("list", "categories").id, item: ui.node("item", "tool-output").id });
-	expect(model.state).toBe("category");
-	ui.send({ ev: "action", sf, id: ui.node("col", "result%2F1").id, act: "open-entry" });
-	expect(model.state).toBe("entry");
-	expect(model.entry?.label).toBe("bash result ünïcödé");
-});
 
-test("arrow and page keys scroll an open entry's full content natively", async () => {
+test("activating a category and an entry in the shell opens it; arrow and page keys scroll it natively", async () => {
 	await using ui = await nativeShell();
 	ui.send({ ev: "features", features: ["aside", "settle", "scroll"] });
-	const model = new ContextViewerModel(
-		fixture() as ContextViewData,
-		() => 24,
-		() => {},
-	);
+	const model = viewer();
 	// As `/context` shows it: a focused sheet taking the viewer's keys.
 	ui.shell.overlays.show(
 		() => reportSheetView(<ContextViewer model={model} />, { page: false, onKey: key => model.key(key.id) }),
@@ -114,8 +100,10 @@ test("arrow and page keys scroll an open entry's full content natively", async (
 	);
 	const sf = ui.sf;
 	ui.send({ ev: "activate", sf, id: ui.node("list", "categories").id, item: ui.node("item", "tool-output").id });
+	expect(model.state).toBe("category");
 	ui.send({ ev: "action", sf, id: ui.node("col", "result%2F1").id, act: "open-entry" });
 	expect(model.state).toBe("entry");
+	expect(model.entry?.label).toBe("bash result ünïcödé");
 	for (const key of ["\x1b[B", "\x1b[B", "\x1b[6~", "\x1b[A", "\x1b[5~"]) ui.type(key);
 	const scrolls = ui.scrolls();
 	expect(scrolls.map(([, by]) => by)).toEqual(["line-down", "line-down", "page-down", "line-up", "page-up"]);
@@ -123,11 +111,7 @@ test("arrow and page keys scroll an open entry's full content natively", async (
 });
 
 test("arrow and page keys scroll an open entry's full content in a terminal", () => {
-	const model = new ContextViewerModel(
-		fixture() as ContextViewData,
-		() => 24,
-		() => {},
-	);
+	const model = viewer();
 	const term = createTestTerminal(() => ({ layer: <ContextViewer model={model} /> }), {
 		columns: 80,
 		rows: 24,
@@ -142,8 +126,7 @@ test("arrow and page keys scroll an open entry's full content in a terminal", ()
 	expect(model.state).toBe("entry");
 	const top = term.screen();
 	term.press("down");
-	const down = term.screen();
-	expect(down).not.toEqual(top);
+	expect(term.screen()).not.toEqual(top);
 	term.press("up");
 	expect(term.screen()).toEqual(top);
 	term.press("pageDown");

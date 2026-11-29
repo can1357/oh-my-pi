@@ -1,14 +1,6 @@
-/**
- * Regression for #15974: a `ControlPath` from the user's ssh_config must win
- * over omp's own socket, so `ssh://` reuses a master the user already
- * authenticated (MFA / keyboard-interactive hosts that `BatchMode=yes` can
- * never reach) instead of trying to start a fresh one.
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { ptree } from "@oh-my-pi/pi-utils";
+import { ptree, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	buildRemoteCommand,
 	closeConnection,
@@ -16,7 +8,7 @@ import {
 	getControlPathTemplate,
 } from "../../src/ssh/connection-manager";
 
-let binDir: string;
+let binDir: TempDir;
 let fakeSsh: string;
 let logPath: string;
 let userMaster: string;
@@ -56,10 +48,10 @@ async function callsFor(destination: string): Promise<string[]> {
 }
 
 beforeAll(async () => {
-	binDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ssh-control-path-"));
-	fakeSsh = path.join(binDir, "ssh");
-	logPath = path.join(binDir, "calls.log");
-	userMaster = path.join(binDir, "user-master");
+	binDir = TempDir.createSync("@omp-ssh-control-path-");
+	fakeSsh = binDir.join("ssh");
+	logPath = binDir.join("calls.log");
+	userMaster = binDir.join("user-master");
 	await fs.writeFile(fakeSsh, FAKE_SSH.replace("__LOG__", logPath).replaceAll("__USER_MASTER__", userMaster), {
 		mode: 0o755,
 	});
@@ -67,7 +59,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-	await fs.rm(binDir, { recursive: true, force: true });
+	await binDir.remove();
 });
 
 beforeEach(() => {
@@ -82,34 +74,22 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform === "win32")("ssh_config ControlPath (#15974)", () => {
-	it("reuses the master at the configured ControlPath and leaves it running on close", async () => {
-		const host = { name: "omp-test-15974-cfg-host", host: "cfg-host" };
-		await ensureConnection(host);
-		const args = await buildRemoteCommand(host, "true");
-		await closeConnection(host.name);
+	it.each(["cfg-host", "idle-host"])(
+		"honors a user's configured socket without starting or stopping its master (%s)",
+		async destination => {
+			const host = { name: `omp-test-15974-${destination}`, host: destination };
+			await ensureConnection(host);
+			if (destination === "idle-host") await Bun.write(userMaster, "");
+			const args = await buildRemoteCommand(host, "true");
+			await closeConnection(host.name);
 
-		const calls = await callsFor("cfg-host");
-		expect(calls.some(call => call.includes("-O check") && !call.includes("ControlPath="))).toBe(true);
-		expect(calls.some(call => call.startsWith("-M "))).toBe(false);
-		expect(calls.some(call => call.includes("-O exit"))).toBe(false);
-		expect(args.some(arg => arg.startsWith("ControlPath="))).toBe(false);
-		expect(args.some(arg => arg.startsWith("ControlPersist="))).toBe(false);
-		expect(args).toContain("BatchMode=yes");
-	});
-
-	it("leaves a new user-owned master running after the configured socket had no master", async () => {
-		const host = { name: "omp-test-15974-idle-host", host: "idle-host" };
-		await ensureConnection(host);
-		// The configured socket was empty at check time. Its owner later
-		// authenticates and starts a master before omp closes the host.
-		await Bun.write(userMaster, "");
-		await closeConnection(host.name);
-
-		const calls = await callsFor("idle-host");
-		expect(calls.some(call => call.includes("-O check"))).toBe(true);
-		expect(calls.some(call => call.startsWith("-M "))).toBe(false);
-		expect(calls.some(call => call.includes("-O exit"))).toBe(false);
-	});
+			const calls = await callsFor(destination);
+			expect(calls.some(call => call.includes("-O check") && !call.includes("ControlPath="))).toBe(true);
+			expect(calls.some(call => call.startsWith("-M ") || call.includes("-O exit"))).toBe(false);
+			expect(args.some(arg => arg.startsWith("ControlPath=") || arg.startsWith("ControlPersist="))).toBe(false);
+			expect(args).toContain("BatchMode=yes");
+		},
+	);
 
 	it("keeps omp's socket when ssh_config sets no ControlPath or `none`", async () => {
 		for (const name of ["plain-host", "none-host"]) {

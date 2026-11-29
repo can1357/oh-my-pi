@@ -1,193 +1,86 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { isFastModeUnsupported } from "@oh-my-pi/pi-ai/error";
 import {
 	clearAnthropicFastModeFallback,
 	isAnthropicFastModeFallbackDisabled,
 	streamAnthropic,
 } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { Context, Model, ProviderSessionState, ServiceTier } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Model, ProviderSessionState, ServiceTier } from "@oh-my-pi/pi-ai/types";
 import { withOfficialAnthropicEndpoint } from "./helpers";
+import { testModel, userMessage } from "./helpers/uai7";
+import { capturePayload } from "./helpers/uai8";
 
-function makeAnthropicModel(id: string): Model<"anthropic-messages"> {
-	return buildModel({
+const model = (id: string, baseUrl = "https://api.anthropic.com") =>
+	testModel({
 		id,
-		name: id,
 		api: "anthropic-messages",
 		provider: "anthropic",
-		baseUrl: "https://api.anthropic.com",
+		baseUrl,
 		reasoning: true,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 8_192,
 	});
-}
-
-const CONTEXT: Context = {
-	systemPrompt: ["Stay concise."],
-	messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-};
-
-function abortedSignal(): AbortSignal {
-	const controller = new AbortController();
-	controller.abort();
-	return controller.signal;
-}
-
-type CaptureOptions = {
-	serviceTier?: ServiceTier;
-	providerSessionState?: Map<string, ProviderSessionState>;
-};
-
-function capturePayload(model: Model<"anthropic-messages">, opts: CaptureOptions): Promise<unknown> {
-	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamAnthropic(model, CONTEXT, {
+const context = { messages: [userMessage("Hi")] };
+function capture(
+	target: Model<"anthropic-messages">,
+	serviceTier: ServiceTier | undefined,
+	providerSessionState?: Map<string, ProviderSessionState>,
+): Promise<{ speed?: string }> {
+	return capturePayload(streamAnthropic, target, context, {
 		apiKey: "sk-ant-oat-test",
 		isOAuth: true,
-		signal: abortedSignal(),
-		serviceTier: opts.serviceTier,
-		providerSessionState: opts.providerSessionState,
-		onPayload: payload => resolve(payload),
+		serviceTier,
+		providerSessionState,
 	});
-	return promise;
 }
-
+const base = model("claude-opus-4-5");
 withOfficialAnthropicEndpoint();
 
-describe("Anthropic priority service tier → speed='fast'", () => {
-	it("forwards speed='fast' for any model — server decides what's supported", async () => {
-		// Not gated client-side so future model additions (Opus 4.8, Sonnet 4.x, etc.)
-		// don't need an SDK release. Server returns invalid_request_error naming the
-		// model when unsupported.
-		const payload = (await capturePayload(makeAnthropicModel("claude-opus-4-5"), {
-			serviceTier: "priority",
-		})) as { speed?: string };
-		expect(payload.speed).toBe("fast");
-	});
-
-	it("omits speed when serviceTier is unset", async () => {
-		const payload = (await capturePayload(makeAnthropicModel("claude-opus-4-7"), {
-			serviceTier: undefined,
-		})) as Record<string, unknown>;
-		expect(payload.speed).toBeUndefined();
-	});
-
-	it("omits speed for non-priority tiers (`flex`, `scale`, `auto`, `default`)", async () => {
-		for (const tier of ["flex", "scale", "auto", "default"] as const) {
-			const payload = (await capturePayload(makeAnthropicModel("claude-opus-4-7"), {
-				serviceTier: tier,
-			})) as Record<string, unknown>;
-			expect(payload.speed).toBeUndefined();
-		}
-	});
-	describe("provider-session fallback scope", () => {
-		function stateKey(model: Model<"anthropic-messages">): string {
-			return `anthropic-messages:${model.baseUrl}\u0000${model.id}`;
-		}
-
-		it("inspects the exact model and endpoint fallback without bleeding to other requests", async () => {
-			const model = makeAnthropicModel("claude-opus-4-7");
-			const otherModel = makeAnthropicModel("claude-opus-4-6");
-			const otherEndpoint = buildModel({
-				...model,
-				id: model.id,
-				name: `${model.id} gateway`,
-				baseUrl: "https://gateway.example/v1",
-			});
-			const state = new Map<string, ProviderSessionState>();
-			state.set(stateKey(model), {
-				strictToolsDisabled: false,
-				fastModeDisabled: true,
-				replayUnsignedThinkingDisabled: false,
-				close: () => {},
-			} as ProviderSessionState);
-
-			const matching = (await capturePayload(model, {
-				serviceTier: "priority",
-				providerSessionState: state,
-			})) as Record<string, unknown>;
-			const differentModel = (await capturePayload(otherModel, {
-				serviceTier: "priority",
-				providerSessionState: state,
-			})) as Record<string, unknown>;
-			const differentEndpoint = (await capturePayload(otherEndpoint, {
-				serviceTier: "priority",
-				providerSessionState: state,
-			})) as Record<string, unknown>;
-
-			expect(isAnthropicFastModeFallbackDisabled(state, model)).toBe(true);
-			expect(isAnthropicFastModeFallbackDisabled(state, otherModel)).toBe(false);
-			expect(isAnthropicFastModeFallbackDisabled(state, otherEndpoint)).toBe(false);
-			expect(matching.speed).toBeUndefined();
-			expect(differentModel.speed).toBe("fast");
-			expect(differentEndpoint.speed).toBe("fast");
-		});
-	});
+it.each([
+	["priority", "fast"],
+	[undefined, undefined],
+	["flex", undefined],
+	["scale", undefined],
+	["auto", undefined],
+	["default", undefined],
+] as const)("maps only priority to fast speed, not %s", async (tier, expected) => {
+	expect((await capture(base, tier)).speed).toBe(expected);
 });
 
-describe("clearAnthropicFastModeFallback", () => {
-	it("is a no-op when the anthropic state entry hasn't been materialized", () => {
-		const map = new Map<string, ProviderSessionState>();
-		clearAnthropicFastModeFallback(map);
-		expect(map.size).toBe(0);
-	});
-
-	it("flips fastModeDisabled back to false without touching unrelated flags", () => {
-		const map = new Map<string, ProviderSessionState>();
-		const state = {
-			strictToolsDisabled: true,
-			fastModeDisabled: true,
-			close: () => {},
-		} as ProviderSessionState & { strictToolsDisabled: boolean; fastModeDisabled: boolean };
-		map.set("anthropic-messages", state);
-
-		clearAnthropicFastModeFallback(map);
-
-		expect(state.fastModeDisabled).toBe(false);
-		// Strict-tools learning survives — only the fast-mode flag is reset.
-		expect(state.strictToolsDisabled).toBe(true);
-	});
-});
-
-describe("isFastModeUnsupported", () => {
-	function makeStatusError(status: number, message: string): Error {
-		const err = new Error(message) as Error & { status: number };
-		err.status = status;
-		return err;
+it("scopes learned fast-mode fallback to the exact model and endpoint", async () => {
+	const scoped = model("claude-opus-4-7");
+	const state = new Map<string, ProviderSessionState>();
+	state.set(`anthropic-messages:${scoped.baseUrl}\u0000${scoped.id}`, {
+		strictToolsDisabled: false,
+		fastModeDisabled: true,
+		replayUnsignedThinkingDisabled: false,
+		close() {},
+	} as ProviderSessionState);
+	for (const [target, disabled] of [
+		[scoped, true],
+		[base, false],
+		[model(scoped.id, "https://gateway.example/v1"), false],
+	] as const) {
+		expect(isAnthropicFastModeFallbackDisabled(state, target)).toBe(disabled);
+		expect((await capture(target, "priority", state)).speed).toBe(disabled ? undefined : "fast");
 	}
+});
 
-	it("detects 400 invalid_request_error when the model rejects `speed`", () => {
-		const err = makeStatusError(
-			400,
-			'400 {"type":"error","error":{"type":"invalid_request_error","message":"\'claude-opus-4-5-20251101\' does not support the `speed` parameter."}}',
-		);
-		expect(isFastModeUnsupported(err)).toBe(true);
-	});
+it("clears only fast-mode learning and does not materialize an unused session", () => {
+	const map = new Map<string, ProviderSessionState>();
+	clearAnthropicFastModeFallback(map);
+	expect(map.size).toBe(0);
+	const state = { fastModeDisabled: true, strictToolsDisabled: true, close() {} };
+	map.set("anthropic-messages", state as ProviderSessionState);
+	clearAnthropicFastModeFallback(map);
+	expect(state).toMatchObject({ fastModeDisabled: false, strictToolsDisabled: true });
+});
 
-	it("detects 429 rate_limit_error when fast mode requires extra usage", () => {
-		// Regression: prior to this fix, 429 with rate_limit_error fell through to
-		// the generic retry path and looped forever instead of dropping `speed: fast`.
-		const err = makeStatusError(
-			429,
-			'429 {"type":"error","error":{"type":"rate_limit_error","message":"Extra usage is required for fast mode."}}',
-		);
-		expect(isFastModeUnsupported(err)).toBe(true);
-	});
-
-	it("ignores unrelated 429 rate limits", () => {
-		const err = makeStatusError(
-			429,
-			'429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of requests has exceeded your account\'s rate limit."}}',
-		);
-		expect(isFastModeUnsupported(err)).toBe(false);
-	});
-
-	it("ignores unrelated 400 invalid_request errors", () => {
-		const err = makeStatusError(
-			400,
-			'400 {"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
-		);
-		expect(isFastModeUnsupported(err)).toBe(false);
-	});
+it.each([
+	[400, "invalid_request_error", "'claude-opus-4-5-20251101' does not support the `speed` parameter.", true],
+	[429, "rate_limit_error", "Extra usage is required for fast mode.", true],
+	[429, "rate_limit_error", "Number of requests has exceeded your account's rate limit.", false],
+	[400, "invalid_request_error", "messages: at least one message is required", false],
+] as const)("recognizes only fast-mode-specific errors: %d %s %s", (status, type, message, expected) => {
+	const body = { type: "error", error: { type, message } };
+	const error = Object.assign(new Error(`${status} ${JSON.stringify(body)}`), { status });
+	expect(isFastModeUnsupported(error)).toBe(expected);
 });
