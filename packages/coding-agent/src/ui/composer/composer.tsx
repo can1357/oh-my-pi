@@ -1570,12 +1570,12 @@ export class Composer {
 	}
 
 	/**
-	 * What is typed for the open mention and where it sits in the draft (right after the trigger
-	 * character up to the caret), read from the draft as it is now (reactive) so the picker's search
-	 * follows a keystroke without waiting for its completion. The snapshot's while the draft from
-	 * the mention's start to the caret is no longer one token: the popup is closing then.
+	 * What is typed for the open mention (right after the trigger character up to the caret), read
+	 * from the draft as it is now (reactive) so the picker's search follows a keystroke without
+	 * waiting for its completion. The snapshot's while the draft from the mention's start to the
+	 * caret is no longer one token: the popup is closing then.
 	 */
-	#mentionQuery(open: Completion, palette: MentionPaletteView): { typed: string; range: [number, number] } {
+	#mentionQuery(open: Completion, palette: MentionPaletteView): string {
 		const cursor = this.#cursor();
 		const start = open.mentionStart ?? cursor - open.prefix.length;
 		const shown = mentionTypedPart(palette.trigger, palette.prefix);
@@ -1584,9 +1584,7 @@ export class Composer {
 		const body = draft.slice(live.from);
 		// A quoted path (`@"my file`) is one token with its blanks.
 		const oneToken = body.startsWith('"') || !/\s/.test(body);
-		if (oneToken && draft.slice(0, live.from) === palette.prefix.slice(0, shown.from))
-			return { typed: live.typed, range: [start + live.from, cursor] };
-		return { typed: shown.typed, range: [start + shown.from, start + palette.prefix.length] };
+		return oneToken && draft.slice(0, live.from) === palette.prefix.slice(0, shown.from) ? live.typed : shown.typed;
 	}
 
 	/**
@@ -1600,7 +1598,7 @@ export class Composer {
 		const from = cursor - open.prefix.length;
 		if (!palette || open.revision !== this.#revision || this.#text().slice(Math.max(0, from), cursor) !== open.prefix)
 			return false;
-		const { typed } = this.#mentionQuery(open, palette);
+		const typed = this.#mentionQuery(open, palette);
 		if (typed === "") return false;
 		const pinned = this.#filesAt === from;
 		this.#change(cursor - typed.length, cursor, "", cursor - typed.length, "edit");
@@ -1799,8 +1797,10 @@ export class Composer {
 				this.#closeCompletion();
 				return true;
 			}
-			// Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes.
-			if ((tab || key.id === "shift+tab") && this.#cycleMentionScope(open, tab ? 1 : -1)) return true;
+			// Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes, until
+			// a row is highlighted by hand, which Tab then picks.
+			if (((tab && !open.chosen) || key.id === "shift+tab") && this.#cycleMentionScope(open, tab ? 1 : -1))
+				return true;
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {
@@ -2321,12 +2321,12 @@ export class Composer {
 						density="snug"
 						layout="rows"
 						search="bar"
-						query={typed.typed}
+						query={typed}
 						placeholder={scopeLabel ?? "Search"}
 						scopes={palette.scopes}
 						scope={palette.scope}
 						preview="none"
-						anchor={{ caret: "line/input", query: typed.range }}
+						anchor={{ caret: "line/input" }}
 						columns={palette.columns}
 						items={renderedPickerItems}
 						order={palette.order}
