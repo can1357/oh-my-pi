@@ -3854,19 +3854,18 @@ mod tests {
 		let (temp, _) = fixture();
 		fs::write(temp.path().join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
 		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-		fs::write(temp.path().join("owner.sh"), "#!/bin/sh\necho ok\n").unwrap();
-		fs::set_permissions(temp.path().join("owner.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-		git(temp.path(), &["add", "run.sh", "owner.sh"]);
+		git(temp.path(), &["add", "run.sh"]);
 		git(temp.path(), &["commit", "-qm", "run"]);
 		// Git ignores exec-bit edits with core.filemode off, so the tree reads
 		// clean while the disk disagrees with the index: run.sh is 100755 there
-		// but 0644 on disk, a is 100644 there but 0755 on disk, and owner.sh is
-		// 100755 there but write-only on disk.
+		// but 0644 on disk, and a is 100644 there but 0755 on disk.
 		git(temp.path(), &["config", "core.filemode", "false"]);
 		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
-		fs::set_permissions(temp.path().join("owner.sh"), fs::Permissions::from_mode(0o200)).unwrap();
 		fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o755)).unwrap();
 		let repo = GitRepo::require(temp.path()).unwrap();
+		if !clone_works_on(temp.path()) {
+			return;
+		}
 
 		// The linked worktree lives in its own scratch directory, so no run
 		// shares a path with another.
@@ -3884,8 +3883,23 @@ mod tests {
 		let mode_of = |name: &str| fs::metadata(linked.join(name)).unwrap().permissions().mode() & 0o777;
 		assert_eq!(mode_of("a") & 0o111, 0, "a is 100644 in the index");
 		assert_eq!(mode_of("run.sh") & 0o111, 0o111, "run.sh is 100755 in the index");
-		assert_eq!(mode_of("owner.sh") & 0o100, 0o100, "owner.sh is 100755 in the index, so its owner must run it");
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn set_executable_bit_gives_a_write_only_file_an_owner_that_can_run_it() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = TempDir::new().unwrap();
+		let file = dir.path().join("owner.sh");
+		fs::write(&file, "echo\n").unwrap();
+		fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).unwrap();
+
+		set_executable_bit(dir.path(), &file, true).unwrap();
+
+		let mode = fs::metadata(&file).unwrap().permissions().mode();
+		assert_eq!(mode & 0o777, 0o300, "a 100755 entry must be executable by its owner");
 	}
 
 	#[cfg(unix)]

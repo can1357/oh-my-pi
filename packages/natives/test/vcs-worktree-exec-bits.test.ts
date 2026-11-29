@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -20,6 +21,23 @@ async function runGit(cwd: string, ...args: string[]): Promise<void> {
 	const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
 	if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${stderr}`);
 }
+
+/**
+ * Whether a copy-on-write clone works in the temp dir. Linux's clone backend fails with EOPNOTSUPP
+ * on filesystems without reflinks, and then worktreeAdd falls back to a checkout.
+ */
+function canClone(dir: string): boolean {
+	const probe = mkdtempSync(path.join(dir, "pi-natives-exec-bits-probe-"));
+	try {
+		const src = path.join(probe, "src");
+		writeFileSync(src, "probe\n");
+		const flag = process.platform === "darwin" ? "-c" : "--reflink=always";
+		return Bun.spawnSync(["cp", flag, src, path.join(probe, "dst")]).exitCode === 0;
+	} finally {
+		rmSync(probe, { recursive: true, force: true });
+	}
+}
+const cloneWorks = process.platform !== "win32" && canClone(os.tmpdir());
 
 async function execBit(file: string): Promise<boolean> {
 	return ((await fs.stat(file)).mode & 0o111) !== 0;
@@ -52,7 +70,7 @@ function newWorktreePath(parent: string): string {
 
 // Git's executable bit is a POSIX mode; Windows has no equivalent to check.
 describe.skipIf(process.platform === "win32")("worktreeAdd exec bits", () => {
-	test("clone takes each tracked file's executable bit from the index, as git checkout does", async () => {
+	test.skipIf(!cloneWorks)("clone takes each tracked file's executable bit from the index, as git checkout does", async () => {
 		const source = await sourceWithExecBitEdits();
 		const worktree = newWorktreePath(await tempDir("pi-natives-exec-bits-clone-"));
 		const repo = git(source);
