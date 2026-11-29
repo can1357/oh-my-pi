@@ -1,43 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 
-/**
- * Defends the contract every oneshot LLM call site now depends on:
- * `completeSimple` reports a transient provider failure by RESOLVING with
- * `stopReason: "error"` rather than throwing, so a retry layer that only
- * catches exceptions silently never fires. Before this helper, an Anthropic
- * `overloaded_error` / 429 / 529 on a summary, title, handoff or image
- * description failed on the first blip — or was swallowed into `null`, making a
- * transient overload indistinguishable from a legitimate empty result.
- *
- * These tests pin the four properties the call sites rely on: transient
- * error-stops are re-issued, non-transient ones are not, the final failure is
- * handed back unchanged (so existing `null`/throw fallbacks still work), and a
- * caller abort wins immediately.
- */
-
-const emptyUsage = (): Usage =>
-	({
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	}) as unknown as Usage;
+import { assistant } from "./helpers/tai7";
 
 function message(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-6",
-		usage: emptyUsage(),
-		stopReason: "stop",
-		timestamp: 0,
-		...overrides,
-	} as AssistantMessage;
+	return assistant([], { model: "claude-sonnet-4-6", ...overrides });
 }
 
 const overloaded = (): AssistantMessage =>
@@ -54,41 +22,14 @@ const rateLimited = (): AssistantMessage =>
 const fast = { baseDelayMs: 1, maxAttempts: 3 } as const;
 
 describe("retryTransientCompletion", () => {
-	it("re-issues an Anthropic 529 error-stop and returns the eventual success", async () => {
-		const results = [overloaded(), overloaded(), message({ stopReason: "stop" })];
+	it.each([
+		[529, overloaded(), 2],
+		[429, rateLimited(), 1],
+		[503, message({ stopReason: "error", errorStatus: 503, errorMessage: "request failed" }), 1],
+	] as const)("retries an HTTP %s error-stop", async (_status, failure, retries) => {
 		let calls = 0;
-		const final = await retryTransientCompletion(() => {
-			calls += 1;
-			return Promise.resolve(results.shift()!);
-		}, fast);
-
-		expect(calls).toBe(3);
-		expect(final.stopReason).toBe("stop");
-	});
-
-	it("re-issues a 429 rate-limit error-stop", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(() => {
-			calls += 1;
-			return Promise.resolve(calls === 1 ? rateLimited() : message());
-		}, fast);
-
-		expect(calls).toBe(2);
-		expect(final.stopReason).toBe("stop");
-	});
-
-	it("re-issues a status-only 503 error-stop", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(() => {
-			calls += 1;
-			return Promise.resolve(
-				calls === 1
-					? message({ stopReason: "error", errorStatus: 503, errorMessage: "request failed" })
-					: message(),
-			);
-		}, fast);
-
-		expect(calls).toBe(2);
+		const final = await retryTransientCompletion(async () => (++calls <= retries ? failure : message()), fast);
+		expect(calls).toBe(retries + 1);
 		expect(final.stopReason).toBe("stop");
 	});
 
@@ -104,89 +45,20 @@ describe("retryTransientCompletion", () => {
 		expect(final.errorMessage).toContain("overloaded_error");
 	});
 
-	it("does not retry a non-transient provider error", async () => {
+	it.each([
+		[400, "invalid_request_error: messages: at least one message is required"],
+		[400, "invalid_request_error: prompt is too long: 3059586 tokens > 1000000 maximum"],
+		[413, "Provider returned error: 413 Payload Too Large"],
+		[500, "failed to parse tool call arguments as JSON"],
+	] as const)("does not retry deterministic HTTP %s errors: %s", async (errorStatus, errorMessage) => {
+		const failure = message({ stopReason: "error", errorStatus, errorMessage });
 		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					message({
-						stopReason: "error",
-						errorStatus: 400,
-						errorMessage: "invalid_request_error: messages: at least one message is required",
-					}),
-				);
-			},
-			{ ...fast, maxAttempts: 5 },
-		);
-
+		const final = await retryTransientCompletion(async () => {
+			calls++;
+			return failure;
+		}, fast);
 		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
-	});
-
-	it("does not retry an input the model cannot fit", async () => {
-		// A oneshot replays a fixed prompt: the same overflow comes back every
-		// attempt, so the retries only delay the caller's fallback. Observed live
-		// as 10 identical 3M-token compaction summarization calls.
-		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					message({
-						stopReason: "error",
-						errorStatus: 400,
-						errorMessage:
-							"invalid_request_error: prompt is too long: 3059586 tokens > 1000000 maximum (raw-http-request=/logs/1787022540720-3o503gxo48bvb.json)",
-					}),
-				);
-			},
-			{ ...fast, maxAttempts: 5 },
-		);
-
-		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
-	});
-
-	it("does not retry a transient-wrapped payload rejection", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					message({
-						stopReason: "error",
-						errorStatus: 413,
-						errorMessage: "Provider returned error: 413 Payload Too Large",
-					}),
-				);
-			},
-			{ ...fast, maxAttempts: 5 },
-		);
-
-		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
-		expect(final.errorMessage).toContain("413");
-	});
-
-	it("does not retry a deterministic llama.cpp tool-call parse failure reported as 500", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					message({
-						stopReason: "error",
-						errorStatus: 500,
-						errorMessage: "failed to parse tool call arguments as JSON",
-					}),
-				);
-			},
-			{ ...fast, maxAttempts: 5 },
-		);
-
-		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
+		expect(final).toBe(failure);
 	});
 
 	it("retries a thrown transient error and rethrows the last one when exhausted", async () => {
@@ -265,159 +137,44 @@ describe("retryTransientCompletion", () => {
 		expect(calls).toBe(1);
 	});
 
-	it("reports each retry through onRetry so callers can log the wait", async () => {
-		const seen: number[] = [];
+	it.each([
+		["response header", "too many requests", { "retry-after-ms": "120" }, 120],
+		["canonical suffix", "too many requests retry-after-ms=5", undefined, 5],
+		["long delay in text", "please retry in 600s", undefined, undefined],
+		["long canonical suffix", "too many requests retry-after-ms=12000", undefined, undefined],
+		["long response header", "too many requests", { "retry-after": "300" }, undefined],
+	] as const)("applies the retry delay cap to %s", async (_label, detail, headers, delayMs) => {
 		let calls = 0;
-		await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(calls === 1 ? overloaded() : message());
-			},
-			{ ...fast, onRetry: info => seen.push(info.attempt) },
-		);
-
-		expect(seen).toEqual([1]);
-	});
-
-	it("surfaces the failure instead of parking when the provider asks for longer than maxDelayMs", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					message({
-						stopReason: "error",
-						errorStatus: 429,
-						errorMessage: "rate_limit_error: please retry in 600s",
-					}),
-				);
-			},
-			{ ...fast, maxDelayMs: 1_000 },
-		);
-
-		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
-	});
-
-	it("honors a retry-after-ms response header over the backoff floor", async () => {
-		// The header is the only place a real Anthropic 429 carries its wait: the
-		// resolved AssistantMessage has no headers, so a helper that reads only the
-		// error text would silently fall back to plain backoff.
-		let calls = 0;
-		let observedDelay = -1;
-		await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(calls === 1 ? rateLimited() : message());
-			},
-			{
-				maxAttempts: 2,
-				baseDelayMs: 1,
-				getResponseHeaders: () => ({ "retry-after-ms": "120" }),
-				onRetry: info => {
-					observedDelay = info.delayMs;
-				},
-			},
-		);
-
-		expect(calls).toBe(2);
-		expect(observedDelay).toBe(120);
-	});
-
-	it("honors the canonical retry-after-ms error-message suffix", async () => {
-		let calls = 0;
-		let observedDelay = -1;
-		await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					calls === 1
-						? message({
-								stopReason: "error",
-								errorStatus: 429,
-								errorMessage: "rate_limit_error: too many requests retry-after-ms=5",
-							})
-						: message(),
-				);
-			},
-			{
-				maxAttempts: 2,
-				baseDelayMs: 1,
-				onRetry: info => {
-					observedDelay = info.delayMs;
-				},
-			},
-		);
-
-		expect(calls).toBe(2);
-		expect(observedDelay).toBe(5);
-	});
-
-	it("surfaces a canonical retry-after-ms suffix above maxDelayMs", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(
-					message({
-						stopReason: "error",
-						errorStatus: 429,
-						errorMessage: "rate_limit_error: too many requests retry-after-ms=12000",
-					}),
-				);
-			},
-			{ ...fast, maxDelayMs: 1_000 },
-		);
-
-		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
-	});
-
-	it("surfaces the failure when a retry-after header exceeds maxDelayMs", async () => {
-		let calls = 0;
-		const final = await retryTransientCompletion(
-			() => {
-				calls += 1;
-				return Promise.resolve(rateLimited());
-			},
-			{
-				maxAttempts: 3,
-				baseDelayMs: 1,
-				maxDelayMs: 1_000,
-				getResponseHeaders: () => ({ "retry-after": "300" }),
-			},
-		);
-
-		expect(calls).toBe(1);
-		expect(final.stopReason).toBe("error");
+		const waits: { attempt: number; delayMs: number }[] = [];
+		const failure = message({ stopReason: "error", errorStatus: 429, errorMessage: `rate_limit_error: ${detail}` });
+		const outcome = await retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+			...fast,
+			maxDelayMs: 1_000,
+			getResponseHeaders: () => headers,
+			onRetry: ({ attempt, delayMs }) => waits.push({ attempt, delayMs }),
+		});
+		expect(calls).toBe(delayMs === undefined ? 1 : 2);
+		expect(waits).toEqual(delayMs === undefined ? [] : [{ attempt: 1, delayMs }]);
+		if (delayMs === undefined) expect(outcome).toBe(failure);
+		else expect(outcome.stopReason).toBe("stop");
 	});
 
 	it("recovers retry-after from a thrown provider error's own headers", async () => {
 		let calls = 0;
-		let observedDelay = -1;
+		const delays: number[] = [];
 		const attempt = retryTransientCompletion(
 			() => {
-				calls += 1;
-				const error = new Error("529 overloaded_error: Overloaded") as Error & {
-					status?: number;
-					headers?: Record<string, string>;
-				};
-				error.status = 529;
-				error.headers = { "retry-after-ms": "90" };
-				throw error;
+				calls++;
+				throw Object.assign(new Error("529 overloaded_error: Overloaded"), {
+					status: 529,
+					headers: { "retry-after-ms": "90" },
+				});
 			},
-			{
-				maxAttempts: 2,
-				baseDelayMs: 1,
-				onRetry: info => {
-					observedDelay = info.delayMs;
-				},
-			},
+			{ ...fast, maxAttempts: 2, onRetry: info => delays.push(info.delayMs) },
 		);
-
 		await expect(attempt).rejects.toThrow(/overloaded_error/);
 		expect(calls).toBe(2);
-		expect(observedDelay).toBe(90);
+		expect(delays).toEqual([90]);
 	});
 
 	it("applies the provider reset-timezone policy to a naive absolute reset", async () => {
