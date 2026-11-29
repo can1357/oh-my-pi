@@ -18,10 +18,6 @@ It reflects the current implementation, including partial semantics and metadata
 - [`packages/coding-agent/src/discovery/omp-plugins.ts`](../packages/coding-agent/src/discovery/omp-plugins.ts)
 - [`packages/coding-agent/src/discovery/builtin-defaults.ts`](../packages/coding-agent/src/discovery/builtin-defaults.ts)
 - [`packages/coding-agent/src/discovery/agents.ts`](../packages/coding-agent/src/discovery/agents.ts)
-- [`packages/coding-agent/src/discovery/github.ts`](../packages/coding-agent/src/discovery/github.ts)
-- [`packages/coding-agent/src/discovery/cursor.ts`](../packages/coding-agent/src/discovery/cursor.ts)
-- [`packages/coding-agent/src/discovery/windsurf.ts`](../packages/coding-agent/src/discovery/windsurf.ts)
-- [`packages/coding-agent/src/discovery/cline.ts`](../packages/coding-agent/src/discovery/cline.ts)
 - [`packages/coding-agent/src/sdk.ts`](../packages/coding-agent/src/sdk.ts)
 - [`packages/coding-agent/src/system-prompt.ts`](../packages/coding-agent/src/system-prompt.ts)
 - [`packages/coding-agent/src/internal-urls/rule-protocol.ts`](../packages/coding-agent/src/internal-urls/rule-protocol.ts)
@@ -48,6 +44,7 @@ interface Rule {
 	scope?: string[];
 	agents?: string[];
 	interruptMode?: "never" | "prose-only" | "tool-only" | "always";
+	repeatMode?: "once" | "after-gap" | "always";
 	_source: SourceMeta;
 }
 ```
@@ -63,10 +60,6 @@ Consequence: precedence and deduplication are **name-based only**. Two different
 - `native` (priority `100`)
 - `omp-plugins` (priority `90`) — `rules/*.{md,mdc}` inside configured extension package roots, normalized via the shared `buildRuleFromMarkdown` path
 - `agents` (priority `70`)
-- `cursor` (priority `50`)
-- `windsurf` (priority `50`)
-- `cline` (priority `40`)
-- `github` (priority `30`)
 - `builtin-defaults` (priority `1`)
 
 ### Native provider (`builtin.ts`)
@@ -85,7 +78,7 @@ Normalization:
 - `name` = filename without `.md`/`.mdc`
 - frontmatter parsed via `parseFrontmatter`
 - `content` = body (frontmatter stripped)
-- `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, and `interruptMode` are parsed by `buildRuleFromMarkdown`
+- `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, `interruptMode`, and `repeatMode` are parsed by `buildRuleFromMarkdown`
 - user sticky `RULES.md` is named `RULES`; project sticky `RULES.md` is named `RULES@project`; both are forced to `alwaysApply: true`
 
 The distinct sticky names allow user and project content to coexist. Native items are appended as project rules, user rules, user sticky `RULES.md`, then project sticky `RULES.md`; an earlier regular rule with either sticky name can still shadow that sticky file.
@@ -99,64 +92,7 @@ Loads from both `.agent` and `.agents` directories:
 - project: walk upward from `cwd` to repo root, loading `<ancestor>/.agent/rules/*.{md,mdc}` and `<ancestor>/.agents/rules/*.{md,mdc}`
 - user: `~/.agent/rules/*.{md,mdc}` and `~/.agents/rules/*.{md,mdc}`
 
-Normalization uses the shared `buildRuleFromMarkdown` path: filename-derived name, stripped frontmatter body, and parsed `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, and `interruptMode`.
-
-### Cursor provider (`cursor.ts`)
-
-Loads from:
-
-- user: `~/.cursor/rules/*.{mdc,md}`
-- project: `<cwd>/.cursor/rules/*.{mdc,md}`
-
-Normalization (`transformMDCRule`):
-
-- `description`: kept only if string
-- `alwaysApply`: normalized to a boolean — `true` only when frontmatter has `alwaysApply: true` (anything else becomes `false`)
-- `globs`: accepts array (string elements only) or single string
-- `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, and `interruptMode` are parsed by shared rule helpers
-- `name` from filename without extension
-
-### Windsurf provider (`windsurf.ts`)
-
-Loads from:
-
-- user: `~/.codeium/windsurf/memories/global_rules.md` (fixed rule name `global_rules`)
-- project: `<cwd>/.windsurf/rules/*.md`
-
-Normalization:
-
-- `globs`: array-of-string or single string
-- `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, and `interruptMode` parsed by shared rule helpers
-- `name` is fixed to `global_rules` for the user global file and derived from filename for project rules
-
-### Cline provider (`cline.ts`)
-
-Searches upward from `cwd` for nearest `.clinerules`:
-
-- if directory: loads `*.md` inside it
-- if file: loads single file as rule named `clinerules`
-
-Normalization:
-
-- `globs`: array-of-string or single string
-- `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, and `interruptMode` parsed by shared rule helpers
-- `name` is fixed to `clinerules` for a `.clinerules` file and derived from filename for `.clinerules/*.md`
-
-### GitHub provider (`github.ts`)
-
-Loads `*.instructions.md` recursively from:
-
-- project: `<cwd>/.github/instructions/`
-- user: `<dir>/.github/instructions/` for every directory in the comma-separated `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`
-
-The filename without `.instructions.md` is the rule name. Shared Markdown parsing still recognizes normal OMP rule metadata, including TTSR fields. GitHub's `applyTo` is additionally normalized as follows:
-
-- a comma-separated string (or tolerated YAML array) becomes `globs`;
-- `*`, `**`, or `**/*` makes the rule always-apply and clears `globs`;
-- any other glob makes the rule non-always-apply; a missing `description` is generated from the globs;
-- missing `applyTo` produces a rulebook description plus a discovery warning.
-
-Because TTSR bucketing runs before always-apply/rulebook bucketing, a GitHub instruction carrying an accepted `condition`, `astCondition`, or `question` is still TTSR-only regardless of `applyTo`.
+Normalization uses the shared `buildRuleFromMarkdown` path: filename-derived name, stripped frontmatter body, and parsed `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, `interruptMode`, and `repeatMode`.
 
 ## 3. Frontmatter parsing behavior and ambiguity
 
@@ -183,7 +119,6 @@ Fallback limitations:
 ### Precedence model
 
 - Providers are ordered by priority descending.
-- Equal priority keeps registration order (`cursor` before `windsurf` from `discovery/index.ts`).
 - Dedup is first-wins: first encountered rule name is kept; later same-name items are marked `_shadowed` in `all` and excluded from `items`.
 
 Effective rule provider order is currently:
@@ -191,11 +126,7 @@ Effective rule provider order is currently:
 1. `native` (100)
 2. `omp-plugins` (90)
 3. `agents` (70)
-4. `cursor` (50)
-5. `windsurf` (50)
-6. `cline` (40)
-7. `github` (30)
-8. `builtin-defaults` (1)
+4. `builtin-defaults` (1)
 
 ### Intra-provider ordering caveat
 
@@ -206,10 +137,6 @@ Notable source-order differences:
 - `native` appends project `.omp/rules`, user `~/.omp/agent/rules`, user `RULES.md`, then nearest project `RULES.md`.
 - `omp-plugins` appends `rules/` results per configured extension package root.
 - `agents` appends project-walk `.agent`/`.agents` rule dirs before user home dirs.
-- `cursor` appends user then project results.
-- `windsurf` appends user `global_rules` first, then project rules.
-- `cline` loads only the nearest `.clinerules` source.
-- `github` appends cwd project instructions first, followed by each `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` entry in environment-list order.
 - `builtin-defaults` uses the embedded rule source order.
 
 ## 5. Split into Rulebook, Always-Apply, and TTSR buckets
@@ -272,7 +199,7 @@ After rule discovery in `createAgentSession` (`sdk.ts`), `bucketRules(...)` appl
    agents: main
    ```
 
-### `condition`, `astCondition`, `question`, `scope`, and `interruptMode`
+### `condition`, `astCondition`, `question`, `scope`, `interruptMode`, and `repeatMode`
 
 - `condition` is the regex TTSR trigger field; legacy `ttsr_trigger` / `ttsrTrigger` are accepted as fallback inputs during parsing. A leading `(?i)`, `(?m)`, or `(?s)` inline flag group is translated to the equivalent JavaScript `RegExp` flags.
 - `astCondition` is the ast-grep trigger field: a string or YAML sequence of structural patterns, kept verbatim (no glob inference). It matches finalized source snapshots from tools exposing `matcherEntries` or `matcherDigest` (built-in edit/write do), with language inferred from the file path. It does not run on partial streaming deltas. A rule may set `condition`, `astCondition`, or both.
@@ -310,6 +237,7 @@ After rule discovery in `createAgentSession` (`sdk.ts`), `bucketRules(...)` appl
 
 - A `condition` token that looks like a file glob becomes `tool:edit(<glob>)` and `tool:write(<glob>)` scope entries plus catch-all condition `.*`; `astCondition` tokens never trigger this shorthand.
 - `interruptMode` can override the global TTSR interrupt mode for the rule.
+- `repeatMode` can override the global TTSR repeat mode for the rule; `always` (rule-level only) re-arms the rule after each turn but never fires on the retry or continuation its own reminder spawned (see `ttsr-injection-lifecycle.md` §5).
 
 ## 7. System prompt inclusion path
 
@@ -344,7 +272,7 @@ Session-scoped prompt rebuilds re-discover rules for the current cwd, re-bucket 
 
 ## 9. Known partial / non-enforced semantics
 
-1. The rule providers currently loaded for `rules` are `native`, `omp-plugins`, `agents`, `cursor`, `windsurf`, `cline`, `github`, and embedded `builtin-defaults`; provider files for other tools may parse other config formats but do not register rule loaders.
+1. The rule providers currently loaded for `rules` are `native`, `omp-plugins`, `agents`, and embedded `builtin-defaults`; provider files for other tools may parse other config formats but do not register rule loaders.
 2. `globs` metadata is surfaced to prompt/UI and is used as a global path gate for TTSR matching, but it is not used to automatically select rulebook rules for `rule://`.
 3. Rule selection for `rule://` includes rulebook, always-apply, and registered TTSR rules (so a triggered TTSR rule can be re-read), but not rules that registered no condition and carry neither a description nor `alwaysApply`.
 4. Discovery warnings (`loadCapability("rules").warnings`) are produced but `createAgentSession` does not currently surface/log them in this path.

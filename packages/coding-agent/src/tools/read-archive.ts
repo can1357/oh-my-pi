@@ -1,20 +1,13 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import {
-	type ArchiveFormat,
-	type ArchiveReader,
-	formatArchiveEntryLines,
-	openArchive,
-	parseArchivePathCandidates,
-} from "@oh-my-pi/pi-utils/ar";
+import { type ImageMetadata, parseImageMetadata, TempDir } from "@oh-my-pi/pi-utils";
+import { type ArchiveFormat, type ArchiveReader, formatArchiveEntryLines, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
-import { truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
-import { resolveReadPath } from "./path-utils";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import { truncateHead } from "./streaming-output";
+import type { ResolvedArchiveReadPath } from "./read-archive-path";
+import type { ReadToolDetails } from "./details/read";
 import {
 	buildInMemorySelectorResult,
 	decodeUtf8Text,
@@ -22,25 +15,26 @@ import {
 	prependSuffixResolutionNotice,
 	toReadTruncationStats,
 } from "./read-format";
-import {
-	findSuffixMatchCached,
-	isNotFoundError,
-	isRemoteMountPath,
-	type SuffixMatchCache,
-} from "./read-path-resolution";
 import { isMultiRange, type ParsedSelector, parseSel, resolveTailSelector, selToOffsetLimit } from "./read-selector";
 import { type PdfImageReadTarget, type PdfPageReadOptions, splitPdfImageReadPath } from "./read-pdf";
 import { cfgReadRenderMarkdown } from "./settings";
-import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
+import { formatBytes } from "@oh-my-pi/pi-utils";
 import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
+import { parseJsonSelector, readJson, splitJsonQueryTarget } from "./read-json";
 
-interface ResolvedArchiveReadPath {
+export { resolveArchiveReadPath } from "./read-archive-path";
+
+/** An image member, materialized for the read tool's image loader. */
+export interface ArchiveImageReadOptions {
+	readPath: string;
 	absolutePath: string;
-	archiveSubPath: string;
-	suffixResolution?: { from: string; to: string };
+	mimeType: string;
+	imageMetadata: ImageMetadata;
+	fileSize: number;
+	signal?: AbortSignal;
 }
 
 /**
@@ -72,14 +66,15 @@ const archiveReaderCache = new LRUCache<string, CachedArchiveReader>({
 	sizeCalculation: cached => Math.max(1, cached.entryCount),
 });
 
-async function openArchiveCached(absolutePath: string): Promise<ArchiveReader> {
+async function openArchiveCached(absolutePath: string, format?: ArchiveFormat): Promise<ArchiveReader> {
+	const source = format ? { path: absolutePath, format } : absolutePath;
 	// The clock is read before the stat, so a change landing between the two counts as recent.
 	const checkedAtMs = Date.now();
 	// A vanished or unreadable archive is reported by the opener, as it always has been.
 	const stat = await Bun.file(absolutePath)
 		.stat()
 		.catch(() => null);
-	if (!stat) return openArchive(absolutePath);
+	if (!stat) return openArchive(source);
 	const cached = archiveReaderCache.get(absolutePath);
 	if (
 		cached &&
@@ -90,7 +85,7 @@ async function openArchiveCached(absolutePath: string): Promise<ArchiveReader> {
 	) {
 		return cached.reader;
 	}
-	const reader = await openArchive(absolutePath);
+	const reader = await openArchive(source);
 	if (!CACHEABLE_ARCHIVE_FORMATS[reader.format] || checkedAtMs - stat.ctimeMs < RACY_STAMP_WINDOW_MS) {
 		archiveReaderCache.delete(absolutePath);
 		return reader;
@@ -107,52 +102,6 @@ async function openArchiveCached(absolutePath: string): Promise<ArchiveReader> {
 	});
 	return reader;
 }
-export async function resolveArchiveReadPath(
-	session: ToolSession,
-	readPath: string,
-	suffixCache: SuffixMatchCache,
-	signal?: AbortSignal,
-): Promise<ResolvedArchiveReadPath | null> {
-	const candidates = parseArchivePathCandidates(readPath);
-	for (const candidate of candidates) {
-		let absolutePath = resolveReadPath(candidate.archivePath, session.cwd);
-		let suffixResolution: { from: string; to: string } | undefined;
-
-		try {
-			const stat = await Bun.file(absolutePath).stat();
-			if (stat.isDirectory()) continue;
-			return {
-				absolutePath,
-				archiveSubPath: candidate.archivePath === readPath ? "" : candidate.subPath,
-				suffixResolution,
-			};
-		} catch (error) {
-			if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
-
-			const suffixMatch = await findSuffixMatchCached(session, suffixCache, candidate.archivePath, signal);
-			if (!suffixMatch) continue;
-
-			try {
-				const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
-				if (retryStat.isDirectory()) continue;
-
-				absolutePath = suffixMatch.absolutePath;
-				suffixResolution = { from: candidate.archivePath, to: suffixMatch.displayPath };
-				return {
-					absolutePath,
-					archiveSubPath: candidate.archivePath === readPath ? "" : candidate.subPath,
-					suffixResolution,
-				};
-			} catch (retryError) {
-				if (!isNotFoundError(retryError)) {
-					throw retryError;
-				}
-			}
-		}
-	}
-
-	return null;
-}
 async function readArchiveDirectory(
 	archive: ArchiveReader,
 	archivePath: string,
@@ -163,27 +112,27 @@ async function readArchiveDirectory(
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	const DEFAULT_LIMIT = 500;
 	const allEntries = archive.listDirectory(subPath);
-	// Selectors address entries with line semantics: `a.zip:dir:50` starts the
+	// Selectors address entries with line semantics: `a.zip:dir:50-` starts the
 	// listing at the 50th entry, `a.zip:dir:-20` lists the last 20.
 	const { offset, limit } = selToOffsetLimit(resolveTailSelector(sel, allEntries.length));
 	const effectiveLimit = limit ?? DEFAULT_LIMIT;
 	const entries = offset !== undefined && offset > 1 ? allEntries.slice(offset - 1) : allEntries;
 
-	const listLimit = applyListLimit(entries, { limit: effectiveLimit });
-	const limitedEntries = listLimit.items;
-	const limitMeta = listLimit.meta;
-
-	for (let index = 0; index < limitedEntries.length; index++) {
-		throwIfAborted(signal);
-	}
+	const limitedEntries = entries.slice(0, effectiveLimit);
+	throwIfAborted(signal);
 	const results = formatArchiveEntryLines(limitedEntries);
 
-	const output = results.length > 0 ? results.join("\n") : "(empty archive directory)";
+	let output = results.length > 0 ? results.join("\n") : "(empty archive directory)";
+	const remaining = limit === undefined ? entries.length - limitedEntries.length : 0;
+	if (remaining > 0) {
+		const next = (offset ?? 1) + limitedEntries.length;
+		output += `\n\n[${remaining} more entries in listing. Use :${next}- to continue]`;
+	}
 	const text = prependSuffixResolutionNotice(output, details.suffixResolution);
 	const truncation = truncateHead(text, { maxLines: Number.MAX_SAFE_INTEGER });
 	const directoryDetails: ReadToolDetails = { ...details, isDirectory: true };
 	const resultBuilder = toolResult<ReadToolDetails>(directoryDetails).text(truncation.content);
-	resultBuilder.sourcePath(archivePath).limits({ resultLimit: limitMeta.resultLimit?.reached });
+	resultBuilder.sourcePath(archivePath);
 	if (truncation.truncated) {
 		directoryDetails.truncation = toReadTruncationStats(truncation);
 		resultBuilder.truncation(truncation, { direction: "head" });
@@ -194,13 +143,14 @@ async function readArchiveDirectory(
 export async function readArchive(
 	session: ToolSession,
 	readPath: string,
-	parsedSel: ParsedSelector,
+	lineSelector: string | undefined,
 	resolvedArchivePath: ResolvedArchiveReadPath,
 	readPdfPage: (options: PdfPageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
+	readImage: (options: ArchiveImageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
-	const archive = await openArchiveCached(resolvedArchivePath.absolutePath);
+	const archive = await openArchiveCached(resolvedArchivePath.absolutePath, resolvedArchivePath.format);
 	throwIfAborted(signal);
 
 	const details: ReadToolDetails = markMarkdownContentType(
@@ -213,9 +163,16 @@ export async function readArchive(
 	);
 
 	let archiveSubPath = resolvedArchivePath.archiveSubPath;
-	let sel = parsedSel;
+	let sel = parseSel(lineSelector);
 	let pdfImageRead: PdfImageReadTarget | null = null;
 	let node = archive.getNode(archiveSubPath);
+	// A literal member containing `?` wins; only a miss admits a JSON query.
+	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
+	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
+	if (jsonTarget && jsonSelector) {
+		archiveSubPath = jsonTarget.jsonPath;
+		node = archive.getNode(archiveSubPath);
+	}
 	if (!node && archiveSubPath) {
 		// `archive.zip:500` / `archive.zip:raw`: the whole subPath is a
 		// selector on the archive root, not a member name. Member names take
@@ -241,6 +198,9 @@ export async function readArchive(
 	}
 
 	if (node.isDirectory) {
+		if (jsonSelector) {
+			throw new ToolError("JSON selectors require a text archive member, not a directory.");
+		}
 		if (isMultiRange(sel)) {
 			throw new ToolError("Multi-range line selectors are not supported for archive directory listings.");
 		}
@@ -250,6 +210,9 @@ export async function readArchive(
 	const entry = await archive.readFile(archiveSubPath);
 	throwIfAborted(signal);
 	if (entry.path.toLowerCase().endsWith(".pdf")) {
+		if (jsonSelector) {
+			throw new ToolError("JSON selectors require a text archive member, not a PDF.");
+		}
 		const memberPath = `${resolvedArchivePath.absolutePath}:${entry.path}`;
 		const pdfDetails: ReadToolDetails = { ...details, resolvedPath: memberPath, fileSize: entry.size };
 		if (pdfImageRead) {
@@ -299,6 +262,29 @@ export async function readArchive(
 	}
 	const text = decodeUtf8Text(entry.bytes);
 	if (text === null) {
+		if (jsonSelector) {
+			throw new ToolError("JSON selectors require a text archive member, not a binary entry.");
+		}
+		const imageMetadata = sel.kind === "none" ? parseImageMetadata(entry.bytes) : null;
+		if (imageMetadata?.mimeType) {
+			// The image loader reads files: the selected member gets an owned name, never its archive path.
+			await using scratch = await TempDir.create("@omp-read-archive-image-");
+			const imagePath = scratch.join("member");
+			await Bun.write(imagePath, entry.bytes);
+			const result = await readImage({
+				readPath,
+				absolutePath: imagePath,
+				mimeType: imageMetadata.mimeType,
+				imageMetadata,
+				fileSize: entry.size,
+				signal,
+			});
+			const memberPath = `${resolvedArchivePath.absolutePath}:${entry.path}`;
+			return toolResult<ReadToolDetails>({ ...result.details, ...details, resolvedPath: memberPath })
+				.content(result.content)
+				.sourcePath(memberPath)
+				.done();
+		}
 		return toolResult<ReadToolDetails>(details)
 			.text(
 				prependSuffixResolutionNotice(
@@ -308,6 +294,20 @@ export async function readArchive(
 			)
 			.sourcePath(resolvedArchivePath.absolutePath)
 			.done();
+	}
+
+	if (jsonSelector) {
+		return readJson(
+			session,
+			{
+				absolutePath: `${resolvedArchivePath.absolutePath}:${entry.path}`,
+				content: text,
+				selector: jsonSelector,
+				suffixResolution: resolvedArchivePath.suffixResolution,
+			},
+			lineSelector,
+			signal,
+		);
 	}
 
 	// Archive members are immutable: there is no edit path for bytes inside
