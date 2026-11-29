@@ -13,7 +13,11 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	ModelRegistry,
+	type ModelRegistryMirrorBatch,
+	type ProviderConfigInput,
+} from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -497,6 +501,45 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(dynamicFetches).toBe(1);
 		expect(registry.find(providerName, "dynamic-model")).toBeDefined();
 		expect(registry.find(providerName, "fallback-model")).toBeDefined();
+	});
+
+	test("re-discovering one provider resends mirrors no catalog and keeps them in step", async () => {
+		for (const providerName of ["first-runtime-provider", "second-runtime-provider"]) {
+			registry.registerProvider(
+				providerName,
+				{
+					baseUrl: "https://runtime.example.com/v1",
+					apiKey: "RUNTIME_KEY",
+					api: "openai-completions",
+					models: [],
+					fetchDynamicModels: async () => [{ ...baseModel, id: `${providerName}-model` }],
+				},
+				"ext://runtime",
+			);
+		}
+		await registry.refreshRuntimeProviders("online");
+		const runtimeIds = (catalog: ModelRegistry) =>
+			catalog
+				.getAll()
+				.filter(model => model.provider.endsWith("-runtime-provider"))
+				.map(model => model.id);
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
+		const batches: ModelRegistryMirrorBatch[] = [];
+		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => {
+			batches.push(batch);
+			mirror.applyMirrorBatch(batch);
+		});
+		mirror.applyMirrorBatch(snapshot);
+		expect(runtimeIds(mirror)).toEqual(["first-runtime-provider-model", "second-runtime-provider-model"]);
+
+		// The pass queues its mirror flush before it settles.
+		await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
+		unsubscribe();
+
+		// It re-landed the first provider unchanged: the mirror already holds every row.
+		expect(batches.some(batch => batch.discovery?.catalog !== undefined)).toBe(false);
+		expect(batches.some(batch => batch.discovery?.reorder !== undefined)).toBe(true);
+		expect(runtimeIds(mirror)).toEqual(runtimeIds(registry));
 	});
 
 	test("retryUnavailableDiscovery recovers models a failed discovery left out", async () => {

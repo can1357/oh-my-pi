@@ -22,6 +22,27 @@ function request(rows: string[][]): TableChartRequest {
 	return { markdown, table, guess };
 }
 
+describe("local guess", () => {
+	it("compares two rows named as conditions, not two rows whose prose mentions one", () => {
+		const conditions = analyzeTable(
+			["Mode", "Peak RSS"],
+			[
+				["Collect (old)", "4.5 GiB"],
+				["Stream (new)", "105 MiB"],
+			],
+		);
+		expect(planChart(conditions)?.kind).toBe("stat");
+		const commits = analyzeTable(
+			["Commit", "Subject", "Files"],
+			[
+				["`eb4d58dabc`", "fix(browser-relay): stopped repeating a running step in the working row", "3"],
+				["`b732a6617d`", "feat(browser-relay): added previous chats and new chat tab handover", "16"],
+			],
+		);
+		expect(planChart(commits)).toBeUndefined();
+	});
+});
+
 function choice(label: string, odds: number, rest: Record<string, number> = {}): Answer {
 	return { type: "choice", choice: label, probabilities: { [label]: odds, ...rest }, confidence: odds };
 }

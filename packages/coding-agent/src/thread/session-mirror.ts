@@ -59,7 +59,115 @@ import type { ServingModel } from "../session/retry-fallback-chains";
 import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { TokenRateSnapshot } from "../utils/token-rate";
 import type { RemoteObject, RpcMethod } from "./rpc";
+
+/**
+ * What main's `TokenRateMirror` of a watched session lacks after a forwarded
+ * event: the worker meter's full snapshot once it changed beyond appending,
+ * else the text it appended to its open bucket — `true` when that is exactly
+ * the event's {@link meteredDelta}. Absent when the meter did not change.
+ */
+export type TokenRateUpdate = TokenRateSnapshot | string | true;
+
+/**
+ * How one wire value became the next ({@link diffWireValue}): `v` replaces it, `a` appends to a
+ * string, `o` patches a plain record's fields (`d`: fields removed), `l` resizes an array and
+ * `i` patches its entries.
+ */
+export type WirePatch =
+	| { readonly v: unknown }
+	| { readonly a: string }
+	| { readonly o: Readonly<Record<string, WirePatch>>; readonly d?: readonly string[] }
+	| { readonly l: number; readonly i: ReadonlyArray<readonly [index: number, patch: WirePatch]> };
+
+/**
+ * A streamed `message_update` whose message (which its `assistantMessageEvent.partial` is)
+ * crosses as a patch of the message forwarded before it: the full partial grows with every
+ * delta, and re-sending it made one streamed message cost quadratic bytes.
+ */
+export interface WireStreamUpdate {
+	readonly type: "message_update";
+	readonly assistantMessageEvent: Readonly<Record<string, unknown>>;
+	readonly patch: WirePatch;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto: unknown = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Patch turning `previous` into `next`, its values in {@link toWireData} form; undefined when
+ * they are identical. Unchanged subtrees must keep their identity (the agent loop's
+ * incremental snapshots share every untouched block), so the walk is proportional to what
+ * changed.
+ */
+export function diffWireValue(previous: unknown, next: unknown): WirePatch | undefined {
+	if (previous === next) return undefined;
+	if (typeof previous === "string" && typeof next === "string") {
+		return next.length > previous.length && next.startsWith(previous)
+			? { a: next.slice(previous.length) }
+			: { v: next };
+	}
+	if (Array.isArray(previous) && Array.isArray(next)) {
+		const entries: Array<readonly [number, WirePatch]> = [];
+		for (let index = 0; index < next.length; index++) {
+			const patch = index < previous.length ? diffWireValue(previous[index], next[index]) : { v: wire(next[index]) };
+			if (patch) entries.push([index, patch]);
+		}
+		return entries.length === 0 && previous.length === next.length ? undefined : { l: next.length, i: entries };
+	}
+	if (isPlainObject(previous) && isPlainObject(next)) {
+		const fields: Record<string, WirePatch> = {};
+		let changed = false;
+		for (const key in next) {
+			if (!Object.hasOwn(next, key)) continue;
+			const value = next[key];
+			if (typeof value === "function" || typeof value === "symbol") continue;
+			const patch = Object.hasOwn(previous, key) ? diffWireValue(previous[key], value) : { v: wire(value) };
+			if (!patch) continue;
+			fields[key] = patch;
+			changed = true;
+		}
+		const removed: string[] = [];
+		// A field the wire drops (function, symbol) counts as absent on both sides.
+		const crosses = (value: unknown): boolean => typeof value !== "function" && typeof value !== "symbol";
+		for (const key in previous) {
+			if (!Object.hasOwn(previous, key) || !crosses(previous[key])) continue;
+			if (!Object.hasOwn(next, key) || !crosses(next[key])) removed.push(key);
+		}
+		if (!changed && removed.length === 0) return undefined;
+		return removed.length > 0 ? { o: fields, d: removed } : { o: fields };
+	}
+	return { v: wire(next) };
+}
+
+/** Apply a {@link diffWireValue} patch to `previous`, copying only the changed path. */
+export function applyWirePatch(previous: unknown, patch: WirePatch): unknown {
+	if ("v" in patch) return patch.v;
+	if ("a" in patch) return `${previous as string}${patch.a}`;
+	if ("l" in patch) {
+		const copy = (previous as unknown[]).slice(0, patch.l);
+		copy.length = patch.l;
+		for (const [index, entry] of patch.i) copy[index] = applyWirePatch(copy[index], entry);
+		return copy;
+	}
+	const copy: Record<string, unknown> = { ...(previous as Record<string, unknown>) };
+	if (patch.d) for (const key of patch.d) Reflect.deleteProperty(copy, key);
+	for (const key in patch.o) copy[key] = applyWirePatch(copy[key], patch.o[key]);
+	return copy;
+}
+
+/** Streamed text a `message_update` carries for the tok/s meter, if any. */
+export function meteredDelta(event: AgentSessionEvent): string | undefined {
+	if (event.type !== "message_update") return undefined;
+	const delta = event.assistantMessageEvent;
+	return delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta"
+		? delta.delta
+		: undefined;
+}
 
 /** Data a session homed on another thread exposes synchronously. */
 export interface SessionMirrorState {
@@ -283,13 +391,21 @@ export type SessionBridgeProtocol = {
 	opened: RpcMethod<[opened: SessionOpened], void>;
 	patch: RpcMethod<[key: string, patch: Partial<SessionMirrorState>], void>;
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
-	event: RpcMethod<[key: string, event: AgentSessionEvent], void>;
+	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
+	event: RpcMethod<
+		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
+		void
+	>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
 	/**
-	 * Watch started: the full view state, and what main's entry list (kept across
-	 * watches) lacks; undefined when it is current.
+	 * Watch started: the full view state, what main's entry list (kept across
+	 * watches) lacks (undefined when it is current), and the session's tok/s
+	 * meter, which main then keeps current from forwarded events.
 	 */
-	view: RpcMethod<[key: string, state: SessionViewState, entries: SessionEntriesDelta | undefined], void>;
+	view: RpcMethod<
+		[key: string, state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot],
+		void
+	>;
 	viewPatch: RpcMethod<[key: string, patch: Partial<SessionViewState>], void>;
 	/**
 	 * Synchronous, from the agent's queued-message gate: queued entries `ids` are

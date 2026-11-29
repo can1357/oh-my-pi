@@ -236,6 +236,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			...baseOptions,
 			id: "spawning-child",
 			agent: { ...baseAgent, tools: ["read"], spawns: ["scout"] },
+			settings: Settings.isolated({ "task.maxRecursionDepth": 2 }),
 		});
 		const restrictedResult = await runSubprocess({
 			...baseOptions,
@@ -409,6 +410,8 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			getTools: () => [{ name: "mcp__private_read", label: "private/read" }],
 			addToolsChangedListener: () => () => {},
 			openToolScope: () => {},
+			closeToolScope: () => [],
+			grantToolScope: () => {},
 		} as unknown as MCPManager;
 
 		const result = await runSubprocess({ ...baseOptions, id: "normal-child", mcpManager });

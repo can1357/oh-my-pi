@@ -185,6 +185,7 @@ import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import type {
 	Api,
 	AssistantMessage,
@@ -1089,7 +1090,8 @@ function debugReplacer(key: string, value: unknown): unknown {
 		value instanceof Uint8Array ||
 		(value && typeof value === "object" && "type" in value && value.type === "Buffer")
 	) {
-		const bytes = value instanceof Uint8Array ? value : new Uint8Array((value as any).data);
+		const data = "data" in value && Array.isArray(value.data) ? value.data : [];
+		const bytes = value instanceof Uint8Array ? value : new Uint8Array(data);
 		const asHex = key === "blobId" || key === "blob_id" || key.endsWith("Id") || key.endsWith("_id");
 		return debugBytes(bytes, asHex);
 	}
@@ -2647,7 +2649,7 @@ async function handleShellStreamArgs(
 	const normalizedArgs: ShellArgs = { ...args, workingDirectory: normalizedWorkingDirectory };
 	const startTs = performance.now();
 	log("shellStream", "start", {
-		command: (args as any).command,
+		command: args.command,
 		workingDirectory: normalizedWorkingDirectory,
 		execId: execMsg.execId,
 		hasExecHandlers: !!execHandlers,
@@ -2756,14 +2758,12 @@ async function handleShellStreamArgs(
 	const handler = streamHandler ? (shellArgs: ShellArgs) => streamHandler(shellArgs, streamCallbacks) : batchHandler;
 
 	const { execResult } = await resolveExecHandler(
-		args as any,
+		args,
 		handler as typeof batchHandler,
 		onToolResult,
-		toolResult => buildShellResultFromToolResult(normalizedArgs as any, toolResult),
-		reason =>
-			buildShellRejectedResult((normalizedArgs as any).command, (normalizedArgs as any).workingDirectory, reason),
-		error =>
-			buildShellFailureResult((normalizedArgs as any).command, (normalizedArgs as any).workingDirectory, error),
+		toolResult => buildShellResultFromToolResult(normalizedArgs, toolResult),
+		reason => buildShellRejectedResult(normalizedArgs.command, normalizedArgs.workingDirectory, reason),
+		error => buildShellFailureResult(normalizedArgs.command, normalizedArgs.workingDirectory, error),
 		{ toolCallId: args.toolCallId, toolName: "bash" },
 	);
 
@@ -6563,7 +6563,11 @@ function buildCursorRootPromptContent(content: string | (TextContent | ImageCont
 				parts.push({ type: "text", text });
 			}
 		} else {
-			parts.push({ type: "image", image: `data:${item.mimeType};base64,${item.data}`, mediaType: item.mimeType });
+			if (isUnresolvedBlobRef(item.data) && !item.url) {
+				parts.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+			} else {
+				parts.push({ type: "image", image: `data:${item.mimeType};base64,${item.data}`, mediaType: item.mimeType });
+			}
 		}
 	}
 	return parts;

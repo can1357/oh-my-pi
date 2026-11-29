@@ -447,6 +447,27 @@ describe("Enter on a command completion", () => {
 	});
 });
 
+describe("a folder in the @ completion", () => {
+	const autocomplete = fixtureProvider({ commands: [], files: [{ value: "crates/" }, { value: "crates/diff/" }] });
+
+	for (const [keyName, keyText] of [
+		["Tab", "\t"],
+		["Enter", "\r"],
+	] as const) {
+		test(`${keyName} picks it and lists what is in it`, async () => {
+			const sent: string[] = [];
+			const { composer, type } = make({ onSubmit: text => sent.push(text), autocomplete });
+			type("@cra");
+			await settle();
+			type(keyText);
+			await settle();
+			expect(composer.text()).toBe("@crates/");
+			expect(composer.completing()).toBe(true);
+			expect(sent).toEqual([]);
+		});
+	}
+});
+
 describe("a paste ending in an @ token", () => {
 	const autocomplete = fixtureProvider({ commands: [], files: [{ value: "docs/alice-notes.md" }] });
 

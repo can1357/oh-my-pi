@@ -10,7 +10,7 @@ it("string index", () => {
 	expect(O({ a: "a", b: "b" })).toEqual({ a: "a", b: "b" });
 
 	const validWithSymbol = { a: "a", [Symbol()]: null };
-	expect(validWithSymbol).toEqual(validWithSymbol);
+	expect(O(validWithSymbol)).toEqual(validWithSymbol);
 
 	expect(O({ a: 1 }).toString()).toBe("a must be a string (was a number)");
 	expect(O({ a: true, b: false }).toString()).toBe(`a must be a string (was boolean)

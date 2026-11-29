@@ -174,7 +174,7 @@ import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
 import { resumeCommand } from "../utils/resume-command";
 import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
-import type { TokenRateMeter } from "../utils/token-rate";
+import type { TokenRateReading } from "../utils/token-rate";
 import {
 	type BlockedKind,
 	disposeProgramStatus,
@@ -877,7 +877,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Live gen tok/s for the working row: the viewed session's own meter, so a
 	 * focused subagent shows its own reading and the main session's survives
 	 * focus round-trips. */
-	get tokenRate(): TokenRateMeter {
+	get tokenRate(): TokenRateReading {
 		return this.viewSession.tokenRate;
 	}
 	/** Generation tok/s: live while streaming, the last reading between
