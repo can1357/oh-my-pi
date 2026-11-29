@@ -845,12 +845,10 @@ fn build_matcher(
 		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
-		// In a UTF-8 locale, GNU grep 3.11 and 3.12 built against PCRE2 10.43 or
-		// later turn UCP on and set `PCRE2_EXTRA_ASCII_BSD`, so `\d` matches an
-		// ASCII digit alone while `\w`, `\b`, the POSIX classes and `-w` follow
-		// Unicode. Older builds run without UCP, and a locale that is not UTF-8
-		// reads `\d` as ASCII too. The builtin turns UCP on in every locale, so
-		// it sets that option in every locale.
+		// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with
+		// `\d` under `-P` in every locale. The builtin turns UCP on where it
+		// reads the input as UTF-8, and sets `PCRE2_EXTRA_ASCII_BSD` in every
+		// locale, save where the linked PCRE2 is older than 10.43 and lacks it.
 		let mut builder = PcreMatcherBuilder::new();
 		builder
 			.caseless(ignore_case)
@@ -2964,26 +2962,34 @@ mod tests {
 		assert_eq!(out, "foobar\n");
 	}
 
-	/// Under `-P`, `\d` matches an ASCII digit alone, as GNU grep 3.11 and 3.12
-	/// read it in every locale: in a UTF-8 locale, builds against PCRE2 10.43
-	/// or later turn UCP on and set `PCRE2_EXTRA_ASCII_BSD`, and the other
-	/// builds and locales read `\d` as ASCII. `٣` (an Arabic-Indic digit) is
+	/// GNU grep 3.11 (Debian 13, measured) matches an ASCII digit alone with
+	/// `\d` under `-P` in every locale. `٣` (an Arabic-Indic digit) is
 	/// no `\d` and is a `\D`, also where the pattern's own `)` closes the group
-	/// grep wraps it in. Failure mode: PCRE2's Unicode properties made `\d`
-	/// match `٣`. Each count and exit status is GNU grep 3.11's.
+	/// grep wraps it in. Failure mode: PCRE2's Unicode properties, which grep
+	/// turns on in a UTF-8 locale, made `\d` match `٣`. Each count and exit
+	/// status is GNU grep 3.11's, in C.UTF-8 and in C.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn perl_mode_matches_only_ascii_digits_with_d() {
-		for (args, stdin, expected) in [
-			(&["-Pc", r"\d"][..], "\u{663}\n", (1, "0\n")),
-			(&["-Pc", r"\D"], "\u{663}\n", (0, "1\n")),
-			(&["-Pc", r"[\d]"], "\u{663}\n", (1, "0\n")),
-			(&["-Pc", r"[^\d]"], "\u{663}\n", (0, "1\n")),
-			(&["-Po", r"\d+"], "1\u{663}2\n", (0, "1\n2\n")),
-			(&["-Pc", r"\d"], "7\n", (0, "1\n")),
-			(&["-Pcw", r"x)|(\d"], "\u{663}\n", (1, "0\n")),
-		] {
-			let (code, out, err) = run(args, stdin).await;
-			assert_eq!((code, out.as_str()), expected, "grep {args:?}: {err}");
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		for locale in ["C.UTF-8", "C"] {
+			for (args, stdin, expected) in [
+				(&["-Pc", r"\d"][..], "\u{663}\n", (1, "0\n")),
+				(&["-Pc", r"\D"], "\u{663}\n", (0, "1\n")),
+				(&["-Pc", r"[\d]"], "\u{663}\n", (1, "0\n")),
+				(&["-Pc", r"[^\d]"], "\u{663}\n", (0, "1\n")),
+				(&["-Po", r"\d+"], "1\u{663}2\n", (0, "1\n2\n")),
+				(&["-Pc", r"\d"], "7\n", (0, "1\n")),
+				(&["-Pcw", r"x)|(\d"], "\u{663}\n", (1, "0\n")),
+			] {
+				let (code, out, err) = run_in_locale(args, stdin.as_bytes(), locale).await;
+				let out = String::from_utf8_lossy(&out);
+				assert_eq!((code, &*out), expected, "LC_ALL={locale} grep {args:?}: {err}");
+			}
 		}
 	}
 
