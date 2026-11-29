@@ -234,7 +234,7 @@ describe("learn execute", () => {
 
 	it("also mints a managed skill when skill payload is supplied", async () => {
 		const tool = LearnTool.createIf(learnSession())!;
-		await tool.execute("l2", {
+		const result = await tool.execute("l2", {
 			memory: "To debug worker crashes, inspect stderr on the host.",
 			skill: {
 				action: "create",
@@ -245,6 +245,7 @@ describe("learn execute", () => {
 		});
 		expect(remembered).toHaveLength(1);
 		expect(await Bun.file(path.join(getManagedSkillsDir(), "worker-host", "SKILL.md")).exists()).toBe(true);
+		expect(result.details).toEqual({ skill: "worker-host", action: "create" });
 	});
 
 	it("reports both the committed memory and managed skill when refreshing session skills fails", async () => {
