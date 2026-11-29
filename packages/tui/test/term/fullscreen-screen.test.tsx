@@ -151,6 +151,31 @@ describe("fullscreen screen mode", () => {
 		expect(term.backend.following).toBe(true);
 	});
 
+	it("keeps the reading position through width changes until the reader scrolls again", () => {
+		term = createTestTerminal(
+			() => ({
+				main: <text text={"...!?+=_[]ABCDEFGHIJklmnopqrstUVWXYZ".repeat(5)} />,
+				dock: <rows lines={["> prompt"]} />,
+			}),
+			{ columns: 10, rows: 5, screen: () => "fullscreen", scrollbar: () => false },
+		);
+		term.backend.scroll("start");
+		term.backend.scroll(2);
+		term.render();
+		expect(term.screen()[0]).toBe("klmnopqrst");
+		term.resize(12, 5);
+		expect(term.screen()[0]).toBe("CDEFGHIJklmn"); // the row holding the original first character
+		term.resize(10, 5);
+		expect(term.screen()[0]).toBe("klmnopqrst");
+
+		term.resize(7, 5);
+		term.backend.scroll(3);
+		term.render();
+		expect(term.screen()[0]).toBe("Z...!?+");
+		term.resize(10, 5);
+		expect(term.screen()[0]).toBe("UVWXYZ...!"); // the new reading point is on this row
+	});
+
 	it("clamps an anchor row past a block that shrank", () => {
 		const items = signal<readonly Item[]>([]);
 		const first: Signal<readonly string[]> = signal(block("a", 6).lines);
