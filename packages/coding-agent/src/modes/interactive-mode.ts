@@ -576,6 +576,16 @@ export function computeEditorMaxHeight(terminalRows: number): number {
 	return Math.max(EDITOR_MIN_RENDERED_ROWS, Math.min(comfortable, rows - EDITOR_MIN_CHROME_ROWS));
 }
 
+/**
+ * Rows one transcript figure may take on a terminal of `terminalRows` rows: its share of the rows
+ * above the resting composer, not of the whole terminal. A SIXEL/iTerm2 figure whose first row the
+ * transcript viewport cuts is left out (`dropCutImages` in pi-tui), so one sized from the full height
+ * plus the line after it would never be drawn on a short terminal.
+ */
+export function computeFigureMaxRows(terminalRows: number): number {
+	return figureMaxRows(terminalRows - EDITOR_MIN_RENDERED_ROWS);
+}
+
 type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
 
 const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "pause", "resume", "drop", "budget"]);
@@ -1512,7 +1522,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const { rows } = this.shell.size();
 			this.shell.native();
 			// Tern lays figures out itself: its rasters keep their full size.
-			const figureRows = nativeRendering() ? undefined : figureMaxRows(rows);
+			const figureRows = nativeRendering() ? undefined : computeFigureMaxRows(rows);
 			untrack(() => {
 				this.#display.figureRows.set(figureRows);
 				this.#syncEditorMaxHeight();
