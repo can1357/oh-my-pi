@@ -1,10 +1,9 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import { searchSofya } from "@oh-my-pi/pi-coding-agent/web/search/providers/sofya";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { captureJson, searchFixture, type SearchRequest } from "../helpers/ucodingagen7";
 
 const TEST_KEY = "sofya_live_test_key";
 
@@ -26,30 +25,8 @@ afterAll(() => {
 	keylessStorage.close();
 });
 
-function makeParams(query: string, authStorage: AuthStorage) {
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("web", "sofya");
-	if (!model) throw new Error("Expected bundled web/sofya model");
-	return { query, authStorage, model, modelRegistry, systemPrompt: "Sofya test prompt" } as const;
-}
-
-interface Captured {
-	url: string;
-	headers: Headers;
-	body: Record<string, unknown>;
-}
-
-function mockFetch(captured: Captured[], payload: unknown, status = 200): FetchImpl {
-	return async (input, init) => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		captured.push({
-			url,
-			headers: new Headers(init?.headers),
-			body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
-		});
-		return new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } });
-	};
-}
+const keyed = searchFixture("sofya", keyedStorage);
+const keyless = searchFixture("sofya", keylessStorage);
 
 const RESULTS = {
 	query: "bun",
@@ -71,17 +48,17 @@ const RESULTS = {
 };
 
 async function bodyFor(query: string, extra: { recency?: "week"; numSearchResults?: number } = {}) {
-	const captured: Captured[] = [];
-	await searchSofya({ ...makeParams(query, keyedStorage), ...extra, fetch: mockFetch(captured, RESULTS) });
+	const captured: SearchRequest[] = [];
+	await searchSofya({ ...keyed(query), ...extra, fetch: captureJson(captured, () => Response.json(RESULTS)) });
 	return captured[0].body;
 }
 
 describe("Sofya web search provider", () => {
 	it("sends the key as a bearer token with a snippets-depth body", async () => {
-		const captured: Captured[] = [];
+		const captured: SearchRequest[] = [];
 		const response = await searchSofya({
-			...makeParams("bun runtime release notes", keyedStorage),
-			fetch: mockFetch(captured, RESULTS),
+			...keyed("bun runtime release notes"),
+			fetch: captureJson(captured, () => Response.json(RESULTS)),
 		});
 
 		expect(captured).toHaveLength(1);
@@ -96,15 +73,15 @@ describe("Sofya web search provider", () => {
 	});
 
 	it("fails without a key and never calls the API", async () => {
-		const captured: Captured[] = [];
+		const captured: SearchRequest[] = [];
 		await expect(
-			searchSofya({ ...makeParams("bun", keylessStorage), fetch: mockFetch(captured, RESULTS) }),
+			searchSofya({ ...keyless("bun"), fetch: captureJson(captured, () => Response.json(RESULTS)) }),
 		).rejects.toThrow("Sofya credentials not found");
 		expect(captured).toHaveLength(0);
 	});
 
 	it("maps results, dedupes URLs, and drops non-http URLs", async () => {
-		const response = await searchSofya({ ...makeParams("bun", keyedStorage), fetch: mockFetch([], RESULTS) });
+		const response = await searchSofya({ ...keyed("bun"), fetch: captureJson([], () => Response.json(RESULTS)) });
 
 		expect(response.sources).toHaveLength(2);
 		expect(response.sources[0]).toMatchObject({
@@ -151,7 +128,7 @@ describe("Sofya web search provider", () => {
 
 	it("reports a query Sofya relaxed or corrected", async () => {
 		const search = (payload: unknown) =>
-			searchSofya({ ...makeParams("bun site:bun.com", keyedStorage), fetch: mockFetch([], payload) });
+			searchSofya({ ...keyed("bun site:bun.com"), fetch: captureJson([], () => Response.json(payload)) });
 		expect((await search({ ...RESULTS, relaxed_query: "bun", altered_query: null })).searchQueries).toEqual(["bun"]);
 		expect((await search({ ...RESULTS, altered_query: "bun js" })).searchQueries).toEqual(["bun js"]);
 		expect((await search({ ...RESULTS, relaxed_query: null, altered_query: null })).searchQueries).toBeUndefined();
@@ -171,18 +148,18 @@ describe("Sofya web search provider", () => {
 	});
 
 	it("rejects a date-only query without calling the API", async () => {
-		const captured: Captured[] = [];
+		const captured: SearchRequest[] = [];
 		await expect(
-			searchSofya({ ...makeParams("after:2025-01-01", keyedStorage), fetch: mockFetch(captured, RESULTS) }),
+			searchSofya({ ...keyed("after:2025-01-01"), fetch: captureJson(captured, () => Response.json(RESULTS)) }),
 		).rejects.toThrow("Sofya needs search terms");
 		expect(captured).toHaveLength(0);
 	});
 
 	it("rejects an unexpected response shape", async () => {
 		await expect(
-			searchSofya({ ...makeParams("bun", keyedStorage), fetch: mockFetch([], { detail: "nope" }) }),
+			searchSofya({ ...keyed("bun"), fetch: captureJson([], () => Response.json({ detail: "nope" })) }),
 		).rejects.toThrow("unexpected response shape");
-		await expect(searchSofya({ ...makeParams("bun", keyedStorage), fetch: mockFetch([], null) })).rejects.toThrow(
+		await expect(searchSofya({ ...keyed("bun"), fetch: captureJson([], () => Response.json(null)) })).rejects.toThrow(
 			"unexpected response shape",
 		);
 	});
