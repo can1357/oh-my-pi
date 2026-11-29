@@ -8,12 +8,13 @@
  *   helpers swallow open/IO failures and degrade to "no cache" so a corrupt or
  *   unreadable DB never blocks a `gh` call.
  *
- *   Soft TTL → return cached row directly. An open issue/PR row stays fresh for at
- *     most OPEN_STATE_SOFT_TTL_MS, since a merge or close can land at any moment.
- *   Stateful issue/PR rows past soft TTL but within hard TTL → refresh
- *     synchronously, falling back to the cached row if the live fetch fails.
- *   Expensive PR diff rows past soft TTL but within hard TTL → return cached
- *     row AND schedule a background refresh (errors logged, never thrown).
+ *   Soft TTL → return cached issue/PR rows directly. Open issue/PR rows use a
+ *     shorter revalidation window because their state can change at any time.
+ *   Issue/PR rows past soft TTL but within hard TTL → refresh synchronously,
+ *     falling back to the cached row if the live fetch fails.
+ *   Diff rows with a revision key → probe live revisions on every lookup and
+ *     reuse only a matching row within the hard TTL. Revision changes fetch
+ *     synchronously; they never fall back to an unchecked row.
  *     Only `/review` stores the snapshot it froze, keyed by `fetched_at`.
  *     Cache writes do not. A published generation is insert-only: a later
  *     snapshot that collides on the same millisecond gets a new id.
@@ -36,7 +37,7 @@ import { ToolAbortError } from "./tool-errors";
 // Storage layer
 // ────────────────────────────────────────────────────────────────────────────
 
-export type CacheKind = "issue" | "pr" | "pr-diff" | "mr-diff";
+export type CacheKind = "issue" | "pr" | "pr-diff" | "mr" | "mr-diff" | "gl-issue";
 
 const DEFAULT_CACHE_AUTH_KEY = "default";
 
@@ -47,6 +48,7 @@ export interface CachedView<T = unknown> {
 	number: number;
 	includeComments: boolean;
 	fetchedAt: number;
+	revision?: string;
 	payload: T;
 	rendered: string;
 	sourceUrl: string | undefined;
@@ -62,6 +64,7 @@ interface Row {
 	payload: string;
 	rendered: string;
 	source_url: string | null;
+	revision?: string | null;
 }
 
 let cachedDb: Database | null = null;
@@ -114,27 +117,24 @@ export function openDb(): Database | null {
 			PRAGMA journal_mode=WAL;
 			PRAGMA synchronous=NORMAL;
 		`);
-		// Migrate any pre-existing table whose key/check constraint predates
-		// the current schema. The cache is regenerable, so we drop rows rather
-		// than running an in-place ALTER dance.
-		// Statements go through the query cache that close() finalizes; an unfinalized
-		// prepare() keeps the closed connection alive and the file locked on Windows.
+		// Pre-v5 live rows used an obsolete kind constraint and are regenerable.
 		const userVersion = (db.query("PRAGMA user_version").get() as { user_version?: number } | undefined)
 			?.user_version;
-		if (userVersion !== undefined && userVersion < 4) {
+		if (userVersion !== undefined && userVersion < 5) {
 			db.run("DROP TABLE IF EXISTS github_view_cache");
 		}
 		db.run(`
 			CREATE TABLE IF NOT EXISTS github_view_cache (
 				auth_key        TEXT    NOT NULL,
 				repo             TEXT    NOT NULL,
-				kind             TEXT    NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr-diff')),
+				kind             TEXT    NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr','mr-diff','gl-issue')),
 				number           INTEGER NOT NULL,
 				include_comments INTEGER NOT NULL,
 				fetched_at       INTEGER NOT NULL,
 				payload          TEXT    NOT NULL,
 				rendered         TEXT    NOT NULL,
 				source_url       TEXT,
+				revision         TEXT,
 				PRIMARY KEY (auth_key, repo, kind, number, include_comments)
 			);
 			CREATE TABLE IF NOT EXISTS github_view_cache_generation (
@@ -150,9 +150,30 @@ export function openDb(): Database | null {
 				source_url       TEXT,
 				PRIMARY KEY (auth_key, repo, kind, number, include_comments, fetched_at)
 			);
+			CREATE TABLE IF NOT EXISTS github_forge_index (
+				auth_key   TEXT    NOT NULL,
+				repo       TEXT    NOT NULL,
+				kind       TEXT    NOT NULL CHECK (kind IN ('pr','issue')),
+				number     INTEGER NOT NULL,
+				title      TEXT    NOT NULL,
+				state      TEXT    NOT NULL,
+				author     TEXT    NOT NULL,
+				updated_at TEXT    NOT NULL,
+				fetched_at INTEGER NOT NULL,
+				PRIMARY KEY (auth_key, repo, kind, number)
+			);
+		`);
+		db.transaction(() => {
+			const viewColumns = db.query("PRAGMA table_info(github_view_cache)").all() as { name: string }[];
+			if (!viewColumns.some(column => column.name === "revision")) {
+				db.run("ALTER TABLE github_view_cache ADD COLUMN revision TEXT");
+			}
+		}).immediate();
+		db.run(`
 			CREATE INDEX IF NOT EXISTS idx_github_view_cache_fetched ON github_view_cache(fetched_at);
 			CREATE INDEX IF NOT EXISTS idx_github_view_cache_generation_retained ON github_view_cache_generation(retained_at);
-			PRAGMA user_version = 4;
+			CREATE INDEX IF NOT EXISTS idx_github_forge_index_repo ON github_forge_index(auth_key, repo, fetched_at DESC);
+			PRAGMA user_version = 6;
 		`);
 		protectDbFiles(dbPath);
 		cachedDb = db;
@@ -173,6 +194,7 @@ function evictExpired(db: Database, hardTtlMs: number): void {
 		const cutoff = Date.now() - hardTtlMs;
 		db.query("DELETE FROM github_view_cache WHERE fetched_at < ?").run(cutoff);
 		db.query("DELETE FROM github_view_cache_generation WHERE retained_at < ?").run(cutoff);
+		db.query("DELETE FROM github_forge_index WHERE fetched_at < ?").run(cutoff);
 	} catch (err) {
 		logger.debug("github cache: eviction failed", { err: String(err) });
 	}
@@ -330,8 +352,10 @@ export function resolveGitlabCacheAuthKey(host: string): string | undefined {
  * instance, so an explicit `github.com/` prefix then stays and keeps its own
  * rows instead of answering with another host's issue.
  */
-function normalizeRepo(repo: string): string {
-	const ref = parseRepoRef(repo.toLowerCase());
+function normalizeRepo(repo: string, kind?: CacheKind): string {
+	const lower = repo.toLowerCase();
+	if (kind === "mr" || kind === "mr-diff" || kind === "gl-issue") return lower;
+	const ref = parseRepoRef(lower);
 	return ref.host && ref.host !== defaultGhHost() ? `${ref.host}/${ref.slug}` : ref.slug;
 }
 
@@ -347,9 +371,9 @@ export function getCached<T = unknown>(
 	try {
 		const row = db
 			.query(
-				"SELECT auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url FROM github_view_cache WHERE auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ?",
+				"SELECT auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url, revision FROM github_view_cache WHERE auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ?",
 			)
-			.get(authKey, normalizeRepo(repo), kind, number, includeComments ? 1 : 0) as Row | undefined;
+			.get(authKey, normalizeRepo(repo, kind), kind, number, includeComments ? 1 : 0) as Row | undefined;
 		if (!row) return null;
 		let payload: T;
 		try {
@@ -368,6 +392,7 @@ export function getCached<T = unknown>(
 			payload,
 			rendered: row.rendered,
 			sourceUrl: row.source_url ?? undefined,
+			revision: row.revision ?? undefined,
 		};
 	} catch (err) {
 		logger.debug("github cache: read failed", { err: String(err) });
@@ -384,6 +409,7 @@ export interface PutCachedInput<T = unknown> {
 	payload: T;
 	rendered: string;
 	sourceUrl?: string;
+	revision?: string;
 	fetchedAt?: number;
 }
 
@@ -416,7 +442,7 @@ export function retainCachedGeneration<T = unknown>(input: PutCachedInput<T>): n
 	const db = openDb();
 	if (!db) return null;
 	const authKey = input.authKey ?? DEFAULT_CACHE_AUTH_KEY;
-	const repo = normalizeRepo(input.repo);
+	const repo = normalizeRepo(input.repo, input.kind);
 	const includeComments = input.includeComments ? 1 : 0;
 	const payloadJson = JSON.stringify(input.payload);
 	let fetchedAt = input.fetchedAt ?? Date.now();
@@ -495,7 +521,7 @@ export function getCachedGeneration<T = unknown>(
 			.query(
 				"SELECT auth_key, repo, kind, number, include_comments, fetched_at, retained_at, payload, rendered, source_url FROM github_view_cache_generation WHERE auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ? AND fetched_at = ?",
 			)
-			.get(authKey, normalizeRepo(repo), kind, number, includeComments ? 1 : 0, fetchedAt) as
+			.get(authKey, normalizeRepo(repo, kind), kind, number, includeComments ? 1 : 0, fetchedAt) as
 			| (Row & { retained_at: number })
 			| undefined;
 		if (!row) return null;
@@ -537,7 +563,7 @@ function deleteCachedGeneration(
 	try {
 		db.query(
 			"DELETE FROM github_view_cache_generation WHERE auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ? AND fetched_at = ?",
-		).run(authKey, normalizeRepo(repo), kind, number, includeComments ? 1 : 0, fetchedAt);
+		).run(authKey, normalizeRepo(repo, kind), kind, number, includeComments ? 1 : 0, fetchedAt);
 	} catch (err) {
 		logger.debug("github cache: generation delete failed", { err: String(err) });
 	}
@@ -571,17 +597,166 @@ export function getRetainedGeneration<T = unknown>(
 	return row;
 }
 
+export interface ForgeIndexEntry {
+	readonly kind: "pr" | "issue";
+	readonly number: number;
+	readonly title: string;
+	readonly state: string;
+	readonly author: string;
+	readonly updatedAt: string;
+	readonly fetchedAt: number;
+}
+
+interface ForgeIndexRow {
+	kind: "pr" | "issue";
+	number: number;
+	title: string;
+	state: string;
+	author: string;
+	updated_at: string;
+	fetched_at: number;
+}
+
+const FORGE_INDEX_READ_LIMIT = 200;
+
+function extractForgeIndexSummary(
+	kind: CacheKind,
+	number: number,
+	payload: unknown,
+): Omit<ForgeIndexEntry, "fetchedAt"> | null {
+	if (kind !== "pr" && kind !== "issue") return null;
+	if (payload === null || typeof payload !== "object") return null;
+	const record = payload as Record<string, unknown>;
+	if (typeof record.title !== "string") return null;
+	const state = typeof record.state === "string" ? record.state : "";
+	let author = "";
+	if (typeof record.author === "string") {
+		author = record.author;
+	} else if (record.author !== null && typeof record.author === "object") {
+		const login = (record.author as Record<string, unknown>).login;
+		if (typeof login === "string") author = login;
+	}
+	const updatedAt =
+		typeof record.updatedAt === "string"
+			? record.updatedAt
+			: typeof record.updated_at === "string"
+				? record.updated_at
+				: "";
+	return { kind, number, title: record.title, state, author, updatedAt };
+}
+
+function upsertForgeIndexRows(
+	db: Database,
+	authKey: string,
+	normalizedRepo: string,
+	entries: readonly Omit<ForgeIndexEntry, "fetchedAt">[],
+	fetchedAt: number,
+): void {
+	const stmt = db.query(
+		"INSERT OR REPLACE INTO github_forge_index (auth_key, repo, kind, number, title, state, author, updated_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	);
+	const writeAll = db.transaction((items: readonly Omit<ForgeIndexEntry, "fetchedAt">[]) => {
+		for (const entry of items) {
+			stmt.run(
+				authKey,
+				normalizedRepo,
+				entry.kind,
+				entry.number,
+				entry.title,
+				entry.state,
+				entry.author,
+				entry.updatedAt,
+				fetchedAt,
+			);
+		}
+	});
+	writeAll(entries);
+}
+
+/**
+ * Synchronously read cached PR/issue summaries for autocomplete (ordered newest-updated first).
+ * Returns `[]` when `authKey === null` or the SQLite cache is unavailable.
+ */
+export function readForgeIndexSync(repo: string, authKey?: string | null): ForgeIndexEntry[] {
+	if (authKey === null) return [];
+	const db = openDb();
+	if (!db) return [];
+	try {
+		const resolvedAuthKey = authKey ?? DEFAULT_CACHE_AUTH_KEY;
+		const rows = db
+			.query(
+				"SELECT kind, number, title, state, author, updated_at, fetched_at FROM github_forge_index WHERE auth_key = ? AND repo = ? ORDER BY updated_at DESC, number DESC LIMIT ?",
+			)
+			.all(resolvedAuthKey, normalizeRepo(repo), FORGE_INDEX_READ_LIMIT) as ForgeIndexRow[];
+		return rows.map(row => ({
+			kind: row.kind,
+			number: row.number,
+			title: row.title,
+			state: row.state,
+			author: row.author,
+			updatedAt: row.updated_at,
+			fetchedAt: row.fetched_at,
+		}));
+	} catch (err) {
+		logger.debug("github cache: forge index read failed", { err: String(err) });
+		return [];
+	}
+}
+
+/**
+ * Synchronously read the latest `fetched_at` timestamp for a repo's forge index,
+ * or `null` when empty, unavailable, or `authKey === null`.
+ */
+export function getForgeIndexFreshnessSync(repo: string, authKey?: string | null): number | null {
+	if (authKey === null) return null;
+	const db = openDb();
+	if (!db) return null;
+	try {
+		const resolvedAuthKey = authKey ?? DEFAULT_CACHE_AUTH_KEY;
+		const row = db
+			.query("SELECT MAX(fetched_at) AS latest FROM github_forge_index WHERE auth_key = ? AND repo = ?")
+			.get(resolvedAuthKey, normalizeRepo(repo)) as { latest: number | null } | undefined;
+		return typeof row?.latest === "number" ? row.latest : null;
+	} catch (err) {
+		logger.debug("github cache: forge index freshness read failed", { err: String(err) });
+		return null;
+	}
+}
+
+/**
+ * Transactionally upsert PR/issue summaries into `github_forge_index`.
+ * No-op when `authKey === null`, `entries` is empty, or the DB is unavailable.
+ */
+export function upsertForgeIndex(
+	repo: string,
+	entries: readonly Omit<ForgeIndexEntry, "fetchedAt">[],
+	authKey?: string | null,
+): void {
+	if (authKey === null || entries.length === 0) return;
+	const db = openDb();
+	if (!db) return;
+	try {
+		const resolvedAuthKey = authKey ?? DEFAULT_CACHE_AUTH_KEY;
+		upsertForgeIndexRows(db, resolvedAuthKey, normalizeRepo(repo), entries, Date.now());
+		protectDbFiles(getGithubCacheDbPath());
+	} catch (err) {
+		logger.debug("github cache: forge index write failed", { err: String(err) });
+	}
+}
+
 export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 	const db = openDb();
 	if (!db) return;
 	try {
+		const authKey = input.authKey ?? DEFAULT_CACHE_AUTH_KEY;
+		const normalizedRepo = normalizeRepo(input.repo, input.kind);
 		const fetchedAt = input.fetchedAt ?? Date.now();
 		const payloadJson = JSON.stringify(input.payload);
 		db.query(
-			"INSERT OR REPLACE INTO github_view_cache (auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"INSERT OR REPLACE INTO github_view_cache (auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		).run(
-			input.authKey ?? DEFAULT_CACHE_AUTH_KEY,
-			normalizeRepo(input.repo),
+			authKey,
+			normalizedRepo,
 			input.kind,
 			input.number,
 			input.includeComments ? 1 : 0,
@@ -589,7 +764,12 @@ export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 			payloadJson,
 			input.rendered,
 			input.sourceUrl ?? null,
+			input.revision ?? null,
 		);
+		const summary = extractForgeIndexSummary(input.kind, input.number, input.payload);
+		if (summary) {
+			upsertForgeIndexRows(db, authKey, normalizedRepo, [summary], fetchedAt);
+		}
 		protectDbFiles(getGithubCacheDbPath());
 	} catch (err) {
 		logger.debug("github cache: write failed", { err: String(err) });
@@ -611,14 +791,14 @@ export function invalidate(
 		if (includeComments === undefined) {
 			db.query("DELETE FROM github_view_cache WHERE auth_key = ? AND repo = ? AND kind = ? AND number = ?").run(
 				authKey,
-				normalizeRepo(repo),
+				normalizeRepo(repo, kind),
 				kind,
 				number,
 			);
 		} else {
 			db.query(
 				"DELETE FROM github_view_cache WHERE auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ?",
-			).run(authKey, normalizeRepo(repo), kind, number, includeComments ? 1 : 0);
+			).run(authKey, normalizeRepo(repo, kind), kind, number, includeComments ? 1 : 0);
 		}
 	} catch (err) {
 		logger.debug("github cache: invalidate failed", { err: String(err) });
@@ -644,7 +824,13 @@ export function invalidateAllForNumber(number: number, repo?: string): void {
 		if (repo === undefined) {
 			db.query("DELETE FROM github_view_cache WHERE number = ?").run(number);
 		} else {
-			db.query("DELETE FROM github_view_cache WHERE number = ? AND repo = ?").run(number, normalizeRepo(repo));
+			const ghRepo = normalizeRepo(repo);
+			const glRepo = normalizeRepo(repo, "mr");
+			if (ghRepo === glRepo) {
+				db.query("DELETE FROM github_view_cache WHERE number = ? AND repo = ?").run(number, ghRepo);
+			} else {
+				db.query("DELETE FROM github_view_cache WHERE number = ? AND repo IN (?, ?)").run(number, ghRepo, glRepo);
+			}
 		}
 	} catch (err) {
 		logger.debug("github cache: invalidateAllForNumber failed", { err: String(err) });
@@ -659,6 +845,7 @@ export function clearAll(): void {
 	try {
 		db.query("DELETE FROM github_view_cache").run();
 		db.query("DELETE FROM github_view_cache_generation").run();
+		db.query("DELETE FROM github_forge_index").run();
 	} catch (err) {
 		logger.debug("github cache: clear failed", { err: String(err) });
 	}
@@ -677,8 +864,16 @@ export function invalidateAllForRepo(repo?: string): void {
 	try {
 		if (repo === undefined) {
 			db.query("DELETE FROM github_view_cache").run();
+			db.query("DELETE FROM github_forge_index").run();
 		} else {
-			db.query("DELETE FROM github_view_cache WHERE repo = ?").run(normalizeRepo(repo));
+			const ghRepo = normalizeRepo(repo);
+			const glRepo = normalizeRepo(repo, "mr");
+			if (ghRepo === glRepo) {
+				db.query("DELETE FROM github_view_cache WHERE repo = ?").run(ghRepo);
+			} else {
+				db.query("DELETE FROM github_view_cache WHERE repo IN (?, ?)").run(ghRepo, glRepo);
+			}
+			db.query("DELETE FROM github_forge_index WHERE repo = ?").run(ghRepo);
 		}
 	} catch (err) {
 		logger.debug("github cache: invalidateAllForRepo failed", { err: String(err) });
@@ -688,11 +883,21 @@ export function invalidateAllForRepo(repo?: string): void {
 /** Drop live PR rows after a push, leaving issues and retained snapshots alone. */
 export function invalidatePullRequestsForRepo(repo: string): void {
 	invalidationEpoch++;
-	const normalized = normalizeRepo(repo);
+	const ghRepo = normalizeRepo(repo);
+	const glRepo = normalizeRepo(repo, "mr");
 	const db = openDb();
 	if (!db) return;
 	try {
-		db.query("DELETE FROM github_view_cache WHERE repo = ? AND kind IN ('pr', 'pr-diff')").run(normalized);
+		if (ghRepo === glRepo) {
+			db.query("DELETE FROM github_view_cache WHERE repo = ? AND kind IN ('pr', 'pr-diff', 'mr', 'mr-diff')").run(
+				ghRepo,
+			);
+		} else {
+			db.query(
+				"DELETE FROM github_view_cache WHERE (repo = ? AND kind IN ('pr', 'pr-diff')) OR (repo = ? AND kind IN ('mr', 'mr-diff'))",
+			).run(ghRepo, glRepo);
+		}
+		db.query("DELETE FROM github_forge_index WHERE repo = ? AND kind = 'pr'").run(ghRepo);
 	} catch (err) {
 		logger.debug("github cache: invalidatePullRequestsForRepo failed", { err: String(err) });
 	}
@@ -739,6 +944,8 @@ export interface CacheLookupOptions<T> {
 	 */
 	authKey?: string | null;
 	fetchFresh: () => Promise<FreshResult<T>>;
+	/** Live key identifying both the base and head revisions of a diff. */
+	fetchRevision?: () => Promise<string | undefined>;
 	settings?: Settings | undefined;
 	now?: number;
 }
@@ -774,75 +981,54 @@ export function resolveCacheTtl(settings?: Settings): CacheTtl {
 	};
 }
 
-function storeResult<T>(
-	authKey: string,
-	repo: string,
-	kind: CacheKind,
-	number: number,
-	includeComments: boolean,
-	result: FreshResult<T>,
-	fetchedAt: number,
-): void {
-	putCached<T>({
-		authKey,
-		repo,
-		kind,
-		number,
-		includeComments,
-		payload: result.payload,
-		rendered: result.rendered,
-		sourceUrl: result.sourceUrl,
-		fetchedAt,
-	});
+/** Live diff revision, or undefined when the probe cannot identify one (aborts still throw). */
+async function probeRevision<T>(options: CacheLookupOptions<T>): Promise<string | undefined> {
+	try {
+		return await options.fetchRevision?.();
+	} catch (err) {
+		if (err instanceof ToolAbortError) throw err;
+		logger.debug("github cache: diff revision probe failed; fetching live without cache", {
+			err: String(err),
+			repo: options.repo,
+			kind: options.kind,
+			number: options.number,
+		});
+		return undefined;
+	}
 }
 
 async function fetchAndStore<T>(
+	options: CacheLookupOptions<T>,
 	authKey: string,
-	repo: string,
-	kind: CacheKind,
-	number: number,
-	includeComments: boolean,
-	fetchFresh: () => Promise<FreshResult<T>>,
 	status: "miss" | "refreshed",
+	revision?: string,
 ): Promise<CacheLookupResult<T>> {
 	const epoch = invalidationEpoch;
-	const fresh = await fetchFresh();
+	const fresh = await options.fetchFresh();
 	const fetchedAt = Date.now();
-	if (epoch === invalidationEpoch) storeResult(authKey, repo, kind, number, includeComments, fresh, fetchedAt);
+	// The revision must bracket the separately fetched patch before it can be
+	// reused or pinned as the current review snapshot.
+	let store = true;
+	if (revision !== undefined) {
+		const after = await probeRevision(options);
+		if (after === undefined) store = false;
+		else if (after !== revision) throw new Error("Diff revision changed while fetching; try again.");
+	}
+	if (store && epoch === invalidationEpoch) {
+		putCached({
+			authKey,
+			repo: options.repo,
+			kind: options.kind,
+			number: options.number,
+			includeComments: options.includeComments,
+			payload: fresh.payload,
+			rendered: fresh.rendered,
+			sourceUrl: fresh.sourceUrl,
+			fetchedAt,
+			revision,
+		});
+	}
 	return { ...fresh, status, fetchedAt };
-}
-
-/**
- * In-flight background refreshes keyed by row identity. N concurrent stale
- * reads of the same row must spawn one `gh` subprocess, not N identical ones.
- */
-const inflightRefreshes = new Set<string>();
-
-function scheduleBackgroundRefresh<T>(
-	authKey: string,
-	repo: string,
-	kind: CacheKind,
-	number: number,
-	includeComments: boolean,
-	fetchFresh: () => Promise<FreshResult<T>>,
-): void {
-	const key = `${authKey}|${normalizeRepo(repo)}|${kind}|${number}|${includeComments ? 1 : 0}`;
-	if (inflightRefreshes.has(key)) return;
-	inflightRefreshes.add(key);
-	queueMicrotask(() => {
-		fetchAndStore(authKey, repo, kind, number, includeComments, fetchFresh, "refreshed")
-			.catch(err => {
-				logger.debug("github cache: background refresh failed", {
-					err: String(err),
-					repo,
-					kind,
-					number,
-				});
-			})
-			.finally(() => {
-				inflightRefreshes.delete(key);
-			});
-	});
 }
 
 /**
@@ -853,9 +1039,11 @@ const OPEN_STATE_SOFT_TTL_MS = 15_000;
 
 /** Whether `payload` is an open issue/PR view, whose state can still change. */
 function isOpenView(kind: CacheKind, payload: unknown): boolean {
-	if (kind !== "issue" && kind !== "pr") return false;
-	const state = payload !== null && typeof payload === "object" ? (payload as { state?: unknown }).state : undefined;
-	return typeof state === "string" && state.toUpperCase() === "OPEN";
+	const state = payload !== null && typeof payload === "object" && "state" in payload ? payload.state : undefined;
+	if (typeof state !== "string") return false;
+	if (kind === "issue" || kind === "pr") return state.toUpperCase() === "OPEN";
+	if (kind === "mr" || kind === "gl-issue") return state.toLowerCase() === "opened";
+	return false;
 }
 
 export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise<CacheLookupResult<T>> {
@@ -872,6 +1060,35 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 	// makes `github.cache.hardTtlSec` a real retention cap rather than a soft
 	// suggestion the next `openDb()` call eventually honors.
 	sweepIfDue(ttl.hardMs);
+
+	const isDiff = options.kind === "pr-diff" || options.kind === "mr-diff";
+	if (isDiff && options.fetchRevision) {
+		const revision = await probeRevision(options);
+		if (revision === undefined) {
+			const fresh = await options.fetchFresh();
+			return { ...fresh, status: "miss", fetchedAt: Date.now() };
+		}
+
+		const cached = getCached<T>(options.repo, options.kind, options.number, options.includeComments, authKey);
+		if (cached) {
+			const age = (options.now ?? Date.now()) - cached.fetchedAt;
+			if (age > ttl.hardMs) {
+				invalidate(options.repo, options.kind, options.number, options.includeComments, authKey);
+				return fetchAndStore(options, authKey, "miss", revision);
+			}
+			if (cached.revision === revision) {
+				return {
+					rendered: cached.rendered,
+					sourceUrl: cached.sourceUrl,
+					payload: cached.payload,
+					status: "fresh",
+					fetchedAt: cached.fetchedAt,
+				};
+			}
+			return fetchAndStore(options, authKey, "refreshed", revision);
+		}
+		return fetchAndStore(options, authKey, "miss", revision);
+	}
 
 	const cached: CachedView<T> | null = getCached<T>(
 		options.repo,
@@ -899,33 +1116,9 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 				status: "fresh",
 				fetchedAt: cached.fetchedAt,
 			};
-		} else if (options.kind === "pr-diff" || options.kind === "mr-diff") {
-			scheduleBackgroundRefresh(
-				authKey,
-				options.repo,
-				options.kind,
-				options.number,
-				options.includeComments,
-				options.fetchFresh,
-			);
-			return {
-				rendered: cached.rendered,
-				sourceUrl: cached.sourceUrl,
-				payload: cached.payload,
-				status: "stale",
-				fetchedAt: cached.fetchedAt,
-			};
 		} else {
 			try {
-				return await fetchAndStore(
-					authKey,
-					options.repo,
-					options.kind,
-					options.number,
-					options.includeComments,
-					options.fetchFresh,
-					"refreshed",
-				);
+				return await fetchAndStore(options, authKey, "refreshed");
 			} catch (err) {
 				if (err instanceof ToolAbortError) throw err;
 				logger.debug("github cache: synchronous refresh failed; returning stale view", {
@@ -945,15 +1138,7 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 		}
 	}
 
-	return fetchAndStore(
-		authKey,
-		options.repo,
-		options.kind,
-		options.number,
-		options.includeComments,
-		options.fetchFresh,
-		"miss",
-	);
+	return fetchAndStore(options, authKey, "miss");
 }
 
 /**
@@ -969,7 +1154,6 @@ export function formatFreshnessNote(status: CacheStatus, fetchedAtMs: number, no
 			: ageSec < 3600
 				? `${Math.round(ageSec / 60)}m ago`
 				: `${Math.round(ageSec / 3600)}h ago`;
-	if (status === "stale")
-		return `WARNING: showing cached content from ${human}; live refresh failed or is still running`;
+	if (status === "stale") return `WARNING: showing cached content from ${human}; live refresh failed`;
 	return `Cached: ${human}`;
 }

@@ -4,8 +4,8 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import checkpointDescription from "../prompts/tools/checkpoint.md" with { type: "text" };
 import rewindDescription from "../prompts/tools/rewind.md" with { type: "text" };
 import type { ToolSession } from ".";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { OutputMeta } from "./output-meta-format";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 export interface CheckpointState {
@@ -54,7 +54,7 @@ export class CheckpointTool implements AgentTool<typeof checkpointSchema, Checkp
 	readonly name = "checkpoint";
 	readonly approval = "read" as const;
 	readonly label = "Checkpoint";
-	readonly summary = "Create a git-based checkpoint to save and restore session state";
+	readonly summary = "Mark a conversation checkpoint before exploratory work; rewind keeps only its report";
 	readonly description: string;
 	readonly parameters = checkpointSchema;
 	readonly strict = true;

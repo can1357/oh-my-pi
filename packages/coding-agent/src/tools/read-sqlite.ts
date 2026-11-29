@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ToolSession } from "../sdk";
-import { DEFAULT_MAX_LINES, truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
+import { DEFAULT_MAX_LINES, truncateHead } from "./streaming-output";
+import { applyListLimit } from "./list-limit";
 import { resolveReadPath } from "./path-utils";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import type { ReadToolDetails } from "./details/read";
 import { prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
 import {
 	findSuffixMatchCached,
@@ -18,6 +18,7 @@ import {
 	getRowByRowId,
 	getTableSchema,
 	isSqliteFile,
+	formatRemainingRows,
 	listTables,
 	MAX_RAW_QUERY_ROWS,
 	openSqliteReadConnection,
@@ -32,7 +33,7 @@ import {
 	resolveTableRowLookup,
 } from "./sqlite-reader";
 import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 interface ResolvedSqliteReadPath {
@@ -148,9 +149,9 @@ export async function readSqlite(
 					columns: sampleRows.columns,
 					rows: sampleRows.rows,
 				});
-				if (sampleRows.rows.length < sampleRows.totalCount) {
-					const remaining = sampleRows.totalCount - sampleRows.rows.length;
-					output += `\n[${remaining} more rows; append :${selector.table}?limit=20&offset=${sampleRows.rows.length} to the database path to continue]`;
+				const remaining = formatRemainingRows(sampleRows.totalCount, sampleRows.rows.length);
+				if (remaining !== null) {
+					output += `\n[${remaining}; append :${selector.table}?limit=20&offset=${sampleRows.rows.length} to the database path to continue]`;
 				}
 				return toolResult<ReadToolDetails>(details)
 					.text(prependSuffixResolutionNotice(output, resolvedSqlitePath.suffixResolution))
@@ -202,7 +203,7 @@ export async function readSqlite(
 			case "raw": {
 				const result = executeReadQuery(db, selector.sql, selector.page);
 				let output = renderTable(result.columns, result.rows, {
-					totalCount: result.rows.length,
+					totalCount: { kind: "exact", rows: result.rows.length },
 					offset: 0,
 					limit: result.rows.length || DEFAULT_MAX_LINES,
 					table: "query",

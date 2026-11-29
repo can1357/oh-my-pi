@@ -196,6 +196,7 @@ interface HostHarness {
 interface HostReplicationSource {
 	getSessionId(): string;
 	getCwd(): string;
+	getEntry(id: string): SessionEntry | undefined;
 	snapshotForReplication(): { header: HostSnapshot["header"]; entries: readonly SessionEntry[] };
 	onEntryAppended?: ((entry: SessionEntry) => void) | undefined;
 }
@@ -204,6 +205,7 @@ function makeHostContext(snapshot: HostSnapshot): HostHarness {
 	return makeHostHarness({
 		getSessionId: () => snapshot.header.id,
 		getCwd: () => snapshot.header.cwd,
+		getEntry: id => snapshot.entries.find(entry => entry.id === id),
 		snapshotForReplication: () => snapshot,
 		onEntryAppended: undefined,
 	});
@@ -229,10 +231,8 @@ function makeHostHarness(sessionManager: HostReplicationSource): HostHarness {
 		eventBus: undefined,
 		statusLine: {
 			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: (msg: string) => statusMessages.push(msg),
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;

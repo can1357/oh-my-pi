@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -22,6 +21,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
+import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
 	DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	type DiscoveryProviderConfig,
@@ -249,6 +249,64 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gateway", "dynamic-model")).toBeDefined();
 	});
 
+	test("openai-models-list prices chat and embedding rows in their advertised units", async () => {
+		writeRawModelsJson({
+			relay: {
+				baseUrl: "http://127.0.0.1:9993",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			if (String(input) === "http://127.0.0.1:9993/v1/models") {
+				return Response.json({
+					data: [
+						{
+							id: "relay-priced",
+							pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.0000003" },
+						},
+						{
+							id: "relay-per-million",
+							pricing: { unit: "per_million_tokens", prompt: "2", completion: "10", input_cache_read: "0.5" },
+						},
+						{
+							id: "relay-embedding",
+							output_modalities: ["embeddings"],
+							pricing: { prompt: "0.00000025" },
+						},
+						{ id: "relay-unpriced" },
+					],
+				});
+			}
+			return new Response("", { status: 404 });
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshDiscoverableProviders(["relay"], "online");
+
+		const priced = registry.find("relay", "relay-priced")?.cost;
+		expect(priced?.input).toBeCloseTo(3);
+		expect(priced?.output).toBeCloseTo(15);
+		expect(priced?.cacheRead).toBeCloseTo(0.3);
+		expect(priced?.cacheWrite).toBe(0);
+		expect(registry.find("relay", "relay-per-million")?.cost).toEqual({
+			input: 2,
+			output: 10,
+			cacheRead: 0.5,
+			cacheWrite: 0,
+		});
+		expect(registry.find("relay", "relay-embedding")).toMatchObject({
+			api: "openai-embeddings",
+			cost: { input: 0.25, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		expect(registry.find("relay", "relay-unpriced")?.cost).toEqual({
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+		});
+	});
+
 	test("does not coalesce or apply discovery across provider config changes", async () => {
 		writeRawModelsJson({
 			gateway: {
@@ -321,6 +379,44 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(true);
 		expect(registry.find("gateway", "added-model")).toBeDefined();
 		expect(await registry.refreshIfStale()).toBe(false);
+	});
+
+	test("refreshIfStale picks up models another process discovered once the catalog is a TTL old", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9992",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		let served = ["old-model"];
+		const fetchMock: FetchImpl = async input =>
+			String(input) === "http://127.0.0.1:9992/v1/models"
+				? Response.json({ data: served.map(id => ({ id, context_length: 65_536 })) })
+				: new Response("", { status: 404 });
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			const session = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await session.refresh("online-if-uncached");
+
+			// A later process (`omp models refresh`, a new session) sees the provider's new model.
+			served = ["old-model", "new-model"];
+			await new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock }).refresh("online");
+
+			setSystemTime(new Date(startedAt + 2 * 60 * 60 * 1000 - 1));
+			expect(await session.refreshIfStale()).toBe(false);
+			expect(session.find("gateway", "new-model")).toBeUndefined();
+
+			setSystemTime(new Date(startedAt + 2 * 60 * 60 * 1000));
+			session.suppressSelector("gateway/old-model", startedAt + 3 * 60 * 60 * 1000);
+			expect(await session.refreshIfStale()).toBe(true);
+			expect(session.find("gateway", "new-model")).toBeDefined();
+			expect(session.isSelectorSuppressed("gateway/old-model")).toBe(true);
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	test("refreshProvider online refreshes expired anthropic OAuth before model discovery", async () => {
@@ -665,125 +761,15 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(getModelsForProvider(registry, "openai-codex").length).toBeGreaterThan(0);
 	});
 
-	test("Antigravity discovery unions every account's roster and routes each model to an account serving it", async () => {
-		// Antigravity is paused in its auth rules; its discovery stays for when it is turned back on.
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		// Account A's plan omits Claude 5.5; account B's serves it. Discovery is
-		// authoritative, so reading only one account's roster would prune Claude
-		// 5.5 for both whenever A is the account discovery happens to pick.
-		await authStorage.credentials.set("google-antigravity", [
-			{
-				type: "oauth",
-				access: "token-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 3_600_000,
-				email: "a@example.com",
-				projectId: "project-a",
-			},
-			{
-				type: "oauth",
-				access: "token-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 3_600_000,
-				email: "b@example.com",
-				projectId: "project-b",
-			},
-		]);
-		const gemini = { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } };
-		const claude = Object.fromEntries(
-			["low", "medium", "high"].map(tier => [`claude-opus-5-5-${tier}`, { supportsThinking: true }]),
-		);
-		const rosters: Record<string, object> = {
-			"Bearer token-a": { models: gemini },
-			"Bearer token-b": { models: { ...gemini, ...claude } },
-		};
-		const fetchMock: FetchImpl = async (input, init) => {
-			const url = String(input);
-			if (url.includes(":fetchAvailableModels")) {
-				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
-				return roster ? Response.json(roster) : new Response("Unauthorized", { status: 401 });
-			}
-			return new Response("version: 2.19.1\n");
-		};
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		const opus = registry.find("google-antigravity", "claude-opus-5-5");
-		expect(opus?.accountAccess).toEqual({ "b@example.com": {} });
-		expect(registry.find("google-antigravity", "gemini-3.1-pro")?.accountAccess).toEqual({
-			"a@example.com": {},
-			"b@example.com": {},
-		});
-		// Bundled rows that no account serves stay pruned.
-		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeUndefined();
-
-		// A session pinned to account A moves to B for a model only B serves.
-		const sessionId = "antigravity-claude-session";
-		const accountA = authStorage.oauth.accounts("google-antigravity")[0];
-		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
-		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
-		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
-	});
-
-	test("Antigravity routing still works for an account whose login stored no email", async () => {
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		// Google's userinfo lookup is optional at login; such a credential keeps
-		// only its project id, which must still tag and select the account.
-		await authStorage.credentials.set("google-antigravity", [
-			{
-				type: "oauth",
-				access: "token-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 3_600_000,
-				email: "a@example.com",
-				projectId: "project-a",
-			},
-			{
-				type: "oauth",
-				access: "token-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 3_600_000,
-				projectId: "project-b",
-			},
-		]);
-		const gemini = { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } };
-		const claude = Object.fromEntries(
-			["low", "medium", "high"].map(tier => [`claude-opus-5-5-${tier}`, { supportsThinking: true }]),
-		);
-		const rosters: Record<string, object> = {
-			"Bearer token-a": { models: gemini },
-			"Bearer token-b": { models: { ...gemini, ...claude } },
-		};
-		const fetchMock: FetchImpl = async (input, init) => {
-			if (String(input).includes(":fetchAvailableModels")) {
-				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
-				return roster ? Response.json(roster) : new Response("Unauthorized", { status: 401 });
-			}
-			return new Response("version: 2.19.1\n");
-		};
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		const opus = registry.find("google-antigravity", "claude-opus-5-5");
-		expect(opus?.accountAccess).toEqual({ "project-b": {} });
-		const sessionId = "antigravity-emailless-session";
-		const accountA = authStorage.oauth.accounts("google-antigravity")[0];
-		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
-		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
-		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
-	});
-
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
-		await authStorage.credentials.set("google-antigravity", {
+		await authStorage.credentials.set("openai-codex", {
 			type: "oauth",
-			access: "fresh-google-antigravity",
-			refresh: "refresh-google-antigravity",
+			access: "fresh-openai-codex",
+			refresh: "refresh-openai-codex",
 			expires: Date.now() + 3_600_000,
 		});
 		writeRawModelsJson({
-			"google-antigravity": {
+			"openai-codex": {
 				baseUrl: "http://127.0.0.1:4893",
 				api: "openai-completions",
 				auth: "none",
@@ -795,7 +781,7 @@ describe("ModelRegistry runtime discovery", () => {
 			const url = String(input);
 			if (url === "http://127.0.0.1:4893/v1/models") {
 				return Response.json({
-					data: [{ id: "configured-antigravity-model", context_length: 65_536 }],
+					data: [{ id: "configured-codex-model", context_length: 65_536 }],
 				});
 			}
 			unexpectedUrls.push(url);
@@ -803,10 +789,10 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
 
-		await registry.refreshProvider("google-antigravity", "online");
+		await registry.refreshProvider("openai-codex", "online");
 
 		expect(unexpectedUrls).toEqual([]);
-		const configuredModel = registry.find("google-antigravity", "configured-antigravity-model");
+		const configuredModel = registry.find("openai-codex", "configured-codex-model");
 		expect(configuredModel?.baseUrl).toBe("http://127.0.0.1:4893");
 		expect(configuredModel?.contextWindow).toBe(65_536);
 	});
@@ -925,6 +911,60 @@ describe("ModelRegistry runtime discovery", () => {
 				["ollama", "llama.cpp", "lm-studio"].map(id => registry.getProviderDiscoveryState(id)?.optional),
 			).toEqual([false, false, false]);
 		}
+	});
+
+	test("openrouter discovery serves OpenRouter's public roster through the provider endpoint without leaking its credentials", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "https://gateway.example.com/openrouter/v1",
+				api: "openai-completions",
+				auth: "none",
+				headers: { "x-gateway-key": "gateway-secret" },
+				discovery: { type: "openrouter" },
+			},
+		});
+		const rosterRequests: Headers[] = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			if (String(input) !== "https://openrouter.ai/api/v1/models") return new Response("", { status: 404 });
+			rosterRequests.push(new Headers(init?.headers));
+			return Response.json({
+				data: [
+					{
+						id: "acme/agent-1",
+						name: "Acme: Agent 1",
+						context_length: 200_000,
+						top_provider: { max_completion_tokens: 32_000 },
+						pricing: { prompt: "0.000002", completion: "0.000008" },
+						supported_parameters: ["tools", "tool_choice", "reasoning"],
+						architecture: { input_modalities: ["text", "image"] },
+					},
+					{ id: "acme/chat-only", context_length: 8_192, supported_parameters: ["temperature"] },
+				],
+			});
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh("online");
+
+		// The built-in openrouter provider reads the same public roster; neither request may carry the gateway key.
+		expect(rosterRequests.length).toBeGreaterThan(0);
+		expect(
+			rosterRequests.some(headers => [...headers.values()].some(value => value.includes("gateway-secret"))),
+		).toBe(false);
+		const model = registry.find("gateway", "acme/agent-1");
+		expect(model).toMatchObject({
+			api: "openai-completions",
+			baseUrl: "https://gateway.example.com/openrouter/v1",
+			contextWindow: 200_000,
+			maxTokens: 32_000,
+			input: ["text", "image"],
+			reasoning: true,
+		});
+		expect(model?.cost.input).toBeCloseTo(2);
+		expect(model?.cost.output).toBeCloseTo(8);
+		// OpenRouter's wire contract follows its roster: reasoning rides `reasoning: { effort }`.
+		expect(model?.compat).toMatchObject({ thinkingFormat: "openrouter" });
+		// Rows OpenRouter does not list as tool-capable cannot drive the agent.
+		expect(registry.find("gateway", "acme/chat-only")).toBeUndefined();
 	});
 
 	test("uses OLLAMA_HOST for implicit ollama discovery", async () => {
@@ -1565,6 +1605,96 @@ describe("ModelRegistry runtime discovery", () => {
 		const llamaModels = getModelsForProvider(registry, "llama.cpp");
 		const apiKey = await registry.getApiKey(llamaModels[0]);
 		expect(apiKey).toBe(kNoAuth);
+	});
+
+	test.each(["implicit", "configured with /v1"])("llama.cpp discovery serves native judges (%s)", async mode => {
+		const root = mode === "implicit" ? "http://127.0.0.1:8080" : "http://127.0.0.1:8080/local";
+		if (mode !== "implicit") {
+			writeRawModelsJson({
+				"llama.cpp": {
+					baseUrl: `${root}/v1`,
+					api: "openai-responses",
+					auth: "none",
+					discovery: { type: "llama.cpp" },
+				},
+			});
+		}
+		const judgeId = "qwen3-8b"; // Router aliases need not describe the model behind them.
+		const chatId = "llama-3.1-8b";
+		const modelsUrl = mode === "implicit" ? `${root}/models` : `${root}/v1/models`;
+		const fetchMock: FetchImpl = async (input, init) => {
+			switch (String(input)) {
+				case modelsUrl:
+					return Response.json({
+						data: [
+							{ id: judgeId, architecture: { input_modalities: ["text"], output_modalities: ["decisions"] } },
+							{ id: chatId, architecture: { output_modalities: ["text"] } },
+						],
+					});
+				case `${root}/props`:
+					return Response.json({ default_generation_settings: { n_ctx: 8192 } });
+				case `${root}/v1/systemone`:
+					expect(init?.method).toBe("POST");
+					expect(JSON.parse(String(init?.body))).toMatchObject({ model: judgeId });
+					return Response.json({ answers: { urgent: { type: "noul", noul: 0.9 } } });
+				default:
+					throw new Error(`Unexpected URL: ${String(input)}`);
+			}
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, cacheDbPath });
+		await registry.refreshProvider("llama.cpp", "online");
+
+		const decision = registry.find("llama.cpp", judgeId);
+		if (!decision) throw new Error("Decision model missing from discovery");
+		const judge = createNativeJudge(decision, { apiKey: "test-key", fetch: fetchMock });
+		const { answers } = await judge.judge({
+			state: "I was charged twice.",
+			questions: { urgent: { type: "noul", instructions: "Does this need attention today?" } },
+		});
+		expect(answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+		expect(decision).toMatchObject({ kind: "judge", contextWindow: 8192 });
+		expect(getModelsForProvider(registry, "llama.cpp").map(model => [model.id, model.api, model.baseUrl])).toEqual([
+			[chatId, "openai-responses", `${root}/v1`],
+		]);
+	});
+
+	test("does not send llama.cpp-local placeholder as discovery bearer", async () => {
+		writeRawModelsJson({
+			"llama.cpp": {
+				baseUrl: "http://127.0.0.1:8080",
+				apiKey: "llama-cpp-local",
+				api: "openai-responses",
+				discovery: { type: "llama.cpp" },
+			},
+		});
+
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:8080/props") {
+				const headers = init?.headers as Headers | Record<string, string> | undefined;
+				const authHeader = headers instanceof Headers ? headers.get("Authorization") : headers?.Authorization;
+				expect(authHeader).toBeUndefined();
+				return new Response(JSON.stringify({ default_generation_settings: { n_ctx: 8192 } }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url !== "http://127.0.0.1:8080/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			const headers = init?.headers as Headers | Record<string, string> | undefined;
+			const authHeader = headers instanceof Headers ? headers.get("Authorization") : headers?.Authorization;
+			expect(authHeader).toBeUndefined();
+			return new Response(JSON.stringify({ data: [{ id: "local-llama" }] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("llama.cpp");
+
+		expect(registry.getProviderDiscoveryState("llama.cpp")?.status).toBe("ok");
 	});
 	test("llama.cpp discovery maps unlimited output limits to the context window", async () => {
 		const fetchMock: FetchImpl = async input => {
@@ -2647,6 +2777,436 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(modelListCalls).toBe(1);
 		expect(registry.find("llama.cpp", "restarted-model")?.contextWindow).toBe(88832);
 	});
+	test("discovers custom openai-compatible models and lets configured models override discovered fields", async () => {
+		writeRawModelsJson({
+			vllm: {
+				baseUrl: "http://192.168.5.3:8085/v1",
+				apiKey: "sk-1234",
+				api: "openai-completions",
+				auth: "apiKey",
+				discovery: { type: "openai-models-list" },
+				models: [{ id: "qwen3.6", name: "Qwen3.6", contextWindow: 128000, maxTokens: 8192 }],
+			},
+		});
+
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url !== "http://192.168.5.3:8085/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			const headers = init?.headers as Headers | Record<string, string> | undefined;
+			const authHeader = headers instanceof Headers ? headers.get("Authorization") : headers?.Authorization;
+			expect(authHeader).toBe("Bearer sk-1234");
+			return new Response(
+				JSON.stringify({
+					data: [{ id: "qwen3.6" }, { id: "vllm-lab-fork-b2" }],
+				}),
+				{
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				},
+			);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("vllm");
+
+		const providerModels = getModelsForProvider(registry, "vllm");
+		expect(providerModels.map(model => model.id).sort()).toEqual(["qwen3.6", "vllm-lab-fork-b2"]);
+		expect(registry.getProviderDiscoveryState("vllm")?.status).toBe("ok");
+
+		const qwen = registry.find("vllm", "qwen3.6");
+		expect(qwen?.api).toBe("openai-completions");
+		expect(qwen?.provider).toBe("vllm");
+		expect(qwen?.name).toBe("Qwen3.6");
+		expect(qwen?.contextWindow).toBe(128000);
+		expect(qwen?.maxTokens).toBe(8192);
+
+		const discovered = registry.find("vllm", "vllm-lab-fork-b2");
+		expect(discovered?.api).toBe("openai-completions");
+		expect(discovered?.provider).toBe("vllm");
+		expect(discovered?.name).toBe("vllm-lab-fork-b2");
+		expect(discovered?.contextWindow).toBe(128000);
+		expect(discovered?.maxTokens).toBe(32_768);
+	});
+
+	test("discovers multiple configurable vllm instances and preserves advertised context metadata", async () => {
+		writeRawModelsJson({
+			"vllm-fast": {
+				baseUrl: "http://192.168.5.3:8085/v1",
+				auth: "none",
+				api: "openai-completions",
+				discovery: { type: "openai-models-list" },
+			},
+			"vllm-long": {
+				baseUrl: "http://192.168.5.4:8085/v1",
+				auth: "none",
+				api: "openai-completions",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://192.168.5.3:8085/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [{ id: "vllm-lab-fork-flash", max_model_len: 262_144 }],
+					}),
+					{
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					},
+				);
+			}
+			if (url === "http://192.168.5.4:8085/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [{ id: "vllm-lab-fork-long", context_length: "1048576" }],
+					}),
+					{
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					},
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("vllm-fast");
+		await registry.refreshProvider("vllm-long");
+
+		const fast = registry.find("vllm-fast", "vllm-lab-fork-flash");
+		expect(fast?.contextWindow).toBe(262_144);
+		expect(fast?.maxTokens).toBe(32_768);
+		const long = registry.find("vllm-long", "vllm-lab-fork-long");
+		expect(long?.contextWindow).toBe(1_048_576);
+		expect(long?.maxTokens).toBe(32_768);
+		expect(registry.getProviderDiscoveryState("vllm-fast")?.status).toBe("ok");
+		expect(registry.getProviderDiscoveryState("vllm-long")?.status).toBe("ok");
+	});
+
+	test.each([true, false])("preserves the proxy offline roster (advertisedReasoning=%s)", advertisedReasoning => {
+		const provider = "cached-proxy";
+		const baseUrl = "https://proxy.example/v1";
+		writeRawModelsJson({
+			[provider]: {
+				baseUrl,
+				auth: "none",
+				api: "openai-completions",
+				discovery: { type: "proxy", advertisedReasoning },
+			},
+		});
+		const bundled = getBundledModels("openai")[0];
+		writeModelCache(
+			`${provider}:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v7`,
+			Date.now(),
+			[{ ...bundled, provider, baseUrl, id: "offline-only" }],
+			true,
+			"",
+			cacheDbPath,
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.find(provider, "offline-only")?.baseUrl).toBe(baseUrl);
+	});
+
+	test("configured openai-models-list discovery ignores rows cached under the bare provider namespace", async () => {
+		writeRawModelsJson({
+			"vllm-fast": {
+				baseUrl: "http://192.168.5.3:8085/v1",
+				auth: "none",
+				api: "openai-completions",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		writeModelCache(
+			"vllm-fast",
+			Date.now(),
+			[
+				buildModel({
+					id: "Stale",
+					name: "Stale",
+					provider: "vllm-fast",
+					api: "openai-completions",
+					baseUrl: "http://192.168.5.3:8085/v1",
+					contextWindow: 128_000,
+					maxTokens: 32_768,
+					reasoning: false,
+					input: ["text"],
+					cost: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+					},
+				}),
+			],
+			true,
+			"",
+			cacheDbPath,
+		);
+
+		const calls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			calls.push(url);
+			if (url !== "http://192.168.5.3:8085/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			return new Response(JSON.stringify({ data: [{ id: "Fresh", max_model_len: 262_144 }] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("vllm-fast", "online-if-uncached");
+
+		expect(calls).toEqual(["http://192.168.5.3:8085/v1/models"]);
+		expect(registry.find("vllm-fast", "Fresh")?.contextWindow).toBe(262_144);
+		expect(registry.find("vllm-fast", "Stale")).toBeUndefined();
+	});
+
+	test.each([
+		["openai-models-list", "gw:openai-models-list-context-v8"],
+		["proxy", "gw:proxy-v2-context-v6"],
+		["lm-studio", "gw"],
+		["litellm", "gw:litellm-rich-v7"],
+	] as const)(
+		"%s discovery refetches rows cached before the reasoning object ladder was read",
+		async (type, retiredCacheProviderId) => {
+			writeRawModelsJson({
+				gw: { baseUrl: "https://gw.example/v1", auth: "none", api: "openai-completions", discovery: { type } },
+			});
+			// A pre-fix build ignored the object and cached the row without its ladder.
+			writeModelCache(
+				retiredCacheProviderId,
+				Date.now(),
+				[
+					buildModel({
+						id: "acme-object",
+						name: "acme-object",
+						provider: "gw",
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						contextWindow: 128_000,
+						maxTokens: 32_768,
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					}),
+				],
+				true,
+				"",
+				cacheDbPath,
+			);
+			let modelListCalls = 0;
+			const fetchMock: FetchImpl = async input => {
+				if (String(input) !== "https://gw.example/v1/models") throw new Error(`Unexpected URL: ${String(input)}`);
+				modelListCalls++;
+				return Response.json({
+					data: [
+						{
+							id: "acme-object",
+							reasoning: { supported_efforts: ["none", "low", "high"], default_effort: "high" },
+						},
+					],
+				});
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refreshDiscoverableProviders(["gw"], "online-if-uncached");
+
+			expect(modelListCalls).toBe(1);
+			expect(registry.find("gw", "acme-object")?.thinking).toMatchObject({
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High],
+				defaultLevel: Effort.High,
+			});
+		},
+	);
+
+	test("uses default vllm baseUrl override for built-in discovery", async () => {
+		writeRawModelsJson({ vllm: { baseUrl: "http://192.168.5.3:8085/v1", auth: "none" } });
+
+		await authStorage.credentials.set("vllm", {
+			type: "api_key",
+			key: "vllm-local",
+		});
+
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url !== "http://192.168.5.3:8085/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			const headers = init?.headers as Headers | Record<string, string> | undefined;
+			const authHeader = headers instanceof Headers ? headers.get("Authorization") : headers?.Authorization;
+			expect(authHeader).toBeUndefined();
+			expect(init?.signal).toBeInstanceOf(AbortSignal);
+			return new Response(
+				JSON.stringify({
+					data: [{ id: "DeepSeek-V4-Flash", max_model_len: 262_144 }],
+				}),
+				{
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				},
+			);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("vllm");
+
+		const model = registry.find("vllm", "DeepSeek-V4-Flash");
+		expect(model?.baseUrl).toBe("http://192.168.5.3:8085/v1");
+		expect(model?.contextWindow).toBe(262_144);
+		expect(model?.provider).toBe("vllm");
+	});
+
+	test("does not probe built-in vllm unless it is explicitly configured", async () => {
+		writeRawModelsJson({});
+
+		const urls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			urls.push(url);
+			if (url === "http://127.0.0.1:8000/v1/models") {
+				throw new Error("Unexpected default vLLM probe");
+			}
+			return new Response(JSON.stringify({ data: [] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+
+		expect(urls).not.toContain("http://127.0.0.1:8000/v1/models");
+	});
+
+	test("treats auth none only vllm config as explicit built-in discovery", async () => {
+		writeRawModelsJson({ vllm: { auth: "none" } });
+
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url !== "http://127.0.0.1:8000/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			expect(init?.signal).toBeInstanceOf(AbortSignal);
+			return new Response(
+				JSON.stringify({
+					data: [{ id: "DefaultVllm", max_model_len: 262_144 }],
+				}),
+				{
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				},
+			);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("vllm");
+
+		expect(registry.find("vllm", "DefaultVllm")?.contextWindow).toBe(262_144);
+	});
+
+	test("refetches built-in vllm discovery when the configured baseUrl changes", async () => {
+		writeRawModelsJson({ vllm: { baseUrl: "http://192.168.5.3:8085/v1", auth: "none" } });
+
+		const calls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://192.168.5.3:8085/v1/models") {
+				calls.push(url);
+				return new Response(JSON.stringify({ data: [{ id: "Old", max_model_len: 262_144 }] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url === "http://192.168.5.4:8085/v1/models") {
+				calls.push(url);
+				return new Response(JSON.stringify({ data: [{ id: "New", max_model_len: 524_288 }] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+
+		const firstRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await firstRegistry.refreshProvider("vllm");
+		expect(firstRegistry.find("vllm", "Old")?.contextWindow).toBe(262_144);
+
+		writeRawModelsJson({ vllm: { baseUrl: "http://192.168.5.4:8085/v1", auth: "none" } });
+		const secondRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await secondRegistry.refresh();
+
+		expect(secondRegistry.find("vllm", "New")?.contextWindow).toBe(524_288);
+		expect(calls).toEqual(["http://192.168.5.3:8085/v1/models", "http://192.168.5.4:8085/v1/models"]);
+	});
+
+	test("loads built-in vllm cache from the configured baseUrl namespace", async () => {
+		writeRawModelsJson({ vllm: { baseUrl: "http://192.168.5.3:8085/v1", auth: "none" } });
+
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url !== "http://192.168.5.3:8085/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			return new Response(JSON.stringify({ data: [{ id: "Cached", max_model_len: 262_144 }] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+
+		const firstRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await firstRegistry.refreshProvider("vllm");
+		expect(firstRegistry.find("vllm", "Cached")?.contextWindow).toBe(262_144);
+
+		const cachedRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				throw new Error(`Unexpected online fetch: ${String(input)}`);
+			},
+		});
+		expect(cachedRegistry.find("vllm", "Cached")?.contextWindow).toBe(262_144);
+	});
+
+	test("does not send vllm-local placeholder as discovery bearer", async () => {
+		writeRawModelsJson({
+			vllm: {
+				baseUrl: "http://192.168.5.3:8085/v1",
+				apiKey: "vllm-local",
+				api: "openai-completions",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url !== "http://192.168.5.3:8085/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			const headers = init?.headers as Headers | Record<string, string> | undefined;
+			const authHeader = headers instanceof Headers ? headers.get("Authorization") : headers?.Authorization;
+			expect(authHeader).toBeUndefined();
+			return new Response(
+				JSON.stringify({
+					data: [{ id: "DeepSeek-V4-Flash", max_model_len: 262_144 }],
+				}),
+				{
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				},
+			);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("vllm");
+
+		expect(registry.getProviderDiscoveryState("vllm")?.status).toBe("ok");
+	});
+
 	test("openai-models-list discovery honors API-reported context_length over fallback", async () => {
 		writeRawModelsJson({
 			"openai-test": {
@@ -2855,6 +3415,40 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(maxTokensById["openai-test/nested-output-wins"]).toBe(32_768);
 		expect(maxTokensById["openai-test/output-over-context"]).toBe(8_192);
 		expect(maxTokensById["openai-test/no-limits"]).toBe(32_768);
+	});
+
+	test("openai-models-list discovery keeps anthropic-messages providers at the 8192 default", async () => {
+		// Anthropic's stream converter sends `max_tokens` as `(model.maxTokens / 3) | 0`.
+		// The 32K discovery default would surface as 10,922 requested output
+		// tokens, above the Claude 3.x hard cap, so anthropic-messages providers
+		// behind a bare `/v1/models` catalog keep the conservative 8K default.
+		writeRawModelsJson({
+			"third-party-anthropic": {
+				baseUrl: "https://anthropic-reseller.example.com/v1",
+				apiKey: "sk-test",
+				api: "anthropic-messages",
+				auth: "apiKey",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url !== "https://anthropic-reseller.example.com/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			return new Response(JSON.stringify({ data: [{ id: "claude-3-5-sonnet" }] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("third-party-anthropic");
+
+		const sonnet = registry.find("third-party-anthropic", "claude-3-5-sonnet");
+		expect(sonnet?.api).toBe("anthropic-messages");
+		expect(sonnet?.maxTokens).toBe(8192);
 	});
 
 	test("openai-models-list skips a model whose id names two vendors instead of dropping the provider (#18770)", async () => {
@@ -3284,6 +3878,156 @@ describe("ModelRegistry runtime discovery", () => {
 			{ apiKey: "TEST_KEY", fetch: chatFetch, reasoning: "high" },
 		).result();
 		expect(requestPayload?.reasoning_effort).toBe("high");
+	});
+
+	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {
+		// OpenRouter-style rows carry the ladder as `reasoning: { supported_efforts,
+		// default_effort }` rather than the flat `supported_reasoning_levels` dialect.
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url.endsWith("/v1/models")) {
+				return Response.json({
+					data: [
+						{
+							id: "acme-object",
+							reasoning: { supported_efforts: ["max", "none", "low", "high"], default_effort: "high" },
+						},
+						{
+							id: "acme-object-nested",
+							metadata: {
+								reasoning: {
+									supported_efforts: [{ effort: "low" }, { effort: "medium" }],
+									default_effort: "medium",
+								},
+							},
+						},
+						{
+							id: "acme-flat-and-object",
+							supported_reasoning_levels: ["low", "high"],
+							reasoning: { supported_efforts: ["medium", "high"], default_effort: "high" },
+						},
+						{
+							id: "acme-object-mandatory",
+							reasoning: { supported_efforts: ["low", "high"], mandatory: true },
+						},
+						{
+							id: "acme-object-mandatory-vetoed",
+							reasoning_required: false,
+							reasoning: { supported_efforts: ["low", "high"], mandatory: true },
+						},
+						{
+							id: "acme-object-thinking",
+							reasoning: { supported_efforts: ["low", "high"], mandatory: false },
+						},
+					],
+				});
+			}
+			return new Response(null, { status: 404 });
+		};
+		const models = await discoverOpenAIModelsList(
+			{
+				provider: "custom-discovery",
+				api: "openai-completions",
+				baseUrl: "https://custom.example/v1",
+				discovery: { type: "openai-models-list" },
+			},
+			{ fetch: fetchMock, getBearerApiKeyResolver: async () => undefined },
+		);
+		const find = (id: string) => models.find(model => model.id === id);
+		const object = find("acme-object");
+		expect(object?.reasoning).toBe(true);
+		// `none` is the wire off-switch, not an effort tier.
+		expect(object?.thinking).toMatchObject({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+			defaultLevel: Effort.High,
+		});
+		const compat = object?.compat;
+		expect(compat && "supportsReasoningEffort" in compat ? compat.supportsReasoningEffort : undefined).toBe(true);
+		expect(find("acme-object-nested")?.thinking).toMatchObject({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium],
+			defaultLevel: Effort.Medium,
+		});
+		// A row sending both shapes keeps the flat ladder and never borrows the
+		// object's `default_effort`, so the lowest tier stays the fallback default.
+		expect(find("acme-flat-and-object")?.thinking).toMatchObject({
+			efforts: [Effort.Low, Effort.High],
+			defaultLevel: Effort.Low,
+		});
+		// `mandatory: true` locks reasoning on unless a flat `reasoning_required` says otherwise,
+		// and `mandatory: false` leaves the identity lock of a `-thinking` id alone.
+		expect(find("acme-object-mandatory")?.thinking?.requiresEffort).toBe(true);
+		expect(find("acme-object-mandatory-vetoed")?.thinking?.requiresEffort).toBe(false);
+		expect(find("acme-object-thinking")?.thinking?.requiresEffort).toBe(true);
+		if (!object || object.api !== "openai-completions") {
+			throw new Error("expected the discovered model to use OpenAI Completions");
+		}
+		let requestPayload: Record<string, unknown> | undefined;
+		const chatFetch: FetchImpl = async (_input, init) => {
+			requestPayload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
+			const events = [
+				{ id: "chatcmpl-object-fixture", choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }] },
+				{ id: "chatcmpl-object-fixture", choices: [{ index: 0, finish_reason: "stop", delta: {} }] },
+			];
+			const body = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\ndata: [DONE]\n\n`;
+			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+		// A thinking-off request sends the `none` the object listed instead of the lowest tier.
+		await streamOpenAICompletions(
+			object as Model<"openai-completions">,
+			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+			{ apiKey: "TEST_KEY", fetch: chatFetch, disableReasoning: true },
+		).result();
+		expect(requestPayload?.reasoning_effort).toBe("none");
+	});
+
+	test("openai-models-list discovery locks reasoning on for a mandatory reasoning object without a ladder", async () => {
+		// Like the OpenRouter catalog mapper, `reasoning: { mandatory: true }` without
+		// `supported_efforts` keeps the ladder the row would otherwise get, locked on.
+		const discover = (rows: Record<string, unknown>[]) =>
+			discoverOpenAIModelsList(
+				{
+					provider: "custom-discovery",
+					api: "openai-completions",
+					baseUrl: "https://custom.example/v1",
+					discovery: { type: "openai-models-list" },
+				},
+				{
+					fetch: async input =>
+						String(input).endsWith("/v1/models")
+							? Response.json({ data: rows })
+							: new Response(null, { status: 404 }),
+					getBearerApiKeyResolver: async () => undefined,
+				},
+			);
+		const [silent] = await discover([{ id: "gpt-5" }]);
+		const [lockedSilent] = await discover([{ id: "gemini-3-pro" }]);
+		const models = await discover([
+			{ id: "gpt-5", reasoning: { mandatory: true } },
+			{ id: "acme-native", reasoning: true },
+			{ id: "acme-mandatory", reasoning: { mandatory: true } },
+			{ id: "acme-mandatory-vetoed", reasoning_required: false, reasoning: { mandatory: true } },
+			{ id: "gemini-3-pro", reasoning_required: false, reasoning: { mandatory: true } },
+		]);
+		const find = (id: string) => models.find(model => model.id === id);
+		// A referenced id keeps the bundled reference's ladder and gains the lock.
+		expect(silent?.thinking?.efforts?.length).toBeGreaterThan(0);
+		expect(silent?.thinking?.requiresEffort).not.toBe(true);
+		expect(find("gpt-5")?.thinking).toMatchObject({ efforts: silent?.thinking?.efforts, requiresEffort: true });
+		// Without a reference the row gets the ladder `reasoning: true` would, locked on.
+		const native = find("acme-native");
+		expect(native?.thinking?.efforts?.length).toBeGreaterThan(0);
+		expect(native?.thinking?.requiresEffort).not.toBe(true);
+		const mandatory = find("acme-mandatory");
+		expect(mandatory?.reasoning).toBe(true);
+		expect(mandatory?.thinking).toMatchObject({ efforts: native?.thinking?.efforts, requiresEffort: true });
+		expect(mandatory?.thinking?.unverified).not.toBe(true);
+		// A flat `reasoning_required: false` still outranks `mandatory`, and overrides the
+		// lock `gemini-3-pro` keeps from the catalog when its row is silent.
+		expect(lockedSilent?.thinking?.requiresEffort).toBe(true);
+		expect(find("gemini-3-pro")?.thinking?.requiresEffort).toBe(false);
+		expect(find("acme-mandatory-vetoed")?.thinking?.requiresEffort).toBe(false);
 	});
 
 	test("openai-models-list discovery carries advertised effort aliases and mandatory reasoning", async () => {
@@ -3909,6 +4653,50 @@ describe("ModelRegistry runtime discovery", () => {
 		const clampedRow = registry.find("proxy-test", "clamped-row-model");
 		expect(clampedRow?.input).toEqual(["text"]);
 		expect(clampedRow?.maxTokens).toBe(32000);
+	});
+
+	test("proxy discovery keeps anthropic-routed models at the 8192 default to stay under Claude 3.x output caps", async () => {
+		// Anthropic's stream converter sends `max_tokens` as `(model.maxTokens / 3) | 0`.
+		// The 32K discovery default would surface as 10,922 — above the 8,192 hard
+		// cap on classic Claude 3.x models — so the anthropic route keeps 8K.
+		writeRawModelsJson({
+			"newapi-proxy": {
+				baseUrl: "https://proxy.example.com/v1",
+				apiKey: "sk-test",
+				api: "openai-completions",
+				auth: "apiKey",
+				discovery: { type: "proxy" },
+			},
+		});
+
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url !== "https://proxy.example.com/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			return new Response(
+				JSON.stringify({
+					data: [
+						{ id: "claude-3-5-sonnet", supported_endpoint_types: ["anthropic"] },
+						{ id: "claude-3-5-haiku", supported_endpoint_types: ["anthropic", "openai"] },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("newapi-proxy");
+
+		const sonnet = registry.find("newapi-proxy", "claude-3-5-sonnet");
+		expect(sonnet?.api).toBe("anthropic-messages");
+		expect(sonnet?.maxTokens).toBe(8192);
+
+		// Dual-endpoint advertisements prefer the anthropic route in the proxy
+		// branch, so they also stay capped at 8K.
+		const haiku = registry.find("newapi-proxy", "claude-3-5-haiku");
+		expect(haiku?.api).toBe("anthropic-messages");
+		expect(haiku?.maxTokens).toBe(8192);
 	});
 
 	test("proxy discovery uses proxy-reported name over bundled placeholder", async () => {
@@ -4818,10 +5606,8 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
-		// Startup hydrates credential-scoped caches twice (CLI, then session
-		// creation). Discovery keys the Copilot cache on the account it peeks; a
-		// rotating pick read account A's row first, then account B's empty
-		// namespace, whose bundled fallback replaced A's cached `-1m` variants.
+		// Repeated offline reads must keep selecting the same account rather than
+		// rotating from account A's row to account B's empty namespace.
 		const bundledBase = getBundledModel("github-copilot", "gpt-5.6-sol");
 		if (!bundledBase?.headers) {
 			throw new Error("Expected bundled Copilot base to carry transport headers");
@@ -4851,6 +5637,89 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(bundledBase.headers);
 	});
 
+	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {
+		const key = encodeKiroCredential({ kind: "api_key", token: "ksk_initial", region: "us-east-1" });
+		authStorage.keys.setRuntime("kiro", key);
+		authStorage.keys.setRuntime("github-copilot", "gho_copilot");
+		authStorage.keys.setRuntime("openrouter", "sk-or-unrelated");
+
+		const model = buildModel({
+			id: "scoped-kiro-model",
+			name: "Initial Kiro catalog",
+			api: "kiro-api",
+			provider: "kiro",
+			baseUrl: "https://q.us-east-1.amazonaws.com",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		});
+		const cacheProviderId = resolveModelCacheProviderId("kiro", { apiKey: key });
+		const fingerprint = fingerprintStaticModels([], { authoritative: true });
+		expect(writeModelCache(cacheProviderId, Date.now(), [model], true, fingerprint, cacheDbPath)).toBe("written");
+		const peek = vi.spyOn(authStorage.keys, "peek");
+		const fetchMock = vi.fn(async () => new Response(null, { status: 500 }));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		const hydrate = registry.createStartupModelCacheHydrator();
+		await Promise.all([hydrate(new Set(["GitHub-Copilot"])), hydrate(new Set(["github-copilot", "Kiro"]))]);
+
+		expect(peek.mock.calls.map(([provider]) => provider).sort()).toEqual(["github-copilot", "kiro"]);
+		expect(registry.find("kiro", model.id)?.name).toBe(model.name);
+		const cachedState = registry.getProviderDiscoveryState("kiro");
+		expect(cachedState?.status).toBe("cached");
+		const copilotBase = getBundledModel("github-copilot", "gpt-5.6-sol");
+		if (!copilotBase) throw new Error("Expected a bundled Copilot model");
+		const copilotId = "scoped-copilot-model";
+		expect(registry.find("github-copilot", copilotId)).toBeUndefined();
+		writeModelCache(
+			resolveModelCacheProviderId("github-copilot", { apiKey: "gho_copilot" }),
+			Date.now(),
+			[{ ...copilotBase, id: copilotId, requestModelId: copilotBase.id }],
+			true,
+			"",
+			cacheDbPath,
+			[copilotBase],
+		);
+		await hydrate(new Set(["github-copilot"]));
+		expect(registry.find("github-copilot", copilotId)?.name).toBe(copilotBase.name);
+
+		// An independent SQLite writer can replace the row without changing our
+		// auth/config or going through this process's model-cache invalidation.
+		const db = new Database(cacheDbPath);
+		try {
+			db.run("UPDATE model_cache SET models = replace(models, ?, ?) WHERE provider_id = ?", [
+				model.name,
+				"Rewritten Kiro catalog",
+				cacheProviderId,
+			]);
+		} finally {
+			db.close();
+		}
+		const kiroOnly = new Set(["kiro"]);
+		peek.mockClear();
+		await hydrate(kiroOnly);
+		expect(peek).toHaveBeenCalledTimes(1);
+		expect(registry.find("kiro", model.id)?.name).toBe(model.name);
+
+		await registry.hydrateCredentialScopedModelCaches(kiroOnly);
+		expect(registry.find("kiro", model.id)?.name).toBe("Rewritten Kiro catalog");
+		// A normal refresh superseded the launch's state; now cache this hit for
+		// the launch again and check the next call actually validates the key.
+		await hydrate(kiroOnly);
+
+		const rotatedKey = encodeKiroCredential({ kind: "api_key", token: "ksk_rotated", region: "us-east-1" });
+		const rotatedCacheId = resolveModelCacheProviderId("kiro", { apiKey: rotatedKey });
+		const rotated = { ...model, name: "Rotated Kiro catalog" };
+		expect(writeModelCache(rotatedCacheId, Date.now(), [rotated], true, fingerprint, cacheDbPath)).toBe("written");
+		authStorage.keys.setRuntime("kiro", rotatedKey);
+		peek.mockRejectedValueOnce(new Error("transient peek failure"));
+		await hydrate(kiroOnly);
+		expect(registry.find("kiro", model.id)?.name).toBe("Rewritten Kiro catalog");
+		await hydrate(kiroOnly);
+		expect(registry.find("kiro", model.id)?.name).toBe(rotated.name);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	test("Cursor startup hydration reads the row discovery wrote after the access token expired", async () => {
 		// Cursor rows are keyed on the token's account subject, so a rotated token
 		// keys the same row. Startup hydration reads offline, where peek drops an
@@ -4875,16 +5744,38 @@ describe("ModelRegistry runtime discovery", () => {
 		// Cursor discovery is authoritative: the row carries the manager's static fingerprint.
 		const fingerprint = fingerprintStaticModels(getBundledModels("cursor"), { authoritative: true });
 		writeModelCache(writeKey, Date.now(), [discovered], true, fingerprint, cacheDbPath);
-		await authStorage.credentials.set("cursor", {
-			type: "oauth",
-			access: expiredStoredToken,
-			refresh: "cursor-refresh",
-			expires: Date.now() - 60_000,
-		});
+		const authDbPath = path.join(tempDir, "startup-auth.db");
+		const reader = await AuthStorage.create(authDbPath);
+		authStorage.close();
+		authStorage = reader;
+		// Hydration must adopt credentials written through a separate connection
+		// after its auth store opened, before filtering key sources.
+		const writer = await AuthStorage.create(authDbPath);
+		try {
+			await writer.credentials.set("cursor", {
+				type: "oauth",
+				access: expiredStoredToken,
+				refresh: "cursor-refresh",
+				expires: Date.now() - 60_000,
+			});
+		} finally {
+			writer.close();
+		}
 
+		const poll = vi.spyOn(authStorage.credentials, "poll");
+		const peek = vi.spyOn(authStorage.keys, "peek");
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
-		await registry.hydrateCredentialScopedModelCaches();
+		await registry.hydrateCredentialScopedModelCaches(new Set());
+		await registry.hydrateCredentialScopedModelCaches(new Set(["openai", "cursor/not-a-provider"]));
+		expect(poll).not.toHaveBeenCalled();
+		expect(peek).not.toHaveBeenCalled();
 
+		await registry.hydrateCredentialScopedModelCaches(new Set(["CuRsOr"]));
+
+		expect(peek.mock.calls).toEqual([
+			["cursor", undefined],
+			["cursor", { includeExpired: true }],
+		]);
 		expect(registry.find("cursor", "claude-opus-5-5-1m")?.contextWindow).toBe(1_000_000);
 	});
 

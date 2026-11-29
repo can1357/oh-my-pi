@@ -4,6 +4,7 @@ import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages"
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
+	countContextOverrun,
 	fitOutputTokensToContextWindow,
 	MESSAGE_FRAMING_TOKENS,
 	MIN_FITTED_OUTPUT_TOKENS,
@@ -244,11 +245,58 @@ describe("fitOutputTokensToContextWindow", () => {
 		expect(hostPrompt + (cap ?? 0)).toBeLessThanOrEqual(262_144);
 	});
 
+	test("does not recount results a Cursor turn's usage already holds", () => {
+		// Cursor ran the turn's tools server-side and reported 150k with their
+		// results inside; the host appends those results after the turn (#20510).
+		const call = { type: "toolCall" as const, id: "t0", name: "bash", arguments: {} };
+		const turn: AssistantMessage = {
+			...reported(150_000, 1),
+			api: "cursor-agent",
+			provider: "cursor",
+			completedAt: 10,
+			content: [call, { type: "text", text: "ok" }],
+		};
+		const toolResult: Message = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "x".repeat(200_000 * 4) }],
+			isError: false,
+			timestamp: 5,
+		};
+		const context: Context = { messages: [turn, toolResult] };
+		expect(fitOutputTokensToContextWindow({ ...deepseek, contextWindow: 300_000 }, context, 32_000, tokenizer)).toBe(
+			32_000,
+		);
+	});
+
 	test("clamps when room lands between requested and requested + headway", () => {
 		// room = 200,050 >= requested 200,000, so the old code returned the full cap —
 		// but room - headway = 199,986 < 200,000, and a host counting the headway's
 		// worth of framing would 400. The headway applies on this branch too.
 		const context: Context = { messages: [reported(799_950, 1)] };
 		expect(fitOutputTokensToContextWindow(deepseek, context, 200_000, tokenizer)).toBe(199_986);
+	});
+});
+
+describe("countContextOverrun", () => {
+	const tokenizer = new Tokenizer();
+	const minimumRequest = OUTPUT_FIT_HEADWAY_TOKENS + MIN_FITTED_OUTPUT_TOKENS;
+
+	test("refuses only a prompt that leaves no room for the minimum fitted output", () => {
+		// No tokenizer margin: a request the provider may still accept is not refused locally.
+		const context: Context = { messages: [userOf(100_000, 1)] };
+		const exact = { ...deepseek, contextWindow: 100_000 + minimumRequest };
+		expect(countContextOverrun(context, exact, tokenizer)).toBeUndefined();
+		expect(countContextOverrun(context, { ...exact, contextWindow: exact.contextWindow - 1 }, tokenizer)).toBe(
+			100_000,
+		);
+	});
+
+	test("counts history a stale usage report understates (#20099)", () => {
+		// History re-expanded behind an unreadable native compaction: the newest report
+		// still describes the 10k-token compacted prefix the provider was sent.
+		const context: Context = { messages: [userOf(1_200_000, 1), reported(10_000, 2)] };
+		expect(countContextOverrun(context, deepseek, tokenizer)).toBe(1_200_000);
 	});
 });

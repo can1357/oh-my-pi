@@ -1,4 +1,10 @@
 #[cfg(unix)]
+use std::{
+	pin::{Pin, pin},
+	task::Poll,
+};
+
+#[cfg(unix)]
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -457,6 +463,165 @@ fn async_utility_waiting_on_stdin_is_cancelled_by_timeout() {
 	assert_eq!((result.exit_code, output.as_str()), (Some(124), ""));
 }
 
+/// `read -t` ends at its deadline even on input that is always ready and
+/// never holds the delimiter (`/dev/zero`), where no read ever waits.
+/// bash's `read` skips NUL bytes, so nothing is assigned.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn read_timeout_ends_on_input_that_never_blocks() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked(
+			"read -t 0.3 x < /dev/zero; echo \"st=$? len=${#x}\"",
+			None,
+			None,
+			CancelToken::default(),
+		),
+	)
+	.await
+	.expect("read -t must end at its deadline");
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "st=142 len=0\n"));
+	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
+}
+
+/// The parts of one `read -t` share one deadline. Under `-n` and `-N` each
+/// NUL the read drops ends a part, and on `/dev/zero` each part ends at
+/// once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn read_timeout_spans_the_parts_of_one_read() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked(
+			concat!(
+				"read -n 1 -t 0.3 x < /dev/zero; echo \"n=$?\"\n",
+				"read -N 1 -t 0.3 x < /dev/zero; echo \"N=$?\"",
+			),
+			None,
+			None,
+			CancelToken::default(),
+		),
+	)
+	.await
+	.expect("read -t must end at its deadline");
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "n=142\nN=142\n"));
+	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
+}
+
+/// A cancel stops a `read` of endless input. Returning before the 2 s
+/// cancel grace shows the engine ended the read; after the grace the run
+/// is dropped while its read goes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_an_endless_read() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(300))),
+	)
+	.await
+	.expect("the cancelled run must return");
+	assert!(result.timed_out, "{result:?} output {output:?}");
+	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
+}
+
+/// A cancel stops `read -n 1` on `/dev/zero` too, whose parts end at once
+/// and never wait.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_a_read_whose_parts_never_wait() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked("read -n 1 x < /dev/zero", None, None, CancelToken::new(Some(300))),
+	)
+	.await
+	.expect("the cancelled run must return");
+	assert!(result.timed_out, "{result:?} output {output:?}");
+	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
+}
+
+/// `read` does not keep what it takes from an endless NUL source: bash
+/// skips NUL bytes and the delimiter never comes. While the read runs,
+/// resident memory must not grow with the bytes read. Both counters are
+/// the process's, so the test runs in a process of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_nul_input_is_not_kept() {
+	const MARKER: &str = "PI_SHELL_TEST_ENDLESS_NUL_INPUT";
+	if std::env::var_os(MARKER).is_none() {
+		// The child reads at full speed: no timed test of this process runs
+		// beside it.
+		let _guard = shell_test_lock().lock().await;
+		run_isolated_kill_test("shell::tests::session::endless_nul_input_is_not_kept", MARKER, false)
+			.await;
+		return;
+	}
+	fn proc_field(file: &str, key: &str) -> u64 {
+		let text = std::fs::read_to_string(format!("/proc/self/{file}")).expect("procfs");
+		let line = text
+			.lines()
+			.find(|l| l.starts_with(key))
+			.expect("procfs field");
+		line[key.len()..]
+			.split_whitespace()
+			.next()
+			.and_then(|v| v.parse().ok())
+			.expect("procfs value")
+	}
+	let sample = || (proc_field("io", "rchar:"), proc_field("status", "VmRSS:") * 1024);
+	let samples = async {
+		time::sleep(Duration::from_millis(300)).await;
+		let first = sample();
+		time::sleep(Duration::from_millis(1000)).await;
+		(first, sample())
+	};
+	// The samples are taken while this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let (run, ((read0, rss0), (read1, rss1))) = tokio::join!(
+		time::timeout(
+			Duration::from_secs(10),
+			capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(1500))),
+		),
+		samples
+	);
+	let (result, _) = run.expect("the cancelled run must return");
+	assert!(result.timed_out, "{result:?}");
+	let read = read1 - read0;
+	let grew = rss1.saturating_sub(rss0);
+	assert!(read >= 1 << 20, "the read did not run: {read} bytes read in 1 s");
+	assert!(grew < read / 4, "kept {grew} bytes of {read} read");
+}
+
+/// Keeping a NUL run as one does not change what `read` assigns from input
+/// that mixes NUL bytes with text. A `\` takes the NUL after it, as in
+/// bash, so the line does not continue.
+#[cfg(unix)]
+#[test]
+fn read_drops_nul_bytes_between_text() {
+	let (result, output) =
+		capture_on_single_worker("read -r x < <(printf 'a\\0\\0\\0b\\n'); printf '[%s]\\n' \"$x\"");
+
+	assert_eq!(result.exit_code, Some(0), "output: {output:?}");
+	assert_eq!(output, "[ab]\n");
+
+	let (result, output) =
+		capture_on_single_worker("read x < <(printf 'a\\\\\\0\\nb\\n'); printf '[%s]\\n' \"$x\"");
+
+	assert_eq!(result.exit_code, Some(0), "output: {output:?}");
+	assert_eq!(output, "[a]\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn read_process_substitution_assigns_line() {
@@ -601,7 +766,7 @@ async fn descriptor_paths_keep_their_spelling() {
 
 	assert!(!output.contains("/dev/fd/-1"), "leaked the placeholder path: {output:?}");
 	assert!(output.contains("cannot read pidfile '/dev/fd/9'"), "output: {output:?}");
-	assert!(output.contains("creating file '/dev/fd/9'"), "output: {output:?}");
+	assert!(output.contains("couldn't open file /dev/fd/9:"), "output: {output:?}");
 	assert!(output.ends_with("/proc/self/fd/0\n"), "output: {output:?}");
 }
 
@@ -633,15 +798,17 @@ async fn one_shot_completion_aborts_internal_background_jobs() {
 	);
 }
 
-/// A background builtin started in a subshell ends with the subshell, as an
-/// external one does. Left running it was out of reach — no process for
-/// `pkill`, no job for `kill %N` — and spun for the life of the host.
+/// A background builtin started in a subshell ends with the subshell. Left
+/// running it was out of reach — no process for `pkill`, no job for `kill
+/// %N` — and spun for the life of the host. The group keeps `yes` the
+/// builtin: a lone `yes &` runs `PATH`'s program, which runs on as its own
+/// process, as in bash.
 #[tokio::test(flavor = "multi_thread")]
 async fn subshell_exit_ends_its_background_builtins() {
 	let _guard = shell_test_lock().lock().await;
 	let output = tempfile::NamedTempFile::new().expect("output file");
 	let shell = Shell::new(None);
-	let command = format!("(yes > {} &)", quote_arg(&output.path().to_string_lossy()));
+	let command = format!("({{ yes; }} > {} &)", quote_arg(&output.path().to_string_lossy()));
 
 	shell
 		.run(ShellRunOptions { command, ..Default::default() }, None, CancelToken::default())
@@ -652,13 +819,14 @@ async fn subshell_exit_ends_its_background_builtins() {
 }
 
 /// `kill %N` ends a background job running inside the shell, which has no
-/// process to deliver the signal to.
+/// process to deliver the signal to. The group keeps `yes` the builtin (a
+/// lone `yes &` runs `PATH`'s program).
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_jobspec_ends_in_process_background_job() {
 	let _guard = shell_test_lock().lock().await;
 	let output = tempfile::NamedTempFile::new().expect("output file");
 	let shell = Shell::new(None);
-	let command = format!("yes > {} & kill %1", quote_arg(&output.path().to_string_lossy()));
+	let command = format!("{{ yes; }} > {} & kill %1", quote_arg(&output.path().to_string_lossy()));
 
 	let result = shell
 		.run(ShellRunOptions { command, ..Default::default() }, None, CancelToken::default())
@@ -969,7 +1137,8 @@ async fn persistent_shell_reaps_early_exiting_background_pipeline_stage() {
 }
 
 /// `exit` and errexit end the command, not the session: later runs keep
-/// the variables, functions, and options set before them.
+/// the variables and functions set before them. Errexit itself ends with
+/// the command that turned it on.
 #[tokio::test(flavor = "multi_thread")]
 async fn exit_and_errexit_keep_session_state() {
 	let _guard = shell_test_lock().lock().await;
@@ -987,12 +1156,41 @@ async fn exit_and_errexit_keep_session_state() {
 	};
 	let state_intact = "test \"$PI_KEPT\" = kept && pi_kept_fn";
 
-	assert_eq!(exit_code("set -e; PI_KEPT=kept; pi_kept_fn() { true; }").await, Some(0));
-	assert_eq!(exit_code("false; true").await, Some(1), "errexit stops the command");
+	let set_state = "set -e; PI_KEPT=kept; pi_kept_fn() { true; }; false; true";
+	assert_eq!(exit_code(set_state).await, Some(1), "errexit stops the command");
 	assert_eq!(exit_code(state_intact).await, Some(0), "state lost after errexit");
+	assert_eq!(exit_code("false; true").await, Some(0), "errexit carried into a later command");
 	assert_eq!(exit_code("exit 3").await, Some(3));
 	assert_eq!(exit_code(state_intact).await, Some(0), "state lost after exit");
-	assert_eq!(exit_code("false; exit 0").await, Some(1), "errexit option lost");
+}
+
+/// A command's `set -e` holds across every run of its segmented chain, and
+/// the next command starts without it; the result says what the command left
+/// behind (errexit on, another directory).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn errexit_and_cd_last_one_segmented_command() {
+	let _guard = shell_test_lock().lock().await;
+	let root = tempfile::tempdir().expect("minimizer directory");
+	let minimizer = printf_minimizer(&root.path().join("minimizer.toml"), None);
+	let shell = Shell::new(Some(ShellOptions { minimizer: Some(minimizer), ..Default::default() }));
+	let start = root.path().to_string_lossy().into_owned();
+	let run = async |command: String| {
+		let options = ShellRunOptions { command, cwd: Some(start.clone()), ..Default::default() };
+		shell
+			.run(options, None, CancelToken::default())
+			.await
+			.expect("run")
+	};
+	let repeated = format!("printf '{}'", "hello\\n".repeat(200));
+
+	let left = run(format!("{repeated}; set -e; cd /; false; {repeated}")).await;
+	let filter = left.minimized.as_ref().map(|m| m.filter.as_str());
+	assert_eq!(filter, Some("chain"), "the command must run segment by segment");
+	assert_eq!((left.exit_code, left.moved_cwd, left.errexit), (Some(1), true, true));
+
+	let fresh = run(format!("{repeated}; false; {repeated}")).await;
+	assert_eq!((fresh.exit_code, fresh.moved_cwd, fresh.errexit), (Some(0), false, false));
 }
 
 /// An EXIT trap belongs to one run, while signal traps persist in the session.
@@ -2247,13 +2445,131 @@ async fn abort_state_signals_cancel_token() {
 	let mut cancel_token = CancelToken::default();
 	let abort_token = cancel_token.emplace_abort_token();
 
-	abort_state.set(abort_token).await;
+	abort_state.set(abort_state.next_run(), abort_token).await;
 	abort_state.abort().await;
 
 	let reason = time::timeout(Duration::from_millis(100), cancel_token.wait())
 		.await
 		.expect("cancel token should be signalled");
 	assert!(matches!(reason, AbortReason::Signal));
+}
+
+/// Poll `future` once: its output if that finished it.
+#[cfg(unix)]
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+	std::future::poll_fn(|cx| {
+		Poll::Ready(match Pin::new(&mut *future).poll(cx) {
+			Poll::Ready(output) => Some(output),
+			Poll::Pending => None,
+		})
+	})
+	.await
+}
+
+/// Spawn a run of the external `sleep` on `shell`.
+#[cfg(unix)]
+fn spawn_sleep_run(shell: &Arc<Shell>) -> JoinHandle<Result<ShellRunResult>> {
+	let shell = shell.clone();
+	let sleep = test_executable("sleep");
+	tokio::spawn(async move {
+		shell
+			.run(
+				ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+				None,
+				CancelToken::default(),
+			)
+			.await
+	})
+}
+
+/// The in-flight run's one live child once it is not `other`.
+#[cfg(unix)]
+async fn wait_for_run_pid(shell: &Shell, other: Option<i32>) -> i32 {
+	time::timeout(Duration::from_secs(5), async {
+		loop {
+			if let [pid] = shell.pids()[..]
+				&& Some(pid) != other
+			{
+				break pid;
+			}
+			time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("run never reported its child")
+}
+
+/// `Shell::abort` must end `run`, which then reaps its child.
+#[cfg(unix)]
+async fn assert_abort_ends(shell: &Shell, run: JoinHandle<Result<ShellRunResult>>) {
+	shell.abort().await;
+	let result = time::timeout(Duration::from_secs(5), run)
+		.await
+		.expect("Shell::abort did not end the run")
+		.expect("run task")
+		.expect("run result");
+	assert!(result.cancelled, "run was aborted");
+	assert!(shell.pids().is_empty(), "the run's child was reaped");
+}
+
+/// A run ends its command and releases the session before its outer future
+/// cleans up, so a queued run can publish its abort token in between. That
+/// cleanup must leave the token alone, or `Shell::abort` misses the queued
+/// run. The first run's future is held at that point by not polling it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_run_cleanup_keeps_queued_runs_abort_token() {
+	let _guard = shell_test_lock().lock().await;
+	let shell = Arc::new(Shell::new(None));
+	let dir = tempfile::tempdir().expect("temp dir");
+	let marker = dir.path().join("ran");
+	let mut first = pin!(shell.run(
+		ShellRunOptions {
+			command: format!(": > {}", quote_arg(&marker.to_string_lossy())),
+			..Default::default()
+		},
+		None,
+		CancelToken::default(),
+	));
+	assert!(poll_once(&mut first).await.is_none(), "first run is in flight");
+	time::timeout(Duration::from_secs(5), async {
+		while !marker.exists() {
+			time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("first run never ran its command");
+
+	let second = spawn_sleep_run(&shell);
+	wait_for_run_pid(&shell, None).await;
+	first.await.expect("first run");
+	assert_abort_ends(&shell, second).await;
+}
+
+/// As above, for a run that is cancelled: its cleanup waits for its command
+/// to wind down, after which the queued run publishes its token.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_run_cleanup_keeps_queued_runs_abort_token() {
+	let _guard = shell_test_lock().lock().await;
+	let shell = Arc::new(Shell::new(None));
+	let sleep = test_executable("sleep");
+	let mut cancel_token = CancelToken::default();
+	let cancel_first = cancel_token.emplace_abort_token();
+	let mut first = pin!(shell.run(
+		ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+		None,
+		cancel_token,
+	));
+	assert!(poll_once(&mut first).await.is_none(), "first run is in flight");
+	let first_pid = wait_for_run_pid(&shell, None).await;
+
+	let second = spawn_sleep_run(&shell);
+	cancel_first.abort(AbortReason::Signal);
+	assert!(poll_once(&mut first).await.is_none(), "first run waits for its command");
+	wait_for_run_pid(&shell, Some(first_pid)).await;
+	assert!(first.await.expect("first run").cancelled, "first run was cancelled");
+	assert_abort_ends(&shell, second).await;
 }
 
 #[cfg(unix)]

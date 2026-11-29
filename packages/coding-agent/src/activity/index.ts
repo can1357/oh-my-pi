@@ -1,14 +1,14 @@
-import { activityOneLine, compareActivityRows } from "@oh-my-pi/pi-tui/overlays/agent-activity";
+import { activityOneLine, compareActivityRows, toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
-import type { AgentActivityRow, AgentActivityQuery } from "@oh-my-pi/pi-tui/overlays/agent-activity";
+import type { AgentActivityRow, AgentActivityQuery } from "../modes/view-model/overlays/agent-activity";
 export type {
 	AgentActivityRow,
 	AgentActivityQuery,
 	AgentActivityKind,
 	AgentActivityStatus,
-} from "@oh-my-pi/pi-tui/overlays/agent-activity";
-export { activityRowsFromProgress } from "@oh-my-pi/pi-tui/overlays/agent-activity";
+} from "../modes/view-model/overlays/agent-activity";
+export { activityRowsFromProgress } from "../modes/view-model/overlays/agent-activity";
 
 export interface AgentActivityTranscript {
 	text: string;
@@ -23,6 +23,8 @@ export interface AgentActivityRemote {
 interface TranscriptState {
 	path?: string;
 	offset: number;
+	/** `offset` may fall inside a line: the next read drops the text before its first newline. */
+	midLine?: boolean;
 	mtimeMs: number;
 	pending: string;
 	rows: AgentActivityRow[];
@@ -115,47 +117,6 @@ function searchTextOf(row: AgentActivityRow): string {
 		searchTextCache.set(row, text);
 	}
 	return text;
-}
-
-function firstString(value: Record<string, unknown>, ...keys: string[]): string | undefined {
-	for (const key of keys) {
-		const candidate = value[key];
-		if (typeof candidate === "string" && candidate.trim()) return activityOneLine(candidate);
-	}
-	return undefined;
-}
-
-function argumentsSummary(toolName: string, args: Record<string, unknown>): string {
-	const intent = firstString(args, "intent");
-	if (intent) return intent;
-	switch (toolName) {
-		case "read":
-			return firstString(args, "path") ?? "Read resource";
-		case "grep": {
-			const pattern = firstString(args, "pattern");
-			const path = firstString(args, "path");
-			return [pattern, path].filter(Boolean).join(" · ") || "Search text";
-		}
-		case "glob":
-			return firstString(args, "path") ?? "Map files";
-		case "bash":
-			return firstString(args, "command") ?? "Run command";
-		case "write":
-		case "edit":
-			return firstString(args, "path") ?? `${toolName === "write" ? "Write" : "Edit"} files`;
-		case "wait":
-			return "Waiting for background work or a peer";
-		default: {
-			const common = firstString(args, "path", "query", "name", "task", "title");
-			if (common) return common;
-			try {
-				const encoded = activityOneLine(JSON.stringify(args));
-				return encoded === "{}" ? toolName : encoded;
-			} catch {
-				return toolName;
-			}
-		}
-	}
 }
 
 function toolBlocks(content: unknown): Array<{ id: string; name: string; args: unknown }> {
@@ -342,9 +303,11 @@ export class AgentActivityIndex {
 			(stat.size === state.offset && stat.mtimeMs !== state.mtimeMs)
 		) {
 			const hadRows = (state?.rows.length ?? 0) > 0;
+			const offset = Math.max(0, stat.size - INITIAL_TAIL_BYTES);
 			state = {
 				path: sessionFile,
-				offset: Math.max(0, stat.size - INITIAL_TAIL_BYTES),
+				offset,
+				midLine: offset > 0,
 				mtimeMs: 0,
 				pending: "",
 				rows: [],
@@ -364,7 +327,7 @@ export class AgentActivityIndex {
 		}
 		state.offset = stat.size;
 		state.mtimeMs = stat.mtimeMs;
-		this.#consume(agentId, state, text, start > 0 && state.rows.length === 0);
+		this.#consume(agentId, state, text);
 	}
 
 	async #syncRemote(agentId: string): Promise<void> {
@@ -382,6 +345,7 @@ export class AgentActivityIndex {
 			}
 			if (!probe || probe.error) return;
 			state.offset = Math.max(0, probe.newSize - INITIAL_TAIL_BYTES);
+			state.midLine = state.offset > 0;
 		}
 		let result: AgentActivityTranscript | null | undefined;
 		try {
@@ -392,6 +356,7 @@ export class AgentActivityIndex {
 		if (!result || result.error) return;
 		if (result.newSize < state.offset) {
 			state.offset = Math.max(0, result.newSize - INITIAL_TAIL_BYTES);
+			state.midLine = state.offset > 0;
 			state.pending = "";
 			const hadRows = state.rows.length > 0;
 			state.rows = [];
@@ -406,15 +371,17 @@ export class AgentActivityIndex {
 			if (!result || result.error) return;
 		}
 		if (result.newSize === state.offset && !result.text) return;
-		this.#consume(agentId, state, result.text, state.offset > 0 && state.rows.length === 0);
+		this.#consume(agentId, state, result.text);
 		state.offset = result.newSize;
 	}
 
-	#consume(agentId: string, state: TranscriptState, chunk: string, dropLeadingPartial: boolean): void {
+	#consume(agentId: string, state: TranscriptState, chunk: string): void {
 		let text = state.pending + chunk;
-		if (dropLeadingPartial) {
+		if (state.midLine) {
+			// Until the line the read started inside of ends, nothing read is a whole line.
 			const newline = text.indexOf("\n");
-			text = newline >= 0 ? text.slice(newline + 1) : "";
+			state.midLine = newline < 0;
+			text = newline < 0 ? "" : text.slice(newline + 1);
 		}
 		const complete = text.endsWith("\n");
 		const lines = text.split("\n");
@@ -450,16 +417,13 @@ export class AgentActivityIndex {
 					changed = true;
 				}
 				for (const call of toolBlocks(message.content)) {
-					const args = recordOf(call.args) ?? {};
-					const intent = firstString(args, "i");
 					const row: AgentActivityRow = {
 						id: `${agentId}:tool:${call.id}`,
 						agentId,
 						timestamp,
 						kind: "tool",
 						title: call.name,
-						summary: intent ?? argumentsSummary(call.name, args),
-						summaryIsToolIntent: intent !== undefined,
+						...toolCallSummary(call.name, call.args),
 						status: "pending",
 						entryId: entry.id,
 						toolCallId: call.id,

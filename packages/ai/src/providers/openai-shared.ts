@@ -15,6 +15,7 @@ import type {
 	VercelGatewayRouting,
 } from "@oh-my-pi/pi-catalog/types";
 import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
+import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import { resolveXiaomiRequestBaseUrl } from "../registry/oauth/xiaomi";
 import {
 	COREWEAVE_PROJECT_HEADER,
@@ -22,7 +23,8 @@ import {
 	hasCoreWeaveProjectHeader,
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
-import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -49,6 +51,7 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type ProviderInputTransformation,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
 	parseServiceTier,
@@ -67,6 +70,7 @@ import {
 } from "../types";
 import { mergeHeaders } from "./anthropic-headers";
 import { resolveCopilotRequestIdentity } from "./github-copilot-headers";
+import { applyCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveXaiBaseUrl } from "./xai-base-url";
 
 export type { OpenAIPromptCacheOptions } from "../types";
@@ -138,6 +142,7 @@ import {
 	setHeaderIfAbsent,
 } from "./inference-headers";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
 export interface OpenAIModelIdentity {
@@ -194,6 +199,8 @@ export interface OpenAIRequestSetupOptions {
 	};
 	sessionId?: string;
 	promptCacheSessionId?: string;
+	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
+	parentSessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
 	 * callers set it from the already-resolved `promptCacheSessionId` when an
@@ -309,6 +316,7 @@ export function resolveOpenAIRequestSetup(
 			enterpriseUrl: copilotApiKey.enterpriseUrl,
 			integrationId: resolveCopilotRequestIdentity(options.extraHeaders),
 			cachedIntegrationId: copilotCached,
+			tokenBasedBilling: resolveCopilotTokenBilling(copilotApiKey),
 		});
 		Object.assign(headers, copilot.headers);
 		copilotPremiumRequests = copilot.premiumRequests;
@@ -325,6 +333,13 @@ export function resolveOpenAIRequestSetup(
 		}
 		const credential = parseAlibabaTokenPlanCredential(rawApiKey);
 		if (!credential) throw new AIError.ConfigurationError("Invalid QwenCloud Token Plan credential");
+		apiKey = credential.token;
+		if (credential.baseUrl) baseUrl = credential.baseUrl;
+	}
+
+	if (model.provider === "otari" && options.apiKey) {
+		const credential = parseOtariCredential(rawApiKey);
+		if (!credential) throw new AIError.ConfigurationError("Invalid Otari credential");
 		apiKey = credential.token;
 		if (credential.baseUrl) baseUrl = credential.baseUrl;
 	}
@@ -362,6 +377,8 @@ export function resolveOpenAIRequestSetup(
 		protocol: "openai",
 		sessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
+		parentSessionId: options.parentSessionId,
+		compat: model.compat,
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
@@ -554,6 +571,62 @@ export function normalizeOpenAIPromptCacheKey(sessionId: string | undefined): st
 
 export function normalizeOpenRouterResponsesSessionId(sessionId: string | undefined): string | undefined {
 	return normalizeOpenAIStableId(sessionId, 256, "session_");
+}
+
+/** Prompt items whose end can close an explicit prompt-cache boundary. */
+export type OpenAIPromptCacheBoundary = "instructions" | "user" | "output";
+
+/**
+ * Mark explicit prompt-cache breakpoints. Explicit mode reads a cached prefix
+ * only at a breakpoint the request itself carries, so every boundary a later
+ * request repeats keeps one: the end of the leading instruction run, each user
+ * message, and each run of tool outputs. Placement depends only on the items,
+ * so replayed history carries identical markers (stateful appends stay
+ * prefix-equal) and each request reads the prefix the previous one wrote.
+ *
+ * `classify` names an item's boundary kind (instructions count only in the
+ * leading run); `mark` returns a marked copy, or undefined when the item cannot
+ * carry a breakpoint, in which case an earlier item of the same run closes it.
+ */
+export function markOpenAIPromptCacheBoundaries<T>(
+	items: T[],
+	classify: (item: T) => OpenAIPromptCacheBoundary | undefined,
+	mark: (item: T) => T | undefined,
+): void {
+	let leading = true;
+	const boundaries = items.map(item => {
+		const boundary = classify(item);
+		if (boundary === "instructions") return leading ? boundary : undefined;
+		leading = false;
+		return boundary;
+	});
+	for (let end = 0; end < items.length; end++) {
+		const boundary = boundaries[end];
+		if (!boundary || (boundary !== "user" && boundaries[end + 1] === boundary)) continue;
+		for (let i = end; i >= 0 && boundaries[i] === boundary; i--) {
+			const marked = mark(items[i]!);
+			if (marked) {
+				items[i] = marked;
+				break;
+			}
+			if (boundary === "user") break;
+		}
+	}
+}
+
+/** A copy of `blocks` whose last `cacheable` block carries an explicit breakpoint; undefined when none qualifies. */
+export function withOpenAIPromptCacheBreakpoint<T extends object>(
+	blocks: readonly T[],
+	cacheable: (block: T) => boolean,
+): T[] | undefined {
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const block = blocks[i]!;
+		if (!cacheable(block)) continue;
+		const marked = blocks.slice();
+		marked[i] = { ...block, prompt_cache_breakpoint: { mode: "explicit" } };
+		return marked;
+	}
+	return undefined;
 }
 
 /** Resolve a prompt-cache identity, falling back to the provider session unless caching is disabled. */
@@ -1901,15 +1974,26 @@ function clampResponsesImageDetail(
 	return resolved === "original" && !supportsImageDetailOriginal ? "auto" : resolved;
 }
 
-function convertResponsesInputImage(image: ImageContent, supportsImageDetailOriginal: boolean): ResponseInputImage {
+function convertResponsesInputImage(image: ImageContent, supportsImageDetailOriginal: boolean): ResponseInputContent {
 	const detail = clampResponsesImageDetail(image.detail, supportsImageDetailOriginal);
 	if (image.providerFile?.provider === "openai" && image.providerFile.id) {
 		return { type: "input_image", detail, file_id: image.providerFile.id };
 	}
+	// A valid `url` wins, matching the other wire paths: stale blob `data`
+	// must not displace an image the provider can fetch.
+	if (image.url) {
+		return { type: "input_image", detail, image_url: image.url };
+	}
+	// An unresolved `blob:sha256:` reference (bare or data-URL-wrapped) must
+	// never become a data URL: providers reject it with HTTP 400 and the ref
+	// persists in history, failing every later turn. Degrade to a placeholder.
+	if (isUnresolvedBlobRef(image.data)) {
+		return { type: "input_text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER };
+	}
 	return {
 		type: "input_image",
 		detail,
-		image_url: image.url ?? `data:${image.mimeType};base64,${image.data}`,
+		image_url: `data:${image.mimeType};base64,${image.data}`,
 	};
 }
 
@@ -2335,9 +2419,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.context.messages,
 		options.model,
 		normalizeResponsesToolCallIdForTransform,
-		undefined,
-		undefined,
-		filteredCompat,
+		{ targetCompat: filteredCompat },
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
 		options.nativeHistory?.filterReasoning
@@ -3401,6 +3483,29 @@ export function finalizeCustomToolCallInputDone(block: ResponsesToolCallBlock, i
 	block.arguments = { input };
 }
 
+/**
+ * Record `input_transformations` a terminal Responses event reports. From
+ * GPT-6.2 the API removes reasoning items that follow an edited or inserted
+ * prefix and reports each removal with reason `prefix_mismatch`.
+ */
+export function recordResponsesInputTransformations(output: AssistantMessage, value: unknown): void {
+	if (!Array.isArray(value)) return;
+	const transformations: ProviderInputTransformation[] = [];
+	for (const entry of value) {
+		if (!isRecord(entry) || typeof entry.type !== "string") continue;
+		transformations.push({ ...entry, type: entry.type });
+	}
+	if (transformations.length === 0) return;
+	output.inputTransformations = transformations;
+	const removed = transformations.filter(transformation => transformation.reason === "prefix_mismatch");
+	if (removed.length === 0) return;
+	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
+		model: output.model,
+		count: removed.length,
+		transformations: removed,
+	});
+}
+
 type OpenAIResponsesTerminalStreamEvent =
 	| Extract<ResponseStreamEvent, { type: "response.completed" | "response.incomplete" }>
 	| { type: "response.done"; response?: Partial<OpenAIResponse> };
@@ -4072,6 +4177,12 @@ export async function processResponsesStream<TApi extends Api>(
 				output.responseId = response.id;
 			}
 			populateResponsesUsageFromResponse(output, response?.usage);
+			if (resolveCatalogPolicy(model).reportsAiu === true) {
+				// Copilot reports the charge as a top-level `copilot_usage` field of the
+				// terminal event, a sibling of `response`.
+				applyCopilotUsageFrame(output.usage, terminalEvent);
+			}
+			recordResponsesInputTransformations(output, response?.input_transformations);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
@@ -4325,7 +4436,10 @@ export function resolveReasoningSummaryOption(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	options: { reasoning?: string; reasoningSummary?: "auto" | "detailed" | "concise" | null } | undefined,
 ): "auto" | "detailed" | "concise" | null | undefined {
-	if (model.compat.supportsReasoningSummary) return options?.reasoningSummary;
+	if (model.compat.supportsReasoningSummary) {
+		if (options?.reasoningSummary !== undefined) return options.reasoningSummary;
+		return options?.reasoning === undefined ? undefined : model.compat.reasoningSummaryDefault;
+	}
 	return options?.reasoning === undefined ? undefined : null;
 }
 

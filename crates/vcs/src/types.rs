@@ -180,6 +180,17 @@ pub struct NumstatEntry {
 	pub removed: Option<u32>,
 }
 
+/// One same-path change between blobs already stored in the object database.
+/// A missing id and mode denotes an absent side (creation or deletion).
+#[derive(Debug, Clone)]
+pub struct BlobChange {
+	pub path:     String,
+	pub old_id:   Option<String>,
+	pub new_id:   Option<String>,
+	pub old_mode: Option<String>,
+	pub new_mode: Option<String>,
+}
+
 /// Options for diff generation.
 ///
 /// The output contract is git patch format — the TS layer parses it with the
@@ -258,6 +269,16 @@ pub struct CommitOptions {
 	pub expected_head: Option<String>,
 	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`).
 	pub no_verify:     bool,
+	/// Session identity exported only to the commit hooks.
+	pub hook_session:  Option<CommitHookSession>,
+}
+
+/// OMP metadata passed to commit hooks without changing the host environment.
+#[derive(Debug, Clone)]
+pub struct CommitHookSession {
+	pub session_id:   String,
+	pub session_file: String,
+	pub tool_call_id: String,
 }
 
 /// Which hunks of a file a selection covers.

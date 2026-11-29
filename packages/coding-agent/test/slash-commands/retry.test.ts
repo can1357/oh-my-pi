@@ -15,7 +15,8 @@ function createRuntime(didRetry: boolean) {
 		runtime: {
 			ctx: {
 				session: { retry } as unknown as InteractiveModeContext["session"],
-				editor: { setText } as unknown as InteractiveModeContext["editor"],
+				viewSession: { retry } as unknown as InteractiveModeContext["viewSession"],
+				composer: { setText } as unknown as InteractiveModeContext["composer"],
 				showStatus,
 			} as unknown as InteractiveModeContext,
 		},
