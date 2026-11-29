@@ -54,7 +54,8 @@ pub(crate) enum RangeCase {
 	/// and by glibc with each range read by its upper-cased ends: a plain
 	/// list holds what both readings hold, so `[@-aa-Z]` holds no `_`, and a
 	/// negated one leaves out what either holds, so `[^a-Z]` holds no letter.
-	/// A list that holds such a range and a member outside ASCII is refused.
+	/// A list that holds such a range and a member or a range end outside ASCII
+	/// is refused.
 	Filtered,
 	/// glibc's reading in the C locale: as `Folded`, in ASCII's case rules.
 	/// GNU's dfa leaves a bracket that holds an equivalence class or a
@@ -540,14 +541,14 @@ fn push_bracket_expression(
 		if c == ']' {
 			// Under `Filtered`, a list that holds a range that runs backwards
 			// is written whole as its ASCII members, so one that also holds a
-			// member outside ASCII is refused.
+			// member or a range end outside ASCII is refused.
 			if let Some(list) = filtered && list.backward {
 				if list.outside_ascii {
 					return Err(BreError::InvalidCharacterRange);
 				}
 				let held = list.held(negated);
 				result.truncate(members);
-				push_ascii_members(result, |c| held & (1 << c) != 0);
+				push_ascii_members(result, |c| held & (1 << c) != 0, false);
 			}
 			if result.len() == members {
 				// The list holds no character: a list of none, or a negated
@@ -672,7 +673,7 @@ impl RangeCase {
 		match self {
 			Self::Folded | Self::FoldedAscii if low.is_ascii() && high.is_ascii() => {
 				result.truncate(at);
-				push_ascii_members(result, folded);
+				push_ascii_members(result, folded, self == Self::Folded);
 			},
 			// A range with an end outside ASCII is left to the engine as
 			// written; one that runs backwards is refused, as the engine
@@ -702,8 +703,12 @@ fn upper(c: char, utf8: bool) -> char {
 }
 
 /// Appends, as members of a bracket expression, the ASCII characters that
-/// `held` holds.
-fn push_ascii_members(result: &mut String, held: impl Fn(u8) -> bool) {
+/// `held` holds. With `i_as_range`, a run that is `I` or `i` alone is written
+/// as the range `I-I` or `i-i`: a range that upper-cases to `I` alone holds
+/// those two letters, and `fold_dotless_i` reads a range of them as a range,
+/// where it reads the members `I` and `i` as a list that holds the letters of
+/// both pairs of Turkish case rules.
+fn push_ascii_members(result: &mut String, held: impl Fn(u8) -> bool, i_as_range: bool) {
 	let mut c = 0u8;
 	while c.is_ascii() {
 		if held(c) {
@@ -712,7 +717,7 @@ fn push_ascii_members(result: &mut String, held: impl Fn(u8) -> bool) {
 				c += 1;
 			}
 			push_class_literal(result, char::from(first));
-			if c > first {
+			if c > first || (i_as_range && matches!(first, b'I' | b'i')) {
 				result.push('-');
 				push_class_literal(result, char::from(c));
 			}
@@ -758,7 +763,7 @@ struct FilteredList {
 	ends: u128,
 	/// Whether a range runs backwards as written.
 	backward: bool,
-	/// Whether a member is outside ASCII.
+	/// Whether a member or a range end is outside ASCII.
 	outside_ascii: bool,
 }
 
@@ -825,75 +830,218 @@ fn class_holds(name: &str, c: u8) -> bool {
 }
 
 /// Rewrites `pattern`, a translation of this module or an escaped `-F`
-/// string, so that case-insensitive matching in a UTF-8 locale, where `fold`
-/// says it runs, holds the dotless `ı` as glibc's does. Its upper-case mapping
-/// takes `ı` to `I`, so `ı` is a case of `I` and `i`, which Unicode's simple case
-/// folding keeps apart: a list that holds one of them, as a member, in a range
-/// or in a class, holds all three. A bracket expression opens at the only `[`
-/// the translation leaves unescaped, and an unescaped `-` in it joins a range.
+/// string, so that case-insensitive matching takes `I`, `i`, `ı` and `İ`, which
+/// Unicode's simple case folding keeps apart from `ı` and `İ`, as the case
+/// rules `dotless_i` names take them: in a UTF-8 locale glibc's upper-case
+/// mapping takes `ı` to `I`, so `ı`, `I` and `i` are cases of one another; in
+/// one with Turkish case rules, which take `i` to `İ`, `I` and `ı` are cases of
+/// each other and so are `i` and `İ`, and no case crosses between the two
+/// pairs. Each of these letters, as a pattern character or as a member of a
+/// list, is written as the letters that are its cases. A list that holds one
+/// of them as a member holds its cases, and a list that holds a class holds
+/// them all; a range that holds `I` or `ı` holds the cases of `I`. A range
+/// that upper-cases to `I` alone reaches here as the ranges `I-I` and `i-i`
+/// (see `push_ascii_members`), so it is a range here and not the members `I`
+/// and `i`, which hold the letters of both pairs.
+/// A bracket expression opens at the only `[` the translation leaves
+/// unescaped, and an unescaped `-` in it joins a range.
 /// `ı` is written outside a list that is not negated, `(?:[Ii]|ı)`, so that
 /// sed's single-byte engine, which reads a line that is not UTF-8, takes its
-/// two bytes together and never one alone.
+/// two bytes together and never one alone. An escape is copied as written,
+/// with the braced argument of an escaped letter, so a `\p{Alphabetic}` that
+/// an earlier step wrote stays as it is.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-pub(crate) fn fold_dotless_i(pattern: Cow<'_, str>, fold: bool) -> Cow<'_, str> {
-	if !fold || !pattern.contains(['[', 'I', 'i', DOTLESS_I]) {
+pub(crate) fn fold_dotless_i(pattern: Cow<'_, str>, dotless_i: DotlessI) -> Cow<'_, str> {
+	if dotless_i == DotlessI::Apart || !pattern.contains(|c| c == '[' || dotless_i.group_of(c).is_some()) {
 		return pattern;
 	}
 	let mut written = String::with_capacity(pattern.len() + 8);
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
-			'\\' => {
-				written.push(c);
-				written.extend(chars.next());
+			'\\' => match chars.next() {
+				Some(escaped) => push_escape(&mut written, escaped, &mut chars),
+				None => written.push(c),
 			},
 			'[' => {
-				if !push_bracket_folding_dotless_i(&mut written, &mut chars) {
+				if !push_bracket_folding_dotless_i(&mut written, &mut chars, dotless_i) {
 					return pattern;
 				}
 			},
-			'I' | 'i' | DOTLESS_I => written.push_str(CASES_OF_I_APART),
-			_ => written.push(c),
+			c => match dotless_i.group_of(c) {
+				Some(group) => dotless_i.push_group(&mut written, group),
+				None => written.push(c),
+			},
 		}
 	}
 	Cow::Owned(written)
+}
+
+/// The case rules of `I`, `i`, `ı` and `İ` that case-insensitive matching
+/// reads, for [`fold_dotless_i`].
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DotlessI {
+	/// None beyond Unicode's simple case folding: the C locale's, or matching
+	/// that heeds case.
+	Apart,
+	/// `I`, `i` and `ı` are cases of one another: a UTF-8 locale's.
+	CaseOfIi,
+	/// `I` and `ı` are cases of each other, and `i` and `İ` are, with no case
+	/// between the pairs: a UTF-8 locale's with Turkish case rules.
+	Turkic,
+}
+
+/// Letters that are cases of one another: ASCII ones, and one outside ASCII.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+struct CaseGroup {
+	ascii: &'static str,
+	other: char,
+}
+
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+impl CaseGroup {
+	fn chars(&self) -> impl Iterator<Item = char> {
+		self.ascii.chars().chain([self.other])
+	}
+
+	fn holds(&self, c: char) -> bool {
+		c == self.other || self.ascii.contains(c)
+	}
+}
+
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+impl DotlessI {
+	/// The rules of case-insensitive matching in a UTF-8 locale where `fold`
+	/// says it runs, in one with Turkish case rules where `turkic` does.
+	pub(crate) const fn new(fold: bool, turkic: bool) -> Self {
+		match (fold, turkic) {
+			(false, _) => Self::Apart,
+			(true, false) => Self::CaseOfIi,
+			(true, true) => Self::Turkic,
+		}
+	}
+
+	/// The sets of letters that are cases of one another.
+	const fn groups(self) -> &'static [CaseGroup] {
+		match self {
+			Self::Apart => &[],
+			Self::CaseOfIi => &[CaseGroup { ascii: "Ii", other: DOTLESS_I }],
+			Self::Turkic => &[
+				CaseGroup { ascii: "I", other: DOTLESS_I },
+				CaseGroup { ascii: "i", other: DOTTED_CAPITAL_I },
+			],
+		}
+	}
+
+	/// The number of the group that holds `c`.
+	fn group_of(self, c: char) -> Option<usize> {
+		self.groups().iter().position(|group| group.holds(c))
+	}
+
+	/// Appends the letters of group number `group` as one atom. Where the
+	/// groups keep apart, case is off inside it: the caller's flag would take
+	/// `I` for `i`.
+	fn push_group(self, written: &mut String, group: usize) {
+		let group = &self.groups()[group];
+		written.push_str(if self == Self::Turkic { "(?-i:[" } else { "(?:[" });
+		written.push_str(group.ascii);
+		written.push_str("]|");
+		written.push(group.other);
+		written.push(')');
+	}
 }
 
 /// `ı`, which glibc's upper-case mapping takes to `I`.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
 const DOTLESS_I: char = '\u{131}';
 
-/// The letters glibc matches with any one of them under case folding.
+/// `İ`, which Turkish case rules take `i` to.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-const CASES_OF_I: &str = "Ii\u{131}";
+const DOTTED_CAPITAL_I: char = '\u{130}';
 
-/// [`CASES_OF_I`] with `ı` outside the list.
+/// Appends, as written, the escape of `escaped`, whose `\` and character
+/// `chars` has passed, with the braced argument the `regex` crate reads after
+/// an escaped letter, as in `\p{Alphabetic}` or `\x{131}`: its letters are no
+/// members to fold.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-const CASES_OF_I_APART: &str = "(?:[Ii]|\u{131})";
+fn push_escape(written: &mut String, escaped: char, chars: &mut Peekable<Chars<'_>>) {
+	written.push('\\');
+	written.push(escaped);
+	if escaped.is_ascii_alphabetic() && chars.next_if_eq(&'{').is_some() {
+		written.push('{');
+		for c in chars.by_ref() {
+			written.push(c);
+			if c == '}' {
+				break;
+			}
+		}
+	}
+}
 
 /// Appends the rest of a translated bracket expression whose `[` `chars` has
 /// passed, as [`fold_dotless_i`] reads it, and tells whether a `]` closed it.
+/// The letters of a group the list holds leave its brackets and come back as
+/// that group's atom, outside them where the list is not negated, so that
+/// the caller's case-insensitive flag finds no case of another group in them.
+/// A negated list takes them into its brackets, and where that leaves out the
+/// ASCII case of the other group's letter, which the list does not hold, the
+/// list is written as that letter beside it.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Chars<'_>>) -> bool {
+fn push_bracket_folding_dotless_i(
+	written: &mut String,
+	chars: &mut Peekable<Chars<'_>>,
+	dotless_i: DotlessI,
+) -> bool {
+	let groups = dotless_i.groups();
 	let start = written.len();
 	written.push('[');
 	let negated = chars.next_if_eq(&'^').is_some();
 	if negated {
 		written.push('^');
 	}
-	// Whether the list holds one of `CASES_OF_I`, which then needs them all.
-	let mut holds_i = false;
+	// The groups the list holds, as a member, in a range or in a class.
+	let mut held = [false; 2];
+	// Whether anything but the letters of a group is written in the brackets.
+	let mut others = false;
+	// Whether what is written in the brackets may hold `i` and `I`, as a range
+	// across them or a class does.
+	let mut holds_ascii_i = false;
 	while let Some(c) = chars.next() {
 		let low = match c {
 			']' => {
-				if !holds_i {
+				if !held.contains(&true) {
 					written.push(c);
 				} else if negated {
-					written.push_str(CASES_OF_I);
+					for group in groups.iter().zip(held).filter_map(|(group, held)| held.then_some(group)) {
+						written.push_str(group.ascii);
+						written.push(group.other);
+					}
 					written.push(c);
+					if groups.len() == 2 && held[0] != held[1] && !holds_ascii_i {
+						let other = &groups[usize::from(held[0])];
+						written.insert_str(start, "(?:");
+						written.push_str("|(?-i:");
+						written.push_str(other.ascii);
+						written.push_str("))");
+					}
 				} else {
-					written.insert_str(start, "(?:");
-					written.push_str("Ii]|\u{131})");
+					if others {
+						written.push(c);
+						written.insert_str(start, "(?:");
+					} else {
+						written.truncate(start);
+						written.push_str("(?:");
+					}
+					let mut separate = others;
+					for group in (0..groups.len()).filter(|&group| held[group]) {
+						if separate {
+							written.push('|');
+						}
+						separate = true;
+						dotless_i.push_group(written, group);
+					}
+					written.push(')');
 				}
 				return true;
 			},
@@ -907,23 +1055,38 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 						break;
 					}
 				}
-				holds_i |= matches!(
+				others = true;
+				if matches!(
 					&written[name_start..],
 					"[:alnum:]" | "[:alpha:]" | "[:graph:]" | "[:lower:]" | "[:print:]" | "[:upper:]"
-				);
+				) {
+					held = [true; 2];
+					holds_ascii_i = true;
+				}
 				continue;
 			},
 			'\\' => match chars.next() {
+				// A class escape, such as `\s` or `\p{Alphabetic}`, stays as
+				// written: the translation escapes no letter it means as a
+				// member, so `[^\s\S]` keeps its backslashes.
+				Some(escaped) if escaped.is_ascii_alphabetic() => {
+					push_escape(written, escaped, chars);
+					others = true;
+					holds_ascii_i = true;
+					continue;
+				},
 				Some(escaped) => escaped,
 				None => return false,
 			},
 			_ => c,
 		};
 		if chars.next_if_eq(&'-').is_none() {
-			holds_i |= CASES_OF_I.contains(low);
-			// A list that is not negated gets `ı` outside it.
-			if negated || low != DOTLESS_I {
-				push_class_literal(written, low);
+			match dotless_i.group_of(low) {
+				Some(group) => held[group] = true,
+				None => {
+					push_class_literal(written, low);
+					others = true;
+				},
 			}
 			continue;
 		}
@@ -934,10 +1097,17 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 		let Some(high) = high else {
 			return false;
 		};
-		holds_i |= CASES_OF_I.chars().any(|c| (low..=high).contains(&c));
+		let across = |c| (low..=high).contains(&c);
+		if let Some(group) = groups.first()
+			&& group.chars().any(across)
+		{
+			held[0] = true;
+		}
+		holds_ascii_i |= across('i') || across('I');
 		push_class_literal(written, low);
 		written.push('-');
 		push_class_literal(written, high);
+		others = true;
 	}
 	false
 }
@@ -1455,6 +1625,143 @@ mod tests {
 				Err(BreError::RepetitionOperandMissing),
 				"{pattern}"
 			);
+		}
+	}
+
+	/// Whether `pattern`, folded for `dotless_i` and compiled with case ignored
+	/// as the callers compile it, takes the whole of `text`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	fn folded_takes(pattern: &str, dotless_i: DotlessI, text: &str) -> bool {
+		let folded = fold_dotless_i(Cow::Borrowed(pattern), dotless_i);
+		regex::RegexBuilder::new(&format!("^(?:{folded})$"))
+			.case_insensitive(true)
+			.build()
+			.unwrap_or_else(|error| panic!("{pattern} → {folded}: {error}"))
+			.is_match(text)
+	}
+
+	/// Whether `pattern`, an ERE that `grep -E` and `sed -E` translate with case
+	/// ignored in a UTF-8 locale, then folded for `dotless_i` and compiled with
+	/// case ignored, takes the whole of `text`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	fn translated_takes(pattern: &str, dotless_i: DotlessI, text: &str) -> bool {
+		let translated = ere_to_rust(pattern, true, RangeCase::Folded, Encoding::Utf8).expect("translatable");
+		folded_takes(&translated, dotless_i, text)
+	}
+
+	/// The dotless-`ı` fold copies an escape as written: an escaped letter with
+	/// the braced argument the `regex` crate reads after it, inside a list or
+	/// outside, so the letters of `\p{Alphabetic}` are no `i` to fold, and a
+	/// class escape such as `\s` keeps its backslash. Regressed: the fold read
+	/// `\p{Alphabetic}` as the literal `p{Alphabetic}` with its `i`s folded, which
+	/// the `regex` crate refused, and wrote `[^\s\S]` as `[^sS]`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn the_dotless_i_fold_copies_escapes_as_written() {
+		for (pattern, takes, rejects) in [
+			(r"\p{Alphabetic}i", "ai aI aı", "a1 1i p{Alphabetic}i"),
+			(r"[\p{Alphabetic}]", "a i ı", "1 -"),
+			(r"[^\P{Alphabetic}I]", "a", "I i ı 1"),
+			(r"[^\s\S]", "", "a ı 1"),
+		] {
+			for (text, taken) in takes
+				.split_whitespace()
+				.map(|text| (text, true))
+				.chain(rejects.split_whitespace().map(|text| (text, false)))
+			{
+				assert_eq!(folded_takes(pattern, DotlessI::CaseOfIi, text), taken, "{pattern} against {text}");
+			}
+		}
+	}
+
+	/// In a locale with Turkish case rules `I` and `ı` are cases of each other,
+	/// `i` and `İ` are, and no case crosses from one pair to the other, as GNU
+	/// grep 3.11 and GNU sed 4.9 read them: a letter, a list that holds it, a
+	/// negated list and a class take each letter of its pair and no other. The
+	/// last row, `[^a-zI]` on `İ`, is not GNU's answer: it is the known
+	/// difference of a range, which reads as it did before the fold.
+	/// Regressed: the fold left `i` to the engine's case-insensitive flag,
+	/// which took it for `I`, and wrote `ı` beside `I` under that flag, which
+	/// took it for `i`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn the_turkish_fold_keeps_the_two_pairs_apart() {
+		let texts = ["i", "I", "ı", "İ", "a", "A", "x"];
+		for (pattern, taken) in [
+			("i", "iİ"),
+			("I", "Iı"),
+			("ı", "Iı"),
+			("İ", "iİ"),
+			("[i]", "iİ"),
+			("[I]", "Iı"),
+			("[ı]", "Iı"),
+			("[İ]", "iİ"),
+			("[iI]", "iIıİ"),
+			("[iİ]", "iİ"),
+			("[Iı]", "Iı"),
+			("[ia]", "iİaA"),
+			("[ıa]", "IıaA"),
+			("[^i]", "IıaAx"),
+			("[^I]", "iİaAx"),
+			("[^ı]", "iİaAx"),
+			("[^İ]", "IıaAx"),
+			("[^iI]", "aAx"),
+			("[^ia]", "Iıx"),
+			("[^ıa]", "iİx"),
+			("[[:upper:]]", "iIıİaAx"),
+			("[^[:upper:]]", ""),
+			// A range reads as it did: it holds `ı` where it holds `I`, and
+			// what it holds of `i` stays out of a negated list.
+			("[^a-zI]", "İ"),
+		] {
+			for text in texts {
+				assert_eq!(
+					folded_takes(pattern, DotlessI::Turkic, text),
+					taken.contains(text),
+					"{pattern} against {text}"
+				);
+			}
+		}
+	}
+
+	/// A range whose two ends both upper-case to `I` (`[I-I]`, `[ı-ı]`, `[I-ı]`,
+	/// `[ı-I]` and, as `i` upper-cases to `I` there, `[i-i]`) holds `I` and `i`,
+	/// and the fold adds `ı`: it takes `i`, `I` and `ı`, and its negation takes
+	/// the rest, `İ` included, in every UTF-8 locale, as it did before the fold
+	/// read the two pairs of Turkish case rules. GNU grep 3.11 and GNU sed 4.9
+	/// give the same answer on `İ` and on `x`; in a locale with Turkish case
+	/// rules they hold `I` and `ı` alone, so on `i` these ranges are a known
+	/// difference, as `[h-j]` is. Regressed: the translation wrote the letters
+	/// as the members `I` and `i`, which the Turkish fold reads as a list that
+	/// holds the letters of both pairs, so `[ı-ı]` also took `İ` and `[^ı-ı]`
+	/// left it out.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn a_range_of_one_letter_reads_as_it_did_under_turkish_case_rules() {
+		let texts = ["i", "I", "ı", "İ", "a", "A", "x"];
+		for dotless_i in [DotlessI::Turkic, DotlessI::CaseOfIi] {
+			for (pattern, taken) in [
+				("[I-I]", "iIı"),
+				("[ı-ı]", "iIı"),
+				("[I-ı]", "iIı"),
+				("[ı-I]", "iIı"),
+				("[i-i]", "iIı"),
+				("[^I-I]", "İaAx"),
+				("[^ı-ı]", "İaAx"),
+				("[^I-ı]", "İaAx"),
+				("[^ı-I]", "İaAx"),
+				("[^i-i]", "İaAx"),
+				("[ı-ıx]", "iIıx"),
+				("[^ı-ıx]", "İaA"),
+			] {
+				for text in texts {
+					assert_eq!(
+						translated_takes(pattern, dotless_i, text),
+						taken.contains(text),
+						"{dotless_i:?} {pattern} against {text}"
+					);
+				}
+			}
 		}
 	}
 }
