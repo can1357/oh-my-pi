@@ -1920,6 +1920,24 @@ function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
 	}
 }
 
+/** Sends `textDocument/didOpen` for `uri` (its version continuing past an idle close) and tracks it as open. */
+async function openTrackedDocument(
+	client: LspClient,
+	uri: string,
+	languageId: string,
+	content: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
+	await sendNotification(
+		client,
+		"textDocument/didOpen",
+		{ textDocument: { uri, languageId, version, text: content } },
+		signal,
+	);
+	trackOpenedFile(client, uri, languageId, version, content);
+}
+
 /**
  * Track a document the server just opened at `version`. A document OMP closed
  * (for idleness, or to reopen it for diagnostics) is marked reopened, so diagnostics
@@ -1985,22 +2003,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 		throwIfAborted(signal);
 
 		closeIdleFiles(client, signal);
-		const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
-		await sendNotification(
-			client,
-			"textDocument/didOpen",
-			{
-				textDocument: {
-					uri,
-					languageId,
-					version,
-					text: content,
-				},
-			},
-			signal,
-		);
-
-		trackOpenedFile(client, uri, languageId, version, content);
+		await openTrackedDocument(client, uri, languageId, content, signal);
 	})();
 
 	fileOperationLocks.set(lockKey, openPromise);
@@ -2233,21 +2236,7 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			await ensureWorkspaceFolder(client, filePath, signal);
 			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
-			await sendNotification(
-				client,
-				"textDocument/didOpen",
-				{
-					textDocument: {
-						uri,
-						languageId,
-						version,
-						text: content,
-					},
-				},
-				signal,
-			);
-			trackOpenedFile(client, uri, languageId, version, content);
+			await openTrackedDocument(client, uri, languageId, content, signal);
 			return;
 		}
 
