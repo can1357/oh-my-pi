@@ -21,6 +21,7 @@ import {
 	getTagSelectedUnionBranch,
 	isJsonSchemaValueValid,
 	type JsonSchemaValidationIssue,
+	matchesJsonSchemaTypes,
 	validateJsonSchemaValue,
 } from "./schema/json-schema-validator";
 import { stamp } from "./schema/stamps";
@@ -49,33 +50,6 @@ const JSON_NUMBER_PATTERN = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 /** Regex matching numeric strings (allows leading zeros) */
 const NUMERIC_STRING_PATTERN = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
-/**
- * Checks if a value matches any of the expected JSON Schema types.
- * Used to verify that a parsed JSON value is actually what the schema wants.
- */
-function matchesExpectedType(value: unknown, expectedTypes: string[]): boolean {
-	return expectedTypes.some(type => {
-		switch (type) {
-			case "string":
-				return typeof value === "string";
-			case "number":
-				return typeof value === "number" && Number.isFinite(value);
-			case "integer":
-				return typeof value === "number" && Number.isInteger(value);
-			case "boolean":
-				return typeof value === "boolean";
-			case "null":
-				return value === null;
-			case "array":
-				return Array.isArray(value);
-			case "object":
-				return value !== null && typeof value === "object" && !Array.isArray(value);
-			default:
-				return false;
-		}
-	});
-}
-
 function tryParseNumberString(value: string, expectedTypes: string[]): { value: unknown; changed: boolean } {
 	if (!expectedTypes.includes("number") && !expectedTypes.includes("integer")) {
 		return { value, changed: false };
@@ -91,7 +65,7 @@ function tryParseNumberString(value: string, expectedTypes: string[]): { value: 
 		return { value, changed: false };
 	}
 
-	if (!matchesExpectedType(parsed, expectedTypes)) {
+	if (!matchesJsonSchemaTypes(parsed, expectedTypes)) {
 		return { value, changed: false };
 	}
 
@@ -428,7 +402,7 @@ function acceptParsedJsonForTypes(
 	if (parsed === null && source.trim() === "null") {
 		return { value: null, changed: true };
 	}
-	if (matchesExpectedType(parsed, expectedTypes)) {
+	if (matchesJsonSchemaTypes(parsed, expectedTypes)) {
 		return { value: parsed, changed: true };
 	}
 	if (typeof parsed === "string" && !expectedTypes.includes("string") && depth < MAX_NESTED_JSON_STRING_PARSE_DEPTH) {
