@@ -3,6 +3,7 @@ import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
+import type { ToolSession } from "./registry";
 
 // =============================================================================
 // Constants
@@ -785,6 +786,18 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 		composed += `${sep}${formatRawOutputNotice(artifactId)}`;
 	}
 	return composed;
+}
+
+/** Write `text` to a new session output artifact and return its id; undefined when none can be allocated or written. */
+export async function saveOutputArtifact(session: ToolSession, text: string): Promise<string | undefined> {
+	try {
+		const alloc = await session.allocateOutputArtifact?.();
+		if (!alloc?.path || !alloc.id) return undefined;
+		await Bun.write(alloc.path, text);
+		return alloc.id;
+	} catch {
+		return undefined;
+	}
 }
 
 // =============================================================================
