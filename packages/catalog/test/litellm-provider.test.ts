@@ -585,6 +585,88 @@ describe("LiteLLM provider discovery", () => {
 		}
 	});
 
+	const discoverDeploymentLadders = (rows: Record<string, unknown>[], api: Api = "openai-completions") =>
+		fetchLiteLLMRichModels<Api>({
+			api,
+			provider: "my-gateway",
+			baseUrl: "http://primary:4000/v1",
+			fetch: (async (input: string | URL | Request) => {
+				const url = inputUrl(input);
+				if (url === "http://primary:4000/model_group/info") {
+					return Response.json({
+						data: [{ model_group: rows[0]?.model_name, supports_vision: false, supports_reasoning: true }],
+					});
+				}
+				if (url === "http://primary:4000/model/info") return Response.json({ data: rows });
+				return new Response("{}", { status: 404 });
+			}) as FetchImpl,
+			resolveApi: () => api,
+		});
+	const deploymentRow = (levels: string[]) => ({
+		model_name: "coding-pro",
+		model_info: { reasoning_effort_levels: levels },
+	});
+
+	test.each([
+		[
+			"first order",
+			[
+				["low", "high", "none"],
+				["low", "max", "none"],
+			],
+		],
+		[
+			"reverse order",
+			[
+				["low", "max", "none"],
+				["low", "high", "none"],
+			],
+		],
+	] as const)("offers only the levels every deployment of a group accepts (%s)", async (_order, ladders) => {
+		const specs = await discoverDeploymentLadders(ladders.map(levels => deploymentRow([...levels])));
+		const model = specs?.[0] && buildModel(specs[0]);
+		expect(model?.thinking?.efforts).toEqual([Effort.Low]);
+		expect(model?.compat).toMatchObject({ reasoningDisableMode: "none-effort" });
+	});
+
+	test("keeps no effort dial when a group's deployments share no level", async () => {
+		const specs = await discoverDeploymentLadders([deploymentRow(["high", "none"]), deploymentRow(["max"])]);
+		const model = specs?.[0] && buildModel(specs[0]);
+		expect(model?.reasoning).toBe(true);
+		expect(model?.thinking).toBeUndefined();
+		expect(model?.compat).not.toMatchObject({ reasoningDisableMode: "none-effort" });
+	});
+
+	test("keeps the Anthropic thinking mode on Messages routes while taking the declared tiers", async () => {
+		const specs = await discoverDeploymentLadders(
+			[{ model_name: "claude-opus-4-7", model_info: { reasoning_effort_levels: ["low", "high", "max"] } }],
+			"anthropic-messages",
+		);
+		const model = specs?.[0] && buildModel(specs[0]);
+		expect(model?.thinking?.mode).toBe("anthropic-adaptive");
+		expect(model?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	});
+
+	test("returns group metadata by the deadline when a deployment endpoint ignores abort", async () => {
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "my-gateway",
+			baseUrl: "http://primary:4000/v1",
+			timeoutMs: 50,
+			fetch: (async (input: string | URL | Request) => {
+				if (inputUrl(input) === "http://primary:4000/model_group/info") {
+					return Response.json({
+						data: [{ model_group: "coding-pro", supports_vision: true, max_input_tokens: 200_000 }],
+					});
+				}
+				// Never settles, even after the deadline aborts the signal.
+				return Promise.withResolvers<Response>().promise;
+			}) as FetchImpl,
+		});
+
+		expect(specs?.map(spec => [spec.id, spec.contextWindow])).toEqual([["coding-pro", 200_000]]);
+	});
+
 	test("routes only OpenAI-backed rich models through Responses", async () => {
 		const fetchMock = vi.fn(async (input: string | URL | Request) => {
 			const url = inputUrl(input);
