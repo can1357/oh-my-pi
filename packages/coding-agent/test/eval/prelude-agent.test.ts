@@ -67,11 +67,11 @@ describe("eval js agent() handle", () => {
 		).toEqual([[undefined, undefined], "done", "m", "gpt"]);
 	});
 
-	it("maps positional args onto named options in order", async () => {
+	it.each([undefined, 15])("keeps the positional model slot when timeout is %s", async timeout => {
 		const { calls, run } = prelude({ __agent__: agentReply("legacy", "reviewer") });
 		const schema = { type: "object", properties: { ok: { type: "boolean" } } };
 		await run(
-			`agent("scout", "reviewer", "Legacy", ${JSON.stringify(schema)}, true, false, true, "strict", ["read"])`,
+			`agent("scout", "reviewer", "Legacy", ${JSON.stringify(schema)}, true, false, true, "strict", ["read"], "p/chosen:high"${timeout === undefined ? "" : `, ${timeout}`})`,
 		);
 		expect(calls[0]?.args).toEqual({
 			prompt: "scout",
@@ -83,6 +83,8 @@ describe("eval js agent() handle", () => {
 			merge: true,
 			schemaMode: "strict",
 			tools: ["read"],
+			model: "p/chosen:high",
+			...(timeout !== undefined ? { timeout } : {}),
 		});
 	});
 

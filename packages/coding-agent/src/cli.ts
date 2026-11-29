@@ -216,7 +216,7 @@ async function runSmokeTest(): Promise<void> {
 const AGENT_BRIDGE_CONTRACT = {
 	version: 1,
 	restrictTools: true,
-	perCallModel: false,
+	perCallModel: true,
 	perCallTimeout: true,
 	servedModel: true,
 	servedFamily: true,

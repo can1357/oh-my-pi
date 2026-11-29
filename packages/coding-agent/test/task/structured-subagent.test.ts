@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	disableProvider,
@@ -16,11 +17,13 @@ import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -40,8 +43,10 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -616,31 +621,87 @@ describe("structured subagent dispatch", () => {
 		]);
 	});
 
-	it("hard-restricts capabilities declared by agent frontmatter", async () => {
-		mockDiscovery({ ...AGENT, restrictTools: true });
-		const restrictedSession = session();
-		Object.assign(restrictedSession, {
-			mcpManager: {} as NonNullable<ToolSession["mcpManager"]>,
-			extensionPaths: ["/plugins/example.ts"],
-			customToolPaths: [{ path: "/tools/example.ts", source: "project" }],
-		});
-		const options: executorModule.ExecutorOptions[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async executorOptions => {
-			options.push(executorOptions);
-			return result();
-		});
-
-		const settled = await runStructuredSubagent(request({ session: restrictedSession, retainArtifacts: true }));
-
-		expect(options[0]).toMatchObject({
-			enableMCP: false,
-			restrictToolNames: true,
-			preloadedExtensionPaths: [],
-			preloadedCustomToolPaths: [],
-		});
-		expect(options[0]?.mcpManager).toBeUndefined();
-		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-	});
+	it("registers only declared built-ins and yield for a restricted structured child", async () => {
+		await using kit = new LeanSessionKit("@omp-restricted-subagent-", { keys: ["mock"] });
+		const source = "structured-subagent-allowlist-test";
+		registerMockApi(source);
+		try {
+			const model = createMockModel({
+				id: "allowlist-test",
+				responses: [{ content: [{ type: "toolCall", name: "yield", arguments: { data: { agent: true } } }] }],
+			});
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model]);
+			vi.spyOn(kit.modelRegistry, "getAll").mockReturnValue([model]);
+			vi.spyOn(kit.modelRegistry, "find").mockReturnValue(model);
+			mockDiscovery({
+				...AGENT,
+				restrictTools: true,
+				tools: ["read", "checkpoint", "exec"],
+				spawns: "*",
+				model: [`mock/${model.id}`],
+			});
+			const probe = `
+				label: "Probe", description: "A tool the restricted child cannot call.",
+				parameters: { type: "object", properties: {} },
+				execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+			`;
+			const extensionPath = kit.dir.join("extension.ts");
+			const customPath = kit.dir.join("custom.ts");
+			await Bun.write(extensionPath, `export default pi => pi.registerTool({ name: "extension_probe", ${probe} });`);
+			await Bun.write(customPath, `export default () => ({ name: "custom_probe", ${probe} });`);
+			const { preparedExtensions } = await loadExtensions([extensionPath], kit.dir.path(), new EventBus());
+			const mcpManager = new MCPManager(kit.dir.path());
+			vi.spyOn(mcpManager, "getTools").mockReturnValue([
+				{
+					name: "mcp__test_probe",
+					label: "MCP probe",
+					description: "A parent MCP tool.",
+					parameters: { type: "object", properties: {} },
+					execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+				},
+			]);
+			const parent = Object.assign(
+				session({
+					cwd: kit.dir.path(),
+					config: {
+						"checkpoint.enabled": true,
+						"eval.tools.enabled": true,
+						"task.workerThreads": 0,
+						"task.enableLsp": false,
+						"task.completionProbe": false,
+					},
+				}),
+				{
+					authStorage: kit.authStorage,
+					modelRegistry: kit.modelRegistry,
+					mcpManager,
+					preparedExtensions,
+					restrictToolNames: true,
+					allowRestrictedExtensionTools: true,
+					customToolPaths: [{ path: customPath, source: "project" }],
+				},
+			);
+			const createAgentSession = sdkModule.createAgentSession;
+			let toolNames: string[] | undefined;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				const created = await createAgentSession({ ...options, agentDir: kit.dir.path() });
+				toolNames = created.session.getAllToolNames().sort();
+				return created;
+			});
+			const settled = await settle({
+				session: parent,
+				structured: true,
+				keepAlive: false,
+				customTools: createEvalCustomTools(parent, [
+					{ name: "kernel_probe", description: "A parent kernel tool.", parameters: {}, language: "python" },
+				]),
+			});
+			expect(settled.result.error).toBeUndefined();
+			expect(toolNames).toEqual(["checkpoint", "read", "yield"]);
+		} finally {
+			unregisterCustomApis(source);
+		}
+	}, 20_000);
 });
 
 describe("structured subagent artifacts and results", () => {
