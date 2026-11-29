@@ -140,10 +140,11 @@ export interface PickRequest {
 /**
  * Confidence a second-look pick needs when the screenshot's box lands inside it: two answers agreeing is evidence a
  * lone confidence is not. On Multimodal-Mind2Web screenshots, the second look at the picks the text left unsure
- * (half the steps) raised the steps acted on from 44–52% to 66–67%, at 96–97% right. The box alone never acts: at 0.9
- * confidence it was right only 77–83% of the time.
+ * (half the steps) raised the steps acted on from 44–52% to 64–65%, at 96–97% right. Confirmed picks below 0.6 were
+ * the wrong next steps of long task intents. The box alone never acts: at 0.9 confidence it was right only 77–83% of
+ * the time.
  */
-export const CONFIRMED_FLOOR = 0.5;
+export const CONFIRMED_FLOOR = 0.6;
 
 function describeAlternative(choice: ActAlternative): string {
 	const near = choice.near ? ` · near: ${choice.near}` : "";
