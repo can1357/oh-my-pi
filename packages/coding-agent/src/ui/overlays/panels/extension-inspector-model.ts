@@ -1,8 +1,4 @@
-/**
- * The extension inspector's state: the extension shown, whether its long
- * parts are expanded (reset when another extension is shown), the rows it
- * may fill, and the live sources it joins (MCP manager, session tools).
- */
+/** The extension inspector's state: the extension shown, its expansion (reset on another extension), live sources. */
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MCPRuntimeSource } from "../../../extensibility/inventory/mcp-runtime";
 import type { Extension } from "../../../extensibility/inventory/types";
@@ -17,12 +13,11 @@ export class ExtensionInspectorModel {
 	mcpSource: MCPRuntimeSource | undefined;
 	toolSource: ToolRuntimeSource | undefined;
 	#key: string | null = null;
-	#rev = 0;
 
 	constructor(readonly source?: ExtensionInspectorSource) {}
 
-	touch(): void {
-		this.rev.set(++this.#rev);
+	#touch(): void {
+		this.rev.update(rev => rev + 1);
 	}
 
 	setExtension(extension: Extension | null): void {
@@ -32,27 +27,27 @@ export class ExtensionInspectorModel {
 			this.#key = key;
 		}
 		this.extension = extension;
-		this.touch();
+		this.#touch();
 	}
 
 	setMcpSource(source: MCPRuntimeSource | undefined): void {
 		this.mcpSource = source;
-		this.touch();
+		this.#touch();
 	}
 
 	setToolSource(source: ToolRuntimeSource | undefined): void {
 		this.toolSource = source;
-		this.touch();
+		this.#touch();
 	}
 
 	setHeight(height: number): void {
 		this.height = Number.isFinite(height) ? Math.max(0, Math.trunc(height)) : 0;
-		this.touch();
+		this.#touch();
 	}
 
 	toggleExpanded(): boolean {
 		this.expanded = !this.expanded;
-		this.touch();
+		this.#touch();
 		return this.expanded;
 	}
 }

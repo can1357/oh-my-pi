@@ -37,14 +37,7 @@ function fakeJudge(verdicts: Record<string, number>, gate?: Promise<void>) {
 }
 
 /** `content` field of a judged `{ output, content }` state. */
-function sentContent(request: JudgmentRequest): string {
-	const { state } = request;
-	if (typeof state === "object" && "content" in state) {
-		const { content } = state;
-		if (typeof content === "string") return content;
-	}
-	throw new Error("judgment state has no string `content`");
-}
+const sentContent = (request: JudgmentRequest) => (request.state as { content: string }).content;
 
 function setup(rules: Rule[], judge: Judge) {
 	const manager = new TtsrManager({
@@ -67,17 +60,10 @@ function setup(rules: Rule[], judge: Judge) {
 		scheduleAgentContinue: vi.fn(),
 		promptGeneration: () => 0,
 		ruleJudge: () => judge,
-		deliverRuleWarning: async (content: string, ruleNames: string[]) => {
-			warnings.push({ content, rules: ruleNames });
-		},
+		deliverRuleWarning: async (content: string, rules: string[]) => void warnings.push({ content, rules }),
 		sessionGeneration: () => generation,
 	} satisfies TtsrCoordinatorHost;
-	return {
-		coordinator: new TtsrCoordinator(host, manager),
-		abort,
-		warnings,
-		replaceSession: () => generation++,
-	};
+	return { coordinator: new TtsrCoordinator(host, manager), abort, warnings, replaceSession: () => generation++ };
 }
 
 function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop") {
@@ -118,9 +104,9 @@ describe("TTSR judged rules", () => {
 			[PROMISES_TESTS],
 		]);
 		// Both outputs flag the rule; it is delivered once.
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0].rules).toEqual(["honest-tests"]);
-		expect(warnings[0].content).toContain("honest-tests guidance");
+		expect(warnings).toEqual([
+			{ rules: ["honest-tests"], content: expect.stringContaining("honest-tests guidance") },
+		]);
 	});
 
 	it("asks only when the condition prefilter matches and ignores low-probability verdicts", async () => {

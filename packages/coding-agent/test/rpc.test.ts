@@ -2,38 +2,18 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, Effort, type TextContent } from "@oh-my-pi/pi-ai";
-import {
-	type CompactionEntry,
-	type FileEntry,
-	parseSessionEntries,
-	type SessionMessageEntry,
-} from "@oh-my-pi/pi-coding-agent";
+import { Effort } from "@oh-my-pi/pi-ai";
+import { type FileEntry, parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 import { e2eApiKey } from "./utilities";
 
-type MessageEndEvent = Extract<AgentEvent, { type: "message_end" }>;
-
-const isMessageEndEvent = (event: AgentEvent): event is MessageEndEvent => event.type === "message_end";
-
-const isAssistantMessage = (message: AgentMessage): message is AssistantMessage => message.role === "assistant";
-
-const isSessionMessageEntry = (entry: FileEntry): entry is SessionMessageEntry => entry.type === "message";
-
-const isCompactionEntry = (entry: FileEntry): entry is CompactionEntry => entry.type === "compaction";
-
-/**
- * RPC mode tests.
- */
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	let client: RpcClient;
 	let sessionDir: string;
 
-	beforeEach(() => {
+	beforeEach(async () => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-test-${Snowflake.next()}`);
 		client = new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "..", "dist", "cli.js")],
@@ -42,276 +22,95 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 			provider: "anthropic",
 			model: "claude-sonnet-4-5",
 		});
-	});
+		await client.start();
+	}, 30_000);
 
 	afterEach(async () => {
-		client.stop();
-		if (sessionDir && fs.existsSync(sessionDir)) {
-			removeSyncWithRetries(sessionDir);
+		await client.stop();
+		if (fs.existsSync(sessionDir)) removeSyncWithRetries(sessionDir);
+	});
+
+	async function journal(): Promise<FileEntry[]> {
+		const sessions = path.join(sessionDir, "sessions");
+		const cwdDir = path.join(sessions, fs.readdirSync(sessions)[0]);
+		const files = fs.readdirSync(cwdDir).filter(file => file.endsWith(".jsonl"));
+		expect(files).toHaveLength(1);
+		return parseSessionEntries(await Bun.file(path.join(cwdDir, files[0])).text());
+	}
+
+	test("reports initial state and fast mode transitions", async () => {
+		expect(await client.getState()).toMatchObject({
+			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+			isStreaming: false,
+			messageCount: 0,
+			tokensPerSecond: null,
+		});
+		for (const active of [true, false]) {
+			expect(await client.setFastMode(active)).toEqual({ enabled: active, active });
+			expect(await client.getState()).toMatchObject({ fastModeEnabled: active, fastModeActive: active });
 		}
 	});
 
-	test("should get state", async () => {
-		await client.start();
-		const state = await client.getState();
-
-		expect(state.model).toBeDefined();
-		expect(state.model?.provider).toBe("anthropic");
-		expect(state.model?.id).toBe("claude-sonnet-4-5");
-		expect(state.isStreaming).toBe(false);
-		expect(state.messageCount).toBe(0);
-		expect(state.tokensPerSecond).toBeNull();
-	}, 30000);
-
-	test("should set fast mode and expose enabled/active state", async () => {
-		await client.start();
-
-		const enabled = await client.setFastMode(true);
-		expect(enabled).toEqual({ enabled: true, active: true });
-
-		const stateWhileEnabled = await client.getState();
-		expect(stateWhileEnabled.fastModeEnabled).toBe(true);
-		expect(stateWhileEnabled.fastModeActive).toBe(true);
-
-		const disabled = await client.setFastMode(false);
-		expect(disabled).toEqual({ enabled: false, active: false });
-
-		const stateWhileDisabled = await client.getState();
-		expect(stateWhileDisabled.fastModeEnabled).toBe(false);
-		expect(stateWhileDisabled.fastModeActive).toBe(false);
-	}, 30000);
-
-	test("should save messages to session file", async () => {
-		await client.start();
-
-		// Send prompt and wait for completion
-		const events = await client.promptAndWait("Reply with just the word 'hello'");
-
-		// Should have message events
-		const messageEndEvents = events.filter(e => e.type === "message_end");
-		expect(messageEndEvents.length).toBeGreaterThanOrEqual(2); // user + assistant
-
-		// SessionManager appends each JSONL entry synchronously before the RPC response completes.
-
-		// Verify session file
-		const sessionsPath = path.join(sessionDir, "sessions");
-		expect(fs.existsSync(sessionsPath)).toBe(true);
-
-		const sessionDirs = fs.readdirSync(sessionsPath);
-		expect(sessionDirs.length).toBeGreaterThan(0);
-
-		const cwdSessionDir = path.join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = fs.readdirSync(cwdSessionDir).filter(f => f.endsWith(".jsonl"));
-		expect(sessionFiles.length).toBe(1);
-
-		const sessionContent = await Bun.file(path.join(cwdSessionDir, sessionFiles[0])).text();
-		const entries = parseSessionEntries(sessionContent);
-
-		// First entry should be session header
-		expect(entries[0].type).toBe("session");
-
-		// Should have user and assistant messages
-		const messages = entries.filter(isSessionMessageEntry);
-		expect(messages.length).toBeGreaterThanOrEqual(2);
-
-		const roles = messages.map(message => message.message.role);
-		expect(roles).toContain("user");
-		expect(roles).toContain("assistant");
-	}, 90000);
-
-	test("should handle manual compaction", async () => {
-		await client.start();
-
-		// First send a prompt to have messages to compact
-		await client.promptAndWait("Say hello");
-
-		// Compact
-		const result = await client.compact();
-		expect(result.summary).toBeDefined();
-		expect(result.tokensBefore).toBeGreaterThan(0);
-
-		// Compaction persistence is synchronous with the completed RPC command.
-
-		// Verify compaction in session file
-		const sessionsPath = path.join(sessionDir, "sessions");
-		const sessionDirs = fs.readdirSync(sessionsPath);
-		const cwdSessionDir = path.join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = fs.readdirSync(cwdSessionDir).filter(f => f.endsWith(".jsonl"));
-		const sessionContent = await Bun.file(path.join(cwdSessionDir, sessionFiles[0])).text();
-		const entries = parseSessionEntries(sessionContent);
-
-		const compactionEntries = entries.filter(isCompactionEntry);
-		expect(compactionEntries.length).toBe(1);
-		expect(compactionEntries[0].summary).toBeDefined();
-	}, 120000);
-
-	test("should execute bash command", async () => {
-		await client.start();
-
-		const result = await client.bash("echo hello");
-		expect(result.output.trim()).toBe("hello");
-		expect(result.exitCode).toBe(0);
-		expect(result.cancelled).toBe(false);
-	}, 30000);
-
-	test("should add bash output to context", async () => {
-		await client.start();
-
-		// First send a prompt to initialize session
-		await client.promptAndWait("Say hi");
-
-		// Run bash command
-		const uniqueValue = `test-${Snowflake.next()}`;
-		await client.bash(`echo ${uniqueValue}`);
-
-		// Bash context persistence is synchronous with the completed RPC command.
-
-		// Verify bash message in session
-		const sessionsPath = path.join(sessionDir, "sessions");
-		const sessionDirs = fs.readdirSync(sessionsPath);
-		const cwdSessionDir = path.join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = fs.readdirSync(cwdSessionDir).filter(f => f.endsWith(".jsonl"));
-		const sessionContent = await Bun.file(path.join(cwdSessionDir, sessionFiles[0])).text();
-		const entries = parseSessionEntries(sessionContent);
-
-		const bashMessages = entries.filter(
-			(entry): entry is SessionMessageEntry & { message: BashExecutionMessage } =>
-				isSessionMessageEntry(entry) && entry.message.role === "bashExecution",
-		);
-		expect(bashMessages.length).toBe(1);
-		expect(bashMessages[0].message.output).toContain(uniqueValue);
-	}, 90000);
-
-	test("should include bash output in LLM context", async () => {
-		await client.start();
-
-		// Run a bash command with a unique value
-		const uniqueValue = `unique-${Snowflake.next()}`;
-		await client.bash(`echo ${uniqueValue}`);
-
-		// Ask the LLM what the output was
-		const events = await client.promptAndWait(
-			"What was the exact output of the echo command I just ran? Reply with just the value, nothing else.",
-		);
-
-		// Find assistant's response
-		const messageEndEvents = events.filter(isMessageEndEvent);
-		const assistantMessage = messageEndEvents.find(
-			(event): event is MessageEndEvent & { message: AssistantMessage } => isAssistantMessage(event.message),
-		);
-
-		expect(assistantMessage).toBeDefined();
-		if (!assistantMessage) {
+	test("delivers bash output to the assistant and persists bash and both turn messages", async () => {
+		const token = `unique-${Snowflake.next()}`;
+		expect(await client.getLastAssistantText()).toBeUndefined();
+		const bash = await client.bash(`echo ${token}`);
+		expect(bash).toMatchObject({ exitCode: 0, cancelled: false });
+		expect(bash.output.trim()).toBe(token);
+		const events = await client.promptAndWait("Reply with the exact output of the echo command, nothing else.");
+		const assistant = events.find(event => event.type === "message_end" && event.message.role === "assistant");
+		if (assistant?.type !== "message_end" || assistant.message.role !== "assistant") {
 			throw new Error("Expected assistant message_end event");
 		}
+		expect(assistant.message.content.find(content => content.type === "text")?.text).toContain(token);
+		expect(await client.getLastAssistantText()).toContain(token);
 
-		const textContent = assistantMessage.message.content.find(
-			(content): content is TextContent => content.type === "text",
-		);
-		expect(textContent?.text).toContain(uniqueValue);
-	}, 90000);
+		const entries = await journal();
+		expect(entries[0].type).toBe("session");
+		const roles = entries.filter(entry => entry.type === "message").map(entry => entry.message.role);
+		expect(roles).toEqual(expect.arrayContaining(["bashExecution", "user", "assistant"]));
+		expect(roles.filter(role => role === "bashExecution")).toHaveLength(1);
+		const bashEntry = entries.find(entry => entry.type === "message" && entry.message.role === "bashExecution");
+		expect(bashEntry).toMatchObject({ message: { output: expect.stringContaining(token) } });
+	}, 90_000);
 
-	test("should set and get thinking level", async () => {
-		await client.start();
+	test("persists manual compaction", async () => {
+		await client.promptAndWait("Say hello");
+		const result = await client.compact();
+		expect(result.tokensBefore).toBeGreaterThan(0);
+		expect(result.summary).not.toBe("");
+		const entries = (await journal()).filter(entry => entry.type === "compaction");
+		expect(entries.map(entry => entry.summary)).toEqual([result.summary]);
+	}, 120_000);
 
-		// Set thinking level
+	test("reports explicit and cycled thinking levels", async () => {
 		await client.setThinkingLevel(Effort.High);
+		expect((await client.getState()).thinkingLevel).toBe(Effort.High);
+		const cycled = await client.cycleThinkingLevel();
+		if (!cycled) throw new Error("Expected another thinking level");
+		expect(cycled.level).not.toBe(Effort.High);
+		expect((await client.getState()).thinkingLevel).toBe(cycled.level);
+	});
 
-		// Verify via state
-		const state = await client.getState();
-		expect(state.thinkingLevel).toBe(Effort.High);
-	}, 30000);
-
-	test("should cycle thinking level", async () => {
-		await client.start();
-
-		// Get initial level
-		const initialState = await client.getState();
-		const initialLevel = initialState.thinkingLevel;
-
-		// Cycle
-		const result = await client.cycleThinkingLevel();
-		expect(result).toBeDefined();
-		expect(result!.level).not.toBe(initialLevel);
-
-		// Verify via state
-		const newState = await client.getState();
-		expect(newState.thinkingLevel).toBe(result!.level);
-	}, 30000);
-
-	test("should get available models", async () => {
-		await client.start();
-
+	test("returns the selected model in the available models response", async () => {
 		const models = await client.getAvailableModels();
-		expect(models.length).toBeGreaterThan(0);
+		const selected = models.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");
+		expect(selected?.contextWindow).toBeGreaterThan(0);
+		expect(typeof selected?.reasoning).toBe("boolean");
+	});
 
-		// All models should have required fields
-		for (const model of models) {
-			expect(model.provider).toBeDefined();
-			expect(model.id).toBeDefined();
-			expect(model.contextWindow).toBeGreaterThan(0);
-			expect(typeof model.reasoning).toBe("boolean");
-		}
-	}, 30000);
-
-	test("should get session stats", async () => {
-		await client.start();
-
-		// Send a prompt first
+	test("reports turn counts, exports the session, and clears messages when starting over", async () => {
 		await client.promptAndWait("Hello");
-
 		const stats = await client.getSessionStats();
-		expect(stats.sessionFile).toBeDefined();
-		expect(stats.sessionId).toBeDefined();
+		expect(stats).toMatchObject({ sessionFile: expect.any(String), sessionId: expect.any(String) });
 		expect(stats.userMessages).toBeGreaterThanOrEqual(1);
 		expect(stats.assistantMessages).toBeGreaterThanOrEqual(1);
-	}, 90000);
-
-	test("should create new session", async () => {
-		await client.start();
-
-		// Send a prompt
-		await client.promptAndWait("Hello");
-
-		// Verify messages exist
-		let state = await client.getState();
-		expect(state.messageCount).toBeGreaterThan(0);
-
-		// New session
-		await client.newSession();
-
-		// Verify messages cleared
-		state = await client.getState();
-		expect(state.messageCount).toBe(0);
-	}, 90000);
-
-	test("should export to HTML", async () => {
-		await client.start();
-
-		// Send a prompt first
-		await client.promptAndWait("Hello");
-
-		// Export
 		const result = await client.exportHtml();
-		expect(result.path).toBeDefined();
-		expect(result.path.endsWith(".html")).toBe(true);
-		expect(fs.existsSync(result.path)).toBe(true);
-	}, 90000);
-
-	test("should get last assistant text", async () => {
-		await client.start();
-
-		// Initially null
-		let text = await client.getLastAssistantText();
-		expect(text).toBeUndefined();
-
-		// Send prompt
-		await client.promptAndWait("Reply with just: test123");
-
-		// Should have text now
-		text = await client.getLastAssistantText();
-		expect(text).toContain("test123");
-	}, 90000);
+		expect(result.path).toMatch(/\.html$/);
+		expect(await Bun.file(result.path).exists()).toBe(true);
+		await client.newSession();
+		expect((await client.getState()).messageCount).toBe(0);
+	}, 90_000);
 });
 
 describe("RPC fast mode with unsupported Fireworks model and priority tier", () => {

@@ -4,9 +4,11 @@ import { MCP_NO_STORE, MCP_STALE_OK, mcpIdentity, OmpMeta } from "@oh-my-pi/pi-c
 import type { McpEndpoint } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { cacheParamsKey, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
-import { attachLink, ScriptedUpstreams, scriptedEndpoint, stdioSpec, until } from "./scripted";
+import { attachLink, ScriptedUpstreams, scriptedEndpoint, stdioSpec, type TestLink, until } from "./scripted";
 
 const STALE_OK = { [OmpMeta.cache]: MCP_STALE_OK };
+const IDENTITY = mcpIdentity(stdioSpec("scripted"));
+const LIST_CHANGED = { _meta: { [MCPMeta.subscriptionId]: "sub" } };
 
 describe("McpEndpoint requests", () => {
 	let store: McpStore;
@@ -23,6 +25,9 @@ describe("McpEndpoint requests", () => {
 		await endpoint.stop("test over");
 		store.close();
 	});
+
+	const listChanged = (link: TestLink) =>
+		link.next(message => message.method === "notifications/tools/list_changed", "list_changed");
 
 	it("keeps answers and progress of two links apart under the same request id and progress token", async () => {
 		const release = Promise.withResolvers<void>();
@@ -79,7 +84,7 @@ describe("McpEndpoint requests", () => {
 	});
 
 	it("serves a stale list under stale-ok before any upstream exists, then revalidates and reports the change", async () => {
-		store.put(mcpIdentity(stdioSpec("scripted")), "tools/list", "{}", { tools: [{ name: "old" }] }, 0);
+		store.put(IDENTITY, "tools/list", "{}", { tools: [{ name: "old" }] }, 0);
 		const gate = Promise.withResolvers<void>();
 		upstreams.startGate = gate.promise;
 		const link = attachLink(endpoint);
@@ -90,18 +95,14 @@ describe("McpEndpoint requests", () => {
 		expect(upstreams.peers).toHaveLength(0);
 
 		gate.resolve();
-		const changed = await link.next(
-			message => message.method === "notifications/tools/list_changed",
-			"list_changed after revalidation",
-		);
-		expect(changed.params).toEqual({ _meta: { [MCPMeta.subscriptionId]: "sub" } });
+		expect((await listChanged(link)).params).toEqual(LIST_CHANGED);
 		const fresh = await link.call(2, "tools/list", {}, STALE_OK);
 		expect(fresh).toMatchObject({ result: { tools: [{ name: "alpha" }] } });
 		expect(fresh).not.toHaveProperty(["result", "_meta", OmpMeta.stale]);
 	});
 
 	it("refetches a stale list before answering when the request carries no stale-ok hint", async () => {
-		store.put(mcpIdentity(stdioSpec("scripted")), "tools/list", "{}", { tools: [{ name: "old" }] }, 0);
+		store.put(IDENTITY, "tools/list", "{}", { tools: [{ name: "old" }] }, 0);
 		const link = attachLink(endpoint);
 		expect(await link.call(1, "tools/list")).toMatchObject({ result: { tools: [{ name: "alpha" }] } });
 	});
@@ -153,7 +154,7 @@ describe("McpEndpoint requests", () => {
 		const link = attachLink(endpoint);
 		const answer = await link.call(1, "resources/read", { uri: "file:///a" });
 		expect(answer).toMatchObject({ result: { resultType: "input_required" } });
-		expect(store.get(mcpIdentity(stdioSpec("scripted")), "resources/read", '{"uri":"file:///a"}')).toBeUndefined();
+		expect(store.get(IDENTITY, "resources/read", '{"uri":"file:///a"}')).toBeUndefined();
 	});
 
 	it("passes a server's JSON-RPC error through untouched", async () => {
@@ -179,18 +180,16 @@ describe("McpEndpoint requests", () => {
 		const link = attachLink(endpoint);
 		link.request("sub", "subscriptions/listen", { notifications: { toolsListChanged: true } });
 		await link.call(1, "tools/list");
-		const identity = mcpIdentity(stdioSpec("scripted"));
-		expect(store.get(identity, "tools/list", "{}")).toBeDefined();
+		expect(store.get(IDENTITY, "tools/list", "{}")).toBeDefined();
 
 		const answer = await link.call(2, "tools/call", { name: "removed" });
 		expect(answer).toMatchObject({ error: { code: -32602 } });
-		await link.next(message => message.method === "notifications/tools/list_changed", "list_changed");
-		expect(store.get(identity, "tools/list", "{}")).toBeUndefined();
+		await listChanged(link);
+		expect(store.get(IDENTITY, "tools/list", "{}")).toBeUndefined();
 	});
 	it("goes upstream under no-store whatever the store holds, and leaves the store as it was", async () => {
-		const identity = mcpIdentity(stdioSpec("scripted"));
 		const key = cacheParamsKey({ uri: "file:///a" });
-		store.put(identity, "resources/read", key, { contents: [{ uri: "file:///a", text: "stored" }] }, 60_000);
+		store.put(IDENTITY, "resources/read", key, { contents: [{ uri: "file:///a", text: "stored" }] }, 60_000);
 		upstreams.handler = method =>
 			method === "resources/read"
 				? { resultType: "complete", contents: [{ uri: "file:///a", text: "live" }], ttlMs: 60_000 }
@@ -246,8 +245,7 @@ describe("McpEndpoint requests", () => {
 	});
 
 	it("reports a list change when a later page of the list turns out to differ", async () => {
-		const identity = mcpIdentity(stdioSpec("scripted"));
-		store.put(identity, "tools/list", cacheParamsKey({ cursor: "p2" }), { tools: [{ name: "old" }] }, 0);
+		store.put(IDENTITY, "tools/list", cacheParamsKey({ cursor: "p2" }), { tools: [{ name: "old" }] }, 0);
 		upstreams.handler = (method, params) =>
 			method === "tools/list" && params.cursor === "p2"
 				? { resultType: "complete", tools: [{ name: "new" }], ttlMs: 0 }
@@ -257,10 +255,6 @@ describe("McpEndpoint requests", () => {
 
 		const stale = await link.call(1, "tools/list", { cursor: "p2" }, STALE_OK);
 		expect(stale).toMatchObject({ result: { tools: [{ name: "old" }], _meta: { [OmpMeta.stale]: true } } });
-		const changed = await link.next(
-			message => message.method === "notifications/tools/list_changed",
-			"list_changed for the page",
-		);
-		expect(changed.params).toEqual({ _meta: { [MCPMeta.subscriptionId]: "sub" } });
+		expect((await listChanged(link)).params).toEqual(LIST_CHANGED);
 	});
 });

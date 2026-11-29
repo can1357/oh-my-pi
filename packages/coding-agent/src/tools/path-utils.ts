@@ -61,7 +61,7 @@ function tryShellEscapedPath(filePath: string): string {
 	return filePath.replace(/\\([ \t"'(){}[\]])/g, "$1");
 }
 
-function fileExists(filePath: string): boolean {
+function fileExistsSync(filePath: string): boolean {
 	try {
 		fs.accessSync(filePath, fs.constants.F_OK);
 		return true;
@@ -70,7 +70,7 @@ function fileExists(filePath: string): boolean {
 	}
 }
 
-async function fileExistsAsync(filePath: string): Promise<boolean> {
+async function fileExists(filePath: string): Promise<boolean> {
 	try {
 		await fs.promises.access(filePath, fs.constants.F_OK);
 		return true;
@@ -244,7 +244,7 @@ function needsWindowsStreamExistenceCheck(resolved: string): boolean {
  * access check, which rejects missing streams and accepts real ones.
  */
 export async function probeLiteralPathExists(filePath: string, cwd: string): Promise<"exists" | "missing" | "unknown"> {
-	const resolved = resolveReadPath(filePath, cwd);
+	const resolved = await resolveReadPath(filePath, cwd);
 	try {
 		await fs.promises.lstat(resolved);
 		if (needsWindowsStreamExistenceCheck(resolved)) await fs.promises.access(resolved, fs.constants.F_OK);
@@ -280,13 +280,14 @@ export async function splitPathAndSelPreferringLiteral(
 }
 
 /**
- * Synchronous sibling of {@link probeLiteralPathExists}. Some callers resolve
- * paths on a synchronous hot path (the ACP event mapper builds tool-call
- * notifications synchronously), so the async `lstat` probe is unavailable. The
- * error-code handling matches the async version exactly.
+ * Synchronous sibling of {@link probeLiteralPathExists}, only for contracts
+ * that cannot await: approval cache targets and the ACP event mapper, which
+ * builds tool-call notifications synchronously. It blocks the event loop for
+ * as long as the filesystem takes to answer. The error-code handling matches
+ * the async version exactly.
  */
 export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exists" | "missing" | "unknown" {
-	const resolved = resolveReadPath(filePath, cwd);
+	const resolved = resolveReadPathSync(filePath, cwd);
 	try {
 		fs.lstatSync(resolved);
 		if (needsWindowsStreamExistenceCheck(resolved)) fs.accessSync(resolved, fs.constants.F_OK);
@@ -372,7 +373,7 @@ function resolveDirectory(filePath: string, cwd: string, aliasWorkspaceRoot: boo
  *
  * The cwd itself is rejected: a download names a file, never the directory.
  */
-export function confineToWorkspace(filePath: string, cwd: string): string | null {
+export async function confineToWorkspace(filePath: string, cwd: string): Promise<string | null> {
 	if (!filePath || path.isAbsolute(filePath)) return null;
 	// `~` expands to an absolute path, and an internal URL is not a filesystem
 	// target at all; neither is a relative workspace path.
@@ -384,11 +385,11 @@ export function confineToWorkspace(filePath: string, cwd: string): string | null
 	// A workspace reached through a link of its own is legitimate (/tmp on
 	// macOS), so the real root is the comparison basis. An unresolvable root is
 	// not a workspace to contain anything in.
-	const realRoot = tryRealpath(root);
+	const realRoot = await tryRealpath(root);
 	if (!realRoot) return null;
 
 	// An existing target is authoritative: resolve it outright.
-	const realTarget = tryRealpath(resolved);
+	const realTarget = await tryRealpath(resolved);
 	if (realTarget) return isUnderRootLexical(realTarget, realRoot) ? resolved : null;
 
 	// `realpath` also fails on a *dangling* link, and a write follows that link
@@ -398,7 +399,7 @@ export function confineToWorkspace(filePath: string, cwd: string): string | null
 	// and the write). A download names a file to create, so a path that is
 	// already an unresolvable link is refused outright — the one shape where
 	// "cannot tell where this lands" is the whole answer.
-	if (isSymlink(resolved)) return null;
+	if (await isSymlink(resolved)) return null;
 
 	// Otherwise walk up to the deepest ancestor that does exist and check that,
 	// then re-apply the segments below it. Those segments are `..`-free by the
@@ -406,7 +407,7 @@ export function confineToWorkspace(filePath: string, cwd: string): string | null
 	let ancestor = path.dirname(resolved);
 	const tail: string[] = [path.basename(resolved)];
 	for (;;) {
-		const real = tryRealpath(ancestor);
+		const real = await tryRealpath(ancestor);
 		if (real) {
 			return isUnderRootLexical(path.join(real, ...tail.reverse()), realRoot) ? resolved : null;
 		}
@@ -425,18 +426,18 @@ function isUnderRootLexical(target: string, root: string): boolean {
 	return !!relative && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-function tryRealpath(target: string): string | null {
+async function tryRealpath(target: string): Promise<string | null> {
 	try {
-		return fs.realpathSync.native(target);
+		return await fs.promises.realpath(target);
 	} catch {
 		return null;
 	}
 }
 
 /** Whether the path itself is a symlink, without following it. */
-function isSymlink(target: string): boolean {
+async function isSymlink(target: string): Promise<boolean> {
 	try {
-		return fs.lstatSync(target).isSymbolicLink();
+		return (await fs.promises.lstat(target)).isSymbolicLink();
 	} catch {
 		return false;
 	}
@@ -1309,93 +1310,52 @@ export async function partitionExistingPaths(
 }
 
 /**
- * Async variant of {@link resolveReadPath} for async tool paths: identical
- * variant order and winner semantics, but non-blocking probes. The sync
- * variant stays for genuinely synchronous contexts (renderers, ACP mapper).
+ * Paths {@link resolveReadPath} tries, in order: the cwd-resolved path and its
+ * shell-unescaped form, then each one's macOS filename variants (AM/PM narrow
+ * no-break space, NFD, curly quote, NFD + curly quote).
  *
- * The macOS-only filename variants (NFD storage, curly quotes, AM/PM narrow
- * spaces) run on every platform, exactly like the sync resolver: a file
- * copied from macOS keeps its NFD/curly bytes wherever it lands, so the
- * normalization must not be darwin-gated. The wins here are non-blocking
- * probes, not fewer probes.
+ * The variants apply on every platform: a file copied from macOS keeps its
+ * NFD/curly bytes wherever it lands.
  */
-export async function resolveReadPathAsync(filePath: string, cwd: string): Promise<string> {
-	const resolved = resolveToCwd(filePath, cwd);
+function* readPathCandidates(resolved: string): Generator<string> {
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
-
+	yield* baseCandidates;
 	for (const baseCandidate of baseCandidates) {
-		if (await fileExistsAsync(baseCandidate)) {
-			return baseCandidate;
-		}
-	}
-
-	for (const baseCandidate of baseCandidates) {
-		// Try macOS AM/PM variant (narrow no-break space before AM/PM)
 		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
-		if (amPmVariant !== baseCandidate && (await fileExistsAsync(amPmVariant))) {
-			return amPmVariant;
-		}
-
-		// Try NFD variant (macOS stores filenames in NFD form)
+		if (amPmVariant !== baseCandidate) yield amPmVariant;
 		const nfdVariant = tryNFDVariant(baseCandidate);
-		if (nfdVariant !== baseCandidate && (await fileExistsAsync(nfdVariant))) {
-			return nfdVariant;
-		}
-
-		// Try curly quote variant (macOS uses U+2019 in screenshot names)
+		if (nfdVariant !== baseCandidate) yield nfdVariant;
 		const curlyVariant = tryCurlyQuoteVariant(baseCandidate);
-		if (curlyVariant !== baseCandidate && (await fileExistsAsync(curlyVariant))) {
-			return curlyVariant;
-		}
-
-		// Try combined NFD + curly quote (for French macOS screenshots like "Capture d'écran")
+		if (curlyVariant !== baseCandidate) yield curlyVariant;
+		// French macOS screenshots ("Capture d'écran") need both.
 		const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
-		if (nfdCurlyVariant !== baseCandidate && (await fileExistsAsync(nfdCurlyVariant))) {
-			return nfdCurlyVariant;
-		}
+		if (nfdCurlyVariant !== baseCandidate) yield nfdCurlyVariant;
 	}
+}
 
+/**
+ * Resolve a read target against `cwd` to the first of its
+ * {@link readPathCandidates} that exists, or to the plain resolved path when
+ * none does.
+ *
+ * Probes are async so an unresponsive filesystem (a hard NFS mount whose
+ * server died) stalls this call, not the event loop and the TUI's input.
+ */
+export async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
+	const resolved = resolveToCwd(filePath, cwd);
+	for (const candidate of readPathCandidates(resolved)) {
+		if (await fileExists(candidate)) return candidate;
+	}
 	return resolved;
 }
 
-export function resolveReadPath(filePath: string, cwd: string): string {
+/** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
+function resolveReadPathSync(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
-	const shellEscapedVariant = tryShellEscapedPath(resolved);
-	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
-
-	for (const baseCandidate of baseCandidates) {
-		if (fileExists(baseCandidate)) {
-			return baseCandidate;
-		}
+	for (const candidate of readPathCandidates(resolved)) {
+		if (fileExistsSync(candidate)) return candidate;
 	}
-
-	for (const baseCandidate of baseCandidates) {
-		// Try macOS AM/PM variant (narrow no-break space before AM/PM)
-		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
-		if (amPmVariant !== baseCandidate && fileExists(amPmVariant)) {
-			return amPmVariant;
-		}
-
-		// Try NFD variant (macOS stores filenames in NFD form)
-		const nfdVariant = tryNFDVariant(baseCandidate);
-		if (nfdVariant !== baseCandidate && fileExists(nfdVariant)) {
-			return nfdVariant;
-		}
-
-		// Try curly quote variant (macOS uses U+2019 in screenshot names)
-		const curlyVariant = tryCurlyQuoteVariant(baseCandidate);
-		if (curlyVariant !== baseCandidate && fileExists(curlyVariant)) {
-			return curlyVariant;
-		}
-
-		// Try combined NFD + curly quote (for French macOS screenshots like "Capture d'écran")
-		const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
-		if (nfdCurlyVariant !== baseCandidate && fileExists(nfdCurlyVariant)) {
-			return nfdCurlyVariant;
-		}
-	}
-
 	return resolved;
 }
 
