@@ -1,12 +1,19 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as judgmentBridge from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
+import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	type ActCandidate,
 	shortlistCandidates,
 	unresolvedLookAlikes,
 } from "@oh-my-pi/pi-coding-agent/tools/act/candidates";
-import { assertActEnabled, isActEnabled } from "@oh-my-pi/pi-coding-agent/tools/act/decide";
+import {
+	assertActEnabled,
+	isActEnabled,
+	type PickScreen,
+	pickTarget,
+} from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 import { snapshotCandidates } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
 import { axCandidates } from "@oh-my-pi/pi-coding-agent/tools/computer/act";
 
@@ -141,6 +148,59 @@ describe("win.act candidates", () => {
 		expect(refs).not.toContain("e18");
 		expect(byRef(candidates, "e19")).toMatchObject({ label: "Appearance", in: 'outline "Sidebar"' });
 		expect(byRef(candidates, "e19").near).toBeUndefined();
+	});
+});
+
+describe("tab.act screenshot check", () => {
+	afterEach(() => mock.restore());
+	const session = { cwd: process.cwd(), settings: Settings.isolated() } as unknown as ToolSession;
+	// KFC's "Order again" (e9) sits at the top left of the screenshot; the other two are off it.
+	const shot: PickScreen = {
+		image: { type: "image", data: "", mimeType: "image/png" },
+		rectOf: ({ ref }) => (ref === "e9" ? { left: 0.1, top: 0.4, right: 0.3, bottom: 0.5 } : undefined),
+	};
+	const pick = (
+		intent: string,
+		probabilities: Record<string, number>,
+		box: { left: number; top: number; right: number; bottom: number },
+	) => {
+		spyOn(judgmentBridge, "sessionJudge").mockReturnValue({
+			judge: async () => ({
+				answers: { target: { type: "choice", probabilities }, where: { type: "box", box, confidence: 0.7 } },
+			}),
+		} as unknown as ChainJudge);
+		const screen = mock(async () => shot);
+		const candidates = snapshotCandidates(ORDERS);
+		const decision = pickTarget(session, { intent, page: {}, candidates, handle: "tab", verb: "click", screen });
+		return { decision, screen };
+	};
+	const onE9 = { left: 0.15, top: 0.42, right: 0.25, bottom: 0.48 };
+	const unsure = { e9: 0.6, e14: 0.3, none: 0.1 };
+
+	it("acts on an unsure pick once the second look's box lands inside it, and refuses otherwise", async () => {
+		expect(await pick("Order again from KFC", unsure, onE9).decision).toMatchObject({ ref: "e9", confirmed: true });
+		await expect(pick("Order again from KFC", unsure, { ...onE9, left: 0.6, right: 0.7 }).decision).rejects.toThrow(
+			"below 0.85, and the screenshot does not confirm it",
+		);
+	});
+
+	it("refuses look-alikes the intent does not tell apart, confirmed or not", async () => {
+		await expect(pick("Order again", unsure, onE9).decision).rejects.toThrow(
+			"the intent names nothing that tells them apart",
+		);
+	});
+
+	it("takes no screenshot for a pick the text is sure of", async () => {
+		const { decision, screen } = pick("Shopping carts", { e3: 0.95, none: 0.05 }, onE9);
+		expect(await decision).toMatchObject({ ref: "e3" });
+		expect((await decision).confirmed).toBeUndefined();
+		expect(screen).not.toHaveBeenCalled();
+	});
+
+	it("reads a snapshot's boxes as candidate rectangles", () => {
+		const [candidate] = snapshotCandidates('- button "Go" [ref=e1] [cursor=pointer] [box=573,-75,29,18]');
+		expect(candidate).toMatchObject({ box: { x: 573, y: -75, width: 29, height: 18 } });
+		expect(candidate!.states).toBeUndefined();
 	});
 });
 
