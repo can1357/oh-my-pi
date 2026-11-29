@@ -15,6 +15,7 @@ import { combine } from "../config/registry";
 import { cfgRecap } from "../modes/settings";
 import idleRecapPrompt from "../prompts/system/recap-user.md" with { type: "text" };
 import { nextActionableTask } from "../tools/todo";
+import { previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { getCacheWarmingDelayMs } from "./cache-warmer";
@@ -23,6 +24,7 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
+import type { SessionManager } from "./session-manager";
 import { isSessionSettled, type SessionSettleState } from "./session-settle";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
@@ -134,6 +136,9 @@ export class IdleMaintenance {
 		switch (event.type) {
 			case "agent_start":
 			case "auto_compaction_start":
+				this.invalidate();
+				this.#clearPublishedRecap();
+				break;
 			case "auto_compaction_end":
 				this.invalidate();
 				break;
@@ -144,6 +149,35 @@ export class IdleMaintenance {
 				this.#schedule();
 				break;
 		}
+	}
+
+	/**
+	 * Newest message entry of `manager`. Its id detects work that lands while a recap
+	 * generates; a `completion-recap` entry is written only when it is an assistant reply.
+	 */
+	#recapAnchor(manager: SessionManager): { sessionId: string; turnId: string; assistant: boolean } | undefined {
+		const turn = manager.getBranchView().findLast(entry => entry.type === "message");
+		return turn?.type === "message"
+			? { sessionId: manager.getSessionId(), turnId: turn.id, assistant: turn.message.role === "assistant" }
+			: undefined;
+	}
+
+	/** Mark this session's published recap as cleared when new work or compaction starts. */
+	#clearPublishedRecap(): void {
+		const manager = this.#session.sessionManager;
+		const entry = manager
+			.getBranchView()
+			.findLast(entry => entry.type === "custom" && entry.customType === "completion-recap");
+		if (entry?.type !== "custom") return;
+		const data = entry.data as { sessionId?: unknown; turnId?: unknown; state?: unknown } | undefined;
+		if (!data || data.state !== "available") return;
+		if (typeof data.sessionId !== "string" || typeof data.turnId !== "string") return;
+		manager.appendCustomEntry("completion-recap", {
+			version: 1,
+			sessionId: data.sessionId,
+			turnId: data.turnId,
+			state: "cleared",
+		});
 	}
 
 	#clearTimers(): void {
@@ -302,9 +336,11 @@ export class IdleMaintenance {
 
 	/**
 	 * Generate the recap with an ephemeral side-channel turn over the current conversation, journal it to
-	 * history.db (`session_recaps`), then hand it to the owner's `onRecap`. Live goal/title and the active todo
-	 * task anchor the request because the snapshot only carries conversation history. Quiet and unblocked state is
-	 * re-read when the reply lands, so a reply for a stretch that has since ended is never announced.
+	 * history.db (`session_recaps`), record it in this session as a turn-bound `completion-recap` custom entry
+	 * (never model context) that the next run clears, then hand it to the owner's `onRecap`. Live goal/title
+	 * and the active todo task anchor the request because the snapshot only carries conversation history. Quiet,
+	 * unblocked state, and the session's newest-message anchor are re-read when the reply lands, so a reply for
+	 * a stretch or turn that has since moved is never announced or persisted.
 	 */
 	async #runRecap(): Promise<void> {
 		const pending = this.#pending;
@@ -317,6 +353,8 @@ export class IdleMaintenance {
 				this.#complete(pending, "recap");
 				return;
 			}
+			const manager = session.sessionManager;
+			const anchor = this.#recapAnchor(manager);
 			const promptText = prompt.render(idleRecapPrompt, {
 				goal: this.#goalText() ?? "",
 				task: nextActionableTask(session.getTodoPhases())?.content ?? "",
@@ -329,9 +367,24 @@ export class IdleMaintenance {
 				this.#schedule();
 				return;
 			}
+			const currentAnchor = this.#recapAnchor(manager);
+			if (anchor?.sessionId !== currentAnchor?.sessionId || anchor?.turnId !== currentAnchor?.turnId) {
+				this.#complete(pending, "recap");
+				return;
+			}
 			this.#complete(pending, "recap");
-			if (!replyText.trim()) return;
-			session.sessionManager.recordRecap(replyText);
+			const recap = previewLine(replyText, TRUNCATE_LENGTHS.RECAP);
+			if (!recap) return;
+			manager.recordRecap(replyText);
+			if (anchor?.assistant) {
+				manager.appendCustomEntry("completion-recap", {
+					version: 1,
+					sessionId: anchor.sessionId,
+					turnId: anchor.turnId,
+					state: "available",
+					text: recap,
+				});
+			}
 			this.#options.onRecap?.(replyText);
 		} catch (error) {
 			if (run.signal.aborted) return;

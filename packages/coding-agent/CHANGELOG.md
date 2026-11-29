@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The idle recap is now also recorded in its session as a versioned, turn-bound `completion-recap` custom entry, so transcript clients can show it for the right turn without another generation or a model-context message; new work clears it, a recap whose turn or session changed during generation is dropped, and a focused subagent's recap is stored in that subagent's session ([#16985](https://github.com/can1357/oh-my-pi/pull/16985) by [@jerryfane](https://github.com/jerryfane))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
