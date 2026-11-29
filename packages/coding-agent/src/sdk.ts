@@ -3176,11 +3176,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// prompt is built from, and therefore advertises, the live set.
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
-		// Speculative programmatic tool calling: launched from partial eval source
-		// while the model streams, claimed by the eval bridge when the cell runs.
-		// Built here because it needs the tool session to dispatch through, and
-		// bound by weak identity so the bridge can find it without widening
-		// `ToolSession` (see `eval/speculation/completion-store.ts`).
+		// The eval bridge shares this store through the tool session.
 		const evalSpeculation = new EvalSpeculationStore({
 			isEnabled: () => cfgEvalSpeculationEnabled.get(settings),
 			maxPerTurn: () => cfgEvalSpeculationMaxPerTurn.get(settings),

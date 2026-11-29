@@ -103,7 +103,7 @@ export const cfgEvalSpeculationEnabled = register({
 		group: "Eval & Runtimes",
 		label: "Speculative Tool Calls",
 		description:
-			"Launch fully-literal completion() calls from an eval cell while the model is still streaming it, so the cell resolves against work already in flight. Speculations that the cell never runs are billed, so this is off by default.",
+			"Start literal JavaScript completion() calls before the eval cell runs. Unused requests may incur charges. Off by default.",
 	},
 });
 

@@ -5,7 +5,7 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
-import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
@@ -285,26 +285,6 @@ async function withinCallBudget<T>(
 	}
 }
 
-/**
- * Claim a speculation launched from this cell's partial source while the model
- * was still streaming it.
- *
- * A miss, a rejected speculation, an aborted one, or a disabled store all yield
- * `undefined`, so the caller runs the call for real with its own signal. The
- * speculation is an optimization and is never allowed to become the failure.
- */
-async function claimSpeculation(
-	name: string,
-	args: unknown,
-	options: ToolBridgeOptions,
-): Promise<{ value: unknown } | undefined> {
-	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
-	const claim = evalSpeculationFor(options.session)?.claim(name, args as Record<string, unknown>);
-	if (!claim) return undefined;
-	const settled = await claim;
-	return settled.ok ? { value: settled.value } : undefined;
-}
-
 export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
 	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
 }
@@ -349,8 +329,13 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		}
 	}
 	if (name === EVAL_COMPLETION_BRIDGE_NAME) {
-		const speculated = await claimSpeculation(name, args, options);
-		if (speculated) return speculated.value as ToolValue;
+		options.signal?.throwIfAborted();
+		const claim = isRecord(args) ? evalSpeculationFor(options.session)?.claim(name, args) : undefined;
+		if (claim) {
+			const settled = await untilAborted(options.signal, claim);
+			options.signal?.throwIfAborted();
+			if (settled.ok) return settled.value;
+		}
 		return await runEvalCompletion(args, options);
 	}
 	if (name === EVAL_JUDGMENT_BRIDGE_NAME) {

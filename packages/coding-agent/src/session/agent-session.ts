@@ -187,7 +187,7 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
-import { type EvalSpeculationStore, streamedEvalCell } from "../eval/speculation/completion-store";
+import type { EvalSpeculationStore } from "../eval/speculation/completion-store";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
@@ -3429,12 +3429,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
-			const event: AgentEvent = {
-				type: "message_update",
-				message,
-				assistantMessageEvent,
-			};
-			this.#observeEvalSpeculation(event);
+			this.#evalSpeculation?.observeEvent({ type: "message_update", message, assistantMessageEvent });
 		});
 		// Tool-result hook owns synchronous post-tool actions that must affect the current loop.
 		this.agent.afterToolCall = ctx => this.#afterToolCall(ctx);
@@ -9019,21 +9014,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		this.#skillsAndCommandsRefresh = refresh;
 		return refresh;
-	}
-
-	/**
-	 * Launch speculatable calls found in a streamed eval cell.
-	 *
-	 * The store is supplied by the session's owner rather than built here: it
-	 * needs a `ToolSession` to dispatch through, which this class is not, and
-	 * importing the completion bridge for one call would pull an omptype-heavy
-	 * module into this file's type graph for no reason.
-	 */
-	#observeEvalSpeculation(event: AgentEvent): void {
-		const speculation = this.#evalSpeculation;
-		if (!speculation) return;
-		const cell = streamedEvalCell(event);
-		if (cell) speculation.observe(cell.code, cell.language);
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */
