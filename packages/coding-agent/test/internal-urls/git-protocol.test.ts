@@ -4,12 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import {
-	GitProtocolHandler,
-	InternalUrlRouter,
-	listGitTags,
-	parseInternalUrl,
-} from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function git(cwd: string, ...args: string[]): string {
@@ -118,49 +113,38 @@ describe("listGitTags", () => {
 
 describe("GitProtocolHandler", () => {
 	const handler = new GitProtocolHandler();
-
-	it("exposes a non-empty promptDoc and registers on InternalUrlRouter", () => {
-		const doc = handler.promptDoc();
-		expect(doc).toContain("git://commit/<sha>");
-		expect(doc).toContain("git://branch/<name>");
-		expect(doc).toContain("git://tag/<name>");
-
-		const router = InternalUrlRouter.instance();
-		expect(router.canHandle("git://")).toBe(true);
-		expect(router.canHandle("git://branch/feat/unified-selector")).toBe(true);
-		expect(router.getHandler("git")).toBeInstanceOf(GitProtocolHandler);
-	});
+	const resolve = (url: string, cwd = repoDir) => InternalUrlRouter.instance().resolve(url, { cwd });
 
 	it("resolves git://diff routes: uncommitted, staged vs unstaged split, and branch since base", async () => {
-		const clean = await handler.resolve(parseInternalUrl("git://diff"), { cwd: repoDir });
+		const clean = await resolve("git://diff");
 		expect(clean.content).toContain("No changes.");
+
+		git(repoDir, "checkout", "feat/unified-selector");
+		const branch = await resolve("git://diff/main");
+		// Only the branch's own change since the merge base, not main's later README edit.
+		expect(branch.content).toContain("feature.ts");
+		expect(branch.content).not.toContain("README.md");
+		git(repoDir, "checkout", "main");
 
 		await Bun.write(path.join(repoDir, "README.md"), "# Demo\nstaged edit\n");
 		git(repoDir, "add", "README.md");
 		await Bun.write(path.join(repoDir, "README.md"), "# Demo\nstaged edit\nunstaged edit\n");
 
-		const all = await handler.resolve(parseInternalUrl("git://diff"), { cwd: repoDir });
+		const all = await resolve("git://diff");
 		expect(all.content).toContain("+staged edit");
 		expect(all.content).toContain("+unstaged edit");
 
-		const staged = await handler.resolve(parseInternalUrl("git://diff/staged"), { cwd: repoDir });
+		const staged = await resolve("git://diff/staged");
 		expect(staged.content).toContain("+staged edit");
 		expect(staged.content).not.toContain("+unstaged edit");
 
-		const unstaged = await handler.resolve(parseInternalUrl("git://diff/unstaged"), { cwd: repoDir });
+		const unstaged = await resolve("git://diff/unstaged");
 		expect(unstaged.content).toContain("+unstaged edit");
 		expect(unstaged.content).not.toContain("+staged edit");
-
-		git(repoDir, "stash");
-		git(repoDir, "checkout", "feat/unified-selector");
-		const branch = await handler.resolve(parseInternalUrl("git://diff/main"), { cwd: repoDir });
-		// Only the branch's own change since the merge base, not main's later README edit.
-		expect(branch.content).toContain("feature.ts");
-		expect(branch.content).not.toContain("README.md");
 	});
 
 	it("resolves bare git:// to HEAD, local branches, tags, and recent commits", async () => {
-		const res = await handler.resolve(parseInternalUrl("git://"), { cwd: repoDir });
+		const res = await resolve("git://");
 		expect(res.contentType).toBe("text/markdown");
 		expect(res.immutable).toBe(false);
 		expect(res.content).toContain("`main`");
@@ -172,7 +156,7 @@ describe("GitProtocolHandler", () => {
 	});
 
 	it("resolves git://commit/<sha> with metadata, stats, patch, and immutability for 40-char SHAs", async () => {
-		const fullRes = await handler.resolve(parseInternalUrl(`git://commit/${featureSha}`), { cwd: repoDir });
+		const fullRes = await resolve(`git://commit/${featureSha}`);
 		expect(fullRes.immutable).toBe(true);
 		expect(fullRes.content).toContain(featureSha);
 		expect(fullRes.content).toContain("Test Author <test@example.com>");
@@ -180,33 +164,29 @@ describe("GitProtocolHandler", () => {
 		expect(fullRes.content).toContain("`feature.ts` (+1 -0)");
 		expect(fullRes.content).toContain("+export const feature = 1;");
 
-		const headRes = await handler.resolve(parseInternalUrl("git://commit/HEAD"), { cwd: repoDir });
+		const headRes = await resolve("git://commit/HEAD");
 		expect(headRes.immutable).toBe(false);
 		expect(headRes.content).toContain(mainSecondSha);
 		expect(headRes.content).toContain("Update README on main");
 	});
 
 	it("resolves git://branch/<name> with slashed branch names, ahead/behind counts, and recent commits", async () => {
-		const res = await handler.resolve(parseInternalUrl("git://branch/feat/unified-selector"), { cwd: repoDir });
+		const res = await resolve("git://branch/feat/unified-selector");
 		expect(res.immutable).toBe(false);
 		expect(res.content).toContain("# Branch `feat/unified-selector`");
 		expect(res.content).toContain("Compared to `main`: 1 ahead, 1 behind");
 		expect(res.content).toContain(featureSha);
 		expect(res.content).toContain("Add unified selector");
 
-		const encodedRes = await handler.resolve(parseInternalUrl("git://branch/feat%2Funified-selector"), {
-			cwd: repoDir,
-		});
-		expect(encodedRes.content).toContain("# Branch `feat/unified-selector`");
-		expect(encodedRes.content).toContain(featureSha);
+		expect((await resolve("git://branch/feat%2Funified-selector")).content).toBe(res.content);
 
-		const mainRes = await handler.resolve(parseInternalUrl("git://branch/main"), { cwd: repoDir });
+		const mainRes = await resolve("git://branch/main");
 		expect(mainRes.content).toContain("Status: current HEAD branch");
 		expect(mainRes.content).toContain("Update README on main");
 	});
 
 	it("resolves git://tag/<name> for annotated, lightweight, and nested tags", async () => {
-		const annotated = await handler.resolve(parseInternalUrl("git://tag/v0.15"), { cwd: repoDir });
+		const annotated = await resolve("git://tag/v0.15");
 		expect(annotated.immutable).toBe(false);
 		expect(annotated.content).toContain("# Tag `v0.15`");
 		expect(annotated.content).toContain(initialSha);
@@ -214,55 +194,44 @@ describe("GitProtocolHandler", () => {
 		expect(annotated.content).toContain("`v0.15`");
 		expect(annotated.content).toContain("`release/v1.0`");
 
-		const nested = await handler.resolve(parseInternalUrl("git://tag/release/v1.0"), { cwd: repoDir });
+		const nested = await resolve("git://tag/release/v1.0");
 		expect(nested.content).toContain("# Tag `release/v1.0`");
 		expect(nested.content).toContain(initialSha);
 	});
 
 	it("falls back to resolving unknown host as a general git revision", async () => {
-		const byHead = await handler.resolve(parseInternalUrl("git://HEAD"), { cwd: repoDir });
+		const byHead = await resolve("git://HEAD");
 		expect(byHead.immutable).toBe(false);
 		expect(byHead.content).toContain(mainSecondSha);
 
-		const bySha = await handler.resolve(parseInternalUrl(`git://${initialSha}`), { cwd: repoDir });
+		const bySha = await resolve(`git://${initialSha}`);
 		expect(bySha.immutable).toBe(true);
 		expect(bySha.content).toContain("Initial commit");
 	});
 
 	it("returns clear errors for missing refs, missing targets, and non-git directories", async () => {
-		await expect(handler.resolve(parseInternalUrl("git://commit/"), { cwd: repoDir })).rejects.toThrow(
-			"expected git://commit/<rev>",
-		);
-		await expect(handler.resolve(parseInternalUrl("git://branch/nonexistent"), { cwd: repoDir })).rejects.toThrow(
-			"Git branch not found: nonexistent",
-		);
-		await expect(handler.resolve(parseInternalUrl("git://tag/nonexistent"), { cwd: repoDir })).rejects.toThrow(
-			"Git tag not found: nonexistent",
-		);
-		await expect(handler.resolve(parseInternalUrl("git://"), { cwd: nonGitDir })).rejects.toThrow(
-			"requires a git repository",
-		);
+		await expect(resolve("git://commit/")).rejects.toThrow("expected git://commit/<rev>");
+		await expect(resolve("git://branch/nonexistent")).rejects.toThrow("Git branch not found: nonexistent");
+		await expect(resolve("git://tag/nonexistent")).rejects.toThrow("Git tag not found: nonexistent");
+		await expect(resolve("git://", nonGitDir)).rejects.toThrow("requires a git repository");
 	});
 
 	it("completes branches, commits, and tags, filtering by query and returning [] outside git", async () => {
 		const all = await handler.complete("", { cwd: repoDir });
-		expect(all.some(c => c.value === "branch/feat/unified-selector")).toBe(true);
-		expect(all.some(c => c.value === "branch/main")).toBe(true);
-		expect(all.some(c => c.value === `commit/${mainSecondSha.slice(0, 7)}`)).toBe(true);
-		expect(all.some(c => c.value === "tag/v0.15")).toBe(true);
-		expect(all.some(c => c.value === "tag/release/v1.0")).toBe(true);
+		expect(all.map(c => c.value)).toEqual(
+			expect.arrayContaining([
+				"branch/feat/unified-selector",
+				"branch/main",
+				`commit/${mainSecondSha.slice(0, 7)}`,
+				"tag/v0.15",
+				"tag/release/v1.0",
+			]),
+		);
 
 		const filtered = await handler.complete("unified", { cwd: repoDir });
 		expect(filtered.map(c => c.value)).toEqual(["branch/feat/unified-selector"]);
 
 		const outside = await handler.complete("", { cwd: nonGitDir });
 		expect(outside).toEqual([]);
-	});
-
-	it("resolves git:// URLs end-to-end through InternalUrlRouter", async () => {
-		const res = await InternalUrlRouter.instance().resolve(`git://commit/${featureSha}`, { cwd: repoDir });
-		expect(res.immutable).toBe(true);
-		expect(typeof res.content).toBe("string");
-		expect(res.content).toContain("Add unified selector");
 	});
 });

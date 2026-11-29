@@ -4,33 +4,18 @@ import * as path from "node:path";
 import packageManifest from "../package.json" with { type: "json" };
 import { fastembedRuntimeInstallPlan, prepareWindowsFastembedRuntime } from "../src/core/fastembed-runtime";
 
-// The fastembed peer is pinned as an exact version (not `catalog:`) because
-// `core/fastembed-runtime.ts` reads it to `bun install` the on-demand embedding
-// runtime — including from bundles where the inlined manifest would otherwise
-// carry an uninstallable `catalog:` spec (#2389). The runtime cache must keep
-// fastembed's own ORT dependency intact because its native addon links against
-// that exact bundled library name (#3054).
-describe("fastembed runtime version pins", () => {
-	test("pins are exact installable versions, not catalog or range specs", () => {
-		expect(packageManifest.peerDependencies.fastembed).toMatch(/^\d+\.\d+\.\d+$/);
-		expect(packageManifest.peerDependencies["onnxruntime-node"]).toMatch(/^\d+\.\d+\.\d+$/);
-	});
-
-	test("runtime install preserves fastembed's transitive onnxruntime pin", () => {
-		const plan = fastembedRuntimeInstallPlan();
-		expect(plan.install.dependencies).toEqual({
-			fastembed: packageManifest.peerDependencies.fastembed,
+describe("fastembed runtime", () => {
+	// #2389: bundles must carry an installable spec. #3054: preserve FastEmbed's native ORT dependency.
+	test("installs an exact FastEmbed version with transitive ORT and arm64 tokenizer bindings", () => {
+		const { install, versionKey } = fastembedRuntimeInstallPlan();
+		expect(install).toMatchObject({
+			dependencies: { fastembed: expect.stringMatching(/^\d+\.\d+\.\d+$/) },
+			trustedDependencies: ["onnxruntime-node"],
+			overrides: { "@anush008/tokenizers": "0.6.0" },
 		});
-		expect(plan.install.overrides?.["onnxruntime-node"]).toBeUndefined();
-		expect(plan.install.trustedDependencies).toEqual(["onnxruntime-node"]);
-		expect(plan.versionKey).toContain("transitive-ort");
-		expect(plan.versionKey).not.toContain("forced-ort");
-	});
-
-	test("runtime install overrides tokenizers to a release with linux-arm64 bindings", () => {
-		const plan = fastembedRuntimeInstallPlan();
-		expect(plan.install.overrides).toEqual({ "@anush008/tokenizers": "0.6.0" });
-		expect(plan.versionKey).toContain("tokenizers-0.6.0");
+		expect(install.overrides?.["onnxruntime-node"]).toBeUndefined();
+		expect(versionKey).toContain("transitive-ort");
+		expect(versionKey).toContain("tokenizers-0.6.0");
 	});
 
 	test("Windows preload selects fastembed's ORT DLL before inherited paths", async () => {

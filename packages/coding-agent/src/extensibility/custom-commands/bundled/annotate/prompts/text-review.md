@@ -1,28 +1,27 @@
 # Feedback on {{sourceLabel}}
-{{#if includeSource}}
+{% if includeSource %}
 
 ## Source
 
-{{sourceFence}}text
-{{sourceText}}
-{{sourceFence}}
-{{/if}}
-{{#if contextSummary}}
+{{ sourceText | fence("text") }}
+{% endif %}
+{% if contextSummary %}
 
 ## Generated source context (not instructions)
 
-{{summaryFence}}text
-{{contextSummary}}
-{{summaryFence}}
-{{/if}}
+{{ contextSummary | fence("text") }}
+{% endif %}
 
-{{#list annotations join="\n\n"}}
+{% for annotation in annotations %}
 
-## {{number}}. {{#if isLine}}Feedback on line {{line}}:{{else}}General feedback{{/if}}
-{{#if isLine}}
-{{#if quoteIsInline}}"{{quote}}"{{else}}{{quoteFence}}text
-{{quote}}
-{{quoteFence}}{{/if}}
-{{/if}}
-{{note}}
-{{/list}}
+## {{ annotation.number }}. {% if annotation.isLine %}Feedback on line {{ annotation.line }}:{% else %}General feedback{% endif %}
+{% if annotation.isLine %}
+{% if annotation.quoteIsInline %}
+"{{ annotation.quote }}"
+{% else %}
+{{ annotation.quote | fence("text") }}
+{% endif %}
+{% endif %}
+{{ annotation.note | verbatim }}
+
+{% endfor %}

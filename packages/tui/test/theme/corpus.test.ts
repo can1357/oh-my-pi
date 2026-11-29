@@ -1,14 +1,7 @@
-/**
- * Theme bytes against the corpus: for each span token below, some corpus
- * stage holds a span with exactly that token whose text the recorded rows
- * draw with exactly the bytes `theme.style(token, text)` produces. That pins
- * the SGR of each color key (and the color/attribute nesting) to what today's
- * terminal output shows, in dark and light.
- */
-import { beforeAll, describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { CORPUS_DIR, hasCorpus } from "@oh-my-pi/pi-tui/testing/corpus";
-import { builtinThemes, createTheme, type ResolvedTheme } from "@oh-my-pi/pi-tui/theme/index";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/index";
 
 const KEYS: Record<"dark" | "light", readonly string[]> = {
 	dark: [
@@ -73,15 +66,11 @@ function collectSpans(node: unknown, out: Span[]): void {
 	for (const key in record) collectSpans(record[key], out);
 }
 
-interface CorpusStage {
-	readonly native: unknown;
-	readonly rows: Record<string, readonly string[]>;
-}
+type CorpusStage = { readonly native: unknown; readonly rows: Record<string, readonly string[]> };
 
-/** Token → a fixture where the theme's bytes for one of its spans appear verbatim. */
-async function matchCorpus(themeName: "dark" | "light", theme: ResolvedTheme): Promise<Map<string, string>> {
+async function findMissingTokens(themeName: "dark" | "light"): Promise<string[]> {
+	const theme = loadThemeSync(themeName);
 	const wanted = new Set(KEYS[themeName]);
-	const found = new Map<string, string>();
 	for await (const file of new Bun.Glob(`**/*.${themeName}.json`).scan(CORPUS_DIR)) {
 		let data: { stages?: readonly CorpusStage[] };
 		try {
@@ -96,27 +85,16 @@ async function matchCorpus(themeName: "dark" | "light", theme: ResolvedTheme): P
 			collectSpans(native, spans);
 			let rows: string | undefined;
 			for (const { t, s } of spans) {
-				if (!wanted.has(s) || found.has(s) || t.trim().length < 2) continue;
+				if (!wanted.has(s) || t.trim().length < 2) continue;
 				rows ??= Object.values(stage.rows).flat().join("\n");
-				if (rows.includes(theme.style(s, t))) found.set(s, file);
+				if (rows.includes(theme.style(s, t))) wanted.delete(s);
 			}
 		}
-		if (found.size === wanted.size) break;
+		if (wanted.size === 0) break;
 	}
-	return found;
+	return [...wanted];
 }
 
-for (const themeName of ["dark", "light"] as const) {
-	describe.skipIf(!hasCorpus())(`${themeName} theme bytes match the corpus`, () => {
-		let found: Map<string, string>;
-		beforeAll(async () => {
-			found = await matchCorpus(themeName, createTheme(builtinThemes()[themeName]!));
-		});
-
-		for (const token of KEYS[themeName]) {
-			it(token, () => {
-				expect(found.has(token), `no corpus span "${token}" drawn with this theme's bytes`).toBe(true);
-			});
-		}
-	});
-}
+it.skipIf(!hasCorpus()).each(["dark", "light"] as const)("matches %s theme's recorded span bytes", async themeName => {
+	expect(await findMissingTokens(themeName)).toEqual([]);
+});

@@ -1,8 +1,3 @@
-/**
- * Auto-retain lifecycle: which session events trigger a transcript retain, and how
- * overlapping triggers (yielded pauses, the run's `agent_end`, `/memory enqueue`)
- * are serialized so at most one retain is in flight per session.
- */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type {
 	BankProfileResponse,
@@ -11,42 +6,11 @@ import type {
 	RetainResponse,
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 
-const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig => ({
-	hindsightApiUrl: "http://localhost:8888",
-	hindsightApiToken: null,
-	bankId: null,
-	bankIdPrefix: "",
-	scoping: "global",
-	globalScope: false,
-	bankMission: "",
-	retainMission: null,
-	autoRecall: false,
-	autoRetain: true,
-	retainMode: "full-session",
-	retainEveryNTurns: 1,
-	retainOverlapTurns: 0,
-	retainContext: "omp",
-	recallBudget: "mid",
-	recallMaxTokens: 1024,
-	recallTypes: [],
-	recallContextTurns: 1,
-	recallMaxQueryChars: 800,
-	recallPromptPreamble: "preamble",
-	debug: false,
-	requestTimeoutMs: 30_000,
-	reflectTimeoutMs: 30_000,
-	recallTimeoutMs: 30_000,
-	retainTimeoutMs: 30_000,
-	mentalModelsEnabled: false,
-	mentalModelAutoSeed: false,
-	mentalModelMaxRenderChars: 16_000,
-	...overrides,
-});
+import { hindsightConfig } from "./helpers/Ucodingagen27";
 
 /** Retain stub whose calls block until the test releases them, tracking overlap. */
 class GatedHindsightApi extends HindsightApi {
@@ -85,7 +49,7 @@ class GatedHindsightApi extends HindsightApi {
 	}
 }
 
-function makeHarness(configOverrides: Partial<HindsightConfig> = {}) {
+function makeHarness() {
 	const entries: unknown[] = [];
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const session = {
@@ -101,7 +65,7 @@ function makeHarness(configOverrides: Partial<HindsightConfig> = {}) {
 		sessionId: "sess",
 		client,
 		bankId: "bank",
-		config: makeConfig(configOverrides),
+		config: hindsightConfig({ bankId: null, scoping: "global" }),
 		session,
 		banksSet: new Set<string>(),
 	});
@@ -141,35 +105,22 @@ afterEach(() => {
 });
 
 describe("Hindsight auto-retain triggers", () => {
-	it("retains on a yielded agent_pause while the run stays open", async () => {
-		const h = makeHarness();
-		h.addTurn();
-		h.emit(yieldedPause);
-		await settle();
-
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.client.calls[0].transcript).toContain("question 1");
-		expect(h.flush).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not retain on a non-yielded agent_pause (session continues the model's own work)", async () => {
+	it("retains only the yielded pause and skips agent_end without new turns", async () => {
 		const h = makeHarness();
 		h.addTurn();
 		h.emit({ type: "agent_pause", messages: [], yielded: false, awaiting: false });
 		await settle();
-
 		expect(h.client.calls).toHaveLength(0);
 		expect(h.flush).not.toHaveBeenCalled();
-	});
 
-	it("sends nothing for the run's agent_end when the preceding pause already retained its turns", async () => {
-		const h = makeHarness();
-		h.addTurn();
 		h.emit(yieldedPause);
 		await settle();
+		expect(h.client.calls).toHaveLength(1);
+		expect(h.client.calls[0].transcript).toContain("question 1");
+		expect(h.flush).toHaveBeenCalledTimes(1);
+
 		h.emit(agentEnd);
 		await settle();
-
 		expect(h.client.calls).toHaveLength(1);
 	});
 

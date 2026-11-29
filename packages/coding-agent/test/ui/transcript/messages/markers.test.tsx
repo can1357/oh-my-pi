@@ -24,9 +24,7 @@ function dividerLabel(label: string): { glyph?: string; label: string } {
 screenSuite("message-divider", corpusCase => {
 	const inputs = corpusCase.inputs as DividerInputs;
 	const { glyph, label } = dividerLabel(inputs.label);
-	return {
-		node: single(<MessageDivider {...inputs} glyph={glyph} label={label} />),
-	};
+	return { node: single(<MessageDivider {...inputs} glyph={glyph} label={label} />) };
 });
 
 screenSuite("cache-miss-marker", corpusCase => {

@@ -10,7 +10,9 @@ import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { isSessionTreeRef, registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
+import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
@@ -95,11 +97,23 @@ export function sumSubagentTreeCost(args: {
 		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
 		const observed = observers?.getSession(ref.id);
 		const inTree = ref.sessionFile
-			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+			? Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile)
 			: observed !== undefined;
 		if (!inTree) continue;
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);
 	}
 	return aggregateCost({ rows, observedById, sessionCosts });
+}
+
+/**
+ * A session's server-reported AI credits: its own recorded calls (`usage`, its usage index) plus
+ * its subagent tree's (`tree`, from {@link sumSubagentTreeCost}). Undefined until a call reported
+ * a charge or missed its frame.
+ */
+export function sessionTreeAiu(
+	usage: Pick<UsageStatistics, "aiuNano" | "aiuUnknownCalls">,
+	tree: AgentTreeSpend,
+): AiuTotals | undefined {
+	return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, tree.aiu);
 }

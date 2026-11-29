@@ -1,135 +1,82 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-/**
- * Contract: while suppression is active, unmanaged fd-2 writes land in the
- * redirect target instead of the TUI terminal; restore rejoins the saved
- * stderr; a stderr that is not the stdout terminal is left untouched.
- *
- * Runs in subprocesses so the test suite's own fd 2 is never mutated.
- */
+const GUARD_MODULE = JSON.stringify(path.resolve(import.meta.dir, "../src/stderr-guard.ts"));
+let root: string;
 
-const GUARD_MODULE = path.resolve(import.meta.dir, "../src/stderr-guard.ts");
-const PRELOAD_MODULE = path.resolve(import.meta.dir, "fixtures/logger-fixed-date-preload.ts");
-const ROTATION_PROBE = path.resolve(import.meta.dir, "fixtures/stderr-guard-rotation-probe.ts");
-
-const tempDirs: string[] = [];
-
-afterEach(() => {
-	for (const dir of tempDirs.splice(0)) {
-		fs.rmSync(dir, { force: true, recursive: true });
-	}
+beforeEach(() => {
+	root = fs.mkdtempSync(path.join(os.tmpdir(), "stderr-guard-"));
 });
+afterEach(() => fs.rmSync(root, { force: true, recursive: true }));
 
-interface ProbeReport {
-	gateResult: boolean;
-	forced: boolean;
-	secondSuppress: boolean;
-	suppressedWhileActive: boolean;
-	suppressedAfterRestore: boolean;
+async function fixture(source: string) {
+	const file = path.join(root, "probe.ts");
+	await Bun.write(file, source);
+	return file;
 }
 
-interface RotationReport {
-	forced: boolean;
-	logPathBasename: string;
-	startupFile: string;
-	currentFile: string | undefined;
-	startupBody: string;
-	currentBody: string;
+// Isolate the test runner's fd 2 from the guard.
+async function probe<T>(args: string[], env = {}) {
+	const child = Bun.spawn([process.execPath, ...args], {
+		stdout: "pipe",
+		stderr: "pipe",
+		env: { ...process.env, ...env },
+	});
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(code, stderr).toBe(0);
+	return { report: JSON.parse(stdout) as T, stderr, pid: child.pid };
 }
 
 describe("stderr guard", () => {
 	it("suppresses fd-2 writes only while active and refuses non-terminal stderr without force", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stderr-guard-"));
-		tempDirs.push(dir);
-		const redirectPath = path.join(dir, "redirect.log");
-		const probePath = path.join(dir, "probe.ts");
-		fs.writeFileSync(
-			probePath,
-			[
-				`import { isTerminalStderrSuppressed, restoreTerminalStderr, suppressTerminalStderr } from ${JSON.stringify(GUARD_MODULE)};`,
-				`import * as fs from "node:fs";`,
-				`const redirectPath = process.argv[2];`,
-				`fs.writeSync(2, "before\\n");`,
-				`// stderr is a pipe here, so the same-terminal gate must refuse.`,
-				`const gateResult = suppressTerminalStderr();`,
-				`const forced = suppressTerminalStderr({ force: true, redirectPath });`,
-				`const suppressedWhileActive = isTerminalStderrSuppressed();`,
-				`if (forced) fs.writeSync(2, "hidden\\n");`,
-				`// Idempotent while active: must not stack a second saved fd.`,
-				`const secondSuppress = suppressTerminalStderr({ force: true, redirectPath });`,
-				`restoreTerminalStderr();`,
-				`fs.writeSync(2, "after\\n");`,
-				`// Restore without active suppression is a no-op.`,
-				`restoreTerminalStderr();`,
-				`fs.writeSync(2, "still-visible\\n");`,
-				`process.stdout.write(JSON.stringify({`,
-				`	gateResult,`,
-				`	forced,`,
-				`	secondSuppress,`,
-				`	suppressedWhileActive,`,
-				`	suppressedAfterRestore: isTerminalStderrSuppressed(),`,
-				`}));`,
-			].join("\n"),
-		);
-
-		const proc = Bun.spawn([process.execPath, probePath, redirectPath], {
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
-			new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
-			proc.exited,
-		]);
-
-		expect(exitCode).toBe(0);
-		const report = JSON.parse(stdout) as ProbeReport;
-		// Piped stderr is not the stdout terminal → the non-forced gate refuses.
-		expect(report.gateResult).toBe(false);
-		expect(report.suppressedAfterRestore).toBe(false);
+		const redirect = path.join(root, "redirect.log");
+		const file = await fixture(`
+			import { isTerminalStderrSuppressed, restoreTerminalStderr, suppressTerminalStderr } from ${GUARD_MODULE};
+			import * as fs from "node:fs";
+			const options = { force: true, redirectPath: process.argv[2] };
+			fs.writeSync(2, "before\\n");
+			const gate = suppressTerminalStderr();
+			const forced = suppressTerminalStderr(options);
+			const active = isTerminalStderrSuppressed();
+			if (forced) fs.writeSync(2, "hidden\\n");
+			const repeated = suppressTerminalStderr(options);
+			restoreTerminalStderr();
+			fs.writeSync(2, "after\\n");
+			restoreTerminalStderr();
+			fs.writeSync(2, "still-visible\\n");
+			process.stdout.write(JSON.stringify({ gate, forced, active, repeated, restored: !isTerminalStderrSuppressed() }));
+		`);
+		const { report, stderr } = await probe<{ forced: boolean }>([file, redirect]);
+		expect(report).toMatchObject({ gate: false, restored: true });
+		expect(stderr).toBe("before\nafter\nstill-visible\n");
 
 		if (report.forced) {
-			expect(report.suppressedWhileActive).toBe(true);
-			expect(report.secondSuppress).toBe(true);
-			expect(stderr).toBe("before\nafter\nstill-visible\n");
-			expect(fs.readFileSync(redirectPath, "utf8")).toBe("hidden\n");
-		} else {
-			// libc fd ops unavailable on this platform: the guard must stay
-			// inert and every write must reach the original stderr.
-			expect(stderr).toBe("before\nafter\nstill-visible\n");
-			expect(fs.existsSync(redirectPath)).toBe(false);
-		}
+			expect(report).toMatchObject({ active: true, repeated: true });
+			expect(await Bun.file(redirect).text()).toBe("hidden\n");
+		} else expect(await Bun.file(redirect).exists()).toBe(false);
 	});
 
 	it.skipIf(process.platform === "win32")("suppresses same-terminal fd-2 writes by default", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stderr-guard-"));
-		tempDirs.push(dir);
-		const redirectPath = path.join(dir, "redirect.log");
-		const probePath = path.join(dir, "terminal-probe.ts");
-		fs.writeFileSync(
-			probePath,
-			[
-				`import { restoreTerminalStderr, suppressTerminalStderr } from ${JSON.stringify(GUARD_MODULE)};`,
-				`import * as fs from "node:fs";`,
-				`const redirectPath = process.argv[2];`,
-				`const redirected = suppressTerminalStderr({ redirectPath });`,
-				`process.stdout.write(JSON.stringify({`,
-				`	stdoutTTY: process.stdout.isTTY,`,
-				`	stderrTTY: process.stderr.isTTY,`,
-				`	redirected,`,
-				`}) + "\\n");`,
-				`fs.writeSync(2, "redirected\\n");`,
-				`restoreTerminalStderr();`,
-				`fs.writeSync(2, "restored\\n");`,
-			].join("\n"),
-		);
+		const redirect = path.join(root, "redirect.log");
+		const file = await fixture(`
+			import { restoreTerminalStderr, suppressTerminalStderr } from ${GUARD_MODULE};
+			import * as fs from "node:fs";
+			const redirected = suppressTerminalStderr({ redirectPath: process.argv[2] });
+			process.stdout.write(JSON.stringify([process.stdout.isTTY, process.stderr.isTTY, redirected]) + "\\n");
+			fs.writeSync(2, "redirected\\n");
+			restoreTerminalStderr();
+			fs.writeSync(2, "restored\\n");
+		`);
 
 		const chunks: Buffer[] = [];
 		const terminalExited = Promise.withResolvers<void>();
-		const proc = Bun.spawn([process.execPath, probePath, redirectPath], {
+		const proc = Bun.spawn([process.execPath, file, redirect], {
 			terminal: {
 				data(_terminal, data) {
 					chunks.push(Buffer.from(data));
@@ -146,57 +93,41 @@ describe("stderr guard", () => {
 
 		expect(exitCode).toBe(0);
 		const output = Buffer.concat(chunks).toString("utf8").replaceAll("\r\n", "\n");
-		expect(output).toBe('{"stdoutTTY":true,"stderrTTY":true,"redirected":true}\nrestored\n');
-		expect(fs.readFileSync(redirectPath, "utf8")).toBe("redirected\n");
+		expect(output).toBe("[true,true,true]\nrestored\n");
+		expect(await Bun.file(redirect).text()).toBe("redirected\n");
 	});
 
-	/**
-	 * Regression (#13003): fd 2 was dup2'd once at TUI start and never moved,
-	 * so after the sink rotated at local midnight raw stderr kept landing in
-	 * the startup day's file — which retention later prunes. The UTC stamp in
-	 * `getLogPath()` additionally named a different file than the sink's
-	 * local-day name at any non-zero offset (here UTC+8, 01:00 local).
-	 */
-	it("follows the rotating sink across a local-day boundary", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "stderr-guard-rotation-"));
-		tempDirs.push(root);
-		const logsDir = path.join(root, "logs");
-		fs.mkdirSync(logsDir);
-
-		const proc = Bun.spawn(
+	it("follows the rotating sink across a local-day boundary (#13003)", async () => {
+		const logs = path.join(root, "logs");
+		fs.mkdirSync(logs);
+		const fixtureDir = path.join(import.meta.dir, "fixtures");
+		const { report, stderr, pid } = await probe<{
+			forced: boolean;
+			logPathBasename: string;
+			startupFile: string;
+			currentFile?: string;
+			startupBody: string;
+			currentBody: string;
+		}>(
 			[
-				process.execPath,
 				"--preload",
-				PRELOAD_MODULE,
-				ROTATION_PROBE,
-				logsDir,
+				path.join(fixtureDir, "logger-fixed-date-preload.ts"),
+				path.join(fixtureDir, "stderr-guard-rotation-probe.ts"),
+				logs,
 				"2026-09-23T17:00:00Z",
 				"2026-09-24T17:00:00Z",
 			],
 			{
-				env: {
-					...process.env,
-					BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-					OMP_LOGGER_TEST_NOW: "2026-09-22T17:00:00Z",
-					TZ: "Asia/Singapore",
-				},
-				stdout: "pipe",
-				stderr: "pipe",
+				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+				OMP_LOGGER_TEST_NOW: "2026-09-22T17:00:00Z",
+				TZ: "Asia/Singapore",
 			},
 		);
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
-			new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
-			proc.exited,
-		]);
-
-		expect(exitCode, stderr).toBe(0);
-		const report = JSON.parse(stdout) as RotationReport;
-		// 2026-09-22T17:00Z is 2026-09-23 01:00 in Singapore: the sink names
-		// the local day, and getLogPath() must name the same file.
-		expect(report.startupFile).toBe(`omp.2026-09-23.${proc.pid}.log`);
-		expect(report.logPathBasename).toBe(report.startupFile);
-		expect(report.currentFile).toBe(`omp.2026-09-24.${proc.pid}.log`);
+		expect(report).toMatchObject({
+			startupFile: `omp.2026-09-23.${pid}.log`,
+			logPathBasename: `omp.2026-09-23.${pid}.log`,
+			currentFile: `omp.2026-09-24.${pid}.log`,
+		});
 
 		if (report.forced) {
 			expect(report.startupBody).toContain("startup-day-marker");

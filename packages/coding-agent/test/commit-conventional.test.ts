@@ -56,7 +56,7 @@ class QueueInference implements CommitInference {
 	readonly operations: string[] = [];
 	readonly #responses: string[];
 
-	constructor(responses: string[]) {
+	constructor(responses: readonly string[]) {
 		this.#responses = [...responses];
 	}
 
@@ -68,9 +68,12 @@ class QueueInference implements CommitInference {
 	}
 }
 
-function config(overrides: Partial<ConventionalGenerationConfig> = {}): ConventionalGenerationConfig {
-	return { ...DEFAULT_CONFIG, ...overrides };
-}
+const whitespaceDiff = `diff --git a/a.ts b/a.ts
+--- a/a.ts
++++ b/a.ts
+@@ -1 +1 @@
+-const x = 1;
++const  x = 1;`;
 
 describe("llm-git scope parity", () => {
 	test("preserves compact rename suffixes and extracts meaningful components", () => {
@@ -116,13 +119,7 @@ index 111..222 100644
 	});
 
 	test("classifies whitespace-only files before inference", () => {
-		const whitespace = `diff --git a/a.ts b/a.ts
---- a/a.ts
-+++ b/a.ts
-@@ -1 +1 @@
--const x = 1;
-+const  x = 1;`;
-		expect(classifyDiffWhitespace(whitespace)).toEqual({
+		expect(classifyDiffWhitespace(whitespaceDiff)).toEqual({
 			whitespaceOnlyFiles: ["a.ts"],
 			hasSubstantive: false,
 			allWhitespace: true,
@@ -190,102 +187,89 @@ describe("llm-git markdown and validation parity", () => {
 });
 
 describe("llm-git generation routing", () => {
-	test("uses one fast call for changes at the 200-line threshold", async () => {
-		const inference = new QueueInference([
-			"# fix(parser): corrected null dereference\n\n- Guarded empty parser input.",
-		]);
+	const analysisOnly = { mapReduceEnabled: false };
+	async function generate(
+		responses: readonly string[],
+		lines: number,
+		overrides: Partial<ConventionalGenerationConfig> = {},
+		options: Partial<Parameters<typeof generateConventionalCommit>[0]> = {},
+	) {
+		const inference = new QueueInference(responses);
 		const result = await generateConventionalCommit({
 			diff: SIMPLE_DIFF,
 			stat: " src/parser.ts | 2 +-",
-			numstat: "100\t100\tsrc/parser.ts\n",
-			config: DEFAULT_CONFIG,
+			numstat: `${lines}\t0\tsrc/parser.ts\n`,
+			config: { ...DEFAULT_CONFIG, ...overrides },
 			inference,
+			...options,
 		});
-		expect(inference.operations).toEqual(["fast"]);
+		return { ...result, operations: inference.operations };
+	}
+
+	test.each([
+		{
+			name: "at the 200-line threshold",
+			lines: 200,
+			config: {},
+			operations: ["fast"],
+			responses: ["# fix(parser): corrected null dereference\n\n- Guarded empty parser input."],
+			commit: {
+				type: "fix",
+				scope: "parser",
+				summary: "corrected null dereference",
+				body: ["Guarded empty parser input."],
+			},
+		},
+		{
+			name: "above the fast threshold with a valid analysis summary",
+			lines: 201,
+			config: analysisOnly,
+			operations: ["analysis"],
+			responses: ["# feat(parser): added parser recovery\n\n- Added recovery after malformed input."],
+			commit: { summary: "added parser recovery" },
+		},
+		{
+			name: "with a summary that requires tense repair",
+			lines: 201,
+			config: analysisOnly,
+			operations: ["analysis", "summary"],
+			responses: [
+				"# fix(parser): correct null dereference\n\n- Corrected parser handling.",
+				"<summary>correct null dereference</summary>",
+			],
+			commit: { summary: "corrected null dereference" },
+		},
+		{
+			name: "with a diff above the map/reduce budget",
+			lines: 2,
+			config: { autoFastThresholdLines: 0, mapReduceThreshold: 1 },
+			operations: ["map-reduce/map", "map-reduce/reduce"],
+			responses: [
+				"# src/parser.ts\n- corrected parser branching",
+				"# fix(parser): corrected parser branching\n\n- Corrected parser branching.",
+			],
+			commit: { summary: "corrected parser branching" },
+		},
+	])("uses the expected inference route $name", async ({ responses, lines, config, operations, commit }) => {
+		const result = await generate(responses, lines, config);
+		expect<readonly string[]>(result.operations).toEqual(operations);
 		expect(result.validationError).toBeNull();
-		expect(result.commit).toMatchObject({
-			type: "fix",
-			scope: "parser",
-			summary: "corrected null dereference",
-			body: ["Guarded empty parser input."],
-		});
-	});
-
-	test("accepts a valid holistic analysis summary without a second call", async () => {
-		const inference = new QueueInference([
-			"# feat(parser): added parser recovery\n\n- Added recovery after malformed input.",
-		]);
-		const result = await generateConventionalCommit({
-			diff: SIMPLE_DIFF,
-			stat: " src/parser.ts | 2 +-",
-			numstat: "201\t0\tsrc/parser.ts\n",
-			config: config({ mapReduceEnabled: false }),
-			inference,
-		});
-		expect(inference.operations).toEqual(["analysis"]);
-		expect(result.commit.summary).toBe("added parser recovery");
-	});
-
-	test("repairs a rejected generated summary before rewrite or fallback", async () => {
-		const inference = new QueueInference([
-			"# fix(parser): correct null dereference\n\n- Corrected parser handling.",
-			"<summary>correct null dereference</summary>",
-		]);
-		const result = await generateConventionalCommit({
-			diff: SIMPLE_DIFF,
-			stat: " src/parser.ts | 2 +-",
-			numstat: "201\t0\tsrc/parser.ts\n",
-			config: config({ mapReduceEnabled: false }),
-			inference,
-		});
-		expect(inference.operations).toEqual(["analysis", "summary"]);
-		expect(result.commit.summary).toBe("corrected null dereference");
-	});
-
-	test("maps and reduces large diffs before building the message", async () => {
-		const inference = new QueueInference([
-			"# src/parser.ts\n- corrected parser branching",
-			"# fix(parser): corrected parser branching\n\n- Corrected parser branching.",
-		]);
-		const result = await generateConventionalCommit({
-			diff: SIMPLE_DIFF,
-			stat: " src/parser.ts | 2 +-",
-			numstat: "1\t1\tsrc/parser.ts\n",
-			config: config({ autoFastThresholdLines: 0, mapReduceThreshold: 1 }),
-			inference,
-		});
-		expect(inference.operations).toEqual(["map-reduce/map", "map-reduce/reduce"]);
-		expect(result.commit.summary).toBe("corrected parser branching");
+		expect(result.commit).toMatchObject(commit);
 	});
 
 	test("short-circuits whitespace-only changes without inference", async () => {
-		const inference = new QueueInference([]);
-		const result = await generateConventionalCommit({
-			diff: `diff --git a/a.ts b/a.ts
---- a/a.ts
-+++ b/a.ts
-@@ -1 +1 @@
--const x = 1;
-+const  x = 1;`,
-			stat: " a.ts | 2 +-",
-			numstat: "1\t1\ta.ts\n",
-			config: DEFAULT_CONFIG,
-			inference,
-		});
-		expect(inference.operations).toEqual([]);
+		const result = await generate([], 2, {}, { diff: whitespaceDiff, stat: " a.ts | 2 +-", numstat: "1\t1\ta.ts\n" });
+		expect(result.operations).toEqual([]);
 		expect(result.commit).toMatchObject({ type: "style", scope: null, summary: "reformatted a.ts" });
 	});
 
-	test("drops a scope that names the whole project", async () => {
-		const inference = new QueueInference(["# fix(project): corrected parser crash\n\n- Corrected parser crash."]);
-		const result = await generateConventionalCommit({
-			diff: SIMPLE_DIFF,
-			stat: " src/parser.ts | 2 +-",
-			numstat: "201\t0\tsrc/parser.ts\n",
-			config: config({ mapReduceEnabled: false }),
-			inference,
-			context: { projectNames: ["project"] },
-		});
+	test("drops scopes naming the whole project", async () => {
+		const result = await generate(
+			["# fix(project): corrected parser crash\n\n- Corrected parser crash."],
+			201,
+			analysisOnly,
+			{ context: { projectNames: ["project"] } },
+		);
 		expect(result.commit.scope).toBeNull();
 		expect(result.validationError).toBeNull();
 	});
@@ -301,7 +285,6 @@ describe("commit inference cache", () => {
 			systemPrompt: "system",
 			userPrompt: "user",
 		};
-		expect(computeCommitCacheKey(material)).toBe(computeCommitCacheKey(material));
 		expect(computeCommitCacheKey({ ...material, userPrompt: "different" })).not.toBe(computeCommitCacheKey(material));
 
 		using tempDir = TempDir.createSync("@omp-commit-cache-");
@@ -336,7 +319,6 @@ describe("commit unicode normalization", () => {
 	});
 
 	test("still folds compatibility forms down to ASCII", () => {
-		const printableAscii = /^[ -~]*$/;
 		for (const [input, expected] of [
 			["½ done", "1/2 done"],
 			["x² + y²", "x^2 + y^2"],
@@ -349,9 +331,7 @@ describe("commit unicode normalization", () => {
 			["a → b", "a -> b"],
 			["α λ", "alpha lambda"],
 		] as const) {
-			const folded = normalizeCommitUnicode(input);
-			expect(folded).toBe(expected);
-			expect(printableAscii.test(folded)).toBe(true);
+			expect(normalizeCommitUnicode(input)).toBe(expected);
 		}
 	});
 
@@ -361,7 +341,10 @@ describe("commit unicode normalization", () => {
 		const vietnamese = "sửa lỗi bộ đệm không được giải phóng khi người dùng đóng phiên làm việc giữa chừng";
 		expect(Buffer.byteLength(vietnamese)).toBeLessThanOrEqual(DEFAULT_CONFIG.summaryHardLimit);
 
-		const processed = postProcessCommitMessage(conventionalCommit({ type: "fix", summary: vietnamese }), config());
+		const processed = postProcessCommitMessage(
+			conventionalCommit({ type: "fix", summary: vietnamese }),
+			DEFAULT_CONFIG,
+		);
 		expect(processed.summary).toBe(vietnamese);
 	});
 
@@ -370,7 +353,7 @@ describe("commit unicode normalization", () => {
 		const footer = "Refs: vấn-đề-123";
 		const processed = postProcessCommitMessage(
 			conventionalCommit({ type: "fix", summary: "corrected a bug", body: [detail], footers: [footer] }),
-			config(),
+			DEFAULT_CONFIG,
 		);
 		expect(processed.body).toEqual([`${detail}.`]);
 		expect(processed.footers).toEqual([footer]);

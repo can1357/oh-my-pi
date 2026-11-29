@@ -589,6 +589,19 @@ impl EditStore {
 		}
 	}
 
+	/// The consecutive count and escalation state [`Self::record_noop`] would
+	/// return, without recording anything.
+	pub fn peek_noop(&self, path: &Location, payload: u64) -> (u32, bool) {
+		let count = self
+			.inner
+			.lock()
+			.noop
+			.get(path)
+			.filter(|(hash, _)| *hash == payload)
+			.map_or(1, |(_, count)| count + 1);
+		(count, count >= NOOP_HARD_LIMIT)
+	}
+
 	/// Record an identical no-op and return its consecutive count and escalation
 	/// state.
 	pub fn record_noop(&self, path: &Location, payload: u64) -> (u32, bool) {

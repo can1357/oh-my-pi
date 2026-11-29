@@ -1,13 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
 import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import type { Page, WaitForOptions } from "puppeteer-core";
+import { rejectionOf } from "../helpers/rejection";
+import { chromiumHost } from "../helpers/Ucodingagen3";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -73,39 +72,21 @@ const server = Bun.serve({
 });
 const baseUrl = `http://127.0.0.1:${server.port}`;
 
-function createHost() {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown, signal?: AbortSignal) =>
-		prelude.invoke(parameters, { session, toolCallId: "browser-nav-frames-dialogs-test", signal });
+const host = chromiumHost("browser-nav-frames-dialogs-test");
+const url = (name: string) => `${baseUrl}/${name}`;
+
+async function open(name: string, page = name) {
+	const tab = host.tab(name);
+	await tab.open(url(page));
+	return tab;
 }
 
-function valueOf(result: { details?: unknown }): unknown {
-	const { details } = result;
-	if (!details || typeof details !== "object" || !("value" in details)) return undefined;
-	return details.value;
+interface ObservedElement {
+	id: number;
+	role: string;
+	name: string;
 }
-
-async function observe(invoke: (parameters: unknown) => Promise<{ details?: unknown }>, name: string, options: object) {
-	const { elements } = valueOf(
-		await invoke({ action: "call", name, chain: [{ method: "observe", args: [options] }] }),
-	) as { elements: Array<{ id: number; role: string; name: string }> };
-	return { elements, names: elements.map(entry => `${entry.role}:${entry.name}`) };
-}
+const names = (elements: ObservedElement[]) => elements.map(({ role, name }) => `${role}:${name}`);
 
 afterAll(async () => {
 	await releaseAllTabs({ kill: true });
@@ -121,35 +102,21 @@ function fakePage(frame: { _lifecycleEvents: Set<string>; detached?: boolean }, 
 	} as unknown as Page;
 }
 
-// Both detach tests flip state on the wait's second read: one poll still sees a live frame,
-// then the frame goes away mid-wait. A wait that ignores it would run out the 10s budget.
-test("stops waiting as soon as the navigating main frame detaches", async () => {
-	let reads = 0;
-	const frame = {
-		_lifecycleEvents: new Set<string>(),
-		get detached() {
-			reads += 1;
-			return reads > 1;
+test.each(["frame detached", "page closed"])("stops an in-flight navigation when the %s", async kind => {
+	let checks = 0;
+	const lost = () => ++checks > 1;
+	const page = fakePage(
+		{
+			_lifecycleEvents: new Set(),
+			get detached() {
+				return kind === "frame detached" && lost();
+			},
 		},
-	};
-	await expect(navigateMainFrame(fakePage(frame), "load", 10_000, undefined, async () => null)).rejects.toThrow(
+		() => kind === "page closed" && lost(),
+	);
+	await expect(navigateMainFrame(page, "load", 10_000, undefined, async () => null)).rejects.toThrow(
 		"Navigating frame was detached",
 	);
-	expect(reads).toBe(2);
-});
-
-test("stops waiting as soon as the page closes", async () => {
-	let checks = 0;
-	const closed = () => ++checks > 1;
-	await expect(
-		navigateMainFrame(
-			fakePage({ _lifecycleEvents: new Set() }, closed),
-			"domcontentloaded",
-			10_000,
-			undefined,
-			async () => null,
-		),
-	).rejects.toThrow("Navigating frame was detached");
 	expect(checks).toBe(2);
 });
 
@@ -163,447 +130,223 @@ test("hands any waitUntil other than load/domcontentloaded to Puppeteer unchange
 	expect(seen).toEqual(["networkidle0", ["load", "networkidle2"]]);
 });
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, dialogs, and tab listing", () => {
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", () => {
 	test("drives history and SPA navigation without reloading", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "nav", url: `${baseUrl}/one` });
-		await invoke({ action: "call", name: "nav", chain: [{ method: "goto", args: [`${baseUrl}/two`] }] });
-
-		await invoke({ action: "call", name: "nav", chain: [{ method: "back", args: [] }] });
-		expect(valueOf(await invoke({ action: "call", name: "nav", chain: [{ method: "url", args: [] }] }))).toBe(
-			`${baseUrl}/one`,
-		);
-		await invoke({ action: "call", name: "nav", chain: [{ method: "forward", args: [] }] });
-		expect(valueOf(await invoke({ action: "call", name: "nav", chain: [{ method: "url", args: [] }] }))).toBe(
-			`${baseUrl}/two`,
-		);
-
-		const beforeReload = valueOf(
-			await invoke({
-				action: "run",
-				name: "nav",
-				code: "return await tab.evaluate(() => Number(sessionStorage.getItem('loads')));",
-			}),
-		);
-		await invoke({ action: "call", name: "nav", chain: [{ method: "reload", args: [] }] });
-		expect(valueOf(await invoke({ action: "call", name: "nav", chain: [{ method: "url", args: [] }] }))).toBe(
-			`${baseUrl}/two`,
-		);
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "nav",
-					code: "return await tab.evaluate(() => Number(sessionStorage.getItem('loads')));",
-				}),
-			),
-		).toBe(Number(beforeReload) + 1);
-
-		const beforePush = valueOf(
-			await invoke({
-				action: "run",
-				name: "nav",
-				code: "return await tab.evaluate(() => Number(sessionStorage.getItem('loads')));",
-			}),
-		);
-		expect(
-			valueOf(
-				await invoke({ action: "call", name: "nav", chain: [{ method: "pushState", args: [`${baseUrl}/spa`] }] }),
-			),
-		).toBe(`${baseUrl}/spa`);
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "nav",
-					code: "return await tab.evaluate(() => Number(sessionStorage.getItem('loads')));",
-				}),
-			),
-		).toBe(beforePush);
+		const tab = await open("nav", "one");
+		await tab.call("goto", url("two"));
+		for (const [method, target] of [
+			["back", "one"],
+			["forward", "two"],
+		] as const) {
+			await tab.call(method);
+			expect(await tab.call("url")).toBe(url(target));
+		}
+		const loads = "return await tab.evaluate(() => Number(sessionStorage.getItem('loads')));";
+		const before = await tab.run<number>(loads);
+		await tab.call("reload");
+		expect(await tab.call("url")).toBe(url("two"));
+		expect(await tab.run(loads)).toBe(before + 1);
+		expect(await tab.call("pushState", url("spa"))).toBe(url("spa"));
+		expect(await tab.run(loads)).toBe(before + 1);
 	}, 30_000);
 
-	test("navigates pages whose child frame never finishes loading", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "stuck", url: `${baseUrl}/one` });
-		const result = await invoke({
-			action: "run",
-			name: "stuck",
-			timeout: 10,
-			code: `
-				// The main document's load fires before its never-ending frame is added.
-				await tab.goto(${JSON.stringify(`${baseUrl}/late-frame`)});
-				// The main document is parsed; its frame never finishes.
-				await tab.goto(${JSON.stringify(`${baseUrl}/stuck-frame`)}, { waitUntil: "domcontentloaded" });
-				await tab.back();
-				await tab.forward({ waitUntil: "domcontentloaded" });
-				await tab.reload({ waitUntil: "domcontentloaded" });
-				return [tab.url(), await tab.evaluate(() => document.readyState)];
-			`,
-		});
-		expect(valueOf(result)).toEqual([`${baseUrl}/stuck-frame`, "interactive"]);
-	}, 60_000);
+	test("navigates while a child frame never finishes loading", async () => {
+		const tab = await open("stuck", "one");
+		expect(
+			await tab.run(
+				`
+			await tab.goto(${JSON.stringify(url("late-frame"))});
+			const wait = { waitUntil: "domcontentloaded" };
+			await tab.goto(${JSON.stringify(url("stuck-frame"))}, wait);
+			await tab.back();
+			await tab.forward(wait);
+			await tab.reload(wait);
+			return [tab.url(), await tab.evaluate(() => document.readyState)];
+		`,
+				10,
+			),
+		).toEqual([url("stuck-frame"), "interactive"]);
+	}, 30_000);
 
-	test("validates Playwright-style and array waitUntil values through Puppeteer", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "wait-values", url: `${baseUrl}/one` });
-		const result = await invoke({
-			action: "run",
-			name: "wait-values",
-			timeout: 20,
-			code: `
-				let message = "";
-				try {
-					await tab.goto(${JSON.stringify(`${baseUrl}/two`)}, { waitUntil: "networkidle" });
-				} catch (error) {
-					message = String(error?.message ?? error);
-				}
-				await tab.goto(${JSON.stringify(`${baseUrl}/three`)}, { waitUntil: ["load", "domcontentloaded"] });
-				return [message, tab.url()];
-			`,
-		});
-		const [message, url] = valueOf(result) as [string, string];
+	test("passes Playwright-style and array waitUntil values to Puppeteer for validation", async () => {
+		const tab = await open("wait-values", "one");
+		const [message, current] = await tab.run<[string, string]>(
+			`
+			let message = "";
+			try { await tab.goto(${JSON.stringify(url("two"))}, { waitUntil: "networkidle" }); }
+			catch (error) { message = String(error?.message ?? error); }
+			await tab.goto(${JSON.stringify(url("three"))}, { waitUntil: ["load", "domcontentloaded"] });
+			return [message, tab.url()];
+		`,
+			20,
+		);
 		expect(message).toContain("Unknown value for options.waitUntil: networkidle");
-		expect(url).toBe(`${baseUrl}/three`);
-	}, 60_000);
-
-	test("auto-accepts alerts and explicitly settles confirm and prompt dialogs", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "dialogs", url: `${baseUrl}/dialogs` });
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "dialogs",
-					code: 'return await tab.evaluate(() => { alert("notice"); return "continued"; });',
-				}),
-			),
-		).toBe("continued");
-
-		const confirmDialog = valueOf(
-			await invoke({
-				action: "run",
-				name: "dialogs",
-				code: 'await tab.evaluate(() => { requestAnimationFrame(() => { globalThis.confirmResult = confirm("continue?"); }); }); return await wait(async () => { const state = await tab.dialog(); return state.open ? state : false; }, { timeout: 2000, interval: 10 });',
-			}),
-		);
-		expect(confirmDialog).toEqual({
-			open: true,
-			type: "confirm",
-			message: "continue?",
-		});
-		await invoke({
-			action: "call",
-			name: "dialogs",
-			chain: [{ method: "handleDialog", args: [{ accept: true }] }],
-		});
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "dialogs",
-					code: "return await tab.evaluate(() => globalThis.confirmResult);",
-				}),
-			),
-		).toBe(true);
-
-		const promptDialog = valueOf(
-			await invoke({
-				action: "run",
-				name: "dialogs",
-				code: 'await tab.evaluate(() => { requestAnimationFrame(() => { globalThis.promptResult = prompt("name?", "initial"); }); }); return await wait(async () => { const state = await tab.dialog(); return state.open ? state : false; }, { timeout: 2000, interval: 10 });',
-			}),
-		);
-		expect(promptDialog).toEqual({
-			open: true,
-			type: "prompt",
-			message: "name?",
-			defaultValue: "initial",
-		});
-		await invoke({
-			action: "call",
-			name: "dialogs",
-			chain: [{ method: "handleDialog", args: [{ accept: true, text: "Ada" }] }],
-		});
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "dialogs",
-					code: "return await tab.evaluate(() => globalThis.promptResult);",
-				}),
-			),
-		).toBe("Ada");
-
-		await invoke({
-			action: "call",
-			name: "dialogs",
-			chain: [{ method: "setDialogs", args: ["dismiss"] }],
-		});
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "dialogs",
-					code: 'return await tab.evaluate(() => confirm("auto-dismissed"));',
-				}),
-			),
-		).toBe(false);
-		await invoke({
-			action: "call",
-			name: "dialogs",
-			chain: [{ method: "setDialogs", args: [null] }],
-		});
+		expect(current).toBe(url("three"));
 	}, 30_000);
 
-	test("returns from a click that opens a confirm, and fails page calls at once until it is answered", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "confirm-click", url: `${baseUrl}/confirm-click` });
-		const outcome = valueOf(
-			await invoke({
-				action: "run",
-				name: "confirm-click",
-				code: `await tab.evaluate(() => {
-	const button = document.body.appendChild(document.createElement("button"));
-	button.id = "leave";
-	button.textContent = "Sign Out";
-	button.onclick = () => { globalThis.confirmResult = confirm("Leave?"); };
-});
-await tab.click("#leave");
-const started = Date.now();
-const blocked = await tab.text("body").then(() => "read", error => String(error));
-const blockedMs = Date.now() - started;
-await tab.handleDialog({ accept: true });
-return { blocked, fast: blockedMs < 2000, answered: await tab.evaluate(() => globalThis.confirmResult) };`,
-			}),
-		) as { blocked: string; fast: boolean; answered: unknown };
-		// The read names the dialog that stops the page instead of running out its own deadline.
-		expect(outcome.blocked).toContain("Leave?");
-		expect(outcome).toMatchObject({ fast: true, answered: true });
+	const waitForOpen = `return await wait(async () => {
+		const state = await tab.dialog(); return state.open ? state : false;
+	}, { timeout: 2000, interval: 10 });`;
+
+	test("auto-accepts alerts, accepts pending confirm/prompt dialogs, and can auto-dismiss", async () => {
+		const tab = await open("dialogs");
+		expect(await tab.run('return await tab.evaluate(() => { alert("notice"); return "continued"; });')).toBe(
+			"continued",
+		);
+		const cases = [
+			{
+				type: "confirm",
+				prompt: 'confirm("continue?")',
+				dialog: { message: "continue?" },
+				reply: { accept: true },
+				expected: true,
+			},
+			{
+				type: "prompt",
+				prompt: 'prompt("name?", "initial")',
+				dialog: { message: "name?", defaultValue: "initial" },
+				reply: { accept: true, text: "Ada" },
+				expected: "Ada",
+			},
+		];
+		for (const { type, prompt, dialog, reply, expected } of cases) {
+			const opened = await tab.run(`await tab.evaluate(() => {
+				requestAnimationFrame(() => { globalThis.answer = ${prompt}; });
+			}); ${waitForOpen}`);
+			expect(opened).toEqual({ open: true, type, ...dialog });
+			await tab.call("handleDialog", reply);
+			expect(await tab.run("return await tab.evaluate(() => globalThis.answer);")).toBe(expected);
+		}
+		await tab.call("setDialogs", "dismiss");
+		expect(await tab.run('return await tab.evaluate(() => confirm("auto-dismissed"));')).toBe(false);
+		await tab.call("setDialogs", null);
 	}, 30_000);
 
-	test("forgets a confirm that the user or another client answered", async () => {
-		const invoke = createHost();
-		const url = `${baseUrl}/answered-elsewhere`;
-		await invoke({ action: "open", name: "answered-elsewhere", url });
-		// A second CDP client answers the dialog, as the user's click on it does.
-		const handle = [...getBrowsersMapForTest().values()].find(entry => "wsEndpoint" in entry);
-		if (!handle || !("wsEndpoint" in handle)) throw new Error("no managed Chromium");
-		const other = await (await loadPuppeteer()).connect({ browserWSEndpoint: handle.wsEndpoint });
+	test("returns from a click that opens a confirm and fails page calls until it is answered", async () => {
+		const tab = await open("confirm-click");
+		const outcome = await tab.run<{ blocked: string; fast: boolean; answered: unknown }>(`
+			await tab.evaluate(() => {
+				const button = document.body.appendChild(document.createElement("button"));
+				button.id = "leave";
+				button.textContent = "Sign Out";
+				button.onclick = () => { globalThis.answer = confirm("Leave?"); };
+			});
+			await tab.click("#leave");
+			const started = Date.now();
+			const blocked = await tab.text("body").then(() => "read", error => String(error));
+			const fast = Date.now() - started < 2000;
+			await tab.handleDialog({ accept: true });
+			return { blocked, fast, answered: await tab.evaluate(() => globalThis.answer) };
+		`);
+		expect(outcome).toEqual({ blocked: expect.stringContaining("Leave?"), fast: true, answered: true });
+	}, 30_000);
+
+	test("forgets a confirm that another CDP client answered", async () => {
+		const tab = await open("answered-elsewhere");
+		const browser = Array.from(getBrowsersMapForTest().values()).find(entry => "wsEndpoint" in entry);
+		if (!browser || !("wsEndpoint" in browser)) throw new Error("no managed Chromium");
+		const other = await (await loadPuppeteer()).connect({ browserWSEndpoint: browser.wsEndpoint });
 		try {
-			const target = other.targets().find(entry => entry.url() === url);
+			const target = other.targets().find(entry => entry.url() === url("answered-elsewhere"));
 			if (!target) throw new Error("tab target not found");
 			const session = await target.createCDPSession();
 			await session.send("Page.enable");
-			await invoke({
-				action: "run",
-				name: "answered-elsewhere",
-				code: 'await tab.evaluate(() => { requestAnimationFrame(() => { globalThis.confirmResult = confirm("Leave?"); }); }); return await wait(async () => (await tab.dialog()).open, { timeout: 2000, interval: 10 });',
-			});
+			await tab.run(`await tab.evaluate(() => {
+				requestAnimationFrame(() => { globalThis.answer = confirm("Leave?"); });
+			}); ${waitForOpen}`);
 			await session.send("Page.handleJavaScriptDialog", { accept: false });
 			expect(
-				valueOf(
-					await invoke({
-						action: "run",
-						name: "answered-elsewhere",
-						code: "await wait(async () => !(await tab.dialog()).open, { timeout: 2000, interval: 10 }); return { dialog: await tab.dialog(), answered: await tab.evaluate(() => globalThis.confirmResult) };",
-					}),
-				),
+				await tab.run(`
+				await wait(async () => !(await tab.dialog()).open, { timeout: 2000, interval: 10 });
+				return { dialog: await tab.dialog(), answered: await tab.evaluate(() => globalThis.answer) };
+			`),
 			).toEqual({ dialog: { open: false }, answered: false });
 		} finally {
 			await other.disconnect();
 		}
 	}, 30_000);
 
-	test("scopes helpers to iframe documents in run and direct call paths", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "frames", url: `${baseUrl}/frames` });
-		const frameTree = valueOf(
-			await invoke({ action: "call", name: "frames", chain: [{ method: "frames", args: [] }] }),
-		) as Array<{ id: string; name: string; parentId: string | null; selector?: string }>;
-		expect(frameTree.find(frame => frame.name === "payment")).toMatchObject({
+	test("scopes helpers to iframes in run and direct-call chains", async () => {
+		const tab = await open("frames");
+		const tree = await tab.call<{ name: string }[]>("frames");
+		expect(tree.find(frame => frame.name === "payment")).toMatchObject({
 			parentId: expect.any(String),
 			selector: 'iframe[id="f"]',
 		});
 		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "frames",
-					code: 'const f = await tab.frame("#f"); await f.fill("#in", "run"); return await f.text("#out");',
-				}),
-			),
-		).toBe("run");
-		expect(
-			valueOf(await invoke({ action: "run", name: "frames", code: 'return await (await tab.frame("#f")).text();' })),
-		).toContain("run");
-		// Only an omitted selector means the body; `null` is still rejected, as on the tab.
-		expect(
-			valueOf(
-				await invoke({
-					action: "run",
-					name: "frames",
-					code: 'const f = await tab.frame("#f"); try { await f.text(null); return "read"; } catch (e) { return String(e.message); }',
-				}),
-			),
-		).toContain("selector must be a string");
-		await invoke({
-			action: "call",
-			name: "frames",
-			chain: [
-				{ method: "frame", args: ["#f"] },
-				{ method: "fill", args: ["#in", "direct"] },
-			],
-		});
-		expect(
-			valueOf(
-				await invoke({
-					action: "call",
-					name: "frames",
-					chain: [
-						{ method: "frame", args: ["#f"] },
-						{ method: "text", args: ["#out"] },
-					],
-				}),
-			),
-		).toBe("direct");
+			await tab.run(`
+			const f = await tab.frame("#f");
+			await f.fill("#in", "run");
+			let invalid;
+			try { await f.text(null); } catch (error) { invalid = error.message; }
+			return [await f.text("#out"), await f.text(), invalid];
+		`),
+		).toEqual(["run", expect.stringContaining("run"), expect.stringContaining("selector must be a string")]);
+		await tab.chain(["frame", "#f"], ["fill", "#in", "direct"]);
+		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
 	}, 30_000);
 
-	test("observes controls inside iframes and acts on them by id", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "observe-frames", url: `${baseUrl}/observe-frames` });
-		// A selector reads only the iframes inside it.
-		expect((await observe(invoke, "observe-frames", { selector: "#checkout" })).names).toEqual([
-			"button:Main",
-			"textbox:Card",
-			"button:Pay",
-		]);
-		const observed = await observe(invoke, "observe-frames", {});
-		expect(observed.names).toEqual(["button:Main", "textbox:Card", "button:Pay", "button:Outside"]);
-		const card = observed.elements.find(entry => entry.name === "Card")!;
-		await invoke({
-			action: "call",
-			name: "observe-frames",
-			chain: [
-				{ method: "id", args: [card.id] },
-				{ method: "fill", args: ["4242"] },
-			],
-		});
-		expect(
-			valueOf(
-				await invoke({
-					action: "call",
-					name: "observe-frames",
-					chain: [
-						{ method: "frame", args: ["#pay"] },
-						{ method: "value", args: ["input"] },
-					],
-				}),
-			),
-		).toBe("4242");
-	}, 30_000);
+	test.each(["observe-frames", "observe-shadow-frame"])(
+		"scoped observe includes the iframe in %s",
+		async page => {
+			const tab = await open(page);
+			const scoped = await tab.call<{ elements: ObservedElement[] }>("observe", { selector: "#checkout" });
+			const inside = ["button:Main", "textbox:Card", "button:Pay"];
+			expect(names(scoped.elements)).toEqual(inside);
+			if (page === "observe-shadow-frame") return;
+			const all = await tab.call<{ elements: ObservedElement[] }>("observe", {});
+			expect(names(all.elements)).toEqual([...inside, "button:Outside"]);
+			await tab.chain(["id", all.elements.find(element => element.name === "Card")!.id], ["fill", "4242"]);
+			expect(await tab.chain(["frame", "#pay"], ["value", "input"])).toBe("4242");
+		},
+		30_000,
+	);
 
-	test("scoped observe reads an iframe inside a web component's shadow root under the selector", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "observe-shadow-frame", url: `${baseUrl}/observe-shadow-frame` });
-		expect((await observe(invoke, "observe-shadow-frame", { selector: "#checkout" })).names).toEqual([
-			"button:Main",
-			"textbox:Card",
-			"button:Pay",
-		]);
-	}, 30_000);
-
-	test("lists managed tabs with live metadata", async () => {
-		const invoke = createHost();
-		await invoke({ action: "open", name: "listed-one", url: `${baseUrl}/one`, persist: true });
-		await invoke({ action: "open", name: "listed-two", url: `${baseUrl}/two` });
-		const listed = valueOf(await invoke({ action: "tabs" })) as Array<{
-			name: string;
-			url: string;
-			persist: boolean;
-		}>;
-		expect(listed.find(tab => tab.name === "listed-one")).toMatchObject({
-			url: `${baseUrl}/one`,
+	test("lists managed tabs with live metadata and persistence", async () => {
+		await host.tab("listed-one").open(url("one"), { persist: true });
+		await open("listed-two", "two");
+		const tabs = await host.list<{ name: string }[]>();
+		expect(tabs.find(tab => tab.name === "listed-one")).toMatchObject({
+			url: url("one"),
 			title: "/one",
 			targetId: expect.any(String),
 			kind: "headless",
 			persist: true,
 		});
-		expect(listed.find(tab => tab.name === "listed-two")).toMatchObject({
-			url: `${baseUrl}/two`,
-			persist: false,
-		});
+		expect(tabs.find(tab => tab.name === "listed-two")).toMatchObject({ url: url("two"), persist: false });
 	}, 30_000);
 
-	test("stops the page load when a run is cancelled mid-goto", async () => {
+	test("cancelling a goto stops the load and removes the run's page listeners", async () => {
 		const requested = Promise.withResolvers<AbortSignal>();
-		const slow = Bun.serve({
+		using slow = Bun.serve({
 			port: 0,
 			idleTimeout: 0,
 			fetch(request) {
 				requested.resolve(request.signal);
-				return new Promise<Response>(() => {});
+				return Promise.withResolvers<Response>().promise;
 			},
 		});
-		try {
-			const invoke = createHost();
-			await invoke({ action: "open", name: "cancelled", url: `${baseUrl}/one` });
-			const cancel = new AbortController();
-			const run = invoke(
-				{ action: "run", name: "cancelled", code: `await tab.goto("http://127.0.0.1:${slow.port}/slow");` },
-				cancel.signal,
-			);
-			const request = await requested.promise;
-			cancel.abort();
-			// The cancel itself, not a cleanup failure from a page still loading.
-			expect(await run.catch((error: unknown) => error)).toMatchObject({ message: "Operation aborted" });
-			// Chrome drops the request once the load is stopped; a load left running keeps waiting.
-			const dropped = new Promise<string>(resolve => {
-				if (request.aborted) resolve("stopped");
-				request.addEventListener("abort", () => resolve("stopped"));
-			});
-			expect(await Promise.race([dropped, Bun.sleep(5_000).then(() => "still loading")])).toBe("stopped");
-		} finally {
-			slow.stop(true);
-		}
-	}, 30_000);
-
-	test("does not call a cancelled run's page listeners for the requests the cancel stops", async () => {
-		const requested = Promise.withResolvers<void>();
-		const slow = Bun.serve({
-			port: 0,
-			idleTimeout: 0,
-			fetch() {
-				requested.resolve();
-				return new Promise<Response>(() => {});
-			},
+		const tab = await open("cancelled", "one");
+		const abort = new AbortController();
+		const run = tab.run(
+			`
+			page.on("requestfailed", () => { globalThis.failedCalls = (globalThis.failedCalls ?? 0) + 1; page.url(); });
+			await tab.goto("http://127.0.0.1:${slow.port}/slow");
+		`,
+			undefined,
+			abort.signal,
+		);
+		const request = await requested.promise;
+		const dropped = new Promise<string>(resolve => {
+			if (request.aborted) resolve("stopped");
+			else request.addEventListener("abort", () => resolve("stopped"), { once: true });
 		});
-		try {
-			const invoke = createHost();
-			await invoke({ action: "open", name: "cancelled-listener", url: `${baseUrl}/one` });
-			const cancel = new AbortController();
-			const run = invoke(
-				{
-					action: "run",
-					name: "cancelled-listener",
-					code: `page.on("requestfailed", () => {
-							globalThis.failedCalls = (globalThis.failedCalls ?? 0) + 1;
-							page.url();
-						});
-						await tab.goto("http://127.0.0.1:${slow.port}/slow");`,
-				},
-				cancel.signal,
-			);
-			await requested.promise;
-			cancel.abort();
-			expect(await run.catch((error: unknown) => error)).toMatchObject({ message: "Operation aborted" });
-			const after = await invoke({
-				action: "run",
-				name: "cancelled-listener",
-				code: "return { url: page.url(), failedCalls: globalThis.failedCalls ?? 0 };",
-			});
-			expect(valueOf(after)).toEqual({ url: `${baseUrl}/one`, failedCalls: 0 });
-		} finally {
-			slow.stop(true);
-		}
+		abort.abort();
+		expect(await rejectionOf(run)).toMatchObject({ message: "Operation aborted" });
+		await expect(Promise.race([dropped, Bun.sleep(5_000).then(() => "still loading")])).resolves.toBe("stopped");
+		expect(await tab.run("return { url: page.url(), failedCalls: globalThis.failedCalls ?? 0 };")).toEqual({
+			url: url("one"),
+			failedCalls: 0,
+		});
 	}, 30_000);
 });

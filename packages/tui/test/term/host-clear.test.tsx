@@ -3,32 +3,15 @@
  * `HostOptions.clear`: a program started below another one's screen (a restart, a fresh
  * launch) erases the display in the same write as its first frame, never drawing it below.
  */
-import { describe, expect, it } from "bun:test";
-import { createSurface, startHost } from "@oh-my-pi/pi-tui";
-import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
-import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { expect, it } from "bun:test";
+import { memoryHost } from "../helpers/ttui1";
 
-const ERASE_SCREEN = "\x1b[2J";
-
-describe("startHost clear", () => {
-	it("erases the display in the write that draws the first frame", async () => {
-		const term = memoryTerminal({ columns: 20, rows: 6, cursor: () => ({ x: 0, y: 3 }) });
-		const surface = createSurface(() => ({ main: <rows lines={["welcome"]} /> }));
-		const host = await startHost({
-			surface,
-			theme: () => loadThemeSync("dark"),
-			native: false,
-			driver: term.options,
-			clear: true,
-		});
-		try {
-			const first = term.output.find(chunk => chunk.includes("welcome"));
-			expect(first).toBeDefined();
-			expect(first!.indexOf(ERASE_SCREEN)).toBeGreaterThanOrEqual(0);
-			expect(first!.indexOf(ERASE_SCREEN)).toBeLessThan(first!.indexOf("welcome"));
-		} finally {
-			await host.stop();
-			surface.dispose();
-		}
+it("startHost clear erases the display in the write that draws the first frame", async () => {
+	await using s = await memoryHost(() => ({ main: <rows lines={["welcome"]} /> }), {
+		terminal: { cursor: () => ({ x: 0, y: 3 }) },
+		host: { clear: true },
 	});
+	const first = s.term.output.find(chunk => chunk.includes("welcome")) ?? "";
+	expect(first.indexOf("\x1b[2J")).toBeGreaterThanOrEqual(0);
+	expect(first.indexOf("\x1b[2J")).toBeLessThan(first.indexOf("welcome"));
 });

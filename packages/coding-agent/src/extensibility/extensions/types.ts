@@ -35,6 +35,7 @@ export {
 	type AssistantTextRenderContext,
 	type AssistantTextRenderer,
 	type TranscriptBlock,
+	type TranscriptEvent,
 	type TranscriptPresentation,
 	type TranscriptPresenter,
 } from "./render-types";
@@ -805,7 +806,7 @@ export interface ExtensionLiveStartOptions {
 	/** Realtime voice; defaults to the `live.voice` setting. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions, rendered with
+	 * Template replacing the bundled live instructions, rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;

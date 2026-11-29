@@ -147,23 +147,7 @@ describe("patch preview", () => {
 			state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
 			return Math.floor((state / 2 ** 32) * count);
 		};
-		const words = [
-			"alpha",
-			"beta",
-			"gamma",
-			"past",
-			"sessions,",
-			"x",
-			"=",
-			">=",
-			"(",
-			");",
-			"`judge`",
-			"é",
-			"日本語",
-			"😀",
-			"…",
-		];
+		const words = "alpha beta gamma past sessions, x = >= ( ); `judge` é 日本語 😀 …".split(" ");
 		const marks = ["items[-1]", "[-", "-]", "{+", "+}", "[", "-", "]", "{", "+", "}", "!", "\t", "  "];
 		let rows = 0;
 		for (let round = 0; round < 400; round++) {

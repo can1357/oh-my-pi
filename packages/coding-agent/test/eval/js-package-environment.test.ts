@@ -11,13 +11,15 @@ import { resolveJsPackageEnvironment } from "../../src/eval/js/package-installer
 import type { ToolSession } from "../../src/tools";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
-function makeSession(cwd: string, evalSessionId: string, options?: { autoProvision?: boolean }): ToolSession {
-	return {
+/** Executor options for a fresh eval session rooted at `cwd`. */
+function evalOptions(cwd: string, prefix: string, autoProvision = true): JsExecutorOptions {
+	const sessionId = `${prefix}:${crypto.randomUUID()}`;
+	const session: ToolSession = {
 		cwd,
 		hasUI: false,
 		settings: Settings.isolated({
 			"async.enabled": false,
-			"eval.autoProvision": options?.autoProvision ?? true,
+			"eval.autoProvision": autoProvision,
 			"task.isolation.enabled": false,
 			"task.enableLsp": true,
 		}),
@@ -28,13 +30,10 @@ function makeSession(cwd: string, evalSessionId: string, options?: { autoProvisi
 		getActiveModelString: () => "p/active",
 		getModelString: () => "p/fallback",
 		getArtifactsDir: () => null,
-		getSessionId: () => evalSessionId,
-		getEvalSessionId: () => evalSessionId,
+		getSessionId: () => sessionId,
+		getEvalSessionId: () => sessionId,
 	};
-}
-
-function executorOptions(session: ToolSession, sessionId: string): JsExecutorOptions {
-	return { cwd: session.cwd, sessionId, session };
+	return { cwd, sessionId, session };
 }
 
 function canResolve(specifier: string, fromDir: string): boolean {
@@ -80,13 +79,11 @@ describe("persistent JavaScript package environments", () => {
 
 	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {
 		using workspace = TempDir.createSync("@omp-js-package-policy-");
-		const sessionId = `js-package-policy:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId, { autoProvision: false });
 		const environment = resolveJsPackageEnvironment(workspace.path());
 		managedRoots.push(environment.root);
 
 		const result = await executeJs("", {
-			...executorOptions(session, sessionId),
+			...evalOptions(workspace.path(), "js-package-policy", false),
 			packages: ["package-that-must-not-be-fetched"],
 		});
 		expect(result.exitCode).toBe(1);
@@ -108,16 +105,14 @@ describe("persistent JavaScript package environments", () => {
 		await Bun.write(path.join(scriptDir.path(), "sibling.ts"), "export const amount = 2;\n");
 		await Bun.write(filename, source);
 
-		const sessionId = `js-file:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId);
-		const options = executorOptions(session, sessionId);
+		const options = evalOptions(workspace.path(), "js-file");
 		await executeJs("var fileSeed = 10;", options);
 		const first = await executeJs(source, { ...options, filename });
 		const second = await executeJs(source, { ...options, filename });
-		expect(first.exitCode).toBe(0);
-		expect(second.exitCode).toBe(0);
-		expect(first.output).not.toContain(source);
-		expect(second.output).not.toContain(source);
+		for (const result of [first, second]) {
+			expect(result.exitCode).toBe(0);
+			expect(result.output).not.toContain(source);
+		}
 
 		const reloadSource = "fileLoadedValue += 1; fileLoadedValue;";
 		await Bun.write(filename, reloadSource);
@@ -137,16 +132,12 @@ describe("persistent JavaScript package environments", () => {
 		const settingsState = beginSettingsTest();
 		setAgentDir(workspace.join("agent"));
 		try {
-			const sessionId = `js-package-missing:${crypto.randomUUID()}`;
-			const session = makeSession(workspace.path(), sessionId);
 			// The package must be missing from both roots the eval resolves from: the project and its fallback.
 			const { packageRoot } = resolveJsPackageEnvironment(workspace.path());
 			if (packageRoot === undefined) throw new Error("The managed JS package environment has no fallback root");
 			const specifier = ompOnlyPackage(workspace.path(), packageRoot);
-			const result = await executeJs(
-				`await import(${JSON.stringify(specifier)})`,
-				executorOptions(session, sessionId),
-			);
+			const options = evalOptions(workspace.path(), "js-package-missing");
+			const result = await executeJs(`await import(${JSON.stringify(specifier)})`, options);
 			expect(result.exitCode).toBe(1);
 			expect(result.output).toContain("JS package environment fallback");
 		} finally {

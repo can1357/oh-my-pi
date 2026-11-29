@@ -770,7 +770,7 @@ export interface CreateAgentSessionOptions {
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
-	/** Raw Handlebars template replacing the bundled default system prompt rendering. */
+	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
 	customSystemPrompt?: string;
@@ -1057,6 +1057,19 @@ export interface CreateAgentSessionOptions {
 	/** Keep `ask` advertised in a headless fork sharing a parent's tool-schema prefix; calls still fail without UI. */
 	advertiseHeadlessAsk?: boolean;
 	/**
+	 * Register the `vibe_*` tools in a fork of a vibe-mode parent (a `/tan` clone) so it keeps the
+	 * parent's tool-schema prefix; every call fails. Ignored for top-level sessions, which own the real
+	 * vibe tools.
+	 */
+	advertiseVibeTools?: boolean;
+	/**
+	 * Whether `read` treats an edit tool as available (hashline output and description), overriding the
+	 * value derived from {@link toolNames}. A `/tan` clone passes its parent's value: a vibe-mode parent
+	 * keeps `edit` registered but inactive, and its `read` schema must match for the clone to share the
+	 * parent's prompt cache.
+	 */
+	hasEditTool?: boolean;
+	/**
 	 * The user approves agent `cfg://` settings writes through the process-global
 	 * host (`setCfgApprovalHost`). Only the top-level TUI session sets this; every
 	 * other session gets no `cfg://` in its prompt and has writes refused. Default: false.
@@ -1318,7 +1331,7 @@ export interface BuildSystemPromptOptions {
 	contextFiles?: Array<{ path: string; content: string }>;
 	cwd?: string;
 	customPrompt?: string;
-	/** Raw Handlebars template replacing the bundled default system prompt rendering. */
+	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	appendPrompt?: string;
 	inlineToolDescriptors?: boolean;
@@ -1377,7 +1390,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 function isCustomTool(tool: CustomTool | ToolDefinition): tool is CustomTool {
 	// To distinguish, we mark converted tools with a hidden symbol property.
 	// If the tool doesn't have this marker, it's a CustomTool that needs conversion.
-	return !(tool as any).__isToolDefinition;
+	return !("__isToolDefinition" in tool);
 }
 
 function isLegacyBuiltinToolDefinition(tool: CustomTool | ToolDefinition): boolean {
@@ -2702,6 +2715,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasUI: options.hasUI ?? false,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
+			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,
 			// Explicit resolvers retain their existing pass-through contract. Ordinary
@@ -2732,6 +2746,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			get hasEditTool() {
+				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
 				return restrictToolNames
 					? requestedToolNames?.includes("edit") === true

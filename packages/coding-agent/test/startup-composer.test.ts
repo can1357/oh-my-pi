@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -110,10 +110,9 @@ describe("outer startup collaboration gate", () => {
 		});
 		setProjectDir(testSession.tempDir);
 		const activeSettings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
-		cfgStartupCheckUpdate.override(activeSettings, false);
+		for (const flag of [cfgStartupCheckUpdate, cfgStartupSetupWizard, cfgStartupShowSplash])
+			flag.override(activeSettings, false);
 		cfgStartupChangelogMode.override(activeSettings, "hidden");
-		cfgStartupSetupWizard.override(activeSettings, false);
-		cfgStartupShowSplash.override(activeSettings, false);
 		cfgMarketplaceAutoUpdate.override(activeSettings, "off");
 		installInMemoryRelay();
 		const publish = registry.publishCollabHost;
@@ -281,7 +280,9 @@ describe("startup prepaint frame", () => {
 	let settings: Settings;
 	let config: StartupPreferences;
 	let term: ModeTerminal;
-	let exit: ReturnType<typeof vi.fn>;
+	let exit: Mock<(code: number) => void>;
+	let cleanup: (() => Promise<void>) | undefined;
+	let mode: InteractiveMode | undefined;
 
 	beforeEach(async () => {
 		resetSettingsForTest();
@@ -300,6 +301,11 @@ describe("startup prepaint frame", () => {
 
 	afterEach(async () => {
 		stopPendingStartupComposer();
+		mode?.stop();
+		await mode?.shell.stop();
+		mode = undefined;
+		await cleanup?.();
+		cleanup = undefined;
 		vi.restoreAllMocks();
 		term?.dispose();
 		resetSettingsForTest();
@@ -335,43 +341,25 @@ describe("startup prepaint frame", () => {
 		return lease;
 	}
 
-	/** The interactive mode adopting `lease`'s started frame. */
-	function adopt(lease: ComposerLease, session: ConstructorParameters<typeof InteractiveMode>[0], version = "test") {
-		const mode = new InteractiveMode(session, version, undefined, undefined, undefined, undefined, lease.frame);
+	async function adopt(lease: ComposerLease, options: Parameters<typeof createTestSession>[0] = {}, version = "test") {
+		const fixture = await createTestSession({ inMemory: true, ...options });
+		cleanup = fixture.cleanup;
+		mode = new InteractiveMode(fixture.session, version, undefined, undefined, undefined, undefined, lease.frame);
 		lease.adopt();
-		return mode;
+		return { ...fixture, mode };
 	}
 
 	const screen = (): string => term.screen().join("\n");
 
-	it("keeps one live composer and terminal across handoff, holding Enter until the mode takes over", async () => {
+	it("holds Enter until adoption and keeps the live draft and terminal while applying final preferences", async () => {
 		const lease = await prepaint();
-		const host = lease.frame.shell.host;
-		expect(host).toBeDefined();
+		const startupHost = lease.frame.shell.host;
 		term.type("alpha");
 		term.press("enter");
 		await term.waitFor(() => lease.frame.composer.text() === "alpha");
 		await term.settle();
-		// Nothing submits before the interactive mode wires the pipeline.
 		expect(lease.frame.composer.text()).toBe("alpha");
-
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
-		try {
-			term.type(" beta");
-			await term.waitFor(() => mode.composer.text() === "alpha beta");
-			expect(mode.composer).toBe(lease.frame.composer);
-			expect(mode.shell.host).toBe(host);
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
-	});
-
-	it("adopts the live draft with final theme, keybindings, and submit behavior", async () => {
-		const lease = await prepaint();
-		term.type("alpha ");
+		term.type(" ");
 		term.paste("one\ntwo");
 		term.type(" omega");
 		term.press("left");
@@ -380,59 +368,49 @@ describe("startup prepaint frame", () => {
 
 		const expectedDraft = lease.frame.composer.expandedText();
 		const expectedCursor = lease.frame.composer.cursor();
-		const testSession = await createTestSession({
-			inMemory: true,
-			settingsOverrides: { symbolPreset: "ascii" },
-		});
-		let mode: InteractiveMode | undefined;
+		initTheme({ symbolPreset: "ascii" });
+		cfgComposerShape.set(settings, "box");
+		vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({ "app.clear": "ctrl+x" }));
+		const { mode } = await adopt(lease, { settingsOverrides: { symbolPreset: "ascii", "tui.motion": "none" } });
+		const pasteEnable = "\x1b[?5522h";
+		expect(term.memory.output.join("")).not.toContain(pasteEnable);
+		expect(mode.composer).toBe(lease.frame.composer);
+		await mode.init({ suppressWelcomeIntro: true });
 
-		try {
-			initTheme({ symbolPreset: "ascii" });
-			cfgComposerShape.set(settings, "box");
-			vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({ "app.clear": "ctrl+x" }));
-			mode = adopt(lease, testSession.session);
-			const host = mode.shell.host;
-			expect(mode.composer).toBe(lease.frame.composer);
-			await mode.init({ suppressWelcomeIntro: true });
+		expect(mode.shell.host).toBe(startupHost);
+		expect(term.memory.output.join("").split(pasteEnable)).toHaveLength(2);
+		expect(lease.frame.spinnerInterval.peek()).toBe(0);
+		expect(lease.frame.reduceMotion.peek()).toBe(true);
+		expect(mode.composer.expandedText()).toBe(expectedDraft);
+		expect(mode.composer.cursor()).toBe(expectedCursor);
+		// The box shape in the ascii preset.
+		await term.waitFor(rows => rows.some(row => row.trimStart().startsWith("+")));
+		expect(screen()).not.toContain("╭");
 
-			expect(mode.shell.host).toBe(host);
-			expect(mode.composer.expandedText()).toBe(expectedDraft);
-			expect(mode.composer.cursor()).toBe(expectedCursor);
-			// The box shape in the ascii preset.
-			await term.waitFor(rows => rows.some(row => row.trimStart().startsWith("+")));
-			expect(screen()).not.toContain("╭");
+		term.press("ctrl+c");
+		await term.settle();
+		expect(mode.composer.expandedText()).toBe(expectedDraft);
+		term.press("ctrl+x");
+		await term.waitFor(() => mode!.composer.text() === "");
+		term.type("ready");
+		await term.waitFor(() => mode!.composer.text() === "ready");
 
-			term.press("ctrl+c");
-			await term.settle();
-			expect(mode.composer.expandedText()).toBe(expectedDraft);
-			term.press("ctrl+x");
-			await term.waitFor(() => mode!.composer.text() === "");
-			term.type("ready");
-			await term.waitFor(() => mode!.composer.text() === "ready");
-
-			const submitted = mode.getUserInput();
-			term.press("enter");
-			expect(await submitted).toEqual(expect.objectContaining({ text: "ready" }));
-			expect(mode.composer.text()).toBe("");
-		} finally {
-			mode?.stop();
-			await mode?.shell.stop();
-			await testSession.cleanup();
-			initTheme();
-		}
+		const submitted = mode.getUserInput();
+		term.press("enter");
+		expect(await submitted).toEqual(expect.objectContaining({ text: "ready" }));
+		expect(mode.composer.text()).toBe("");
 	});
 
 	it("keeps submit gated during initialization, then dispatches with steer", async () => {
 		const lease = await prepaint();
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
+		const { mode, session } = await adopt(lease);
 		const enteredInit = Promise.withResolvers<void>();
 		const releaseInit = Promise.withResolvers<void>();
 		vi.spyOn(mode, "refreshSlashCommandState").mockImplementation(async () => {
 			enteredInit.resolve();
 			await releaseInit.promise;
 		});
-		const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 
 		try {
 			const initializing = mode.init({ suppressWelcomeIntro: true });
@@ -441,9 +419,7 @@ describe("startup prepaint frame", () => {
 			term.press("enter");
 			await term.waitFor(() => mode.composer.text() === "alpha");
 			await term.settle();
-
 			expect(prompt).not.toHaveBeenCalled();
-			expect(mode.composer.text()).toBe("alpha");
 
 			releaseInit.resolve();
 			await initializing;
@@ -456,75 +432,31 @@ describe("startup prepaint frame", () => {
 			expect(mode.composer.text()).toBe("");
 		} finally {
 			releaseInit.resolve();
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
-	});
-
-	it("turns kitty enhanced paste on when the interactive mode adopts an already started frame", async () => {
-		// The prepaint starts the terminal before InteractiveMode wires the input
-		// controller, so enhanced paste (ESC[?5522h) cannot wait for a start event.
-		const lease = await prepaint();
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
-		const written = () => term.memory.output.join("");
-
-		try {
-			expect(written()).not.toContain("\x1b[?5522h");
-			await mode.init({ suppressWelcomeIntro: true });
-			expect(written().split("\x1b[?5522h")).toHaveLength(2);
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
-	});
-
-	it("applies tui.motion to an adopted prepaint frame's renderer", async () => {
-		const lease = await prepaint();
-		const testSession = await createTestSession({ inMemory: true, settingsOverrides: { "tui.motion": "none" } });
-		const mode = adopt(lease, testSession.session);
-		try {
-			await mode.init({ suppressWelcomeIntro: true });
-			expect(lease.frame.spinnerInterval.peek()).toBe(0);
-			expect(lease.frame.reduceMotion.peek()).toBe(true);
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
 		}
 	});
 
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {
 		const lease = await prepaint();
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
+		const { mode, session } = await adopt(lease);
 		const turn = Promise.withResolvers<boolean>();
-		const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 
-		try {
-			await mode.init({ suppressWelcomeIntro: true });
+		await mode.init({ suppressWelcomeIntro: true });
 
-			// The `omp "prompt"` launch shape: the CLI message is dispatched after
-			// init and its first turn is still in flight when the user types. The
-			// input loop has not reached getUserInput yet.
-			prompt.mockReturnValueOnce(turn.promise);
-			const initialTurn = testSession.session.prompt("count to 25", { streamingBehavior: "steer" });
+		// The `omp "prompt"` launch shape: the CLI message is dispatched after
+		// init and its first turn is still in flight when the user types. The
+		// input loop has not reached getUserInput yet.
+		prompt.mockReturnValueOnce(turn.promise);
+		const initialTurn = session.prompt("count to 25", { streamingBehavior: "steer" });
 
-			term.type("also add tests");
-			term.press("enter");
-			await term.waitFor(() => prompt.mock.calls.length >= 2);
-			expect(prompt).toHaveBeenCalledWith("also add tests", expect.objectContaining({ streamingBehavior: "steer" }));
-			expect(mode.composer.text()).toBe("");
+		term.type("also add tests");
+		term.press("enter");
+		await term.waitFor(() => prompt.mock.calls.length >= 2);
+		expect(prompt).toHaveBeenCalledWith("also add tests", expect.objectContaining({ streamingBehavior: "steer" }));
+		expect(mode.composer.text()).toBe("");
 
-			turn.resolve(true);
-			await initialTurn;
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
+		turn.resolve(true);
+		await initialTurn;
 	});
 
 	it("stops an unadopted prepaint frame on dispose, and leaves an adopted one running", async () => {
@@ -547,23 +479,16 @@ describe("startup prepaint frame", () => {
 		lease.frame.composer.setText(Array.from({ length: 18 }, (_, index) => `line-${index}`).join("\n"));
 		await term.waitFor(() => lease.frame.composer.text().includes("line-17"));
 		const draft = lease.frame.composer.expandedText();
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
+		const { mode } = await adopt(lease);
 
-		try {
-			await mode.init({ suppressWelcomeIntro: true });
-			await term.settle();
-			expect(mode.composer.expandedText()).toBe(draft);
-			expect(draft.split("\n")).toHaveLength(18);
-			const visible = term.screen().filter(row => row.includes("line-"));
-			expect(visible.length).toBeGreaterThan(0);
-			expect(visible.length).toBeLessThanOrEqual(4);
-			expect(screen()).not.toContain("Starting OMP");
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+		expect(mode.composer.expandedText()).toBe(draft);
+		expect(draft.split("\n")).toHaveLength(18);
+		const visible = term.screen().filter(row => row.includes("line-"));
+		expect(visible.length).toBeGreaterThan(0);
+		expect(visible.length).toBeLessThanOrEqual(4);
+		expect(screen()).not.toContain("Starting OMP");
 	});
 
 	it("clears a startup draft on Ctrl+C, then exits on the next before the mode takes over", async () => {
@@ -597,65 +522,45 @@ describe("startup prepaint frame", () => {
 
 	it("keeps the emergency exit live after adoption until interactive handlers replace it", async () => {
 		const lease = await prepaint();
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
-		try {
-			// InputController.setupKeyHandlers() has not run yet; a stalled startup must
-			// still honor Ctrl+D so a raw-mode user can abort.
-			term.press("ctrl+d");
-			await term.waitFor(() => exit.mock.calls.length > 0);
-			expect(exit).toHaveBeenCalledWith(0);
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
-	});
-
-	it("renders the complete interactive welcome scene on the first frame, keeping the composer row as it updates", async () => {
-		const lease = await prepaint({ columns: 80, rows: 32, version: "9.9.9", preferences: { quiet: false } });
-		await term.waitFor(rows => rows.some(row => row.includes("v9.9.9")));
-		expect(screen()).not.toContain("Starting OMP");
-		const composerRow = term.screen().findLastIndex(row => row.trim() !== "");
-		lease.frame.welcome.version.set("10.0.0-authoritative");
-		await term.waitFor(rows => rows.some(row => row.includes("v10.0.0-authoritative")));
-		expect(term.screen().findLastIndex(row => row.trim() !== "")).toBe(composerRow);
-		await lease.frame.shell.stop();
+		await adopt(lease);
+		// InputController.setupKeyHandlers() has not run yet; a stalled startup must
+		// still honor Ctrl+D so a raw-mode user can abort.
+		term.press("ctrl+d");
+		await term.waitFor(() => exit.mock.calls.length > 0);
+		expect(exit).toHaveBeenCalledWith(0);
 	});
 
 	it("adopted welcome survives handoff with authoritative data", async () => {
 		// The prepaint's speculative version; InteractiveMode's is authoritative.
 		const lease = await prepaint({ columns: 80, rows: 32, version: "9.9.8", preferences: { quiet: false } });
 		await term.waitFor(rows => rows.some(row => row.includes("v9.9.8")));
+		expect(screen()).not.toContain("Starting OMP");
 		const prepaintComposerRow = term.screen().findLastIndex(row => row.trim() !== "");
+		lease.frame.welcome.version.set("9.9.8-predicted");
+		await term.waitFor(rows => rows.some(row => row.includes("v9.9.8-predicted")));
+		expect(term.screen().findLastIndex(row => row.trim() !== "")).toBe(prepaintComposerRow);
 
 		term.type("draft message");
 		await term.waitFor(() => lease.frame.composer.text() === "draft message");
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session, "9.9.9");
+		const { mode } = await adopt(lease, {}, "9.9.9");
 
-		try {
-			term.type(" between");
-			await term.waitFor(() => mode.composer.text() === "draft message between");
-			await mode.init({ suppressWelcomeIntro: true });
-			await term.waitFor(rows => rows.some(row => row.includes("v9.9.9")));
-			await term.settle();
+		term.type(" between");
+		await term.waitFor(() => mode.composer.text() === "draft message between");
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(rows => rows.some(row => row.includes("v9.9.9")));
+		await term.settle();
 
-			expect(mode.composer.expandedText()).toBe("draft message between");
-			const output = screen();
-			expect(output).not.toContain("v9.9.8");
-			expect((output.match(/v9\.9\.9/g) || []).length).toBe(1);
-			expect(term.screen().findLastIndex(row => row.trim() !== "")).toBe(prepaintComposerRow);
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
+		expect(mode.composer.expandedText()).toBe("draft message between");
+		const output = screen();
+		expect(output).not.toContain("v9.9.8");
+		expect((output.match(/v9\.9\.9/g) || []).length).toBe(1);
+		expect(term.screen().findLastIndex(row => row.trim() !== "")).toBe(prepaintComposerRow);
 	});
 
-	it("draws the predicted status bar before the session exists, then the live one", async () => {
+	it.each([false, true])("hands the predicted status bar to the live session (Tern=%s)", async tern => {
+		if (tern) cfgComposerTokenRate.set(settings, true);
 		const lease = await prepaint({
-			columns: 100,
+			tern,
 			status: {
 				settings: { preset: "default" },
 				facts: {
@@ -667,45 +572,11 @@ describe("startup prepaint frame", () => {
 				},
 			},
 		});
-		await term.waitFor(rows => rows.some(row => row.includes("Prophet 9")));
-
-		const testSession = await createTestSession({ inMemory: true });
-		const mode = adopt(lease, testSession.session);
-		try {
-			await mode.init({ suppressWelcomeIntro: true });
-			await term.waitFor(rows => !rows.some(row => row.includes("Prophet 9")));
-		} finally {
-			mode.stop();
-			await mode.shell.stop();
-			await testSession.cleanup();
-		}
-	});
-
-	it("hands a natively drawn predicted bar to the live one with the rate readout on", async () => {
-		// Tern mirrors the bar's slots the moment they change: the rate readout reads the viewed
-		// session while the mode is still being built.
-		cfgComposerTokenRate.set(settings, true);
-		const lease = await prepaint({
-			tern: true,
-			status: {
-				settings: { preset: "default" },
-				facts: {
-					model: { id: "prophet-9", name: "Prophet 9", thinking: true, contextWindow: 200_000 },
-					usingSubscription: false,
-					autoCompact: true,
-					context: { tokens: 6_000, window: 200_000, percent: 3 },
-				},
-			},
-		});
-		const testSession = await createTestSession({ inMemory: true });
-		try {
-			expect(lease.frame.shell.native()).toBe(true);
-			const mode = adopt(lease, testSession.session);
-			mode.stop();
-		} finally {
-			await lease.frame.shell.stop();
-			await testSession.cleanup();
-		}
+		if (tern) expect(lease.frame.shell.native()).toBe(true);
+		else await term.waitFor(rows => rows.some(row => row.includes("Prophet 9")));
+		const { mode } = await adopt(lease);
+		await mode.init({ suppressWelcomeIntro: true });
+		if (!tern) await term.waitFor(rows => !rows.some(row => row.includes("Prophet 9")));
 	});
 
 	it("preferences feed applies quiet mode", async () => {
@@ -743,69 +614,24 @@ describe("startup prepaint frame", () => {
 		await term.waitFor(() => !term.engine.isMainScreen);
 	});
 
-	// Cold launch first clears native history while painting the prepaint welcome.
-	// Once InteractiveMode is ready, a normal replay can offer resumed transcript
-	// rows and repaint the viewport without another destructive reset. On conhost a
-	// second ED3-then-ED2 reset would archive the prepaint frame into scrollback
-	// after ED3 already ran, leaving a stale welcome above the live UI (#9597).
-	describe("cold-launch native history reset", () => {
-		// Every destructive reset emits one erase-scrollback (ED3). Count that
-		// operation without coupling to the ED2/ED3 ordering.
-		const ERASE_SCROLLBACK = "\x1b[3J";
-
-		/** Erase-scrollback operations in `output`. */
-		function countResets(output: readonly string[]): number {
-			const all = output.join("");
-			let n = 0;
-			for (let i = all.indexOf(ERASE_SCROLLBACK); i !== -1; i = all.indexOf(ERASE_SCROLLBACK, i + 1)) n++;
-			return n;
+	// A second ED3 during replay archives the old welcome into conhost scrollback (#9597).
+	it.each([false, true])("clears native history only once on cold launch (resuming=%s)", async resuming => {
+		const lease = await prepaint({ rows: 30, version: "18.0.4" });
+		const { mode, sessionManager } = await adopt(lease, {}, "18.0.4");
+		if (resuming) {
+			sessionManager.appendMessage(userMsg("resume marker question"));
+			sessionManager.appendMessage(assistantMsg("resume marker answer"));
 		}
-
-		// `resuming` mirrors `main.ts` `runInteractiveMode`: `false` on a plain `omp`
-		// launch, `true` for --continue/--resume/--fork.
-		async function coldLaunch(resuming: boolean): Promise<{
-			resets: number;
-			welcomeRows: number;
-			scrollBuffer: string;
-		}> {
-			const lease = await prepaint({ rows: 30, version: "18.0.4" });
-			const testSession = await createTestSession({ inMemory: true });
-			if (resuming) {
-				testSession.sessionManager.appendMessage(userMsg("resume marker question"));
-				testSession.sessionManager.appendMessage(assistantMsg("resume marker answer"));
-			}
-			const mode = adopt(lease, testSession.session, "18.0.4");
-			try {
-				await mode.init({ suppressWelcomeIntro: resuming, clearInitialTerminalHistory: true });
-				await mode.renderInitialMessages({ preserveExistingChat: true });
-				if (resuming) await term.waitFor(() => term.text().includes("resume marker answer"));
-				await term.settle();
-				const rows = term.text().split("\n");
-				return {
-					resets: countResets(term.memory.output),
-					welcomeRows: rows.filter(l => l.includes("18.0.4")).length,
-					scrollBuffer: rows.join("\n"),
-				};
-			} finally {
-				mode.stop();
-				await mode.shell.stop();
-				await testSession.cleanup();
-			}
-		}
-
-		it("clears native history once on a fresh launch, leaving one welcome header", async () => {
-			const { resets, welcomeRows } = await coldLaunch(false);
-			// The first clear already owns the final welcome frame; the replay must not
-			// clear again, or conhost promotes that frame into scrollback (duplicate).
-			expect(resets).toBe(1);
-			expect(welcomeRows).toBe(1);
-		});
-
-		it("replays a resumed transcript without clearing native history again", async () => {
-			const { resets, scrollBuffer, welcomeRows } = await coldLaunch(true);
-			expect(resets).toBe(1);
-			expect(scrollBuffer).toContain("resume marker answer");
-			expect(welcomeRows).toBe(1);
-		});
+		await mode.init({ suppressWelcomeIntro: resuming, clearInitialTerminalHistory: true });
+		await mode.renderInitialMessages({ preserveExistingChat: true });
+		if (resuming) await term.waitFor(() => term.text().includes("resume marker answer"));
+		await term.settle();
+		expect(term.memory.output.join("").split("\x1b[3J")).toHaveLength(2);
+		expect(
+			term
+				.text()
+				.split("\n")
+				.filter(line => line.includes("18.0.4")),
+		).toHaveLength(1);
 	});
 });

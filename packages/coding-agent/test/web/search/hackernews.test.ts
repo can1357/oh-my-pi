@@ -7,12 +7,8 @@ import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types"
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
-const { modelRegistry, model: hackerNewsModel } = (() => {
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("web", "hackernews");
-	if (!model) throw new Error("Expected bundled web/hackernews model");
-	return { modelRegistry, model };
-})();
+const modelRegistry = new ModelRegistry(authStorage);
+const hackerNewsModel = modelRegistry.find("web", "hackernews")!;
 
 afterAll(() => {
 	authStorage.close();
@@ -28,10 +24,7 @@ function captureFetch(hits: { story?: Hit[]; comment?: Hit[] } = {}, status = 20
 		urls.push(url);
 		const kind = url.searchParams.get("tags") === "comment" ? "comment" : "story";
 		return Promise.resolve(
-			new Response(JSON.stringify(status === 200 ? { hits: hits[kind] ?? [] } : { message: "Too many requests" }), {
-				status,
-				headers: { "Content-Type": "application/json" },
-			}),
+			Response.json(status === 200 ? { hits: hits[kind] ?? [] } : { message: "Too many requests" }, { status }),
 		);
 	};
 	return { fetchMock, urls };
@@ -190,10 +183,7 @@ describe("Hacker News search provider", () => {
 	});
 
 	it("surfaces a non-2xx response as a provider error carrying the status", async () => {
-		const capture = captureFetch({}, 429);
-
-		const failure = searchHackerNews(makeParams("tern", capture.fetchMock));
-
+		const failure = searchHackerNews(makeParams("tern", captureFetch({}, 429).fetchMock));
 		await expect(failure).rejects.toBeInstanceOf(SearchProviderError);
 		await expect(failure).rejects.toMatchObject({ provider: "hackernews", status: 429 });
 	});

@@ -1,10 +1,4 @@
-/**
- * The model switcher's terminal look (`term.look = "omp.model-picker"`): a
- * framed sheet titled "Switch Model" (red frame and "Switch Task Model" in
- * task mode) over a status row (what a pick does, or the catalog error, then
- * the highlighted model's thinking level in its color), the model list
- * (`styles/pickers/model-browser`), and the mode's key hints.
- */
+/** The model switcher (`omp.model-picker`): a framed sheet over a status row, the model list and key hints. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, type PickerTerm, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";

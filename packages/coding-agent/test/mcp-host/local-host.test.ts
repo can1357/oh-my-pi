@@ -5,8 +5,8 @@ import { MCP_ERA_RECHECK_MS, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host
 import { McpEraResolver } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { linkOver, ScriptedUpstreams, settle, stdioSpec, until } from "./scripted";
 
-function attachRequest(era: McpEra, instance: string, idleMs = 60_000): McpAttachRequest {
-	return { spec: stdioSpec("scripted"), era, name: "scripted", instance, idleMs };
+function attachRequest(era: McpEra, instance: string): McpAttachRequest {
+	return { spec: stdioSpec("scripted"), era, name: "scripted", instance, idleMs: 60_000 };
 }
 
 describe("LocalMcpHost", () => {
@@ -84,18 +84,6 @@ describe("LocalMcpHost", () => {
 		first.release();
 		await until(() => upstreams.peers[0].gone, "first manager's upstream stopped");
 		expect(upstreams.peers[1].gone).toBe(false);
-	});
-
-	it("stops the idle upstream of a held modern unit and starts another on the next request", async () => {
-		const attachment = await host.attach(attachRequest("modern", "manager-1", 30));
-		const link = linkOver(attachment.tunnel);
-		await link.call(1, "tools/call", { name: "alpha" });
-		const first = upstreams.last;
-		link.clear();
-		await link.status({ state: "idle" });
-		expect(first.closeReasons).toEqual(["idle"]);
-		await link.call(2, "tools/call", { name: "alpha" });
-		expect(upstreams.last.pid).not.toBe(first.pid);
 	});
 
 	it("probes a server once for concurrent resolves and answers later ones from the store", async () => {

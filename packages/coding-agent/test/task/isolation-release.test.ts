@@ -10,7 +10,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
-import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const tempRoots: string[] = [];
 /** Order of worktree captures and the run's IRC wake release. */
@@ -21,24 +21,6 @@ afterEach(async () => {
 	events = [];
 	await Promise.all(tempRoots.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
-
-function result(id: string): SingleResult {
-	return {
-		index: 0,
-		id,
-		agent: "task",
-		agentSource: "bundled",
-		task: "Do work",
-		assignment: "Do work",
-		exitCode: 0,
-		output: "done",
-		stderr: "",
-		truncated: false,
-		durationMs: 1,
-		tokens: 0,
-		requests: 0,
-	};
-}
 
 /**
  * Runs a kept-alive branch-mode isolated agent whose workspace delta is
@@ -53,6 +35,7 @@ async function commitsAcrossRelease(
 ): Promise<number> {
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
+	const result = taskResult(id, "task", { output: "done", durationMs: 1, requests: 0 });
 	const baseline = {
 		root: { repoRoot: "/repo", headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
 		nested: [],
@@ -96,23 +79,17 @@ async function commitsAcrossRelease(
 			reviveSession: async () => session,
 			onRelease: options.onRelease,
 		});
-		return result(options.id);
+		return result;
 	});
 
 	await runIsolatedSubprocess({
-		baseOptions: {
-			cwd: "/repo",
-			agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
-			task: "Do work",
-			index: 0,
-			id,
-		},
+		baseOptions: executorOptions(id, { cwd: "/repo" }),
 		context: { repoRoot: "/repo" },
 		openWorkspace: nativeWorkspace(undefined),
 		agentId: id,
 		mergeMode: "branch",
 		artifactsDir,
-		buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+		buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
 	});
 	if (options.afterRun) await options.afterRun();
 	else await AgentLifecycleManager.global().release(id);
@@ -122,12 +99,11 @@ async function commitsAcrossRelease(
 describe("isolated agent release", () => {
 	const patch = "diff --git a/task.txt b/task.txt\n+work\n";
 
-	it("does not re-commit a workspace that is unchanged since the run-end branch", async () => {
-		expect(await commitsAcrossRelease("ReleaseUnchanged", patch, patch)).toBe(1);
-	});
-
-	it("commits follow-up work made after the run-end branch", async () => {
-		expect(await commitsAcrossRelease("ReleaseChanged", patch, `${patch}+follow-up\n`)).toBe(2);
+	it.each([
+		["ReleaseUnchanged", patch, 1],
+		["ReleaseChanged", `${patch}+follow-up\n`, 2],
+	] as const)("commits only changed work on release (%s)", async (id, releasePatch, commits) => {
+		expect(await commitsAcrossRelease(id, patch, releasePatch)).toBe(commits);
 	});
 
 	it("lets held peer messages wake the agent only after the run-end branch is committed", async () => {

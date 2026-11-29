@@ -410,6 +410,20 @@ export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sess
 }
 
 /**
+ * Whether a judge-gated feature set to `mode` is on: `on` and `off` decide, and `auto` follows
+ * {@link hasNativeJudge}. Gates `find` (`find.enabled`) and the act helpers (`act.enabled`).
+ */
+export function judgeGateOpen(
+	mode: "auto" | "on" | "off",
+	settings: Settings,
+	registry: ModelRegistry | undefined,
+	sessionModel?: Model,
+): boolean {
+	if (mode !== "auto") return mode === "on";
+	return registry !== undefined && hasNativeJudge(settings, registry, sessionModel);
+}
+
+/**
  * Why the `judge` role, which routes to a native backend, has no usable candidate left: every candidate
  * is under an active rejection (a native chain gets no session fallback), rendered as `<route> <reason>`
  * for the first native one. Undefined when the chain has no native candidate or any candidate still works.

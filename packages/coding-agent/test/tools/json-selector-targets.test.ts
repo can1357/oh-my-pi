@@ -3,17 +3,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import { Settings } from "../../src/config/settings";
 import { resolveLocalUrlToPath } from "../../src/internal-urls";
 import type { ToolSession } from "../../src/sdk";
 import { ReadTool } from "../../src/tools/read";
-
-function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(block => block.type === "text")
-		.map(block => block.text ?? "")
-		.join("\n");
-}
+import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 describe("JSON selector target admission", () => {
 	let dir: string;
@@ -21,14 +14,10 @@ describe("JSON selector target admission", () => {
 
 	beforeAll(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-json-target-"));
-		const session: ToolSession = {
-			cwd: dir,
-			hasUI: false,
+		const session: ToolSession = toolSession(dir, {
 			enableLsp: false,
-			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		};
+		});
 		tool = new ReadTool(session);
 	});
 
@@ -121,14 +110,12 @@ describe("JSON selector target admission", () => {
 	it("queries a local URL backup while preserving its internal source identity", async () => {
 		const options = { getArtifactsDir: () => dir, getSessionId: () => "backup-query" };
 		await Bun.write(resolveLocalUrlToPath("local://config.json.bak", options), '{"ok":true}');
-		const locatedTool = new ReadTool({
-			cwd: dir,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-			localProtocolOptions: options,
-		});
+		const locatedTool = new ReadTool(
+			toolSession(dir, {
+				getSessionSpawns: () => "*",
+				localProtocolOptions: options,
+			}),
+		);
 		const uri = "local://config.json.bak?q=.ok";
 		const result = await locatedTool.execute("local-backup", { path: uri });
 		expect(textOf(result)).toBe("true");

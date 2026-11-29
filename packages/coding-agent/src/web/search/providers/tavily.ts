@@ -5,6 +5,7 @@
  * optional synthesized answer.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { asRecord } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery } from "../query";
@@ -38,11 +39,6 @@ interface TavilySearchResponse {
 	answer?: unknown;
 	results?: unknown;
 	request_id?: unknown;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	if (typeof value !== "object" || value === null) return null;
-	return value as Record<string, unknown>;
 }
 
 function getErrorMessage(value: unknown): string | null {

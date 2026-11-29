@@ -1,23 +1,10 @@
 /**
- * The app's theme service: one pi-tui {@link ThemeController} that publishes
- * the active theme to `currentTheme()`.
- *
- * - Settings drive it: the dark/light theme slots, the symbol preset and
- *   color-blind mode (the `effect(...)` registrations in `modes/settings.ts`
- *   call {@link setThemeSlot}, {@link setSymbolPreset}, {@link setColorBlindMode}).
- *   Values that arrive before {@link initTheme} are remembered and used by it.
- * - The terminal drives auto mode, color depth and emoji glyph forms: {@link followTerminal}
- *   feeds driver capabilities (appearance, color support, emoji support) to the controller.
- *   Before a driver runs, the environment's capabilities stand in.
- * - Explicit switches ({@link setTheme}) leave auto mode until
- *   {@link enableAutoTheme}; the theme picker previews with
- *   {@link previewTheme} and ends the preview with {@link endThemePreview}.
- * - With `watch`, the active custom theme file reloads when it changes.
- *
- * Non-reactive callers (CLI output, commands) read `currentTheme()` at use
- * time; reactive UI reads it inside painters and components, which repaint on
- * every switch. {@link onThemeChange} tells the shell whether a switch was
- * transient (preview, terminal appearance) or should also redraw history.
+ * The app's theme service: one pi-tui {@link ThemeController} publishing the active theme to
+ * `currentTheme()`. Settings feed the slots, symbol preset and color-blind mode (remembered when
+ * set before {@link initTheme}); {@link followTerminal} feeds auto mode, color depth and emoji
+ * forms (the environment's capabilities stand in until a driver runs); {@link setTheme} leaves
+ * auto mode until {@link enableAutoTheme}. {@link onThemeChange} tells the shell whether a switch
+ * was transient (preview, terminal appearance) or should also redraw history.
  */
 import * as path from "node:path";
 import { getCustomThemesDir } from "@oh-my-pi/pi-utils/dirs";
@@ -55,21 +42,14 @@ export interface ThemeInitOptions extends ThemePreferences {
 	readonly watch?: boolean;
 	/** The terminal to follow until {@link followTerminal} attaches a driver (default: the environment's). */
 	readonly capabilities?: ThemeCapabilities;
-	/**
-	 * The background's appearance until a terminal reports it, in place of the environment's guess
-	 * (the startup frame passes what the terminal reported last launch).
-	 */
+	/** The background's appearance until a terminal reports it (default: the environment's guess). */
 	readonly appearance?: "dark" | "light";
 }
 
 /** A published theme switch. */
 export interface ThemeChange {
 	readonly cause: ThemeChangeCause;
-	/**
-	 * A transient repaint (preview or its end, terminal appearance or depth):
-	 * the live UI repaints, history already written stays as it is. Other
-	 * switches also redraw history so scrolled-back output matches.
-	 */
+	/** Transient (preview, terminal appearance or depth): only the live UI repaints, not history. */
 	readonly ephemeral: boolean;
 }
 

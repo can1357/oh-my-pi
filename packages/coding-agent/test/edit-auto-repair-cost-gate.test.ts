@@ -11,7 +11,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { rejectionOf } from "./helpers/rejection";
 
 const PREV = ["export function beta(b: number): number {", "\tconst doubled = b * 2;", "\treturn doubled;", "}"].join(
 	"\n",
@@ -61,71 +60,54 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-describe("edit auto-repair cost cap", () => {
-	it("does not send another repair request when the cap is reached before the retry", async () => {
-		using tempDir = TempDir.createSync("@omp-edit-repair-cost-");
-		const filePath = path.join(tempDir.path(), "sample.ts");
-		await Bun.write(filePath, BROKEN);
+/** Run one auto-repair of a broken file; `respond` answers each provider call (1-based). */
+async function repairWith(session: ToolSession, respond: (call: number) => AssistantMessage) {
+	using tempDir = TempDir.createSync("@omp-edit-repair-");
+	const filePath = path.join(tempDir.path(), "sample.ts");
+	await Bun.write(filePath, BROKEN);
+	let providerCalls = 0;
+	vi.spyOn(ai, "completeSimple").mockImplementation(() => Promise.resolve(respond(++providerCalls)));
+	const outcome = await attemptEditAutoRepair({
+		session,
+		snapshot: { path: filePath, prev: PREV, next: BROKEN },
+		writethrough: () => {
+			throw new Error("repair wrote a file it should not have");
+		},
+	}).then(
+		repaired => ({ repaired, error: undefined as unknown }),
+		(error: unknown) => ({ repaired: undefined, error }),
+	);
+	return { ...outcome, providerCalls };
+}
 
+describe("edit auto-repair", () => {
+	it("does not send another repair request when the cost cap is reached before the retry", async () => {
 		const settings = Settings.isolated({ "edit.autoRepair.enabled": true, "session.maxCost": 1 });
 		const costGate = new CostGate(settings, 0, () => {});
-		const session = repairSession(settings, { costGate });
-
-		// The first attempt is billed $0.40 and fails transiently, so the repair
-		// retries. A sibling request spends $0.70 while that attempt is in flight.
-		// Only a repair that records the failed attempt's cost before deciding to
-		// retry sees $1.10 against the $1 cap and refuses the second request.
-		let providerCalls = 0;
-		vi.spyOn(ai, "completeSimple").mockImplementation(() => {
-			providerCalls += 1;
-			if (providerCalls === 1) costGate.record(0.7);
-			return Promise.resolve(billedOverload(0.4));
+		// The first attempt is billed $0.40 and fails transiently while a sibling request spends
+		// $0.70. Only a repair that records the failed attempt's cost before deciding to retry sees
+		// $1.10 against the $1 cap and refuses the second request.
+		const { error, providerCalls } = await repairWith(repairSession(settings, { costGate }), call => {
+			if (call === 1) costGate.record(0.7);
+			return billedOverload(0.4);
 		});
-
-		const error = await rejectionOf(
-			attemptEditAutoRepair({
-				session,
-				snapshot: { path: filePath, prev: PREV, next: BROKEN },
-				writethrough: () => {
-					throw new Error("repair wrote the file after the cap was reached");
-				},
-			}),
-		);
-
 		expect(providerCalls).toBe(1);
 		expect(error).toBeInstanceOf(CostCapError);
 		expect(costGate.spent).toBeCloseTo(1.1, 10);
 	}, 20_000);
-});
 
-describe("edit auto-repair usage journal", () => {
 	it("journals every billed repair attempt once as `edit-repair`, the retried failure included", async () => {
-		using tempDir = TempDir.createSync("@omp-edit-repair-journal-");
-		const filePath = path.join(tempDir.path(), "sample.ts");
-		await Bun.write(filePath, BROKEN);
-
 		const sessionManager = SessionManager.inMemory();
 		const session = repairSession(Settings.isolated({ "edit.autoRepair.enabled": true }), { sessionManager });
-
-		// The first request fails transiently and is replaced by its retry; neither
-		// request's candidate parses, so the repair gives up after its feedback retry.
-		let providerCalls = 0;
-		vi.spyOn(ai, "completeSimple").mockImplementation(() => {
-			providerCalls += 1;
-			if (providerCalls === 1) return Promise.resolve(billedOverload(0.4));
+		// The first request fails transiently and is replaced by its retry; neither candidate parses,
+		// so the repair gives up after its feedback retry.
+		const { repaired, error } = await repairWith(session, call => {
+			if (call === 1) return billedOverload(0.4);
 			const unusable = createAssistantMessage("(((");
 			unusable.usage.cost.total = 0.1;
-			return Promise.resolve(unusable);
+			return unusable;
 		});
-
-		const repaired = await attemptEditAutoRepair({
-			session,
-			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				throw new Error("repair wrote a candidate that does not parse");
-			},
-		});
-
+		expect(error).toBeUndefined();
 		expect(repaired).toBeUndefined();
 		const journaled = sessionManager
 			.getEntries()
