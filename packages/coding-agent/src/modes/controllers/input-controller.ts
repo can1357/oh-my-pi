@@ -371,6 +371,55 @@ export class InputController {
 		composer.relinkImages();
 	}
 
+	/**
+	 * Hands a failed submission back to the editor (images first, then the collapsed text so
+	 * chip tokens survive) and reports the error, so the user can retry the draft.
+	 */
+	#restoreFailedSubmission(
+		text: string,
+		images: readonly ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		error: unknown,
+	): void {
+		if (images && images.length > 0) {
+			this.#setPendingImages([...images], imageLinks ? [...imageLinks] : images.map(() => undefined));
+		}
+		this.ctx.composer.setCollapsedText(text);
+		this.ctx.showError(error instanceof Error ? error.message : String(error));
+	}
+
+	/**
+	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
+	 * Resolves whether it was forwarded to the model; a rejection restores the draft and resolves `undefined`.
+	 */
+	async #promptSteer(
+		text: string,
+		images: ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+	): Promise<boolean | undefined> {
+		try {
+			return await this.ctx.withLocalSubmission(
+				text,
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
+				{ imageCount: images?.length ?? 0 },
+			);
+		} catch (error) {
+			this.#restoreFailedSubmission(text, images, imageLinks, error);
+			return undefined;
+		}
+	}
+
+	/**
+	 * Records a handled builtin slash command in history. Returns the prompt text to continue
+	 * with (the input itself when unhandled, the remainder a command returned), or `undefined`
+	 * when the command consumed the input.
+	 */
+	#settleSlashCommand(text: string, result: string | boolean): string | undefined {
+		if (result === false) return text;
+		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
+		return result === true ? undefined : result;
+	}
+
 	/** Whether the composer's field holds keyboard focus. */
 	#composerFocused(): boolean {
 		return this.ctx.shell.focused() === this.ctx.composer.field;
@@ -1291,17 +1340,11 @@ export class InputController {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls
-					// "/loop 10 fix bug" rather than just "fix bug".
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
+				// A returned string is the remaining prompt; history keeps the original
+				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
+				const remaining = this.#settleSlashCommand(text, slashResult);
+				if (remaining === undefined) return;
+				text = remaining;
 			}
 
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
@@ -1457,30 +1500,13 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
-						{ imageCount: images?.length ?? 0 },
-					);
-					// An inline `/loop` body arms the loop only after dispatch
-					// confirms it was forwarded: arming before the await would
-					// retain a body whose dispatch rejects, resubmitting a failed
-					// prompt after every yield. A rejection leaves prior loop
-					// state untouched, so the previous body (if any) survives.
-					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
-				} catch (error) {
-					// Don't lose the queued steer draft: restore images then the collapsed
-					// text so chip tokens survive the retry.
-					if (images && images.length > 0) {
-						this.#setPendingImages(
-							[...images],
-							inputImageLinks ? [...inputImageLinks] : images.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
+				const forwarded = await this.#promptSteer(text, images, inputImageLinks);
+				// An inline `/loop` body arms the loop only after dispatch
+				// confirms it was forwarded: arming before the await would
+				// retain a body whose dispatch rejects, resubmitting a failed
+				// prompt after every yield. A rejection leaves prior loop
+				// state untouched, so the previous body (if any) survives.
+				if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
@@ -1523,32 +1549,11 @@ export class InputController {
 				// semantics instead of throwing AgentBusyError.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.#setPendingImages([]);
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images }),
-						{ imageCount: images?.length ?? 0 },
-					);
-					// The idle block above already armed this body synchronously.
-					// A locally-consumed dispatch starts no turn: park the armed
-					// loop instead of resubmitting a local action on next idle.
-					if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				} catch (error) {
-					// Don't lose the message: hand images then collapsed text back to the
-					// editor so the user can retry (e.g. prompt dispatch rejecting an
-					// extension command).
-					if (images && images.length > 0) {
-						this.#setPendingImages(
-							[...images],
-							inputImageLinks ? [...inputImageLinks] : images.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					// Dispatch rejected after the body was armed: park it so the
-					// failed prompt is not resubmitted on next idle.
-					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				}
+				const forwarded = await this.#promptSteer(text, images, inputImageLinks);
+				// The idle block above already armed this body synchronously. A
+				// locally-consumed or rejected dispatch starts no turn: park the
+				// armed loop instead of resubmitting it on next idle.
+				if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 				this.ctx.updatePendingMessagesDisplay();
 			}
 			this.ctx.composer.addToHistory(text);
@@ -1765,13 +1770,7 @@ export class InputController {
 				});
 			}
 		} catch (error) {
-			// Hand the message back, mirroring the main submit error path: restore
-			// pasted images so the user can retry an image-only or text+image draft.
-			if (images && images.length > 0) {
-				this.#setPendingImages([...images], imageLinks ? [...imageLinks] : images.map(() => undefined));
-			}
-			this.ctx.composer.setCollapsedText(text);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#restoreFailedSubmission(text, images, imageLinks, error);
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}
@@ -2281,16 +2280,9 @@ export class InputController {
 					draftDetached: true,
 					followUp: origin,
 				});
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls it.
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
+				const remaining = this.#settleSlashCommand(text, slashResult);
+				if (remaining === undefined) return;
+				text = remaining;
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -3146,24 +3138,16 @@ export class InputController {
 
 	/** Copy the current editor line to the system clipboard. */
 	handleCopyCurrentLine(): void {
-		const { text } = this.#caretLine();
-		if (!text) {
-			this.ctx.showStatus("Nothing to copy");
-			return;
-		}
-		try {
-			copyToClipboard(text);
-			const sanitized = sanitizeText(text);
-			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(`Copied line: ${preview}`);
-		} catch {
-			this.ctx.showWarning("Failed to copy to clipboard");
-		}
+		this.#copyWithPreview(this.#caretLine().text, "Copied line");
 	}
 
 	/** Copy current prompt text to system clipboard. */
 	handleCopyPrompt(): void {
-		const text = this.ctx.composer.text();
+		this.#copyWithPreview(this.ctx.composer.text(), "Copied");
+	}
+
+	/** Copies `text` to the system clipboard and reports it as `<label>: <30-char preview>`. */
+	#copyWithPreview(text: string, label: string): void {
 		if (!text) {
 			this.ctx.showStatus("Nothing to copy");
 			return;
@@ -3172,7 +3156,7 @@ export class InputController {
 			copyToClipboard(text);
 			const sanitized = sanitizeText(text);
 			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(`Copied: ${preview}`);
+			this.ctx.showStatus(`${label}: ${preview}`);
 		} catch {
 			this.ctx.showWarning("Failed to copy to clipboard");
 		}
