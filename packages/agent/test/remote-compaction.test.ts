@@ -623,6 +623,40 @@ describe("buildOpenAiNativeHistory", () => {
 		]);
 		expect(JSON.stringify(items[0]?.content)).toContain("</thinking");
 	});
+
+	test("skips Chat Completions opaque reasoning envelopes when building Responses compaction history", () => {
+		const copilotModel: Model = {
+			...makeOpenAiModel({
+				id: "gemini-4-neon",
+				provider: "github-copilot",
+				baseUrl: "https://api.githubcopilot.com",
+				remoteCompaction: { enabled: true, api: "openai-responses" },
+			}),
+			api: "openai-completions",
+		};
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{
+					type: "thinking",
+					thinking: "Check the file.",
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state" }),
+				},
+				{ type: "text", text: "Done." },
+			],
+			timestamp: Date.now(),
+			provider: copilotModel.provider,
+			model: copilotModel.id,
+			api: copilotModel.api,
+			usage: ZERO_USAGE,
+			stopReason: "stop",
+		};
+
+		const items = buildOpenAiNativeHistory([assistant], copilotModel);
+		expect(items).toHaveLength(1);
+		expect(items[0]).toMatchObject({ type: "message", role: "assistant" });
+		expect(items.every(item => typeof item.type === "string")).toBe(true);
+	});
 });
 
 describe("buildOpenAiNativeHistory call-id tracking", () => {

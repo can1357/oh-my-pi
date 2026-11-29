@@ -766,7 +766,7 @@ export function buildOpenAiNativeHistory(
 				if (block.type === "thinking" && assistant.stopReason !== "error" && block.thinkingSignature) {
 					try {
 						const reasoningItem = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
-						if (reasoningItem && typeof reasoningItem === "object") {
+						if (reasoningItem && typeof reasoningItem === "object" && reasoningItem.type === "reasoning") {
 							input.push(reasoningItem);
 						}
 					} catch {
