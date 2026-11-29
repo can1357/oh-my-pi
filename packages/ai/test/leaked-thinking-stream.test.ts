@@ -63,6 +63,12 @@ function thinks(message: AssistantMessage): ThinkingContent[] {
 	return message.content.filter((b): b is ThinkingContent => b.type === "thinking");
 }
 
+/** Ways a provider can chunk the same text: whole, or a character per delta. */
+const CHUNKINGS = [
+	{ name: "whole chunk", split: (text: string) => [text] },
+	{ name: "character stream", split: (text: string) => [...text] },
+];
+
 type ToolSnapshot = {
 	type: "toolcall_start" | "toolcall_delta" | "toolcall_end";
 	id: string;
@@ -169,6 +175,87 @@ describe("wrapLeakedThinkingStream", () => {
 			expect(events.some(e => e.type === "thinking_delta")).toBe(true);
 		});
 	}
+
+	// Markdown ends an inline code span with its paragraph. A backtick left
+	// unmatched in one list item used to keep the healer in code mode across
+	// lines, pairing later runs off by one, so a quoted think tag two items down
+	// read as a leaked opener and the rest of the reply became a thinking block.
+	describe("inline code spans end with their paragraph", () => {
+		const list = [
+			'- **Contrastive probes** (`"The incorrect option is: `"`, `pos − neg`): crashed `74.4 → 39.5` (negation).',
+			'- **Long probes** (`"After carefully checking…"`): `−12 pts` vs short probes.',
+			"- **Verbose `<think>` lecture** (`INTENT_DEEP`): `−8.4 pts` vs 1-line cue.",
+		].join("\n");
+		for (const { name, split } of CHUNKINGS) {
+			it(`keeps a quoted think tag visible after an unmatched backtick in an earlier list item in ${name}`, async () => {
+				const { result } = await runLeakedText(split(list));
+				expect(result.content.map(b => b.type)).toEqual(["text"]);
+				expect(texts(result)).toEqual([list]);
+			});
+
+			it(`keeps a span continuing onto a prose line as code in ${name}`, async () => {
+				const text = "Quote `a\nb <think>` here.";
+				const { result } = await runLeakedText(split(text));
+				expect(result.content.map(b => b.type)).toEqual(["text"]);
+				expect(texts(result)).toEqual([text]);
+			});
+
+			it(`heals a leaked tag after a paragraph that left a backtick unmatched in ${name}`, async () => {
+				const { result } = await runLeakedText(split("Run the `grep first.\n\n<think>plan</think>Answer."));
+				expect(result.content.map(b => b.type)).toEqual(["text", "thinking", "text"]);
+				expect(texts(result)).toEqual(["Run the `grep first.\n\n", "Answer."]);
+				expect(thinks(result).map(b => b.thinking)).toEqual(["plan"]);
+			});
+		}
+	});
+
+	// Leaked reasoning that quotes its own close tag in code used to end at that
+	// quote, spilling the rest of the reasoning into the reply. A close tag in
+	// code that never closes around it still ends the section, so an unmatched
+	// backtick in the reasoning cannot swallow the answer.
+	describe("reasoning ends only at a close tag outside quoted code", () => {
+		for (const { name, split } of CHUNKINGS) {
+			for (const { why, input, thinking, text } of [
+				{
+					why: "keeps a close tag quoted in inline code as reasoning",
+					input: "<think>Qwen ends with `</think>` alone.</think>Answer.",
+					thinking: "Qwen ends with `</think>` alone.",
+					text: "Answer.",
+				},
+				{
+					why: "keeps a close tag inside a fenced block as reasoning",
+					input: "<think>Template:\n```\n<think>\nr\n</think>\n```\nDone.</think>Answer.",
+					thinking: "Template:\n```\n<think>\nr\n</think>\n```\nDone.",
+					text: "Answer.",
+				},
+				{
+					why: "ends at a close tag starting a line after an unmatched backtick",
+					input: "<think>Use the `grep tool.\n</think> Answer with `x`.",
+					thinking: "Use the `grep tool.\n",
+					text: " Answer with `x`.",
+				},
+				{
+					why: "ends at a close tag whose line ends with an unmatched span open",
+					input: "<think>Use the `grep tool.</think>\n\nAnswer with `x`.",
+					thinking: "Use the `grep tool.",
+					text: "\n\nAnswer with `x`.",
+				},
+				{
+					why: "ends at a close tag inside a fence the stream never closes",
+					input: "<think>Plan:\n```sh\nls\n</think>Answer.",
+					thinking: "Plan:\n```sh\nls\n",
+					text: "Answer.",
+				},
+			]) {
+				it(`${why} in ${name}`, async () => {
+					const { result } = await runLeakedText(split(input));
+					expect(result.content.map(b => b.type)).toEqual(["thinking", "text"]);
+					expect(thinks(result).map(b => b.thinking)).toEqual([thinking]);
+					expect(texts(result)).toEqual([text]);
+				});
+			}
+		}
+	});
 
 	for (const { suffix, visible } of [
 		{ suffix: "Visible after", visible: "Visible after" },

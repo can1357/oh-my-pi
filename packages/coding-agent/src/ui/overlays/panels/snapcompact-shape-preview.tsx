@@ -1,30 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The `snapcompact.shape` preview: what the highlighted variant resolves to
- * (for `auto`, per the active model), the full-frame geometry and its cost,
- * and a zoomed sample page from the real rasterizer.
- *
- * Samples render asynchronously, once per variant ({@link SnapcompactSamples});
- * the preview shows a spinner until its sample is ready. The sample is an
- * `image` node; the terminal draws a notice instead.
+ * The `snapcompact.shape` preview: what the highlighted variant resolves to (for `auto`, per the active model), the
+ * full-frame geometry and cost, and a zoomed sample page rendered once per variant (the terminal draws a notice).
  */
 import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import {
-	DIM_OFF,
-	DIM_ON,
-	geometry,
-	isShapeVariantName,
-	normalize,
-	renderMany,
-	resolveShape,
-	SHAPE_VARIANT_NAMES,
-	SHAPE_VARIANTS,
-	type Shape,
-	type ShapeGeometry,
-	type ShapeTarget,
-	type ShapeVariantName,
-} from "@oh-my-pi/snapcompact";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import "../../styles/panels/snapcompact-shape-preview";
 import sampleDoc from "./snapcompact-sample.md" with { type: "text" };
 
@@ -38,7 +19,10 @@ const MAX_ROWS = 14;
 /** The sample transcript, tool output bodies in dim ink. */
 const SAMPLE_TEXT = sampleDoc
 	.trim()
-	.replace(/<out>\n([\s\S]*?)\n<\/out>/g, (_match, body: string) => `<out>\n${DIM_ON}${body}${DIM_OFF}\n</out>`);
+	.replace(
+		/<out>\n([\s\S]*?)\n<\/out>/g,
+		(_match, body: string) => `<out>\n${snapcompact.DIM_ON}${body}${snapcompact.DIM_OFF}\n</out>`,
+	);
 
 /** A variant's sample page. */
 export type SampleState =
@@ -48,23 +32,18 @@ export type SampleState =
 
 /** Sample pages by variant, rendered once each. */
 export class SnapcompactSamples {
-	readonly #entries = new Map<ShapeVariantName, Signal<SampleState>>();
+	readonly #entries = new Map<snapcompact.ShapeVariantName, Signal<SampleState>>();
 	readonly #pending = new Set<Promise<void>>();
 
 	/** The sample of `name` (rendering starts on first ask). */
-	get(name: ShapeVariantName, shape: Shape): Accessor<SampleState> {
-		let entry = this.#entries.get(name);
-		if (!entry) {
-			const created = signal<SampleState>({ state: "rendering" });
-			entry = created;
-			this.#entries.set(name, created);
-			const job = renderSample(shape).then(
-				sample => created.set(sample),
-				() => created.set({ state: "failed" }),
-			);
-			this.#pending.add(job);
-			void job.finally(() => this.#pending.delete(job));
-		}
+	get(name: snapcompact.ShapeVariantName, shape: snapcompact.Shape): Accessor<SampleState> {
+		const existing = this.#entries.get(name);
+		if (existing) return existing;
+		const entry = signal<SampleState>({ state: "rendering" });
+		this.#entries.set(name, entry);
+		const job = renderSample(shape).then(entry.set, () => entry.set({ state: "failed" }));
+		this.#pending.add(job);
+		void job.finally(() => this.#pending.delete(job));
 		return entry;
 	}
 
@@ -74,12 +53,12 @@ export class SnapcompactSamples {
 	}
 }
 
-async function renderSample(shape: Shape): Promise<SampleState> {
+async function renderSample(shape: snapcompact.Shape): Promise<SampleState> {
 	// Fill the page so every variant shows a fully inked window.
-	const capacity = geometry(shape, SAMPLE_EDGE_PX).capacity;
+	const capacity = snapcompact.geometry(shape, SAMPLE_EDGE_PX).capacity;
 	let text = SAMPLE_TEXT;
-	while (normalize(text).length < capacity) text += ` ${SAMPLE_TEXT}`;
-	const frame = (await renderMany(text, { shape, frameSize: SAMPLE_EDGE_PX, maxFrames: 1 }))[0];
+	while (snapcompact.normalize(text).length < capacity) text += ` ${SAMPLE_TEXT}`;
+	const frame = (await snapcompact.renderMany(text, { shape, frameSize: SAMPLE_EDGE_PX, maxFrames: 1 }))[0];
 	if (!frame) throw new Error("empty sample frame");
 	const edgePx = SAMPLE_EDGE_PX * ZOOM;
 	const png = await new Bun.Image(Buffer.from(frame.data, "base64"))
@@ -89,23 +68,24 @@ async function renderSample(shape: Shape): Promise<SampleState> {
 	return { state: "ready", blob: registerBlob(png, "image/png"), edgePx };
 }
 
+/** Geometry fields that identify a table variant. */
+const VARIANT_FIELDS = [
+	"cellWidth",
+	"cellHeight",
+	"wideCells",
+	"variant",
+	"stopwordDim",
+	"columns",
+	"lineRepeat",
+] as const satisfies readonly (keyof snapcompact.ShapeGeometry & keyof snapcompact.Shape)[];
+
 /** The table variant `shape` was resolved from (`auto` hands out table geometries only). */
-function variantOf(shape: Shape): ShapeVariantName {
-	for (const name of SHAPE_VARIANT_NAMES) {
-		const v: ShapeGeometry = SHAPE_VARIANTS[name];
-		if (
-			v.cellWidth === shape.cellWidth &&
-			v.cellHeight === shape.cellHeight &&
-			v.wideCells === shape.wideCells &&
-			v.variant === shape.variant &&
-			v.stopwordDim === shape.stopwordDim &&
-			v.columns === shape.columns &&
-			v.lineRepeat === shape.lineRepeat
-		) {
-			return name;
-		}
-	}
-	return "5x8-sent";
+function variantOf(shape: snapcompact.Shape): snapcompact.ShapeVariantName {
+	const match = snapcompact.SHAPE_VARIANT_NAMES.find(name => {
+		const variant: snapcompact.ShapeGeometry = snapcompact.SHAPE_VARIANTS[name];
+		return VARIANT_FIELDS.every(field => variant[field] === shape[field]);
+	});
+	return match ?? "5x8-sent";
 }
 
 /** `1234` → `1.2k`. */
@@ -117,7 +97,7 @@ export interface SnapcompactShapePreviewProps {
 	/** The highlighted setting value (a variant name or `auto`; anything else counts as `auto`). */
 	readonly value: Accessor<string>;
 	/** The active model: what `auto` resolves to. */
-	readonly model?: ShapeTarget;
+	readonly model?: snapcompact.ShapeTarget;
 	readonly samples: SnapcompactSamples;
 	/** The terminal can display the sample graphic. */
 	readonly graphics?: boolean;
@@ -126,10 +106,10 @@ export interface SnapcompactShapePreviewProps {
 export function SnapcompactShapePreview(props: SnapcompactShapePreviewProps): JSXNode {
 	const view = () => {
 		const value = props.value();
-		const choice = isShapeVariantName(value) ? value : "auto";
-		const shape = resolveShape(props.model, choice);
+		const choice = snapcompact.isShapeVariantName(value) ? value : "auto";
+		const shape = snapcompact.resolveShape(props.model, choice);
 		const name = choice === "auto" ? variantOf(shape) : choice;
-		const geo = geometry(shape);
+		const geo = snapcompact.geometry(shape);
 		const label = choice === "auto" ? `auto → ${name}` : name;
 		const stats = `full frame ${geo.cols}×${geo.rows} cells ≈ ${compactCount(geo.capacity)} chars ≈ ${compactCount(shape.frameTokenEstimate)} tokens`;
 		return { caption: `Sample (zoomed) · ${label} · ${stats}`, label, sample: props.samples.get(name, shape) };

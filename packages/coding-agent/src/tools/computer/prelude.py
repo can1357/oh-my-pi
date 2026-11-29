@@ -328,6 +328,30 @@ def _make_computer():
             """Live accessibility element by its `[ref=eN]` tag: await it, or call element methods on it."""
             return _ElementRef(ref)
 
+        async def act(self, intent, *, type=None, setValue=None, threshold=None, dryRun=None):
+            """Pick the element `intent` describes with the judge, then press it, type into it or set its value."""
+            if not isinstance(intent, str) or not intent.strip():
+                raise TypeError("win.act() expects a non-empty intent string")
+            details = await _invoke(
+                "act",
+                {
+                    "window": self.id,
+                    "intent": intent,
+                    "type": type,
+                    "setValue": setValue,
+                    "threshold": threshold,
+                    "dry_run": dryRun,
+                },
+            )
+            return details.get("value")
+
+        async def expect(self, condition, *, threshold=None):
+            """Judge whether the window shows `condition`; returns True or False."""
+            if not isinstance(condition, str) or not condition.strip():
+                raise TypeError("win.expect() expects a non-empty condition string")
+            details = await _invoke("expect", {"window": self.id, "condition": condition, "threshold": threshold})
+            return details.get("value")
+
     class _Clipboard:
         __slots__ = ()
 

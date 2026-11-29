@@ -24,7 +24,7 @@ describe("WatchedFilesForwarder", () => {
 		for (const cleanup of cleanups.splice(0)) cleanup();
 	});
 
-	function setup(budget?: InotifyBudget): { root: string; sent: FileEvent[]; forwarder: WatchedFilesForwarder } {
+	function setup(budget?: InotifyBudget) {
 		const tempDir = TempDir.createSync("@omp-lsp-watched-files-");
 		const root = tempDir.path();
 		const sent: FileEvent[] = [];
@@ -37,7 +37,10 @@ describe("WatchedFilesForwarder", () => {
 			forwarder.close();
 			tempDir.removeSync();
 		});
-		return { root, sent, forwarder };
+		/** Registers `id` watching `pattern` below `base`. */
+		const watch = (id: string, base: string, pattern = "**/*.ts") =>
+			forwarder.register(id, { watchers: [{ globPattern: { baseUri: fileToUri(base), pattern } }] });
+		return { root, sent, forwarder, watch };
 	}
 
 	function inotifyWatches(): number {
@@ -114,17 +117,13 @@ describe("WatchedFilesForwarder", () => {
 	});
 
 	it("reports files written right after a base directory is created", async () => {
-		const { root, sent, forwarder } = setup();
+		const { root, sent, watch } = setup();
 		const later = path.join(root, "later", "deep");
 		// A shallow glob at the root opens the same flat root watch the missing base waits through, so its
 		// sentinel proves that watch live before the base is registered.
-		await forwarder.register("ready", {
-			watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "ready.ts" } }],
-		});
+		await watch("ready", root, "ready.ts");
 		await untilWatching(sent, path.join(root, "ready.ts"));
-		await forwarder.register("later", {
-			watchers: [{ globPattern: { baseUri: fileToUri(later), pattern: "**/*" } }],
-		});
+		await watch("later", later, "**/*");
 
 		// Written before the watch can move from the nearest existing ancestor to the base.
 		const file = path.join(later, "x.ts");
@@ -162,10 +161,10 @@ describe("WatchedFilesForwarder", () => {
 	});
 
 	it("does not report a directory as changed when only its entries changed", async () => {
-		const { root, sent, forwarder } = setup();
+		const { root, sent, watch } = setup();
 		const dir = path.join(root, "src");
 		await fs.mkdir(dir);
-		await forwarder.register("all", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*" } }] });
+		await watch("all", root, "**/*");
 		await untilWatching(sent, path.join(root, "ready.ts"));
 
 		const file = path.join(dir, "a.ts");
@@ -181,8 +180,8 @@ describe("WatchedFilesForwarder", () => {
 	});
 
 	it("reports every file of a burst written while the event loop is busy", async () => {
-		const { root, sent, forwarder } = setup();
-		await forwarder.register("ts", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		const { root, sent, watch } = setup();
+		await watch("ts", root);
 		await untilWatching(sent, path.join(root, "ready.ts"));
 		// Written synchronously, as a package install would from another process: the
 		// watcher must keep reading while JS is busy (libuv's Windows watcher drops most of these).
@@ -204,16 +203,14 @@ describe("WatchedFilesForwarder", () => {
 	}, 30_000);
 
 	it("reports the files of a directory moved into the watched tree, and the directory when moved out", async () => {
-		const { root, sent, forwarder } = setup();
+		const { root, sent, watch } = setup();
 		const watched = path.join(root, "watched");
 		const outside = path.join(root, "outside");
 		await fs.mkdir(path.join(watched, "src"), { recursive: true });
 		await fs.mkdir(path.join(outside, "pkg", "nested"), { recursive: true });
 		const files = ["a.ts", path.join("nested", "b.ts")];
 		for (const file of files) fsSync.writeFileSync(path.join(outside, "pkg", file), "export {};\n");
-		await forwarder.register("ts", {
-			watchers: [{ globPattern: { baseUri: fileToUri(watched), pattern: "**/*.ts" } }],
-		});
+		await watch("ts", watched);
 		await untilWatching(sent, path.join(watched, "ready.ts"));
 
 		// Moving a directory raises one event for the directory, none for the files it holds.
@@ -240,15 +237,13 @@ describe("WatchedFilesForwarder", () => {
 	it.skipIf(process.platform !== "win32")(
 		"reports a directory's files created again after it was moved out and back",
 		async () => {
-			const { root, sent, forwarder } = setup();
+			const { root, sent, watch } = setup();
 			const watched = path.join(root, "watched");
 			const outside = path.join(root, "outside");
 			await fs.mkdir(watched, { recursive: true });
 			await fs.mkdir(path.join(outside, "pkg", "nested"), { recursive: true });
 			fsSync.writeFileSync(path.join(outside, "pkg", "nested", "b.ts"), "export {};\n");
-			await forwarder.register("ts", {
-				watchers: [{ globPattern: { baseUri: fileToUri(watched), pattern: "**/*.ts" } }],
-			});
+			await watch("ts", watched);
 			await untilWatching(sent, path.join(watched, "ready.ts"));
 
 			const moved = path.join(watched, "pkg");
@@ -269,13 +264,11 @@ describe("WatchedFilesForwarder", () => {
 	it.skipIf(process.platform !== "win32")(
 		"reports each file's old path deleted when a directory is renamed",
 		async () => {
-			const { root, sent, forwarder } = setup();
+			const { root, sent, watch } = setup();
 			const before = path.join(root, "before");
 			await fs.mkdir(before);
 			fsSync.writeFileSync(path.join(before, "a.ts"), "export {};\n");
-			await forwarder.register("ts", {
-				watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }],
-			});
+			await watch("ts", root);
 
 			const after = path.join(root, "after");
 			await fs.rename(before, after);
@@ -285,16 +278,12 @@ describe("WatchedFilesForwarder", () => {
 	);
 
 	it("skips package contents below a base unless a watcher registered a base inside them", async () => {
-		const { root, sent, forwarder } = setup();
+		const { root, sent, watch } = setup();
 		const types = path.join(root, "node_modules", "@types");
 		await fs.mkdir(path.join(root, "node_modules", "pkg"), { recursive: true });
 		await fs.mkdir(path.join(types, "foo"), { recursive: true });
-		await forwarder.register("ts", {
-			watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }],
-		});
-		await forwarder.register("types", {
-			watchers: [{ globPattern: { baseUri: fileToUri(types), pattern: "**/*.d.ts" } }],
-		});
+		await watch("ts", root);
+		await watch("types", types, "**/*.d.ts");
 		await untilWatching(sent, path.join(root, "ready.ts"));
 
 		const skipped = path.join(root, "node_modules", "pkg", "index.ts");
@@ -308,7 +297,7 @@ describe("WatchedFilesForwarder", () => {
 
 	// A recursive `fs.watch` on Linux adds an inotify watch per directory; package trees must not use up the user's limit.
 	it.skipIf(process.platform !== "linux")("puts no inotify watches on package contents or object stores", async () => {
-		const { root, sent, forwarder } = setup();
+		const { root, sent, watch } = setup();
 		const packages = 300;
 		for (let i = 0; i < packages; i++)
 			await fs.mkdir(path.join(root, "node_modules", `pkg${i}`, "lib"), { recursive: true });
@@ -316,7 +305,7 @@ describe("WatchedFilesForwarder", () => {
 			await fs.mkdir(path.join(root, ".git", "objects", i.toString(16)), { recursive: true });
 		await fs.mkdir(path.join(root, "src"));
 		const before = inotifyWatches();
-		await forwarder.register("ts", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		await watch("ts", root);
 		// root, src, node_modules and .git: package and object store directories stay unwatched.
 		expect(inotifyWatches() - before).toBeLessThanOrEqual(4);
 
@@ -328,16 +317,12 @@ describe("WatchedFilesForwarder", () => {
 	it.skipIf(process.platform !== "linux")(
 		"releases nested package watches when their registration is removed",
 		async () => {
-			const { root, forwarder } = setup();
+			const { root, forwarder, watch } = setup();
 			const types = path.join(root, "node_modules", "@types");
 			await fs.mkdir(path.join(types, "foo"), { recursive: true });
-			await forwarder.register("ts", {
-				watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }],
-			});
+			await watch("ts", root);
 			const before = inotifyWatches();
-			await forwarder.register("types", {
-				watchers: [{ globPattern: { baseUri: fileToUri(types), pattern: "**/*.d.ts" } }],
-			});
+			await watch("types", types, "**/*.d.ts");
 			expect(inotifyWatches()).toBeGreaterThan(before);
 			await forwarder.unregister("types");
 			expect(inotifyWatches()).toBe(before);
@@ -348,15 +333,13 @@ describe("WatchedFilesForwarder", () => {
 	it.skipIf(process.platform !== "linux")(
 		"watches no more directories than its inotify budget, shallowest first",
 		async () => {
-			const { root, sent, forwarder } = setup(new InotifyBudget(3));
+			const { root, sent, watch } = setup(new InotifyBudget(3));
 			const shallow = path.join(root, "src");
 			const deep = path.join(root, ".lake", "build", "ir", "Mathlib");
 			await fs.mkdir(shallow);
 			await fs.mkdir(deep, { recursive: true });
 			const before = inotifyWatches();
-			await forwarder.register("ts", {
-				watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }],
-			});
+			await watch("ts", root);
 			// root, src and .lake.
 			expect(inotifyWatches() - before).toBe(3);
 
@@ -373,24 +356,22 @@ describe("WatchedFilesForwarder", () => {
 	it.skipIf(process.platform !== "linux")(
 		"gives watches back and stops adding them when the kernel refuses one",
 		async () => {
-			const { root, sent, forwarder } = setup(new InotifyBudget(1000));
+			const { root, sent, watch } = setup(new InotifyBudget(1000));
 			for (let i = 0; i < 10; i++) await fs.mkdir(path.join(root, `d${i}`));
 			const refused = path.join(root, "d0", "refused");
 			await fs.mkdir(refused);
-			const watch = fsSync.watch;
+			const realWatch = fsSync.watch;
 			const spy = spyOn(fsSync, "watch").mockImplementation((...args: unknown[]) => {
 				if (args[0] === refused) {
 					throw Object.assign(new Error(`ENOSPC: no space left on device, watch '${refused}'`), {
 						code: "ENOSPC",
 					});
 				}
-				return Reflect.apply(watch, fsSync, args);
+				return Reflect.apply(realWatch, fsSync, args);
 			});
 			cleanups.push(() => spy.mockRestore());
 			const before = inotifyWatches();
-			await forwarder.register("ts", {
-				watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }],
-			});
+			await watch("ts", root);
 			// 11 held (root and d0-d9) when refused: half of them stay, root among them.
 			expect(inotifyWatches() - before).toBe(5);
 
@@ -408,7 +389,7 @@ describe("WatchedFilesForwarder", () => {
 	it.skipIf(process.platform === "win32")(
 		"rescans after the watcher lost changes, reporting only files touched since its last change",
 		async () => {
-			const { root, sent, forwarder } = setup();
+			const { root, sent, watch } = setup();
 			const deep = path.join(root, "src", "deep");
 			await fs.mkdir(deep, { recursive: true });
 			const untouched = path.join(deep, "untouched.ts");
@@ -417,19 +398,17 @@ describe("WatchedFilesForwarder", () => {
 			fsSync.utimesSync(untouched, hourAgo, hourAgo);
 			// Every watcher is muted, so only the rescan can report anything.
 			let lose: (() => void) | undefined;
-			const watch = fsSync.watch;
+			const realWatch = fsSync.watch;
 			const spy = spyOn(fsSync, "watch").mockImplementation((...args: unknown[]) => {
 				const listener = args[2];
 				if (args[0] === root && typeof listener === "function") {
 					lose = () => Reflect.apply(listener, undefined, ["rename", null]);
 				}
 				args[2] = () => {};
-				return Reflect.apply(watch, fsSync, args);
+				return Reflect.apply(realWatch, fsSync, args);
 			});
 			cleanups.push(() => spy.mockRestore());
-			await forwarder.register("ts", {
-				watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }],
-			});
+			await watch("ts", root);
 
 			const changed = path.join(deep, "changed.ts");
 			fsSync.writeFileSync(changed, "export {};\n");
@@ -442,8 +421,8 @@ describe("WatchedFilesForwarder", () => {
 	);
 
 	it("does not report a file created and removed within one batch as existing", async () => {
-		const { root, sent, forwarder } = setup();
-		await forwarder.register("ts", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		const { root, sent, watch } = setup();
+		await watch("ts", root);
 		await untilWatching(sent, path.join(root, "ready.ts"));
 		const transient = path.join(root, "transient.ts");
 		const kept = path.join(root, "kept.ts");
@@ -475,8 +454,8 @@ describe("WatchedFilesForwarder", () => {
 	});
 
 	it("does not echo a write the client reported itself, but reports a later change to the same file", async () => {
-		const { root, sent, forwarder } = setup();
-		await forwarder.register("ts", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		const { root, sent, forwarder, watch } = setup();
+		await watch("ts", root);
 		await untilWatching(sent, path.join(root, "ready.ts"));
 		const own = path.join(root, "own.ts");
 		const marker = path.join(root, "marker.ts");

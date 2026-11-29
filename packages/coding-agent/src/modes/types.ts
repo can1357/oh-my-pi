@@ -22,6 +22,7 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	TranscriptEvent,
 } from "../extensibility/extensions";
 import type {
 	CompactOptions,
@@ -85,7 +86,7 @@ import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { BlockedKind } from "../utils/run-status";
-import type { TokenRateMeter } from "../utils/token-rate";
+import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
@@ -696,7 +697,7 @@ export interface InteractiveModeContext {
 	 */
 	servedModelTracker: ServedModelTracker;
 	/** Live gen tok/s for the working row; fed by streamed deltas, reset per run. */
-	tokenRate: TokenRateMeter;
+	tokenRate: TokenRateReading;
 	/**
 	 * What holds the status row's working row, undefined while none does (the idle retry hint and
 	 * a background compaction, `hud.status.background.run`, are not working rows). Replaces the
@@ -790,6 +791,11 @@ export interface InteractiveModeContext {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation;
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the extension
+	 * transcript presenters ask. `event` may change while on screen (a TTSR hit merging more rules).
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock;
 	/** What `block` shows (assistant reply, tool call, exec run, message), undefined for static blocks. */
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined;
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */

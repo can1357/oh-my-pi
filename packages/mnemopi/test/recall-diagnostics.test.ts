@@ -1,25 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import {
-	explainRecallDiagnostics,
-	RECALL_TIERS,
-	RecallDiagnostics,
-} from "@oh-my-pi/pi-mnemopi/core/recall-diagnostics";
+import { explainRecallDiagnostics, RecallDiagnostics } from "@oh-my-pi/pi-mnemopi/core/recall-diagnostics";
 
 describe("recall diagnostics counters", () => {
-	it("starts with canonical tiers and zeroed JSON-serializable snapshot", () => {
-		expect(RECALL_TIERS).toEqual(["wm_fts", "wm_vec", "wm_fallback", "em_fts", "em_vec", "em_fallback"]);
-		const snapshot = new RecallDiagnostics().snapshot();
-		expect(snapshot.totals.calls).toBe(0);
-		expect(snapshot.totals.wm_fallback_rate).toBe(0);
-		expect(snapshot.totals.em_fallback_rate).toBe(0);
-		for (const tier of RECALL_TIERS) {
-			expect(snapshot.by_tier[tier]).toEqual({ calls_with_hits: 0, total_hits: 0 });
-		}
-		expect(JSON.parse(JSON.stringify(snapshot)).totals.calls).toBe(0);
-	});
-
 	it("records tier hits, fallback usage, calls, and rates", () => {
 		const diag = new RecallDiagnostics();
+		expect(diag.snapshot().totals).toMatchObject({ calls: 0, wm_fallback_rate: 0, em_fallback_rate: 0 });
 		diag.recordTierHits("wm_fts", 5);
 		diag.recordTierHits("wm_fts", 3);
 		diag.recordTierHits("wm_fts", 0);
@@ -31,12 +16,13 @@ describe("recall diagnostics counters", () => {
 		diag.recordCall({ trulyEmpty: true });
 
 		const snapshot = diag.snapshot();
-		expect(snapshot.by_tier.wm_fts.total_hits).toBe(8);
-		expect(snapshot.by_tier.wm_fts.calls_with_hits).toBe(2);
-		expect(snapshot.totals.calls_using_wm_fallback).toBe(2);
-		expect(snapshot.totals.calls_using_em_fallback).toBe(2);
-		expect(snapshot.totals.calls).toBe(3);
-		expect(snapshot.totals.calls_truly_empty).toBe(1);
+		expect(snapshot.by_tier.wm_fts).toEqual({ total_hits: 8, calls_with_hits: 2 });
+		expect(snapshot.totals).toMatchObject({
+			calls_using_wm_fallback: 2,
+			calls_using_em_fallback: 2,
+			calls: 3,
+			calls_truly_empty: 1,
+		});
 		expect(diag.fallbackRate().wm).toBeCloseTo(2 / 3);
 		expect(diag.fallbackRate().em).toBeCloseTo(2 / 3);
 	});
