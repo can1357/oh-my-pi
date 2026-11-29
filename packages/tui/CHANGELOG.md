@@ -14,6 +14,7 @@
 - Theme names containing path separators now fall back like unknown themes instead of loading files outside the themes directory ([#20407](https://github.com/can1357/oh-my-pi/pull/20407) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Fullscreen mode now preserves your reading position when resizing the terminal rewraps transcript text ([#20976](https://github.com/can1357/oh-my-pi/pull/20976) by [@camjac251](https://github.com/camjac251)).
 - Docked reports and prompts now shrink to fit the available space when the dock is taller than the terminal, keeping their top edges visible ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon)).
+- Italic text (such as thinking blocks) no longer renders as reverse-video standout under `screen*` terminfo sessions such as byobu or GNU screen ([#21043](https://github.com/can1357/oh-my-pi/pull/21043) by [@Shra1V32](https://github.com/Shra1V32)).
 
 ## [19.3.0] - 2026-11-28
 
