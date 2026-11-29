@@ -430,6 +430,34 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 	);
 
 	it(
+		"clears a full detached log in place without breaking the child's output or a follow cursor",
+		async () => {
+			const { conn, daemon: d, root } = await startDaemon();
+			const go = path.join(root, "go");
+			const line = "after truncate\n";
+			const { unit } = await conn.openProc(
+				"trim",
+				shProc(`while [ ! -e "${go}" ]; do sleep 0.05; done; echo "after truncate"; exec sleep 30`, root),
+				{ policy: { hold: "detached" } },
+			);
+			const logPath = path.join(d.dir, "units", unit.id, "output.log");
+			const limit = 25 * 1024 * 1024;
+			await fs.truncate(logPath, limit);
+
+			const { cursor } = await logs(conn, unit.id);
+			expect(cursor).toBe(limit);
+			expect((await fs.stat(logPath)).size).toBe(0);
+
+			const following = logs(conn, unit.id, { follow: true, cursor, timeoutMs: 2_000 });
+			await Bun.write(go, "");
+			const next = await following;
+			expect(next.cursor).toBe(cursor + Buffer.byteLength(line));
+			expect(next.text).toBe(line);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"a detached unit asking for a PTY is rejected at open and never reaches the board",
 		async () => {
 			const { conn, root } = await startDaemon();
