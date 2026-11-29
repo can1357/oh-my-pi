@@ -95,9 +95,13 @@ describe("expandTildeSlash", () => {
 		expect(expandTildeSlash("~", home, { bare: true })).toBe(home);
 	});
 
-	it("leaves ~name, ~user/, backslashes, and plain paths literal", () => {
+	it("expands ~user/ against that user's home, with or without bare", () => {
+		expect(expandTildeSlash("~bob/foo", home)).toBe(path.join(path.dirname(home), "bob", "foo"));
+		expect(expandTildeSlash("~bob/foo", home, { bare: true })).toBe(path.join(path.dirname(home), "bob", "foo"));
+	});
+
+	it("leaves bare ~name, backslashes, and plain paths literal", () => {
 		expect(expandTildeSlash("~foo.txt", home, { bare: true })).toBe("~foo.txt");
-		expect(expandTildeSlash("~bob/foo", home, { bare: true })).toBe("~bob/foo");
 		expect(expandTildeSlash("~\\scratch", home, { bare: true })).toBe("~\\scratch");
 		expect(expandTildeSlash("/abs", home, { bare: true })).toBe("/abs");
 		expect(expandTildeSlash("rel", home, { bare: true })).toBe("rel");
