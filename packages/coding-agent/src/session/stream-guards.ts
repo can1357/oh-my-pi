@@ -14,9 +14,9 @@ import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-remin
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
+import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
 	renderToolCallLoopRedirect,
-	SettingsToolCallLoopGuard,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
 	toolCallLoopRedirectDetails,
 } from "./tool-call-loop-redirect";

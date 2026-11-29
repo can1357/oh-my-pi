@@ -2,7 +2,8 @@ import type { AgentMessage, AgentTurnEndContext } from "@oh-my-pi/pi-agent-core"
 import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { renderToolCallLoopRedirect, SettingsToolCallLoopGuard } from "../session/tool-call-loop-redirect";
+import { SettingsToolCallLoopGuard } from "../session/settings-tool-call-loop-guard";
+import { renderToolCallLoopRedirect } from "../session/tool-call-loop-redirect";
 
 /** Capabilities the advisor loop guard borrows from its agent. */
 export interface AdvisorLoopGuardHost {
