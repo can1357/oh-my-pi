@@ -1,14 +1,14 @@
 import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { asRecord, mintToolCallId, parseCompleteToolName, partialSuffixOverlapAny } from "./coercion";
+import { asRecord, emitTextHolding, mintToolCallId, parseCompleteToolName } from "./coercion";
 import dialectPrompt from "./hermes.md" with { type: "text" };
 import { renderChatMlTranscript, renderDelimitedThinking, renderToolResponseResults, stringifyJson } from "./rendering";
 import { TerminatorWait } from "./terminator-wait";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
-	DialectToolResult,
 	InbandScanEvent,
 	InbandScanner,
 	InbandScannerOptions,
@@ -27,8 +27,7 @@ export class HermesInbandScanner implements InbandScanner {
 	#name = "";
 	#started = false;
 	#parseThinking: boolean;
-	#inThinking = false;
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
 	readonly #closeWait = new TerminatorWait();
 
 	constructor(options: InbandScannerOptions = {}) {
@@ -40,7 +39,7 @@ export class HermesInbandScanner implements InbandScanner {
 		if (this.#closeWait.absorb(text)) return [];
 		this.#buffer = this.#closeWait.release(this.#buffer) + text;
 		const events = this.#consume(false);
-		if (this.#inside && this.#started && !this.#inThinking) this.#closeWait.arm(TOOL_CLOSE, this.#buffer);
+		if (this.#inside && this.#started && !this.#thinking.open) this.#closeWait.arm(TOOL_CLOSE, this.#buffer);
 		return events;
 	}
 
@@ -52,32 +51,9 @@ export class HermesInbandScanner implements InbandScanner {
 	#consume(final: boolean): InbandScanEvent[] {
 		const events: InbandScanEvent[] = [];
 		while (this.#buffer.length > 0) {
-			if (this.#inThinking) {
-				const closeThink = this.#buffer.indexOf(THINK_CLOSE);
-				if (closeThink === -1) {
-					const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, [THINK_CLOSE]);
-					const thinking = this.#buffer.slice(0, this.#buffer.length - hold);
-					if (thinking.length > 0) {
-						this.#thinking += thinking;
-						events.push({ type: "thinkingDelta", delta: thinking });
-					}
-					this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-					if (final) {
-						events.push({ type: "thinkingEnd", thinking: this.#thinking });
-						this.#thinking = "";
-						this.#inThinking = false;
-					}
-					break;
-				}
-				const thinking = this.#buffer.slice(0, closeThink);
-				if (thinking.length > 0) {
-					this.#thinking += thinking;
-					events.push({ type: "thinkingDelta", delta: thinking });
-				}
-				this.#buffer = this.#buffer.slice(closeThink + THINK_CLOSE.length);
-				events.push({ type: "thinkingEnd", thinking: this.#thinking });
-				this.#thinking = "";
-				this.#inThinking = false;
+			if (this.#thinking.open) {
+				this.#buffer = this.#thinking.consumeUntil(this.#buffer, THINK_CLOSE, final, events);
+				if (this.#thinking.open) break;
 				continue;
 			}
 
@@ -86,18 +62,13 @@ export class HermesInbandScanner implements InbandScanner {
 				const think = this.#parseThinking ? this.#buffer.indexOf(THINK_OPEN) : -1;
 				const start = open === -1 ? think : think === -1 ? open : Math.min(open, think);
 				if (start === -1) {
-					const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, HOLD_TAGS);
-					const emit = this.#buffer.slice(0, this.#buffer.length - hold);
-					if (emit.length > 0) events.push({ type: "text", text: emit });
-					this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
+					this.#buffer = emitTextHolding(this.#buffer, HOLD_TAGS, final, events);
 					break;
 				}
 				if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
 				if (start === think) {
 					this.#buffer = this.#buffer.slice(start + THINK_OPEN.length);
-					this.#inThinking = true;
-					this.#thinking = "";
-					events.push({ type: "thinkingStart" });
+					this.#thinking.start(events);
 					continue;
 				}
 				this.#buffer = this.#buffer.slice(start + TOOL_OPEN.length);
@@ -116,20 +87,7 @@ export class HermesInbandScanner implements InbandScanner {
 				break;
 			}
 
-			const parsed = this.#parseCall(body);
-			if (parsed) {
-				if (!this.#started) {
-					events.push({ type: "toolStart", id: this.#id, name: parsed.name });
-					this.#started = true;
-				}
-				events.push({
-					type: "toolEnd",
-					id: this.#id,
-					name: parsed.name,
-					arguments: parsed.arguments,
-					rawBlock: `${TOOL_OPEN}${body}${TOOL_CLOSE}`,
-				});
-			}
+			emitHermesToolCall(body, this.#id, this.#started, events);
 			this.#buffer = this.#buffer.slice(close + TOOL_CLOSE.length);
 			this.#reset();
 		}
@@ -144,20 +102,6 @@ export class HermesInbandScanner implements InbandScanner {
 		events.push({ type: "toolStart", id: this.#id, name: this.#name });
 	}
 
-	#parseCall(body: string): { name: string; arguments: Record<string, unknown> } | undefined {
-		try {
-			const parsed = parseJsonWithRepair<{ name?: unknown; arguments?: unknown }>(body.trim());
-			if (typeof parsed.name !== "string" || parsed.name.length === 0) return undefined;
-			let args = parsed.arguments;
-			if (typeof args === "string") {
-				args = parseToolCallArguments(args);
-			}
-			return { name: parsed.name, arguments: asRecord(args) };
-		} catch {
-			return undefined;
-		}
-	}
-
 	#reset(): void {
 		this.#inside = false;
 		this.#id = "";
@@ -166,16 +110,46 @@ export class HermesInbandScanner implements InbandScanner {
 	}
 }
 
-function renderToolCall(call: ToolCall, _options: DialectRenderOptions = {}): string {
-	return `<tool_call>\n${stringifyJson({ name: call.name, arguments: call.arguments })}\n</tool_call>`;
+function parseHermesToolCall(body: string): { name: string; arguments: Record<string, unknown> } | undefined {
+	try {
+		const parsed = parseJsonWithRepair<{ name?: unknown; arguments?: unknown }>(body.trim());
+		if (typeof parsed.name !== "string" || parsed.name.length === 0) return undefined;
+		let args = parsed.arguments;
+		if (typeof args === "string") {
+			args = parseToolCallArguments(args);
+		}
+		return { name: parsed.name, arguments: asRecord(args) };
+	} catch {
+		return undefined;
+	}
 }
 
-function renderAssistantToolCalls(calls: readonly ToolCall[], options: DialectRenderOptions = {}): string {
-	return calls.map(call => renderToolCall(call, options)).join("\n");
+/**
+ * Emits the `toolEnd` of a complete `<tool_call>` JSON body (preceded by its
+ * `toolStart` when the name never streamed); shared with qwen3, which speaks
+ * the same tool-call format.
+ */
+export function emitHermesToolCall(body: string, id: string, started: boolean, events: InbandScanEvent[]): void {
+	const parsed = parseHermesToolCall(body);
+	if (!parsed) return;
+	if (!started) events.push({ type: "toolStart", id, name: parsed.name });
+	events.push({
+		type: "toolEnd",
+		id,
+		name: parsed.name,
+		arguments: parsed.arguments,
+		rawBlock: `${TOOL_OPEN}${body}${TOOL_CLOSE}`,
+	});
 }
 
-function renderToolResults(results: readonly DialectToolResult[], _options: DialectRenderOptions = {}): string {
-	return renderToolResponseResults(results);
+/** One `<tool_call>` JSON block; shared with qwen3. */
+export function renderHermesToolCall(call: ToolCall): string {
+	return `${TOOL_OPEN}\n${stringifyJson({ name: call.name, arguments: call.arguments })}\n${TOOL_CLOSE}`;
+}
+
+/** Parallel calls as newline-separated `<tool_call>` blocks; shared with qwen3. */
+export function renderHermesToolCalls(calls: readonly ToolCall[]): string {
+	return calls.map(renderHermesToolCall).join("\n");
 }
 
 function renderThinking(text: string): string {
@@ -186,8 +160,8 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 	return renderChatMlTranscript(messages, options, {
 		toolResultRole: "tool",
 		renderThinking,
-		renderCalls: renderAssistantToolCalls,
-		renderResultsBody: renderToolResults,
+		renderCalls: renderHermesToolCalls,
+		renderResultsBody: renderToolResponseResults,
 	});
 }
 
@@ -195,9 +169,9 @@ const definition: DialectDefinition = {
 	dialect: "hermes",
 	prompt: dialectPrompt,
 	createScanner: options => new HermesInbandScanner(options),
-	renderToolCall,
-	renderAssistantToolCalls,
-	renderToolResults,
+	renderToolCall: renderHermesToolCall,
+	renderAssistantToolCalls: renderHermesToolCalls,
+	renderToolResults: renderToolResponseResults,
 	renderThinking,
 	renderTranscript,
 };

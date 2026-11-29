@@ -1,14 +1,13 @@
-import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
-import type { Message, ToolCall } from "../types";
-import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { asRecord, mintToolCallId, parseCompleteToolName, partialSuffixOverlapAny } from "./coercion";
+import type { Message } from "../types";
+import { emitTextHolding, mintToolCallId, parseCompleteToolName } from "./coercion";
+import { emitHermesToolCall, renderHermesToolCall, renderHermesToolCalls } from "./hermes";
 import dialectPrompt from "./qwen3.md" with { type: "text" };
-import { renderChatMlTranscript, renderToolResponseResults, stringifyJson } from "./rendering";
+import { renderChatMlTranscript, renderToolResponseResults } from "./rendering";
 import { TerminatorWait } from "./terminator-wait";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
-	DialectToolResult,
 	InbandScanEvent,
 	InbandScanner,
 	InbandScannerOptions,
@@ -21,7 +20,6 @@ const THINK_CLOSE = "</think>";
 
 const TOOL_START_TAGS = [TOOL_OPEN] as const;
 const START_TAGS = [TOOL_OPEN, THINK_OPEN] as const;
-const THINK_CLOSE_TAGS = [THINK_CLOSE] as const;
 
 type State = "outside" | "thinking" | "tool";
 
@@ -31,7 +29,7 @@ export class Qwen3InbandScanner implements InbandScanner {
 	#id = "";
 	#name = "";
 	#started = false;
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
 	readonly #closeWait = new TerminatorWait();
 	readonly #parseThinking: boolean;
 
@@ -71,7 +69,10 @@ export class Qwen3InbandScanner implements InbandScanner {
 			this.#consumeTool(final, events);
 			if (this.#state === "tool") break;
 		}
-		if (final && this.#state === "thinking") this.#endThinking(events);
+		if (final && this.#state === "thinking") {
+			this.#thinking.end(events);
+			this.#state = "outside";
+		}
 		return events;
 	}
 
@@ -87,10 +88,7 @@ export class Qwen3InbandScanner implements InbandScanner {
 
 		if (start === -1) {
 			const tags = this.#parseThinking ? START_TAGS : TOOL_START_TAGS;
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, tags);
-			const emit = this.#buffer.slice(0, this.#buffer.length - hold);
-			if (emit.length > 0) events.push({ type: "text", text: emit });
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
+			this.#buffer = emitTextHolding(this.#buffer, tags, final, events);
 			return;
 		}
 
@@ -98,8 +96,7 @@ export class Qwen3InbandScanner implements InbandScanner {
 		if (isThink) {
 			this.#buffer = this.#buffer.slice(start + THINK_OPEN.length);
 			this.#state = "thinking";
-			this.#thinking = "";
-			events.push({ type: "thinkingStart" });
+			this.#thinking.start(events);
 			return;
 		}
 
@@ -111,19 +108,8 @@ export class Qwen3InbandScanner implements InbandScanner {
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): void {
-		const close = this.#buffer.indexOf(THINK_CLOSE);
-		if (close === -1) {
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, THINK_CLOSE_TAGS);
-			const delta = this.#buffer.slice(0, this.#buffer.length - hold);
-			this.#emitThinkingDelta(delta, events);
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-			if (final) this.#endThinking(events);
-			return;
-		}
-
-		this.#emitThinkingDelta(this.#buffer.slice(0, close), events);
-		this.#buffer = this.#buffer.slice(close + THINK_CLOSE.length);
-		this.#endThinking(events);
+		this.#buffer = this.#thinking.consumeUntil(this.#buffer, THINK_CLOSE, final, events);
+		if (!this.#thinking.open) this.#state = "outside";
 	}
 
 	#consumeTool(final: boolean, events: InbandScanEvent[]): void {
@@ -135,34 +121,9 @@ export class Qwen3InbandScanner implements InbandScanner {
 			return;
 		}
 
-		const parsed = this.#parseCall(body);
-		if (parsed) {
-			if (!this.#started) {
-				events.push({ type: "toolStart", id: this.#id, name: parsed.name });
-				this.#started = true;
-			}
-			events.push({
-				type: "toolEnd",
-				id: this.#id,
-				name: parsed.name,
-				arguments: parsed.arguments,
-				rawBlock: `${TOOL_OPEN}${body}${TOOL_CLOSE}`,
-			});
-		}
+		emitHermesToolCall(body, this.#id, this.#started, events);
 		this.#buffer = this.#buffer.slice(close + TOOL_CLOSE.length);
 		this.#resetTool();
-	}
-
-	#emitThinkingDelta(delta: string, events: InbandScanEvent[]): void {
-		if (delta.length === 0) return;
-		this.#thinking += delta;
-		events.push({ type: "thinkingDelta", delta });
-	}
-
-	#endThinking(events: InbandScanEvent[]): void {
-		events.push({ type: "thinkingEnd", thinking: this.#thinking });
-		this.#thinking = "";
-		this.#state = "outside";
 	}
 
 	#tryStart(body: string, events: InbandScanEvent[]): void {
@@ -173,38 +134,12 @@ export class Qwen3InbandScanner implements InbandScanner {
 		events.push({ type: "toolStart", id: this.#id, name: this.#name });
 	}
 
-	#parseCall(body: string): { name: string; arguments: Record<string, unknown> } | undefined {
-		try {
-			const parsed = parseJsonWithRepair<{ name?: unknown; arguments?: unknown }>(body.trim());
-			if (typeof parsed.name !== "string" || parsed.name.length === 0) return undefined;
-			let args = parsed.arguments;
-			if (typeof args === "string") {
-				args = parseToolCallArguments(args);
-			}
-			return { name: parsed.name, arguments: asRecord(args) };
-		} catch {
-			return undefined;
-		}
-	}
-
 	#resetTool(): void {
 		this.#state = "outside";
 		this.#id = "";
 		this.#name = "";
 		this.#started = false;
 	}
-}
-
-function renderToolCall(call: ToolCall, _options: DialectRenderOptions = {}): string {
-	return `${TOOL_OPEN}\n${stringifyJson({ name: call.name, arguments: call.arguments })}\n${TOOL_CLOSE}`;
-}
-
-function renderAssistantToolCalls(calls: readonly ToolCall[], options: DialectRenderOptions = {}): string {
-	return calls.map(call => renderToolCall(call, options)).join("\n");
-}
-
-function renderToolResults(results: readonly DialectToolResult[], _options: DialectRenderOptions = {}): string {
-	return renderToolResponseResults(results);
 }
 
 function renderThinking(text: string): string {
@@ -216,8 +151,8 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 	return renderChatMlTranscript(messages, options, {
 		toolResultRole: "user",
 		renderThinking,
-		renderCalls: renderAssistantToolCalls,
-		renderResultsBody: renderToolResults,
+		renderCalls: renderHermesToolCalls,
+		renderResultsBody: renderToolResponseResults,
 	});
 }
 
@@ -225,9 +160,9 @@ const definition: DialectDefinition = {
 	dialect: "qwen3",
 	prompt: dialectPrompt,
 	createScanner: options => new Qwen3InbandScanner(options),
-	renderToolCall,
-	renderAssistantToolCalls,
-	renderToolResults,
+	renderToolCall: renderHermesToolCall,
+	renderAssistantToolCalls: renderHermesToolCalls,
+	renderToolResults: renderToolResponseResults,
 	renderThinking,
 	renderTranscript,
 };
