@@ -272,7 +272,7 @@ describe("model hub fallback chains reject non-chat models (#20897)", () => {
 		hub.dispose();
 	});
 
-	test("a tiny-kind model's role strip still offers the fallback chips", () => {
+	test("a tiny-kind model's role strip offers the model-keyed chips but not retry-fallback", () => {
 		const hub = makeHub(chatModels);
 		press(hub, "\r"); // sidebar to rows
 		press(hub, "\x1b[B"); // highlight the tiny model row
@@ -281,7 +281,8 @@ describe("model hub fallback chains reject non-chat models (#20897)", () => {
 		expect(strip?.kind).toBe("role");
 		if (strip?.kind !== "role") return;
 		expect(strip.item.model.id).toBe("tiny-helper");
-		expect(strip.chips.map(chip => chip.label)).toEqual(["fallbacks:tiny-helper", "fallbacks:ollama/*", "fallback"]);
+		// `retry-fallback` appends to the `default` chain, which accepts chat models only.
+		expect(strip.chips.map(chip => chip.label)).toEqual(["fallbacks:tiny-helper", "fallbacks:ollama/*"]);
 		hub.dispose();
 	});
 });
