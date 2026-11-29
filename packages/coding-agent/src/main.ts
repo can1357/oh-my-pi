@@ -2190,8 +2190,6 @@ export async function runRootCommand(
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
 		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
 			applyProtocolDefaults("rpc", settingsInstance);
-			// RPC hosts own their processes: no leftover reminder, no session-end reaping.
-			cfgBashReapBackground.override(settingsInstance, false);
 		} else if (parsedArgs.mode === "acp") {
 			applyProtocolDefaults("acp", settingsInstance);
 		}
@@ -2259,9 +2257,11 @@ export async function runRootCommand(
 		}
 		// Print, RPC and ACP hosts serve a caller (script, harness, editor) that outlives the
 		// session and uses the servers a run leaves running; keep them past this process's
-		// exit, as `nohup cmd &` is.
+		// exit, as `nohup cmd &` is: services persist, and `cmd &` leftovers get no reminder
+		// and no session-end reaping.
 		if (!isInteractive) {
 			cfgLaunchPersist.override(settingsInstance, true);
+			cfgBashReapBackground.override(settingsInstance, false);
 		}
 		// Apply --hide-thinking CLI flag (ephemeral, not persisted)
 		if (parsedArgs.hideThinking) {
