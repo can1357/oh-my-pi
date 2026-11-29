@@ -16,6 +16,7 @@
 - Fixed shell `rg --null-data` ending records, counts, file names and context separators with a newline instead of NUL, and missing matches anchored at the end of a record (for example `rg --null-data -o '[0-9]$'`) ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
 - Fixed shell `rg --replace` and `--vimgrep` finding an extra empty match after the end of each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
 - Fixed shell `grep -z` ending `-c` counts, `-l` and `-L` file names and the `--` context separator with NUL instead of a newline, as GNU grep does ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the bash tool's built-in `xargs`, `find -exec` and `env` treating a directory as a missing command and running a script whose `#!` interpreter is missing or not executable; such a command is now refused before it runs, as `execve` refuses it ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.3.0] - 2026-11-28
 
