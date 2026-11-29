@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { parseSessionFileName, resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { listPanelPastSessions } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/panel-sessions";
@@ -114,5 +115,22 @@ describe("resume picker title index", () => {
 			[newer, "Compare prices", dirs.cwd],
 			[older, "Find my orders", dirs.cwd],
 		]);
+	});
+
+	it("still resumes a side panel chat by explicit id, from its project and from another", async () => {
+		process.env.PI_SESSION_ORIGIN = "chrome";
+		let panel: string;
+		try {
+			panel = await createSession("Panel chat");
+		} finally {
+			delete process.env.PI_SESSION_ORIGIN;
+		}
+		const id = parseSessionFileName(panel)?.id;
+		if (!id) throw new Error("session file name records no id");
+
+		expect((await resolveResumeTarget(id, dirs.cwd))?.session.path).toBe(panel);
+		const elsewhere = path.join(dirs.dir, "elsewhere");
+		fs.mkdirSync(elsewhere);
+		expect((await resolveResumeTarget(id, elsewhere))?.session.path).toBe(panel);
 	});
 });
