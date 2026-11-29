@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `EditStore.close()`, which empties the store and drops every later write ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed the bash tool's built-in `grep` with a context option (`-A`, `-B`, `-C`, a count of 0 too) printing no `--` between the groups of lines of two inputs; as GNU grep does, an input's first group now follows the group separator whenever an earlier input selected a line ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar))

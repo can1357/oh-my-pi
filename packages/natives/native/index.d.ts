@@ -242,8 +242,8 @@ export declare class EditStore {
   recordSnapshot(absolutePath: string, text: string, seenLines?: Array<number> | undefined | null): string
   /**
    * Read `absolutePath` from disk and record it; null when the file is
-   * unreadable or larger than 64 MiB. Past 4 MiB only the tag is returned:
-   * no snapshot is retained.
+   * unreadable or larger than 64 MiB, or the store is closed. Past 4 MiB
+   * only the tag is returned: no snapshot is retained.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
@@ -267,6 +267,8 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /** Empty the store and drop every later write: its owner released it. */
+  close(): void
 }
 
 /** Async reader/writer over a raw fd (pipe end). */

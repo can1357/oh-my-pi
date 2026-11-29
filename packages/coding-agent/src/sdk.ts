@@ -327,6 +327,7 @@ import {
 } from "./thinking/levels";
 import { type ConfiguredThinkingLevel } from "./utils/render-utils";
 import { EditTool } from "./edit";
+import { getEditStore } from "./edit/store";
 import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
 import { WebSearchTool } from "./web/search";
@@ -5447,7 +5448,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// path gates it on the advisor's own `edit` grant.
 					createEditTool: () => createBridgeEditTool(advisorSession, extensionRunner, advisorAgent),
 					resetState: () => {
+						// Closed first, like the primary's at /new: dropped, the store would keep its
+						// native snapshots, and what a call still in flight records into it, until a
+						// collection its small JS wrapper never triggers.
+						advisorSession.state?.editStore?.close();
 						advisorSession.state = new ToolConversationState();
+					},
+					release: () => {
+						// Through the getter: a store no call created yet is created closed, so a
+						// late call cannot create an open one.
+						getEditStore(advisorSession).close();
 					},
 				};
 			},
@@ -5662,10 +5672,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// otherwise surface as "issued in this session" in mismatch diagnostics
 		// (#13370), and conflict ids, already-shown diagnostics and repeat-read
 		// counts would leak into the new conversation. The tools and @file
-		// mentions keep their state on THIS session.
+		// mentions keep their state on THIS session. The replaced state's edit
+		// store is closed first: dropped, it would keep its native snapshots, and
+		// what a call still in flight records into it, until a collection its
+		// small JS wrapper never triggers.
 		session.registerSessionChangeCallback(() => {
+			toolSession.state?.editStore?.close();
 			toolSession.state = new ToolConversationState();
 		});
+		// Dispose closes the tool session's edit store, or a parked subagent's
+		// keeps its native snapshots until a collection its small JS wrapper never
+		// triggers. Through the getter, so a store no call created yet is created
+		// closed and a late call records nothing. Each advisor's store closes when
+		// dispose tears the advisor down.
+		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(
