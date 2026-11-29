@@ -13,28 +13,28 @@ import { probeCandidates, runBoundedProbe } from "../../src/eval/probe";
 const bun = process.execPath;
 const HANG = [bun, "-e", "await Bun.sleep(60_000)"];
 const IGNORE_TERM = [bun, "-e", 'process.on("SIGTERM", () => {}); await Bun.sleep(60_000)'];
-const baseEnv = (): Record<string, string | undefined> => ({ ...process.env });
+const opts = (extra: { timeoutMs?: number; signal?: AbortSignal }) => ({
+	cwd: process.cwd(),
+	env: { ...process.env },
+	...extra,
+});
+const candidate = (command: string[], label: string) => ({ command, env: { ...process.env }, label });
 
 async function expectExited(child: Process | null): Promise<void> {
 	if (child) expect(await child.waitForExit({ timeoutMs: 2_000 })).toBe(true);
 }
 
 describe("runBoundedProbe", () => {
-	test("a hung probe is bounded by its timeout instead of hanging (regression: #9466)", async () => {
+	test.each([
+		["a hung probe (regression: #9466)", HANG],
+		["a probe that ignores SIGTERM (force-kill)", IGNORE_TERM],
+	])("bounds %s by its timeout instead of hanging", async (_label, command) => {
 		const start = Date.now();
-		const result = await runBoundedProbe(HANG, { cwd: process.cwd(), env: baseEnv(), timeoutMs: 300 });
-		expect(result).toEqual({ exitCode: null, timedOut: true, aborted: false });
-		expect(Date.now() - start).toBeLessThan(5_000);
-	});
-
-	test("force-kills a probe that ignores SIGTERM when its timeout expires", async () => {
-		const start = Date.now();
-		const result = await runBoundedProbe(IGNORE_TERM, {
-			cwd: process.cwd(),
-			env: baseEnv(),
-			timeoutMs: 300,
+		expect(await runBoundedProbe(command, opts({ timeoutMs: 300 }))).toEqual({
+			exitCode: null,
+			timedOut: true,
+			aborted: false,
 		});
-		expect(result).toEqual({ exitCode: null, timedOut: true, aborted: false });
 		expect(Date.now() - start).toBeLessThan(5_000);
 	});
 
@@ -47,12 +47,11 @@ describe("runBoundedProbe", () => {
 			`const child=Bun.spawn([process.execPath,"-e","await Bun.sleep(60_000)"],{stdin:"ignore",stdout:"ignore",stderr:"ignore"});await Bun.write(${JSON.stringify(pidFile)},String(child.pid));await child.exited`,
 		];
 		try {
-			const result = await runBoundedProbe(wrapper, {
-				cwd: process.cwd(),
-				env: baseEnv(),
-				timeoutMs: 1_000,
+			expect(await runBoundedProbe(wrapper, opts({ timeoutMs: 1_000 }))).toEqual({
+				exitCode: null,
+				timedOut: true,
+				aborted: false,
 			});
-			expect(result).toEqual({ exitCode: null, timedOut: true, aborted: false });
 			const grandchildPid = Number(await Bun.file(pidFile).text());
 			expect(grandchildPid).toBeGreaterThan(0);
 			grandchild = Process.fromPid(grandchildPid);
@@ -86,41 +85,23 @@ describe("runBoundedProbe", () => {
 		}
 	});
 
-	test("an already-aborted signal short-circuits without spawning", async () => {
-		const result = await runBoundedProbe(HANG, {
-			cwd: process.cwd(),
-			env: baseEnv(),
-			signal: AbortSignal.abort(),
-		});
-		expect(result).toEqual({ exitCode: null, timedOut: false, aborted: true });
-	});
-
-	test("an in-flight probe is killed when its signal aborts", async () => {
+	test("an aborted signal short-circuits before spawning or kills an in-flight probe", async () => {
+		const aborted = { exitCode: null, timedOut: false, aborted: true };
+		expect(await runBoundedProbe(HANG, opts({ signal: AbortSignal.abort() }))).toEqual(aborted);
 		const start = Date.now();
-		const result = await runBoundedProbe(HANG, {
-			cwd: process.cwd(),
-			env: baseEnv(),
-			signal: AbortSignal.timeout(100),
+		expect(await runBoundedProbe(HANG, opts({ signal: AbortSignal.timeout(100) }))).toMatchObject({
+			exitCode: null,
+			aborted: true,
 		});
-		expect(result.aborted).toBe(true);
-		expect(result.exitCode).toBeNull();
 		expect(Date.now() - start).toBeLessThan(5_000);
 	});
 
-	test("a fast probe reports its real exit code", async () => {
-		const ok = await runBoundedProbe([bun, "-e", "process.exit(0)"], {
-			cwd: process.cwd(),
-			env: baseEnv(),
-			timeoutMs: 5_000,
+	test.each([0, 3])("a fast probe reports its real exit code %d", async code => {
+		expect(await runBoundedProbe([bun, "-e", `process.exit(${code})`], opts({ timeoutMs: 5_000 }))).toEqual({
+			exitCode: code,
+			timedOut: false,
+			aborted: false,
 		});
-		expect(ok).toEqual({ exitCode: 0, timedOut: false, aborted: false });
-
-		const failing = await runBoundedProbe([bun, "-e", "process.exit(3)"], {
-			cwd: process.cwd(),
-			env: baseEnv(),
-			timeoutMs: 5_000,
-		});
-		expect(failing).toEqual({ exitCode: 3, timedOut: false, aborted: false });
 	});
 });
 
@@ -128,11 +109,7 @@ describe("probeCandidates", () => {
 	test("shares one discovery deadline across hung candidates instead of paying it per candidate", async () => {
 		const start = Date.now();
 		const result = await probeCandidates(
-			[
-				{ command: HANG, env: baseEnv(), label: "cand-a" },
-				{ command: HANG, env: baseEnv(), label: "cand-b" },
-				{ command: HANG, env: baseEnv(), label: "cand-c" },
-			],
+			["cand-a", "cand-b", "cand-c"].map(label => candidate(HANG, label)),
 			{ cwd: process.cwd(), timeoutMs: 300 },
 		);
 		const elapsed = Date.now() - start;
@@ -145,9 +122,9 @@ describe("probeCandidates", () => {
 	test("returns the first candidate that exits 0 and skips the rest", async () => {
 		const result = await probeCandidates(
 			[
-				{ command: [bun, "-e", "process.exit(1)"], env: baseEnv(), label: "bad" },
-				{ command: [bun, "-e", "process.exit(0)"], env: baseEnv(), label: "good" },
-				{ command: HANG, env: baseEnv(), label: "would-hang" },
+				candidate([bun, "-e", "process.exit(1)"], "bad"),
+				candidate([bun, "-e", "process.exit(0)"], "good"),
+				candidate(HANG, "would-hang"),
 			],
 			{ cwd: process.cwd(), timeoutMs: 5_000 },
 		);

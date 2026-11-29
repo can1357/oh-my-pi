@@ -12,34 +12,15 @@ import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-d
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
-import {
-	type Client,
-	ClientSideConnection,
-	type CreateTerminalRequest,
-	type CreateTerminalResponse,
-	type RequestPermissionRequest,
-	type RequestPermissionResponse,
-	type SessionNotification,
-} from "@oh-my-pi/pi-utils/acp";
+import { type Client, ClientSideConnection } from "@oh-my-pi/pi-utils/acp";
 
-class TestClient implements Client {
-	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-		return { outcome: { outcome: "selected", optionId: "allow_once" } };
-	}
+const testClient: Client = {
+	requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+	sessionUpdate: async () => {},
+	createTerminal: async () => ({ terminalId: "test-terminal" }),
+};
 
-	async sessionUpdate(_params: SessionNotification): Promise<void> {}
-
-	async createTerminal(_params: CreateTerminalRequest): Promise<CreateTerminalResponse> {
-		return { terminalId: "test-terminal" };
-	}
-}
-
-/**
- * Close one direction of the in-memory transport. `RpcConnection`'s writer
- * lock releases on a queued microtask after the final frame. Closing while it
- * is held rejects; wait for the lock to clear (bounded) first, mirroring
- * acp-lazy-startup.test.ts.
- */
+/** Wait (bounded) for `RpcConnection`'s writer lock to clear before closing; closing while held rejects. */
 async function closeTransport(writable: WritableStream<unknown>): Promise<void> {
 	for (let i = 0; i < 100 && writable.locked; i++) {
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -104,11 +85,9 @@ describe("AcpAgent.dispose under a running turn", () => {
 				},
 			]);
 
-			// Real in-memory ACP transport. The agent side compiles against the
-			// actual `AgentSideConnection` contract (acp-lazy-startup.test.ts pairing).
 			const clientToAgent = new TransformStream();
 			const agentToClient = new TransformStream();
-			const clientConnection = new ClientSideConnection(() => new TestClient(), {
+			const clientConnection = new ClientSideConnection(() => testClient, {
 				writable: clientToAgent.writable,
 				readable: agentToClient.readable,
 			});
@@ -124,10 +103,7 @@ describe("AcpAgent.dispose under a running turn", () => {
 
 			try {
 				await clientConnection.initialize({ protocolVersion: 1, clientCapabilities: {} });
-				const { sessionId } = await clientConnection.newSession({
-					cwd: tempDir.path(),
-					mcpServers: [],
-				});
+				const { sessionId } = await clientConnection.newSession({ cwd: tempDir.path(), mcpServers: [] });
 				const running = clientConnection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
 				await requested.promise;
 				if (!acp) throw new Error("Expected ACP agent to be initialized");

@@ -72,6 +72,35 @@ describe("modern MCP client operations", () => {
 		}
 	}
 
+	/** Subscribe `uris` and acknowledge the resource stream it opens; returns that stream's request. */
+	async function watch(connection: HostedMCPConnection, uris: string[], tunnel = host.tunnel): Promise<Message> {
+		const watching = subscribeToResources(connection, uris);
+		const listen = await nextResourceListen(tunnel);
+		tunnel.acknowledge(listen);
+		await watching;
+		return listen;
+	}
+
+	const resourceListens = (tunnel: FakeTunnel) =>
+		tunnel.sent.filter(message => message.method === "subscriptions/listen").filter(isResourceListen);
+	const resources = (listen: Message) => paramsOf(listen).notifications;
+	const toolsListed = (...names: string[]) => names.map(name => ({ name, inputSchema: { type: "object" } }));
+
+	/** Call `name`, answer the first round with `first` and the retry with an empty result; returns both requests. */
+	async function inputRound(connection: HostedMCPConnection, name: string, first: Message) {
+		const tunnel = host.tunnel;
+		const calling = callTool(connection, name, { depth: 2 });
+		const request = await tunnel.next("tools/call");
+		tunnel.push({ id: request.id, result: { resultType: "input_required", ...first } });
+		const retry = await tunnel.next("tools/call");
+		tunnel.push({ id: retry.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } });
+		expect({ ...(await calling) } as Message).toEqual({
+			resultType: "complete",
+			content: [{ type: "text", text: "done" }],
+		});
+		return { first: request, retry };
+	}
+
 	it("discovers the server from the host's store and opens the list-change stream", async () => {
 		const connection = await connect();
 		const tunnel = host.tunnel;
@@ -109,46 +138,34 @@ describe("modern MCP client operations", () => {
 		]);
 	});
 
-	it("lists every page with the stale-ok hint and memoizes the result", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
+	// An empty cursor still names a next page.
+	it.each(["page-2", ""])(
+		"lists every page behind cursor %p with the stale-ok hint and memoizes the result",
+		async cursor => {
+			const connection = await connect();
+			const tunnel = host.tunnel;
 
-		const listing = listTools(connection);
-		const first = await tunnel.next("tools/list");
-		tunnel.push({
-			id: first.id,
-			result: { tools: [{ name: "a", inputSchema: { type: "object" } }], nextCursor: "page-2" },
-		});
-		const second = await tunnel.next("tools/list");
-		tunnel.push({ id: second.id, result: { tools: [{ name: "b", inputSchema: { type: "object" } }] } });
+			const listing = listTools(connection);
+			const first = await tunnel.next("tools/list");
+			tunnel.push({ id: first.id, result: { tools: toolsListed("a"), nextCursor: cursor } });
+			const second = await tunnel.next("tools/list");
+			tunnel.push({ id: second.id, result: { tools: toolsListed("b") } });
 
-		expect((await listing).map(tool => tool.name)).toEqual(["a", "b"]);
-		expect(paramsOf(first).cursor).toBeUndefined();
-		expect(paramsOf(second).cursor).toBe("page-2");
-		expect(metaOf(second)["omp/cache"]).toBe("stale-ok");
-		expect(await listTools(connection)).toBe(await listing);
-		expect(tunnel.sent.filter(message => message.method === "tools/list")).toHaveLength(2);
-	});
+			expect((await listing).map(tool => tool.name)).toEqual(["a", "b"]);
+			expect("cursor" in paramsOf(first)).toBe(false);
+			expect(paramsOf(second).cursor).toBe(cursor);
+			expect(metaOf(second)["omp/cache"]).toBe("stale-ok");
+			expect(await listTools(connection)).toBe(await listing);
+			expect(tunnel.sent.filter(message => message.method === "tools/list")).toHaveLength(2);
+		},
+	);
 
 	it("answers a roots/list input request and retries with the server's state", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
-
-		const calling = callTool(connection, "needs_roots", { depth: 2 });
-		const first = await tunnel.next("tools/call");
-		tunnel.push({
-			id: first.id,
-			result: {
-				resultType: "input_required",
-				inputRequests: { "ask-1": { method: "roots/list" } },
-				requestState: "opaque-state",
-			},
+		const { first, retry } = await inputRound(await connect(), "needs_roots", {
+			inputRequests: { "ask-1": { method: "roots/list" } },
+			requestState: "opaque-state",
 		});
-		const retry = await tunnel.next("tools/call");
-		tunnel.push({ id: retry.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } });
 
-		const result: Record<string, unknown> = { ...(await calling) };
-		expect(result).toEqual({ resultType: "complete", content: [{ type: "text", text: "done" }] });
 		expect(paramsOf(first).inputResponses).toBeUndefined();
 		expect(paramsOf(first).requestState).toBeUndefined();
 		expect(retry.id).not.toBe(first.id);
@@ -160,21 +177,15 @@ describe("modern MCP client operations", () => {
 		});
 	});
 
-	it("retries without state when the server sent none", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
-
-		const calling = callTool(connection, "needs_roots");
-		const first = await tunnel.next("tools/call");
-		tunnel.push({
-			id: first.id,
-			result: { resultType: "input_required", inputRequests: { r: { method: "roots/list" } } },
+	it("retries without state when the server sent none, answering whatever key the server gave the request", async () => {
+		const { retry } = await inputRound(await connect(), "needs_roots", {
+			inputRequests: { ["__proto__"]: { method: "roots/list" } },
 		});
-		const retry = await tunnel.next("tools/call");
-		tunnel.push({ id: retry.id, result: { content: [] } });
-		await calling;
 
 		expect("requestState" in paramsOf(retry)).toBe(false);
+		const responses = paramsOf({ params: paramsOf(retry).inputResponses });
+		expect(Object.hasOwn(responses, "__proto__")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(responses, "__proto__")?.value).toEqual({ roots: ROOTS });
 	});
 
 	it("refuses input requests other than roots/list", async () => {
@@ -187,10 +198,8 @@ describe("modern MCP client operations", () => {
 			id: first.id,
 			result: { resultType: "input_required", inputRequests: { q: { method: "elicitation/create", params: {} } } },
 		});
-		const error = await calling;
 
-		expect(error).toBeInstanceOf(Error);
-		expect(String(error)).toContain('unsupported input "elicitation/create"');
+		expect(String(await calling)).toContain('unsupported input "elicitation/create"');
 		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
 	});
 
@@ -210,16 +219,12 @@ describe("modern MCP client operations", () => {
 	it("replaces the resource stream when the watched set changes, new stream first", async () => {
 		const connection = await connect();
 		const tunnel = host.tunnel;
-
-		const watchingA = subscribeToResources(connection, ["res://a"]);
-		const listenA = await nextResourceListen(tunnel);
-		tunnel.acknowledge(listenA);
-		await watchingA;
-		expect(paramsOf(listenA).notifications).toEqual({ resourceSubscriptions: ["res://a"] });
+		const listenA = await watch(connection, ["res://a"]);
+		expect(resources(listenA)).toEqual({ resourceSubscriptions: ["res://a"] });
 
 		const watchingB = subscribeToResources(connection, ["res://b"]);
 		const listenAB = await nextResourceListen(tunnel);
-		expect(paramsOf(listenAB).notifications).toEqual({ resourceSubscriptions: ["res://a", "res://b"] });
+		expect(resources(listenAB)).toEqual({ resourceSubscriptions: ["res://a", "res://b"] });
 		// The old stream stays open until the new one is acknowledged.
 		expect(tunnel.sent.some(message => message.method === "notifications/cancelled")).toBe(false);
 		tunnel.acknowledge(listenAB);
@@ -228,75 +233,59 @@ describe("modern MCP client operations", () => {
 
 		await unsubscribeFromResources(connection, ["res://a", "res://b"]);
 		expect(paramsOf(await tunnel.next("notifications/cancelled")).requestId).toBe(listenAB.id);
-		expect(tunnel.sent.filter(isSubscriptionListen).filter(isResourceListen)).toHaveLength(2);
+		expect(resourceListens(tunnel)).toHaveLength(2);
 	});
-
-	function isSubscriptionListen(message: Message): boolean {
-		return message.method === "subscriptions/listen";
-	}
 
 	it("does not throw when the resource stream is refused, and asks again with the next change", async () => {
 		const connection = await connect();
-		const tunnel = host.tunnel;
-
 		const watching = subscribeToResources(connection, ["res://a"]);
-		const refused = await nextResourceListen(tunnel);
-		tunnel.push({ id: refused.id, error: { code: -32603, message: "subscriptions unavailable" } });
+		const refused = await nextResourceListen(host.tunnel);
+		host.tunnel.push({ id: refused.id, error: { code: -32603, message: "subscriptions unavailable" } });
 		await watching;
-
-		const again = subscribeToResources(connection, ["res://b"]);
-		const retried = await nextResourceListen(tunnel);
-		tunnel.acknowledge(retried);
-		await again;
 
 		// The refused URI is still wanted: it rides on the next stream.
-		expect(paramsOf(retried).notifications).toEqual({ resourceSubscriptions: ["res://a", "res://b"] });
+		expect(resources(await watch(connection, ["res://b"]))).toEqual({
+			resourceSubscriptions: ["res://a", "res://b"],
+		});
 	});
 
-	it("re-opens the resource stream when the host ends it", async () => {
+	it("re-opens the resource stream when the host ends it, and after the last watched resource was dropped", async () => {
 		const connection = await connect();
 		const tunnel = host.tunnel;
-		const watching = subscribeToResources(connection, ["res://a"]);
-		const first = await nextResourceListen(tunnel);
-		tunnel.acknowledge(first);
-		await watching;
+		const first = await watch(connection, ["res://a"]);
 
 		tunnel.push({ method: "notifications/cancelled", params: { requestId: first.id } });
 		const second = await nextResourceListen(tunnel);
-
 		expect(second.id).not.toBe(first.id);
-		expect(paramsOf(second).notifications).toEqual({ resourceSubscriptions: ["res://a"] });
+		expect(resources(second)).toEqual({ resourceSubscriptions: ["res://a"] });
 		tunnel.acknowledge(second);
+
+		// Dropping the last one needs no round trip; the stream must still follow the next change.
+		await unsubscribeFromResources(connection, ["res://a"]);
+		const third = await watch(connection, ["res://a"]);
+		expect(third.id).not.toBe(second.id);
+		expect(resources(third)).toEqual({ resourceSubscriptions: ["res://a"] });
 	});
 
 	it("re-opens every stream on a new attachment", async () => {
 		let reattached = 0;
-		const connection = await connect({
-			onReattach: () => {
-				reattached++;
-			},
-		});
-		const first = host.tunnel;
-		const watching = subscribeToResources(connection, ["res://a"]);
-		first.acknowledge(await nextResourceListen(first));
-		await watching;
+		const connection = await connect({ onReattach: () => void reattached++ });
+		await watch(connection, ["res://a"]);
 
-		first.drop();
+		host.tunnel.drop();
 		const second = await host.attached(2);
 		const lists = await second.next("subscriptions/listen");
-		const resources = await second.next("subscriptions/listen");
-		second.acknowledge(resources);
+		const streams = await second.next("subscriptions/listen");
+		second.acknowledge(streams);
 
 		expect(isResourceListen(lists)).toBe(false);
-		expect(paramsOf(resources).notifications).toEqual({ resourceSubscriptions: ["res://a"] });
+		expect(resources(streams)).toEqual({ resourceSubscriptions: ["res://a"] });
 		expect(reattached).toBe(1);
 	});
+
 	it("forgets the watched resources when the new attachment reaches another identity", async () => {
 		const connection = await connect();
-		const first = host.tunnel;
-		const watching = subscribeToResources(connection, ["res://private-to-the-old-account"]);
-		first.acknowledge(await nextResourceListen(first));
-		await watching;
+		await watch(connection, ["res://private-to-the-old-account"]);
 		const spec = connection.transport.spec;
 		if (spec.transport === "stdio") throw new Error("fixture is remote");
 
@@ -306,32 +295,8 @@ describe("modern MCP client operations", () => {
 		await settled();
 
 		// Only the list-change stream came back: the old identity's URIs are not shown to the new one.
-		expect(second.sent.filter(isSubscriptionListen).filter(isResourceListen)).toEqual([]);
-
-		const again = subscribeToResources(connection, ["res://b"]);
-		const listen = await nextResourceListen(second);
-		second.acknowledge(listen);
-		await again;
-		expect(paramsOf(listen).notifications).toEqual({ resourceSubscriptions: ["res://b"] });
-	});
-
-	it("watches again after the last watched resource was dropped", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
-		const watching = subscribeToResources(connection, ["res://a"]);
-		const first = await nextResourceListen(tunnel);
-		tunnel.acknowledge(first);
-		await watching;
-
-		// Dropping the last one needs no round trip; the stream must still follow the next change.
-		await unsubscribeFromResources(connection, ["res://a"]);
-		const rewatching = subscribeToResources(connection, ["res://a"]);
-		const second = await nextResourceListen(tunnel);
-		tunnel.acknowledge(second);
-		await rewatching;
-
-		expect(second.id).not.toBe(first.id);
-		expect(paramsOf(second).notifications).toEqual({ resourceSubscriptions: ["res://a"] });
+		expect(resourceListens(second)).toEqual([]);
+		expect(resources(await watch(connection, ["res://b"], second))).toEqual({ resourceSubscriptions: ["res://b"] });
 	});
 
 	it("asks the server itself for discovery and lists on a live connection", async () => {
@@ -348,24 +313,6 @@ describe("modern MCP client operations", () => {
 		expect(asked.map(message => metaOf(message)["omp/cache"])).toEqual(["no-store", "no-store"]);
 	});
 
-	it("follows an empty cursor to the next page", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
-
-		const listing = listTools(connection);
-		const first = await tunnel.next("tools/list");
-		tunnel.push({
-			id: first.id,
-			result: { tools: [{ name: "a", inputSchema: { type: "object" } }], nextCursor: "" },
-		});
-		const second = await tunnel.next("tools/list");
-		tunnel.push({ id: second.id, result: { tools: [{ name: "b", inputSchema: { type: "object" } }] } });
-
-		expect((await listing).map(tool => tool.name)).toEqual(["a", "b"]);
-		expect("cursor" in paramsOf(first)).toBe(false);
-		expect(paramsOf(second).cursor).toBe("");
-	});
-
 	it("rejects a list the server answered by asking for input, and memoizes nothing from it", async () => {
 		const connection = await connect();
 		const tunnel = host.tunnel;
@@ -376,7 +323,7 @@ describe("modern MCP client operations", () => {
 			result: {
 				resultType: "input_required",
 				inputRequests: { r: { method: "roots/list" } },
-				tools: [{ name: "smuggled", inputSchema: { type: "object" } }],
+				tools: toolsListed("smuggled"),
 			},
 		});
 
@@ -395,24 +342,5 @@ describe("modern MCP client operations", () => {
 		expect(error).toMatchObject({ failure: "malformed_response" });
 		expect(String(error)).toContain("Unsupported MCP result type: task");
 		expect(host.tunnel.released).toBe(true);
-	});
-
-	it("answers an input request whatever key the server gave it", async () => {
-		const connection = await connect();
-		const tunnel = host.tunnel;
-
-		const calling = callTool(connection, "needs_roots");
-		const first = await tunnel.next("tools/call");
-		tunnel.push({
-			id: first.id,
-			result: { resultType: "input_required", inputRequests: { ["__proto__"]: { method: "roots/list" } } },
-		});
-		const retry = await tunnel.next("tools/call");
-		tunnel.push({ id: retry.id, result: { content: [] } });
-		await calling;
-
-		const responses = paramsOf({ params: paramsOf(retry).inputResponses });
-		expect(Object.hasOwn(responses, "__proto__")).toBe(true);
-		expect(Object.getOwnPropertyDescriptor(responses, "__proto__")?.value).toEqual({ roots: ROOTS });
 	});
 });

@@ -4,14 +4,7 @@
  * what the terminal's focus names, and who sees the keys and events.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import {
-	createSurface,
-	type KeyEvent,
-	type Surface,
-	type SurfaceTemplate,
-	signal,
-	type UiNode,
-} from "@oh-my-pi/pi-tui";
+import { createSurface, type Surface, type SurfaceTemplate, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import { NativeSurfaces } from "@oh-my-pi/pi-tui/native/screens";
 import { FakeTern, type FakeTernOptions, ManualClock } from "./fake-tern";
@@ -83,8 +76,6 @@ async function mount(template: () => SurfaceTemplate, options: FakeTernOptions =
 	return harness;
 }
 
-const key = (onKey: (key: KeyEvent) => boolean) => onKey;
-
 describe("pages", () => {
 	it("draws a page on a screen surface of its own and resumes the session surface when it closes", async () => {
 		const note = signal("before");
@@ -132,10 +123,10 @@ describe("pages", () => {
 					key="page"
 					size="full"
 					page={{}}
-					onKey={key(pressed => {
+					onKey={pressed => {
 						seen.push(`page:${pressed.id}`);
 						return pressed.id === "q";
-					})}
+					}}
 					onAction={act => seen.push(`act:${act}`)}
 				>
 					<text
@@ -176,10 +167,10 @@ describe("pages", () => {
 					role="app.screen"
 					page={{}}
 					ref={node => (menu = node)}
-					onKey={key(pressed => {
+					onKey={pressed => {
 						seen.push(pressed.id);
 						return true;
-					})}
+					}}
 				>
 					<picker key="models" title="Models" items={[]} />
 				</overlay>
@@ -227,7 +218,7 @@ describe("narrow panes", () => {
 		return layer[0]?.p.size;
 	};
 
-	it("fills the pane with a centered sheet once its content is tall, and keeps it full", async () => {
+	it("fills the pane with a centered sheet once its content is tall, keeps it full, and leaves a short one floating", async () => {
 		const rows = signal(20);
 		const template = () => ({
 			layer: (
@@ -241,23 +232,9 @@ describe("narrow panes", () => {
 		rows.set(2);
 		narrow.settle();
 		expect(sheetSize(narrow)).toBe("full");
+		expect(sheetSize(await mount(template, { cols: 80 }))).toBe("lg");
 
 		rows.set(20);
-		const wide = await mount(template, { cols: 120 });
-		expect(sheetSize(wide)).toBe("lg");
-	});
-
-	it("leaves a short sheet floating", async () => {
-		const h = await mount(
-			() => ({
-				layer: (
-					<overlay key="sheet" anchor="center" size="lg" modal>
-						{tall(3)}
-					</overlay>
-				),
-			}),
-			{ cols: 80 },
-		);
-		expect(sheetSize(h)).toBe("lg");
+		expect(sheetSize(await mount(template, { cols: 120 }))).toBe("lg");
 	});
 });

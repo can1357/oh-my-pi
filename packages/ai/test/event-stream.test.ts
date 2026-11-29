@@ -46,7 +46,9 @@ describe("AssistantMessageEventStream", () => {
 		const message = createPartial("final");
 		stream.push({ type: "done", reason: "stop", message });
 		stream.end();
-		await expect(stream.result()).resolves.toBe(message);
+		const result = await stream.result();
+		expect(result).toBe(message);
+		expect(result.errorId).toBeUndefined();
 	});
 
 	it("stamps terminal error events with a classified errorId", async () => {
@@ -59,16 +61,6 @@ describe("AssistantMessageEventStream", () => {
 
 		const result = await stream.result();
 		expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(true);
-	});
-
-	it("leaves successful terminal messages without errorId", async () => {
-		const stream = new AssistantMessageEventStream();
-		const message = createPartial("ok");
-
-		stream.push({ type: "done", reason: "stop", message });
-
-		const result = await stream.result();
-		expect(result.errorId).toBeUndefined();
 	});
 
 	it("upgrades raw status fallback ids after final terminal text is available", async () => {

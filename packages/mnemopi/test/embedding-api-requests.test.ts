@@ -1,162 +1,114 @@
-/**
- * Some hosted embedding APIs cap the inputs per request (DashScope: 10). With `batchSize` set to
- * that cap, `embed()` must split a large text list into several requests, keep the order, and
- * return null when any part fails.
- */
-
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-
+import { beforeEach, describe, expect, it } from "bun:test";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { embed, resetEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
+import { type EmbeddingRequest, embeddingServer, owned } from "./helpers/Umnemopi1";
 
+const MODEL = "text-embedding-v4";
 const LIMIT = 10;
+const TEXTS = Array.from({ length: 25 }, (_, index) => String(index));
+const options = (apiUrl: string, batchSize = LIMIT) => ({ model: MODEL, apiUrl, apiKey: "test-key", batchSize });
+const sizes = (requests: EmbeddingRequest[]) => requests.map(request => request.input.length);
 
-interface FakeServer {
-	url: string;
-	sizes: number[];
-	stop(): void;
+function cappedServer(fail?: number) {
+	return embeddingServer((request, call) => {
+		if (call === fail) return new Response("quota", { status: 403 });
+		if (request.input.length > LIMIT) return new Response("batch exceeds server limit", { status: 400 });
+	});
 }
 
-function startServer(handler?: (call: number) => Response | undefined): FakeServer {
-	const sizes: number[] = [];
-	const server = Bun.serve({
-		port: 0,
-		async fetch(req) {
-			const body = (await req.json()) as { input: string[] };
-			sizes.push(body.input.length);
-			const override = handler?.(sizes.length);
-			if (override !== undefined) return override;
-			if (body.input.length > LIMIT) {
-				return new Response(JSON.stringify({ error: "batch size is invalid, it should not be larger than 10" }), {
-					status: 400,
-				});
-			}
-			// The first component carries the text's numeric value so order is checkable.
-			const data = body.input.map((text, index) => ({ index, embedding: [Number(text) || 0, 1, 0] }));
-			return new Response(JSON.stringify({ data }));
-		},
-	});
-	return { url: `http://127.0.0.1:${server.port}/v1`, sizes, stop: () => server.stop(true) };
-}
+beforeEach(resetEmbeddingProviderForTests);
 
-function run<T>(url: string, fn: () => Promise<T>): Promise<T> {
-	return withMnemopiRuntimeOptions(
-		{ embeddings: { model: "text-embedding-v4", apiUrl: url, apiKey: "test-key", batchSize: LIMIT } },
-		fn,
-	);
-}
-
-describe("embed() against an API with a per-request input cap", () => {
-	let server: FakeServer;
-	beforeEach(() => {
-		resetEmbeddingProviderForTests();
-	});
-	afterEach(() => {
-		server.stop();
+describe("embedding batch requests", () => {
+	it.each([
+		["normal", undefined, [10, 10, 5]],
+		["rejected part", 2, [10, 10]],
+	] as const)("preserves order or rejects the whole %s batch", async (_name, failure, expected) => {
+		using server = cappedServer(failure);
+		const matrix = await withMnemopiRuntimeOptions({ embeddings: options(server.url) }, () => embed(TEXTS));
+		expect<readonly number[]>(sizes(server.requests)).toEqual(expected);
+		if (failure) expect(matrix).toBeNull();
+		else expect(matrix?.map(row => row[0])).toEqual(TEXTS.map(Number));
 	});
 
-	it("splits 25 texts into requests of at most 10 and keeps the order", async () => {
-		server = startServer();
-		const texts = Array.from({ length: 25 }, (_, i) => String(i));
-		const matrix = await run(server.url, () => embed(texts));
-		expect(server.sizes).toEqual([10, 10, 5]);
-		expect(matrix?.map(v => v[0])).toEqual(texts.map(Number));
+	it("rejects fewer embeddings than requested", async () => {
+		using server = embeddingServer(() => Response.json({ data: [{ index: 0, embedding: [1, 0, 0] }] }));
+		expect(
+			await withMnemopiRuntimeOptions({ embeddings: options(server.url) }, () => embed(["1", "2", "3"])),
+		).toBeNull();
 	});
 
-	it("returns null when one part is rejected", async () => {
-		server = startServer(call => (call === 2 ? new Response("quota", { status: 403 }) : undefined));
-		const texts = Array.from({ length: 25 }, (_, i) => String(i));
-		const matrix = await run(server.url, () => embed(texts));
-		expect(matrix).toBeNull();
-		expect(server.sizes).toHaveLength(2);
-	});
-
-	it("returns null when the API returns fewer vectors than texts", async () => {
-		server = startServer(() => new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0] }] })));
-		const matrix = await run(server.url, () => embed(["1", "2", "3"]));
-		expect(matrix).toBeNull();
-	});
-
-	it("treats a fractional batchSize as the default cap instead of sending empty requests", async () => {
-		server = startServer();
-		const matrix = await withMnemopiRuntimeOptions(
-			{ embeddings: { model: "text-embedding-v4", apiUrl: server.url, apiKey: "test-key", batchSize: 0.5 } },
-			() => embed(["1", "2", "3"]),
+	it("uses the default cap for fractional batch sizes", async () => {
+		using server = cappedServer();
+		const matrix = await withMnemopiRuntimeOptions({ embeddings: options(server.url, 0.5) }, () =>
+			embed(["1", "2", "3"]),
 		);
-		expect(matrix?.map(v => v[0])).toEqual([1, 2, 3]);
-		expect(server.sizes).toEqual([3]);
+		expect(matrix?.map(row => row[0])).toEqual([1, 2, 3]);
+		expect(sizes(server.requests)).toEqual([3]);
+	});
+
+	it.each([
+		["successful", undefined, [1, 10, 10, 5], MODEL],
+		["rejected", 2, [1, 10], "old-model"],
+	] as const)("commits all or none of a %s model rebuild", async (_name, failure, expectedSizes, model) => {
+		using server = cappedServer(failure);
+		using db = new Database(":memory:");
+		initBeam(db);
+		const time = new Date().toISOString();
+		for (const id of TEXTS) {
+			db.run(
+				"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
+				[id, `memory ${id}`, time],
+			);
+			db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0]', 'old-model')", [
+				id,
+			]);
+		}
+		using memory = owned(new Mnemopi({ db, embeddings: options(server.url) }));
+		await memory.flushExtractions();
+		expect<readonly number[]>(sizes(server.requests)).toEqual(expectedSizes);
+		const stored = db.query("SELECT model, COUNT(*) AS count FROM memory_embeddings GROUP BY model").all();
+		expect(stored).toEqual([{ model, count: TEXTS.length }]);
 	});
 });
 
-function seedBank(model: string, count: number): Database {
-	const db = new Database(":memory:");
-	initBeam(db);
-	const ts = new Date().toISOString();
-	for (let i = 0; i < count; i++) {
-		db.prepare(
-			"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-		).run(`wm-${i}`, `memory ${i}`, ts);
-		db.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)").run(
-			`wm-${i}`,
-			JSON.stringify([1, 0, 0]),
-			model,
+// llama-server with `-ub 2048` on dense text rejects the whole request over any input above its window.
+function tokenCappedServer(maxChars: number) {
+	return embeddingServer(request => {
+		const big = request.input.find(text => text.length > maxChars);
+		if (big === undefined)
+			return Response.json({
+				data: request.input.map((text, index) => ({ index, embedding: [text.length, 1, 0] })),
+			});
+		const message = `input (${Math.ceil(big.length / 2.5)} tokens) is too large to process. increase the physical batch size`;
+		return Response.json({ error: { code: 500, message, type: "server_error" } }, { status: 500 });
+	});
+}
+
+describe("embedding inputs over a server's token limit (#20450)", () => {
+	it.each<[string, number, string[], number[][], number[] | null, number[]]>([
+		// The other input still embeds; the rejected one is re-clipped until it fits, never resent as is.
+		[
+			"re-clips the rejected input",
+			5120,
+			["short memory", "x".repeat(7000)],
+			[[12, 7000], [12], [7000], [3500]],
+			[12, 3500],
+			[],
+		],
+		// An input still too large at the shortest window fails once, reported once.
+		["gives up at the shortest window", 0, ["y".repeat(7000)], [[7000], [3500], [1750], [875], [437]], null, [500]],
+	])("%s", async (_name, maxChars, texts, requests, embedded, failures) => {
+		using server = tokenCappedServer(maxChars);
+		const reported: (number | undefined)[] = [];
+		const matrix = await withMnemopiRuntimeOptions(
+			{ embeddings: { ...options(server.url), onRequestFailed: failure => reported.push(failure.status) } },
+			() => embed(texts),
 		);
-	}
-	return db;
-}
-
-function storedModels(memory: Mnemopi): string[] {
-	const rows = memory.conn.query("SELECT model FROM memory_embeddings").all() as { model: string }[];
-	return rows.map(row => row.model);
-}
-
-describe("an embedding model switch against an API with a per-request input cap", () => {
-	let server: FakeServer;
-	beforeEach(() => {
-		resetEmbeddingProviderForTests();
-	});
-	afterEach(() => {
-		server.stop();
-	});
-
-	it("rebuilds every vector in requests of at most 10 after one probe request", async () => {
-		server = startServer();
-		const db = seedBank("old-model", 25);
-		const memory = new Mnemopi({
-			db,
-			embeddings: { model: "text-embedding-v4", apiUrl: server.url, apiKey: "test-key", batchSize: LIMIT },
-		});
-		try {
-			await memory.flushExtractions();
-			expect(server.sizes).toEqual([1, 10, 10, 5]);
-			const models = storedModels(memory);
-			expect(models).toHaveLength(25);
-			expect(models.every(model => model === "text-embedding-v4")).toBe(true);
-		} finally {
-			memory.close();
-			db.close();
-		}
-	});
-
-	it("keeps every old vector when a rebuild batch is rejected after the probe succeeds", async () => {
-		server = startServer(call => (call === 2 ? new Response("quota", { status: 403 }) : undefined));
-		const db = seedBank("old-model", 25);
-		const memory = new Mnemopi({
-			db,
-			embeddings: { model: "text-embedding-v4", apiUrl: server.url, apiKey: "test-key", batchSize: LIMIT },
-		});
-		try {
-			await memory.flushExtractions();
-			expect(server.sizes).toEqual([1, 10]);
-			const models = storedModels(memory);
-			expect(models).toHaveLength(25);
-			expect(models.every(model => model === "old-model")).toBe(true);
-		} finally {
-			memory.close();
-			db.close();
-		}
+		expect(server.requests.map(request => request.input.map(text => text.length))).toEqual(requests);
+		expect(matrix?.map(row => row[0]) ?? null).toEqual(embedded);
+		expect(reported).toEqual(failures);
 	});
 });

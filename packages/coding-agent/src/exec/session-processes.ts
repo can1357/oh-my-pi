@@ -10,7 +10,9 @@
  * second resume) never sees, reminds about, or reaps the processes of the one running it,
  * while the orphans of an omp that is gone (crashed or killed before its session-end reap)
  * pass to the process resuming the session. Only roots are reported: a member whose parent is
- * not a member. Their descendants belong to them.
+ * not a member. Their descendants belong to them. A process that detached itself into a session
+ * of its own ({@link detachedItself}) only inherited the tag: it and the root above it are left
+ * alone.
  */
 import {
 	type HeldProcess,
@@ -45,8 +47,8 @@ export interface LeftoverProcess {
  * ({@link ownedTagged}) plus `held` (externals the session's
  * shells hold: macOS hides the env of platform binaries, so the tag scan misses
  * `/bin/sleep 9 &`), minus the roots holding one of `excludedPids` (running bash calls,
- * service units) in their tree. A held process the shell's `nohup` started is `nohup` even
- * though that `nohup` leaves SIGHUP unmasked.
+ * service units) or a process that detached itself in their tree. A held process the shell's
+ * `nohup` started is `nohup` even though that `nohup` leaves SIGHUP unmasked.
  */
 export function listLeftoverProcesses(
 	sessionId: string,
@@ -60,6 +62,8 @@ export function listLeftoverProcesses(
 	if (unseen.length > 0) procs.push(...processInfo(unseen));
 	const detached = new Set(held.filter(proc => proc.detached).map(proc => proc.pid));
 	const excluded = new Set(excludedPids);
+	const ownTag = bashSessionTag(sessionId);
+	for (const proc of procs) if (detachedItself(proc, ownTag)) excluded.add(proc.pid);
 	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries),
 	// resolved in batched snapshots so the walk costs a couple of scans, not one per ancestor.
 	const realPpids = new Map<number, number>();
@@ -79,6 +83,17 @@ export function listLeftoverProcesses(
 		}
 	}
 	return leftoverRoots(procs, excluded, detached, realPpids);
+}
+
+/**
+ * Whether `proc`, tagged `ownTag` by this omp process, detached itself from the bash call that
+ * started it (`setsid`: a daemon such as `ovnfs serve`, `setsid cmd`). The shell makes each
+ * external it spawns a session leader that stays this process's child until it exits, so a
+ * session leader with another parent started its session itself. Undecidable for the orphans of
+ * a gone omp: the shell's own externals lost their parent too, so those stay leftovers.
+ */
+function detachedItself(proc: TaggedProcess, ownTag: string): boolean {
+	return proc.envValue === ownTag && proc.sid === proc.pid && proc.ppid !== process.pid;
 }
 
 /**

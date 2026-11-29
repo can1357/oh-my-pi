@@ -1,72 +1,28 @@
-/**
- * Opening a memory bank must not fail because another process holds its write lock: initializing a
- * current BEAM schema only reads it. Before, `initBeam` dropped and recreated two FTS triggers on
- * every open, taking the write lock each time.
- */
-import type { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import { expect, it } from "bun:test";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
-import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-function triggerSql(db: Database, name: string): string | undefined {
-	return db
-		.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
-		.get(name)?.sql;
-}
+it("repairs an obsolete FTS trigger and then opens without acquiring a write lock", () => {
+	using dir = TempDir.createSync();
+	const dbPath = dir.join("mnemopi.db");
+	using peer = openDatabase(dbPath);
+	initBeam(peer);
+	peer.run("DROP TRIGGER wm_ai");
+	peer.run(`CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
+		INSERT INTO fts_working(id, content) VALUES (new.id, new.content);
+	END`);
+	initBeam(peer);
+	peer.run("INSERT INTO working_memory (id, content, embed_text) VALUES ('m1', 'raw', 'cleaned')");
 
-describe("initBeam on a bank another process is writing", () => {
-	let dir: TempDir | undefined;
-
-	afterEach(async () => {
-		await dir?.remove();
-		dir = undefined;
-	});
-
-	it("opens a current bank without taking the write lock", async () => {
-		dir = TempDir.createSync("@mnemopi-beam-lock-");
-		const dbPath = path.join(dir.path(), "mnemopi.db");
-		const created = openDatabase(dbPath);
-		initBeam(created);
-		closeQuietly(created);
-
-		const peer = openDatabase(dbPath);
-		const db = openDatabase(dbPath);
-		try {
-			peer.run("BEGIN IMMEDIATE");
-			peer.run("INSERT INTO scratchpad (id, content) VALUES ('peer', 'writing')");
-			db.run("PRAGMA busy_timeout = 0");
-			initBeam(db);
-		} finally {
-			peer.run("ROLLBACK");
-			closeQuietly(db);
-			closeQuietly(peer);
-		}
-	});
-
-	it("replaces an outdated working-memory trigger once, then leaves it alone", async () => {
-		dir = TempDir.createSync("@mnemopi-beam-trigger-");
-		const dbPath = path.join(dir.path(), "mnemopi.db");
-		const db = openDatabase(dbPath);
-		try {
-			initBeam(db);
-			db.run("DROP TRIGGER wm_ai");
-			db.run(`CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
-				INSERT INTO fts_working(id, content) VALUES (new.id, new.content);
-			END`);
-
-			initBeam(db);
-			expect(triggerSql(db, "wm_ai")).toContain("COALESCE(new.embed_text, new.content)");
-			const current = triggerSql(db, "wm_ai");
-
-			db.run("INSERT INTO working_memory (id, content, embed_text) VALUES ('m1', 'raw', 'cleaned')");
-			expect(db.query("SELECT content FROM fts_working WHERE id = 'm1'").get()).toEqual({ content: "cleaned" });
-
-			initBeam(db);
-			expect(triggerSql(db, "wm_ai")).toBe(current);
-		} finally {
-			closeQuietly(db);
-		}
-	});
+	using reader = openDatabase(dbPath);
+	reader.run("PRAGMA busy_timeout = 0");
+	peer.run("BEGIN IMMEDIATE");
+	try {
+		peer.run("INSERT INTO scratchpad (id, content) VALUES ('peer', 'writing')");
+		initBeam(reader);
+		expect(reader.query("SELECT content FROM fts_working WHERE id = 'm1'").get()).toEqual({ content: "cleaned" });
+	} finally {
+		peer.run("ROLLBACK");
+	}
 });

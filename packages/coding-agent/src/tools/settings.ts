@@ -626,6 +626,29 @@ export const cfgFindEnabled = register({
 	},
 });
 
+export const cfgActEnabled = register({
+	id: "act.enabled",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Act (judge-picked clicks)",
+		description:
+			"Enable tab.act/tab.expect in browser use and win.act/win.expect in computer use: the judge model role picks the element an intent names, or checks the screen. Auto enables them when the first usable judge is native",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Enable when the first usable judge is native",
+			},
+			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
+			{ value: "off", label: "Off", description: "Disable the act helpers" },
+		],
+	},
+});
+
 /**
  * Verified-passage probability at or above which `find` reports a file as a hit, and the floor for the
  * line ranges it lists. Unset keeps the cascade's built-in threshold (0.2), which suits TypeSafe Jev; other

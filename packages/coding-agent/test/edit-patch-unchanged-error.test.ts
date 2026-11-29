@@ -9,26 +9,9 @@ import * as lsp from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { LinterClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as fileWriteFallback from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-
-function makeSession(
-	cwd: string,
-	options: { enableLsp?: boolean; settings?: Record<string, unknown> } = {},
-): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		enableLsp: options.enableLsp ?? false,
-		settings: Settings.isolated({ "edit.mode": "patch", ...options.settings }),
-		getArtifactsDir: () => null,
-		getSessionId: () => null,
-		getPlanModeState: () => undefined,
-	} as ToolSession;
-}
+import { resultText, toolSession } from "./helpers/Ucodingagen27";
 
 function createFormatter(
 	fileTypes: string[],
@@ -60,6 +43,26 @@ afterEach(async () => {
 	await removeWithRetries(tempDir);
 });
 
+function patchTool(format = false) {
+	return new EditTool(
+		toolSession(tempDir, {
+			enableLsp: format,
+			settings: Settings.isolated({
+				"edit.mode": "patch",
+				"lsp.formatOnWrite": format,
+				"lsp.diagnosticsOnEdit": false,
+			}),
+		}),
+		"patch",
+	);
+}
+
+function stubFormatter(ext: string, format: (name: string, text: string) => Promise<string>): void {
+	vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+	vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", createFormatter([ext], format)]]);
+	vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+}
+
 describe("EditTool patch post-write verification", () => {
 	test("returns the caller-facing path when a reported write leaves disk unchanged", async () => {
 		const relPath = "deep/nested/foo.txt";
@@ -67,11 +70,11 @@ describe("EditTool patch post-write verification", () => {
 		await fs.writeFile(path.join(tempDir, relPath), "a\n");
 
 		vi.spyOn(lsp, "writethroughNoop").mockImplementation(async () => ({ finalContent: "" }));
-		const result = await new EditTool(makeSession(tempDir), "patch").execute("unchanged", {
+		const result = await patchTool().execute("unchanged", {
 			path: relPath,
 			edits: [{ op: "update", diff: "@@\n-a\n+b" }],
 		});
-		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+		const text = resultText(result);
 
 		expect(result.isError).toBe(true);
 		expect(text).toContain(`edit appeared successful but file content did not change on disk: ${relPath}`);
@@ -79,144 +82,66 @@ describe("EditTool patch post-write verification", () => {
 		expect(await Bun.file(path.join(tempDir, relPath)).text()).toBe("a\n");
 	});
 
-	test("accepts a formatter restoring the pre-write content", async () => {
+	test.each([false, true])("accepts formatting back to the original text (LSP timeout=%s)", async expires => {
 		const relPath = "example.py";
 		const original = "def run():\n    pass\n";
-		const absolutePath = path.join(tempDir, relPath);
-		await fs.writeFile(absolutePath, original);
-
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
-			["formatter", createFormatter(["py"], async () => original)],
-		]);
-		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
-
-		const session = makeSession(tempDir, {
-			enableLsp: true,
-			settings: { "lsp.formatOnWrite": true, "lsp.diagnosticsOnEdit": false },
-		});
-		const result = await new EditTool(session, "patch").execute("formatted-unchanged", {
+		const file = Bun.file(path.join(tempDir, relPath));
+		await file.write(original);
+		stubFormatter("py", async () => original);
+		if (expires) {
+			const budget = new AbortController();
+			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 5_000 ? budget.signal : realTimeout(ms)));
+			vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, _changes, signal) => {
+				if (signal) {
+					budget.abort();
+					signal.throwIfAborted();
+				}
+			});
+		}
+		const result = await patchTool(true).execute("formatted", {
 			path: relPath,
 			edits: [{ op: "update", diff: "@@\n def run():\n+    print('running')\n     pass" }],
 		});
-
 		expect(result.isError).not.toBe(true);
-		expect(await Bun.file(absolutePath).text()).toBe(original);
-		expect(result.details).toMatchObject({
-			newText: original,
-			diagnostics: { formatter: lsp.FileFormatResult.FORMATTED },
-		});
-	});
-
-	test("accepts a formatter restoring the pre-write content when the LSP budget expires afterward", async () => {
-		const relPath = "example.py";
-		const original = "def run():\n    pass\n";
-		const absolutePath = path.join(tempDir, relPath);
-		await fs.writeFile(absolutePath, original);
-
-		const budget = new AbortController();
-		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 5_000 ? budget.signal : realTimeout(ms)));
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
-			["formatter", createFormatter(["py"], async () => original)],
-		]);
-		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, _changes, notifySignal) => {
-			if (notifySignal) {
-				budget.abort();
-				notifySignal.throwIfAborted();
-			}
-		});
-
-		const session = makeSession(tempDir, {
-			enableLsp: true,
-			settings: { "lsp.formatOnWrite": true, "lsp.diagnosticsOnEdit": false },
-		});
-		const result = await new EditTool(session, "patch").execute("formatted-timeout", {
-			path: relPath,
-			edits: [{ op: "update", diff: "@@\n def run():\n+    print('running')\n     pass" }],
-		});
-
-		expect(result.isError).not.toBe(true);
-		expect(await Bun.file(absolutePath).text()).toBe(original);
-		expect(result.details?.diagnostics).toBeUndefined();
+		expect(await file.text()).toBe(original);
 		expect(result.details?.newText).toBe(original);
+		if (expires) expect(result.details?.diagnostics).toBeUndefined();
+		else expect(result.details?.diagnostics).toMatchObject({ formatter: lsp.FileFormatResult.FORMATTED });
 	});
 
-	test("scopes formatter outcomes per file when flushing a multi-edit LSP batch", async () => {
-		const firstRel = "first.ts";
-		const secondRel = "second.ts";
-		const thirdRel = "third.ts";
-		const firstPath = path.join(tempDir, firstRel);
-		const secondPath = path.join(tempDir, secondRel);
-		const thirdPath = path.join(tempDir, thirdRel);
-		await fs.writeFile(firstPath, "export const a = 1;\n");
-		await fs.writeFile(secondPath, "export const b = 1;\n");
-		await fs.writeFile(thirdPath, "export const c = 1;\n");
-
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
-			["formatter", createFormatter(["ts"], async (_filePath, content) => content.replace(/  +/g, " "))],
-		]);
-		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+	test("scopes formatter outcomes per file when flushing an LSP batch", async () => {
+		const paths = ["a.ts", "b.ts", "c.ts"];
+		const files = paths.map(name => Bun.file(path.join(tempDir, name)));
+		const source = "export const value = 1;";
+		await Promise.all(files.map(file => file.write(`${source}\n`)));
+		stubFormatter("ts", async (_filePath, content) => content.replace(/  +/g, " "));
 		const realWrite = fileWriteFallback.writeFileWithFallback;
 		vi.spyOn(fileWriteFallback, "writeFileWithFallback").mockImplementation(async (dst, content, file) => {
-			if (dst === secondPath) return;
-			await realWrite(dst, content, file);
+			if (dst !== path.join(tempDir, "b.ts")) await realWrite(dst, content, file);
 		});
+		const tool = patchTool(true);
+		const toolCalls = ["first", "second"].map(id => ({ id, name: "edit" }));
+		const update = (batchId: string, index: number, filename: string, before: string, after: string) =>
+			tool.execute(
+				toolCalls[index].id,
+				{ path: filename, edits: [{ op: "update", diff: `@@\n-${before}\n+${after}` }] },
+				undefined,
+				undefined,
+				{ toolCall: { batchId, index, total: 2, toolCalls } } as AgentToolContext,
+			);
+		const modified = "export const value = 2;";
+		const first = await update("edit-batch-lost", 0, "a.ts", source, "export const value =  2;");
+		const lost = await update("edit-batch-lost", 1, "b.ts", source, modified);
+		expect(first.isError).not.toBe(true);
+		expect(lost.isError).toBe(true);
+		expect(resultText(lost)).toContain("edit appeared successful but file content did not change on disk: b.ts");
+		expect(await Promise.all(files.slice(0, 2).map(file => file.text()))).toEqual([`${modified}\n`, `${source}\n`]);
 
-		const session = makeSession(tempDir, {
-			enableLsp: true,
-			settings: { "lsp.formatOnWrite": true, "lsp.diagnosticsOnEdit": false },
-		});
-		const tool = new EditTool(session, "patch");
-		const lostBatchId = `edit-batch-lost-${Date.now()}`;
-		const twoCalls = [
-			{ id: "first", name: "edit" },
-			{ id: "second", name: "edit" },
-		];
-
-		const firstResult = await tool.execute(
-			"first",
-			{ path: firstRel, edits: [{ op: "update", diff: "@@\n-export const a = 1;\n+export const a =  2;" }] },
-			undefined,
-			undefined,
-			{ toolCall: { batchId: lostBatchId, index: 0, total: 2, toolCalls: twoCalls } } as AgentToolContext,
-		);
-		expect(firstResult.isError).not.toBe(true);
-
-		const secondResult = await tool.execute(
-			"second",
-			{ path: secondRel, edits: [{ op: "update", diff: "@@\n-export const b = 1;\n+export const b = 2;" }] },
-			undefined,
-			undefined,
-			{ toolCall: { batchId: lostBatchId, index: 1, total: 2, toolCalls: twoCalls } } as AgentToolContext,
-		);
-		const secondText = secondResult.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
-
-		expect(secondResult.isError).toBe(true);
-		expect(secondText).toContain(`edit appeared successful but file content did not change on disk: ${secondRel}`);
-		expect(await Bun.file(firstPath).text()).toBe("export const a = 2;\n");
-		expect(await Bun.file(secondPath).text()).toBe("export const b = 1;\n");
-
-		const okBatchId = `edit-batch-ok-${Date.now()}`;
-		await tool.execute(
-			"first",
-			{ path: firstRel, edits: [{ op: "update", diff: "@@\n-export const a = 2;\n+export const a = 3;" }] },
-			undefined,
-			undefined,
-			{ toolCall: { batchId: okBatchId, index: 0, total: 2, toolCalls: twoCalls } } as AgentToolContext,
-		);
-		const thirdResult = await tool.execute(
-			"second",
-			{ path: thirdRel, edits: [{ op: "update", diff: "@@\n-export const c = 1;\n+export const c =  1;" }] },
-			undefined,
-			undefined,
-			{ toolCall: { batchId: okBatchId, index: 1, total: 2, toolCalls: twoCalls } } as AgentToolContext,
-		);
-
-		expect(thirdResult.isError).not.toBe(true);
-		expect(await Bun.file(thirdPath).text()).toBe("export const c = 1;\n");
-		expect(thirdResult.details?.newText).toBe("export const c = 1;\n");
+		await update("edit-batch-ok", 0, "a.ts", modified, "export const value = 3;");
+		const restored = await update("edit-batch-ok", 1, "c.ts", source, "export const value =  1;");
+		expect(restored.isError).not.toBe(true);
+		expect(await files[2].text()).toBe(`${source}\n`);
+		expect(restored.details?.newText).toBe(`${source}\n`);
 	});
 });

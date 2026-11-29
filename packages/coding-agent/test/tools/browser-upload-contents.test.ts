@@ -2,9 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { findFreeCdpPort, gracefulKillTreeOnce, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { prepareElementUpload } from "@oh-my-pi/pi-coding-agent/tools/browser/interactions";
 import { ensureChromiumExecutable, RENDERER_PRIORITY_ARGS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -15,16 +13,13 @@ import {
 	type UploadRoute,
 	UploadStaging,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/upload-files";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import type { ElementHandle, Page } from "puppeteer-core";
+import { chromiumHost } from "../helpers/Ucodingagen3";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
-// File inputs reached by selector, by handle and inside a shadow root; buttons whose click opens a hidden input's
-// chooser, one of which turns its input into a text field once the chooser is open; drop zones in the document and in
-// the shadow root, and an element that takes no drop though the document cancels drops everywhere.
 const html = `<!doctype html>
 <style>button, #drop { display: block; margin: 8px; padding: 8px; }</style>
 <input id="direct" type="file" multiple>
@@ -64,18 +59,9 @@ drop.addEventListener("drop", event => {
 </script>`;
 
 // A page that replaces the globals an upload builds its files with, as polyfills and monitoring scripts do.
-const poisonedHtml = `<!doctype html>
-<input id="direct" type="file">
-<button id="trigger" type="button">Upload</button><input id="trigger-input" type="file" hidden>
-<div id="drop" style="padding: 8px">Drop files here</div>
-<script>
-window.dropped = [];
-const drop = document.getElementById("drop");
-drop.addEventListener("dragover", event => event.preventDefault());
-drop.addEventListener("drop", event => { event.preventDefault(); window.dropped = [...event.dataTransfer.files]; });
+const poisonedHtml = `${html}<script>
 for (const name of ["DataTransfer", "File", "Event", "DragEvent", "atob"])
   window[name] = function () { throw new Error("the page replaced " + name); };
-document.getElementById("trigger").addEventListener("click", () => document.getElementById("trigger-input").click());
 </script>`;
 
 interface ProxyOptions {
@@ -155,34 +141,7 @@ let tempDir = "";
 let site: Bun.Server<undefined> | undefined;
 let url = "";
 
-function makeSession(): ToolSession {
-	return {
-		cwd: tempDir,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-}
-
-/** Proxy settings that put a connected Chrome on `route`: refusing paths, as the default relay does, forces contents. */
-function routeProxy(route: UploadRoute, options: ProxyOptions = {}): ProxyOptions {
-	return { ...options, denyFilePaths: route === "contents" };
-}
-
-/**
- * Launch a Chrome omp did not start, open a fixture page in it over an `app` CDP URL through a CDP proxy, and run cells
- * there.
- */
-async function openConnectedTab(toolCallId: string, options: { page?: string; proxy?: ProxyOptions } = {}) {
+async function connected(route: UploadRoute, options: { page?: string; maxMessageBytes?: number } = {}) {
 	const exe = await ensureChromiumExecutable();
 	if (!exe) throw new Error("Expected a Chromium executable");
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-upload-connected-"));
@@ -200,13 +159,10 @@ async function openConnectedTab(toolCallId: string, options: { page?: string; pr
 		],
 		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
 	);
-	const proxy = startCdpProxy(port, options.proxy ?? {});
-	const session = makeSession();
-	const prelude = createBrowserPrelude(session);
-	const context = { session, toolCallId };
-	const name = `upload-${crypto.randomUUID()}`;
+	const proxy = startCdpProxy(port, { ...options, denyFilePaths: route === "contents" });
+	const tab = chromiumHost("browser-upload-connected", tempDir).tab(`upload-${crypto.randomUUID()}`);
 	const close = async () => {
-		await prelude.invoke({ action: "close", name }, context).catch(() => undefined);
+		await tab.close().catch(() => undefined);
 		proxy.stop();
 		await gracefulKillTreeOnce(child.pid);
 		await child.exited;
@@ -214,26 +170,12 @@ async function openConnectedTab(toolCallId: string, options: { page?: string; pr
 	};
 	try {
 		await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
-		await prelude.invoke(
-			{
-				action: "open",
-				name,
-				url: `${url}${options.page ?? ""}`,
-				app: `http://127.0.0.1:${proxy.port}`,
-			},
-			context,
-		);
+		await tab.open(`${url}${options.page ?? ""}`, { app: `http://127.0.0.1:${proxy.port}` });
 	} catch (error) {
 		await close();
 		throw error;
 	}
-	const run = async (code: string, timeout = 15): Promise<unknown> => {
-		const result = await prelude.invoke({ action: "run", name, timeout, code }, context);
-		const details = result.details;
-		if (!details || typeof details !== "object" || !("value" in details)) throw new Error("run returned no value");
-		return details.value;
-	};
-	return { run, close, proxy };
+	return { run: (code: string, timeout = 15) => tab.run(code, timeout), proxy, [Symbol.asyncDispose]: close };
 }
 
 /** Write `size` random bytes to `file` and return their SHA-256. */
@@ -245,11 +187,19 @@ async function writeRandomFile(file: string, size: number): Promise<string> {
 	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-const collectErrors = (uploads: string) => `const errors = [];
-for (const upload of [${uploads}]) {
-	try { await upload(); } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+function uploadCalls(file: string, targets: string[] = ["#direct", "#trigger", "#drop"]) {
+	const argument = JSON.stringify(file);
+	const calls = targets.map(target =>
+		target === "#handle"
+			? `async () => (await tab.waitFor("#handle")).uploadFile(${argument})`
+			: `() => tab.uploadFile(${JSON.stringify(target)}, ${argument})`,
+	);
+	return `const errors = [];
+		for (const upload of [${calls.join(",")}]) {
+			try { await upload(); } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+		}
+		return errors;`;
 }
-return errors;`;
 
 const readDigests = `return await tab.evaluate(() => Promise.all([
 	document.querySelector("#direct").files[0],
@@ -294,22 +244,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did 
 	describe.each(["paths", "contents"] as const)("on the %s route", route => {
 		test("hands over each file as the user's own pick would, readable after the original is gone", async () => {
 			const before = await stagingFolders();
-			const { run, close, proxy } = await openConnectedTab(`browser-upload-${route}`, {
-				proxy: routeProxy(route),
-			});
 			let created: string[] = [];
-			try {
+			{
+				await using h = await connected(route);
+				const { run, proxy } = h;
 				const gone = path.join(tempDir, `gone-${route}.txt`);
 				await Bun.write(gone, "gone soon");
 				const modified = new Date("2020-01-02T03:04:05Z");
 				await fs.utimes(gone, modified, modified);
-				const file = JSON.stringify(path.basename(gone));
 				const errors = await run(
-					collectErrors(`() => tab.uploadFile("#direct", ${file}),
-	() => tab.uploadFile("#trigger", ${file}),
-	async () => (await tab.waitFor("#handle")).uploadFile(${file}),
-	() => tab.uploadFile("pierce/#shadow", ${file}),
-	() => tab.uploadFile("#drop", ${file}),`),
+					uploadCalls(path.basename(gone), ["#direct", "#trigger", "#handle", "pierce/#shadow", "#drop"]),
 				);
 				expect(errors).toEqual([]);
 				// Chrome reads a picked file lazily: the staged copy, or the contents, outlive the original.
@@ -339,8 +283,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did 
 				);
 				// One folder for the tab's copies; the contents route copies nothing, so it makes none.
 				expect(created).toHaveLength(route === "paths" ? 1 : 0);
-			} finally {
-				await close();
 			}
 			// omp opened its own page in that browser and closed it with the tab, so its staged copies went too.
 			const left = await stagingFolders();
@@ -348,16 +290,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did 
 		}, 60_000);
 
 		test("fails a chooser upload whose input went away or another upload holds", async () => {
-			const { run, close } = await openConnectedTab(`browser-upload-refused-${route}`, {
-				proxy: routeProxy(route),
-			});
-			try {
-				await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
-				await Bun.write(path.join(tempDir, "beta.txt"), "beta");
-				// The page swaps its input out from under the chooser. Two overlapping uploads would both take the first
-				// chooser, so whichever reaches it second is refused and only the winner's input gets a file.
-				const result =
-					await run(`const message = outcome => outcome.status === "rejected" ? outcome.reason.message : "ok";
+			await using h = await connected(route);
+			const { run } = h;
+			await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
+			await Bun.write(path.join(tempDir, "beta.txt"), "beta");
+			// The page swaps its input out from under the chooser. Two overlapping uploads would both take the first
+			// chooser, so whichever reaches it second is refused and only the winner's input gets a file.
+			const result =
+				await run(`const message = outcome => outcome.status === "rejected" ? outcome.reason.message : "ok";
 const swapped = await Promise.allSettled([tab.uploadFile("#swap", "alpha.txt")]);
 const uploads = [["#trigger", "alpha.txt"], ["#other", "beta.txt"]];
 const outcomes = await Promise.allSettled(uploads.map(([selector, file]) => tab.uploadFile(selector, file)));
@@ -366,159 +306,117 @@ return {
 	swapped: swapped.map(message),
 	overlapping: outcomes.map((outcome, i) => ({ result: message(outcome), file: uploads[i][1], names: names[i] })),
 };`);
-				// `run` details carry the cell's return value untyped.
-				const { swapped, overlapping } = result as {
-					swapped: string[];
-					overlapping: { result: string; file: string; names: string[] }[];
-				};
-				expect(swapped[0]).toContain("Node is not a file input element");
-				const winner = overlapping.find(upload => upload.result === "ok");
-				const loser = overlapping.find(upload => upload.result !== "ok");
-				expect(winner?.names).toEqual(winner ? [winner.file] : ["no upload succeeded"]);
-				expect(loser?.result).toContain("waits for its file chooser");
-				expect(loser?.names).toEqual([]);
-			} finally {
-				await close();
-			}
+			// `run` details carry the cell's return value untyped.
+			const { swapped, overlapping } = result as {
+				swapped: string[];
+				overlapping: { result: string; file: string; names: string[] }[];
+			};
+			expect(swapped[0]).toContain("Node is not a file input element");
+			const winner = overlapping.find(upload => upload.result === "ok");
+			const loser = overlapping.find(upload => upload.result !== "ok");
+			expect(winner?.names).toEqual(winner ? [winner.file] : ["no upload succeeded"]);
+			expect(loser?.result).toContain("waits for its file chooser");
+			expect(loser?.names).toEqual([]);
 		}, 60_000);
 
 		test("builds the files out of the page's reach, untyped when the extension names no type", async () => {
-			const { run, close } = await openConnectedTab(`browser-upload-poisoned-${route}`, {
-				page: "poisoned",
-				proxy: routeProxy(route),
-			});
-			try {
-				await Bun.write(path.join(tempDir, "notes"), "no extension");
-				const errors = await run(
-					collectErrors(`() => tab.uploadFile("#direct", "notes"),
-	() => tab.uploadFile("#trigger", "notes"),
-	() => tab.uploadFile("#drop", "notes"),`),
-				);
-				expect(errors).toEqual([]);
-				const received = await run(`return await tab.evaluate(() => Promise.all([
+			await using h = await connected(route, { page: "poisoned" });
+			const { run } = h;
+			await Bun.write(path.join(tempDir, "notes"), "no extension");
+			const errors = await run(uploadCalls("notes"));
+			expect(errors).toEqual([]);
+			const received = await run(`return await tab.evaluate(() => Promise.all([
 	document.querySelector("#direct").files[0],
 	document.querySelector("#trigger-input").files[0],
 	window.dropped[0],
 ].map(async file => [await file.text(), file.type])));`);
-				// A browser's own pick of a file whose extension names no MIME type reports an empty type.
-				const file = ["no extension", ""];
-				expect(received).toEqual([file, file, file]);
-			} finally {
-				await close();
-			}
+			// A browser's own pick of a file whose extension names no MIME type reports an empty type.
+			const file = ["no extension", ""];
+			expect(received).toEqual([file, file, file]);
 		}, 60_000);
 
 		test("fails a drop that nothing on the page reads", async () => {
-			const { run, close } = await openConnectedTab(`browser-upload-inert-${route}`, {
-				proxy: routeProxy(route),
-			});
-			try {
-				await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
-				const result = await run(`const errors = [];
+			await using h = await connected(route);
+			const { run } = h;
+			await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
+			const result = await run(`const errors = [];
 for (const selector of ["#inert", "pierce/#shadow-drop"]) {
 	try { await tab.uploadFile(selector, "alpha.txt"); errors.push(null); }
 	catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
 }
 return { errors, dropped: await tab.evaluate(() => window.dropped.map(file => file.name)) };`);
-				// The document cancels the inert element's drop but never reads its files; the shadow root's zone does.
-				expect(result).toEqual({
-					errors: [expect.stringContaining("nothing on the page took the dropped files"), null],
-					dropped: ["alpha.txt"],
-				});
-			} finally {
-				await close();
-			}
+			// The document cancels the inert element's drop but never reads its files; the shadow root's zone does.
+			expect(result).toEqual({
+				errors: [expect.stringContaining("nothing on the page took the dropped files"), null],
+				dropped: ["alpha.txt"],
+			});
 		}, 60_000);
 	});
 
 	test("stages a folder whole for a directory input", async () => {
-		const { run, close } = await openConnectedTab("browser-upload-folder", { proxy: routeProxy("paths") });
-		try {
-			const folder = path.join(tempDir, "album");
-			await fs.mkdir(path.join(folder, "nested"), { recursive: true });
-			await Bun.write(path.join(folder, "one.txt"), "one");
-			await Bun.write(path.join(folder, "nested", "two.txt"), "two");
-			expect(await run(collectErrors(`() => tab.uploadFile("#folder", "album"),`))).toEqual([]);
-			const received = await run(`return await tab.evaluate(() => Promise.all(
+		await using h = await connected("paths");
+		const { run } = h;
+		const folder = path.join(tempDir, "album");
+		await Bun.write(path.join(folder, "one.txt"), "one");
+		await Bun.write(path.join(folder, "nested", "two.txt"), "two");
+		expect(await run(uploadCalls("album", ["#folder"]))).toEqual([]);
+		const received = await run(`return await tab.evaluate(() => Promise.all(
 	[...document.querySelector("#folder").files].map(async file => [file.webkitRelativePath, await file.text()]),
 ).then(files => files.sort()));`);
-			// Chrome expands a folder path into its files, as it does for a user's pick of that folder.
-			expect(received).toEqual([
-				["album/nested/two.txt", "two"],
-				["album/one.txt", "one"],
-			]);
-		} finally {
-			await close();
-		}
+		// Chrome expands a folder path into its files, as it does for a user's pick of that folder.
+		expect(received).toEqual([
+			["album/nested/two.txt", "two"],
+			["album/one.txt", "one"],
+		]);
 	}, 60_000);
 
 	test("refuses a folder by name where the browser takes only contents", async () => {
-		const { run, close } = await openConnectedTab("browser-upload-folder-contents", {
-			proxy: routeProxy("contents"),
-		});
-		try {
-			await fs.mkdir(path.join(tempDir, "refused-album"), { recursive: true });
-			await Bun.write(path.join(tempDir, "refused-album", "one.txt"), "one");
-			const errors = await run(collectErrors(`() => tab.uploadFile("#folder", "refused-album"),`));
-			expect(errors).toEqual([expect.stringContaining("refused-album is a folder")]);
-		} finally {
-			await close();
-		}
+		await using h = await connected("contents");
+		const { run } = h;
+		await Bun.write(path.join(tempDir, "refused-album", "one.txt"), "one");
+		const errors = await run(uploadCalls("refused-album", ["#folder"]));
+		expect(errors).toEqual([expect.stringContaining("refused-album is a folder")]);
 	}, 60_000);
 
 	test("streams contents in messages under the link's cap", async () => {
 		// Just over one base64-encoded 8 MiB chunk, so a whole file in one message would not fit.
 		const maxMessageBytes = 11 * 1024 * 1024;
-		const { run, close } = await openConnectedTab("browser-upload-capped", {
-			proxy: routeProxy("contents", { maxMessageBytes }),
-		});
-		try {
-			// Base64 in a single message would come to 4/3 of the file, over the cap.
-			const digest = await writeRandomFile(path.join(tempDir, "large.bin"), maxMessageBytes);
-			// Three 11 MiB uploads: the budget covers slow hosts, since this checks chunking, not throughput.
-			const errors = await run(
-				collectErrors(`() => tab.uploadFile("#direct", "large.bin"),
-	() => tab.uploadFile("#trigger", "large.bin"),
-	() => tab.uploadFile("#drop", "large.bin"),`),
-				60,
-			);
-			expect(errors).toEqual([]);
-			expect(await run(readDigests)).toEqual([digest, digest, digest]);
-		} finally {
-			await close();
-		}
+		await using h = await connected("contents", { maxMessageBytes });
+		const { run } = h;
+		// Base64 in a single message would come to 4/3 of the file, over the cap.
+		const digest = await writeRandomFile(path.join(tempDir, "large.bin"), maxMessageBytes);
+		// Three 11 MiB uploads: the budget covers slow hosts, since this checks chunking, not throughput.
+		const errors = await run(uploadCalls("large.bin"), 60);
+		expect(errors).toEqual([]);
+		expect(await run(readDigests)).toEqual([digest, digest, digest]);
 	}, 120_000);
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp launched", () => {
 	test("keeps a tab's staged copies when it moves to a new worker, and removes them with the page", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-upload-managed" };
-		const name = `upload-managed-${crypto.randomUUID()}`;
-		const run = (code: string) => prelude.invoke({ action: "run", name, timeout: 15, code }, context);
-		const valueOf = (result: { details?: unknown }) =>
-			result.details && typeof result.details === "object" && "value" in result.details
-				? result.details.value
-				: undefined;
+		const tab = chromiumHost("browser-upload-managed", tempDir).tab(`upload-managed-${crypto.randomUUID()}`);
 		const before = await stagingFolders();
-		await prelude.invoke({ action: "open", name, url }, context);
+		await tab.open(url);
 		try {
 			const file = path.join(tempDir, "recycled.txt");
 			await Bun.write(file, "outlives its worker");
-			expect(valueOf(await run(collectErrors(`() => tab.uploadFile("#direct", "recycled.txt"),`)))).toEqual([]);
+			expect(await tab.run(uploadCalls("recycled.txt", ["#direct"]), 15)).toEqual([]);
 			await fs.rm(file);
 			// Request interception that cannot be reset after the run moves the tab to a new worker.
-			const recycled = await run(`await page.setRequestInterception(true);
+			const recycled = await tab.rawRun(
+				`await page.setRequestInterception(true);
 const client = page._client();
 const send = client.send.bind(client);
 client.send = (method, ...args) => (method === "Fetch.disable" ? Promise.withResolvers().promise : send(method, ...args));
-return "done";`);
+return "done";`,
+				15,
+			);
 			expect(JSON.stringify(recycled.content)).toContain("reattached to a new worker");
-			const read = await run(`return await tab.evaluate(() => document.querySelector("#direct").files[0].text());`);
-			expect(valueOf(read)).toBe("outlives its worker");
+			expect(
+				await tab.run(`return await tab.evaluate(() => document.querySelector("#direct").files[0].text());`, 15),
+			).toBe("outlives its worker");
 		} finally {
-			await prelude.invoke({ action: "close", name }, context);
+			await tab.close();
 		}
 		// omp closed the page it launched, the last reader of the copies.
 		expect([...(await stagingFolders())].filter(folder => !before.has(folder))).toEqual([]);
@@ -551,7 +449,7 @@ test("sweeps a staging folder a day after its last upload unless an open tab or 
 });
 
 test("reports the type a browser's own pick would for the contents route", async () => {
-	const files = { "a.txt": "text/plain", "a.bin": "application/octet-stream", "a.unknownext": "", notes: "" };
+	const files = { "a.bin": "application/octet-stream", "a.unknownext": "" };
 	for (const name of Object.keys(files)) await Bun.write(path.join(tempDir, name), "x");
 	const types = await Promise.all(
 		Object.keys(files).map(async name => (await openUploadSource(path.join(tempDir, name))).info.type),

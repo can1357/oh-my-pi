@@ -21,7 +21,6 @@ import * as path from "node:path";
 import { isRecord, logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tool-errors";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
-import { resizeImage } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
 import { ToolAbortError, throwIfAborted } from "../../tool-errors";
 import { PointerSpace } from "../pointer-space";
@@ -98,7 +97,7 @@ import {
 	type RecordingStopResult,
 } from "../recording";
 import {
-	createPngDiff,
+	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
@@ -3012,9 +3011,18 @@ export class TernTab implements InProcessRunTab {
 				frame,
 			);
 			const snapshot = postProcessAriaSnapshot(payload.snapshot, opts, payload.hrefs);
-			if (!opts?.diff || frame) return snapshot;
+			if (!opts?.diff) return snapshot;
 			await this.#refreshState();
-			return diffAriaSnapshot(this.#ariaBaselines, ariaSnapshotBaselineKey(selector, opts), this.#url, snapshot);
+			const key = ariaSnapshotBaselineKey(selector, opts);
+			if (!frame) return diffAriaSnapshot(this.#ariaBaselines, key, this.#url, snapshot);
+			// A frame's baseline is its own and resets when the frame or its page navigates.
+			const frameUrl = (await this.frames()).find(info => info.id === frame)?.url ?? "";
+			return diffAriaSnapshot(
+				this.#ariaBaselines,
+				JSON.stringify([frame, key]),
+				JSON.stringify([this.#url, frameUrl]),
+				snapshot,
+			);
 		});
 	}
 
@@ -3200,39 +3208,7 @@ export class TernTab implements InProcessRunTab {
 	/** Compare the viewport with a PNG baseline and show the highlighted diff. */
 	async diffScreenshot(baselinePath: string, opts: DiffScreenshotOptions = {}): Promise<DiffScreenshotResult> {
 		const context = this.#requireRunContext("tab.diffScreenshot()");
-		const baseline = await untilAborted(context.signal, () =>
-			fs.promises.readFile(resolveToCwd(baselinePath, context.session.cwd)),
-		);
-		const current = await this.captureBytes({ format: "png" });
-		const diff = createPngDiff(baseline, current);
-		const changed = diff.pixelChangeRatio > screenshotThreshold(opts.threshold);
-		const diffPath = opts.output
-			? resolveToCwd(opts.output, context.session.cwd)
-			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
-		await Bun.write(diffPath, diff.png);
-		const resized = await resizeImage(
-			{ type: "image", data: diff.png.toString("base64"), mimeType: "image/png" },
-			{
-				maxWidth: 1024,
-				maxHeight: 1024,
-				maxBytes: 150 * 1024,
-				jpegQuality: 70,
-				excludeWebP: context.session.excludeWebP,
-			},
-		);
-		context.screenshots.push({
-			dest: diffPath,
-			mimeType: "image/png",
-			bytes: diff.png.length,
-			width: resized.width,
-			height: resized.height,
-		});
-		context.output.push({
-			type: "text",
-			text: `Screenshot diff: ${diff.pixelChangeRatio.toFixed(6)} changed-pixel ratio (${changed ? "changed" : "unchanged"}); saved to ${diffPath}`,
-		});
-		context.output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-		return { pixelChangeRatio: diff.pixelChangeRatio, changed, diffPath };
+		return await emitScreenshotDiff(baselinePath, opts, context, () => this.captureBytes({ format: "png" }));
 	}
 
 	/** Print the page to PDF (WKWebView pagination; layout options unsupported). */
@@ -4336,10 +4312,9 @@ export class TernFrame {
 		return await this.#tab.isVisible(selector, this.#path);
 	}
 
-	/** ARIA snapshot of the frame. */
-	async ariaSnapshot(selector?: string, options?: AriaSnapshotOptions): Promise<string> {
-		const snapshot = await this.#tab.ariaSnapshotIn(selector, options, this.#path);
-		return typeof snapshot === "string" ? snapshot : JSON.stringify(snapshot);
+	/** ARIA snapshot of the frame; `diff` returns a revisioned result. */
+	async ariaSnapshot(selector?: string, options?: AriaSnapshotOptions): Promise<string | AriaSnapshotDiffResult> {
+		return await this.#tab.ariaSnapshotIn(selector, options, this.#path);
 	}
 
 	/** Evaluate in the frame's page world. */

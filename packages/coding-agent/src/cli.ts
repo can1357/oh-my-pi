@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 
 import { materializeDatalessFiles } from "@oh-my-pi/pi-utils/dataless-files";
+import { adoptJitDump } from "@oh-my-pi/pi-utils/jit-dump";
 import { raiseInteractiveQos } from "@oh-my-pi/pi-utils/process-qos";
 import {
 	declareWorkerHostEntry,
@@ -534,6 +535,8 @@ export async function runCli(argv: string[]): Promise<void> {
 	// Before anything is spawned: worker subprocesses, shells and tools
 	// inherit the policy, so reads of cloud-only files download everywhere.
 	if (isProcessEntry) materializeDatalessFiles();
+	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's.
+	if (isProcessEntry) adoptJitDump();
 
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.

@@ -1,238 +1,174 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 
-describe("AIError.classify — structural provider errors", () => {
-	it("classifies an Anthropic connection timeout as timeout + transient (no regex)", () => {
-		const id = AIError.classify(new AIError.AnthropicConnectionTimeoutError());
-		expect(AIError.is(id, AIError.Flag.Timeout)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-	});
+const { AuthFailed, ContextOverflow, EmptyResponse, PayloadRejected, ThinkingLoop, Timeout, Transient, UsageLimit } =
+	AIError.Flag;
+const codexError = (name: string, retryable?: boolean) =>
+	Object.assign(new Error("Provider stream failed"), { name, retryable });
 
-	it("classifies an Anthropic connection error as transient", () => {
-		const id = AIError.classify(new AIError.AnthropicConnectionError(new Error("ECONNRESET")));
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-	});
-
-	it("maps a 5xx ProviderHttpError to transient via status", () => {
-		const id = AIError.classify(new AIError.ProviderHttpError("Service Unavailable", 503));
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-	});
-
-	it("maps the overloaded_error code to transient regardless of status", () => {
-		const id = AIError.classify(new AIError.ProviderHttpError("Overloaded", 529, { code: "overloaded_error" }));
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-	});
-
-	it("classifies statusless provider capacity errors as transient and retryable", () => {
-		const messages = [
-			"Error Code no_capacity: The system is currently experiencing high demand",
-			"Provider is at capacity",
-			"Insufficient capacity during peak load",
-			"Capacity exhausted",
-		];
-		for (const message of messages) {
-			const id = AIError.classify(new Error(message));
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-			expect(AIError.retriable(id)).toBe(true);
-		}
-	});
-
-	it("does not treat benign capacity descriptions as transient", () => {
-		const id = AIError.classify(new Error("This model has a 128k token capacity"));
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
-	});
-
-	it("maps 401/403 to authFailed via status", () => {
-		expect(
-			AIError.is(AIError.classify(new AIError.ProviderHttpError("Unauthorized", 401)), AIError.Flag.AuthFailed),
-		).toBe(true);
-		expect(
-			AIError.is(AIError.classify(new AIError.ProviderHttpError("Forbidden", 403)), AIError.Flag.AuthFailed),
-		).toBe(true);
-	});
-
-	it("classifies a typed AWS credential-resolution failure as authFailed", () => {
-		const id = AIError.classify(new AIError.AwsCredentialsError("opaque provider setup failure", "resolution"));
-		expect(AIError.is(id, AIError.Flag.AuthFailed)).toBe(true);
-	});
-
-	it("maps the usage_limit_reached code to usageLimit on a 429", () => {
-		const id = AIError.classify(
+describe("AIError.classify", () => {
+	it.each<[string, Error, AIError.Flag[]]>([
+		["Anthropic timeout", new AIError.AnthropicConnectionTimeoutError(), [Timeout, Transient]],
+		["Anthropic connection failure", new AIError.AnthropicConnectionError(new Error("ECONNRESET")), [Transient]],
+		["5xx status", new AIError.ProviderHttpError("Service Unavailable", 503), [Transient]],
+		[
+			"overloaded provider code",
+			new AIError.ProviderHttpError("Request failed", 200, { code: "overloaded_error" }),
+			[Transient],
+		],
+		["401 status", new AIError.ProviderHttpError("Unauthorized", 401), [AuthFailed]],
+		["403 status", new AIError.ProviderHttpError("Forbidden", 403), [AuthFailed]],
+		["AWS credentials", new AIError.AwsCredentialsError("opaque provider setup failure", "resolution"), [AuthFailed]],
+		[
+			"quota code on 429",
 			new AIError.ProviderHttpError("Payment Required", 429, { code: "usage_limit_reached" }),
+			[UsageLimit],
+		],
+		["Codex transport", codexError("CodexWebSocketTransportError"), [Transient]],
+		["retryable Codex stream", codexError("CodexProviderStreamError", true), [Transient]],
+	])("classifies %s structurally", (_name, error, flags) => {
+		const id = AIError.classify(error);
+		for (const flag of flags) expect(AIError.is(id, flag)).toBe(true);
+	});
+
+	it.each([
+		["Error Code no_capacity: The system is currently experiencing high demand", true],
+		["Provider is at capacity", true],
+		["Insufficient capacity during peak load", true],
+		["Capacity exhausted", true],
+		["This model has a 128k token capacity", false],
+	] as const)("classifies statusless capacity message %j with retryable=%j", (message, retryable) => {
+		const id = AIError.classify(new Error(message));
+		expect(AIError.is(id, Transient)).toBe(retryable);
+		expect(AIError.retriable(id)).toBe(retryable);
+	});
+
+	it.each([
+		["incomplete-stream", true, false],
+		["empty-body", true, false],
+		["empty-output", true, true],
+		["output", false, false],
+	] as const)("classifies provider response kind %s", (kind, retryable, emptyOutput) => {
+		const id = AIError.classify(
+			new AIError.ProviderResponseError("Provider response failed", { provider: "google", kind }),
 		);
-		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(true);
+		expect(AIError.retriable(id)).toBe(retryable);
+		expect(AIError.is(id, Transient)).toBe(retryable);
+		expect(AIError.is(id, EmptyResponse)).toBe(emptyOutput);
 	});
 
-	it("recognizes Codex transport errors by name without importing the provider", () => {
-		const transport = Object.assign(new Error("websocket closed"), { name: "CodexWebSocketTransportError" });
-		expect(AIError.is(AIError.classify(transport), AIError.Flag.Transient)).toBe(true);
-		const retryableStream = Object.assign(new Error("server error"), {
-			name: "CodexProviderStreamError",
-			retryable: true,
-		});
-		expect(AIError.is(AIError.classify(retryableStream), AIError.Flag.Transient)).toBe(true);
-		const fatalStream = Object.assign(new Error("bad request"), {
-			name: "CodexProviderStreamError",
-			retryable: false,
-		});
-		expect(AIError.is(AIError.classify(fatalStream), AIError.Flag.Transient)).toBe(false);
+	it.each([
+		[400, "unexpected EOF", false],
+		[503, "unexpected EOF", true],
+		[429, "eof while parsing", true],
+	] as const)("keeps HTTP wrapper status %d authoritative over truncation", (status, message, retryable) => {
+		const error = new AIError.ProviderHttpError("Request failed", status, { cause: new Error(message) });
+		const id = AIError.classify(error);
+		expect(AIError.retriable(id)).toBe(retryable);
+		expect(AIError.is(id, Transient)).toBe(retryable);
 	});
 
-	it("classifies an incomplete provider stream as transient + retryable", () => {
-		const err = new AIError.ProviderResponseError(
-			"Google API stream ended without a finish reason (connection dropped or response truncated)",
-			{ provider: "google", kind: "incomplete-stream" },
-		);
-		const id = AIError.classify(err);
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		expect(AIError.retriable(id)).toBe(true);
-	});
-
-	it("keeps a terminal 4xx that wraps a stream-truncation cause terminal", () => {
-		const err = new AIError.ProviderHttpError("Bad Request", 400, { cause: new Error("unexpected EOF") });
-		const id = AIError.classify(err);
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
-		expect(AIError.retriable(id)).toBe(false);
-	});
-
-	it("keeps a retryable-status wrapper over a stream-truncation cause transient", () => {
-		for (const wrapped of [
-			new AIError.ProviderHttpError("Service Unavailable", 503, { cause: new Error("unexpected EOF") }),
-			new AIError.ProviderHttpError("Too Many Requests", 429, { cause: new Error("eof while parsing") }),
-		]) {
-			const id = AIError.classify(wrapped);
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-			expect(AIError.retriable(id)).toBe(true);
-		}
-	});
-
-	it("keeps empty response bodies on the generic transient fallback path", () => {
-		const err = new AIError.ProviderResponseError("Google API returned an empty response body", {
-			provider: "google",
-			kind: "empty-body",
-		});
-		const id = AIError.classify(err);
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.EmptyResponse)).toBe(false);
-		expect(AIError.retriable(id)).toBe(true);
-	});
-
-	it("classifies thought-only output as transient + empty-response + retryable", () => {
-		const err = new AIError.ProviderResponseError(
-			"Google API returned a thought-only response without final output",
-			{
-				provider: "google",
-				kind: "empty-output",
-			},
-		);
-		const id = AIError.classify(err);
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.EmptyResponse)).toBe(true);
-		expect(AIError.retriable(id)).toBe(true);
-	});
-
-	it("does not mark a terminal output provider error as transient", () => {
-		const err = new AIError.ProviderResponseError("upstream error", { provider: "google", kind: "output" });
-		expect(AIError.retriable(AIError.classify(err))).toBe(false);
+	it("does not retry a fatal Codex stream error", () => {
+		expect(AIError.is(AIError.classify(codexError("CodexProviderStreamError", false)), Transient)).toBe(false);
 	});
 });
 
 describe("AIError.finalize", () => {
-	it("bundles id, status, error stopReason, and message for a connection timeout", async () => {
+	it("exposes the classified error reason and timeout flags", async () => {
 		const result = await AIError.finalize(new AIError.AnthropicConnectionTimeoutError(), {});
 		expect(result.stopReason).toBe("error");
-		expect(AIError.is(result.id, AIError.Flag.Timeout)).toBe(true);
-		expect(AIError.is(result.id, AIError.Flag.Transient)).toBe(true);
-		expect(result.message.length).toBeGreaterThan(0);
+		expect(AIError.is(result.id, Timeout)).toBe(true);
+		expect(AIError.is(result.id, Transient)).toBe(true);
 	});
 
 	it("reports aborted when the caller signal is aborted", async () => {
-		const controller = new AbortController();
-		controller.abort();
-		const result = await AIError.finalize(new Error("cancelled"), { signal: controller.signal });
+		const result = await AIError.finalize(new Error("cancelled"), { signal: AbortSignal.abort() });
 		expect(result.stopReason).toBe("aborted");
 	});
 
 	it("surfaces the HTTP status from a ProviderHttpError", async () => {
 		const result = await AIError.finalize(new AIError.ProviderHttpError("Bad Gateway", 502), {});
 		expect(result.status).toBe(502);
-		expect(AIError.is(result.id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(result.id, Transient)).toBe(true);
 	});
 
 	it("applies a captured terminal 4xx before classifying a truncation error", async () => {
-		const result = await AIError.finalize(new Error("unexpected EOF"), {
-			capturedErrorResponse: { status: 400 },
-		});
-
+		const result = await AIError.finalize(new Error("unexpected EOF"), { capturedErrorResponse: { status: 400 } });
 		expect(result.status).toBe(400);
-		expect(AIError.is(result.id, AIError.Flag.Transient)).toBe(false);
+		expect(AIError.is(result.id, Transient)).toBe(false);
 		expect(AIError.retriable(result.id)).toBe(false);
 	});
 
 	it("preserves nested token-overflow evidence through finalization", async () => {
-		const inner = Object.assign(new Error("Error: maximum context length is 128000 tokens"), { status: 413 });
-		const result = await AIError.finalize(new Error("Provider returned error", { cause: inner }));
-
-		expect(AIError.is(result.id, AIError.Flag.ContextOverflow)).toBe(true);
-		expect(AIError.is(result.id, AIError.Flag.PayloadRejected)).toBe(false);
+		const cause = Object.assign(new Error("Error: maximum context length is 128000 tokens"), { status: 413 });
+		const result = await AIError.finalize(new Error("Provider returned error", { cause }));
+		expect(AIError.is(result.id, ContextOverflow)).toBe(true);
+		expect(AIError.is(result.id, PayloadRejected)).toBe(false);
 	});
 
-	it("keeps an incomplete-stream provider error retryable through finalize + classifyMessage", async () => {
-		const result = await AIError.finalize(
-			new AIError.ProviderResponseError("stream ended without a finish reason", { kind: "incomplete-stream" }),
-			{},
-		);
+	it("keeps an incomplete-stream error retryable after serialization and reclassification", async () => {
+		const error = new AIError.ProviderResponseError("stream ended without a finish reason", {
+			kind: "incomplete-stream",
+		});
+		const result = await AIError.finalize(error, {});
 		expect(result.stopReason).toBe("error");
 		expect(AIError.retriable(result.id)).toBe(true);
-		// The transient flag survives a re-classify from the persisted message fields.
-		const reId = AIError.classifyMessage({ errorId: result.id, errorMessage: result.message });
-		expect(AIError.retriable(reId)).toBe(true);
-	});
-
-	it("treats Aliyun multimodal-gateway 400s as transient (flaky, replay succeeds)", () => {
-		const phrasings = [
-			"400 <400> InternalError.Algo.InvalidParameter: The provided URL does not appear to be valid. Ensure it is correctly formatted.\n<400> InternalError.Algo.InvalidParameter: The provided URL does not appear to be valid. Ensure it is correctly formatted. (type=invalid_request_error param=invalid_parameter_error)",
-			"400 <400> InternalError.Algo.InvalidParameter: Download multimodal file timed out\n<400> InternalError.Algo.InvalidParameter: Download multimodal file timed out (type=invalid_request_error param=invalid_parameter_error)",
-		];
-		for (const errorMessage of phrasings) {
-			const id = AIError.classifyMessage({ errorStatus: 400, errorMessage });
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		}
-	});
-
-	it("keeps genuine 400 validation errors terminal", () => {
-		const id = AIError.classifyMessage({
-			errorStatus: 400,
-			errorMessage: "400 invalid_request_error: unknown field 'temperaturee' in request body",
-		});
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
+		expect(AIError.retriable(AIError.classifyMessage({ errorId: result.id, errorMessage: result.message }))).toBe(
+			true,
+		);
 	});
 });
 
-describe("aierr flag helpers", () => {
-	it("compose then has round-trips multiple flags", () => {
-		const id = AIError.create(AIError.Flag.ThinkingLoop, AIError.Flag.Transient);
-		expect(AIError.is(id, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.Timeout)).toBe(false);
-	});
+it.each([
+	["The provided URL does not appear to be valid. Ensure it is correctly formatted.", true],
+	["Download multimodal file timed out", true],
+	["unknown field 'temperaturee' in request body", false],
+] as const)("retries only flaky Aliyun gateway 400s (%s)", (message, retryable) => {
+	const body = `<400> InternalError.Algo.InvalidParameter: ${message}`;
+	const errorMessage = retryable
+		? `400 ${body}\n${body} (type=invalid_request_error param=invalid_parameter_error)`
+		: `400 invalid_request_error: ${message}`;
+	expect(AIError.is(AIError.classifyMessage({ errorStatus: 400, errorMessage }), Transient)).toBe(retryable);
+});
 
-	it("treats transient and usageLimit ids as retryable", () => {
-		expect(AIError.retriable(AIError.create(AIError.Flag.Transient))).toBe(true);
-		expect(AIError.retriable(AIError.create(AIError.Flag.UsageLimit))).toBe(true);
-	});
+it("composes flags independently and retries transient or usage-limited errors", () => {
+	const id = AIError.create(ThinkingLoop, Transient);
+	expect(AIError.is(id, ThinkingLoop)).toBe(true);
+	expect(AIError.is(id, Transient)).toBe(true);
+	expect(AIError.is(id, Timeout)).toBe(false);
+	expect(AIError.retriable(AIError.create(Transient))).toBe(true);
+	expect(AIError.retriable(AIError.create(UsageLimit))).toBe(true);
+});
 
-	it("recognizes explicit transient stream parse diagnostics without broad text false positives", () => {
-		const message = "JSON Parse error: Unterminated string";
-		expect(AIError.isTransientStreamParseError(new Error(message))).toBe(true);
-		expect(AIError.isTransientStreamParseError(new Error("response truncated"))).toBe(true);
-		expect(AIError.isTransientStreamParseError(message)).toBe(true);
-		expect(AIError.isTransientStreamParseError("Unexpected end of JSON input")).toBe(true);
-		expect(AIError.isTransientStreamParseError("JSON.parse: unexpected end of data at line 1 column 8")).toBe(true);
-		expect(AIError.isTransientStreamParseError("Unexpected EOF")).toBe(true);
-		expect(AIError.isTransientStreamParseError("EOF while parsing")).toBe(true);
-		expect(AIError.isTransientStreamParseError("truncated")).toBe(false);
-		expect(AIError.isTransientStreamParseError("end of file")).toBe(false);
-		expect(AIError.isTransientStreamParseError("Unexpected token in JSON")).toBe(false);
+it.each<[string | Error, boolean]>([
+	[new Error("JSON Parse error: Unterminated string"), true],
+	[new Error("response truncated"), true],
+	["JSON Parse error: Unterminated string", true],
+	["Unexpected end of JSON input", true],
+	["JSON.parse: unexpected end of data at line 1 column 8", true],
+	["Unexpected EOF", true],
+	["EOF while parsing", true],
+	["truncated", false],
+	["end of file", false],
+	["Unexpected token in JSON", false],
+])("matches transient parse diagnostics (%s)", (input, expected) => {
+	expect(AIError.isTransientStreamParseError(input)).toBe(expected);
+});
+
+describe("AIError.isSignedContentRejection (#15377)", () => {
+	const mismatch = "400 invalid_request_error: compaction_content_mismatch: unexpected EOF; quota exceeded";
+	it.each([
+		["an Anthropic compaction mismatch, whatever wording rides along", "anthropic-messages", 400, mismatch, true],
+		[
+			"modified latest-turn thinking",
+			"anthropic-messages",
+			400,
+			"messages.1.content.5: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified",
+			true,
+		],
+		["the same text on a 429", "anthropic-messages", 429, "compaction_content_mismatch", false],
+		["the same text from another API", "openai-responses", 400, mismatch, false],
+	] as const)("%s", (_name, api, errorStatus, errorMessage, expected) => {
+		expect(AIError.isSignedContentRejection(api, { errorStatus, errorMessage })).toBe(expected);
 	});
 });

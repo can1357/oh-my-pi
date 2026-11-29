@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	fetchLiteLLMRichModels,
 	litellmModelManagerOptions,
@@ -7,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 
 const ORIGINAL_LITELLM_BASE_URL = Bun.env.LITELLM_BASE_URL;
@@ -508,6 +510,178 @@ describe("LiteLLM provider discovery", () => {
 		if (!spec) throw new Error("expected exactly one discovered model");
 		expect(spec.compat).not.toHaveProperty("supportsReasoningEffort");
 		expect(buildModel(spec).compat.supportsReasoningEffort).toBe(true);
+	});
+
+	test("takes the effort ladder from deployment model_info past complete group metadata (#11353)", async () => {
+		const fetchMock = vi.fn(async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			// Complete group metadata that claims no reasoning: only the
+			// deployment's declared levels reveal the effort surface.
+			const group = (id: string) => ({
+				model_group: id,
+				supports_vision: true,
+				supports_reasoning: false,
+				max_input_tokens: 200_000,
+				supported_openai_params: ["tools", "reasoning_effort"],
+			});
+			if (url === "http://primary:4000/model_group/info") {
+				// An incomplete sibling must not pull complete groups into the full merge.
+				return Response.json({
+					data: [group("my-gateway/coding-pro"), group("zai-org/GLM-5.3"), { model_group: "no-vision-info" }],
+				});
+			}
+			if (url === "http://primary:4000/model/info") {
+				// The params list omits `reasoning_effort`; the declared levels still enable it.
+				// One deployment's own limits must not replace the group aggregate.
+				const deployment = (id: string) => ({
+					model_name: id,
+					model_info: {
+						supports_vision: false,
+						max_input_tokens: 32_000,
+						supported_openai_params: ["tools"],
+						reasoning_effort_levels: ["none", "low", "high", "max"],
+					},
+				});
+				return Response.json({ data: [deployment("my-gateway/coding-pro"), deployment("zai-org/GLM-5.3")] });
+			}
+			return new Response("{}", { status: 404 });
+		}) as FetchImpl;
+
+		// A colliding reference whose wire map describes another host.
+		const reference: ModelSpec<"openai-completions"> = {
+			id: "zai-org/GLM-5.3",
+			name: "GLM-5.3",
+			api: "openai-completions",
+			provider: "other-host",
+			baseUrl: "https://other-host.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat: { reasoningEffortMap: { [Effort.High]: "other-host-high" } },
+		};
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "my-gateway",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+			referenceResolver: id => (id === reference.id ? reference : undefined),
+		});
+
+		const built = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+		for (const id of ["my-gateway/coding-pro", "zai-org/GLM-5.3"]) {
+			const model = built.get(id);
+			if (!model) throw new Error(`expected ${id} to be discovered`);
+			expect(model.reasoning).toBe(true);
+			expect(model.input).toContain("image");
+			expect(model.contextWindow).toBe(200_000);
+			expect(model.thinking?.effortMap?.[Effort.High]).toBeUndefined();
+			// `none` is thinking-off, not a tier; it makes reasoning optional even
+			// for GLM-5.3, whose lineage rule otherwise requires an effort.
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(model.thinking?.requiresEffort).toBe(false);
+			expect(model.compat.supportsReasoningEffort).toBe(true);
+			expect(model.compat.reasoningDisableMode).toBe("none-effort");
+		}
+	});
+
+	const discoverDeploymentLadders = (rows: Record<string, unknown>[], api: Api = "openai-completions") =>
+		fetchLiteLLMRichModels<Api>({
+			api,
+			provider: "my-gateway",
+			baseUrl: "http://primary:4000/v1",
+			fetch: (async (input: string | URL | Request) => {
+				const url = inputUrl(input);
+				if (url === "http://primary:4000/model_group/info") {
+					return Response.json({
+						data: [{ model_group: rows[0]?.model_name, supports_vision: false, supports_reasoning: true }],
+					});
+				}
+				if (url === "http://primary:4000/model/info") return Response.json({ data: rows });
+				return new Response("{}", { status: 404 });
+			}) as FetchImpl,
+			resolveApi: () => api,
+		});
+	const deploymentRow = (levels: string[]) => ({
+		model_name: "coding-pro",
+		model_info: { reasoning_effort_levels: levels },
+	});
+
+	test.each([
+		[
+			"first order",
+			[
+				["low", "high", "none"],
+				["low", "max", "none"],
+			],
+		],
+		[
+			"reverse order",
+			[
+				["low", "max", "none"],
+				["low", "high", "none"],
+			],
+		],
+	] as const)("offers only the levels every deployment of a group accepts (%s)", async (_order, ladders) => {
+		const specs = await discoverDeploymentLadders(ladders.map(levels => deploymentRow([...levels])));
+		const model = specs?.[0] && buildModel(specs[0]);
+		expect(model?.thinking?.efforts).toEqual([Effort.Low]);
+		expect(model?.compat).toMatchObject({ reasoningDisableMode: "none-effort" });
+	});
+
+	test.each([
+		[
+			"both accept none",
+			[
+				["high", "none"],
+				["max", "none"],
+			],
+			"none",
+		],
+		["one omits none", [["high", "none"], ["max"]], undefined],
+	] as const)(
+		"keeps no effort dial when a group's deployments share no level (%s)",
+		async (_case, ladders, offWireEffort) => {
+			const specs = await discoverDeploymentLadders(ladders.map(levels => deploymentRow([...levels])));
+			const model = specs?.[0] && buildModel(specs[0]);
+			if (!model) throw new Error("expected the group to be discovered");
+			expect(model.reasoning).toBe(true);
+			expect(model.thinking).toBeUndefined();
+			// Thinking-off needs no tier to clamp to: it sends `none` only when every deployment accepts it.
+			const policy = resolveOpenAICompatPolicy(model, { endpoint: "chat-completions", disableReasoning: true });
+			expect(policy.reasoning.wireEffort).toBe(offWireEffort);
+		},
+	);
+
+	test("keeps the Anthropic thinking mode on Messages routes while taking the declared tiers", async () => {
+		const specs = await discoverDeploymentLadders(
+			[{ model_name: "claude-opus-4-7", model_info: { reasoning_effort_levels: ["low", "high", "max"] } }],
+			"anthropic-messages",
+		);
+		const model = specs?.[0] && buildModel(specs[0]);
+		expect(model?.thinking?.mode).toBe("anthropic-adaptive");
+		expect(model?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	});
+
+	test("returns group metadata by the deadline when a deployment endpoint ignores abort", async () => {
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "my-gateway",
+			baseUrl: "http://primary:4000/v1",
+			timeoutMs: 50,
+			fetch: (async (input: string | URL | Request) => {
+				if (inputUrl(input) === "http://primary:4000/model_group/info") {
+					return Response.json({
+						data: [{ model_group: "coding-pro", supports_vision: true, max_input_tokens: 200_000 }],
+					});
+				}
+				// Never settles, even after the deadline aborts the signal.
+				return Promise.withResolvers<Response>().promise;
+			}) as FetchImpl,
+		});
+
+		expect(specs?.map(spec => [spec.id, spec.contextWindow])).toEqual([["coding-pro", 200_000]]);
 	});
 
 	test("routes only OpenAI-backed rich models through Responses", async () => {
@@ -1320,10 +1494,9 @@ describe("LiteLLM provider discovery", () => {
 					],
 				});
 			}
-			if (url === "http://primary:4000/v2/model/info") {
-				throw new Error("/v2/model/info should not be called when model_group info has a real model");
-			}
 			if (url === "http://primary:4000/v1/models") return Response.json({ data: [{ id: "example-real-model" }] });
+			// Per-deployment endpoints are probed only for effort levels.
+			if (url.endsWith("/model/info")) return new Response("{}", { status: 404 });
 			throw new Error(`Unexpected URL: ${url}`);
 		}) as FetchImpl;
 		const options = litellmModelManagerOptions({
@@ -1335,7 +1508,6 @@ describe("LiteLLM provider discovery", () => {
 		const models = await options.fetchDynamicModels?.();
 
 		expect(calls).toContain("http://primary:4000/model_group/info");
-		expect(calls).not.toContain("http://primary:4000/v2/model/info");
 		expect(models?.map(model => model.id)).toEqual(["example-real-model"]);
 		expect(models?.[0]).toMatchObject({
 			id: "example-real-model",

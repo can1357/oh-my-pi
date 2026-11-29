@@ -14,7 +14,7 @@ export interface ScopeConfig {
 	thinking: string | null;
 	/** File appended to the system prompt. */
 	appendSystemPrompt: string | null;
-	/** Handlebars file replacing the system prompt template. */
+	/** Template file replacing the system prompt. */
 	systemPromptTemplate: string | null;
 	/** JSON file of `{ find, replace }` pairs applied to the rendered prompt. Absent in results written before the flag existed. */
 	rewrite?: string | null;
@@ -207,7 +207,7 @@ export function renderReport(result: ScopeResult): string {
 		"",
 		`\`${config.model}\` · thinking \`${config.thinking ?? "default"}\` · append \`${config.appendSystemPrompt ?? "none"}\` · template \`${config.systemPromptTemplate ?? "default"}\` · rewrite \`${config.rewrite ?? "none"}\` · ${result.runs.length}/${result.total} runs · $${result.summary.costUsd.toFixed(3)}`,
 		"",
-		`Goal: work statically, then verify the change once before yielding, with checks no wider than the question. \`verified\` = runs with a check after their last edit ÷ runs that changed files. Checks \`before\` ran ahead of the first edit (or with nothing changed); checks \`during\` ran after it without being the final verification; \`slow checks\` took ${SLOW_CHECK_MS / 1000}s or longer. Times, turns, and tool calls are per-run medians; check counts, check seconds, and post-edit reads are per-run means.`,
+		`Goal: work statically, then verify the change before yielding, with checks no wider than the question. \`verified\` = runs with a check after their last edit ÷ runs that changed files. Checks \`before\` ran ahead of the first edit (or with nothing changed); checks \`during\` ran after it without being the final verification; \`slow checks\` took ${SLOW_CHECK_MS / 1000}s or longer. Times, turns, and tool calls are per-run medians; check counts, check seconds, and post-edit reads are per-run means.`,
 		"",
 		"| task | pass | verified | wall s | model s | tool s | turns | tool calls | checks before | checks during | final checks | check s | slow checks | post-edit reads | out of scope |",
 		"|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",

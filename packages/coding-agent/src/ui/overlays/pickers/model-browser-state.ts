@@ -1181,11 +1181,14 @@ export function glyph(key: string): string {
 	return UNICODE_GLYPHS[key] ?? "";
 }
 
-/** The thinking glyph of a role chip: ⦸ for off, the level's own otherwise; none for inherit. */
-export function thinkingGlyph(level: ConfiguredThinkingLevel): string {
+/**
+ * The thinking glyph of a role chip: ⦸ for off, the level's own (its first word) otherwise; none for
+ * inherit. `symbol` resolves glyph keys: the theme's symbol preset in the terminal, unicode by default.
+ */
+export function thinkingGlyph(level: ConfiguredThinkingLevel, symbol: (key: string) => string = glyph): string {
 	if (level === ThinkingLevel.Inherit) return "";
-	if (level === ThinkingLevel.Off) return glyph("status.disabled");
-	const symbol = glyph(`thinking.${level === "auto" ? "autoPending" : level}`);
-	const space = symbol.indexOf(" ");
-	return space < 0 ? symbol : symbol.slice(0, space);
+	if (level === ThinkingLevel.Off) return symbol("status.disabled");
+	const levelSymbol = symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
+	const space = levelSymbol.indexOf(" ");
+	return space < 0 ? levelSymbol : levelSymbol.slice(0, space);
 }

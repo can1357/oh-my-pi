@@ -46,7 +46,11 @@ import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
-import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
+import {
+	accumulateToolCallResult,
+	buildAggregatedToolCallResult,
+	dropMalformedContextMessages,
+} from "../shared-events";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -2888,7 +2892,14 @@ export class ExtensionRunner {
 						setContextHistoryIndex(message, historyIndex);
 						if (!Bun.deepEquals(message, previousMessage)) clearContextHistoryIndex(message);
 					}
-					currentMessages = nextMessages;
+					// Dropped after pairing, so a dropped entry does not shift later ones off their history slot.
+					currentMessages = dropMalformedContextMessages(nextMessages, count =>
+						this.emitError({
+							extensionPath: ext.path,
+							event: "context",
+							error: `context handler returned ${count} message(s) without valid content; they were not sent`,
+						}),
+					);
 				}
 			}
 		}

@@ -89,7 +89,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
-	resolveReadPathAsync,
+	resolveReadPath,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -1184,7 +1184,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		return prompt.render(readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
 			HAS_LINE_NUMBERS: displayMode.lineNumbers,
-			BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
 		});
 	}
 	/**
@@ -2184,7 +2183,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
 
-		let absolutePath = await resolveReadPathAsync(localReadPath, this.session.cwd);
+		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		let isDirectory = false;

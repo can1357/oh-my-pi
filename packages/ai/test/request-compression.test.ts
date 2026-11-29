@@ -4,25 +4,21 @@ import {
 	resetRequestCompressionForTesting,
 	wrapFetchForRequestCompression,
 } from "@oh-my-pi/pi-ai/utils/request-compression";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api } from "@oh-my-pi/pi-catalog/types";
+import { testModel } from "./helpers/uai7";
 
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages?beta=true";
 const COPILOT_URL = "https://api.individual.githubcopilot.com/chat/completions";
 const LARGE_BODY = JSON.stringify({ messages: [{ role: "user", content: "hello world ".repeat(500) }] });
 
 function model(provider: string, api: Api, baseUrl: string): Model {
-	return buildModel({
+	return testModel({
 		id: "test-model",
 		name: "Test Model",
 		api,
 		provider,
 		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 128000,
-		maxTokens: 8192,
 	});
 }
 
@@ -52,21 +48,17 @@ const post = (headers: Record<string, string> = { "Content-Type": "application/j
 const decode = (body: RequestInit["body"], decoder: (bytes: Uint8Array<ArrayBuffer>) => Uint8Array) =>
 	new TextDecoder().decode(decoder(body as Uint8Array<ArrayBuffer>));
 
+const invalidAnthropicRequest = (message: string, details?: { error_code: string }) =>
+	Response.json({ type: "error", error: { type: "invalid_request_error", message, details } }, { status: 400 });
 const anthropicRejection = () =>
-	new Response(
-		JSON.stringify({
-			type: "error",
-			error: {
-				type: "invalid_request_error",
-				message: "Request body is not valid gzip.",
-				details: { error_code: "request_body_encoding_invalid" },
-			},
-		}),
-		{ status: 400 },
-	);
-
+	invalidAnthropicRequest("Request body is not valid gzip.", { error_code: "request_body_encoding_invalid" });
 const copilotRejection = () =>
-	new Response('{"error":{"message":"Failed to read request body.","code":"invalid_request_body"}}', { status: 400 });
+	Response.json({ error: { message: "Failed to read request body.", code: "invalid_request_body" } }, { status: 400 });
+const proxyPage = (status: number) =>
+	new Response("<html><body>Compressed uploads are blocked.</body></html>", {
+		status,
+		headers: { "Content-Type": "text/html" },
+	});
 
 afterEach(() => resetRequestCompressionForTesting());
 
@@ -112,91 +104,69 @@ describe("wrapFetchForRequestCompression", () => {
 		expect(calls[1].body).toBe(LARGE_BODY);
 	});
 
-	it.each([403, 415])(
-		"resends uncompressed and stops compressing when a proxy answers %d with its own page",
-		async status => {
-			const page = new Response("<html><body>Compressed uploads are blocked by policy.</body></html>", {
-				status,
-				headers: { "Content-Type": "text/html" },
-			});
-			const { calls, fetch } = captureFetch([page]);
-			const toAnthropic = wrapFetchForRequestCompression(fetch, anthropic);
-
-			const response = await toAnthropic(ANTHROPIC_URL, post());
-			await toAnthropic(ANTHROPIC_URL, post());
-
-			expect(response.status).toBe(200);
-			expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["gzip", undefined, undefined]);
-			expect(calls[1].body).toBe(LARGE_BODY);
-		},
-	);
-
-	it("stops resending once a proxy refuses the uncompressed body with the same status", async () => {
-		const blocked = () => new Response("<html><body>Access denied.</body></html>", { status: 403 });
-		const { calls, fetch } = captureFetch([blocked(), blocked(), blocked()]);
-		const toAnthropic = wrapFetchForRequestCompression(fetch, anthropic);
-
-		const first = await toAnthropic(ANTHROPIC_URL, post());
-		const second = await toAnthropic(ANTHROPIC_URL, post());
-
-		expect([first.status, second.status]).toEqual([403, 403]);
-		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["gzip", undefined, "gzip"]);
-	});
-
-	it("keeps resending when the uncompressed resend reaches the provider's own JSON error", async () => {
-		const blocked = () => new Response("<html><body>Compressed uploads are blocked.</body></html>", { status: 403 });
-		const denied = new Response('{"error":{"message":"Model not accessible."}}', { status: 403 });
-		const { calls, fetch } = captureFetch([blocked(), denied, blocked()]);
-		const toAnthropic = wrapFetchForRequestCompression(fetch, anthropic);
-
-		const first = await toAnthropic(ANTHROPIC_URL, post());
-		const second = await toAnthropic(ANTHROPIC_URL, post());
-
-		expect([first.status, second.status]).toEqual([403, 200]);
-		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["gzip", undefined, "gzip", undefined]);
-	});
-
-	it("resends uncompressed when a proxy drops Content-Encoding and Anthropic cannot parse the gzip bytes", async () => {
-		const unparsed = new Response(
-			JSON.stringify({
-				type: "error",
-				error: {
-					type: "invalid_request_error",
-					message: "The request body is not valid JSON: expected value at line 1 column 1",
-				},
-			}),
-			{ status: 400 },
-		);
-		const { calls, fetch } = captureFetch([unparsed]);
-		const toAnthropic = wrapFetchForRequestCompression(fetch, anthropic);
-
-		const response = await toAnthropic(ANTHROPIC_URL, post());
-		await toAnthropic(ANTHROPIC_URL, post());
-
-		expect(response.status).toBe(200);
-		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["gzip", undefined, undefined]);
-	});
-
-	it("falls back to the host's next accepted encoding once the preferred one is rejected", async () => {
-		const { calls, fetch } = captureFetch([copilotRejection()]);
-		const wrapped = wrapFetchForRequestCompression(fetch, copilot);
-
-		await wrapped(COPILOT_URL, post());
-		await wrapped(COPILOT_URL, post());
-
-		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["zstd", undefined, "gzip"]);
-		expect(decode(calls[2].body, Bun.gunzipSync)).toBe(LARGE_BODY);
-	});
-
-	it("keeps compressing when the uncompressed resend fails the same way", async () => {
-		const { calls, fetch } = captureFetch([copilotRejection(), copilotRejection()]);
-		const wrapped = wrapFetchForRequestCompression(fetch, copilot);
-
-		const response = await wrapped(COPILOT_URL, post());
-		await wrapped(COPILOT_URL, post());
-
-		expect(response.status).toBe(400);
-		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["zstd", undefined, "zstd"]);
+	type RetryCase = [string, Model, string, () => Response[], number[], Array<string | undefined>];
+	it.each<RetryCase>([
+		["proxy HTML 403", anthropic, ANTHROPIC_URL, () => [proxyPage(403)], [200, 200], ["gzip", undefined, undefined]],
+		["proxy HTML 415", anthropic, ANTHROPIC_URL, () => [proxyPage(415)], [200, 200], ["gzip", undefined, undefined]],
+		[
+			"proxy strips Content-Encoding",
+			anthropic,
+			ANTHROPIC_URL,
+			() => [invalidAnthropicRequest("The request body is not valid JSON: expected value at line 1 column 1")],
+			[200, 200],
+			["gzip", undefined, undefined],
+		],
+		[
+			"proxy also denies the raw request",
+			anthropic,
+			ANTHROPIC_URL,
+			() => [proxyPage(403), proxyPage(403), proxyPage(403)],
+			[403, 403],
+			["gzip", undefined, "gzip"],
+		],
+		[
+			"raw request reaches a provider JSON error",
+			anthropic,
+			ANTHROPIC_URL,
+			() => [
+				proxyPage(403),
+				Response.json({ error: { message: "Model not accessible." } }, { status: 403 }),
+				proxyPage(403),
+			],
+			[403, 200],
+			["gzip", undefined, "gzip", undefined],
+		],
+		[
+			"Copilot rejects zstd but accepts fallback",
+			copilot,
+			COPILOT_URL,
+			() => [copilotRejection()],
+			[200, 200],
+			["zstd", undefined, "gzip"],
+		],
+		[
+			"Copilot rejects zstd and the raw request",
+			copilot,
+			COPILOT_URL,
+			() => [copilotRejection(), copilotRejection()],
+			[400, 200],
+			["zstd", undefined, "zstd"],
+		],
+	])("selects next encodings when %s", async (_name, model, url, responses, statuses, encodings) => {
+		const { calls, fetch } = captureFetch(responses());
+		const send = wrapFetchForRequestCompression(fetch, model);
+		expect([(await send(url, post())).status, (await send(url, post())).status]).toEqual(statuses);
+		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(encodings);
+		for (const [index, encoding] of encodings.entries()) {
+			const body = calls[index]?.body;
+			const plain =
+				encoding === "gzip"
+					? decode(body, Bun.gunzipSync)
+					: encoding === "zstd"
+						? decode(body, Bun.zstdDecompressSync)
+						: body;
+			expect(plain).toBe(LARGE_BODY);
+		}
 	});
 
 	it("surfaces unrelated 400s once, with the error body still readable", async () => {

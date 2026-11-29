@@ -207,171 +207,88 @@ describe("TUI /resume and /move into another directory with Mnemopi memory", () 
 		};
 	}
 
-	it("opens the session in its own directory with memory off and a warning when Mnemopi had not started", async () => {
+	const memoryError = expect.stringMatching(/^error: .*Mnemopi backend failed to initialise/);
+	const modelError = expect.stringMatching(/^threw: .*missing-provider\/missing-model/);
+	const failedDestination = { source: "Mnemopi starts", destination: "Mnemopi fails" } as const;
+
+	function stateAt(cwd: string, outcome: unknown = "resolved", sessionFile?: string) {
+		return { outcome, disposed: false, cwd, processCwd: cwd, ...(sessionFile ? { sessionFile } : {}) };
+	}
+
+	it("opens the destination with memory off and a warning when source memory had not started", async () => {
 		const { session, resume, screen, destinationCwd, targetFile } = await tuiFixture({
 			source: "Mnemopi fails",
 			destination: "Mnemopi fails",
 		});
-		// Startup is best-effort: the session runs without memory.
 		expect(session.getMnemopiSessionState()).toBeUndefined();
-
-		expect(await resume()).toEqual({
-			outcome: "resolved",
-			disposed: false,
-			sessionFile: targetFile,
-			cwd: destinationCwd,
-			processCwd: destinationCwd,
-		});
+		expect<unknown>(await resume()).toEqual(stateAt(destinationCwd, "resolved", targetFile));
 		expect(session.getMnemopiSessionState()).toBeUndefined();
 		expect(screen).toEqual(["transcript", expect.stringMatching(/^warning: .*Mnemopi/)]);
 	});
 
-	it("refuses the move and keeps the session in its directory when Mnemopi ran there", async () => {
-		const { session, resume, screen, sourceCwd, sourceFile, sourceDbPath } = await tuiFixture({
-			source: "Mnemopi starts",
-			destination: "Mnemopi fails",
-		});
+	it("refuses /resume into a failed backend and restarts source memory", async () => {
+		const { session, resume, screen, sourceCwd, sourceFile, sourceDbPath } = await tuiFixture(failedDestination);
 		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
-
-		expect(await resume()).toEqual({
-			outcome: "resolved",
-			disposed: false,
-			sessionFile: sourceFile,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
-		// The rollback restarted the source's memory, so nothing is off.
+		expect<unknown>(await resume()).toEqual(stateAt(sourceCwd, "resolved", sourceFile));
 		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
-		expect(screen).toEqual([expect.stringMatching(/^error: .*Mnemopi backend failed to initialise/)]);
+		expect(screen).toEqual([memoryError]);
 	});
 
-	// The refused move already stopped the source's Mnemopi. The return to the source takes the session back to its
-	// directory with memory off, even when the source's Mnemopi cannot start again.
-	it("keeps the session in its directory, with the error and then a warning, when the rollback cannot restart Mnemopi", async () => {
-		const { session, resume, kinds, warnings, sourceCwd, sourceFile, sourceDbPath } = await tuiFixture({
-			source: "Mnemopi starts",
-			destination: "Mnemopi fails",
-		});
-		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
-		// From here no Mnemopi start installs a state, as a failed start does.
-		vi.spyOn(mnemopiBackend, "start").mockImplementation(async () => {});
+	it.each(["resume", "move"] as const)(
+		"shows the error then one source warning when /%s rollback cannot restart Mnemopi",
+		async command => {
+			const fixture = await tuiFixture(failedDestination);
+			const { session, kinds, warnings, sourceCwd, sourceFile, sourceDbPath } = fixture;
+			expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
+			vi.spyOn(mnemopiBackend, "start").mockImplementation(async () => {});
+			expect(await fixture[command]()).toMatchObject(
+				stateAt(sourceCwd, "resolved", command === "resume" ? sourceFile : undefined),
+			);
+			expect(session.getMnemopiSessionState()).toBeUndefined();
+			expect(kinds()).toEqual(["error", "warning"]);
+			expect(warnings()).toEqual([expect.stringContaining("Mnemopi")]);
+			expect(warnings()[0]).toContain(shortenPath(sourceCwd));
+		},
+	);
 
-		expect(await resume()).toEqual({
-			outcome: "resolved",
-			disposed: false,
-			sessionFile: sourceFile,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
-		expect(session.getMnemopiSessionState()).toBeUndefined();
-		// The switch does not commit, so nothing re-renders the transcript: the warning shows at once, after the error.
-		expect(kinds()).toEqual(["error", "warning"]);
-		expect(warnings()).toEqual([expect.stringContaining("Mnemopi")]);
-		expect(warnings()[0]).toContain(shortenPath(sourceCwd));
-	});
-
-	// The destination's Mnemopi runs when the resume rolls back; it is not memory the source had, so the return to
-	// the source must not be refused over it.
-	it("returns to the source with memory off when the destination started Mnemopi and the resume then failed", async () => {
+	it.each([
+		[{ source: "Mnemopi fails", destination: "Mnemopi starts" }, true],
+		[{ source: "memory off", destination: "Mnemopi fails" }, false],
+	] as const)("rolls back a failed /resume with warnings only from the source (%j)", async (backends, warns) => {
 		const { session, resume, warnings, sourceCwd, sourceFile } = await tuiFixture(
-			{ source: "Mnemopi fails", destination: "Mnemopi starts" },
+			backends,
 			"missing-provider/missing-model",
 		);
 		expect(session.getMnemopiSessionState()).toBeUndefined();
-
-		expect(await resume()).toEqual({
-			outcome: expect.stringMatching(/^threw: .*missing-provider\/missing-model/),
-			disposed: false,
-			sessionFile: sourceFile,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
+		expect<unknown>(await resume()).toEqual(stateAt(sourceCwd, modelError, sourceFile));
 		expect(session.getMnemopiSessionState()).toBeUndefined();
-		expect(warnings()).toEqual([expect.stringContaining("Mnemopi")]);
-		expect(warnings()[0]).toContain(shortenPath(sourceCwd));
+		expect(warnings()).toEqual(warns ? [expect.stringContaining("Mnemopi")] : []);
+		if (warns) expect(warnings()[0]).toContain(shortenPath(sourceCwd));
 	});
 
-	it("shows no warning for the abandoned destination when the resume rolls back to a source without memory", async () => {
-		const { session, resume, warnings, sourceCwd, sourceFile } = await tuiFixture(
-			{ source: "memory off", destination: "Mnemopi fails" },
-			"missing-provider/missing-model",
-		);
-
-		expect(await resume()).toEqual({
-			outcome: expect.stringMatching(/^threw: .*missing-provider\/missing-model/),
-			disposed: false,
-			sessionFile: sourceFile,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
-		expect(session.getMnemopiSessionState()).toBeUndefined();
-		expect(warnings()).toEqual([]);
-	});
-
-	// `/move` rolls the session file back and then applies the source directory a second time.
-	it("/move shows one warning, after the error, when its rollback cannot restart Mnemopi", async () => {
-		const { session, move, kinds, warnings, sourceCwd, sourceDbPath } = await tuiFixture({
-			source: "Mnemopi starts",
-			destination: "Mnemopi fails",
-		});
+	it("omits the warning when /move's second application of the source restarts Mnemopi", async () => {
+		const { session, move, warnings, firstCwdApplication, sourceCwd, sourceDbPath } =
+			await tuiFixture(failedDestination);
 		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
-		// From here no Mnemopi start installs a state, as a failed start does.
-		vi.spyOn(mnemopiBackend, "start").mockImplementation(async () => {});
-
-		expect(await move()).toMatchObject({
-			outcome: "resolved",
-			disposed: false,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
-		expect(session.getMnemopiSessionState()).toBeUndefined();
-		expect(kinds()).toEqual(["error", "warning"]);
-		expect(warnings()).toEqual([expect.stringContaining("Mnemopi")]);
-		expect(warnings()[0]).toContain(shortenPath(sourceCwd));
-	});
-
-	it("/move shows no warning when the second application of the source restarts Mnemopi", async () => {
-		const { session, move, warnings, firstCwdApplication, sourceCwd, sourceDbPath } = await tuiFixture({
-			source: "Mnemopi starts",
-			destination: "Mnemopi fails",
-		});
-		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
-		// Mnemopi fails to start until the first cwd application, the refused destination and its own return to the
-		// source, has settled; it starts again for the second.
 		const application = firstCwdApplication();
 		const start = mnemopiBackend.start;
 		vi.spyOn(mnemopiBackend, "start").mockImplementation(async options => {
 			if (application.settled) await start.call(mnemopiBackend, options);
 		});
-
-		expect(await move()).toMatchObject({
-			outcome: "resolved",
-			disposed: false,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
+		expect(await move()).toMatchObject(stateAt(sourceCwd));
 		expect(session.getMnemopiSessionState()?.memory.dbPath).toBe(sourceDbPath);
 		expect(warnings()).toEqual([]);
 	});
 
-	// The destination's Mnemopi runs when the move's own return to the source starts; that return must not be
-	// refused over it.
-	it("/move returns to the source at once when the destination started Mnemopi and the move then failed", async () => {
+	it("rolls /move back even when the abandoned destination started Mnemopi", async () => {
 		const { session, move, screen, kinds, warnings, sourceCwd } = await tuiFixture({
 			source: "Mnemopi fails",
 			destination: "Mnemopi starts",
 		});
 		expect(session.getMnemopiSessionState()).toBeUndefined();
 		vi.spyOn(session, "refreshProjectScope").mockRejectedValueOnce(new Error("destination project scope failed"));
-
-		expect(await move()).toMatchObject({
-			outcome: "resolved",
-			disposed: false,
-			cwd: sourceCwd,
-			processCwd: sourceCwd,
-		});
+		expect(await move()).toMatchObject(stateAt(sourceCwd));
 		expect(session.getMnemopiSessionState()).toBeUndefined();
-		// One error, the destination's, then the warning for the source the session is back in.
 		expect(kinds()).toEqual(["error", "warning"]);
 		expect(screen[0]).toContain("destination project scope failed");
 		expect(warnings()[0]).toContain(shortenPath(sourceCwd));

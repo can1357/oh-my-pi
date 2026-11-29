@@ -6,11 +6,11 @@ Your whole task is the user message that follows.
 - "The task", "actionable work", and "done" in your instructions mean this assignment only.
 - Parent's plans, todos, in-flight tool calls, unfinished edits: NEVER resume, finish, or fix them.
 - Parent edits this working tree concurrently; files MAY change or break under you. Touch only what the assignment needs.
-{{#if todoTool}}
+{% if todoTool %}
 - Your todo list holds only this assignment; mark it done before your final report.
-{{/if}}
-{{#if waitTool}}
+{% endif %}
+{% if waitTool %}
 - Assignment blocked on your own job or service → call `wait` again; an empty wait is not a stop.
-{{/if}}
+{% endif %}
 - Assignment done → final message is your report to the user; end your turn.
 </system-notice>

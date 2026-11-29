@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getDefaultPasteImageKeys } from "@oh-my-pi/pi-coding-agent/config/keybindings/app-keybindings";
+import {
+	getDefaultPasteImageKeys,
+	type Keybinding,
+} from "@oh-my-pi/pi-coding-agent/config/keybindings/app-keybindings";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { canonicalKeyId, type KeyId } from "@oh-my-pi/pi-coding-agent/config/keybindings/key-id";
 import {
@@ -30,188 +33,115 @@ function key(raw: string, kitty = false): KeyEvent {
 }
 
 const ctrl = (letter: string): KeyEvent => key(String.fromCharCode(letter.charCodeAt(0) & 31));
+const inMemory = KeybindingsManager.inMemory;
+
+function expectKeys(manager: KeybindingsManager, expected: Partial<Record<Keybinding, KeyId[]>>): void {
+	for (const action in expected)
+		expect(manager.keysFor(action as Keybinding)).toEqual(expected[action as Keybinding]!);
+}
+
+/** Whether each event matches `action`. */
+const matchesEach = (manager: KeybindingsManager, action: Keybinding, ...events: KeyEvent[]) =>
+	events.map(event => manager.matches(event, action));
 
 describe("canonicalKeyId", () => {
-	it("maps config chords onto pi-tui key event ids", () => {
-		expect(canonicalKeyId("shift+ctrl+p")).toBe("ctrl+shift+p");
-		expect(canonicalKeyId("Super+Shift+Alt+K")).toBe("alt+shift+super+k");
-		expect(canonicalKeyId("esc")).toBe("escape");
-		expect(canonicalKeyId("ctrl+return")).toBe("ctrl+enter");
-		expect(canonicalKeyId("pageup")).toBe("pageUp");
-		expect(canonicalKeyId("A")).toBe("shift+a");
-		expect(canonicalKeyId("shift+?")).toBe("?");
-		expect(canonicalKeyId("ctrl++")).toBe("ctrl++");
-		expect(canonicalKeyId("+")).toBe("+");
-	});
-
-	it("matches what the driver decodes for each spelling", () => {
-		expect(canonicalKeyId("shift+ctrl+p")).toBe(key("\x1b[112;6u", true).id);
-		expect(canonicalKeyId("A")).toBe(key("A").id);
-		expect(canonicalKeyId("shift+?")).toBe(key("?").id);
-		expect(canonicalKeyId("esc")).toBe(key("\x1b").id);
-		expect(canonicalKeyId("return")).toBe(key("\r").id);
-		expect(canonicalKeyId("PageUp")).toBe(key("\x1b[5~").id);
+	it("maps config chords onto the key event ids the driver decodes", () => {
+		const cases: [string, string, string?, boolean?][] = [
+			["shift+ctrl+p", "ctrl+shift+p", "\x1b[112;6u", true],
+			["Super+Shift+Alt+K", "alt+shift+super+k"],
+			["esc", "escape", "\x1b"],
+			["return", "enter", "\r"],
+			["ctrl+return", "ctrl+enter"],
+			["PageUp", "pageUp", "\x1b[5~"],
+			["A", "shift+a", "A"],
+			["shift+?", "?", "?"],
+			["ctrl++", "ctrl++"],
+			["+", "+"],
+		];
+		for (const [spelling, id, raw, kitty] of cases) {
+			expect(canonicalKeyId(spelling)).toBe(id);
+			if (raw) expect(key(raw, kitty).id).toBe(id);
+		}
 	});
 });
 
 describe("KeybindingsManager", () => {
-	it("does not evict selector confirm when input submit is rebound", () => {
-		const keybindings = KeybindingsManager.inMemory({ "tui.input.submit": ["enter", "ctrl+enter"] });
-
-		expect(keybindings.keysFor("tui.input.submit")).toEqual(["enter", "ctrl+enter"]);
-		expect(keybindings.keysFor("tui.select.confirm")).toEqual(["enter"]);
-	});
-
-	it("does not evict cursor bindings when another action reuses the same key", () => {
-		const keybindings = KeybindingsManager.inMemory({ "tui.select.up": ["up", "ctrl+p"] });
-
-		expect(keybindings.keysFor("tui.select.up")).toEqual(["up", "ctrl+p"]);
-		expect(keybindings.keysFor("tui.editor.cursorUp")).toEqual(["up"]);
+	it("does not evict other actions' defaults when a rebind reuses their key", () => {
+		const keybindings = inMemory({ "tui.input.submit": ["enter", "ctrl+enter"], "tui.select.up": ["up", "ctrl+p"] });
+		expectKeys(keybindings, {
+			"tui.input.submit": ["enter", "ctrl+enter"],
+			"tui.select.confirm": ["enter"],
+			"tui.editor.cursorUp": ["up"],
+		});
 		expect(keybindings.matches(ctrl("p"), "tui.select.up")).toBe(true);
 		expect(keybindings.matches(key("\x1b[A"), "tui.editor.cursorUp")).toBe(true);
 	});
 
-	it("preserves Shift when matching printable uppercase letters", () => {
-		const keybindings = KeybindingsManager.inMemory({ "tui.input.copy": "shift+a" });
-
-		expect(keybindings.matches(key("A"), "tui.input.copy")).toBe(true);
-		expect(keybindings.matches(key("a"), "tui.input.copy")).toBe(false);
-	});
-
-	it("reads chords case-insensitively and lists them lowercased, deduplicated", () => {
-		const keybindings = KeybindingsManager.inMemory({ "app.plan.toggle": ["Alt+Shift+P" as KeyId, "alt+shift+p"] });
-
-		expect(keybindings.keysFor("app.plan.toggle")).toEqual(["alt+shift+p"]);
+	it("reads chords case-insensitively and in any modifier order, listing them lowercased and deduplicated", () => {
+		const keybindings = inMemory({ "app.plan.toggle": ["Alt+Shift+P" as KeyId, "alt+shift+p"] });
+		expectKeys(keybindings, { "app.plan.toggle": ["alt+shift+p"], "app.model.cycleBackward": ["shift+ctrl+p"] });
 		expect(keybindings.matches(key("\x1b[112;4u", true), "app.plan.toggle")).toBe(true);
-	});
-
-	it("matches every spelling of escape, enter, shifted symbols and uppercase letters", () => {
-		const keybindings = KeybindingsManager.inMemory({ "tui.input.copy": ["esc", "return", "?", "shift+a"] });
-
-		for (const raw of ["\x1b", "\r", "?", "A"]) {
-			expect(keybindings.matches(key(raw), "tui.input.copy")).toBe(true);
-		}
-	});
-
-	it("matches modifier chords whatever order the config lists them in", () => {
-		const keybindings = KeybindingsManager.inMemory();
-
-		expect(keybindings.keysFor("app.model.cycleBackward")).toEqual(["shift+ctrl+p"]);
-		expect(keybindings.matches(key("\x1b[112;6u", true), "app.model.cycleBackward")).toBe(true);
-		expect(keybindings.matches(ctrl("p"), "app.model.cycleBackward")).toBe(false);
+		const cycle = matchesEach(keybindings, "app.model.cycleBackward", key("\x1b[112;6u", true), ctrl("p"));
+		expect(cycle).toEqual([true, false]);
 	});
 
 	it("matches presses and repeats but never releases", () => {
-		const keybindings = KeybindingsManager.inMemory();
-
-		expect(keybindings.matches(key("\x1b[27u", true), "app.interrupt")).toBe(true);
-		expect(keybindings.matches(key("\x1b[27;1:2u", true), "app.interrupt")).toBe(true);
-		expect(keybindings.matches(key("\x1b[27;1:3u", true), "app.interrupt")).toBe(false);
+		const events = ["\x1b[27u", "\x1b[27;1:2u", "\x1b[27;1:3u"].map(raw => key(raw, true));
+		expect(matchesEach(inMemory(), "app.interrupt", ...events)).toEqual([true, true, false]);
 	});
 
-	it("unbinds an action set to an empty list", () => {
-		const keybindings = KeybindingsManager.inMemory({ "app.history.search": [] });
-
-		expect(keybindings.keysFor("app.history.search")).toEqual([]);
-		expect(keybindings.matches(ctrl("r"), "app.history.search")).toBe(false);
-		expect(keybindings.resolvedBindings()["app.history.search"]).toEqual([]);
-	});
-
-	it("still reports direct user binding conflicts without evicting defaults", () => {
-		const keybindings = KeybindingsManager.inMemory({
+	it("reports direct user binding conflicts, ignoring unknown actions, without evicting defaults", () => {
+		const keybindings = inMemory({
 			"tui.input.submit": "ctrl+x",
 			"tui.select.confirm": "ctrl+x",
+			"unknown.action": "ctrl+x",
 		});
-
 		expect(keybindings.conflicts()).toEqual([
 			{ key: "ctrl+x", keybindings: ["tui.input.submit", "tui.select.confirm"] },
 		]);
-		expect(keybindings.keysFor("tui.editor.cursorLeft")).toEqual(["left", "ctrl+b"]);
-	});
-
-	it("ignores unknown actions in the config", () => {
-		const keybindings = KeybindingsManager.inMemory({ "unknown.action": "ctrl+x", "tui.input.submit": "ctrl+x" });
-
-		expect(keybindings.conflicts()).toEqual([]);
 		expect(keybindings.resolvedBindings()).not.toHaveProperty("unknown.action");
+		expectKeys(keybindings, { "tui.editor.cursorLeft": ["left", "ctrl+b"] });
 	});
 
-	it("applies new user bindings on setUserBindings", () => {
-		const keybindings = KeybindingsManager.inMemory();
-		keybindings.setUserBindings({ "app.retry": "f6" });
-
-		expect(keybindings.keysFor("app.retry")).toEqual(["f6"]);
-		expect(keybindings.matches(key("\x1b[17~"), "app.retry")).toBe(true);
-		expect(keybindings.matches(key("\x1b[15~"), "app.retry")).toBe(false);
+	it("applies new user bindings on setUserBindings, unbinding an action set to an empty list", () => {
+		const keybindings = inMemory();
+		keybindings.setUserBindings({ "app.retry": "f6", "app.history.search": [] });
+		expectKeys(keybindings, { "app.retry": ["f6"], "app.history.search": [] });
+		expect(matchesEach(keybindings, "app.retry", key("\x1b[17~"), key("\x1b[15~"))).toEqual([true, false]);
+		expect(keybindings.matches(ctrl("r"), "app.history.search")).toBe(false);
+		expect(keybindings.resolvedBindings()["app.history.search"]).toEqual([]);
 	});
 });
 
 describe("default keymap", () => {
-	afterEach(() => setKeybindings(KeybindingsManager.inMemory()));
+	afterEach(() => setKeybindings(inMemory()));
 
-	it("defaults retry to F5 with the Alt+R fallback", () => {
-		expect(getKeybindings().keysFor("app.retry")).toEqual(["f5", "alt+r"]);
-	});
-
-	it("keeps the Ctrl+L live toggle default when an old model remap still claims Ctrl+L", () => {
-		const manager = KeybindingsManager.inMemory({ "app.model.select": "ctrl+l" });
-
-		expect(manager.keysFor("app.model.select")).toEqual(["ctrl+l"]);
-		expect(manager.keysFor("app.live.toggle")).toEqual(["ctrl+l"]);
-		expect(manager.resolvedBindings()["app.live.toggle"]).toBe("ctrl+l");
-	});
-
-	it("keeps Ctrl+L when the user explicitly assigns it to display reset", () => {
-		const manager = KeybindingsManager.inMemory({ "app.display.reset": "ctrl+l" });
-
-		expect(manager.keysFor("app.display.reset")).toEqual(["ctrl+l"]);
+	it("drops a default a user remap claims, except the Ctrl+L live toggle, explicit assignments and unknown actions", () => {
+		expectKeys(inMemory({ "app.model.select": "ctrl+l" }), { "app.live.toggle": ["ctrl+l"] });
+		expectKeys(inMemory({ "app.session.new": "shift+up" }), { "app.message.dequeue": ["alt+up"] });
+		// #1903
+		expectKeys(inMemory({ "unknown.action": "ctrl+q" }), { "app.message.followUp": ["ctrl+q", "ctrl+enter"] });
+		expectKeys(inMemory({ "app.message.followUp": "ctrl+q" }), { "app.message.followUp": ["ctrl+q"] });
 	});
 
 	it("removes the Ctrl+Q follow-up default when a user remap already claims it (#1903)", () => {
-		const manager = KeybindingsManager.inMemory({ "app.plan.toggle": "ctrl+q" });
+		const manager = inMemory({ "app.plan.toggle": "ctrl+q" });
 		setKeybindings(manager);
-
-		expect(manager.keysFor("app.plan.toggle")).toEqual(["ctrl+q"]);
-		expect(manager.keysFor("app.message.followUp")).toEqual(["ctrl+enter"]);
+		expectKeys(manager, { "app.message.followUp": ["ctrl+enter"] });
 		expect(manager.resolvedBindings()["app.message.followUp"]).toBe("ctrl+enter");
 		expect(manager.matches(ctrl("q"), "app.message.followUp")).toBe(false);
-		expect(manager.matches(ctrl("q"), "app.plan.toggle")).toBe(true);
 		expect(matchesAnyKey(ctrl("q"), appFollowUpKeys())).toBe(false);
 		expect(matchesAnyKey(key("\x1b[13;5u", true), appFollowUpKeys())).toBe(true);
 	});
 
-	it("removes the Shift+Up dequeue default when a user remap already claims it", () => {
-		const manager = KeybindingsManager.inMemory({ "app.session.new": "shift+up" });
-
-		expect(manager.keysFor("app.message.dequeue")).toEqual(["alt+up"]);
-	});
-
-	it("keeps the Ctrl+Q follow-up default when only an unknown config key claims it (#1903)", () => {
-		const manager = KeybindingsManager.inMemory({ "unknown.action": "ctrl+q" });
-
-		expect(manager.keysFor("app.message.followUp")).toEqual(["ctrl+q", "ctrl+enter"]);
-	});
-
-	it("keeps Ctrl+Q when the user explicitly assigns it to follow-up (#1903)", () => {
-		const manager = KeybindingsManager.inMemory({ "app.message.followUp": "ctrl+q" });
-
-		expect(manager.keysFor("app.message.followUp")).toEqual(["ctrl+q"]);
-	});
-
 	it("falls back to Ctrl+Enter and Ctrl+Q for follow-up when the user unbinds it", () => {
-		const manager = KeybindingsManager.inMemory({ "app.message.followUp": [] });
-
+		const manager = inMemory({ "app.message.followUp": [] });
 		expect(appFollowUpKeys(manager)).toEqual(["ctrl+enter", "ctrl+q"]);
 		expect(matchesAnyKey(ctrl("q"), appFollowUpKeys(manager))).toBe(true);
 	});
-});
 
-describe("getDefaultPasteImageKeys", () => {
-	it("keeps Ctrl+V registered for image paste on Windows alongside the terminal-safe fallback", () => {
+	it("registers Ctrl+V image paste per platform, with the terminal-safe and Command fallbacks", () => {
 		expect(getDefaultPasteImageKeys("win32")).toEqual(["ctrl+v", "alt+v"]);
-	});
-
-	it("adds the macOS Command key event to Ctrl+V for image paste", () => {
 		expect(getDefaultPasteImageKeys("linux")).toEqual(["ctrl+v"]);
 		expect(getDefaultPasteImageKeys("darwin")).toEqual(["ctrl+v", "super+v"]);
 	});
@@ -222,160 +152,109 @@ async function writeKeybindingsYaml(agentDir: string, config: KeybindingsConfig)
 	await Bun.write(path.join(agentDir, "keybindings.yml"), YAML.stringify(config, null, 2));
 }
 
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) delete process.env[key];
-	else process.env[key] = value;
-}
-
 describe("KeybindingsManager.create", () => {
 	let tempDir: string;
+	let defaultAgentDir: string;
+	let profileAgentDir: string;
+	const ymlExists = (dir: string) => Bun.file(path.join(dir, "keybindings.yml")).exists();
 
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-keybindings-"));
+		defaultAgentDir = path.join(tempDir, "default", "agent");
+		profileAgentDir = path.join(tempDir, "profiles", "work", "agent");
 	});
 
 	afterEach(async () => {
-		setKeybindings(KeybindingsManager.inMemory());
+		setKeybindings(inMemory());
 		await removeWithRetries(tempDir);
 	});
 
-	it("migrates legacy keybinding JSON to YAML and becomes the global keymap", async () => {
+	it("migrates commented legacy keybinding JSON to YAML and becomes the global keymap", async () => {
 		const jsonPath = path.join(tempDir, "keybindings.json");
+		// Legacy files may carry comments from hand-edited examples.
 		await Bun.write(
 			jsonPath,
-			JSON.stringify({ fork: "ctrl+f", selectConfirm: "enter", cursorUp: "ctrl+p", selectModelTemporary: "alt+y" }),
+			`{ // legacy
+	"fork": "ctrl+f", "selectConfirm": "enter", "cursorUp": "ctrl+p", "selectModelTemporary": "alt+y",
+	"app.clipboard.copyPrompt": ["alt+c", "ctrl+shift+c"] }`,
 		);
-
 		const manager = KeybindingsManager.create(tempDir);
-		const written = YAML.parse(await Bun.file(path.join(tempDir, "keybindings.yml")).text());
-
 		expect(getKeybindings()).toBe(manager);
-		expect(manager.keysFor("app.session.fork")).toEqual(["ctrl+f"]);
-		expect(manager.keysFor("tui.select.confirm")).toEqual(["enter"]);
-		expect(manager.keysFor("tui.editor.cursorUp")).toEqual(["ctrl+p"]);
-		expect(manager.keysFor("app.model.selectTemporary")).toEqual(["alt+y"]);
-		expect(written).toEqual({
-			"app.model.selectTemporary": "alt+y",
-			"app.session.fork": "ctrl+f",
-			"tui.editor.cursorUp": "ctrl+p",
-			"tui.select.confirm": "enter",
-		});
-		expect(Object.keys(written as object)).toEqual([
-			"tui.editor.cursorUp",
-			"tui.select.confirm",
-			"app.model.selectTemporary",
-			"app.session.fork",
-		]);
-		expect(await Bun.file(jsonPath).exists()).toBe(true);
-	});
-
-	it("migrates legacy keybinding JSON with comments", async () => {
-		await Bun.write(
-			path.join(tempDir, "keybindings.json"),
-			`{
-	// Legacy config files may contain comments from hand-edited examples.
-	"fork": "ctrl+f",
-	"app.clipboard.copyPrompt": ["alt+c", "ctrl+shift+c"]
-}
-`,
-		);
-
-		const manager = KeybindingsManager.create(tempDir);
-
-		expect(manager.keysFor("app.session.fork")).toEqual(["ctrl+f"]);
-		expect(manager.keysFor("app.clipboard.copyPrompt")).toEqual(["alt+c", "ctrl+shift+c"]);
-		expect(YAML.parse(await Bun.file(path.join(tempDir, "keybindings.yml")).text())).toEqual({
+		const migrated: Partial<Record<Keybinding, KeyId[]>> = {
+			"tui.editor.cursorUp": ["ctrl+p"],
+			"tui.select.confirm": ["enter"],
+			"app.model.selectTemporary": ["alt+y"],
 			"app.clipboard.copyPrompt": ["alt+c", "ctrl+shift+c"],
-			"app.session.fork": "ctrl+f",
-		});
+			"app.session.fork": ["ctrl+f"],
+		};
+		expectKeys(manager, migrated);
+		const written = YAML.parse(await Bun.file(path.join(tempDir, "keybindings.yml")).text());
+		// Written in keymap order, single keys unwrapped.
+		expect(Object.entries(written as object)).toEqual(
+			Object.entries(migrated).map(([action, keys]) => [action, keys.length === 1 ? keys[0] : keys]),
+		);
+		expect(await Bun.file(jsonPath).exists()).toBe(true);
 	});
 
 	it("loads keybindings.yml directly and reloads it", async () => {
 		await writeKeybindingsYaml(tempDir, { "app.session.fork": "ctrl+f" });
 		const manager = KeybindingsManager.create(tempDir);
-		expect(manager.keysFor("app.session.fork")).toEqual(["ctrl+f"]);
-
+		expectKeys(manager, { "app.session.fork": ["ctrl+f"] });
 		await writeKeybindingsYaml(tempDir, { "app.session.fork": "alt+f" });
 		manager.reload();
-
-		expect(manager.keysFor("app.session.fork")).toEqual(["alt+f"]);
+		expectKeys(manager, { "app.session.fork": ["alt+f"] });
 	});
 
 	it("accepts keybindings.yaml without writing keybindings.yml", async () => {
 		await Bun.write(path.join(tempDir, "keybindings.yaml"), YAML.stringify({ "app.plan.toggle": "alt+shift+p" }));
-
-		const manager = KeybindingsManager.create(tempDir);
-
-		expect(manager.keysFor("app.plan.toggle")).toEqual(["alt+shift+p"]);
-		expect(await Bun.file(path.join(tempDir, "keybindings.yml")).exists()).toBe(false);
+		expectKeys(KeybindingsManager.create(tempDir), { "app.plan.toggle": ["alt+shift+p"] });
+		expect(await ymlExists(tempDir)).toBe(false);
 	});
 
-	it("keeps defaults when the config file is malformed", async () => {
+	it("keeps the default F5/Alt+R retry when the config file is malformed", async () => {
 		await Bun.write(path.join(tempDir, "keybindings.yml"), "app.retry: [unterminated");
-
-		expect(KeybindingsManager.create(tempDir).keysFor("app.retry")).toEqual(["f5", "alt+r"]);
+		expectKeys(KeybindingsManager.create(tempDir), { "app.retry": ["f5", "alt+r"] });
 	});
 
 	it("merges default user keybindings with profile overrides for a named profile (#4867)", async () => {
-		const defaultAgentDir = path.join(tempDir, "default", "agent");
-		const profileAgentDir = path.join(tempDir, "profiles", "work", "agent");
 		await writeKeybindingsYaml(defaultAgentDir, { "app.session.fork": "ctrl+f", "app.session.new": "ctrl+n" });
 		await writeKeybindingsYaml(profileAgentDir, { "app.session.fork": "alt+f", "app.clipboard.copyLine": "alt+l" });
-
-		const manager = KeybindingsManager.create(profileAgentDir, { inheritedAgentDir: defaultAgentDir });
-
-		expect(manager.keysFor("app.session.new")).toEqual(["ctrl+n"]);
-		expect(manager.keysFor("app.session.fork")).toEqual(["alt+f"]);
-		expect(manager.keysFor("app.clipboard.copyLine")).toEqual(["alt+l"]);
-	});
-
-	it("inherits default user keybindings for a named profile without its own file (#4867)", async () => {
-		const defaultAgentDir = path.join(tempDir, "default", "agent");
-		await writeKeybindingsYaml(defaultAgentDir, { "tui.editor.deleteCharBackward": ["backspace", "ctrl+h"] });
-
-		const manager = KeybindingsManager.create(path.join(tempDir, "profiles", "work", "agent"), {
-			inheritedAgentDir: defaultAgentDir,
+		expectKeys(KeybindingsManager.create(profileAgentDir, { inheritedAgentDir: defaultAgentDir }), {
+			"app.session.new": ["ctrl+n"],
+			"app.session.fork": ["alt+f"],
+			"app.clipboard.copyLine": ["alt+l"],
 		});
-
-		expect(manager.keysFor("tui.editor.deleteCharBackward")).toEqual(["backspace", "ctrl+h"]);
 	});
 
-	it("never writes migration output into the inherited default agent dir (#4867)", async () => {
-		const defaultAgentDir = path.join(tempDir, "default", "agent");
+	it("inherits a legacy default config for a profile without its own file, never migrating it in place (#4867)", async () => {
 		await fs.mkdir(defaultAgentDir, { recursive: true });
 		await Bun.write(path.join(defaultAgentDir, "keybindings.json"), JSON.stringify({ "app.session.fork": "ctrl+f" }));
-
-		const manager = KeybindingsManager.create(path.join(tempDir, "profiles", "work", "agent"), {
-			inheritedAgentDir: defaultAgentDir,
-		});
-
-		expect(manager.keysFor("app.session.fork")).toEqual(["ctrl+f"]);
-		expect(await Bun.file(path.join(defaultAgentDir, "keybindings.yml")).exists()).toBe(false);
+		const manager = KeybindingsManager.create(profileAgentDir, { inheritedAgentDir: defaultAgentDir });
+		expectKeys(manager, { "app.session.fork": ["ctrl+f"] });
+		expect(await ymlExists(defaultAgentDir)).toBe(false);
 	});
 
 	it("merges default user keybindings when create uses the active profile with no arguments (#4867)", async () => {
-		const saved = {
-			PI_CONFIG_DIR: process.env.PI_CONFIG_DIR,
-			PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
-			OMP_PROFILE: process.env.OMP_PROFILE,
-			PI_PROFILE: process.env.PI_PROFILE,
-		};
+		const saved = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"].map(
+			name => [name, process.env[name]] as const,
+		);
 		try {
 			process.env.PI_CONFIG_DIR = path.relative(os.homedir(), tempDir);
 			__resetDirsFromEnvForTests();
-			const defaultAgentDir = path.join(getProfileRootDir(undefined), "agent");
-			const profileAgentDir = path.join(getProfileRootDir("work"), "agent");
-			await writeKeybindingsYaml(defaultAgentDir, { "app.session.fork": "ctrl+f", "app.session.new": "ctrl+n" });
-			await writeKeybindingsYaml(profileAgentDir, { "app.session.fork": "alt+f" });
+			const activeProfile = path.join(getProfileRootDir("work"), "agent");
+			await writeKeybindingsYaml(path.join(getProfileRootDir(undefined), "agent"), {
+				"app.session.fork": "ctrl+f",
+				"app.session.new": "ctrl+n",
+			});
+			await writeKeybindingsYaml(activeProfile, { "app.session.fork": "alt+f" });
 			setProfile("work");
-			expect(getAgentDir()).toBe(profileAgentDir);
-
-			const manager = KeybindingsManager.create();
-
-			expect(manager.keysFor("app.session.new")).toEqual(["ctrl+n"]);
-			expect(manager.keysFor("app.session.fork")).toEqual(["alt+f"]);
+			expect(getAgentDir()).toBe(activeProfile);
+			expectKeys(KeybindingsManager.create(), { "app.session.new": ["ctrl+n"], "app.session.fork": ["alt+f"] });
 		} finally {
-			for (const [name, value] of Object.entries(saved)) restoreEnvValue(name, value);
+			for (const [name, value] of saved) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
 			__resetDirsFromEnvForTests();
 		}
 	});

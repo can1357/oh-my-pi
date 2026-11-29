@@ -54,32 +54,29 @@ function spyOnSql(): void {
 		}
 		return statement;
 	};
-	const query = Database.prototype.query;
-	const prepare = Database.prototype.prepare;
-	const run = Database.prototype.run;
-	const exec = Database.prototype.exec;
-	spies.push(
-		spyOn(Database.prototype, "query").mockImplementation(function (
-			this: Database,
-			...args: Parameters<typeof query>
-		) {
-			return wrap(Reflect.apply(query, this, args));
-		} as typeof query),
-		spyOn(Database.prototype, "prepare").mockImplementation(function (
-			this: Database,
-			...args: Parameters<typeof prepare>
-		) {
-			return wrap(Reflect.apply(prepare, this, args));
-		} as typeof prepare),
-		spyOn(Database.prototype, "run").mockImplementation(function (this: Database, ...args: Parameters<typeof run>) {
-			record("Database.run", args[0]);
-			return Reflect.apply(run, this, args);
-		} as typeof run),
-		spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, ...args: Parameters<typeof exec>) {
-			record("Database.exec", args[0]);
-			return Reflect.apply(exec, this, args);
-		} as typeof exec),
-	);
+	for (const method of ["query", "prepare"] as const) {
+		const original = Database.prototype[method];
+		spies.push(
+			spyOn(Database.prototype, method).mockImplementation(function (
+				this: Database,
+				...args: Parameters<typeof original>
+			) {
+				return wrap(Reflect.apply(original, this, args));
+			} as typeof original),
+		);
+	}
+	for (const method of ["run", "exec"] as const) {
+		const original = Database.prototype[method];
+		spies.push(
+			spyOn(Database.prototype, method).mockImplementation(function (
+				this: Database,
+				...args: Parameters<typeof original>
+			) {
+				record(`Database.${method}`, args[0]);
+				return Reflect.apply(original, this, args);
+			} as typeof original),
+		);
+	}
 }
 
 function makeMnemopiConfig(): MnemopiBackendConfig {
@@ -219,23 +216,14 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 		await state.forceRetainCurrentSession();
 		expect(state.lastRetainedTurn).toBe(3);
 
-		const updateId = state.rememberScoped("espresso launch checklist lives in the ops wiki", {
-			source: "test",
-			scope: "bank",
-			extract: false,
-		});
-		const invalidateId = state.rememberScoped("espresso launch checklist has an obsolete rotation", {
-			source: "test",
-			scope: "bank",
-			extract: false,
-		});
-		const forgetId = state.rememberScoped("espresso launch checklist has a temporary note", {
-			source: "test",
-			scope: "bank",
-			extract: false,
-		});
+		const remember = (text: string) => state!.rememberScoped(text, { source: "test", scope: "bank", extract: false });
+		const wiki = "espresso launch checklist lives in the ops wiki";
+		const preference = "The user prefers espresso while preparing the launch checklist";
+		const updateId = remember(wiki);
+		const invalidateId = remember("espresso checklist has an obsolete rotation");
+		const forgetId = remember("espresso checklist has a temporary note");
 		state.rememberScoped(
-			"The user prefers espresso while preparing the launch checklist",
+			preference,
 			{ source: "test", scope: "global", extract: false },
 			state.getGlobalRetainTarget(),
 		);
@@ -246,17 +234,12 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 			await state.recallForCompaction([{ role: "user", content: "espresso launch checklist" }] as never),
 		).toContain("espresso");
 		const recalled = await state.recallResultsScoped("project alpha espresso launch checklist");
-		expect(recalled.map(result => result.content)).toContain("espresso launch checklist lives in the ops wiki");
-		expect(recalled.map(result => result.content)).toContain(
-			"The user prefers espresso while preparing the launch checklist",
-		);
+		expect(recalled.map(result => result.content)).toEqual(expect.arrayContaining([wiki, preference]));
 		expect(state.formatScopedRecallWithIds(recalled)).toContain(updateId);
 		expect(state.formatContextScoped(recalled)).toContain("espresso");
 		expect(state.formatContextScoped(recalled, "json")).toContain("espresso");
 		expect(state.getScopedMemory(updateId)?.row.content).toContain("ops wiki");
-		expect(
-			state.editScopedMemory("update", updateId, { content: "espresso launch checklist moved to the wiki" }),
-		).toMatchObject({
+		expect(state.editScopedMemory("update", updateId, { content: "espresso checklist moved" })).toMatchObject({
 			status: "updated",
 		});
 		expect(state.editScopedMemory("invalidate", invalidateId)).toMatchObject({ status: "invalidated" });

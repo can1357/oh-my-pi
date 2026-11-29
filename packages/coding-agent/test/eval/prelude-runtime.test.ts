@@ -137,92 +137,79 @@ describe("eval prelude runtime", () => {
 		}, 60_000);
 	}
 
-	it("synchronizes JavaScript definitions, preserves cell state, and gates captured handles", async () => {
-		const calls: unknown[] = [];
-		let current: readonly EvalPreludeDefinition[] = [definition("v1", calls)];
-		const toolSession = session(() => current);
-		const options = { sessionId: "prelude-runtime-js", session: toolSession, cwd: process.cwd() };
+	const v1 = "{ text: 'host-v1', details: { version: 'v1' }, images: '(1 image displayed)' }";
+	const v2 = "{ text: 'host-v2', details: { version: 'v2' }, images: '(1 image displayed)' }";
+	const disabled = 'Eval prelude "fixture" is not enabled';
+	const missing = 'Eval prelude "missing" is not enabled';
+	/** Cells run in order; `swap` replaces the enabled preludes first; `calls` is the host invoke count after. */
+	const SYNC_STEPS: Record<
+		"js" | "py",
+		({ swap?: "v2" | "none"; code: string; calls: number } & ({ out: string } | { error: string }))[]
+	> = {
+		js: [
+			{
+				code: "globalThis.savedFixtureInvoke = fixture.invoke; await fixture.invoke({ value: 1 })",
+				out: v1,
+				calls: 1,
+			},
+			{ code: "fixture.invoke === globalThis.savedFixtureInvoke", out: "true", calls: 1 },
+			{ swap: "v2", code: "fixture.version", out: "v2", calls: 1 },
+			{ code: "await fixture.invoke({ value: 3 })", out: v2, calls: 2 },
+			{ swap: "none", code: "typeof fixture", out: "undefined", calls: 2 },
+			{ code: "await globalThis.savedFixtureInvoke({ value: 2 })", error: disabled, calls: 2 },
+			{ code: "await __omp_prelude__('missing', {})", error: missing, calls: 2 },
+		],
+		py: [
+			{
+				code: "saved_fixture = fixture\nsaved_fixture_invoke = fixture.invoke\nvalue = await fixture.invoke(value=1)\nprint(value['details']['version'])",
+				out: "v1",
+				calls: 1,
+			},
+			{ code: "print(fixture is saved_fixture)", out: "True", calls: 1 },
+			{
+				swap: "v2",
+				code: "value = await fixture.invoke(value=3)\nprint(fixture.version, value['details']['version'])",
+				out: "v2 v2",
+				calls: 2,
+			},
+			{
+				swap: "none",
+				code: "print('fixture' in globals(), callable(saved_fixture_invoke))",
+				out: "False True",
+				calls: 2,
+			},
+			{ code: "await saved_fixture_invoke(value=2)", error: disabled, calls: 2 },
+			{ code: "await _omp_prelude('missing', {})", error: missing, calls: 2 },
+		],
+	};
 
-		const first = await executeJs(
-			"globalThis.savedFixtureInvoke = fixture.invoke; await fixture.invoke({ value: 1 })",
-			options,
-		);
-		expect(first.exitCode).toBe(0);
-		expect(first.displayOutputs).toContainEqual({ type: "image", mimeType: "image/png", data: IMAGE_DATA });
-		expect(first.output.trim()).toBe(
-			"{ text: 'host-v1', details: { version: 'v1' }, images: '(1 image displayed)' }",
-		);
-		expect(calls).toHaveLength(1);
-		// A cell without a timeout says so with 0.
-		expect(calls[0]).toMatchObject({ cellTimeoutMs: 0 });
-
-		const retained = await executeJs("fixture.invoke === globalThis.savedFixtureInvoke", options);
-		expect(retained.output.trim()).toBe("true");
-
-		current = [definition("v2", calls)];
-		const replacedVersion = await executeJs("fixture.version", options);
-		expect(replacedVersion.output.trim()).toBe("v2");
-		const replaced = await executeJs("await fixture.invoke({ value: 3 })", options);
-		expect(replaced.output.trim()).toBe(
-			"{ text: 'host-v2', details: { version: 'v2' }, images: '(1 image displayed)' }",
-		);
-		expect(calls).toHaveLength(2);
-
-		current = [];
-		const removed = await executeJs("typeof fixture", options);
-		expect(removed.output.trim()).toBe("undefined");
-		const captured = await executeJs("await globalThis.savedFixtureInvoke({ value: 2 })", options);
-		expect(captured.exitCode).toBe(1);
-		expect(captured.output).toContain('Eval prelude "fixture" is not enabled');
-		expect(calls).toHaveLength(2);
-
-		const missing = await executeJs("await __omp_prelude__('missing', {})", options);
-		expect(missing.exitCode).toBe(1);
-		expect(missing.output).toContain('Eval prelude "missing" is not enabled');
-	});
-
-	it("synchronizes Python definitions, preserves cell state, and gates captured handles", async () => {
-		const calls: unknown[] = [];
-		let current: readonly EvalPreludeDefinition[] = [definition("v1", calls)];
-		const toolSession = session(() => current);
-		const options = {
-			sessionId: "prelude-runtime-python",
-			toolSession,
-			cwd: process.cwd(),
-		};
-
-		const first = await executePython(
-			"saved_fixture = fixture\nsaved_fixture_invoke = fixture.invoke\nvalue = await fixture.invoke(value=1)\nprint(value['details']['version'])",
-			options,
-		);
-		expect(first.exitCode).toBe(0);
-		expect(first.output.trim()).toBe("v1");
-		expect(first.displayOutputs).toContainEqual({ type: "image", mimeType: "image/png", data: IMAGE_DATA });
-		expect(calls).toHaveLength(1);
-		expect(calls[0]).toMatchObject({ cellTimeoutMs: 0 });
-		const retained = await executePython("print(fixture is saved_fixture)", options);
-		expect(retained.output.trim()).toBe("True");
-
-		current = [definition("v2", calls)];
-		const replaced = await executePython(
-			"value = await fixture.invoke(value=3)\nprint(fixture.version, value['details']['version'])",
-			options,
-		);
-		expect(replaced.exitCode).toBe(0);
-		expect(replaced.output.trim()).toBe("v2 v2");
-		expect(calls).toHaveLength(2);
-
-		current = [];
-		const removed = await executePython("print('fixture' in globals(), callable(saved_fixture_invoke))", options);
-		expect(removed.exitCode).toBe(0);
-		expect(removed.output.trim()).toBe("False True");
-		const captured = await executePython("await saved_fixture_invoke(value=2)", options);
-		expect(captured.exitCode).toBe(1);
-		expect(captured.output).toContain('Eval prelude "fixture" is not enabled');
-		expect(calls).toHaveLength(2);
-
-		const missing = await executePython("await _omp_prelude('missing', {})", options);
-		expect(missing.exitCode).toBe(1);
-		expect(missing.output).toContain('Eval prelude "missing" is not enabled');
-	});
+	for (const language of ["js", "py"] as const) {
+		it(`synchronizes ${language} definitions, preserves cell state, and gates captured handles`, async () => {
+			const calls: unknown[] = [];
+			let current: readonly EvalPreludeDefinition[] = [definition("v1", calls)];
+			const toolSession = session(() => current);
+			const sessionId = `prelude-runtime-${language}`;
+			const exec = (code: string) =>
+				language === "js"
+					? executeJs(code, { sessionId, session: toolSession, cwd: process.cwd() })
+					: executePython(code, { sessionId, toolSession, cwd: process.cwd() });
+			for (const [index, step] of SYNC_STEPS[language].entries()) {
+				if (step.swap) current = step.swap === "none" ? [] : [definition(step.swap, calls)];
+				const result = await exec(step.code);
+				if ("error" in step) {
+					expect(result.exitCode).toBe(1);
+					expect(result.output).toContain(step.error);
+				} else {
+					expect(result.output.trim()).toBe(step.out);
+					expect(result.exitCode).toBe(0);
+				}
+				if (index === 0) {
+					expect(result.displayOutputs).toContainEqual({ type: "image", mimeType: "image/png", data: IMAGE_DATA });
+					// A cell without a timeout says so with 0.
+					expect(calls[0]).toMatchObject({ cellTimeoutMs: 0 });
+				}
+				expect(calls).toHaveLength(step.calls);
+			}
+		});
+	}
 });

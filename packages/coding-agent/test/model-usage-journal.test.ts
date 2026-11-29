@@ -3,6 +3,7 @@ import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import { COMPLETION_TEXT_MAX_CHARS, journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const USAGE: Usage = {
 	input: 300,
@@ -15,13 +16,9 @@ const USAGE: Usage = {
 
 function reply(text: string): AssistantMessage {
 	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: "anthropic",
+		...createAssistantMessage(text),
 		model: "claude-haiku-4-5",
 		usage: USAGE,
-		stopReason: "stop",
 		timestamp: 1,
 		duration: 640,
 		ttft: 410,

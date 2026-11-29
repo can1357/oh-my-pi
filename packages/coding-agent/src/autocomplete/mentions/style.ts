@@ -16,10 +16,8 @@ export interface MentionCategoryStyle {
 export const MENTION_STYLES: Readonly<Record<MentionCategoryId, MentionCategoryStyle>> = {
 	files: { symbol: "mention.file", color: "statusLinePath" },
 	models: { symbol: "mention.model", color: "statusLineModel" },
-	agents: { symbol: "mention.agent", color: "statusLineSubagents" },
-	sessions: { symbol: "mention.session", color: "customMessageLabel" },
+	chat: { symbol: "mention.session", color: "customMessageLabel" },
 	vcs: { symbol: "mention.git", color: "statusLineGitClean" },
-	forge: { symbol: "mention.pr", color: "success" },
 	mcp: { symbol: "mention.mcp", color: "syntaxType" },
 	ssh: { symbol: "mention.ssh", color: "mdLink" },
 };

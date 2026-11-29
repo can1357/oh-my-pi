@@ -1,20 +1,13 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ReviewDiffFile } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/annotation-types";
 import type { ExtensionRows } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
+import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SpotlightDetails, SpotlightOriginal } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
-import { createRoot, effect, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
 import { createExperimentState } from "../../src/autoresearch/state";
 import type { AutoresearchDashboardRuntime } from "../../src/ui/apps/autoresearch";
@@ -27,15 +20,17 @@ import { PAUSE_SHEET, PauseScreen } from "../../src/ui/overlays/panels/pause-scr
 import { PLAN_SAVE_SHEET, PlanSave } from "../../src/ui/overlays/panels/plan-save";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../../src/ui/overlays/panels/pty-console";
 import { SpotlightSheet, spotlightOverlay } from "../../src/ui/overlays/panels/spotlight-sheet";
-import { sheetView, showSheet } from "../../src/ui/overlays/sheet";
-import { initTheme } from "../../src/ui/theme/service";
-import { createModeTerminal } from "../helpers/mode-terminal";
-import { nativeShell } from "../helpers/native-shell";
+import { type SheetAttributes, sheetView, showSheet } from "../../src/ui/overlays/sheet";
+import { type NativeNode, nativeShell } from "../helpers/native-shell";
+import { useModeHarness } from "../helpers/tcodingagen19";
 
 const ESCAPE = "\x1b[27u";
 const ENTER = "\r";
 
-type NativeUi = Awaited<ReturnType<typeof nativeShell>>;
+interface NativeUi {
+	node(kind: string, key?: string): NativeNode;
+	children(node: NativeNode): NativeNode[];
+}
 
 /** The sheet Tern holds in `layer`, and the screen inside it. */
 function sheetOf(ui: NativeUi) {
@@ -43,52 +38,40 @@ function sheetOf(ui: NativeUi) {
 	expect(overlay.parent).toBe("layer");
 	const [screen, ...rest] = ui.children(overlay);
 	expect(rest).toEqual([]);
+	expect(overlay.p.modal).toBe(true);
 	return { props: overlay.p, screen: screen! };
 }
 
+function expectLayout(
+	ui: NativeUi,
+	name: string | undefined,
+	size: "sm" | "md" | "lg" | "full",
+	anchor: "top" | "center" | "bottom",
+	head?: unknown,
+	screenRole?: string,
+) {
+	const { props, screen } = sheetOf(ui);
+	expect(props).toEqual({
+		...(name ? { role: `omp.overlay.${name}` } : {}),
+		size,
+		anchor,
+		modal: true,
+		...(head === undefined ? {} : { head }),
+	});
+	expect(screen.p.role).toBe(screenRole);
+	return screen;
+}
+
 describe("sheets Tern draws", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-
-	beforeAll(() => {
-		initTheme();
+	const harness = useModeHarness();
+	let mode: typeof harness.mode;
+	beforeEach(() => {
+		mode = harness.mode;
 	});
 
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-native-sheets-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({}),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
-	});
-
-	afterEach(async () => {
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		vi.restoreAllMocks();
-		resetSettingsForTest();
-	});
+	function showClosable(spec: SheetAttributes, render: (close: () => void) => JSXNode) {
+		const handle = showSheet(mode.shell, spec, () => render(() => handle.close()));
+	}
 
 	/** Open a sheet over a draft; the returned check passes once it closed, the composer has the keys and the draft. */
 	async function overDraft(ui: NativeUi, open: () => void | Promise<void>): Promise<() => void> {
@@ -102,6 +85,13 @@ describe("sheets Tern draws", () => {
 			expect(mode.composer.text()).toBe("unsent draft");
 			expect(() => ui.node("overlay")).toThrow();
 		};
+	}
+
+	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false) {
+		const shown = harness.mode.showHookCustom<void>(factory, { overlay: true, fullscreen });
+		await Promise.resolve();
+		await Promise.resolve();
+		return { shown };
 	}
 
 	it("mounts /session as the Session info sheet and closes it on Escape", async () => {
@@ -123,16 +113,8 @@ describe("sheets Tern draws", () => {
 		].join("\n");
 		const closed = await overDraft(ui, () => mode.showSessionInfo(report));
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.sessionInfo",
-			size: "md",
-			anchor: "center",
-			head: "Session info",
-			modal: true,
-		});
+		const screen = expectLayout(ui, "sessionInfo", "md", "center", "Session info");
 		expect(screen.k).toBe("col");
-		expect(screen.p.role).toBeUndefined();
 		// The id leads the identity fields; a provider fact printed with the counts joins the provider.
 		const [identity] = ui.children(screen);
 		expect(ui.children(identity!).map(field => field.id.split("/").at(-1))).toEqual(["id", "file"]);
@@ -188,19 +170,12 @@ describe("sheets Tern draws", () => {
 	});
 
 	it("mounts the jobs sheet as Background jobs and closes it from its Close control", async () => {
+		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
 		const closed = await overDraft(ui, () => mode.showJobsSheet());
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.jobs",
-			size: "lg",
-			anchor: "center",
-			head: "Background jobs",
-			modal: true,
-		});
-		expect(screen.p.role).toBeUndefined();
+		const screen = expectLayout(ui, "jobs", "lg", "center", "Background jobs");
 
 		const close = ui.children(ui.children(screen).at(-1)!).at(-1)!;
 		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
@@ -208,6 +183,7 @@ describe("sheets Tern draws", () => {
 	});
 
 	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {
+		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		const planPath = resolveLocalUrlToPath("local://ship-plan.md", {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
@@ -219,15 +195,7 @@ describe("sheets Tern draws", () => {
 			expect(await mode.openPlanReview()).toBe(true);
 		});
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.planReview",
-			size: "lg",
-			anchor: "center",
-			head: "Ship the sheets",
-			modal: true,
-		});
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "planReview", "lg", "center", "Ship the sheets");
 		expect(ui.node("doc").p.text).toContain("## Steps");
 
 		ui.type(ESCAPE);
@@ -248,27 +216,19 @@ describe("sheets Tern draws", () => {
 	it("asks for the plan path in a small bottom sheet whose field takes the keys", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const results: ({ path: string } | undefined)[] = [];
-		const closed = await overDraft(ui, () => {
-			const handle = showSheet(mode.shell, PLAN_SAVE_SHEET, () =>
+		const closed = await overDraft(ui, () =>
+			showClosable(PLAN_SAVE_SHEET, close =>
 				PlanSave({
 					suggestedPath: signal("plans/suggested.md"),
 					onDone: result => {
 						results.push(result);
-						handle.close();
+						close();
 					},
 				}),
-			);
-		});
+			),
+		);
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.planSave",
-			size: "sm",
-			anchor: "bottom",
-			head: "Save plan",
-			modal: true,
-		});
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "planSave", "sm", "bottom", "Save plan");
 		expect(ui.node("button", "cancel").p.title).toBe("Cancel  esc");
 
 		const field = ui.node("input");
@@ -297,21 +257,18 @@ describe("sheets Tern draws", () => {
 				kept: [[1, 1]],
 			},
 		};
-		const closed = await overDraft(ui, () => {
-			const handle = showSheet(mode.shell, spotlightOverlay(spotlight), () =>
+		const closed = await overDraft(ui, () =>
+			showClosable(spotlightOverlay(spotlight), onClose =>
 				SpotlightSheet({
 					spotlight,
 					original: "INFO boot\nINFO step\nERROR refused",
 					reduced: "INFO boot\n… [2-3]",
-					onClose: () => handle.close(),
+					onClose,
 				}),
-			);
-		});
+			),
+		);
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toMatchObject({ role: "omp.overlay.spotlight", size: "lg", anchor: "center", modal: true });
-		expect(props.head).toStartWith("⭐ Spotlight · bash · ");
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "spotlight", "lg", "center", expect.stringMatching(/^⭐ Spotlight · bash · /));
 
 		ui.type(ESCAPE);
 		closed();
@@ -319,19 +276,17 @@ describe("sheets Tern draws", () => {
 
 	it("drops the fireworks sheet from the top edge without a title", async () => {
 		await using ui = await nativeShell(mode.shell);
-		const closed = await overDraft(ui, () => {
-			const handle = showSheet(mode.shell, FIREWORKS_SHEET, () =>
+		const closed = await overDraft(ui, () =>
+			showClosable(FIREWORKS_SHEET, onClose =>
 				CodexResetFireworks({
 					event: { kind: "unscheduled-weekly-reset" },
 					startedAt: 0,
-					onClose: () => handle.close(),
+					onClose,
 				}),
-			);
-		});
+			),
+		);
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({ role: "omp.overlay.fireworks", anchor: "top", size: "md", modal: true });
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "fireworks", "md", "top");
 		expect(ui.node("shimmer").p.text).toBe("OpenAI reset");
 
 		ui.type(ESCAPE);
@@ -355,15 +310,7 @@ describe("sheets Tern draws", () => {
 			}));
 		});
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.pause",
-			size: "md",
-			anchor: "center",
-			head: "Paused",
-			modal: true,
-		});
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "pause", "md", "center", "Paused");
 
 		ui.type(ENTER);
 		await done;
@@ -376,20 +323,13 @@ describe("sheets Tern draws", () => {
 		let finish: (() => void) | undefined;
 		let shown: Promise<void> | undefined;
 		const closed = await overDraft(ui, async () => {
-			shown = mode.showHookCustom<void>(
-				(_ui, _theme, _keybindings, done): ExtensionRows => {
-					finish = () => done();
-					return { render: () => ["Parity overlay"], handleInput: data => void keys.push(data) };
-				},
-				{ overlay: true },
-			);
-			await Promise.resolve();
-			await Promise.resolve();
+			({ shown } = await openCustom((_ui, _theme, _keybindings, done): ExtensionRows => {
+				finish = () => done();
+				return { render: () => ["Parity overlay"], handleInput: data => void keys.push(data) };
+			}));
 		});
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({ anchor: "bottom", size: "lg", modal: true });
-		expect(screen.k).toBe("rows");
+		expect(expectLayout(ui, undefined, "lg", "bottom").k).toBe("rows");
 		ui.type("q");
 		expect(keys).toEqual(["q"]);
 
@@ -401,15 +341,10 @@ describe("sheets Tern draws", () => {
 	it("opens a fullscreen extension overlay as a page of its own", async () => {
 		await using ui = await nativeShell(mode.shell);
 		let finish: (() => void) | undefined;
-		const shown = mode.showHookCustom<void>(
-			(_ui, _theme, _keybindings, done): ExtensionRows => {
-				finish = () => done();
-				return { render: () => ["Parity page"] };
-			},
-			{ overlay: true, fullscreen: true },
-		);
-		await Promise.resolve();
-		await Promise.resolve();
+		const { shown } = await openCustom((_ui, _theme, _keybindings, done): ExtensionRows => {
+			finish = () => done();
+			return { render: () => ["Parity page"] };
+		}, true);
 
 		// The view is the page's `main`; no sheet wraps it.
 		expect(ui.node("rows").parent).toBe("main");
@@ -427,32 +362,19 @@ describe("sheets Tern draws", () => {
 		let finish: (() => void) | undefined;
 		let shown: Promise<void> | undefined;
 		const closed = await overDraft(ui, async () => {
-			shown = mode.showHookCustom<void>(
-				(host, _theme, _keybindings, done) => {
-					finish = () => done();
-					const size = host.size();
-					const model = new PtyConsoleModel("printf ready", PtyConsoleModel.gridFor(size.columns, size.rows), {
-						onInput: data => void input.push(data),
-						onKill: kill,
-						onResize: () => {},
-					});
-					return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model }));
-				},
-				{ overlay: true },
-			);
-			await Promise.resolve();
-			await Promise.resolve();
+			({ shown } = await openCustom((host, _theme, _keybindings, done) => {
+				finish = () => done();
+				const size = host.size();
+				const model = new PtyConsoleModel("printf ready", PtyConsoleModel.gridFor(size.columns, size.rows), {
+					onInput: data => void input.push(data),
+					onKill: kill,
+					onResize: () => {},
+				});
+				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model }));
+			}));
 		});
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.console",
-			anchor: "bottom",
-			size: "full",
-			head: "Console",
-			modal: true,
-		});
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "console", "full", "bottom", "Console");
 		// The screen is fixed to the PTY grid, which leaves the sheet's padding free.
 		expect(ui.node("ansi").p.cols).toBe(mode.shell.size().columns - 8);
 		expect(ui.node("button", "kill").p).toMatchObject({ title: "Force kill  esc", actions: { click: "kill" } });
@@ -489,15 +411,14 @@ describe("sheets Tern draws", () => {
 			await Promise.resolve();
 		});
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.autoresearch",
-			anchor: "bottom",
-			size: "lg",
-			head: [{ t: "Speed up the parser" }, { s: "muted", t: " · Autoresearch" }],
-			modal: true,
-		});
-		expect(screen.p.role).toBe("omp.app.autoresearch");
+		expectLayout(
+			ui,
+			"autoresearch",
+			"lg",
+			"bottom",
+			[{ t: "Speed up the parser" }, { s: "muted", t: " · Autoresearch" }],
+			"omp.app.autoresearch",
+		);
 
 		ui.type("q");
 		await shown;
@@ -524,35 +445,26 @@ describe("sheets Tern draws", () => {
 		const results: unknown[] = [];
 		let shown: Promise<void> | undefined;
 		const closed = await overDraft(ui, async () => {
-			shown = mode.showHookCustom<void>(
-				(host, _theme, _keybindings, done) => {
-					const review = new AnnotationReviewModel(
-						{ kind: "diff", files: [file], mode: "Uncommitted changes against `main`" },
-						{
-							onComplete: result => {
-								results.push(result);
-								done();
-							},
+			({ shown } = await openCustom((host, _theme, _keybindings, done) => {
+				const review = new AnnotationReviewModel(
+					{ kind: "diff", files: [file], mode: "Uncommitted changes against `main`" },
+					{
+						onComplete: result => {
+							results.push(result);
+							done();
 						},
-						{ theme: currentTheme, size: () => host.size() },
-					);
-					return sheetView(nativeRendering(), annotationReviewSheet(review), AnnotationReview({ model: review }));
-				},
-				{ overlay: true, fullscreen: true },
-			);
-			await Promise.resolve();
-			await Promise.resolve();
+					},
+					{ theme: currentTheme, size: () => host.size() },
+				);
+				return sheetView(nativeRendering(), annotationReviewSheet(review), AnnotationReview({ model: review }));
+			}, true));
 		});
 
-		const { props, screen } = sheetOf(ui);
-		expect(props).toEqual({
-			role: "omp.overlay.codeReview",
-			anchor: "center",
-			size: "full",
-			head: [{ t: "Code review" }, { s: "muted", t: "Uncommitted changes against " }, { s: "code", t: "main" }],
-			modal: true,
-		});
-		expect(screen.p.role).toBeUndefined();
+		expectLayout(ui, "codeReview", "full", "center", [
+			{ t: "Code review" },
+			{ s: "muted", t: "Uncommitted changes against " },
+			{ s: "code", t: "main" },
+		]);
 
 		ui.type(ESCAPE);
 		await shown;
@@ -574,16 +486,7 @@ describe("sheets Tern draws", () => {
 			);
 		});
 
-		const { props, screen } = sheetOf(ui);
-		// A large sheet whose shortcut tables are taller than this narrow pane fills it.
-		expect(props).toEqual({
-			role: "omp.overlay.hotkeys",
-			head: "Keyboard shortcuts",
-			anchor: "center",
-			size: "full",
-			modal: true,
-		});
-		expect(screen.p.role).toBe("omp.app.git.help");
+		expectLayout(ui, "hotkeys", "full", "center", "Keyboard shortcuts", "omp.app.git.help");
 
 		ui.type("q");
 		closed();

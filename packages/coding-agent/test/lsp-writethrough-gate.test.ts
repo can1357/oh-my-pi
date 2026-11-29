@@ -21,7 +21,7 @@ function stubClients() {
 	return getActiveClients().filter(client => client.fileTypes.includes(FILE_TYPE));
 }
 
-function createSession(cwd: string, overrides: Record<string, unknown> = {}): ToolSession {
+function createSession(cwd: string, enabled: boolean): ToolSession {
 	const getArtifactsDir = () => path.join(cwd, "artifacts");
 	const getSessionId = () => "session-18205";
 	return {
@@ -33,7 +33,12 @@ function createSession(cwd: string, overrides: Record<string, unknown> = {}): To
 		getArtifactsDir,
 		getSessionId,
 		localProtocolOptions: { getArtifactsDir, getSessionId },
-		settings: Settings.isolated({ "lsp.diagnosticsOnWrite": true, "lsp.formatOnWrite": false, ...overrides }),
+		settings: Settings.isolated({
+			"lsp.diagnosticsOnWrite": true,
+			"lsp.formatOnWrite": false,
+			"lsp.diagnosticsOnEdit": true,
+			"lsp.enabled": enabled,
+		}),
 	} as unknown as ToolSession;
 }
 
@@ -64,46 +69,27 @@ describe("lsp.enabled gates the write/edit writethrough (#18205)", () => {
 		await removeWithRetries(cwd);
 	});
 
-	it("starts the stub server when LSP is enabled", async () => {
-		const tool = new WriteTool(createSession(cwd));
-
-		await tool.execute("control", { path: path.join(cwd, `control${FILE_TYPE}`), content: "export const a = 1;\n" });
-
-		expect(stubClients().map(client => client.status)).toEqual(["ready"]);
-	}, 20_000);
-
-	it("does not start a language server for a write when LSP is disabled", async () => {
-		const tool = new WriteTool(createSession(cwd, { "lsp.enabled": false }));
-
-		await tool.execute("write", { path: path.join(cwd, `write${FILE_TYPE}`), content: "export const a = 1;\n" });
-
-		expect(stubClients()).toEqual([]);
-	}, 20_000);
-
-	it("starts the stub server for an edit when LSP is enabled", async () => {
-		const target = `control-edit${FILE_TYPE}`;
-		await Bun.write(path.join(cwd, target), "old\n");
-		const tool = new EditTool(createSession(cwd, { "lsp.diagnosticsOnEdit": true }), "apply_patch");
-
-		await tool.execute("control-edit", {
-			input: `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch`,
-		});
-
-		expect(stubClients().map(client => client.status)).toEqual(["ready"]);
-	}, 20_000);
-
-	it("does not start a language server for an edit when LSP is disabled", async () => {
-		const target = `edit${FILE_TYPE}`;
-		await Bun.write(path.join(cwd, target), "old\n");
-		const tool = new EditTool(
-			createSession(cwd, { "lsp.enabled": false, "lsp.diagnosticsOnEdit": true }),
-			"apply_patch",
-		);
-
-		await tool.execute("edit", {
-			input: `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch`,
-		});
-
-		expect(stubClients()).toEqual([]);
-	}, 20_000);
+	it.each([
+		["write", true],
+		["write", false],
+		["edit", true],
+		["edit", false],
+	] as const)(
+		"%s starts LSP only when enabled (%s)",
+		async (operation, enabled) => {
+			const session = createSession(cwd, enabled);
+			const target = `sample${FILE_TYPE}`;
+			const file = path.join(cwd, target);
+			if (operation === "edit") {
+				await Bun.write(file, "old\n");
+				await new EditTool(session, "apply_patch").execute(operation, {
+					input: `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch`,
+				});
+			} else {
+				await new WriteTool(session).execute(operation, { path: file, content: "export const a = 1;\n" });
+			}
+			expect(stubClients().map(client => client.status)).toEqual(enabled ? ["ready"] : []);
+		},
+		20_000,
+	);
 });

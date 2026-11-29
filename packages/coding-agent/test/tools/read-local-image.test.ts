@@ -20,6 +20,8 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { decodeStillImageJpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { $which, parseImageMetadata, removeWithRetries } from "@oh-my-pi/pi-utils";
 
+import { resultText, toolSession } from "../helpers/Ucodingagen5";
+
 const hasFfprobe = Boolean($which("ffprobe"));
 
 // The video reader owns every video path before the binary sniff: with
@@ -82,9 +84,7 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 	if (!textOnlyModel) model.input.push("image");
 	const settings = Settings.isolated({ "images.autoResize": false });
 	settings.setModelRole("vision", `${model.provider}/${model.id}`);
-	return {
-		cwd: testDir,
-		hasUI: false,
+	return toolSession(testDir, {
 		getSessionFile: () => sessionFile,
 		getArtifactsDir: () => artifactsDir,
 		localProtocolOptions: {
@@ -101,19 +101,18 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 			resolver: () => async () => "test-key",
 		},
 		settings,
-	} as unknown as ToolSession;
-}
-
-function joinText(content: Array<{ type: string; text?: string }>): string {
-	return content
-		.filter(c => c.type === "text")
-		.map(c => c.text ?? "")
-		.join("\n");
+	} as unknown as Partial<ToolSession>);
 }
 
 describe("read local:// images", () => {
 	let testDir: string;
 	let localRoot: string;
+	let tool: ReadTool;
+	const read = (path: string) => tool.execute("read-local", { path });
+	async function fixture(name: string, bytes: string | Uint8Array, suffix = "") {
+		await Bun.write(path.join(localRoot, name), bytes);
+		return `local://${name}${suffix}`;
+	}
 
 	beforeEach(async () => {
 		LocalProtocolHandler.resetOverrideForTests();
@@ -126,6 +125,7 @@ describe("read local:// images", () => {
 			getArtifactsDir: () => artifactsDir,
 			getSessionId: () => "session-local-image",
 		});
+		tool = new ReadTool(makeSession(testDir));
 	});
 
 	afterEach(async () => {
@@ -135,17 +135,13 @@ describe("read local:// images", () => {
 	});
 
 	it("decodes a local:// PNG into an inline image block", async () => {
-		await Bun.write(path.join(localRoot, "clifford.png"), TINY_PNG);
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: "local://clifford.png" });
+		const result = await read(await fixture("clifford.png", TINY_PNG));
 
 		const image = result.content.find(c => c.type === "image");
-		expect(image).toBeDefined();
-		expect(image && "mimeType" in image ? image.mimeType : undefined).toBe("image/png");
+		expect(image?.mimeType).toBe("image/png");
 		// The pre-fix bug surfaced the PNG signature byte (0x89) UTF-8-decoded to
 		// the replacement char; the fixed path must never emit it as text.
-		expect(joinText(result.content)).not.toContain("\uFFFDPNG");
+		expect(resultText(result)).not.toContain("\uFFFDPNG");
 	});
 	it("transcodes a BMP to an inline image block", async () => {
 		// 1x1 24-bit BMP: 14-byte file header, 40-byte info header, one padded pixel row.
@@ -160,18 +156,14 @@ describe("read local:// images", () => {
 		bmp.writeUInt16LE(24, 28);
 		bmp.writeUInt32LE(4, 34);
 		bmp.set([0, 0, 255], 54);
-		await Bun.write(path.join(localRoot, "tiny.bmp"), bmp);
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: "local://tiny.bmp" });
+		const result = await read(await fixture("tiny.bmp", bmp));
 
 		expect(result.content.some(c => c.type === "image")).toBe(true);
-		expect(joinText(result.content)).toContain("Read image file [image/bmp]");
+		expect(resultText(result)).toContain("Read image file [image/bmp]");
 	});
 
 	it("resets the repeat-read hint when an image at the same path changes", async () => {
 		const file = path.join(localRoot, "regenerated.png");
-		const tool = new ReadTool(makeSession(testDir));
 		await Bun.write(file, TINY_PNG);
 		const first = await tool.execute("first", { path: file });
 		await Bun.write(file, OTHER_TINY_PNG);
@@ -181,33 +173,23 @@ describe("read local:// images", () => {
 
 		expect(first.content[0]).toEqual(changed.content[0]);
 		expect(first.content[1]).not.toEqual(changed.content[1]);
-		expect(joinText(restored.content)).not.toContain("identical output");
+		expect(resultText(restored)).not.toContain("identical output");
 
 		await tool.execute("repeat", { path: file });
 		const repeated = await tool.execute("repeat-again", { path: file });
-		expect(joinText(repeated.content)).toContain("identical output 3 times");
+		expect(resultText(repeated)).toContain("identical output 3 times");
 	});
 
 	it("rasterizes a local SVG into a PNG attachment when :img is selected", async () => {
 		await Bun.write(path.join(localRoot, "diagram.svg"), TINY_SVG);
-		const tool = new ReadTool(makeSession(testDir));
 
 		const result = await tool.execute("call", { path: `${path.join(localRoot, "diagram.svg")}:img` });
 
 		const image = result.content.find(content => content.type === "image");
-		expect(image && "mimeType" in image ? image.mimeType : undefined).toBe("image/png");
+		expect(image?.mimeType).toBe("image/png");
 		const png = image?.type === "image" ? Buffer.from(image.data, "base64") : Buffer.alloc(0);
 		expect(png.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-		expect(joinText(result.content)).toContain("Read SVG file [image/svg+xml] (displayed as image/png)");
-	});
-	it("returns SVG metadata plus a question hint for text-only models", async () => {
-		await Bun.write(path.join(localRoot, "diagram.svg"), TINY_SVG);
-		const tool = new ReadTool(makeSession(testDir, true));
-
-		const result = await tool.execute("call", { path: "local://diagram.svg:img" });
-
-		expect(result.content.some(content => content.type === "image")).toBe(false);
-		expect(joinText(result.content)).toContain("local://diagram.svg:img?q=<question>");
+		expect(resultText(result)).toContain("Read SVG file [image/svg+xml] (displayed as image/png)");
 	});
 
 	it("answers questions about selected local SVGs", async () => {
@@ -229,21 +211,18 @@ describe("read local:// images", () => {
 			timestamp: Date.now(),
 			content: [{ type: "text", text: "Red rectangle" }],
 		});
-		const tool = new ReadTool(makeSession(testDir), complete);
+		const vision = new ReadTool(makeSession(testDir), complete);
 
-		const result = await tool.execute("call", { path: "local://diagram.svg:img?q=What shape is shown?" });
+		const result = await vision.execute("call", { path: "local://diagram.svg:img?q=What shape is shown?" });
 
 		expect(result.content).toEqual([{ type: "text", text: "Red rectangle" }]);
 	});
 
 	it("keeps a local SVG as text without :img", async () => {
-		await Bun.write(path.join(localRoot, "diagram.svg"), TINY_SVG);
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: "local://diagram.svg" });
+		const result = await read(await fixture("diagram.svg", TINY_SVG));
 
 		expect(result.content.some(content => content.type === "image")).toBe(false);
-		expect(joinText(result.content)).toContain("<svg");
+		expect(resultText(result)).toContain("<svg");
 	});
 
 	it.skipIf(heifTiles !== "assembled").each([
@@ -251,43 +230,40 @@ describe("read local:// images", () => {
 		["photo.avif", TINY_AVIF, "image/avif", 16],
 	])("decodes %s whole into an inline JPEG", async (name, bytes, mimeType, width) => {
 		await Bun.write(path.join(localRoot, name), bytes);
-		const tool = new ReadTool(makeSession(testDir));
 
 		const result = await tool.execute("call", { path: `local://${name}` });
 
 		const image = result.content.find(content => content.type === "image");
-		expect(image?.type === "image" ? image.mimeType : undefined).toBe("image/jpeg");
+		expect(image?.mimeType).toBe("image/jpeg");
 		const jpeg = image?.type === "image" ? Buffer.from(image.data, "base64") : Buffer.alloc(0);
 		expect(parseImageMetadata(jpeg)).toMatchObject({ width, height: 8 });
-		expect(joinText(result.content)).toContain(`Read image file [${mimeType}] (displayed as image/jpeg)`);
+		expect(resultText(result)).toContain(`Read image file [${mimeType}] (displayed as image/jpeg)`);
 	});
 
 	it.skipIf(heifTiles !== "one-tile")("refuses a tiled HEIC that this ffmpeg would show as one tile", async () => {
 		await Bun.write(path.join(localRoot, "photo.heic"), TILED_HEIC);
-		const tool = new ReadTool(makeSession(testDir));
 
-		const error = await tool.execute("call", { path: "local://photo.heic" }).catch(e => e);
+		const error = await read("local://photo.heic").catch(e => e);
 
 		expect(String(error?.message ?? error)).toContain("cannot decode tiled HEIF images");
 	});
 
-	it("returns HEIC metadata plus a question hint for text-only models", async () => {
-		await Bun.write(path.join(localRoot, "photo.heic"), TILED_HEIC);
-		const tool = new ReadTool(makeSession(testDir, true));
-
-		const result = await tool.execute("call", { path: "local://photo.heic" });
-
-		const text = joinText(result.content);
-		expect(text).toContain("- MIME: image/heic");
-		expect(text).toContain("local://photo.heic?q=<question>");
+	it.each([
+		["diagram.svg", TINY_SVG, ":img", "image/svg+xml"],
+		["photo.heic", TILED_HEIC, "", "image/heic"],
+	] as const)("offers questions about %s to a text-only model", async (name, bytes, selector, mime) => {
+		const url = await fixture(name, bytes, selector);
+		const result = await new ReadTool(makeSession(testDir, true)).execute("call", { path: url });
+		expect(result.content.some(content => content.type === "image")).toBe(false);
+		if (!selector) expect(resultText(result)).toContain(`- MIME: ${mime}`);
+		expect(resultText(result)).toContain(`${url}?q=<question>`);
 	});
 
 	it("names a conversion when ffmpeg cannot decode a HEIC", async () => {
 		const corrupt = Buffer.concat([TILED_HEIC.subarray(0, 36), new Uint8Array(64)]);
 		await Bun.write(path.join(localRoot, "broken.heic"), corrupt);
-		const tool = new ReadTool(makeSession(testDir));
 
-		const error = await tool.execute("call", { path: "local://broken.heic" }).catch(e => e);
+		const error = await read("local://broken.heic").catch(e => e);
 
 		const message = String(error?.message ?? error);
 		expect(message).toContain("Could not decode HEIC image");
@@ -316,22 +292,16 @@ describe("read local:// images", () => {
 
 	it("still refuses an MP4-branded file without a video extension as binary", async () => {
 		const mp4Header = Buffer.from("0000001c6674797069736f6d0000020069736f6d69736f326d703431", "hex");
-		await Bun.write(path.join(localRoot, "clip.bin"), Buffer.concat([mp4Header, new Uint8Array(64)]));
-		const tool = new ReadTool(makeSession(testDir));
+		const result = await read(await fixture("clip.bin", Buffer.concat([mp4Header, new Uint8Array(64)])));
 
-		const result = await tool.execute("call", { path: "local://clip.bin" });
-
-		expect(joinText(result.content)).toContain("Cannot read binary file");
+		expect(resultText(result)).toContain("Cannot read binary file");
 	});
 
 	it("still reads a local:// text file as text", async () => {
-		await Bun.write(path.join(localRoot, "notes.txt"), "hello world");
-		const tool = new ReadTool(makeSession(testDir));
-
-		const result = await tool.execute("call", { path: "local://notes.txt" });
+		const result = await read(await fixture("notes.txt", "hello world"));
 
 		expect(result.content.some(c => c.type === "image")).toBe(false);
-		expect(joinText(result.content)).toContain("hello world");
+		expect(resultText(result)).toContain("hello world");
 	});
 
 	it("surfaces a large corrupt local:// video as a probe failure without emitting decoded bytes", async () => {
@@ -340,9 +310,8 @@ describe("read local:// images", () => {
 		// these bytes.
 		const blob = new Uint8Array(256 * 1024);
 		await Bun.write(path.join(localRoot, "video.mp4"), blob);
-		const tool = new ReadTool(makeSession(testDir));
 
-		const error = await tool.execute("call", { path: "local://video.mp4" }).catch(e => e);
+		const error = await read("local://video.mp4").catch(e => e);
 		expectVideoProbeFailure(String(error?.message ?? error), "video.mp4");
 	});
 
@@ -362,12 +331,9 @@ describe("read local:// images", () => {
 		await fs.mkdir(outsideDir, { recursive: true });
 		await Bun.write(path.join(outsideDir, "secret.png"), TINY_PNG);
 		await fs.symlink(outsideDir, path.join(localRoot, "linked"));
-		const tool = new ReadTool(makeSession(testDir));
 
 		// The handler's realpath/containment guard must reject the escape before
 		// the filesystem pipeline could read it.
-		await expect(tool.execute("call", { path: "local://linked/secret.png" })).rejects.toThrow(
-			"local:// URL escapes local root",
-		);
+		await expect(read("local://linked/secret.png")).rejects.toThrow("local:// URL escapes local root");
 	});
 });

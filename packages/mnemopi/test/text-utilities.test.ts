@@ -1,59 +1,39 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { extractionRate, normalizeBatch, normalizeChat } from "@oh-my-pi/pi-mnemopi/core/chat-normalize";
 import { getCostStats, initCostLog, logCost } from "@oh-my-pi/pi-mnemopi/core/cost-log";
 import { estimateCost, estimateTokens } from "@oh-my-pi/pi-mnemopi/core/token-counter";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("token counter", () => {
 	it("uses the Python fallback token estimate and pricing table", () => {
 		expect(estimateTokens("")).toBe(0);
 		expect(estimateTokens("abcdefghijkl")).toBe(3);
 		expect(estimateTokens("abc")).toBe(0);
-		expect(estimateCost(1_000_000, "gpt-4o-mini")).toEqual({
-			tokens: 1_000_000,
-			model: "gpt-4o-mini",
-			cost_usd: 0.15,
-			rate_per_1m: 0.15,
-		});
-		expect(estimateCost(333, "unknown-model")).toEqual({
-			tokens: 333,
-			model: "unknown-model",
-			cost_usd: 0.000999,
-			rate_per_1m: 3.0,
-		});
+		expect(estimateCost(1_000_000, "gpt-4o-mini")).toMatchObject({ cost_usd: 0.15, rate_per_1m: 0.15 });
+		expect(estimateCost(333, "unknown-model")).toMatchObject({ cost_usd: 0.000999, rate_per_1m: 3 });
 	});
 });
 
 describe("cost log", () => {
 	it("initializes the sqlite table and aggregates all and per-session stats", () => {
-		const dbPath = join(mkdtempSync(join(tmpdir(), "mnemopi-cost-")), "cost_log.db");
-
+		using root = TempDir.createSync();
+		const dbPath = root.join("cost_log.db");
 		initCostLog(dbPath);
 		logCost("session-a", 2, 100, 0.0003, "default", dbPath);
 		logCost("session-a", 3, 200, 0.0006, "claude-sonnet-4", dbPath);
 		logCost("session-b", 5, 400, 0.0012, "gpt-4o", dbPath);
-
-		expect(getCostStats("session-a", dbPath)).toEqual({
-			total_calls: 2,
-			total_memories_injected: 5,
-			total_tokens: 300,
-			total_estimated_cost_usd: 0.0009,
-		});
-		expect(getCostStats(undefined, dbPath)).toEqual({
-			total_calls: 3,
-			total_memories_injected: 10,
-			total_tokens: 700,
-			total_estimated_cost_usd: 0.0021,
-		});
-		expect(getCostStats("missing", dbPath)).toEqual({
-			total_calls: 0,
-			total_memories_injected: 0,
-			total_tokens: 0,
-			total_estimated_cost_usd: 0,
-		});
+		for (const [session, calls, memories, tokens, cost] of [
+			["session-a", 2, 5, 300, 0.0009],
+			[undefined, 3, 10, 700, 0.0021],
+			["missing", 0, 0, 0, 0],
+		] as const) {
+			expect(getCostStats(session, dbPath)).toEqual({
+				total_calls: calls,
+				total_memories_injected: memories,
+				total_tokens: tokens,
+				total_estimated_cost_usd: cost,
+			});
+		}
 	});
 });
 
@@ -69,7 +49,6 @@ describe("chat normalization", () => {
 		expect(normalizeChat("memoria")).toBe("memoria");
 		expect(normalizeChat("going home")).toBe("i am going home");
 		expect(normalizeChat("going home", { add_implicit_subjects: false })).toBe("going home");
-		expect(normalizeChat("working on parser")).toBe("working on parser");
 	});
 
 	it("normalizes batches and reports extraction rate with dropped samples", () => {

@@ -1,164 +1,139 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { cfgCompactionAutoContinue } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { afterEach, expect, it, vi } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { type SessionOptions, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
-const CALL_ID = "toolu_running_wait";
+const CALL_ID = "toolu_running";
+const h = useSessionHarness();
+afterEach(() => vi.restoreAllMocks());
 
-describe("session transitions while a tool runs", () => {
-	let tempDir: TempDir;
-	let session: AgentSession | undefined;
-
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-transition-running-tool-");
+/** Start a turn whose only tool call runs until `settle` resolves. */
+async function startTool(name: string, settle: (signal?: AbortSignal) => Promise<void>, options: SessionOptions = {}) {
+	const started = Promise.withResolvers<void>();
+	const tool = stubTool(name, async (_id, _params, signal) => {
+		started.resolve();
+		await settle(signal);
+		return { content: [{ type: "text", text: `${name} settled` }] };
 	});
-
-	afterEach(async () => {
-		await session?.dispose();
-		session = undefined;
-		tempDir.removeSync();
-	});
-
-	/** Start a turn whose only tool call settles when the turn is aborted, like `wait` on a long job. */
-	async function startRunningTool(toolName = "wait") {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled Anthropic model");
-		const toolStarted = Promise.withResolvers<void>();
-		const waitTool: AgentTool = {
-			name: toolName,
-			label: "Wait",
-			description: "Waits until aborted",
-			parameters: type({}),
-			execute: async (_id, _params, signal) => {
-				toolStarted.resolve();
-				const aborted = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-				await aborted.promise;
-				return { content: [{ type: "text", text: "wait interrupted" }] };
-			},
-		};
-		const mock = createMockModel({
-			responses: [{ content: [{ type: "toolCall", id: CALL_ID, name: toolName, arguments: {} }] }],
+	const created = h.create({
+		tools: [tool],
+		toolRegistry: new Map([[name, tool]]),
+		mock: {
+			responses: [{ content: [{ type: "toolCall", id: CALL_ID, name, arguments: {} }] }],
 			handler: { content: ["done"] },
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [waitTool] },
-			streamFn: mock.stream,
-		});
+		},
+		...options,
+	});
+	const prompt = created.session.prompt(`run ${name}`);
+	await started.promise;
+	return { ...created, prompt };
+}
 
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_before_compact", async event => ({
-					compaction: {
-						summary: "compacted",
-						shortSummary: undefined,
-						firstKeptEntryId: event.preparation.firstKeptEntryId,
-						tokensBefore: event.preparation.tokensBefore,
-						details: {},
-					},
-				}));
+/** A running tool that settles when the turn is aborted, like `wait` on a long job, in an on-disk session. */
+async function startAbortableTool(toolName = "wait") {
+	const sessionManager = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
+	const extensionRunner = await h.extensions(pi => {
+		pi.on("session_before_compact", async event => ({
+			compaction: {
+				summary: "compacted",
+				shortSummary: undefined,
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+				details: {},
 			},
-			tempDir.path(),
-			new EventBus(),
-			runtime,
-			"transition-running-tool",
-		);
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-		const authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1 });
-		cfgCompactionAutoContinue.set(settings, false);
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map([[waitTool.name, waitTool]]),
-			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
-		});
-
-		const prompt = session.prompt("wait for the job");
-		await toolStarted.promise;
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a session file");
-		return { active: session, sessionManager, sessionFile, prompt };
-	}
-
-	/** Roles of the session file's message entries carrying the running call, in file order, read back from disk. */
-	async function persistedCallEntries(sessionFile: string): Promise<string[]> {
-		const reopened = await SessionManager.open(sessionFile, tempDir.join("sessions"));
+		}));
+	}, sessionManager);
+	const settings = { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false };
+	const { session, prompt } = await startTool(
+		toolName,
+		signal => {
+			const aborted = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			return aborted.promise;
+		},
+		{ settings, sessionManager, extensionRunner },
+	);
+	const sessionFile = sessionManager.getSessionFile()!;
+	/** Roles of the old session file's entries carrying the running call, read back from disk. */
+	const persisted = async () => {
+		await prompt;
+		await sessionManager.flush();
+		const reopened = await SessionManager.open(sessionFile, h.dir.join("sessions"));
 		return reopened.getEntries().flatMap(entry => {
 			if (entry.type !== "message") return [];
 			const { message } = entry;
 			if (message.role === "toolResult") return message.toolCallId === CALL_ID ? ["toolResult"] : [];
-			if (message.role === "assistant") {
-				return message.content.some(block => block.type === "toolCall" && block.id === CALL_ID)
-					? ["assistant"]
-					: [];
-			}
-			return [];
+			if (message.role !== "assistant") return [];
+			return message.content.some(block => block.type === "toolCall" && block.id === CALL_ID) ? ["assistant"] : [];
 		});
-	}
+	};
+	return { session, sessionManager, sessionFile, persisted };
+}
 
-	it("keeps the interrupted tool's result when /compact aborts it", async () => {
-		const { active, sessionManager, sessionFile, prompt } = await startRunningTool();
+it("keeps the interrupted tool's result when /compact aborts it", async () => {
+	const { session, sessionManager, persisted } = await startAbortableTool();
+	await session.compact();
+	expect(await persisted()).toEqual(["assistant", "toolResult"]);
+	expect(sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+});
 
-		await active.compact();
-		await prompt;
-		await sessionManager.flush();
+it("does not record a rewind the interrupted turn never applied", async () => {
+	const { session, persisted } = await startAbortableTool("rewind");
+	await session.compact();
+	expect(await persisted()).toEqual(["assistant"]);
+});
 
-		expect(await persistedCallEntries(sessionFile)).toEqual(["assistant", "toolResult"]);
-		expect(sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+it("keeps the interrupted tool's result in the old session on /new and on a session switch", async () => {
+	const fresh = await startAbortableTool();
+	await fresh.session.newSession();
+	expect(await fresh.persisted()).toEqual(["assistant", "toolResult"]);
+	expect(fresh.sessionManager.getSessionFile()).not.toBe(fresh.sessionFile);
+
+	const target = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
+	target.appendMessage({ role: "user", content: "other session", timestamp: Date.now() });
+	await target.flush();
+	const switched = await startAbortableTool();
+	await switched.session.switchSession(target.getSessionFile()!);
+	expect(await switched.persisted()).toEqual(["assistant", "toolResult"]);
+	expect(switched.sessionManager.getSessionFile()).toBe(target.getSessionFile());
+});
+
+/**
+ * Regression (#18450): a tool that settles inside dispose's bounded run drain must still reach
+ * session subscribers as `tool_execution_end`; one that outlives the drain must not be forwarded.
+ */
+async function startUncancellableTool() {
+	// Ignores abort and settles only when released, like a client-bridge read.
+	const release = Promise.withResolvers<void>();
+	const started = await startTool("read", () => release.promise);
+	started.prompt.catch(() => {});
+	const forwardedEnds: string[] = [];
+	started.session.subscribe(event => {
+		if (event.type === "tool_execution_end") forwardedEnds.push(event.toolCallId);
+	});
+	return { ...started, release: () => release.resolve(), forwardedEnds };
+}
+
+it("delivers the terminal tool event when the tool settles during dispose's bounded drain", async () => {
+	const { session, agent, release, forwardedEnds, prompt } = await startUncancellableTool();
+	// Detaching the provider interceptor is the first step of the bounded run drain; settle the
+	// tool exactly there, after every earlier teardown stage.
+	const setInterceptor = agent.setProviderResponseInterceptor.bind(agent);
+	vi.spyOn(agent, "setProviderResponseInterceptor").mockImplementation(interceptor => {
+		setInterceptor(interceptor);
+		if (interceptor === undefined && session.isDisposed) release();
 	});
 
-	it("does not record a rewind the interrupted turn never applied", async () => {
-		const { active, sessionManager, sessionFile, prompt } = await startRunningTool("rewind");
+	await session.dispose();
+	await prompt.catch(() => {});
+	expect(forwardedEnds).toEqual([CALL_ID]);
+});
 
-		await active.compact();
-		await prompt;
-		await sessionManager.flush();
+it("does not forward a tool end that lands after dispose's drain deadline", async () => {
+	const { session, agent, release, forwardedEnds, prompt } = await startUncancellableTool();
 
-		expect(await persistedCallEntries(sessionFile)).toEqual(["assistant"]);
-	});
-
-	it("keeps the interrupted tool's result in the old session on /new", async () => {
-		const { active, sessionManager, sessionFile, prompt } = await startRunningTool();
-
-		await active.newSession();
-		await prompt;
-		await sessionManager.flush();
-
-		expect(sessionManager.getSessionFile()).not.toBe(sessionFile);
-		expect(await persistedCallEntries(sessionFile)).toEqual(["assistant", "toolResult"]);
-	});
-
-	it("keeps the interrupted tool's result in the old session on a session switch", async () => {
-		const target = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-		target.appendMessage({ role: "user", content: "other session", timestamp: Date.now() });
-		await target.flush();
-		const targetFile = target.getSessionFile();
-		if (!targetFile) throw new Error("Expected a target session file");
-		const { active, sessionManager, sessionFile, prompt } = await startRunningTool();
-
-		await active.switchSession(targetFile);
-		await prompt;
-		await sessionManager.flush();
-
-		expect(sessionManager.getSessionFile()).toBe(targetFile);
-		expect(await persistedCallEntries(sessionFile)).toEqual(["assistant", "toolResult"]);
-	});
+	await session.dispose({ drainTimeoutMs: 20 });
+	release();
+	await agent.waitForIdle();
+	await prompt.catch(() => {});
+	expect(forwardedEnds).toEqual([]);
 });

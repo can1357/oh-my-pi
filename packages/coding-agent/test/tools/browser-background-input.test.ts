@@ -5,12 +5,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import {
-	acquireBrowser,
-	type BrowserHandle,
-	type BrowserKind,
-	releaseBrowser,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { acquireBrowser, type BrowserKind, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import {
@@ -62,33 +57,38 @@ async function openTabs(browser: Browser, openBackground: (url: string) => Promi
 /** Resolves once the page reads hidden: a session ends after omp's connection closes, a beat after the release. */
 async function waitHidden(target: Page): Promise<void> {
 	// rAF polling would never fire in the hidden tab this waits for.
-	await target.waitForFunction(() => document.visibilityState === "hidden", {
-		polling: 50,
-		timeout: 5_000,
-	});
+	await target.waitForFunction(() => document.visibilityState === "hidden", { polling: 50, timeout: 5_000 });
 }
+
+/** Acquires `kind` and opens each `[name, target]` tab in order, runs `run`, then releases everything. */
+async function withTabs(kind: BrowserKind, tabs: [string, string][], run: () => Promise<void>): Promise<void> {
+	const handle = await acquireBrowser(kind, { cwd: process.cwd() });
+	try {
+		for (const [name, target] of tabs) await acquireTab(name, handle, { target, timeoutMs: 15_000 });
+		await run();
+	} finally {
+		for (const [name] of tabs) await releaseTab(name).catch(() => undefined);
+		await releaseBrowser(handle, { kill: false });
+	}
+}
+
+const runCode = async (name: string, code: string) =>
+	(await runInTab(name, { code, timeoutMs: 10_000, session })).returnValue;
 
 /** Hovers and clicks the background page through omp, then releases it; hover needs a rendered frame, which a hidden tab never produces. */
 async function driveAndRelease(kind: BrowserKind, target: Page): Promise<void> {
-	const handle: BrowserHandle = await acquireBrowser(kind, {
-		cwd: process.cwd(),
-	});
 	const name = `background-${kind.kind}-${process.pid}`;
-	try {
-		await acquireTab(name, handle, { target: "Target", timeoutMs: 15_000 });
-		const result = await runInTab(name, {
-			code: "await tab.hover('#hover'); await tab.click('button'); return [await tab.text('#hover'), await tab.text('button')];",
-			timeoutMs: 10_000,
-			session,
-		});
-		expect(result.returnValue).toEqual(["hovered", "clicked"]);
+	await withTabs(kind, [[name, "Target"]], async () => {
+		expect(
+			await runCode(
+				name,
+				"await tab.hover('#hover'); await tab.click('button'); return [await tab.text('#hover'), await tab.text('button')];",
+			),
+		).toEqual(["hovered", "clicked"]);
 		await releaseTab(name);
 		// The page must not stay focus-emulated once omp lets it go.
 		await waitHidden(target);
-	} finally {
-		await releaseTab(name).catch(() => undefined);
-		await releaseBrowser(handle, { kill: false });
-	}
+	});
 }
 
 interface RelayFixture {
@@ -162,49 +162,41 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("background tab input", () => {
 
 	it("keeps a relay page driveable through a second named tab after the first is released", async () => {
 		await withRelay(async ({ cdpUrl, target }) => {
-			const handle = await acquireBrowser({ kind: "relay", cdpUrl }, { cwd: process.cwd() });
-			const names = [`background-first-${process.pid}`, `background-second-${process.pid}`];
-			try {
-				for (const name of names)
-					await acquireTab(name, handle, {
-						target: "Target",
-						timeoutMs: 15_000,
-					});
-				await releaseTab(names[0]!);
-				const result = await runInTab(names[1]!, {
-					code: "await tab.hover('#hover'); return await tab.text('#hover');",
-					timeoutMs: 10_000,
-					session,
-				});
-				expect(result.returnValue).toBe("hovered");
-				await releaseTab(names[1]!);
-				await waitHidden(target);
-			} finally {
-				for (const name of names) await releaseTab(name).catch(() => undefined);
-				await releaseBrowser(handle, { kill: false });
-			}
+			const [first, second] = [`background-first-${process.pid}`, `background-second-${process.pid}`];
+			await withTabs(
+				{ kind: "relay", cdpUrl },
+				[
+					[first, "Target"],
+					[second, "Target"],
+				],
+				async () => {
+					await releaseTab(first);
+					expect(await runCode(second, "await tab.hover('#hover'); return await tab.text('#hover');")).toBe(
+						"hovered",
+					);
+					await releaseTab(second);
+					await waitHidden(target);
+				},
+			);
 		});
 	}, 60_000);
 
 	it("ends a relay page's emulation when its tab worker dies without closing", async () => {
 		await withRelay(async ({ cdpUrl, target }) => {
-			const handle = await acquireBrowser({ kind: "relay", cdpUrl }, { cwd: process.cwd() });
 			const name = `background-killed-${process.pid}`;
 			// Another live tab keeps omp's relay connection, and with it the page's debugger session, attached.
-			const other = `background-other-${process.pid}`;
-			try {
-				await acquireTab(other, handle, { target: "Human", timeoutMs: 15_000 });
-				await acquireTab(name, handle, { target: "Target", timeoutMs: 15_000 });
+			const tabs: [string, string][] = [
+				[`background-other-${process.pid}`, "Human"],
+				[name, "Target"],
+			];
+			await withTabs({ kind: "relay", cdpUrl }, tabs, async () => {
 				expect(await target.evaluate(() => document.visibilityState)).toBe("visible");
 				const tab = getTabsMapForTest().get(name);
 				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
 				await tab.worker.terminate();
 				await releaseTab(name);
 				await waitHidden(target);
-			} finally {
-				for (const tab of [name, other]) await releaseTab(tab).catch(() => undefined);
-				await releaseBrowser(handle, { kill: false });
-			}
+			});
 		});
 	}, 60_000);
 
