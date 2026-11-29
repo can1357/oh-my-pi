@@ -4,6 +4,17 @@ provider "mistral" {
 	default-model "devstral-medium-latest"
 	env "MISTRAL_API_KEY"
 
+	// The Vibe browser sign-in hands back a plain API key, and Mistral meters a
+	// call against the plan's Vibe Code allowance only when the request body
+	// says it came from Vibe Code: the official CLI sends `metadata.call_source`
+	// on every completion (mistralai/mistral-vibe). The key alone bills
+	// pay-as-you-go API credits.
+	extra-body {
+		metadata {
+			call_source "vibe_code"
+		}
+	}
+
 	// Public-preview aliases and current USD / 1M token pricing:
 	// https://docs.mistral.ai/models/mistral-large-4-0 (2026-10-06).
 	// Public preview is 50% off: input $0.68, output $2.09, cached input $0.07.
