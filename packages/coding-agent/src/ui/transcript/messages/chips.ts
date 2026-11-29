@@ -5,6 +5,8 @@
  * - `[Image #N, WxH]` / `[Video #N]` markers collapse to `📷 #N` / `🎬 #N`
  *   (linked to the attachment's file when one is known).
  * - `<model agent="m1" name="x"/>` mention tags show as `⬢ x`.
+ * - Mention URLs (`agent://`, `session://`, `git://`, `pr://`, `issue://`,
+ *   `mcp://`, `ssh://`) show as the chip the composer drew, in its kind's color.
  * - Skill chips (`✦ name`) are kept and linked to their SKILL.md.
  *
  * The glyphs are the active symbol preset's (`chip.*`, `icon.model`,
@@ -17,6 +19,7 @@
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type ChipKind, chipColor, chipLabel } from "../../composer/attachments";
+import { type MentionChipHost, mentionUrlChips } from "../../composer/mention-chips";
 
 const VISION_MARKER = /\[(Image|Video) #([1-9]\d*)(?:,[^\]\n]*)?\](?: attachment:\/\/\2)?/g;
 const MODEL_MENTION = /<model agent="m\d+" name="([^"]*)"\/>/g;
@@ -42,6 +45,8 @@ export interface Chip {
 	readonly n?: number;
 	/** File the chip opens (an attachment's materialized file, a skill's SKILL.md). */
 	readonly path?: string;
+	/** Mark style of a mention chip drawn in a non-model kind's color. */
+	readonly style?: string;
 }
 
 /** A prompt as the transcript shows it. */
@@ -50,17 +55,27 @@ export interface ChipText {
 	readonly chips: readonly Chip[];
 }
 
-/** Collapse markers and mention tags of `text` and list its chips (one per distinct label). */
+/** Collapse markers, mention URLs and mention tags of `text`, and list its chips. */
 export function chipText(
 	text: string,
 	options: {
 		readonly imageLinks?: readonly (string | undefined)[];
 		readonly skillPath?: (name: string) => string | undefined;
+		/** Resolvers for the mention chips (`agent://`, `session://`, `ssh://` labels). */
+		readonly mentionHost?: MentionChipHost;
 	} = {},
 ): ChipText {
 	const chips = new Map<string, Chip>();
 	const symbols = currentTheme().symbols;
-	let out = text.replace(VISION_MARKER, (_match, kind: string, idx: string) => {
+	// Mention URLs first, on the raw text: their spans anchor the replacements below.
+	const mentions = mentionUrlChips(text, options.mentionHost);
+	let out = text;
+	for (const mention of [...mentions].reverse()) {
+		if (!chips.has(mention.label))
+			chips.set(mention.label, { label: mention.label, kind: "mention", style: mention.style });
+		out = out.slice(0, mention.from) + mention.label + out.slice(mention.to);
+	}
+	out = out.replace(VISION_MARKER, (_match, kind: string, idx: string) => {
 		const n = Number(idx);
 		const chipKind: ChipKind = kind === "Video" ? "video" : "image";
 		const label = chipLabel(chipKind, n, key => symbols.symbol(key));
@@ -103,7 +118,7 @@ function fileHref(path: string): string | undefined {
 /** The native style of a chip: attachments accent, skills and mentions their pill colors. */
 function chipStyle(chip: Chip): string {
 	if (chip.kind === "skill") return "customMessageLabel strong";
-	if (chip.kind === "mention") return "statusLineModel strong";
+	if (chip.kind === "mention") return chip.style ?? "statusLineModel strong";
 	return "accent strong";
 }
 

@@ -12,40 +12,25 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-const messages: CustomMessage[] = [
-	{
-		role: "custom",
-		customType: "irc:incoming",
-		content: "incoming coordination",
-		details: { from: "Scout", message: "incoming coordination" },
-		display: true,
-		timestamp: 1,
-	},
-	{
-		role: "custom",
-		customType: "irc:autoreply",
-		content: "automatic coordination",
-		details: { to: "Scout", body: "automatic coordination" },
-		display: true,
-		timestamp: 2,
-	},
-	{
-		role: "custom",
-		customType: "irc:relay",
-		content: "relayed coordination",
-		details: { from: "Scout", to: "Builder", body: "relayed coordination" },
-		display: true,
-		timestamp: 3,
-	},
-	{
-		role: "custom",
-		customType: "irc:workpool",
-		content: "pooled coordination",
-		details: { pool: "Review", to: "Builder", mode: "dispatch", body: "pooled coordination" },
-		display: true,
-		timestamp: 4,
-	},
-];
+const messages: CustomMessage[] = (
+	[
+		["incoming", "incoming coordination", { from: "Scout", message: "incoming coordination" }],
+		["autoreply", "automatic coordination", { to: "Scout", body: "automatic coordination" }],
+		["relay", "relayed coordination", { from: "Scout", to: "Builder", body: "relayed coordination" }],
+		[
+			"workpool",
+			"pooled coordination",
+			{ pool: "Review", to: "Builder", mode: "dispatch", body: "pooled coordination" },
+		],
+	] as const
+).map(([kind, content, details], i) => ({
+	role: "custom",
+	customType: `irc:${kind}`,
+	content,
+	details,
+	display: true,
+	timestamp: i + 1,
+}));
 
 const bodies = messages.map(message => message.content as string);
 

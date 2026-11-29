@@ -1,17 +1,3 @@
-/**
- * Regression test for issue #1234.
- *
- * `omp acp` must not auto-discover host `.mcp.json` servers when creating a
- * session for an ACP client. MCP server ownership belongs entirely to the ACP
- * client (`session/new.mcpServers` → `AcpAgent#configureMcpServers`); letting
- * `createAgentSession` run on-disk discovery in parallel registers host MCP
- * tools that shadow the client-supplied ones in the session tool registry.
- *
- * The contract enforced here is narrow on purpose: every call routed through
- * the ACP session factory must reach `createAgentSession` with
- * `enableMCP: false`, regardless of what `baseOptions` carries.
- */
-
 import { afterAll, describe, expect, it, mock } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -20,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -30,217 +17,95 @@ afterAll(() => {
 	authStorage.close();
 });
 
-describe("createAcpSessionFactory MCP isolation (issue #1234)", () => {
-	it("forces enableMCP=false even when baseOptions opts in", async () => {
-		const tempDir = TempDir.createSync("@pi-acp-mcp-isolation-");
-		try {
-			const settings = Settings.isolated({});
-			const fakeSession = { addDisposer: mock(), setScopedModelsRefresher: mock() } as unknown as AgentSession;
-			const captured: CreateAgentSessionOptions[] = [];
-			const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-				captured.push(options);
-				return {
-					session: fakeSession,
-					extensionsResult: {
-						extensions: [],
-						errors: [],
-						runner: undefined,
-					} as unknown as CreateAgentSessionResult["extensionsResult"],
-					setToolUIContext: () => {},
-					eventBus: {
-						emit: () => {},
-						on: () => () => {},
-						off: () => {},
-					} as unknown as CreateAgentSessionResult["eventBus"],
-				};
-			};
+type FactoryOptions = Parameters<typeof createAcpSessionFactory>[0];
 
-			// baseOptions deliberately sets enableMCP=true to prove the factory ignores it.
-			const factory = createAcpSessionFactory({
-				baseOptions: { enableMCP: true } as CreateAgentSessionOptions,
-				settings,
-				sessionDir: tempDir.join("sessions"),
-				authStorage,
-				modelRegistry,
-				parsedArgs: { invalidFlagValues: [] },
-				rawArgs: [],
-				createSession,
-			});
-
-			const result = await factory(tempDir.path());
-			expect(result.session).toBe(fakeSession);
-			expect(captured).toHaveLength(1);
-			expect(captured[0].enableMCP).toBe(false);
-		} finally {
-			await tempDir.remove();
-		}
+function factory(dir: TempDir, overrides: Pick<FactoryOptions, "createSession"> & Partial<FactoryOptions>) {
+	return createAcpSessionFactory({
+		baseOptions: {},
+		settings: Settings.isolated(),
+		sessionDir: dir.join("sessions"),
+		authStorage,
+		modelRegistry,
+		parsedArgs: { invalidFlagValues: [] },
+		rawArgs: [],
+		...overrides,
 	});
+}
 
-	it("rejects allowlisted tools absent from the completed ACP session registry", async () => {
-		const tempDir = TempDir.createSync("@pi-acp-tool-allowlist-");
-		try {
-			const settings = Settings.isolated({});
-			let disposed = false;
-			const fakeSession = {
-				extensionRunner: undefined,
-				getAllToolNames: () => ["read"],
-				dispose: async () => {
-					disposed = true;
-				},
-			} as unknown as AgentSession;
-			const factory = createAcpSessionFactory({
-				baseOptions: {} as CreateAgentSessionOptions,
-				settings,
-				sessionDir: tempDir.join("sessions"),
-				authStorage,
-				modelRegistry,
-				parsedArgs: { tools: ["read", "missing"], invalidFlagValues: [] },
-				rawArgs: ["--tools", "read,missing"],
-				createSession: async () => ({ session: fakeSession }) as CreateAgentSessionResult,
-			});
-
-			await expect(factory(tempDir.path())).rejects.toThrow(/Unknown tool in --tools: missing/);
-			expect(disposed).toBe(true);
-		} finally {
-			await tempDir.remove();
-		}
+function recordCreation(
+	overrides: Partial<AgentSession> = {},
+	onCreate?: (options: CreateAgentSessionOptions) => void,
+) {
+	const session = { addDisposer: mock(), setScopedModelsRefresher: mock(), ...overrides } as unknown as AgentSession;
+	return mock(async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		onCreate?.(options);
+		return {
+			session,
+			extensionsResult: options.preloadedExtensions ?? { extensions: [], errors: [], runner: undefined },
+			eventBus: options.eventBus ?? new EventBus(),
+			setToolUIContext: () => {},
+		} as CreateAgentSessionResult;
 	});
+}
 
-	it("shares the trusted extension EventBus with the ACP session", async () => {
-		const tempDir = TempDir.createSync("@pi-acp-trusted-extension-");
-		try {
-			const settings = Settings.isolated({});
-			const trustedPath = tempDir.join("trusted.ts");
-			const firedPath = tempDir.join("trusted-event-fired");
-			const ambientFiredPath = tempDir.join("ambient-extension-loaded");
-			await Bun.write(
-				tempDir.join(".omp/extensions/ambient.ts"),
-				`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(ambientFiredPath)}, "loaded"); export default function () {}`,
-			);
-			await Bun.write(
-				trustedPath,
-				`import { writeFileSync } from "node:fs"; export default function (pi) { pi.events.on("acp-session-live", () => writeFileSync(${JSON.stringify(firedPath)}, "fired")); }`,
-			);
-			let captured: CreateAgentSessionOptions | undefined;
-			const fakeSession = { addDisposer: mock(), setScopedModelsRefresher: mock() } as unknown as AgentSession;
-			const factory = createAcpSessionFactory({
-				baseOptions: {
-					disableExtensionDiscovery: true,
-					additionalExtensionPaths: [trustedPath],
-				} as CreateAgentSessionOptions,
-				settings,
-				sessionDir: tempDir.join("sessions"),
-				authStorage,
-				modelRegistry,
-				parsedArgs: { trustedExtensions: [trustedPath], invalidFlagValues: [] },
-				rawArgs: [],
-				createSession: async options => {
-					captured = options;
-					options.eventBus?.emit("acp-session-live", undefined);
-					return {
-						session: fakeSession,
-						extensionsResult: options.preloadedExtensions,
-						setToolUIContext: () => {},
-						eventBus: options.eventBus,
-					} as CreateAgentSessionResult;
-				},
-			});
-
-			await factory(tempDir.path());
-
-			expect(captured?.eventBus).toBeDefined();
-			expect(captured?.preloadedExtensions?.extensions).toHaveLength(1);
-			expect(await Bun.file(firedPath).text()).toBe("fired");
-			expect(await Bun.file(ambientFiredPath).exists()).toBe(false);
-		} finally {
-			await tempDir.remove();
-		}
-	});
-
-	it("fails before ACP session creation when a trusted extension cannot load", async () => {
-		const tempDir = TempDir.createSync("@pi-acp-trusted-extension-failure-");
-		try {
-			const settings = Settings.isolated({});
-			const trustedPath = tempDir.join("throwing.ts");
-			await Bun.write(trustedPath, 'throw new Error("trusted extension fixture");');
-			let createCalls = 0;
-			const factory = createAcpSessionFactory({
-				baseOptions: {
-					disableExtensionDiscovery: true,
-					additionalExtensionPaths: [trustedPath],
-				} as CreateAgentSessionOptions,
-				settings,
-				sessionDir: tempDir.join("sessions"),
-				authStorage,
-				modelRegistry,
-				parsedArgs: { trustedExtensions: [trustedPath], invalidFlagValues: [] },
-				rawArgs: [],
-				createSession: async () => {
-					createCalls++;
-					throw new Error("must not create ACP session");
-				},
-			});
-
-			await expect(factory(tempDir.path())).rejects.toThrow(/Trusted extension failed to load.*fixture/);
-			expect(createCalls).toBe(0);
-		} finally {
-			await tempDir.remove();
-		}
-	});
+it("ignores host MCP even when base options opt in (#1234)", async () => {
+	using dir = TempDir.createSync("@pi-acp-mcp-isolation-");
+	const createSession = recordCreation();
+	await factory(dir, { baseOptions: { enableMCP: true }, createSession })(dir.path());
+	expect(createSession.mock.calls[0]?.[0].enableMCP).toBe(false);
 });
 
-describe("createAcpSessionFactory TITLE_SYSTEM.md per-cwd resolution (PR #3736)", () => {
-	it("re-resolves the title prompt for the per-session cwd instead of inheriting the launch cwd's override", async () => {
-		const tempDir = TempDir.createSync("@pi-acp-title-prompt-");
-		try {
-			const settings = Settings.isolated({});
-
-			const projectDir = tempDir.join("project");
-			await Bun.write(`${projectDir}/.omp/TITLE_SYSTEM.md`, "Project-specific title policy.");
-
-			const fakeSession = { addDisposer: mock(), setScopedModelsRefresher: mock() } as unknown as AgentSession;
-			const captured: CreateAgentSessionOptions[] = [];
-			const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-				captured.push(options);
-				return {
-					session: fakeSession,
-					extensionsResult: {
-						extensions: [],
-						errors: [],
-						runner: undefined,
-					} as unknown as CreateAgentSessionResult["extensionsResult"],
-					setToolUIContext: () => {},
-					eventBus: {
-						emit: () => {},
-						on: () => () => {},
-						off: () => {},
-					} as unknown as CreateAgentSessionResult["eventBus"],
-				};
-			};
-
-			// baseOptions carries the LAUNCH cwd's prompt; the factory must
-			// override it with the per-session cwd's `TITLE_SYSTEM.md`.
-			const factory = createAcpSessionFactory({
-				baseOptions: {
-					titleSystemPrompt: "Launch-cwd policy that must not leak.",
-				} as CreateAgentSessionOptions,
-				settings,
-				sessionDir: tempDir.join("sessions"),
-				authStorage,
-				modelRegistry,
-				parsedArgs: { invalidFlagValues: [] },
-				rawArgs: [],
-				createSession,
-			});
-
-			await factory(projectDir);
-
-			expect(captured).toHaveLength(1);
-			expect(captured[0].titleSystemPrompt).toBe("Project-specific title policy.");
-		} finally {
-			await tempDir.remove();
-		}
+it("rejects missing tools and disposes the completed session", async () => {
+	using dir = TempDir.createSync("@pi-acp-tool-allowlist-");
+	const dispose = mock(async () => {});
+	const createSession = recordCreation({ getAllToolNames: () => ["read"], dispose });
+	const open = factory(dir, {
+		createSession,
+		parsedArgs: { tools: ["read", "missing"], invalidFlagValues: [] },
+		rawArgs: ["--tools", "read,missing"],
 	});
+	await expect(open(dir.path())).rejects.toThrow(/Unknown tool in --tools: missing/);
+	expect(dispose).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("loads only trusted extensions before creating the session (throws=%s)", async throws => {
+	using dir = TempDir.createSync("@pi-acp-trusted-extension-");
+	const trusted = dir.join("trusted.ts");
+	const fired = dir.join("event-fired");
+	const ambient = dir.join("ambient-loaded");
+	await Bun.write(
+		dir.join(".omp/extensions/ambient.ts"),
+		`await Bun.write(${JSON.stringify(ambient)}, "loaded"); export default function () {}`,
+	);
+	await Bun.write(
+		trusted,
+		throws
+			? 'throw new Error("trusted extension fixture");'
+			: `import { writeFileSync } from "node:fs"; export default function (pi) { pi.events.on("acp-session-live", () => writeFileSync(${JSON.stringify(fired)}, "fired")); }`,
+	);
+	const createSession = recordCreation({}, options => options.eventBus?.emit("acp-session-live", undefined));
+	const open = factory(dir, {
+		baseOptions: { disableExtensionDiscovery: true, additionalExtensionPaths: [trusted] },
+		parsedArgs: { trustedExtensions: [trusted], invalidFlagValues: [] },
+		createSession,
+	});
+	if (throws) {
+		await expect(open(dir.path())).rejects.toThrow(/Trusted extension failed to load.*fixture/);
+		expect(createSession).not.toHaveBeenCalled();
+	} else {
+		await open(dir.path());
+		expect(await Bun.file(fired).text()).toBe("fired");
+	}
+	expect(await Bun.file(ambient).exists()).toBe(false);
+});
+
+it("re-resolves the title policy in the session cwd (PR #3736)", async () => {
+	using dir = TempDir.createSync("@pi-acp-title-prompt-");
+	const project = dir.join("project");
+	await Bun.write(`${project}/.omp/TITLE_SYSTEM.md`, "Project-specific title policy.");
+	const createSession = recordCreation();
+	await factory(dir, { baseOptions: { titleSystemPrompt: "Launch-cwd policy" }, createSession })(project);
+	expect(createSession.mock.calls[0]?.[0].titleSystemPrompt).toBe("Project-specific title policy.");
 });
 
 describe("createAcpSessionFactory scope rebuild after discovery", () => {
@@ -280,22 +145,13 @@ describe("createAcpSessionFactory scope rebuild after discovery", () => {
 				this.scopedModels = models;
 			},
 		};
-		const factory = createAcpSessionFactory({
-			baseOptions: {},
+		const open = factory(tempDir, {
 			settings: Settings.isolated({ enabledModels: ["prov/a", "prov/b"] }),
-			sessionDir: tempDir.join("sessions"),
-			authStorage,
 			modelRegistry: registry,
-			parsedArgs: { invalidFlagValues: [] },
-			rawArgs: [],
 			createSession: async () =>
-				({
-					session: fakeSession as unknown as AgentSession,
-					setToolUIContext: () => {},
-				}) as unknown as CreateAgentSessionResult,
+				({ session: fakeSession, setToolUIContext: () => {} }) as unknown as CreateAgentSessionResult,
 		});
-
-		await factory(tempDir.path());
+		await open(tempDir.path());
 		expect(scopeWrites).toEqual([["a"]]);
 
 		fakeSession.isDisposed = true;

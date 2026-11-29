@@ -10,41 +10,21 @@ import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usa
 import { claudeRankingStrategy, parseClaudeUsagePayload } from "@oh-my-pi/pi-ai/usage/claude";
 import { claudeResetClearedBlockScopes } from "@oh-my-pi/pi-ai/usage/claude-reset";
 
-/**
- * A reactive Fable 429 blocks the credential until the reset that error
- * reported. Anthropic can restore the tier earlier (a plan change or a
- * corrected counter), and the block then idles a usable account for days —
- * observed as `tier:fable` blocks persisting three days past a quota reset
- * while the live report read 0% used. A healthy live report must lift it, but
- * only when every limit gating that scope has headroom: the shared 5-hour wall
- * blocks Fable too, so a spent 5h window must keep the block alive.
- */
-function sharedLimit(
-	id: string,
-	windowId: string,
-	usedFraction: number,
-	resetsAt = Date.now() + 60 * 60_000,
-): UsageLimit {
+function limit(id: string, windowId: string, usedFraction: number, resetsAt: number, tier?: string): UsageLimit {
 	return {
 		id: `anthropic:${id}`,
 		label: id,
-		scope: { provider: "anthropic", shared: true, windowId },
+		scope: { provider: "anthropic", ...(tier ? { tier } : { shared: true }), windowId },
 		window: { id: windowId, label: windowId, resetsAt },
 		amount: { usedFraction, unit: "percent" },
 		status: usedFraction >= 1 ? "exhausted" : "ok",
 	};
 }
 
-function tierLimit(tier: string, usedFraction: number, resetsAt = Date.now() + 24 * 60 * 60_000): UsageLimit {
-	return {
-		id: `anthropic:7d:${tier}`,
-		label: `7d ${tier}`,
-		scope: { provider: "anthropic", tier, windowId: "7d" },
-		window: { id: "7d", label: "7d", resetsAt },
-		amount: { usedFraction, unit: "percent" },
-		status: usedFraction >= 1 ? "exhausted" : "ok",
-	};
-}
+const sharedLimit = (id: string, window: string, used: number, reset = Date.now() + 3_600_000) =>
+	limit(id, window, used, reset);
+const tierLimit = (tier: string, used: number, reset = Date.now() + 86_400_000) =>
+	limit(`7d:${tier}`, "7d", used, reset, tier);
 
 function claudeReport(limits: UsageLimit[], fetchedAt = Date.now()): UsageReport {
 	return {
@@ -59,11 +39,11 @@ function claudeReport(limits: UsageLimit[], fetchedAt = Date.now()): UsageReport
  * The live `/usage` shape of an account with no running 5-hour window:
  * `five_hour: null` and no `session` row in `limits[]`.
  */
-function noSessionPayload(weeklyPercent: number): Record<string, unknown> {
+function noSessionPayload(weeklyPercent: number, display_name = "Fable", scopedPercent = 81) {
 	// Same reset horizon as the harness sibling, so ranking prefers this account whenever it is unblocked.
 	const weeklyReset = new Date(Date.now() + 60 * 60_000).toISOString();
 	return {
-		five_hour: null,
+		five_hour: null as { utilization: number; resets_at: string } | null | undefined,
 		seven_day: { utilization: weeklyPercent, resets_at: weeklyReset },
 		seven_day_opus: null,
 		seven_day_sonnet: null,
@@ -71,9 +51,9 @@ function noSessionPayload(weeklyPercent: number): Record<string, unknown> {
 			{ kind: "weekly_all", percent: weeklyPercent, resets_at: weeklyReset, scope: null, is_active: false },
 			{
 				kind: "weekly_scoped",
-				percent: 81,
+				percent: scopedPercent,
 				resets_at: weeklyReset,
-				scope: { model: { id: null, display_name: "Fable" }, surface: null },
+				scope: { model: { id: null, display_name }, surface: null },
 				is_active: true,
 			},
 		],
@@ -91,13 +71,16 @@ function parsedReport(payload: Record<string, unknown>): UsageReport {
  * prefers the blocked-then-healed account whenever the block actually lifts.
  * That makes `getApiKey` a direct read of the healing outcome.
  */
-function nearlySpentSiblingReport(): UsageReport {
-	return {
-		provider: "anthropic",
-		fetchedAt: Date.now(),
-		limits: [sharedLimit("5h", "5h", 0.8), sharedLimit("7d", "7d", 0.97), tierLimit("fable", 0.97)],
-		metadata: { accountId: "account-2" },
-	};
+function usage(session?: number, weekly?: number, fable?: number, reset?: number) {
+	return [
+		...(session === undefined ? [] : [sharedLimit("5h", "5h", session, reset)]),
+		...(weekly === undefined ? [] : [sharedLimit("7d", "7d", weekly, reset)]),
+		...(fable === undefined ? [] : [tierLimit("fable", fable, reset)]),
+	];
+}
+
+function nearlySpentSiblingReport() {
+	return { ...claudeReport(usage(0.8, 0.97, 0.97)), metadata: { accountId: "account-2" } };
 }
 
 function oauthRow(id: number): StoredAuthCredential {
@@ -120,11 +103,14 @@ interface HealHarness {
 	blocks: Map<string, number>;
 }
 
-function makeHarness(
-	report: UsageReport,
-	blockScope = "tier:fable",
-	options?: { reports?: UsageReport[]; blockedCredentialId?: number; blockedUntilMs?: number; seedBlock?: boolean },
-): HealHarness {
+type HarnessOptions = {
+	reports?: UsageReport[];
+	blockedCredentialId?: number;
+	blockedUntilMs?: number;
+	seedBlock?: boolean;
+};
+
+function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: HarnessOptions): HealHarness {
 	const rows = options?.reports ? options.reports.map((_, index) => oauthRow(index + 1)) : [oauthRow(1), oauthRow(2)];
 	const cache = new Map<string, { value: string; expiresAtSec: number }>();
 	const blocks = new Map<string, number>();
@@ -187,13 +173,34 @@ function makeHarness(
 	return { storage, clearedScopes, probeCount: () => probes, blocks };
 }
 
-describe("claude usage-block healing", () => {
-	const storages: AuthStorage[] = [];
-	afterEach(() => {
-		for (const storage of storages) storage.close();
-		storages.length = 0;
-	});
+const storages: AuthStorage[] = [];
+const fable = "claude-fable-5-1";
+const opus = "claude-opus-5-5";
+const mythos = "claude-mythos-5-2";
+const fableScope = "tier:fable";
+const healthyReport = () => claudeReport(usage(0.1, 0.2, 0));
 
+afterEach(() => {
+	for (const storage of storages.splice(0)) storage.close();
+});
+
+async function fixture(report: UsageReport, scope?: string, options?: HarnessOptions) {
+	const h = makeHarness(report, scope, options);
+	const { storage } = h;
+	storages.push(storage);
+	await storage.credentials.reload();
+	return {
+		...h,
+		key: (modelId = fable, sessionId = "session") => storage.keys.get("anthropic", sessionId, { modelId }),
+		health: (modelId = fable) => storage.health.model("anthropic", { modelId, reserveFraction: 0.1 }),
+	};
+}
+
+function fromHeaders(report: UsageReport): UsageReport {
+	return { ...report, metadata: { accountId: "account-1", source: "ratelimit-headers" } };
+}
+
+describe("claude usage-block healing", () => {
 	it("pairs each tier scope with the shared windows that also gate it", () => {
 		const report = claudeReport([
 			sharedLimit("5h", "5h", 0.2),
@@ -215,265 +222,105 @@ describe("claude usage-block healing", () => {
 		expect(scopes.some(scope => scope.blockScope === "tier:opus")).toBe(false);
 	});
 
-	it("lifts a stale tier:fable block when the live report has headroom", async () => {
-		const { storage, clearedScopes } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0.1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0.1 });
-
-		expect(clearedScopes).toContain("tier:fable");
-		// The user-visible contract: the recovered account is selectable again,
-		// not merely reported healthy.
-		expect(await storage.keys.get("anthropic", "s-heal", { modelId: "claude-fable-5-1" })).toBe("access-1");
+	it.each([
+		["healthy live evidence", healthyReport, true, true],
+		["healthy on direct selection", healthyReport, false, true],
+		["spent shared 5-hour window", () => claudeReport(usage(1, 0.2, 0)), true, false],
+		["missing shared gate", () => claudeReport(usage(undefined, 0.2, 0)), true, false],
+		[
+			"last-good report older than the 429",
+			() => claudeReport(usage(0.1, 0.2, 0), Date.now() - 3_600_000),
+			true,
+			false,
+		],
+	] as const)("judges a stale Fable block with %s", async (_, report, probe, healed) => {
+		const h = await fixture(report());
+		if (probe) await h.health();
+		expect(await h.key()).toBe(healed ? "access-1" : "access-2");
+		expect(h.clearedScopes).toEqual(healed ? [fableScope] : []);
 	});
 
-	it("lifts a stale tier:fable block during credential selection without a prior health check", async () => {
-		const { storage, clearedScopes } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0.1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		expect(await storage.keys.get("anthropic", "s-direct-heal", { modelId: "claude-fable-5-1" })).toBe("access-1");
-		expect(clearedScopes).toContain("tier:fable");
+	const weekly = (reset: number, used = 0) => sharedLimit("7d", "7d", used, reset);
+	it.each([
+		["exact reset", 0, weekly, true],
+		["59 seconds off", 59_000, weekly, true],
+		["61 seconds off", 61_000, weekly, false],
+		["no reset", 0, (reset: number) => ({ ...weekly(reset), window: { id: "7d", label: "7d" } }), false],
+	] as const)("judges an account-wide partial report with %s", async (_, slack, limit, healed) => {
+		const reset = Date.now() + 3_600_000;
+		const h = await fixture(claudeReport([limit(reset)]), "", { blockedUntilMs: reset + slack });
+		expect(await h.key(opus)).toBe(healed ? "access-1" : "access-2");
+		expect(h.clearedScopes).toEqual(healed ? [""] : []);
+		expect(h.blocks.has("1:")).toBe(!healed);
 	});
 
-	it("keeps the block while the shared 5-hour window is spent", async () => {
-		const { storage, clearedScopes } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0.1 });
-
-		expect(clearedScopes).not.toContain("tier:fable");
-		expect(await storage.keys.get("anthropic", "s-5h", { modelId: "claude-fable-5-1" })).toBe("access-2");
+	it.each([
+		["exhausted shared quota", (reset: number) => claudeReport([weekly(reset, 1)])],
+		["rate-limit header evidence", (reset: number) => fromHeaders(claudeReport([weekly(reset)]))],
+		["exhausted model quota", (reset: number) => claudeReport([weekly(reset), tierLimit("opus", 1)])],
+		[
+			"only a tier reset matches",
+			(reset: number) => claudeReport([weekly(reset + 3_600_000), tierLimit("opus", 0, reset)]),
+		],
+	] as const)("retains an account-wide block with partial %s", async (_, report) => {
+		const reset = Date.now() + 3_600_000;
+		const h = await fixture(report(reset), "", { blockedUntilMs: reset });
+		await h.health(opus);
+		expect(h.clearedScopes).toEqual([]);
+		expect(h.blocks.has("1:")).toBe(true);
 	});
 
-	it("keeps the block when the report omits a shared gate", async () => {
-		// The endpoint answers with whatever parsed, so a healthy tier row can
-		// arrive without the 5-hour window that may be what blocked the request.
-		const { storage, clearedScopes } = makeHarness(
-			claudeReport([sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0.1 });
-
-		expect(clearedScopes).not.toContain("tier:fable");
-		expect(await storage.keys.get("anthropic", "s-partial", { modelId: "claude-fable-5-1" })).toBe("access-2");
-	});
-
-	it("heals a global block from a healthy partial report only when its reset matches the block deadline", async () => {
-		const resetAt = Date.now() + 60 * 60_000;
-		const { storage, clearedScopes } = makeHarness(claudeReport([sharedLimit("7d", "7d", 0, resetAt)]), "", {
-			blockedUntilMs: resetAt,
-		});
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		expect(await storage.keys.get("anthropic", "s-global-reset-match", { modelId: "claude-opus-5-5" })).toBe(
-			"access-1",
-		);
-		expect(clearedScopes).toContain("");
-	});
-
-	it("treats a reset within 60 seconds of the block deadline as a match", async () => {
-		const resetAt = Date.now() + 60 * 60_000;
-		const { storage, clearedScopes } = makeHarness(claudeReport([sharedLimit("7d", "7d", 0, resetAt)]), "", {
-			blockedUntilMs: resetAt + 59_000,
-		});
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-opus-5-5", reserveFraction: 0.1 });
-
-		expect(clearedScopes).toContain("");
-	});
-
-	it("keeps a global block when the partial report's reset is more than 60 seconds off", async () => {
-		const resetAt = Date.now() + 60 * 60_000;
-		const { storage, clearedScopes, blocks } = makeHarness(claudeReport([sharedLimit("7d", "7d", 0, resetAt)]), "", {
-			blockedUntilMs: resetAt + 61_000,
-		});
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-opus-5-5", reserveFraction: 0.1 });
-
-		expect(clearedScopes).not.toContain("");
-		expect(blocks.has("1:")).toBe(true);
-	});
-
-	it("keeps a global block when a healthy partial report has no reset", async () => {
-		const blockedUntil = Date.now() + 60 * 60_000;
-		const limit = sharedLimit("7d", "7d", 0);
-		const noReset: UsageLimit = { ...limit, window: { id: "7d", label: "7d" } };
-		const { storage, clearedScopes, blocks } = makeHarness(claudeReport([noReset]), "", {
-			blockedUntilMs: blockedUntil,
-		});
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-opus-5-5", reserveFraction: 0.1 });
-
-		expect(clearedScopes).not.toContain("");
-		expect(blocks.has("1:")).toBe(true);
-	});
-
-	const partialKeepCases: { name: string; report: (resetAt: number) => UsageReport }[] = [
-		{
-			name: "its only window is exhausted",
-			report: resetAt => claudeReport([sharedLimit("7d", "7d", 1, resetAt)]),
-		},
-		{
-			name: "it comes from rate-limit headers",
-			report: resetAt => ({
-				...claudeReport([sharedLimit("7d", "7d", 0, resetAt)]),
-				metadata: { accountId: "account-1", source: "ratelimit-headers" },
-			}),
-		},
-		{
-			name: "a model-family weekly limit is exhausted",
-			report: resetAt => claudeReport([sharedLimit("7d", "7d", 0, resetAt), tierLimit("opus", 1)]),
-		},
-		{
-			name: "only a model-family row's reset matches the deadline",
-			report: resetAt => {
-				const tier = tierLimit("opus", 0);
-				return claudeReport([
-					sharedLimit("7d", "7d", 0, resetAt + 60 * 60_000),
-					{ ...tier, window: { id: "7d", label: "7d", resetsAt: resetAt } },
-				]);
-			},
-		},
-	];
-	for (const { name, report } of partialKeepCases) {
-		it(`keeps a global block from a reset-matching partial report when ${name}`, async () => {
-			const resetAt = Date.now() + 60 * 60_000;
-			const { storage, clearedScopes, blocks } = makeHarness(report(resetAt), "", { blockedUntilMs: resetAt });
-			storages.push(storage);
-			await storage.credentials.reload();
-
-			await storage.health.model("anthropic", { modelId: "claude-opus-5-5", reserveFraction: 0.1 });
-
-			expect(clearedScopes).not.toContain("");
-			expect(blocks.has("1:")).toBe(true);
-		});
-	}
-
-	describe("tier block on a report carrying only the shared weekly window", () => {
-		const now = new Date("2026-11-17T12:00:00Z").getTime();
-		const resetAt = now + 60 * 60_000;
+	describe("Fable block on a weekly-only report", () => {
+		const now = Date.parse("2026-11-17T12:00:00Z");
+		const reset = now + 3_600_000;
 		beforeEach(() => setSystemTime(now));
 		afterEach(() => setSystemTime());
 
-		it("heals once that window, whose reset the block carries, has room", async () => {
-			// A Fable 429 behind the shared weekly wall blocks `tier:fable` until
-			// that wall's reset; a report without the 5-hour window must lift it as
-			// it lifts the account-wide block, or failover never returns here.
-			const { storage, clearedScopes } = makeHarness(
-				claudeReport([sharedLimit("7d", "7d", 0.4, resetAt), tierLimit("fable", 0.8)]),
-				"tier:fable",
-				{ blockedUntilMs: resetAt },
-			);
-			storages.push(storage);
-			await storage.credentials.reload();
-
-			expect(await storage.keys.get("anthropic", "s-tier-reset-match", { modelId: "claude-fable-5-1" })).toBe(
-				"access-1",
-			);
-			expect(clearedScopes).toContain("tier:fable");
+		it.each([
+			["healthy", 0.4, 0.8, false, true],
+			["exhausted tier", 0, 1, false, false],
+			["header-only", 0, 0, true, false],
+		] as const)("judges %s evidence against the block reset", async (_, shared, tier, headers, healed) => {
+			const report = claudeReport([weekly(reset, shared), tierLimit("fable", tier, reset - 1_800_000)]);
+			const h = await fixture(headers ? fromHeaders(report) : report, fableScope, { blockedUntilMs: reset });
+			if (healed) expect(await h.key()).toBe("access-1");
+			else await h.health();
+			expect(h.clearedScopes).toEqual(healed ? [fableScope] : []);
+			expect(h.blocks.has(`1:${fableScope}`)).toBe(!healed);
 		});
-
-		const tierKeepCases: { name: string; report: () => UsageReport }[] = [
-			{
-				name: "its weekly row is exhausted",
-				report: () =>
-					claudeReport([sharedLimit("7d", "7d", 0, resetAt), tierLimit("fable", 1, resetAt - 30 * 60_000)]),
-			},
-			{
-				name: "it comes from rate-limit headers",
-				report: () => ({
-					...claudeReport([sharedLimit("7d", "7d", 0, resetAt), tierLimit("fable", 0)]),
-					metadata: { accountId: "account-1", source: "ratelimit-headers" },
-				}),
-			},
-		];
-		for (const { name, report } of tierKeepCases) {
-			it(`keeps it when ${name}`, async () => {
-				const { storage, clearedScopes, blocks } = makeHarness(report(), "tier:fable", { blockedUntilMs: resetAt });
-				storages.push(storage);
-				await storage.credentials.reload();
-
-				await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0.1 });
-
-				expect(clearedScopes).not.toContain("tier:fable");
-				expect(blocks.has("1:tier:fable")).toBe(true);
-			});
-		}
 	});
 
-	it("heals a stale account-wide block without claiming to clear an absent tier row", async () => {
-		const { storage, clearedScopes, probeCount } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0.1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-			"",
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude-fable-5-1",
-			reserveFraction: 0.1,
-		});
-
-		expect(probeCount()).toBe(1);
-		expect(clearedScopes).toEqual([""]);
-		expect(health.accounts[0]?.state).toBe("healthy");
-		expect(await storage.keys.get("anthropic", "global-heal", { modelId: "claude-fable-5-1" })).toBe("access-1");
+	it.each([false, true])("clears each actual usage block with a single probe (tier-block=%s)", async tier => {
+		const h = await fixture(healthyReport(), "");
+		if (tier) h.blocks.set(`1:${fableScope}`, Date.now() + 3_600_000);
+		const health = await h.health();
+		expect(h.probeCount()).toBe(1);
+		expect(health.accounts.find(account => account.credentialId === 1)?.state).toBe("healthy");
+		expect(new Set(h.clearedScopes)).toEqual(new Set(tier ? ["", fableScope] : [""]));
+		expect(h.blocks.size).toBe(0);
+		expect(await h.key()).toBe("access-1");
 	});
 
-	for (const scope of ["auth", "account-policy"]) {
-		it(`does not heal an independent ${scope} block`, async () => {
-			const { storage, probeCount, blocks } = makeHarness(
-				claudeReport([sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0), tierLimit("fable", 0)]),
-				scope,
-			);
-			storages.push(storage);
-			await storage.credentials.reload();
-			expect(await storage.keys.get("anthropic", "protected", { modelId: "claude-fable-5-1" })).toBe("access-2");
-			expect(blocks.has(`1:${scope}`)).toBe(true);
-			expect(probeCount()).toBe(0);
-		});
-	}
+	it.each(["auth", "account-policy"])("never probes or clears independent %s blocks", async scope => {
+		const h = await fixture(healthyReport(), scope);
+		expect(await h.key()).toBe("access-2");
+		expect(h.blocks.has(`1:${scope}`)).toBe(true);
+		expect(h.probeCount()).toBe(0);
+	});
 
-	for (const limits of [
-		[sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 1), tierLimit("fable", 0)],
-		[sharedLimit("5h", "5h", 0), tierLimit("fable", 0)],
-		[sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0), tierLimit("fable", 1)],
-	]) {
-		it("retains an account-wide block without complete healthy quota evidence", async () => {
-			const { storage, blocks, clearedScopes } = makeHarness(claudeReport(limits), "");
-			storages.push(storage);
-			await storage.credentials.reload();
-			await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0.1 });
-			expect(blocks.has("1:")).toBe(true);
-			expect(clearedScopes).toEqual([]);
-		});
-	}
+	it.each([
+		["spent weekly limit", 1, 0],
+		["missing weekly limit", undefined, 0],
+		["spent tier", 0, 1],
+	] as const)("keeps an account-wide block with %s", async (_, weekly, tier) => {
+		const h = await fixture(claudeReport(usage(0, weekly, tier)), "");
+		await h.health();
+		expect(h.blocks.has("1:")).toBe(true);
+		expect(h.clearedScopes).toEqual([]);
+	});
 
 	it("keeps a newly written block while live usage may lag the quota rejection", async () => {
-		const { storage, blocks } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0), tierLimit("fable", 0)]),
-			"",
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
+		const { storage, blocks } = await fixture(claudeReport(usage(0, 0, 0)), "");
 		await storage.limits.markReached("anthropic", "fresh", {
 			credentialId: 1,
 			modelId: "claude-opus-5-5",
@@ -485,11 +332,7 @@ describe("claude usage-block healing", () => {
 	});
 
 	it("adopts external reset deletion before selecting or merging another quota failure", async () => {
-		const { storage, blocks } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0), tierLimit("fable", 0)]),
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
+		const { storage, blocks } = await fixture(claudeReport(usage(0, 0, 0)));
 		await storage.limits.markReached("anthropic", "external", {
 			credentialId: 1,
 			modelId: "claude-fable-5-1",
@@ -507,53 +350,11 @@ describe("claude usage-block healing", () => {
 		expect(blocks.get("1:tier:fable")).toBeLessThan(Date.now() + 120_000);
 	});
 
-	it("keeps the block when the report predates it", async () => {
-		// A broker serves its retained last-good report for hours after `/usage`
-		// starts failing; those healthy limits describe the account before the
-		// 429 that blocked it.
-		const stale = claudeReport(
-			[sharedLimit("5h", "5h", 0.1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)],
-			Date.now() - 60 * 60_000,
-		);
-		const { storage, clearedScopes } = makeHarness(stale);
-		storages.push(storage);
-		await storage.credentials.reload();
-
-		await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0.1 });
-
-		expect(clearedScopes).not.toContain("tier:fable");
-		expect(await storage.keys.get("anthropic", "s-stale", { modelId: "claude-fable-5-1" })).toBe("access-2");
-	});
-
-	it("heals both stale account-wide and tier blocks", async () => {
-		const { storage, probeCount, blocks } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0.1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-		);
-		storages.push(storage);
-		blocks.set("1:", Date.now() + 60 * 60_000);
-		await storage.credentials.reload();
-
-		const health = await storage.health.model("anthropic", {
-			modelId: "claude-fable-5-1",
-			reserveFraction: 0.1,
-		});
-
-		expect(probeCount()).toBe(1);
-		expect(health.accounts.find(account => account.credentialId === 1)?.state).toBe("healthy");
-		expect(blocks.has("1:")).toBe(false);
-		expect(blocks.has("1:tier:fable")).toBe(false);
-	});
-
 	it("rotates a usage-limited session onto a sibling whose stale block live usage lifts", async () => {
 		// Every sibling looked blocked, so rotation reported no switch and the turn
 		// waited out the provider's multi-day retry-after, though the next resolve
 		// would have served the recovered account.
-		const { storage } = makeHarness(
-			claudeReport([sharedLimit("5h", "5h", 0.1), sharedLimit("7d", "7d", 0.2), tierLimit("fable", 0)]),
-			"",
-		);
-		storages.push(storage);
-		await storage.credentials.reload();
+		const { storage } = await fixture(healthyReport(), "");
 		storage.sessions.pin("anthropic", "s-rotate", 2);
 
 		const mark = await storage.limits.markReached("anthropic", "s-rotate", {
@@ -566,205 +367,115 @@ describe("claude usage-block healing", () => {
 		expect(await storage.keys.get("anthropic", "s-rotate", { modelId: "claude-sonnet-5-5" })).toBe("access-1");
 	});
 
-	describe("an account with no running 5-hour window", () => {
-		it("heals a stale account-wide block", async () => {
-			const { storage, blocks } = makeHarness(parsedReport(noSessionPayload(55)), "");
-			storages.push(storage);
-			await storage.credentials.reload();
+	it.each([
+		[55, false, true],
+		[100, false, false],
+		[55, true, false],
+	] as const)("judges weekly usage %s when the 5-hour field is omitted=%s", async (used, omit, healed) => {
+		const payload = noSessionPayload(used);
+		if (omit) delete payload.five_hour;
+		const h = await fixture(parsedReport(payload), "");
+		expect(await h.key(opus)).toBe(healed ? "access-1" : "access-2");
+		expect(h.blocks.has("1:")).toBe(!healed);
+	});
 
-			expect(await storage.keys.get("anthropic", "no-session", { modelId: "claude-opus-5-5" })).toBe("access-1");
-			expect(blocks.has("1:")).toBe(false);
-		});
-
-		it("keeps the block while the weekly window is spent", async () => {
-			const { storage, blocks } = makeHarness(parsedReport(noSessionPayload(100)), "");
-			storages.push(storage);
-			await storage.credentials.reload();
-
-			expect(await storage.keys.get("anthropic", "no-session-spent", { modelId: "claude-opus-5-5" })).toBe(
-				"access-2",
-			);
-			expect(blocks.has("1:")).toBe(true);
-		});
-
-		it("keeps the block when the 5-hour field is missing rather than null", async () => {
-			const { five_hour: _omitted, ...payload } = noSessionPayload(55);
-			const { storage, blocks } = makeHarness(parsedReport(payload), "");
-			storages.push(storage);
-			await storage.credentials.reload();
-
-			expect(await storage.keys.get("anthropic", "no-field", { modelId: "claude-opus-5-5" })).toBe("access-2");
-			expect(blocks.has("1:")).toBe(true);
-		});
-
-		it("clears the account-wide block after a weekly reset", () => {
-			expect(claudeResetClearedBlockScopes(["anthropic:7d"], parsedReport(noSessionPayload(55)))).toContain(
-				undefined,
-			);
-		});
+	it("clears the account-wide block after a weekly reset with no running session", () => {
+		expect(claudeResetClearedBlockScopes(["anthropic:7d"], parsedReport(noSessionPayload(55)))).toContain(undefined);
 	});
 });
 
+const mythosScope = "tier:mythos";
+const policyScope = `model-policy:${mythos}`;
+
+async function rotateMythos(
+	h: Pick<HealHarness, "storage" | "blocks"> & {
+		key(modelId: string, sessionId: string): Promise<string | undefined>;
+	},
+	session: string,
+	retryAfterMs: number,
+) {
+	const before429 = Date.now();
+	const rotation = await h.storage.limits.rotate("anthropic", session, {
+		apiKey: "access-1",
+		modelId: mythos,
+		error: new ProviderHttpError(
+			`429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}} retry-after-ms=${retryAfterMs}`,
+			429,
+		),
+	});
+	const after429 = Date.now();
+	expect(rotation.switched).toBe(true);
+	expect(await h.key(mythos, session)).toBe("access-2");
+	expect(h.blocks.has(`2:${mythosScope}`)).toBe(false);
+	const failedUntil = h.blocks.get(`1:${mythosScope}`);
+	expect(failedUntil).toBeGreaterThanOrEqual(before429 + retryAfterMs);
+	expect(failedUntil).toBeLessThanOrEqual(after429 + retryAfterMs);
+}
+
+const fableGauge = (session: number, weekly: number, tier: number, reset: number) =>
+	claudeReport(usage(session, weekly, tier, reset));
+
 describe("Claude Mythos rotation with a stale usable sibling", () => {
-	for (const hasSession of [false, true]) {
-		it(`serves B after A's 429 without restoring Mythos-denied C/D (${hasSession ? "running" : "inactive"} 5h window)`, async () => {
-			const modelId = "claude-mythos-5-2";
-			const modelScope = `model-policy:${modelId}`;
+	it.each([false, true])(
+		"serves B after A's 429 without restoring Mythos-denied C/D (active session=%s)",
+		async hasSession => {
 			const retryAfterMs = 77_000_000;
-			const reset = new Date(Date.now() + 60 * 60_000).toISOString();
-			const limits: Record<string, unknown>[] = [
-				{ kind: "weekly_all", percent: 20, resets_at: reset, scope: null, is_active: false },
-				{
-					kind: "weekly_scoped",
-					percent: 10,
-					resets_at: reset,
-					scope: { model: { id: null, display_name: "Mythos" }, surface: null },
-					is_active: true,
-				},
-			];
-			const payload: Record<string, unknown> = { ...noSessionPayload(20), limits };
+			const reset = new Date(Date.now() + 3_600_000).toISOString();
+			const payload = noSessionPayload(20, "Mythos", 10);
 			if (hasSession) {
 				payload.five_hour = { utilization: 10, resets_at: reset };
-				limits.push({ kind: "session", percent: 10, resets_at: reset, scope: null, is_active: false });
+				payload.limits.push({ kind: "session", percent: 10, resets_at: reset, scope: null, is_active: false });
 			}
 			const recovered = parsedReport(payload);
-			const healthy = claudeReport([
-				sharedLimit("5h", "5h", 0.1),
-				sharedLimit("7d", "7d", 0.2),
-				tierLimit("mythos", 0),
-			]);
-			const { storage, blocks } = makeHarness(recovered, "tier:mythos", {
+			const healthy = claudeReport([...usage(0.1, 0.2), tierLimit("mythos", 0)]);
+			const h = await fixture(recovered, mythosScope, {
 				reports: [healthy, recovered, healthy, healthy],
 				blockedCredentialId: 2,
 			});
-			try {
-				await storage.credentials.reload();
-				// Write entitlement blocks through the actual failure path, not
-				// by seeding the scope this regression is meant to protect.
-				const denial = new ProviderHttpError(
-					`404 {"type":"error","error":{"type":"not_found_error","message":"model: ${modelId}"}}`,
-					404,
-				);
-				for (const id of [3, 4]) {
-					await storage.limits.rotate("anthropic", "mythos-denial", {
-						error: denial,
-						apiKey: `access-${id}`,
-						modelId,
-					});
-				}
-
-				// An already active request on A need not rank/probe B first.
-				// B must still be stale when rotation judges sibling availability.
-				storage.sessions.pin("anthropic", "mythos-request", 1);
-				const first = await storage.keys.get("anthropic", "mythos-request", { modelId });
-				expect(first).toBe("access-1");
-				expect(blocks.has("2:tier:mythos")).toBe(true);
-				const before429 = Date.now();
-				const rotation = await storage.limits.rotate("anthropic", "mythos-request", {
-					apiKey: first,
-					modelId,
-					error: new ProviderHttpError(
-						`429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}} retry-after-ms=${retryAfterMs}`,
-						429,
-					),
+			const denial = new ProviderHttpError(
+				`404 {"type":"error","error":{"type":"not_found_error","message":"model: ${mythos}"}}`,
+				404,
+			);
+			for (const id of [3, 4]) {
+				await h.storage.limits.rotate("anthropic", "mythos-denial", {
+					error: denial,
+					apiKey: `access-${id}`,
+					modelId: mythos,
 				});
-				const after429 = Date.now();
-				expect(rotation.switched).toBe(true);
-				expect(await storage.keys.get("anthropic", "mythos-request", { modelId })).toBe("access-2");
-				expect(blocks.has("2:tier:mythos")).toBe(false);
-				expect(blocks.get("1:tier:mythos")).toBeGreaterThanOrEqual(before429 + retryAfterMs);
-				expect(blocks.get("1:tier:mythos")).toBeLessThanOrEqual(after429 + retryAfterMs);
-				for (const id of [3, 4]) {
-					expect(blocks.get(`${id}:${modelScope}`)).toBeGreaterThan(Date.now());
-					expect(blocks.has(`${id}:auth`)).toBe(false);
-					expect(blocks.has(`${id}:account-policy`)).toBe(false);
-					expect(blocks.has(`${id}:`)).toBe(false);
-				}
-
-				// A denial of Mythos must not disable the same OAuth row for Opus.
-				storage.sessions.pin("anthropic", "opus-request", 3);
-				expect(await storage.keys.get("anthropic", "opus-request", { modelId: "claude-opus-5-5" })).toBe(
-					"access-3",
-				);
-				expect(blocks.get(`3:${modelScope}`)).toBeGreaterThan(Date.now());
-				expect(blocks.get(`4:${modelScope}`)).toBeGreaterThan(Date.now());
-			} finally {
-				storage.close();
 			}
-		});
-	}
+			const session = "mythos-request";
+			h.storage.sessions.pin("anthropic", session, 1);
+			expect(await h.key(mythos, session)).toBe("access-1");
+			expect(h.blocks.has(`2:${mythosScope}`)).toBe(true);
+			await rotateMythos(h, session, retryAfterMs);
+			h.storage.sessions.pin("anthropic", "opus-request", 3);
+			expect(await h.key(opus, "opus-request")).toBe("access-3");
+			for (const id of [3, 4]) {
+				expect(h.blocks.get(`${id}:${policyScope}`)).toBeGreaterThan(Date.now());
+				for (const scope of ["auth", "account-policy", ""]) expect(h.blocks.has(`${id}:${scope}`)).toBe(false);
+			}
+		},
+	);
 
-	it("rotates onto a sibling whose model-scoped weekly counter is labelled with another family", async () => {
-		// Anthropic meters Mythos on the scoped weekly row it labels "Fable"; row 2 holds a stale tier:mythos block.
-		const modelId = "claude-mythos-5-2";
+	it("rotates to a sibling whose scoped weekly counter is labelled Fable", async () => {
 		const retryAfterMs = 186_987_000;
-		// The provider's hint is the binding row's reset countdown, so the report
-		// reset and the hint agree (as they did on the wire).
-		const failedReset = Date.now() + retryAfterMs;
-		const siblingReset = Date.now() + 74 * 60 * 60_000;
-		const failed = claudeReport([
-			sharedLimit("5h", "5h", 0),
-			sharedLimit("7d", "7d", 0.93, failedReset),
-			tierLimit("fable", 1, failedReset),
-		]);
-		const sibling = claudeReport([
-			sharedLimit("5h", "5h", 0.1, siblingReset),
-			sharedLimit("7d", "7d", 0.86, siblingReset),
-			tierLimit("fable", 0.05, siblingReset),
-		]);
-		const { storage, blocks } = makeHarness(failed, "tier:mythos", {
+		const siblingReset = Date.now() + 74 * 3_600_000;
+		const failed = fableGauge(0, 0.93, 1, Date.now() + retryAfterMs);
+		const sibling = fableGauge(0.1, 0.86, 0.05, siblingReset);
+		const h = await fixture(failed, mythosScope, {
 			reports: [failed, sibling],
 			blockedCredentialId: 2,
 			blockedUntilMs: siblingReset,
 		});
-		try {
-			await storage.credentials.reload();
-			expect(blocks.has("2:tier:mythos")).toBe(true);
-
-			const before = Date.now();
-			const rotation = await storage.limits.rotate("anthropic", "scoped-label", {
-				apiKey: "access-1",
-				modelId,
-				error: new ProviderHttpError(
-					`429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}} retry-after-ms=${retryAfterMs}`,
-					429,
-				),
-			});
-			const after = Date.now();
-			expect(rotation.switched).toBe(true);
-			expect(await storage.keys.get("anthropic", "scoped-label", { modelId })).toBe("access-2");
-			expect(blocks.has("2:tier:mythos")).toBe(false);
-			const failedUntil = blocks.get("1:tier:mythos");
-			expect(failedUntil).toBeGreaterThanOrEqual(before + retryAfterMs);
-			expect(failedUntil).toBeLessThanOrEqual(after + retryAfterMs);
-		} finally {
-			storage.close();
-		}
+		expect(h.blocks.has(`2:${mythosScope}`)).toBe(true);
+		await rotateMythos(h, "scoped-label", retryAfterMs);
 	});
 
-	it("skips an account whose model-scoped weekly counter is exhausted, whatever its label", async () => {
-		// The same gauge gates Mythos requests, so selection must not route a Mythos
-		// turn onto an account sitting at 100% of it and eat a 429 first. Row 2 is
-		// given the tighter shared weekly window, so only the scoped row can move
-		// the choice off row 1.
-		const modelId = "claude-mythos-5-2";
-		const reset = Date.now() + 52 * 60 * 60_000;
-		const failed = claudeReport([
-			sharedLimit("5h", "5h", 0, reset),
-			sharedLimit("7d", "7d", 0.9, reset),
-			tierLimit("fable", 1, reset),
-		]);
-		const sibling = claudeReport([
-			sharedLimit("5h", "5h", 0.1, reset),
-			sharedLimit("7d", "7d", 0.95, reset),
-			tierLimit("fable", 0.05, reset),
-		]);
-		const { storage } = makeHarness(failed, "", { reports: [failed, sibling], seedBlock: false });
-		try {
-			await storage.credentials.reload();
-			expect(await storage.keys.get("anthropic", "capped-scoped", { modelId })).toBe("access-2");
-		} finally {
-			storage.close();
-		}
+	it("skips the account with an exhausted Fable gauge even when its shared quota is better", async () => {
+		const reset = Date.now() + 52 * 3_600_000;
+		const failed = fableGauge(0, 0.9, 1, reset);
+		const sibling = fableGauge(0.1, 0.95, 0.05, reset);
+		const h = await fixture(failed, "", { reports: [failed, sibling], seedBlock: false });
+		expect(await h.key(mythos, "capped-scoped")).toBe("access-2");
 	});
 });

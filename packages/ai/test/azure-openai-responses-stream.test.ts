@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import {
 	type AzureOpenAIResponsesOptions,
 	streamAzureOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import type { Context, FetchImpl, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { assistant, sseResponse } from "./helpers/uai5";
 
 const azureModel: Model<"azure-openai-responses"> = buildModel({
 	id: "gpt-5-mini",
@@ -19,45 +20,21 @@ const azureModel: Model<"azure-openai-responses"> = buildModel({
 	maxTokens: 128000,
 });
 
-function createAbortedSignal(): AbortSignal {
-	const controller = new AbortController();
-	controller.abort();
-	return controller.signal;
-}
-
-function createSseResponse(events: unknown[]): Response {
-	const sse = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
-	const encoder = new TextEncoder();
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(encoder.encode(sse));
-			controller.close();
-		},
-	});
-	return new Response(stream, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
+const user = (content = "Say hello") => ({ role: "user" as const, content, timestamp: 0 });
+const azureOptions = { apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1" };
+const computer: Tool = {
+	name: "computer",
+	description: "Control the desktop",
+	parameters: { type: "object", properties: {} },
+	native: { type: "computer" },
+};
 
 function createAssistantMessage(text: string, textSignature?: string) {
-	return {
-		role: "assistant" as const,
-		content: [{ type: "text" as const, text, ...(textSignature ? { textSignature } : {}) }],
-		api: "azure-openai-responses" as const,
-		provider: "azure" as const,
-		model: "gpt-5-mini",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop" as const,
-		timestamp: Date.now(),
-	};
+	return assistant([{ type: "text", text, textSignature }], {
+		api: azureModel.api,
+		provider: azureModel.provider,
+		model: azureModel.id,
+	});
 }
 
 async function captureAzurePayload(
@@ -67,30 +44,29 @@ async function captureAzurePayload(
 ): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
 	streamAzureOpenAIResponses(model, context, {
-		apiKey: "test-key",
+		...azureOptions,
 		azureBaseUrl: model.baseUrl,
-		azureApiVersion: "v1",
 		...options,
-		signal: createAbortedSignal(),
+		signal: AbortSignal.abort(),
 		onPayload: payload => resolve(payload as Record<string, unknown>),
 	});
 	return promise;
 }
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
-
 describe("azure openai responses streaming", () => {
-	it("serializes each system prompt as an Azure Responses system input item for non-reasoning models", async () => {
-		const payload = await captureAzurePayload({
-			systemPrompt: ["First instruction", "", "Second instruction"],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		});
-
+	it.each([
+		[false, "system"],
+		[true, "developer"],
+	] as const)("serializes prompts for reasoning=%s as %s", async (reasoning, role) => {
+		const model = buildModel({
+			...azureModel,
+			reasoning,
+			compat: azureModel.compatConfig,
+		} as ModelSpec<"azure-openai-responses">);
+		const payload = await captureAzurePayload({ systemPrompt: ["First", "", "Second"], messages: [user()] }, model);
 		expect(payload.input).toEqual([
-			{ role: "system", content: "First instruction" },
-			{ role: "system", content: "Second instruction" },
+			{ role, content: "First" },
+			{ role, content: "Second" },
 			{ role: "user", content: [{ type: "input_text", text: "Say hello" }] },
 		]);
 	});
@@ -116,7 +92,7 @@ describe("azure openai responses streaming", () => {
 		};
 
 		const payload = await captureAzurePayload({
-			messages: [previous, { role: "user", content: "continue", timestamp: Date.now() }],
+			messages: [previous, user("continue")],
 		});
 		const input = payload.input as Array<Record<string, unknown>>;
 
@@ -130,9 +106,9 @@ describe("azure openai responses streaming", () => {
 
 	it("sends an async onPayload replacement body", async () => {
 		let capturedBody: Record<string, unknown> | undefined;
-		const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+		const fetchMock: FetchImpl = async (_input, init) => {
 			capturedBody = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
-			return createSseResponse([
+			return sseResponse([
 				{
 					type: "response.completed",
 					response: {
@@ -146,16 +122,14 @@ describe("azure openai responses streaming", () => {
 					},
 				},
 			]);
-		});
+		};
 
 		const result = await streamAzureOpenAIResponses(
 			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
+			{ messages: [user()] },
 			{
-				apiKey: "test-key",
-				fetch: fetchMock as unknown as typeof fetch,
-				azureBaseUrl: azureModel.baseUrl,
-				azureApiVersion: "v1",
+				...azureOptions,
+				fetch: fetchMock,
 				onPayload: async payload => ({
 					...(payload as Record<string, unknown>),
 					input: [{ role: "user", content: [{ type: "input_text", text: "replacement" }] }],
@@ -167,27 +141,6 @@ describe("azure openai responses streaming", () => {
 		expect(capturedBody?.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "replacement" }] }]);
 	});
 
-	it("uses developer role for Azure Responses reasoning model system prompts", async () => {
-		const reasoningModel: Model<"azure-openai-responses"> = buildModel({
-			...azureModel,
-			reasoning: true,
-			compat: azureModel.compatConfig,
-		} as ModelSpec<"azure-openai-responses">);
-		const payload = await captureAzurePayload(
-			{
-				systemPrompt: ["Reasoning instruction", "Second instruction"],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
-			reasoningModel,
-		);
-
-		expect(payload.input).toEqual([
-			{ role: "developer", content: "Reasoning instruction" },
-			{ role: "developer", content: "Second instruction" },
-			{ role: "user", content: [{ type: "input_text", text: "Say hello" }] },
-		]);
-	});
-
 	it("omits reasoning summaries when model compatibility disables them", async () => {
 		const model: Model<"azure-openai-responses"> = buildModel({
 			...azureModel,
@@ -195,11 +148,10 @@ describe("azure openai responses streaming", () => {
 			compat: { ...azureModel.compatConfig, supportsReasoningSummary: false },
 		} as ModelSpec<"azure-openai-responses">);
 
-		const payload = await captureAzurePayload(
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
-			model,
-			{ reasoning: "high", reasoningSummary: "detailed" },
-		);
+		const payload = await captureAzurePayload({ messages: [user()] }, model, {
+			reasoning: "high",
+			reasoningSummary: "detailed",
+		});
 
 		expect(payload.reasoning).toEqual({ effort: "high" });
 	});
@@ -208,7 +160,7 @@ describe("azure openai responses streaming", () => {
 		const payload = await captureAzurePayload(
 			{
 				systemPrompt: ["Cache-stable instruction"],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+				messages: [user()],
 			},
 			azureModel,
 			{ sessionId: "azure-session" },
@@ -222,48 +174,20 @@ describe("azure openai responses streaming", () => {
 	it("rewrites oneOf tool schemas to anyOf for Azure Responses", async () => {
 		const tool: Tool = {
 			name: "choose",
-			description: "choose a branch",
+			description: "Choose a branch",
 			parameters: {
 				type: "object",
-				properties: {
-					item: {
-						oneOf: [
-							{
-								type: "object",
-								properties: { kind: { const: "a" }, value: { type: "string" } },
-								required: ["kind", "value"],
-								additionalProperties: false,
-							},
-							{
-								type: "object",
-								properties: { kind: { const: "b" }, count: { type: "integer" } },
-								required: ["kind", "count"],
-								additionalProperties: false,
-							},
-						],
-					},
-				},
+				properties: { item: { oneOf: [{ type: "string" }, { type: "integer" }] } },
 				required: ["item"],
 			},
 		};
-
-		const payload = await captureAzurePayload({
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			tools: [tool],
-		});
-
-		const tools = payload.tools as Array<{ parameters: { properties: { item: Record<string, unknown> } } }>;
-		expect(tools[0].parameters.properties.item.oneOf).toBeUndefined();
-		expect(Array.isArray(tools[0].parameters.properties.item.anyOf)).toBe(true);
+		const payload = await captureAzurePayload({ messages: [user()], tools: [tool] });
+		const [wire] = payload.tools as unknown[];
+		expect(wire).toHaveProperty("parameters.properties.item.anyOf", [{ type: "string" }, { type: "integer" }]);
+		expect(wire).not.toHaveProperty("parameters.properties.item.oneOf");
 	});
 
 	it("serializes computer and its forced choice as a function on unsupported models", async () => {
-		const computer: Tool = {
-			name: "computer",
-			description: "Control the desktop",
-			parameters: { type: "object", properties: {} },
-			native: { type: "computer" },
-		};
 		const read: Tool = {
 			name: "read_file",
 			description: "Read a file",
@@ -271,7 +195,7 @@ describe("azure openai responses streaming", () => {
 		};
 		const payload = await captureAzurePayload(
 			{
-				messages: [{ role: "user", content: "Inspect", timestamp: Date.now() }],
+				messages: [user("Inspect")],
 				tools: [computer, read],
 			},
 			azureModel,
@@ -281,29 +205,18 @@ describe("azure openai responses streaming", () => {
 			expect.objectContaining({ type: "function", name: "computer" }),
 			expect.objectContaining({ type: "function", name: "read_file" }),
 		]);
-		expect(JSON.stringify(payload.tools)).not.toContain('{"type":"computer"}');
 		expect(payload.tool_choice).toEqual({ type: "function", name: "computer" });
 	});
 
 	it("serializes native GA computer and forced choice for a supported GPT-5.4 Azure model", async () => {
-		const supportedModel: Model<"azure-openai-responses"> = buildModel({
+		const supportedModel = buildModel({
+			...azureModel,
 			id: "gpt-5.4",
 			name: "GPT-5.4",
-			api: "azure-openai-responses",
-			provider: "azure",
-			baseUrl: azureModel.baseUrl,
 			reasoning: true,
 			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400_000,
-			maxTokens: 128_000,
-		});
-		const computer: Tool = {
-			name: "computer",
-			description: "Control the desktop",
-			parameters: { type: "object", properties: {} },
-			native: { type: "computer" },
-		};
+			compat: azureModel.compatConfig,
+		} as ModelSpec<"azure-openai-responses">);
 		const nativeItem = {
 			type: "message" as const,
 			role: "user" as const,
@@ -331,17 +244,16 @@ describe("azure openai responses streaming", () => {
 				include: ["computer_call_output.output.image_url", "reasoning.encrypted_content"],
 			},
 		);
-		expect(supportedModel.supportsComputerUse).toBe(true);
 		expect(payload.tools).toEqual([{ type: "computer" }]);
 		expect(payload.tool_choice).toEqual({ type: "computer" });
 		expect(payload.input).toEqual([nativeItem]);
 		expect(payload.include).toEqual(["computer_call_output.output.image_url", "reasoning.encrypted_content"]);
-		expect(JSON.stringify(payload)).not.toContain("display_width");
-		expect(JSON.stringify(payload)).not.toContain("display_height");
+		expect(payload.tools).not.toHaveProperty("0.display_width");
+		expect(payload.tools).not.toHaveProperty("0.display_height");
 
 		const gatewayPayload = await captureAzurePayload(
 			{
-				messages: [{ role: "user", content: "Inspect", timestamp: Date.now() }],
+				messages: [user("Inspect")],
 				tools: [computer],
 			},
 			supportedModel,
@@ -362,117 +274,44 @@ describe("azure openai responses streaming", () => {
 		expect(gatewayPayload.tool_choice).toEqual({ type: "function", name: "computer" });
 	});
 
-	it("surfaces nested response.failed provider errors", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			createSseResponse([
-				{
-					type: "response.failed",
-					response: {
-						error: { code: "server_error", message: "backend exploded" },
-					},
-				},
-			]),
-		);
-
+	it.each([
+		[
+			"response.failed",
+			{ error: { code: "server_error", message: "backend exploded" } },
+			"server_error: backend exploded",
+		],
+		["response.failed", { incomplete_details: { reason: "max_output_tokens" } }, "incomplete: max_output_tokens"],
+		[
+			"response.completed",
+			{ status: "failed", status_details: { error: { code: "server_error", message: "late failure" } } },
+			"server_error: late failure",
+		],
+	] as const)("surfaces %s: %j", async (type, response, errorMessage) => {
+		const fetch: FetchImpl = async () => sseResponse([{ type, response }]);
 		const result = await streamAzureOpenAIResponses(
 			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
-			{ apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1", fetch: fetchMock },
+			{ messages: [user()] },
+			{ ...azureOptions, fetch },
 		).result();
-
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("server_error: backend exploded");
+		expect(result.errorMessage).toContain(errorMessage);
 	});
 
-	it("surfaces response.failed incomplete reasons", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			createSseResponse([
-				{
-					type: "response.failed",
-					response: {
-						incomplete_details: { reason: "max_output_tokens" },
-					},
-				},
-			]),
-		);
-
-		const result = await streamAzureOpenAIResponses(
-			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
-			{ apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1", fetch: fetchMock },
-		).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("incomplete: max_output_tokens");
-	});
-
-	it("surfaces response.completed failed status_details errors", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			createSseResponse([
-				{
-					type: "response.completed",
-					response: {
-						status: "failed",
-						status_details: {
-							error: { code: "server_error", message: "backend exploded late" },
-						},
-					},
-				},
-			]),
-		);
-
-		const result = await streamAzureOpenAIResponses(
-			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
-			{ apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1", fetch: fetchMock },
-		).result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("server_error: backend exploded late");
-	});
-	it("preserves assistant message phase when rebuilding fallback replay history", async () => {
+	it.each([
+		[JSON.stringify({ v: 1, id: "msg_final", phase: "final_answer" }), { id: "msg_final", phase: "final_answer" }],
+		["msg_legacy", { id: "msg_legacy" }],
+	] as const)("restores assistant replay metadata from %s", async (signature, metadata) => {
 		const payload = await captureAzurePayload({
-			messages: [
-				{ role: "user", content: "first user", timestamp: Date.now() },
-				createAssistantMessage(
-					"Commentary answer",
-					JSON.stringify({ v: 1, id: "msg_commentary", phase: "final_answer" }),
-				),
-				{ role: "user", content: "follow-up", timestamp: Date.now() },
-			],
+			messages: [user("first"), createAssistantMessage("answer", signature), user("follow-up")],
 		});
-
 		expect(payload.input).toEqual([
-			{ role: "user", content: [{ type: "input_text", text: "first user" }] },
+			{ role: "user", content: [{ type: "input_text", text: "first" }] },
 			{
 				type: "message",
 				role: "assistant",
-				content: [{ type: "output_text", text: "Commentary answer", annotations: [] }],
+				content: [{ type: "output_text", text: "answer", annotations: [] }],
 				status: "completed",
-				id: "msg_commentary",
-				phase: "final_answer",
-			},
-			{ role: "user", content: [{ type: "input_text", text: "follow-up" }] },
-		]);
-	});
-
-	it("keeps legacy plain-string text signatures when rebuilding fallback replay history", async () => {
-		const payload = await captureAzurePayload({
-			messages: [
-				{ role: "user", content: "first user", timestamp: Date.now() },
-				createAssistantMessage("Legacy answer", "msg_legacy"),
-				{ role: "user", content: "follow-up", timestamp: Date.now() },
-			],
-		});
-
-		expect(payload.input).toEqual([
-			{ role: "user", content: [{ type: "input_text", text: "first user" }] },
-			{
-				type: "message",
-				role: "assistant",
-				content: [{ type: "output_text", text: "Legacy answer", annotations: [] }],
-				status: "completed",
-				id: "msg_legacy",
+				...metadata,
 			},
 			{ role: "user", content: [{ type: "input_text", text: "follow-up" }] },
 		]);
