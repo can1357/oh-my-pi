@@ -26,81 +26,31 @@ export interface ReadableResult {
 
 /** Trim to non-empty string or undefined. */
 function normalize(text: string | null | undefined): string | undefined {
-	const trimmed = text?.trim();
-	return trimmed || undefined;
+	return text?.trim() || undefined;
 }
 
-let readabilityModule: typeof ReadabilityNs | undefined;
-async function loadReadability(): Promise<typeof ReadabilityNs> {
-	if (!readabilityModule) {
-		readabilityModule = await import("@oh-my-pi/pi-utils/readability");
-	}
-	return readabilityModule;
-}
+// Loaded on first extraction: the DOM and Readability modules stay off the startup path.
+let modules: Promise<[typeof DomNs, typeof ReadabilityNs]> | undefined;
 
-let domModule: typeof DomNs | undefined;
-async function loadDom(): Promise<typeof DomNs> {
-	if (!domModule) {
-		domModule = await import("@oh-my-pi/pi-utils/dom");
-	}
-	return domModule;
-}
-
-/**
- * Elements that end a line of rendered text, which `textContent` runs together. As in `innerText`,
- * `<p>` also leaves a blank line, `<br>` is one line break, and table cells are tab-separated.
- */
-const BLOCK_TAGS: Readonly<Record<string, true>> = {
-	ADDRESS: true,
-	ARTICLE: true,
-	ASIDE: true,
-	BLOCKQUOTE: true,
-	CAPTION: true,
-	DD: true,
-	DETAILS: true,
-	DIALOG: true,
-	DIV: true,
-	DL: true,
-	DT: true,
-	FIELDSET: true,
-	FIGCAPTION: true,
-	FIGURE: true,
-	FOOTER: true,
-	FORM: true,
-	H1: true,
-	H2: true,
-	H3: true,
-	H4: true,
-	H5: true,
-	H6: true,
-	HEADER: true,
-	HR: true,
-	LI: true,
-	MAIN: true,
-	NAV: true,
-	OL: true,
-	P: true,
-	PRE: true,
-	SECTION: true,
-	SUMMARY: true,
-	TABLE: true,
-	TR: true,
-	UL: true,
-};
+/** Elements that end a line of rendered text, which `textContent` runs together. */
+const BLOCK_TAG_NAMES =
+	"ADDRESS ARTICLE ASIDE BLOCKQUOTE CAPTION DD DETAILS DIALOG DIV DL DT FIELDSET FIGCAPTION FIGURE FOOTER FORM H1 H2 H3 H4 H5 H6 HEADER HR LI MAIN NAV OL P PRE SECTION SUMMARY TABLE TR UL";
+const BLOCK_TAGS = new Set(BLOCK_TAG_NAMES.split(" "));
 /** Never rendered as text; skipped below the extraction root. */
-const SKIP_TAGS: Readonly<Record<string, true>> = { SCRIPT: true, STYLE: true, NOSCRIPT: true, TEMPLATE: true };
+const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 
 /**
- * Text of a subtree with line breaks where the document has block boundaries.
- * Whitespace outside `<pre>` is collapsed the way a renderer collapses it;
+ * Text of a subtree with line breaks where the document has block boundaries. As in
+ * `innerText`, `<p>` also leaves a blank line, `<br>` is one line break, and table cells
+ * are tab-separated. Whitespace outside `<pre>` is collapsed the way a renderer collapses it;
  * `<pre>` keeps its indentation and blank lines. A raw-text root (`<script>`,
  * `<template>`, …) returns its text as is. Only trailing whitespace is trimmed,
  * so a leading empty-cell tab keeps the first row's columns aligned.
  */
 function blockText(root: DomNs.Element): string {
-	if (SKIP_TAGS[root.tagName.toUpperCase()]) return (root.textContent ?? "").trimEnd();
+	if (SKIP_TAGS.has(root.tagName.toUpperCase())) return (root.textContent ?? "").trimEnd();
 	// Parts are never empty, so the last part's last character is the output's.
 	// Only the last parts are ever rewritten, which keeps the walk linear.
 	const parts: string[] = [];
@@ -135,7 +85,7 @@ function blockText(root: DomNs.Element): string {
 		}
 		if (node.nodeType !== ELEMENT_NODE) return;
 		const tag = (node as DomNs.Element).tagName.toUpperCase();
-		if (node !== root && SKIP_TAGS[tag]) return;
+		if (node !== root && SKIP_TAGS.has(tag)) return;
 		if (tag === "BR") {
 			if (parts.length > 0) pendingBreaks++;
 			return;
@@ -146,7 +96,7 @@ function blockText(root: DomNs.Element): string {
 			if (cellsInRow > 0) append("\t");
 			cellsInRow++;
 		}
-		const breaks = tag === "P" ? 2 : BLOCK_TAGS[tag] ? 1 : 0;
+		const breaks = tag === "P" ? 2 : BLOCK_TAGS.has(tag) ? 1 : 0;
 		pendingBreaks = Math.max(pendingBreaks, breaks);
 		for (const child of node.childNodes) walk(child, pre || tag === "PRE");
 		pendingBreaks = Math.max(pendingBreaks, breaks);
@@ -167,7 +117,8 @@ export async function extractReadableFromHtml(
 	format: ReadableFormat,
 	options: ReadableExtractOptions = {},
 ): Promise<ReadableResult | null> {
-	const [{ parseHTML, Element }, { Readability }] = await Promise.all([loadDom(), loadReadability()]);
+	modules ??= Promise.all([import("@oh-my-pi/pi-utils/dom"), import("@oh-my-pi/pi-utils/readability")]);
+	const [{ parseHTML, Element }, { Readability }] = await modules;
 	const { document } = parseHTML(html);
 	const selected = options.selector ? document.querySelector(options.selector) : null;
 	if (options.selector && !selected) return null;
@@ -186,12 +137,7 @@ export async function extractReadableFromHtml(
 				format,
 				format === "text" && content ? blockText(content) : article.textContent?.trim(),
 				() => content?.innerHTML,
-				{
-					title: article.title,
-					byline: article.byline,
-					excerpt: article.excerpt,
-					length: article.length,
-				},
+				article,
 				options,
 			);
 			if (result) return result;
@@ -202,11 +148,9 @@ export async function extractReadableFromHtml(
 	const candidates = selected
 		? [selected]
 		: [
-				document.querySelector("[data-pagefind-body]"),
-				document.querySelector("main article"),
-				document.querySelector("article"),
-				document.querySelector("main"),
-				document.querySelector("[role='main']"),
+				...["[data-pagefind-body]", "main article", "article", "main", "[role='main']"].map(css =>
+					document.querySelector(css),
+				),
 				document.body,
 			];
 	for (const el of candidates) {
@@ -214,18 +158,8 @@ export async function extractReadableFromHtml(
 		const innerHTML = el.innerHTML?.trim();
 		const textContent = format === "text" ? blockText(el) : el.textContent?.trim();
 		if (!innerHTML || !textContent) continue;
-		const result = await toReadableResult(
-			url,
-			format,
-			textContent,
-			() => innerHTML,
-			{
-				title: document.title,
-				excerpt: textContent.slice(0, 240),
-				length: textContent.length,
-			},
-			options,
-		);
+		const meta = { title: document.title, excerpt: textContent.slice(0, 240) };
+		const result = await toReadableResult(url, format, textContent, () => innerHTML, meta, options);
 		if (result) return result;
 	}
 
@@ -235,14 +169,6 @@ export async function extractReadableFromHtml(
 function markdownHeading(line: string): { level: number; title: string } | null {
 	const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
 	return match ? { level: match[1]!.length, title: match[2]! } : null;
-}
-
-/** Reduce Markdown to heading lines while preserving heading levels. */
-export function extractMarkdownOutline(markdown: string): string {
-	return markdown
-		.split("\n")
-		.filter(line => markdownHeading(line) !== null)
-		.join("\n");
 }
 
 /** Keep complete Markdown sections selected by a heading substring. */
@@ -281,40 +207,35 @@ function markdownToPlainText(markdown: string): string {
 		.trim();
 }
 
-/** Markdown-derived content for Markdown output or a filtered/outlined view; undefined once a step leaves nothing. */
-async function markdownContent(
-	format: ReadableFormat,
-	text: string | undefined,
-	htmlContent: string | null | undefined,
-	options: ReadableExtractOptions,
-): Promise<string | undefined> {
-	let processedMarkdown = normalize((await renderHtml(htmlContent ?? "", { mode: "full" })).trim()) ?? text;
-	if (!processedMarkdown) return undefined;
-	if (options.filter) processedMarkdown = normalize(filterMarkdownSections(processedMarkdown, options.filter));
-	if (!processedMarkdown) return undefined;
-	if (options.outline) processedMarkdown = normalize(extractMarkdownOutline(processedMarkdown));
-	if (!processedMarkdown) return undefined;
-	// Plain text only gets here with a filter.
-	return options.outline || format === "markdown" ? processedMarkdown : markdownToPlainText(processedMarkdown);
-}
-
 /** Shared builder for both extraction paths. */
 async function toReadableResult(
 	url: string,
 	format: ReadableFormat,
 	textContent: string | null | undefined,
 	htmlContent: () => string | null | undefined,
-	meta: { title?: string | null; byline?: string | null; excerpt?: string | null; length?: number | null },
+	meta: { title?: string | null; byline?: string | null; excerpt?: string | null },
 	options: ReadableExtractOptions,
 ): Promise<ReadableResult | null> {
 	// Text-format content is `blockText` output, already free of leading whitespace except a
 	// first-cell tab or `<pre>` indentation, both of which are content.
 	const text = format === "text" ? textContent?.trimEnd() || undefined : normalize(textContent);
+	let content = text;
 	// Unfiltered plain text is `text` itself; rendering Markdown would only repeat its emptiness check.
-	const content =
-		format === "text" && !options.filter && !options.outline
-			? text
-			: await markdownContent(format, text, htmlContent(), options);
+	if (format === "markdown" || options.filter || options.outline) {
+		content = normalize(await renderHtml(htmlContent() ?? "", { mode: "full" })) ?? text;
+		if (content && options.filter) content = normalize(filterMarkdownSections(content, options.filter));
+		if (content && options.outline) {
+			// Keep only heading lines, preserving their levels.
+			content = normalize(
+				content
+					.split("\n")
+					.filter(line => markdownHeading(line) !== null)
+					.join("\n"),
+			);
+		}
+		// Plain text only gets here with a filter.
+		if (content && format === "text" && !options.outline) content = markdownToPlainText(content);
+	}
 	if (!content) return null;
 	return {
 		url,

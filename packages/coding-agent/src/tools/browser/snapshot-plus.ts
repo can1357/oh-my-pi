@@ -1,30 +1,14 @@
 import { type ActNode, lineIndent, nestIndentedLines } from "../act/candidates";
 
 /** Roles a user operates directly; the snapshot's `interactive` filter keeps these and the path to them. */
-export const INTERACTIVE_ROLES: Readonly<Record<string, true>> = {
-	button: true,
-	link: true,
-	textbox: true,
-	combobox: true,
-	listbox: true,
-	checkbox: true,
-	radio: true,
-	tab: true,
-	menuitem: true,
-	menuitemcheckbox: true,
-	menuitemradio: true,
-	slider: true,
-	switch: true,
-	option: true,
-	spinbutton: true,
-	searchbox: true,
-};
+export const INTERACTIVE_ROLES: Readonly<Record<string, true>> = Object.fromEntries(
+	"button link textbox combobox listbox checkbox radio tab menuitem menuitemcheckbox menuitemradio slider switch option spinbutton searchbox"
+		.split(" ")
+		.map(role => [role, true]),
+);
 
-const EMPTY_STRUCTURAL_ROLES: Readonly<Record<string, true>> = {
-	generic: true,
-	none: true,
-	group: true,
-};
+/** Unnamed wrappers `compact` may drop when they hold no interactive descendants. */
+const EMPTY_STRUCTURAL_ROLES = new Set(["generic", "none", "group"]);
 
 /** Snapshot post-processing switches independent of Playwright's renderer. */
 export interface SnapshotPostProcessOptions {
@@ -58,33 +42,23 @@ interface SnapshotLine {
 	role?: string;
 	name: string;
 	children: SnapshotLine[];
-	interactive: boolean;
+	/** The node itself or any descendant is an interactive control. */
 	containsInteractive: boolean;
 }
 
-function parseSnapshotLine(text: string): SnapshotLine {
-	const body = text.trimStart().replace(/^-[ \t]*/, "");
-	const role = /^([a-z][\w-]*)\b/i.exec(body)?.[1]?.toLowerCase();
-	const rest = role ? body.slice(role.length) : body;
-	const name = rest
-		.replace(/\[[^\]]*\]/g, "")
-		.replace(/:\s*$/, "")
-		.trim()
-		.replace(/^(?:""|'')$/, "");
-	const interactive = role ? INTERACTIVE_ROLES[role] === true : false;
-	return {
-		text,
-		indent: lineIndent(text),
-		role,
-		name,
-		children: [],
-		interactive,
-		containsInteractive: interactive,
-	};
-}
-
+/** Parse indented snapshot YAML into a line tree, marking each node holding an interactive control. */
 function parseSnapshot(snapshot: string): SnapshotLine[] {
-	const roots = nestIndentedLines(snapshot, parseSnapshotLine);
+	const roots = nestIndentedLines(snapshot, (text): SnapshotLine => {
+		const body = text.trimStart().replace(/^-[ \t]*/, "");
+		const role = /^([a-z][\w-]*)\b/i.exec(body)?.[1]?.toLowerCase();
+		const name = (role ? body.slice(role.length) : body)
+			.replace(/\[[^\]]*\]/g, "")
+			.replace(/:\s*$/, "")
+			.trim()
+			.replace(/^(?:""|'')$/, "");
+		const interactive = role !== undefined && INTERACTIVE_ROLES[role] === true;
+		return { text, indent: lineIndent(text), role, name, children: [], containsInteractive: interactive };
+	});
 	const mark = (node: SnapshotLine): boolean => {
 		for (const child of node.children) node.containsInteractive = mark(child) || node.containsInteractive;
 		return node.containsInteractive;
@@ -114,15 +88,14 @@ function renderSnapshot(
 		const promote =
 			options.compact &&
 			node.role !== undefined &&
-			EMPTY_STRUCTURAL_ROLES[node.role] === true &&
+			EMPTY_STRUCTURAL_ROLES.has(node.role) &&
 			!node.name &&
 			!node.containsInteractive;
 		if (promote) {
 			output.push(...renderSnapshot(node.children, options, hrefs, indent));
 			continue;
 		}
-		const trimmed = node.text.trimStart();
-		output.push(`${" ".repeat(indent)}${appendHref(trimmed, node.role, hrefs)}`);
+		output.push(`${" ".repeat(indent)}${appendHref(node.text.trimStart(), node.role, hrefs)}`);
 		if (node.children.length > 0) {
 			const originalStep = Math.max(2, node.children[0]!.indent - node.indent);
 			output.push(...renderSnapshot(node.children, options, hrefs, indent + originalStep));
@@ -140,8 +113,7 @@ export function postProcessAriaSnapshot(
 	if (!options.interactive && !options.compact && !options.urls) return snapshot;
 	const roots = parseSnapshot(snapshot);
 	if (roots.length === 0) return snapshot;
-	const rendered = renderSnapshot(roots, options, options.urls ? hrefs : {}, roots[0]!.indent);
-	return rendered.join("\n");
+	return renderSnapshot(roots, options, options.urls ? hrefs : {}, roots[0]!.indent).join("\n");
 }
 
 const NODE_KEY = /^(\/?[a-z][\w-]*)(?: ("(?:[^"\\]|\\.)*"))?((?: \[[^\]]*\])*)/i;
@@ -206,22 +178,14 @@ export function collectAriaSnapshotRefs(snapshot: string): string[] {
 /** Build a stable baseline key excluding the `diff` output-mode switch. */
 export function ariaSnapshotBaselineKey(
 	selector: string | undefined,
-	options: SnapshotPostProcessOptions & {
-		depth?: number;
-		boxes?: boolean;
-	},
+	options: SnapshotPostProcessOptions & { depth?: number; boxes?: boolean },
 ): string {
-	return JSON.stringify({
-		selector: selector ?? null,
-		depth: options.depth ?? null,
-		boxes: options.boxes ?? false,
-		interactive: options.interactive ?? false,
-		compact: options.compact ?? false,
-		urls: options.urls ?? false,
-	});
+	const { depth = null, boxes = false, interactive = false, compact = false, urls = false } = options;
+	return JSON.stringify({ selector: selector ?? null, depth, boxes, interactive, compact, urls });
 }
 
-function unifiedReplacement(oldText: string, newText: string, context = 3): string {
+/** One unified-diff hunk replacing the changed middle of `oldText`, with up to three context lines. */
+function unifiedReplacement(oldText: string, newText: string): string {
 	const oldLines = oldText.split("\n");
 	const newLines = newText.split("\n");
 	let prefix = 0;
@@ -233,18 +197,17 @@ function unifiedReplacement(oldText: string, newText: string, context = 3): stri
 		oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
 	)
 		suffix++;
-	const contextStart = Math.max(0, prefix - context);
+	const start = Math.max(0, prefix - 3);
 	const oldChangeEnd = oldLines.length - suffix;
 	const newChangeEnd = newLines.length - suffix;
-	const contextEndCount = Math.min(context, suffix);
-	const oldEnd = oldChangeEnd + contextEndCount;
-	const newEnd = newChangeEnd + contextEndCount;
-	const lines = [`@@ -${contextStart + 1},${oldEnd - contextStart} +${contextStart + 1},${newEnd - contextStart} @@`];
-	for (let i = contextStart; i < prefix; i++) lines.push(` ${oldLines[i]}`);
-	for (let i = prefix; i < oldChangeEnd; i++) lines.push(`-${oldLines[i]}`);
-	for (let i = prefix; i < newChangeEnd; i++) lines.push(`+${newLines[i]}`);
-	for (let i = 0; i < contextEndCount; i++) lines.push(` ${oldLines[oldChangeEnd + i]}`);
-	return lines.join("\n");
+	const after = Math.min(3, suffix);
+	return [
+		`@@ -${start + 1},${oldChangeEnd + after - start} +${start + 1},${newChangeEnd + after - start} @@`,
+		...oldLines.slice(start, prefix).map(line => ` ${line}`),
+		...oldLines.slice(prefix, oldChangeEnd).map(line => `-${line}`),
+		...newLines.slice(prefix, newChangeEnd).map(line => `+${line}`),
+		...oldLines.slice(oldChangeEnd, oldChangeEnd + after).map(line => ` ${line}`),
+	].join("\n");
 }
 
 /** Update one keyed snapshot baseline and return its compact revision result. */
@@ -255,17 +218,12 @@ export function diffAriaSnapshot(
 	snapshot: string,
 ): AriaSnapshotDiffResult {
 	const previous = baselines.get(key);
-	if (!previous) {
-		baselines.set(key, { url, revision: 1, snapshot });
-		return { status: "full", revision: 1, snapshot };
-	}
-	if (previous.url === url && previous.snapshot === snapshot) {
+	if (previous?.url === url && previous.snapshot === snapshot)
 		return { status: "unchanged", revision: previous.revision };
-	}
-	const revision = previous.revision + 1;
+	const revision = (previous?.revision ?? 0) + 1;
 	baselines.set(key, { url, revision, snapshot });
-	if (previous.url !== url) return { status: "full", revision, snapshot };
-	const delta = unifiedReplacement(previous.snapshot, snapshot);
+	// Without a same-page baseline, or when the delta is no shorter than the snapshot, send it whole.
+	const delta = previous?.url === url ? unifiedReplacement(previous.snapshot, snapshot) : snapshot;
 	if (delta.length >= snapshot.length) return { status: "full", revision, snapshot };
-	return { status: "delta", revision, baseRevision: previous.revision, delta };
+	return { status: "delta", revision, baseRevision: revision - 1, delta };
 }
