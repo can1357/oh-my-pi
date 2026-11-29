@@ -17,6 +17,10 @@
 - `ask` can put rapid-fire yes/no questions as a `<booldeck>` deck of `<card>`s with pictures, SVG or Mermaid diagrams: swipe right for yes, left for no, up to skip, with undo. Tern lets you throw cards with the pointer; the terminal draws them as 3D ASCII cards that tilt, fly off and settle, decided with ←/→/↑. Answers arrive as `true`/`false` per card.
 - `ask` forms draw `<pre class="mermaid">` diagrams, and the terminal now draws `<img>` pictures instead of naming them.
 - `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+- Added opt-in `tier.autoFastMode` and `tier.autoFastModeDurationMinutes` settings for temporary priority processing after primary-session user prompts ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Added a blocked fast-mode status for provider refusals and ineligible accounts, with `/fast status` reporting the same state ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Added Anthropic priority entitlement to usage reports so automatic fast mode skips known-ineligible accounts ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Added OpenAI priority downgrade detection without treating Codex service-tier echoes as served-tier evidence ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
 
 ### Changed
 
