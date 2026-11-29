@@ -890,16 +890,12 @@ export interface TspPickerProps {
 	 */
 	search?: "head" | "list" | "none" | "bar";
 	/**
-	 * Which way the list reads from a `"bar"` search: `"down"` (default), or `"up"`: the first item lives in the bar
-	 * instead of a row, so while it is `selected` no row is lit, and the bar dims it while another row is; the other
-	 * entries go up from the bar, groups and their items last first, and the sheet always rises from its anchor. The
-	 * program's up key then walks away from the bar, down back toward it.
+	 * Which way the list reads from a `"bar"` search: `"down"` (default), or `"up"`: the first item is the bottom row,
+	 * by the bar, the entries going up from it, groups and their items last first, and the sheet always rises from its
+	 * anchor. The program's up key then walks away from the bar, down back toward it.
 	 */
 	flow?: "down" | "up";
-	/**
-	 * What accepting the bar's item (the `selected` one; with `flow: "up"` the first) adds after `query` as typed
-	 * (`crat` → `es/`): a `"bar"` search draws it dim after the query.
-	 */
+	/** What accepting the `selected` item adds after `query` as typed (`crat` → `es/`): a `"bar"` search draws it dim after the query. */
 	completion?: string;
 	/** How tall rows run: regular (default), or `"snug"`: 30px rows and 26px group headers, the chrome tightened to match. Ignored on a phone. */
 	density?: "regular" | "snug";
