@@ -34,6 +34,7 @@ import { vocalizer } from "../../tts/vocalizer";
 import { collapsesPaste } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
+import { draftAddress } from "../../ui/composer/address";
 import { combineAtomizers, FOCUS_ACTION } from "../../ui/composer/composer";
 import { mentionChipAtomizer } from "../../ui/composer/mention-chips";
 import { modelMentionAtomizer } from "../../ui/composer/model-mention-chips";
@@ -576,7 +577,8 @@ export class InputController {
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
-			this.handleInterrupt();
+			// A draft addressed to an agent drops its address first; the next Esc interrupts.
+			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 			return true;
 		}
 		if (km.matches(key, "app.clear")) {
@@ -1210,6 +1212,28 @@ export class InputController {
 				parsePythonCommandInput(text) === undefined
 			) {
 				if (text) await this.#submitBtwFollowUp(text);
+				return;
+			}
+
+			// A draft that starts with an agent's mention goes to that agent as the user's message,
+			// without moving the view (a parked agent revives).
+			const address = draftAddress(text);
+			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
+				const body = text.slice(address.bodyFrom).trim();
+				// A bare address sends nothing: keep it for the message to come.
+				if (!body && !hasPendingImages) {
+					this.ctx.composer.addressTo(address.id);
+					return;
+				}
+				const images = hasPendingImages ? [...this.ctx.composer.pendingImages] : undefined;
+				this.#clearDraft(text);
+				try {
+					await this.ctx.sendToAgent(address.id, body, images);
+				} catch (error) {
+					if (images) this.#setPendingImages(images);
+					this.ctx.composer.setCollapsedText(text);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
 				return;
 			}
 

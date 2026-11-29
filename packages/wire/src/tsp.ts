@@ -124,6 +124,11 @@ export interface TspSpan {
 	s?: string;
 	fx?: TspEffect;
 	href?: string;
+	/**
+	 * On a fleet mark (an `md` mark whose `href` is `agent://<id>` or `job://<id>`): the item's state, drawn as
+	 * its glyph and word color. A click on the chip sends `fleet.thread=<id>` on the `md` node.
+	 */
+	status?: TspTrayStatus;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -264,11 +269,37 @@ export interface TspColProps {
 	acted?: number;
 	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
 	look?: boolean;
+	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
+	start?: number;
+	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
+	now?: number;
+	/** On `omp.tape`: the cursor follows the live edge. */
+	follow?: boolean;
+	/** On `omp.tape.lane`: the item's name. */
+	name?: string;
+	/** On `omp.tape.lane`: what the lane stands for. */
+	kind?: TspFleetKind;
+	/** On `omp.tape.lane`: a dim line after its name (`6m 08s · $0.34`, `bg_4 · bash`). */
+	meta?: string;
 }
 /** What an `omp.tray.card` stands for. */
 export type TspTrayItem = "agent" | "job" | "done";
-/** The state of an `omp.tray.card`. */
-export type TspTrayStatus = "queued" | "running" | "done" | "failed" | "stopped";
+/**
+ * The state of a fleet item (an `omp.tray.card`, an `omp.tape.lane`, a receipt, a mention), in urgency
+ * order: `failed` (▲), `queued` (○), `running` (●), `done` (✓), `stopped` (■, killed, cancelled or aborted).
+ */
+export type TspTrayStatus = "failed" | "queued" | "running" | "done" | "stopped";
+/** What a fleet item is: a subagent or a background job. */
+export type TspFleetKind = "agent" | "job";
+/** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
+export type TspTapeState = "run" | "ok" | "err";
+/** What an `omp.tape.span` acted on: a door the Tape's inspector opens (a file at the pane's cwd, a thread, a URL). */
+export interface TspFleetTarget {
+	kind: "file" | "agent" | "job" | "url";
+	value: string;
+	/** A file's line, 1-based. */
+	line?: number;
+}
 /**
  * The main agent on `omp.tray`: `idle` once it has yielded (no turn runs, or the run waits only on
  * outside work); `waiting` while every call it executes only blocks on its agents or jobs (a `wait`,
@@ -281,12 +312,26 @@ export interface TspRowProps {
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
 	justify?: "start" | "between" | "end";
 	wrap?: boolean;
-	/** On `omp.tray.ev`: how the operation went, or `run` while it is in flight. */
-	state?: "ok" | "err" | "run";
-	/** On `omp.tray.done.item`: the finished agent's id. */
+	/** On `omp.tray.ev`, `omp.agent.tail` rows and `omp.tape.span`: how the operation went, or `run` while it is in flight. */
+	state?: TspTapeState;
+	/**
+	 * On `omp.tray.done.item`: the finished agent's id. On `omp.composer.to` and `omp.fleet.sent`: the
+	 * addressed agent's id.
+	 */
 	ref?: string;
-	/** On `omp.tray.done.item`: how the agent ended, which colors its dot. */
-	status?: "done" | "failed" | "stopped";
+	/**
+	 * On `omp.tray.done.item`: how the agent ended (`done`, `failed`, `stopped`), which colors its dot. On
+	 * `omp.composer.to`: the addressed agent's state.
+	 */
+	status?: TspTrayStatus;
+	/** On `omp.tape.span`: epoch ms it began. */
+	t0?: number;
+	/** On `omp.tape.span`: epoch ms it ended; absent while it is open. */
+	t1?: number;
+	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). */
+	label?: string;
+	/** On `omp.tape.span`: what it acted on. */
+	target?: TspFleetTarget;
 }
 export interface TspCardProps {
 	/** Header content, inline. */
@@ -1142,6 +1187,13 @@ export interface TspAgentProps {
 	depth?: number;
 	collapsible?: boolean;
 	collapsed?: boolean;
+	/**
+	 * Unfolded inline as a thread (`tray.thread`, a mention click): its children are `omp.agent.tail`,
+	 * `omp.agent.out` and `omp.agent.acts`.
+	 */
+	open?: boolean;
+	/** A counter bumped to ask the host to scroll the row into view and focus it (acted on a change, never on first sight). */
+	reveal?: number;
 }
 
 /**

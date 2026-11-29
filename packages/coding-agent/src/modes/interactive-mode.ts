@@ -17,6 +17,8 @@ import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
+import { type FleetRow, FleetThreads } from "./fleet-threads";
+import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
@@ -110,7 +112,7 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
-import type { AgentSessionHandle, AgentViewSession } from "../session/agent-session-handle";
+import { type AgentSessionHandle, type AgentViewSession, isAgentViewSession } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
@@ -118,7 +120,8 @@ import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { type CustomMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import type { ToolCall } from "../ui/transcript/tool-block";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { shiftImageMarkers } from "./view-model/prompt/composer-attachments";
@@ -430,7 +433,8 @@ import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
-import { deferredMaxRows, subagentEntries, TODO_COMPACT_ROWS, type WorkingSpec } from "../ui/dock";
+import { deferredMaxRows, subagentEntries, Tape, TODO_COMPACT_ROWS, type WorkingSpec } from "../ui/dock";
+import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { CodexResetFireworks, FIREWORKS_SHEET } from "../ui/overlays/panels/codex-reset-fireworks";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
@@ -946,6 +950,63 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.#trayShown()) this.#scheduleTraySync();
 		});
 	}
+	/** The tool calls of the shown transcript, in order. */
+	*#shownToolCalls(): Iterable<ToolCall> {
+		for (const block of untrack(this.shell.transcript.blocks)) {
+			const entry = this.#presenter.transcriptEntry(block);
+			if (entry?.kind === "tool" && entry.tool.call) yield entry.tool.call;
+		}
+	}
+
+	/**
+	 * Draw a fleet row at the end of the main transcript now (when it is shown) and record it in the
+	 * session as a display-only message: mid-run the session saves it at the turn's end, where the
+	 * live row stands in for it until a rebuild draws the record.
+	 */
+	#recordFleetRow(row: FleetRow): void {
+		const payload = { customType: row.customType, content: row.content, display: true, details: row.details };
+		if (this.focusedAgentId === undefined) {
+			const message: CustomMessage = { role: "custom", ...payload, excludeFromContext: true, timestamp: Date.now() };
+			const block = this.#presenter.presentMessage(message);
+			if (block) this.#fleetRows.set(row.details.fleetId, block);
+		}
+		this.session
+			.sendCustomMessage({ ...payload, excludeFromContext: true })
+			.catch((error: unknown) => logger.warn("Fleet row not recorded", { error: String(error) }));
+	}
+
+	/**
+	 * A fleet button's act on its item: tray acts (`tray.thread`, `tray.stop`, `tray.retry`, …) and
+	 * a mention's `fleet.thread` go to the tray feed; `agent.steer` addresses the draft to the
+	 * agent; `agent.fold` folds its thread. A terminal sends `act=value` in one string.
+	 */
+	#onFleetAction(act: string, value: string | undefined): void {
+		const split = value === undefined ? act.indexOf("=") : -1;
+		const name = split < 0 ? act : act.slice(0, split);
+		const ref = split < 0 ? (value ?? "") : act.slice(split + 1);
+		if (!ref) return;
+		switch (name) {
+			case "fleet.thread":
+				this.#tray.act("tray.thread", ref);
+				return;
+			case "agent.steer":
+				this.#steerAgent(ref);
+				return;
+			case "agent.fold":
+				this.#fleet.fold(ref);
+				return;
+			default:
+				if (name.startsWith("tray.")) this.#tray.act(name, ref);
+		}
+	}
+
+	/** Steer agent `id` (a thread's or card's Steer): address the draft to it and put the keys there. */
+	#steerAgent(id: string): void {
+		if (!this.isAddressable(id)) return;
+		this.composer.addressTo(id);
+		this.#selectorController.focusActiveEditorArea();
+	}
+
 	/** Whether a native host advertising `tray` draws this session. */
 	#trayShown(): boolean {
 		return this.shell.native() && this.shell.host?.feature("tray") === true;
@@ -986,6 +1047,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#releaseTray(): void {
 		this.#trayJobsListener?.unsubscribe();
 		this.#trayJobsListener = undefined;
+		this.#showTapeSheet(false);
 		for (const unsubscribe of this.#traySessionWatches.values()) unsubscribe();
 		this.#traySessionWatches.clear();
 		if (this.#traySyncTimer) {
@@ -1031,8 +1093,95 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.#tray.syncMain();
 		}
 	}
-	/** Stop agent `id` for good from the tray, as cancelling its task job from the jobs sheet does. */
-	#stopTrayAgent(id: string): void {
+	/** Stop agent `id`'s current turn from the tray (`tray.stop`); the agent stays. */
+	#stopTrayTurn(id: string): void {
+		if (this.collabGuest) {
+			this.showWarning("Stopping a turn runs on the host's own session.");
+			return;
+		}
+		const handle = AgentRegistry.global().get(id)?.session;
+		if (!handle) return;
+		handle
+			.abort({ reason: USER_INTERRUPT_LABEL })
+			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+	}
+
+	/** Run failed agent `id` again from the tray (`tray.retry`): revive it and ask for a new run of its assignment. */
+	#retryTrayAgent(id: string, why: string): void {
+		if (this.collabGuest) {
+			this.showWarning("Retrying an agent runs on the host's own session.");
+			return;
+		}
+		const text = `Your last run failed${why ? `: ${why}` : ""}. Run your assignment again from the start.`;
+		AgentLifecycleManager.global()
+			.ensureLive(id)
+			.then(handle => handle.prompt(text))
+			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+	}
+
+	/**
+	 * Run failed job `id`'s command again from the tray (`tray.retry`): the main agent re-runs it in the
+	 * background, so the new job is its own, approved and watched as any of its calls.
+	 */
+	#retryTrayJob(id: string): void {
+		const job = this.session.asyncJobManager?.getJob(id);
+		const command = job?.process?.command;
+		if (!job || !command) {
+			this.showWarning(`Job ${id} has no command to run again.`);
+			return;
+		}
+		const fence = markdownFenceFor(command);
+		const text = `Re-run background job ${id} in the background, unchanged (it failed):\n${fence}sh\n${command}\n${fence}`;
+		const send = this.session.isStreaming ? this.session.followUp(text) : this.session.prompt(text);
+		Promise.resolve(send).catch((error: unknown) =>
+			this.showError(error instanceof Error ? error.message : String(error)),
+		);
+	}
+
+	/** Mount or take down the Tape's full sheet; it draws the tray model's Tape and sends its acts to the feed. */
+	#showTapeSheet(open: boolean): void {
+		if (!open) {
+			const handle = this.#tapeSheetHandle;
+			this.#tapeSheetHandle = undefined;
+			handle?.close();
+			return;
+		}
+		if (this.#tapeSheetHandle) return;
+		const tape = this.hud.tray.tape;
+		this.#tapeSheetHandle = showSheet(
+			this.shell,
+			{ role: "omp.overlay.tape", size: "full", modal: true },
+			() => jsx(Tape, { view: tape, onAction: (act: string, value: string) => this.#tray.act(act, value) }),
+			{
+				mouse: "off",
+				onClose: () => {
+					// Closed from outside the feed (Esc on the sheet, a replacement): the feed closes the Tape.
+					if (!this.#tapeSheetHandle) return;
+					this.#tapeSheetHandle = undefined;
+					if (this.#tray.tapeOpen) this.#tray.act("fleet.tape", "off");
+					this.#selectorController.focusActiveEditorArea();
+				},
+			},
+		);
+	}
+
+	/** `/hub` on a tray host: open the Tape; false elsewhere (the TUI keeps the Agent Hub). */
+	openFleetTape(): boolean {
+		if (!this.#trayShown()) return false;
+		this.#syncTray();
+		this.#tray.act("fleet.tape", "on");
+		return true;
+	}
+
+	/** `/jobs` on a tray host: move the keys into the glance; false elsewhere or with nothing on it. */
+	focusFleet(): boolean {
+		if (!this.#trayShown()) return false;
+		this.#syncTray();
+		return this.hud.tray.focusTray();
+	}
+
+	/** Kill agent `id` from the tray (`tray.kill`), as cancelling its task job from the jobs sheet does. */
+	#killTrayAgent(id: string): void {
 		const remote = this.collabGuest?.hubRemote;
 		if (remote) {
 			remote.kill(id);
@@ -1268,6 +1417,31 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.#trayShown()) this.#scheduleTraySync();
 		});
 	}
+	isAddressable(id: string): boolean {
+		if (this.collabGuest || id === MAIN_AGENT_ID || id === this.focusedAgentId) return false;
+		const ref = AgentRegistry.global().get(id);
+		return ref !== undefined && ref.kind === "sub";
+	}
+	async sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void> {
+		// A parked agent revives, as a message sent to it does; the view stays where it is.
+		const live = await AgentLifecycleManager.global().ensureLive(id);
+		if (!isAgentViewSession(live)) throw new Error(`Agent ${id} is homed on another thread: open it to message it.`);
+		const sent: FleetSentDetails = { fleetId: `sent:${id}:${Date.now().toString(36)}`, ref: id, text };
+		this.#recordFleetRow({ customType: FLEET_SENT_MESSAGE_TYPE, content: `You → ${id}: ${text}`, details: sent });
+		// Its turn runs on its own: the composer is free at once, as for any send to a peer.
+		live
+			.prompt(text, { streamingBehavior: "steer", ...(images && images.length > 0 ? { images: [...images] } : {}) })
+			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+	}
+	fleetRowShown(fleetId: string): boolean {
+		const block = this.#fleetRows.get(fleetId);
+		if (!block) return false;
+		this.#fleetRows.delete(fleetId);
+		return this.shell.transcript.blocks().includes(block);
+	}
+	drawsFleetReceipts(): boolean {
+		return this.#trayShown() && this.collabGuest === undefined;
+	}
 	focusParentSession(): Promise<void> {
 		return this.#focusController.focusParent();
 	}
@@ -1320,10 +1494,16 @@ export class InteractiveMode implements InteractiveModeContext {
 	#observerUiSyncTimer?: NodeJS.Timeout;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
+	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
+	readonly #fleet: FleetThreads;
+	/** Fleet rows (receipts, sent rows) drawn the moment they happened, by id, until the session records them. */
+	readonly #fleetRows = new Map<string, TranscriptBlock>();
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
 	readonly #trayReviving = new Set<string>();
 	readonly #trayMain = new TrayMainActivity(false);
 	#trayJobsListener: { manager: AsyncJobManagerApi; unsubscribe: () => void } | undefined;
+	/** The Tape's sheet while open. */
+	#tapeSheetHandle: OverlayHandle | undefined;
 	readonly #traySessionWatches = new Map<AgentSessionHandle, () => void>();
 	#traySyncTimer?: NodeJS.Timeout;
 	/** Active subagent descriptions the todo HUD last rendered with (joined). */
@@ -1451,6 +1631,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			retryKey: () => this.keybindings.keysFor("app.retry")[0] ?? "f5",
 		});
 		this.hud.status.onInterrupt = () => this.interruptFromPointer();
+		const host = this;
 		this.#messageEnv = {
 			expanded: () => this.#display.toolOutputExpanded(),
 			activityVisible: () => this.#display.toolActivity() !== "hidden",
@@ -1465,12 +1646,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			promptZones: promptZonesEnabled,
 			magicKeywords: () => enabledMagicKeywords(this.settings),
 			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
+			get fleet() {
+				return host.#fleet;
+			},
 		};
-		const host = this;
 		this.#presenter = new TranscriptPresenter({
 			shell: this.shell,
 			get viewSession() {
 				return host.viewSession;
+			},
+			get fleet() {
+				return host.#fleet;
 			},
 			display: this.#display,
 			pendingShellRuns: this.#frame.pendingShellRuns,
@@ -1507,10 +1693,16 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.focusAgentSession(id).catch((error: unknown) => this.showError(errorMessage(error)));
 				},
 				showJobsSheet: selected => this.showJobsSheet(selected),
-				stopAgent: id => this.#stopTrayAgent(id),
+				steer: id => this.#steerAgent(id),
+				stopTurn: id => this.#stopTrayTurn(id),
+				killAgent: id => this.#killTrayAgent(id),
+				retryAgent: (id, why) => this.#retryTrayAgent(id, why),
+				retryJob: id => this.#retryTrayJob(id),
 				cancelJob: id => {
 					this.session.cancelAsyncJob(id);
 				},
+				openThread: ref => this.#fleet.open(ref),
+				showTape: open => this.#showTapeSheet(open),
 			},
 			this.hud.tray,
 		);
@@ -1589,6 +1781,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
 		this.#observerRegistry = new SessionObserverRegistry();
 		this.session.attachSubagentObservers(this.#observerRegistry);
+		const observers = this.#observerRegistry;
+		this.#fleet = new FleetThreads({
+			items: this.hud.tray.items,
+			observers: {
+				getSession: id => observers.getSession(id),
+				onChange: listener => observers.onChange(() => listener()),
+			},
+			jobs: () => this.session.asyncJobManager,
+			toolCalls: () => this.#shownToolCalls(),
+			receipts: () => this.drawsFleetReceipts(),
+			record: row => this.#recordFleetRow(row),
+			act: (act, ref) => this.#tray.act(act, ref),
+			now: () => Date.now(),
+		});
+		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
+		// A draft that starts with an agent's mention shows (and goes to) that agent.
+		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
 		this.#effect(() => this.composer.setPlaceholder(this.#composerHint()));
 		this.#effect(() => this.composer.setNativePlaceholder(this.#nativeComposerPlaceholder()));
 		// A `/btw` note or a draft skipping the waiting ask changes the composer's role and chip.
@@ -1702,8 +1911,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
-		this.shell.transcript.onAction = act => {
+		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
+		this.shell.transcript.onAction = (act, value) => {
 			if (act.startsWith(SUBAGENT_FOCUS_ACT)) void this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length));
+			else this.#onFleetAction(act, value);
 		};
 		const host = this.shell.host;
 		if (!host) return;
