@@ -3,13 +3,14 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 // Issue #6462: the first submit used to spawn the local tiny-title worker
 // synchronously ahead of the first frame, and title generation started before
@@ -66,21 +67,21 @@ describe("InteractiveMode tiny-title prewarm", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		mode = new InteractiveMode(session, "test", undefined, () => {}, [], undefined, undefined);
-		// A real fs.watch on repo HEAD in a parallel Bun worker can trip a Bun
-		// SIGTRAP in the suite; this contract does not need branch watching.
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		mode = new InteractiveMode(session, "test", () => {}, [], undefined, undefined, createModeTerminal().frame);
 	});
 
+	/**
+	 * Settles once init()'s deferred startup work has run. The tiny-title
+	 * prewarm runs in the same pass, right after the model-connection prewarm.
+	 */
+	function startupBackgroundRan(): Promise<void> {
+		const ran = Promise.withResolvers<void>();
+		vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => ran.resolve());
+		return ran.promise;
+	}
+
 	afterEach(async () => {
-		// init() defers the prewarm probe behind a setImmediate. Flush one
-		// immediate tick while this case's spies are still installed: an
-		// unflushed callback otherwise fires during a later case, with
-		// `getSessionName` already restored and this mode's tiny role still
-		// configured, and lands in that case's `prewarm` spy (flaky in CI).
-		const pendingImmediates = Promise.withResolvers<void>();
-		setImmediate(pendingImmediates.resolve);
-		await pendingImmediates.promise;
+		// stop() cancels a startup pass that has not run, so it cannot land in a later case's spies.
 		mode?.stop();
 		vi.restoreAllMocks();
 		await session?.dispose();
@@ -97,16 +98,10 @@ describe("InteractiveMode tiny-title prewarm", () => {
 	it("prewarms the configured local tiny role on startup for an unnamed session", async () => {
 		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
 		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
+		const ran = startupBackgroundRan();
 
 		await mode.init();
-		// The prewarm call is deferred behind a setImmediate queued during
-		// init() (see interactive-mode.ts); init()'s own awaits are promise
-		// microtasks that can resolve without yielding to the immediate
-		// queue, so the prewarm may not have fired yet when init() settles.
-		// Flush one immediate tick before asserting.
-		const immediateFlushed = Promise.withResolvers<void>();
-		setImmediate(immediateFlushed.resolve);
-		await immediateFlushed.promise;
+		await ran;
 
 		expect(prewarm).toHaveBeenCalledWith("lfm2.5-230m");
 	});
@@ -115,19 +110,20 @@ describe("InteractiveMode tiny-title prewarm", () => {
 		session.settings.setModelRole("tiny", "local/lfm2.5-230m");
 		vi.spyOn(mode.sessionManager, "getSessionName").mockReturnValue("resumed-session");
 		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
+		const ran = startupBackgroundRan();
 
 		await mode.init();
+		await ran;
 
 		expect(prewarm).not.toHaveBeenCalled();
 	});
 
 	it("does not prewarm an unconfigured default row", async () => {
 		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
+		const ran = startupBackgroundRan();
 
 		await mode.init();
-		const immediateFlushed = Promise.withResolvers<void>();
-		setImmediate(immediateFlushed.resolve);
-		await immediateFlushed.promise;
+		await ran;
 
 		expect(prewarm).not.toHaveBeenCalled();
 	});
@@ -135,11 +131,10 @@ describe("InteractiveMode tiny-title prewarm", () => {
 	it("does not prewarm a paid tiny role", async () => {
 		const prewarm = vi.spyOn(tinyTitleClient, "prewarm").mockImplementation(() => {});
 		session.settings.setModelRole("tiny", "anthropic/claude-haiku-4-5");
+		const ran = startupBackgroundRan();
 
 		await mode.init();
-		const immediateFlushed = Promise.withResolvers<void>();
-		setImmediate(immediateFlushed.resolve);
-		await immediateFlushed.promise;
+		await ran;
 
 		expect(prewarm).not.toHaveBeenCalled();
 	});

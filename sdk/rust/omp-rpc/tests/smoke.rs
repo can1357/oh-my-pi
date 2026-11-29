@@ -31,10 +31,7 @@ fn group_members(pgid: libc::pid_t) -> Vec<String> {
 }
 
 fn repo_root() -> PathBuf {
-	Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("../../..")
-		.canonicalize()
-		.unwrap()
+	Path::new("../../..").canonicalize().unwrap()
 }
 
 fn assert_clean(seen: &[Event]) {
@@ -127,9 +124,8 @@ fn smoke_real_server() {
 			phases: vec![TodoPhase {
 				name:  "Smoke".into(),
 				tasks: vec![TodoItem {
-					content: "blocked task".into(),
-					status:  TodoStatus::Blocked,
-					blocker: Some("waiting".into()),
+					content: "active task".into(),
+					status:  TodoStatus::InProgress,
 					details: None,
 					notes:   None,
 				}],
@@ -147,7 +143,7 @@ fn smoke_real_server() {
 				.collect::<Vec<_>>())
 			.collect::<Vec<_>>()
 	);
-	assert_eq!(phases[0].tasks[0].status, TodoStatus::Blocked);
+	assert_eq!(phases[0].tasks[0].status, TodoStatus::InProgress);
 
 	let filter = client
 		.call(&SetEventFilterCommand { events: None })
@@ -175,7 +171,7 @@ fn smoke_real_server() {
 	println!("predict_word: {suffix:?}");
 
 	let bash = client
-		.call(&BashCommand { command: "echo hi".into() })
+		.call(&BashCommand { command: "echo hi".into(), exclude_from_context: None })
 		.unwrap();
 	println!("bash: exit {:?} output {:?}", bash.exit_code, bash.output);
 	assert_eq!(bash.output.trim(), "hi");

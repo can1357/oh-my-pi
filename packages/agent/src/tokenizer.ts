@@ -1,22 +1,23 @@
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
 import { completionsDropsOwnThinking, isLiteLLMThinkingSignature } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { isColdReplayableResponsesTurn } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import {
+	getNativeResponsesHistoryItems,
+	getReplayableNativeResponsesHistoryItems,
+	replaysNativeResponsesTurn,
+} from "@oh-my-pi/pi-ai/providers/openai-shared";
 import {
 	dropsForeignReasoningPayload,
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import {
-	getOpenAIResponsesHistoryItems,
-	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
-} from "@oh-my-pi/pi-ai/utils";
+import { replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
@@ -51,19 +52,69 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		requestModelId?: string;
 	};
 
-/** The model an assistant turn's native reasoning (signed thinking, Responses history) is replayed to. */
-interface ReasoningReplayReader {
-	api: string;
+/** The api/provider/model a {@link Tokenizer} counts for. */
+interface ModelIdentity {
+	api: Api;
 	provider: string;
 	id: string;
 }
 
-function reasoningReplayReader(model: TokenizerModel | null | undefined): ReasoningReplayReader | undefined {
+function modelIdentity(model: TokenizerModel | null | undefined): ModelIdentity | undefined {
 	if (!model?.api || !model.provider || !model.id) return undefined;
-	// Filtering targets strip native reasoning items before the request is encoded.
-	const compat = model.compat;
-	if (compat && "filterReasoningHistory" in compat && compat.filterReasoningHistory) return undefined;
 	return { api: model.api, provider: model.provider, id: model.id };
+}
+
+/**
+ * Whether the reader's resolved compat strips native `type: "reasoning"` items
+ * from replayed Responses history (`Model.compat.filterReasoningHistory`, a
+ * resolved boolean the request builders read too).
+ */
+function filtersReasoningHistory(model: TokenizerModel | null | undefined): boolean {
+	const compat = model?.compat;
+	return compat !== undefined && "filterReasoningHistory" in compat && compat.filterReasoningHistory === true;
+}
+
+/** Which of a filtered reader's turns its encoder rebuilds thinking items for; `null` for none. */
+type RebuiltThinkingTurns = "all-turns" | "tool-calls";
+
+/**
+ * Whether the reader's Responses encoder rebuilds a filtered turn's own thinking
+ * into a synthetic reasoning item. `filterReasoningHistory` drops the native
+ * item, but the `requiresReasoningContent*` safety net puts the turn's thinking
+ * text back on the wire as the rebuilt item's `reasoning_text` — unless the
+ * target rejects synthetic items (`allowsSyntheticReasoningContentForToolCalls`),
+ * in which case reconstruction is off and the text is dropped with the item.
+ * Mirrors `buildParams`' `canReconstructReasoningReplay` and
+ * `convertResponsesAssistantMessage`' `carriedReasoningTexts`.
+ */
+function rebuiltThinkingTurns(model: TokenizerModel | null | undefined): RebuiltThinkingTurns | null {
+	const compat = model?.compat;
+	// `buildParams` gates both reconstructions on a requested reasoning effort,
+	// which a per-message count cannot see; a model that cannot reason never
+	// reconstructs, and one that can counts the text it may send.
+	if (model?.reasoning !== true || !filtersReasoningHistory(model) || compat === undefined) return null;
+	if (
+		!("allowsSyntheticReasoningContentForToolCalls" in compat) ||
+		compat.allowsSyntheticReasoningContentForToolCalls !== true
+	) {
+		return null;
+	}
+	if (
+		"requiresReasoningContentForAllAssistantTurns" in compat &&
+		compat.requiresReasoningContentForAllAssistantTurns === true
+	) {
+		return "all-turns";
+	}
+	if ("requiresReasoningContentForToolCalls" in compat && compat.requiresReasoningContentForToolCalls === true) {
+		return "tool-calls";
+	}
+	return null;
+}
+
+/** The model an assistant turn's native reasoning (signed thinking, Responses history) is replayed to. */
+function reasoningReplayReader(model: TokenizerModel | null | undefined): ModelIdentity | undefined {
+	// Filtering targets strip native reasoning items before the request is encoded.
+	return filtersReasoningHistory(model) ? undefined : modelIdentity(model);
 }
 
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
@@ -121,6 +172,11 @@ function byteLength(text: string): number {
 
 function sumFragments(text: string | string[], perFragment: (t: string) => number): number {
 	return Array.isArray(text) ? text.reduce((sum, t) => sum + perFragment(t), 0) : perFragment(text);
+}
+
+/** Whether `value`, a field of an app role read as data, is an image block a request can carry. */
+function isImageBlock(value: unknown): value is ImageContent {
+	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
 
 interface NativeTokenCount {
@@ -218,7 +274,13 @@ export class Tokenizer {
 	readonly #encoding: natives.Encoding | null;
 	readonly #frameBilling: snapcompact.FrameBilling;
 	readonly frameBillingKey: string;
-	readonly #reasoningReader: ReasoningReplayReader | undefined;
+	readonly #reasoningReader: ModelIdentity | undefined;
+	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
+	readonly #model: ModelIdentity | undefined;
+	/** Whether the reader strips native reasoning items out of its Responses requests. */
+	readonly #filtersReasoningHistory: boolean;
+	/** Which turns the reader's encoder rebuilds a stripped reasoning item for, carrying the thinking text. */
+	readonly #rebuiltThinkingTurns: RebuiltThinkingTurns | null;
 	readonly #dropsOllamaThinking: boolean;
 	readonly #dropsCompletionsThinking: boolean;
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
@@ -260,6 +322,9 @@ export class Tokenizer {
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
+		this.#model = modelIdentity(model);
+		this.#filtersReasoningHistory = filtersReasoningHistory(model);
+		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
 		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
 		const compat = model?.compat;
@@ -357,6 +422,11 @@ export class Tokenizer {
 		return estimateImageTokens(size, detail, this.#frameBilling.rule);
 	}
 
+	/** {@link imageTokens} for an image block a request carries. */
+	#imageBlockTokens(image: ImageContent): number {
+		return this.imageTokens(base64ImageSize(image.data), image.detail);
+	}
+
 	/**
 	 * Whether `message`'s signed reasoning reaches this reader natively: from
 	 * the same model, host and wire, or from another Claude model on the same
@@ -409,25 +479,21 @@ export class Tokenizer {
 	}
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+		const appTokens = this.#measureAppMessage(message);
+		if (appTokens !== undefined) return appTokens;
 		const fragments: string[] = [];
 		let extra = 0;
-		// Declaration-merged app roles (the coding-agent's bashExecution) are
-		// invisible to this package's union, so the discriminant is read as data.
-		const role: string = message.role;
-		if (role === "bashExecution") {
-			if ("command" in message && typeof message.command === "string") fragments.push(message.command);
-			if ("output" in message && typeof message.output === "string") fragments.push(message.output);
-			return fragments.length === 0 ? 0 : this.countTokens(fragments);
-		}
 
 		switch (message.role) {
 			case "user":
-			case "developer": {
-				// Both roles carry `string | (TextContent | ImageContent)[]` and both are
+			case "developer":
+			case "custom":
+			case "hookMessage": {
+				// All four roles carry `string | (TextContent | ImageContent)[]` and all are
 				// sent to the provider -- convertMessageToLlm handles developer alongside
-				// user -- so they are counted alike. Without the developer case the switch
-				// fell through to `default: return 0`, and the old annotation narrowed the
-				// blocks to text-only, hiding the image charge the toolResult arm applies.
+				// user -- so they are counted alike. Content that is neither (a malformed
+				// persisted custom message) is in no request: the coding-agent's
+				// `convertToLlm` drops it, and it counts 0.
 				const content = message.content;
 				if (typeof content === "string") {
 					fragments.push(content);
@@ -436,7 +502,7 @@ export class Tokenizer {
 						if (block.type === "text" && block.text) {
 							fragments.push(block.text);
 						} else if (block.type === "image") {
-							extra += this.imageTokens(base64ImageSize(block.data), block.detail);
+							extra += this.#imageBlockTokens(block);
 						}
 					}
 				}
@@ -474,12 +540,35 @@ export class Tokenizer {
 					message.stopReason !== "toolUse" &&
 					content.some(block => block.type === "toolCall");
 				const untrustedIndex = invalidStop ? content.length - 1 : -1;
+				// A filtering Responses reader replays no reasoning item and its encoder
+				// drops the turn's own thinking blocks, so usually neither their text nor
+				// their signature reaches the wire (the reconstruction below is the one
+				// exception). Another model's thinking has no native slot there either;
+				// the transform demotes it to visible text, which is sent.
+				const ownThinkingFiltered =
+					this.#filtersReasoningHistory && this.#model !== undefined && isSameModelTurn(message, this.#model);
+				// A filtering reader drops the turn's own reasoning item, but its
+				// encoder rebuilds one — carrying this turn's thinking text — for
+				// targets that require reasoning content and accept a synthetic item.
+				// The item is only attached to a turn that emits another item.
+				const ownThinkingRebuilt =
+					ownThinkingFiltered &&
+					this.#rebuiltThinkingTurns !== null &&
+					message.stopReason !== "error" &&
+					(this.#rebuiltThinkingTurns === "all-turns" || content.some(block => block.type === "toolCall")) &&
+					content.some(block => block.type === "text" || block.type === "toolCall");
 				let signedReasoning = false;
 				for (let index = 0; index < content.length; index++) {
 					const block = content[index];
 					if (block.type === "text") {
 						fragments.push(block.text);
 					} else if (block.type === "thinking") {
+						if (ownThinkingFiltered) {
+							// The rebuilt item carries the thinking text verbatim; the
+							// signature stays off the wire either way.
+							if (ownThinkingRebuilt) fragments.push(block.thinking);
+							continue;
+						}
 						// `transformMessages` drops another model's empty thinking and demotes the
 						// rest to visible text; only the reader's own thinking stays native.
 						if (ollamaReader && !ownOllamaTurn) {
@@ -487,8 +576,20 @@ export class Tokenizer {
 							continue;
 						}
 						if (this.#dropsOllamaThinking && ownOllamaTurn) continue;
-						// Chat-completions drops it unless LiteLLM replays it in `thinking_blocks`.
-						if (ownDroppedCompletionsTurn && !isLiteLLMThinkingSignature(block.thinkingSignature)) continue;
+						// Chat-completions drops it unless LiteLLM replays it in `thinking_blocks`
+						// or signed `reasoning_details` text replays with it.
+						if (
+							ownDroppedCompletionsTurn &&
+							!isLiteLLMThinkingSignature(block.thinkingSignature) &&
+							!replaysSignedReasoningText(block.thinkingSignature)
+						) {
+							continue;
+						}
+						if (this.#filtersReasoningHistory && this.#model !== undefined) {
+							// The demoted rendering is the visible text the request carries.
+							if (block.thinking.trim()) fragments.push(renderDemotedThinking(this.#model.id, block.thinking));
+							continue;
+						}
 						fragments.push(block.thinking);
 						// Providers charge for the opaque signature/reasoning payload that
 						// rides alongside the thinking text (OpenAI Responses encrypted
@@ -542,8 +643,6 @@ export class Tokenizer {
 				}
 				break;
 			}
-			case "custom":
-			case "hookMessage":
 			case "toolResult": {
 				if (typeof message.content === "string") {
 					fragments.push(message.content);
@@ -552,7 +651,7 @@ export class Tokenizer {
 						if (block.type === "text" && block.text) {
 							fragments.push(block.text);
 						} else if (block.type === "image") {
-							extra += this.imageTokens(base64ImageSize(block.data), block.detail);
+							extra += this.#imageBlockTokens(block);
 						}
 					}
 				}
@@ -584,6 +683,52 @@ export class Tokenizer {
 	}
 
 	/**
+	 * Tokens the coding-agent's `convertToLlm` sends for one of its app roles,
+	 * or `undefined` for a role this package's union names. Declaration
+	 * merging keeps those roles out of that union, so the discriminant and
+	 * every field are read as data.
+	 *
+	 * - `bashExecution` and `pythonExecution` (`!` and `$`): one user message
+	 *   rendering the command or code and its output, beside a bash run's
+	 *   terminal images. A run excluded from context (`!!` and `$$`) is in no
+	 *   request and costs nothing.
+	 * - `fileMention` (`@file`): each file's path and content, and each
+	 *   attached image at the rate the user arm charges it.
+	 *
+	 * The rendering's fixed framing (the `Ran` lead-in, code fences, `<file>`
+	 * tags, exit and truncation notices) adds a few tokens per message that
+	 * this leaves out.
+	 */
+	#measureAppMessage(message: AgentMessage): number | undefined {
+		const role: string = message.role;
+		const execution = role === "bashExecution" || role === "pythonExecution";
+		if (!execution && role !== "fileMention") return undefined;
+		if (execution && "excludeFromContext" in message && message.excludeFromContext) return 0;
+		const fragments: string[] = [];
+		let extra = 0;
+		if (execution) {
+			if ("command" in message && typeof message.command === "string") fragments.push(message.command);
+			if ("code" in message && typeof message.code === "string") fragments.push(message.code);
+			if ("output" in message && typeof message.output === "string") fragments.push(message.output);
+			if (role === "bashExecution" && "images" in message && Array.isArray(message.images)) {
+				const images: readonly unknown[] = message.images;
+				for (const image of images) {
+					if (isImageBlock(image)) extra += this.#imageBlockTokens(image);
+				}
+			}
+		} else if ("files" in message && Array.isArray(message.files)) {
+			const files: readonly unknown[] = message.files;
+			for (const file of files) {
+				if (!isRecord(file)) continue;
+				if (typeof file.path === "string") fragments.push(file.path);
+				if (typeof file.content === "string") fragments.push(file.content);
+				if (isImageBlock(file.image)) extra += this.#imageBlockTokens(file.image);
+			}
+		}
+		return fragments.length === 0 ? extra : extra + this.countTokens(fragments);
+	}
+
+	/**
 	 * Input tokens this reader bills for replaying `message`'s native Responses
 	 * reasoning; `undefined` when the reader re-encodes the turn from its
 	 * blocks instead, `null` when it replays but the backend reported no
@@ -595,15 +740,19 @@ export class Tokenizer {
 	 * its reasoning, so those send no reasoning and no signature (0).
 	 */
 	#replayedReasoningTokens(message: AssistantMessage): number | null | undefined {
-		const reader = this.#reasoningReader;
-		if (!reader || message.api !== reader.api || message.model !== reader.id) return undefined;
-		const items = getOpenAIResponsesHistoryItems(message.providerPayload, reader.provider, message.provider);
-		if (!items) return undefined;
-		if (!items.some(item => item.type === "reasoning") || shouldDropTruncatedThinkingOnlyAssistant(message)) return 0;
-		const replay = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(items);
-		if (!replay?.some(item => item.type === "reasoning")) return 0;
-		// Cold, only plaintext reasoning bound to no server state replays natively.
-		if (!this.nativeHistoryReplay && !isColdReplayableResponsesTurn(replay)) return 0;
+		// A payload this reader does not own is not native history at all: the turn
+		// is rebuilt from its blocks, and its signatures are priced below.
+		if (!getNativeResponsesHistoryItems(message, this.#reasoningReader)) return undefined;
+		// The request decides whether the payload goes on the wire; `/shake` reads
+		// that same decision, so a kept turn and a billed turn always agree.
+		const replay = getReplayableNativeResponsesHistoryItems(message, this.#reasoningReader);
+		if (!replay || !replaysNativeResponsesTurn(replay, this.nativeHistoryReplay)) return 0;
+		// Then the amount: nothing reasoning-shaped survives to price, or the turn is
+		// dropped whole as truncated thinking, so it sends no reasoning and no
+		// signature either. An answer-only payload replays with neither.
+		if (!replay.some(item => item.type === "reasoning") || shouldDropTruncatedThinkingOnlyAssistant(message)) {
+			return 0;
+		}
 		return message.usage?.reasoningTokens ?? null;
 	}
 
@@ -613,6 +762,8 @@ export class Tokenizer {
 			tokenizerEncodingForModel(model) === this.#encoding &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
+			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
+			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&

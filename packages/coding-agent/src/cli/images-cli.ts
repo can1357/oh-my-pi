@@ -1,15 +1,16 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
-import { $which, type FetchImpl, formatBytes, getAgentDbPath, isEnoent } from "@oh-my-pi/pi-utils";
+import { $which, type FetchImpl, formatBytes, isEnoent } from "@oh-my-pi/pi-utils";
 import {
 	queryBlobBrokerDoctor,
 	queryBlobBrokerProbe,
 	queryBlobBrokerPurge,
 	queryBlobBrokerStatus,
-} from "../blob-broker/daemon";
+} from "../blob-broker/service";
 import {
 	type BlobDestinationId,
 	type BlobDestinationMetadata,
@@ -45,6 +46,7 @@ import {
 import { providerFileCachePath, resolveBlobBrokerConfigs } from "../blob-broker/service";
 import { createConfiguredUploader } from "../blob-broker/uploaders";
 import { Settings } from "../config/settings";
+import { applyUnpausedProviders, resolveEffectiveSettings } from "../session/auth-broker-config";
 
 import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
 
@@ -235,7 +237,8 @@ function defaultCreateProviderFileClient(
 }
 
 async function defaultOpenAuthStorage(): Promise<AuthStorage> {
-	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	applyUnpausedProviders(await resolveEffectiveSettings());
+	const store = await openLocalAuthCredentialStore();
 	const storage = new AuthStorage(store);
 	await storage.credentials.reload();
 	return storage;

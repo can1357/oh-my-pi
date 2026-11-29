@@ -61,7 +61,6 @@ import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
@@ -74,10 +73,21 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
 import { refreshAgentDiscovery } from "../../task";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import { OTHER_OPTION } from "../../tools/ask";
+import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../thinking/levels";
+import {
+	choiceValue,
+	defaultFormData,
+	fieldQuestions,
+	formContext,
+	type HtmlFormData,
+	type HtmlFormValue,
+	isArrayChoice,
+	OTHER_LABEL,
+	textValue,
+} from "../../tools/html-form/data";
+import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
 import { resolvePlanFilePath } from "../../plan-mode/plan-files";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
 	DEFAULT_TTS_VOICE,
@@ -87,7 +97,7 @@ import {
 	TTS_SPEED_MIN,
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
-import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
 	extractAssistantMessageText,
@@ -95,15 +105,25 @@ import {
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
-
-import { cfgDisabledExtensions } from "../../extensibility/settings";
+import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
+import { cfgMcpStartupTimeoutMs } from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { extensionTheme } from "../../ui/extensions/render-output";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";
 const REFINE_OPTION = "Refine plan";
+/** Title of the free-text property each `askDialog` question gets beside its options. */
+const OTHER_OPTION = "Other (type your own)";
+/**
+ * Suffix of the free-text "Other" property beside a choice property, shared by
+ * `askDialog` and HTML forms; clients such as Orca merge `<key>__other` into
+ * the `<key>` choice instead of rendering it as a separate question.
+ */
+const OTHER_SUFFIX = "__other";
 const MODE_CONFIG_ID = "mode";
 const MODEL_CONFIG_ID = "model";
 const THINKING_CONFIG_ID = "thinking";
@@ -530,6 +550,11 @@ function buildAcpSpeechModelsCatalog(): Record<string, unknown> {
  * the caller's promise resolves to the stub fallback. Late SDK responses that
  * arrive after abort/timeout — both rejections and successful `accept`s —
  * are dropped silently (no `logger.warn`) to keep operator logs clean.
+ *
+ * A client that rejects the request (JSON-RPC error, unrenderable schema,
+ * closed transport) rejects the returned promise with that error as `cause`:
+ * `undefined` means the user dismissed the form, and a failed request is not
+ * a user decision.
  */
 async function elicitFormFromAcpClient(
 	connection: AgentSideConnection,
@@ -544,16 +569,17 @@ async function elicitFormFromAcpClient(
 	if (signal?.aborted) {
 		return undefined;
 	}
-	const { promise, resolve } = Promise.withResolvers<CreateElicitationResponse | undefined>();
+	const { promise, resolve, reject } = Promise.withResolvers<CreateElicitationResponse | undefined>();
 	let settled = false;
 	let timeoutId: NodeJS.Timeout | undefined;
-	const finish = (value: CreateElicitationResponse | undefined) => {
+	const settle = (done: () => void) => {
 		if (settled) return;
 		settled = true;
 		clearTimeout(timeoutId);
 		signal?.removeEventListener("abort", onAbort);
-		resolve(value);
+		done();
 	};
+	const finish = (value: CreateElicitationResponse | undefined) => settle(() => resolve(value));
 	const onAbort = () => finish(undefined);
 	signal?.addEventListener("abort", onAbort, { once: true });
 	if (dialogOptions?.timeout !== undefined) {
@@ -589,7 +615,8 @@ async function elicitFormFromAcpClient(
 			// Caller may already have moved on via abort/timeout; suppress noise.
 			if (settled) return;
 			logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
-			finish(undefined);
+			const reason = error instanceof Error ? error.message : String(error);
+			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
 		});
 	const response = await promise;
 	if (!isAcceptedElicitation(response) || !response.content) {
@@ -598,6 +625,11 @@ async function elicitFormFromAcpClient(
 	return response.content;
 }
 
+/**
+ * Single-value elicitation for `select`/`confirm`/`input`/`editor` and plan
+ * approval. A failed client request reads as no answer: these callers already
+ * fail closed on `undefined` (deny, keep plan mode, skip input).
+ */
 async function elicitFromAcpClient(
 	connection: AgentSideConnection,
 	sessionId: string,
@@ -606,16 +638,150 @@ async function elicitFromAcpClient(
 	property: ElicitationPropertySchema,
 	dialogOptions: ExtensionUIDialogOptions | undefined,
 ): Promise<ElicitationContentValue | undefined> {
-	const content = await elicitFormFromAcpClient(
-		connection,
-		sessionId,
-		method,
-		message,
-		{ value: property },
-		["value"],
-		dialogOptions,
-	);
-	return content?.value;
+	try {
+		const content = await elicitFormFromAcpClient(
+			connection,
+			sessionId,
+			method,
+			message,
+			{ value: property },
+			["value"],
+			dialogOptions,
+		);
+		return content?.value;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Property holding each "Other" choice field's free-text answer:
+ * `<name>__other` ({@link OTHER_SUFFIX}), with more underscores while another
+ * control already uses it.
+ */
+function otherProperties(form: HtmlForm): Map<ChoiceField, string> {
+	const taken = new Set([...form.fields.map(field => field.name), ...form.hidden.map(([name]) => name)]);
+	const properties = new Map<ChoiceField, string>();
+	for (const field of form.fields) {
+		if (field.kind !== "choice" || !field.other || !field.name) continue;
+		let property = `${field.name}${OTHER_SUFFIX}`;
+		while (taken.has(property)) property += "_";
+		taken.add(property);
+		properties.set(field, property);
+	}
+	return properties;
+}
+
+/**
+ * An elicitation schema with one property per named field: radios and single
+ * selects as a string enum, a lone checkbox as a boolean, checkbox groups and
+ * multi-selects as an array, number inputs as numbers, other text as strings.
+ * Radio and checkbox groups get an extra optional string for their free-text
+ * "Other" answer ({@link otherProperties}). Preselected options and prefilled
+ * text are the properties' defaults.
+ */
+function formElicitationSchema(form: HtmlForm): {
+	properties: Record<string, ElicitationPropertySchema>;
+	required: string[];
+} {
+	const questions = fieldQuestions(form);
+	const others = otherProperties(form);
+	const properties: Record<string, ElicitationPropertySchema> = {};
+	const required: string[] = [];
+	for (const field of form.fields) {
+		if (!field.name) continue;
+		const title = questions.get(field) ?? field.name;
+		if (field.required) required.push(field.name);
+		if (field.kind === "choice") {
+			const options = field.options.filter(option => !option.disabled);
+			const entries = options.map(option => ({
+				const: option.value,
+				title: spansText(option.label) || option.value,
+			}));
+			const checked = options.filter(option => option.checked).map(option => option.value);
+			if (isArrayChoice(field)) {
+				properties[field.name] = { type: "array", title, items: { anyOf: entries }, default: checked };
+			} else if (field.multi) {
+				// A lone checkbox renders as one box: its own label says what checking it means.
+				const boxLabel = entries[0]?.title;
+				properties[field.name] = {
+					type: "boolean",
+					title: boxLabel ?? title,
+					...(boxLabel !== undefined && title !== field.name && title !== boxLabel ? { description: title } : {}),
+					default: checked.length > 0,
+				};
+			} else {
+				properties[field.name] = {
+					type: "string",
+					title,
+					oneOf: entries,
+					...(checked[0] !== undefined ? { default: checked[0] } : {}),
+				};
+			}
+			const other = others.get(field);
+			if (other !== undefined) {
+				properties[other] = {
+					type: "string",
+					title: `${title} — ${OTHER_LABEL}`,
+					description: field.multi ? "Another answer, added to those checked" : "Your own answer instead",
+				};
+			}
+			continue;
+		}
+		const description = field.placeholder.trim() ? { description: field.placeholder } : {};
+		if (field.type === "number" || field.type === "range") {
+			const value = textValue(field, field.value);
+			properties[field.name] = {
+				type: "number",
+				title,
+				...description,
+				...(field.min !== undefined ? { minimum: field.min } : {}),
+				...(field.max !== undefined ? { maximum: field.max } : {}),
+				...(typeof value === "number" ? { default: value } : {}),
+			};
+			continue;
+		}
+		properties[field.name] = {
+			type: "string",
+			title,
+			...description,
+			...(field.minLength !== undefined ? { minLength: field.minLength } : {}),
+			...(field.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
+			...(field.value ? { default: field.value } : {}),
+		};
+	}
+	return { properties, required };
+}
+
+/** Form data from an accepted elicitation of {@link formElicitationSchema}, keeping only values the form offers. */
+function formDataFromElicitation(form: HtmlForm, content: Record<string, ElicitationContentValue>): HtmlFormData {
+	const others = otherProperties(form);
+	const data: HtmlFormData = {};
+	for (const [name, value] of form.hidden) data[name] = value;
+	for (const field of form.fields) {
+		if (!field.name) continue;
+		const value = content[field.name];
+		let formValue: HtmlFormValue | undefined;
+		if (field.kind === "choice") {
+			const picked = new Set(
+				field.options.flatMap((option, index) => {
+					const chosen = Array.isArray(value)
+						? value.includes(option.value)
+						: typeof value === "boolean"
+							? value
+							: value === option.value;
+					return chosen ? [index] : [];
+				}),
+			);
+			const other = others.get(field);
+			const typed = other === undefined ? undefined : content[other];
+			formValue = choiceValue(field, picked, typeof typed === "string" ? typed : undefined);
+		} else {
+			formValue = textValue(field, value === undefined || Array.isArray(value) ? "" : String(value));
+		}
+		if (formValue !== undefined) data[field.name] = formValue;
+	}
+	return data;
 }
 
 /** Narrows a `CreateElicitationResponse` to the accepted-with-content branch; the SDK's `action: string` catch-all arm otherwise defeats literal narrowing on `action !== "accept"`. */
@@ -718,7 +884,7 @@ export function createAcpExtensionUiContext(
 						};
 					}
 				}
-				properties[`${key}__other`] = { type: "string", title: OTHER_OPTION };
+				properties[`${key}${OTHER_SUFFIX}`] = { type: "string", title: OTHER_OPTION };
 			}
 
 			let timedOut = false;
@@ -744,7 +910,7 @@ export function createAcpExtensionUiContext(
 				kind: "submit",
 				results: questions.map((question, index) => {
 					const key = `q${index}`;
-					const otherKey = `${key}__other`;
+					const otherKey = `${key}${OTHER_SUFFIX}`;
 					const labels = question.options.map(option => option.label);
 					const otherValue = content[otherKey];
 					const customInput = typeof otherValue === "string" && otherValue.trim() ? otherValue.trim() : undefined;
@@ -768,11 +934,37 @@ export function createAcpExtensionUiContext(
 				}),
 			};
 		},
+		formDialog: async (html, dialogOptions) => {
+			if (!supportsForm) return undefined;
+			const form = parseHtmlForm(html);
+			const { properties, required } = formElicitationSchema(form);
+			let timedOut = false;
+			const content = await elicitFormFromAcpClient(
+				connection,
+				getSessionId(),
+				"formDialog",
+				// Section titles and captions already title the field properties ({@link formContext}).
+				formContext(form).join("\n\n") || "Fill in the form",
+				properties,
+				required.length > 0 ? required : undefined,
+				{
+					...dialogOptions,
+					onTimeout: () => {
+						timedOut = true;
+						dialogOptions?.onTimeout?.();
+					},
+				},
+			);
+			if (timedOut) return { data: defaultFormData(form), timedOut: true };
+			if (!content) return undefined;
+			return { data: formDataFromElicitation(form, content) };
+		},
 		notify: (message, type) => {
 			logger.debug("ACP extension notification", { message, type });
 		},
 		onTerminalInput: () => () => {},
 		rerenderMessage: () => {},
+		refreshTranscript: () => {},
 		getLinkClicksAvailable: () => false,
 		setStatus: () => {},
 		setWorkingMessage: () => {},
@@ -797,10 +989,8 @@ export function createAcpExtensionUiContext(
 			return typeof value === "string" ? value : undefined;
 		},
 		addAutocompleteProvider: () => {},
-		setEditorComponent: () => {},
-		getEditorComponent: () => undefined,
 		get theme() {
-			return theme;
+			return extensionTheme(currentTheme());
 		},
 		getAllThemes: async () => [],
 		getTheme: async () => undefined,
@@ -901,6 +1091,7 @@ export class AcpAgent implements Agent {
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#createNewSessionRecord(params.cwd, params.mcpServers);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: NewSessionResponse = {
 			sessionId: record.protocolSessionId,
 			configOptions: this.#buildConfigOptions(record.session),
@@ -914,6 +1105,7 @@ export class AcpAgent implements Agent {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: LoadSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -942,6 +1134,7 @@ export class AcpAgent implements Agent {
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -953,6 +1146,7 @@ export class AcpAgent implements Agent {
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#forkManagedSession(params);
+		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ForkSessionResponse = {
 			sessionId: record.protocolSessionId,
 			configOptions: this.#buildConfigOptions(record.session),
@@ -1207,7 +1401,7 @@ export class AcpAgent implements Agent {
 
 	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text);
+		const skillResult = await this.#tryRunSkillCommand(record, text, images);
 		if (skillResult || promptTurn?.cancelRequested) {
 			return;
 		}
@@ -1312,7 +1506,11 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #tryRunSkillCommand(record: ManagedSessionRecord, text: string): Promise<boolean> {
+	async #tryRunSkillCommand(
+		record: ManagedSessionRecord,
+		text: string,
+		images: AgentImageContent[],
+	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
 		}
@@ -1328,7 +1526,7 @@ export class AcpAgent implements Agent {
 		await record.session.promptCustomMessage(
 			{
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: built.message,
+				content: images.length > 0 ? [{ type: "text", text: built.message }, ...images] : built.message,
 				display: true,
 				details: built.details,
 				attribution: "user",
@@ -1496,9 +1694,14 @@ export class AcpAgent implements Agent {
 			}
 			case "_omp/extensions": {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
-				const sm = await Settings.init();
+				const sm = cwd ? await Settings.loadReadOnly({ cwd }) : await Settings.init();
 				const disabledIds = cfgDisabledExtensions.get(sm);
-				const extensions = await loadAllExtensions(cwd, disabledIds);
+				const extensions = await loadAllExtensions(cwd, disabledIds, {
+					explicit: [],
+					mode: "merge",
+					configured: cfgExtensions.get(sm),
+					configuredLevel: sm.extensionsSourceLevel(),
+				});
 				return { extensions: extensions as unknown as Array<{ [key: string]: unknown }> };
 			}
 			case "_omp/extensions/toggle": {
@@ -1738,9 +1941,13 @@ export class AcpAgent implements Agent {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
-		session.setClientBridge(
-			createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
-		);
+		session.setClientBridge({
+			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
+			get deferAgentInitiatedTurns() {
+				const promptTurn = record.promptTurn;
+				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
+			},
+		});
 		// Client-declared servers live in `record.mcpManager`, not the session's
 		// own (ACP sessions run with `enableMCP: false`); read it live so every
 		// reconfiguration's `refreshMCPTools` rebuild renders its instructions.
@@ -1948,7 +2155,10 @@ export class AcpAgent implements Agent {
 			await this.#flushMissedFinalAssistantText(record, event);
 			await this.#flushUnreportedTurnError(record, event);
 			await this.#emitEndOfTurnUpdates(record);
-			await this.#waitForAcpPromptIdle(record);
+			await this.#waitForAcpPromptIdle(record, promptTurn);
+			// A follow-up turn's `agent_end` handler can settle the prompt first; this
+			// handler must not then reset or settle the next prompt's state.
+			if (promptTurn.settled) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
 			this.#finishPrompt(record, {
@@ -2041,9 +2251,10 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	async #waitForAcpPromptIdle(record: ManagedSessionRecord): Promise<void> {
+	async #waitForAcpPromptIdle(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		for (let pass = 0; pass < ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES; pass++) {
 			await record.session.waitForIdle();
+			if (promptTurn.settled) return;
 			const delivered = await record.session.drainAsyncJobDeliveriesForAcp({
 				timeoutMs: ACP_ASYNC_DELIVERY_DRAIN_TIMEOUT_MS,
 			});
@@ -2298,6 +2509,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #setModelById(session: AgentSession, modelId: string): Promise<void> {
+		await session.modelRegistry.awaitBackgroundRefresh();
 		const model = session.getAvailableModels().find(candidate => this.#toModelId(candidate) === modelId);
 		if (!model) {
 			throw new Error(`Unknown ACP model: ${modelId}`);
@@ -2319,14 +2531,14 @@ export class AcpAgent implements Agent {
 
 	#getAvailableModes(session: AgentSession): Array<{ id: string; name: string; description: string }> {
 		const modes = [{ id: ACP_DEFAULT_MODE_ID, name: "Default", description: "Standard ACP headless mode" }];
-		if (cfgPlanEnabled.get(session.settings)) {
+		// Plan mode ends by `propose`, which a --no-tools session does not register.
+		if (cfgPlanEnabled.get(session.settings) && !session.restrictToolNames) {
 			modes.push({
 				id: ACP_PLAN_MODE_ID,
 				name: "Plan",
 				description: "Read-only planning mode that drafts a plan to a markdown file before any code changes",
 			});
 		}
-		void session;
 		return modes;
 	}
 
@@ -2349,7 +2561,7 @@ export class AcpAgent implements Agent {
 				reentry: previous !== undefined,
 			});
 			// Mirror `InteractiveMode.#enterPlanMode`: register the plan-proposal
-			// handler that consumes `xd://propose` writes from plan mode. Without
+			// handler that consumes `propose` submissions from plan mode. Without
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
@@ -2361,11 +2573,11 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Plan-proposal handler installed while ACP plan mode is active. The agent
-	 * submits the finalized plan by writing its `<slug>`/title to
-	 * `xd://propose`; this handler validates the plan file, normalizes the
-	 * title, asks the ACP client to confirm (via `unstable_createElicitation`
-	 * when supported), and on approval keeps the chosen plan path, exits plan
-	 * mode, and notifies the client so the agent regains full tools.
+	 * submits the finalized plan by passing its `<slug>`/title to `propose`;
+	 * this handler validates the plan file, normalizes the title, asks the ACP
+	 * client to confirm (via `unstable_createElicitation` when supported), and
+	 * on approval keeps the chosen plan path, exits plan mode, and notifies the
+	 * client so the agent regains full tools.
 	 *
 	 * Mirrors `InteractiveMode.#handlePlanProposal` for the parts the agent sees
 	 * (same `PlanApprovalDetails` shape). Clients without form-mode elicitation
@@ -2406,7 +2618,7 @@ export class AcpAgent implements Agent {
 				content: [
 					{
 						type: "text" as const,
-						text: `Plan refinement requested. Update the plan file, then write ${normalizedTitle} to xd://propose again when ready.`,
+						text: `Plan refinement requested. Update the plan file, then submit ${normalizedTitle} with \`propose\` again when ready.`,
 					},
 				],
 				details,
@@ -2417,6 +2629,7 @@ export class AcpAgent implements Agent {
 		session.setPlanReferencePath(planFilePath);
 		session.setPlanProposalHandler?.(null);
 		session.setPlanModeState(undefined);
+		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
 		let autosaveFailed = false;
 		try {
 			await autosaveApprovedPlan({
@@ -2650,7 +2863,7 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload-plugins` and `/move` flows: invalidates the plugin-roots cache,
+	 * `/reload-plugins` flow: invalidates the plugin-roots cache,
 	 * refreshes task agents, resets the capability cache, refreshes the
 	 * session's slash-command state, then re-advertises commands so the client
 	 * sees newly installed/disabled plugins.
@@ -2669,14 +2882,14 @@ export class AcpAgent implements Agent {
 
 		const contextUsage = record.session.getContextUsage();
 		if (contextUsage) {
-			const usageStats = record.session.sessionManager.getUsageStatistics();
+			const cost = await this.#sessionTreeCost(record);
 			await this.#connection.sessionUpdate({
 				sessionId,
 				update: {
 					sessionUpdate: "usage_update",
 					size: contextUsage.contextWindow,
 					used: contextUsage.tokens ?? 0,
-					cost: usageStats.cost > 0 ? { amount: usageStats.cost, currency: "USD" } : undefined,
+					cost: cost > 0 ? { amount: cost, currency: "USD" } : undefined,
 				},
 			});
 		}
@@ -2689,6 +2902,19 @@ export class AcpAgent implements Agent {
 				updatedAt: new Date().toISOString(),
 			},
 		});
+	}
+
+	/**
+	 * The session's own spend plus its subagent tree, totalled as the TUI status
+	 * line does. `task` results carry only blocking children's spend, so the tree
+	 * cost adds background children; the task-result sum stays its floor.
+	 */
+	async #sessionTreeCost(record: ManagedSessionRecord): Promise<number> {
+		// Persisted subagents first, so background spend from before a restart counts after `session/load`.
+		await record.session.hydratePersistedSubagents();
+		const usage = record.session.sessionManager.getUsageStatistics();
+		const treeCost = record.session.getSubagentTreeSpend().cost;
+		return Math.max(0, usage.cost - usage.subagentCost) + Math.max(treeCost, usage.subagentCost);
 	}
 
 	#cloneUsageStatistics(usage: UsageStatistics): UsageStatistics {
@@ -2704,6 +2930,8 @@ export class AcpAgent implements Agent {
 			premiumRequests: usage.premiumRequests,
 			cost: usage.cost,
 			subagentCost: usage.subagentCost,
+			aiuNano: usage.aiuNano,
+			aiuUnknownCalls: usage.aiuUnknownCalls,
 		};
 	}
 
@@ -3069,7 +3297,9 @@ export class AcpAgent implements Agent {
 					});
 				},
 				sendUserMessage: (content, options) => {
-					this.#trackExtensionUserMessage(record, record.session.sendUserMessage(content, options));
+					const task = record.session.sendUserMessage(content, options);
+					this.#trackExtensionUserMessage(record, task);
+					return task;
 				},
 				appendEntry: (customType, data) => {
 					record.session.sessionManager.appendCustomEntry(customType, data);
@@ -3203,7 +3433,14 @@ export class AcpAgent implements Agent {
 			};
 		}
 
-		const result = await manager.connectServers(configs, sources);
+		// Honor the user's startup window like the interactive path does
+		// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
+		const result = await manager.connectServers(
+			configs,
+			sources,
+			undefined,
+			cfgMcpStartupTimeoutMs.get(record.session.settings),
+		);
 		// A client-declared server whose initial connect fails (e.g. an expired
 		// client-owned bearer answering 401 inside the startup window) must not
 		// abort session creation: the record keeps the manager with the failed

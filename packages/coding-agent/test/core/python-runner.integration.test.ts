@@ -175,13 +175,13 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		expect(await Bun.file(path.join(tempDir.path(), "effects.txt")).text()).toBe("once\n");
 		expect(result.cancelled).toBe(true);
 		expect(result.output).toContain("before crash");
-		expect(result.output).toContain("completion is uncertain");
+		expect(result.output).toContain("completion uncertain");
 
 		const next = await executePython("print(21 * 2)", options);
 		expect(next.exitCode).toBe(0);
 		// The crash ended the kernel, so the next cell runs on a new one and says its state is gone.
 		const [notice, value] = next.output.trim().split("\n");
-		expect(notice).toStartWith("Kernel restarted: the previous Python kernel is dead; state is unavailable.");
+		expect(notice).toBe("[Python kernel restarted; earlier state gone]");
 		expect(value).toBe("42");
 		expect(await Bun.file(path.join(tempDir.path(), "effects.txt")).text()).toBe("once\n");
 	}, 30_000);
@@ -240,6 +240,73 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			const next = await executePythonWithKernel(kernel, "print('alive')");
 			expect(next.exitCode).toBe(0);
 			expect(next.output).toContain("alive");
+		} finally {
+			await kernel.shutdown();
+		}
+	});
+
+	it("cancels a cell parked on top-level await via SIGINT and keeps its state", async () => {
+		using tempDir = TempDir.createSync("@python-runner-cancel-await-");
+		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
+		try {
+			await executePythonWithKernel(kernel, "seed = 41");
+			const ac = new AbortController();
+			// Abort once the cell reports it is parked, so SIGINT lands while the
+			// main thread idles in the event loop rather than in sync code.
+			const pending = executePythonWithKernel(
+				kernel,
+				"import asyncio\nprint('parked', flush=True)\nawait asyncio.sleep(30)",
+				{
+					signal: ac.signal,
+					onChunk: chunk => {
+						if (chunk.includes("parked")) ac.abort(new DOMException("user cancelled", "AbortError"));
+					},
+				},
+			);
+			const result = await pending;
+			expect(result.cancelled).toBe(true);
+			// The same kernel process must survive with its namespace intact.
+			expect(kernel.isAlive()).toBe(true);
+			const next = await executePythonWithKernel(kernel, "print(seed + 1)");
+			expect(next.exitCode).toBe(0);
+			expect(next.output).toContain("42");
+		} finally {
+			await kernel.shutdown();
+		}
+	});
+
+	it("interrupts only the aborted cell when several are parked on await", async () => {
+		using tempDir = TempDir.createSync("@python-runner-cancel-one-of-two-");
+		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
+		try {
+			const { promise: siblingParked, resolve: onSiblingParked } = Promise.withResolvers<void>();
+			const sibling = executePythonWithKernel(
+				kernel,
+				"import asyncio\ngate = asyncio.Event()\nprint('sibling parked', flush=True)\nawait gate.wait()\nprint('sibling done')",
+				{
+					onChunk: chunk => {
+						if (chunk.includes("sibling parked")) onSiblingParked();
+					},
+				},
+			);
+			await siblingParked;
+			const ac = new AbortController();
+			const target = executePythonWithKernel(
+				kernel,
+				"import asyncio\nprint('target parked', flush=True)\nawait asyncio.sleep(30)",
+				{
+					signal: ac.signal,
+					onChunk: chunk => {
+						if (chunk.includes("target parked")) ac.abort(new DOMException("user cancelled", "AbortError"));
+					},
+				},
+			);
+
+			expect((await target).cancelled).toBe(true);
+			await executePythonWithKernel(kernel, "gate.set()");
+			const siblingResult = await sibling;
+			expect(siblingResult.cancelled).toBe(false);
+			expect(siblingResult.output).toContain("sibling done");
 		} finally {
 			await kernel.shutdown();
 		}
@@ -715,8 +782,81 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it("preserves awaited arguments in calls named like speculative bridge operations", async () => {
-		using tempDir = TempDir.createSync("@python-runner-call-site-");
+	it("coordinates concurrent async tool calls through a kernel-global asyncio lock", async () => {
+		using tempDir = TempDir.createSync("@python-runner-tool-lock-");
+		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
+		try {
+			const defined = await executePythonWithKernel(
+				kernel,
+				[
+					"GATE = asyncio.Lock()",
+					"@tool",
+					"async def gated(n: int) -> int:",
+					"    async with GATE:",
+					"        await asyncio.sleep(0.2)",
+					"    return n",
+				].join("\n"),
+			);
+			expect(defined.exitCode).toBe(0);
+
+			// Subagents call tools in parallel. The call that waits on GATE must be
+			// woken when the holder releases it, not parked until its caller gives up.
+			const calls = await Promise.all(
+				[1, 2].map(n => kernel.invokeTool({ op: "call", name: "gated", args: { n } }, { timeoutMs: 2_000 })),
+			);
+			expect(calls.map(call => call.reply)).toEqual([
+				{ ok: true, value: 1 },
+				{ ok: true, value: 2 },
+			]);
+		} finally {
+			await kernel.shutdown();
+		}
+	});
+
+	it("cancels an async tool call so it releases what it holds", async () => {
+		using tempDir = TempDir.createSync("@python-runner-tool-cancel-");
+		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
+		try {
+			const defined = await executePythonWithKernel(
+				kernel,
+				[
+					"import threading",
+					"GATE = asyncio.Lock()",
+					"HELD = threading.Event()",
+					"@tool",
+					"async def hold() -> str:",
+					"    async with GATE:",
+					"        HELD.set()",
+					"        await asyncio.sleep(30)",
+					"    return 'held'",
+					"@tool",
+					"def wait_held() -> bool:",
+					"    return HELD.wait(5)",
+					"@tool",
+					"async def gated(n: int) -> int:",
+					"    async with GATE:",
+					"        return n",
+				].join("\n"),
+			);
+			expect(defined.exitCode).toBe(0);
+
+			// An interrupted subagent abandons `hold`; its coroutine must not keep GATE for 30s.
+			const controller = new AbortController();
+			const held = kernel.invokeTool({ op: "call", name: "hold", args: {} }, { signal: controller.signal });
+			const holding = await kernel.invokeTool({ op: "call", name: "wait_held", args: {} });
+			expect(holding.reply).toEqual({ ok: true, value: true });
+			controller.abort();
+			expect((await held).cancelled).toBe(true);
+
+			const next = await kernel.invokeTool({ op: "call", name: "gated", args: { n: 7 } }, { timeoutMs: 2_000 });
+			expect(next.reply).toEqual({ ok: true, value: 7 });
+		} finally {
+			await kernel.shutdown();
+		}
+	});
+
+	it("preserves awaited arguments when a cell rebinds a helper name", async () => {
+		using tempDir = TempDir.createSync("@python-runner-rebound-helper-");
 		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
 		try {
 			const result = await executePythonWithKernel(
@@ -735,129 +875,6 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		}
 	});
 
-	it("captures a JSON-safe retained namespace without running another cell", async () => {
-		using tempDir = TempDir.createSync("@python-runner-shadow-snapshot-");
-		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
-		try {
-			await executePythonWithKernel(kernel, "shadow_snapshot_value = {'nested': ['safe']}");
-			const snapshot = await kernel.snapshotUserNamespace();
-			expect(snapshot?.values.shadow_snapshot_value).toEqual({ nested: ["safe"] });
-			expect(snapshot?.revision).toBeGreaterThan(0);
-		} finally {
-			await kernel.shutdown();
-		}
-	});
-
-	it("atomically rejects stale Python snapshots without executing the cell", async () => {
-		using tempDir = TempDir.createSync("@python-runner-shadow-admission-");
-		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
-		try {
-			await executePythonWithKernel(kernel, "atomic_stale_guard = 1");
-			const snapshot = await kernel.snapshotUserNamespace();
-			if (!snapshot) throw new Error("expected retained Python snapshot");
-			await executePythonWithKernel(kernel, "atomic_stale_guard = 2");
-			await expect(kernel.executeIfSnapshotMatches("atomic_stale_guard = 3", snapshot)).resolves.toBeNull();
-			expect((await kernel.snapshotUserNamespace())?.values.atomic_stale_guard).toBe(2);
-
-			const current = await kernel.snapshotUserNamespace();
-			if (!current) throw new Error("expected current Python snapshot");
-			await expect(kernel.executeIfSnapshotMatches("atomic_stale_guard = 4", current)).resolves.toMatchObject({
-				status: "ok",
-			});
-			expect((await kernel.snapshotUserNamespace())?.values.atomic_stale_guard).toBe(4);
-
-			const racingSnapshot = await kernel.snapshotUserNamespace();
-			if (!racingSnapshot) throw new Error("expected racing Python snapshot");
-			const normalRun = kernel.execute(
-				["import asyncio", "await asyncio.sleep(0.05)", "atomic_race_guard = 1"].join("\n"),
-			);
-			await expect(kernel.executeIfSnapshotMatches("atomic_race_guard = 2", racingSnapshot)).resolves.toBeNull();
-			expect((await normalRun).status).toBe("ok");
-			expect((await kernel.snapshotUserNamespace())?.values.atomic_race_guard).toBe(1);
-		} finally {
-			await kernel.shutdown();
-		}
-	});
-
-	it("projects source-stable Python operations without executing candidate code", async () => {
-		using tempDir = TempDir.createSync("@python-runner-shadow-plan-");
-		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
-		try {
-			await expect(kernel.shadowPlan('await tool.read({"path": "src/a.py"})')).resolves.toMatchObject({
-				operations: [
-					{
-						kind: "tool",
-						call: {
-							id: "py:6::0",
-							siteId: "py:6",
-							name: "read",
-							args: {
-								kind: "object",
-								entries: [{ key: "path", value: { kind: "literal", value: "src/a.py" } }],
-							},
-							dependencies: [],
-						},
-					},
-				],
-			});
-			await expect(kernel.shadowPlan("await tool.read({'path': str(True)})")).resolves.toMatchObject({
-				operations: [
-					{
-						call: {
-							args: {
-								kind: "object",
-								entries: [
-									{
-										key: "path",
-										value: {
-											kind: "transform",
-											name: "Python.str",
-											input: { kind: "literal", value: true },
-										},
-									},
-								],
-							},
-						},
-					},
-				],
-			});
-			const mappingAttribute = await kernel.shadowPlan(
-				['cfg = {"path": "secret.txt"}', 'await tool.read({"path": cfg.path})'].join("\n"),
-			);
-			expect(mappingAttribute?.operations).toEqual([]);
-			expect(mappingAttribute?.barrier?.reason).toBe("unsupported Python statement");
-			const jsonDumps = await kernel.shadowPlan('await tool.read({"path": json.dumps({"a": 1})})');
-			expect(jsonDumps?.operations).toEqual([]);
-			expect(jsonDumps?.barrier?.reason).toBe("unsupported Python statement");
-			const ambiguousAddition = await kernel.shadowPlan("if [] + []:\n    await tool.read({'path': 'wrong'})");
-			expect(ambiguousAddition?.operations).toEqual([]);
-			expect(ambiguousAddition?.barrier?.reason).toBe("unsupported Python condition");
-			const stringAddition = await kernel.shadowPlan("await tool.read({'path': 'src/' + 'a.py'})");
-			expect(stringAddition?.barrier).toBeUndefined();
-			expect(stringAddition?.operations).toHaveLength(1);
-			const invalidJoin = await kernel.shadowPlan("await tool.read({'path': ''.join(['secret', 1, '.txt'])})");
-			expect(invalidJoin?.operations).toEqual([]);
-			expect(invalidJoin?.barrier?.reason).toBe("unsupported Python statement");
-			const formattedValue = await kernel.shadowPlan('await tool.read({"path": f"{\'secret\'!r}"})');
-			expect(formattedValue?.operations).toEqual([]);
-			expect(formattedValue?.barrier?.reason).toBe("unsupported Python statement");
-			const completion = await kernel.shadowPlan("completion('constant')");
-			expect(completion?.operations).toEqual([]);
-			expect(completion?.barrier?.reason).toBe("unsupported Python statement");
-			const loop = await kernel.shadowPlan(
-				["for path in ['a', 'b']:", "    await tool.read({'path': path})"].join("\n"),
-			);
-			expect(loop?.operations.map(operation => operation.call.dynamicPath)).toEqual([["loop:0"], ["loop:1"]]);
-			expect(loop?.controls).toEqual([expect.objectContaining({ kind: "loop", iterations: 2 })]);
-			const parallel = await kernel.shadowPlan(
-				'parallel([lambda: tool.read({"path": "a"}), lambda: tool.read({"path": "b"})])',
-			);
-			expect(parallel?.operations).toEqual([]);
-			expect(parallel?.barrier?.reason).toBe("unsupported Python statement");
-		} finally {
-			await kernel.shutdown();
-		}
-	});
 	it("emits an error frame when user code raises", async () => {
 		using tempDir = TempDir.createSync("@python-runner-error-");
 		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
@@ -867,7 +884,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			expect(result.output).toContain("ValueError");
 			expect(result.output).toContain("boom");
 			// Traceback starts at user code; runner-internal frames stay hidden.
-			expect(result.output).toContain('File "<cell>"');
+			expect(result.output).toMatch(/File "<cell(-\d+)?>"/);
 			expect(result.output).not.toContain("_exec_source_async");
 		} finally {
 			await kernel.shutdown();
@@ -881,7 +898,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			const result = await executePythonWithKernel(kernel, 'echo "hi"');
 			expect(result.exitCode).toBe(1);
 			expect(result.output).toContain("SyntaxError");
-			expect(result.output).toContain('File "<cell>"');
+			expect(result.output).toMatch(/File "<cell(-\d+)?>"/);
 			// Caret display only — no stack header, no runner machinery.
 			expect(result.output).not.toContain("Traceback (most recent call last");
 			expect(result.output).not.toContain("_compile_source");

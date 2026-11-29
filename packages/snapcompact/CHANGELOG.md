@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Snapcompact now renders the entire transcript with a single installed font. If no installed font covers all characters, it returns plain text instead of an image. The `silver16-bw` shape has been renamed to `cjk16-bw`.
+
+### Changed
+
+- Increased row spacing in CJK frames so vision models can better distinguish adjacent lines.
+- Claude Opus 5.5 and GPT-6.1 Terra now use the denser `8on16-bw` layout for English text.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- Fixed snapcompact archive summaries so they accurately report the grid layout of dense middle frames.
+
+## [19.0.1] - 2026-11-19
+
+### Added
+
+- `resolveShape()` uses a model's configured `snapcompactShape` in place of its model-line default; an explicit variant still wins and billing still follows the model ([#19591](https://github.com/can1357/oh-my-pi/pull/19591) by [@ryanskidmore](https://github.com/ryanskidmore))
+
+## [18.20.0] - 2026-11-12
+
+### Added
+
+- `resolveShapeAndScan()` returns the auto-picked shape together with its `scanRenderability()` verdict, reusing the scan auto resolution already runs; exported `ShapeScan` and `RenderabilityScan` types ([#15689](https://github.com/can1357/oh-my-pi/issues/15689), [#18867](https://github.com/can1357/oh-my-pi/pull/18867) by [@wolfiesch](https://github.com/wolfiesch))
+
+### Changed
+
+- `compact()` splits its synchronous work into two `compaction.snapcompact` loop phases (building the archive source, then planning the layout) with an event-loop turn between them, shortening the longest main-thread block on long histories ([#15689](https://github.com/can1357/oh-my-pi/issues/15689), [#18867](https://github.com/can1357/oh-my-pi/pull/18867) by [@wolfiesch](https://github.com/wolfiesch))
+
+## [18.17.0] - 2026-11-06
+
+### Fixed
+
+- `compact()` now keeps image content from pre-16.1.0 archived histories in the dropped-history summary.
+
 ## [18.16.0] - 2026-11-02
 
 ### Added

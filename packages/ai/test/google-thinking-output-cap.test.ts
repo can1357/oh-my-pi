@@ -24,21 +24,18 @@ function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 async function captureGenerationConfig(
 	model: Model<Api>,
 	maxTokens: number | undefined,
-	options: { apiKey?: string; thinkingBudgets?: ThinkingBudgets } = {},
+	options: { thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
 ): Promise<GenerationConfig | undefined> {
 	let generationConfig: GenerationConfig | undefined;
 	const fetch: FetchImpl = async (_url, init) => {
-		const body = JSON.parse(init?.body as string) as {
-			generationConfig?: GenerationConfig;
-			request?: { generationConfig?: GenerationConfig };
-		};
-		generationConfig = body.request?.generationConfig ?? body.generationConfig;
+		const body = JSON.parse(init?.body as string) as { generationConfig?: GenerationConfig };
+		generationConfig = body.generationConfig;
 		return new Response('{"error":{"message":"bad request"}}', { status: 400 });
 	};
 	await streamSimple(model, ctx, {
-		apiKey: options.apiKey ?? "k",
+		apiKey: "k",
 		maxTokens,
-		reasoning: Effort.High,
+		reasoning: options.reasoning ?? Effort.High,
 		thinkingBudgets: options.thinkingBudgets,
 		fetch,
 	}).result();
@@ -47,16 +44,10 @@ async function captureGenerationConfig(
 
 describe("Google thinking headroom in maxOutputTokens", () => {
 	it.each([
-		["google-generative-ai level", bundled("google", "gemini-3.1-pro-preview"), "k"],
-		["google-vertex level", bundled("google-vertex", "gemini-3.1-pro-preview"), "k"],
-		[
-			// Without a discovered wire profile: a profiled SKU sends its roster's fixed cap instead.
-			"google-gemini-cli level (Antigravity argon)",
-			{ ...bundled("google-antigravity", "gemini-4-argon"), antigravityWireProfiles: undefined },
-			JSON.stringify({ token: "t", projectId: "p" }),
-		],
-	])("%s adds the effort's thinking estimate on top of the caller budget", async (_name, model, apiKey) => {
-		const config = await captureGenerationConfig(model, 512, { apiKey });
+		["google-generative-ai level", bundled("google", "gemini-3.1-pro-preview")],
+		["google-vertex level", bundled("google-vertex", "gemini-3.1-pro-preview")],
+	])("%s adds the effort's thinking estimate on top of the caller budget", async (_name, model) => {
+		const config = await captureGenerationConfig(model, 512);
 
 		expect(config?.maxOutputTokens).toBe(512 + 16384);
 		expect(config?.thinkingConfig?.thinkingLevel).toBe("HIGH");
@@ -110,5 +101,17 @@ describe("Google thinking headroom in maxOutputTokens", () => {
 
 		expect(config).toBeDefined();
 		expect(config?.maxOutputTokens).toBeUndefined();
+	});
+});
+
+describe("Gemini 4 Hydrogen xhigh thinking level", () => {
+	// Google's SDK enum stops at HIGH; clamping xhigh to it silently drops Hydrogen's deepest tier.
+	it.each([
+		["google-generative-ai", bundled("google", "gemini-4-hydrogen")],
+		["google-vertex", bundled("google-vertex", "gemini-4-hydrogen")],
+	])("%s sends the documented xhigh level", async (_name, model) => {
+		const config = await captureGenerationConfig(model, 512, { reasoning: Effort.XHigh });
+
+		expect(config?.thinkingConfig?.thinkingLevel).toBe("xhigh");
 	});
 });

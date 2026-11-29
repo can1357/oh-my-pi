@@ -80,7 +80,8 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		const rotated = {
 			access: "server-access-rotated",
 			refresh: "server-refresh-rotated",
-			expires: Date.now() + 120_000,
+			// Outside Anthropic's 5-minute renewal window.
+			expires: Date.now() + 3_600_000,
 			accountId: "account-1",
 			email: "a@example.com",
 		};
@@ -371,8 +372,13 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			initialSnapshot: initial.snapshot,
 			streamSnapshots: false,
 		});
+		// Reports probed from a stored row carry that row's id (#19492).
+		const codexId = serverStore!.listAuthCredentials("openai-codex")[0]!.id;
 		try {
-			expect(await remote.getUsageReport("anthropic", credential)).toEqual(anthropicReport);
+			expect(await remote.getUsageReport("anthropic", credential)).toEqual({
+				...anthropicReport,
+				metadata: { ...anthropicReport.metadata, credentialId: entry.id },
+			});
 			expect(fastFetch).toHaveBeenCalledTimes(1);
 			expect(slowFetch).not.toHaveBeenCalled();
 
@@ -382,9 +388,10 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			expect((await aggregate)?.map(report => report.provider).sort()).toEqual(["anthropic", "openai-codex"]);
 			expect(fastFetch).toHaveBeenCalledTimes(1);
 			expect(slowFetch).toHaveBeenCalledTimes(1);
-			expect(await remote.getUsageReport("openai-codex", { ...credential, accountId: "codex-account" })).toEqual(
-				codexReport,
-			);
+			expect(await remote.getUsageReport("openai-codex", { ...credential, accountId: "codex-account" })).toEqual({
+				...codexReport,
+				metadata: { ...codexReport.metadata, credentialId: codexId },
+			});
 		} finally {
 			releaseSlow.resolve();
 			remote.close();
@@ -957,21 +964,21 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 
 	test("hands a provider's lone usage report only to a credential its identity cannot contradict", async () => {
 		// Bob's fetch succeeded and Alice's failed, so the aggregate holds one
-		// Antigravity report. The shared project must not give Alice Bob's
+		// Vertex report. The shared project must not give Alice Bob's
 		// exhausted pool, and her header overlay must not land on his row.
 		const brokerClient = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused" });
 		const now = Date.now();
 		const projectId = "shared-project";
 		const weeklyLimit = (usedFraction: number): UsageLimit => ({
-			id: "google-antigravity:weekly",
+			id: "google-vertex:weekly",
 			label: "Weekly",
-			scope: { provider: "google-antigravity", projectId, windowId: "weekly" },
+			scope: { provider: "google-vertex", projectId, windowId: "weekly" },
 			window: { id: "weekly", label: "Weekly" },
 			amount: { usedFraction, unit: "percent" },
 			status: usedFraction >= 1 ? "exhausted" : "ok",
 		});
 		const bobReport: UsageReport = {
-			provider: "google-antigravity",
+			provider: "google-vertex",
 			fetchedAt: now,
 			limits: [weeklyLimit(1)],
 			metadata: { email: "bob@example.com", projectId },
@@ -985,13 +992,13 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			metadata: { email: "carol@example.com" },
 		};
 		const geminiReport: UsageReport = {
-			provider: "google-gemini-cli",
+			provider: "zai",
 			fetchedAt: now,
 			limits: [
 				{
-					id: "google-gemini-cli:pro",
+					id: "zai:pro",
 					label: "Pro",
-					scope: { provider: "google-gemini-cli", accountId: " account-dave " },
+					scope: { provider: "zai", accountId: " account-dave " },
 					amount: { usedFraction: 0.2, unit: "percent" },
 				},
 			],
@@ -1021,9 +1028,9 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		});
 		const alice = credential({ email: "alice@example.com", projectId });
 		try {
-			expect(await remoteStore.getUsageReport("google-antigravity", alice)).toBeNull();
+			expect(await remoteStore.getUsageReport("google-vertex", alice)).toBeNull();
 			const bob = await remoteStore.getUsageReport(
-				"google-antigravity",
+				"google-vertex",
 				credential({ email: "bob@example.com", projectId }),
 			);
 			expect(bob?.metadata?.email).toBe("bob@example.com");
@@ -1033,22 +1040,22 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 				{ email: "dave@example.com" },
 				{ email: "dave@example.com", accountId: " account-dave " },
 			]) {
-				const gemini = await remoteStore.getUsageReport("google-gemini-cli", credential(dave));
+				const gemini = await remoteStore.getUsageReport("zai", credential(dave));
 				expect(gemini?.metadata?.currentTierId).toBe("standard-tier");
 			}
 
 			const aliceOverlay: UsageReport = {
-				provider: "google-antigravity",
+				provider: "google-vertex",
 				fetchedAt: now,
 				limits: [weeklyLimit(0.1)],
 				metadata: { email: "alice@example.com", projectId },
 			};
-			expect(remoteStore.ingestUsageReport("google-antigravity", alice, aliceOverlay)).toBe(true);
-			const antigravityRows = (await remoteStore.fetchUsageReports())
-				?.filter(report => report.provider === "google-antigravity")
-				.map(report => [report.metadata?.email, requireLimit(report, "google-antigravity:weekly").status])
+			expect(remoteStore.ingestUsageReport("google-vertex", alice, aliceOverlay)).toBe(true);
+			const sharedProjectRows = (await remoteStore.fetchUsageReports())
+				?.filter(report => report.provider === "google-vertex")
+				.map(report => [report.metadata?.email, requireLimit(report, "google-vertex:weekly").status])
 				.toSorted();
-			expect(antigravityRows).toEqual([
+			expect(sharedProjectRows).toEqual([
 				["alice@example.com", "ok"],
 				["bob@example.com", "exhausted"],
 			]);

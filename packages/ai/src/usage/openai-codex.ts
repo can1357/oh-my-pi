@@ -504,7 +504,9 @@ function buildAdditionalUsageLimit(args: {
 			provider: "openai-codex",
 			accountId: args.accountId,
 			tier: args.slug,
-			modelId: args.limitName,
+			// The meter is per model even when the payload names only its feature
+			// codename; `omp usage` keeps rows with a `modelId` out of the account-wide state.
+			modelId: args.limitName ?? args.meteredFeature,
 			windowId: usageWindow.id,
 			shared: true,
 		},
@@ -807,6 +809,8 @@ type OpenAICodexPlanClass = "free" | "paid" | "pro" | "unknown";
 
 const OPENAI_CODEX_PRO_PLAN_TOKENS: Record<string, true> = {
 	pro: true,
+	// ChatGPT reports Pro Max as the single token `promax`.
+	promax: true,
 };
 const OPENAI_CODEX_PAID_PLAN_TOKENS: Record<string, true> = {
 	plus: true,
@@ -913,6 +917,7 @@ function isCodexSparkRequest(context?: CredentialRankingContext): boolean {
 	return context?.modelId !== undefined && quotaTierFor("openai-codex", context.modelId) === "spark";
 }
 
+/** Map Codex quota reports to credential ranking and request-scoped backoff. */
 export const codexRankingStrategy: CredentialRankingStrategy = {
 	planGate(context) {
 		const requirement = resolveOpenAICodexPlanRequirement(context.modelId);
@@ -969,7 +974,13 @@ export const codexRankingStrategy: CredentialRankingStrategy = {
 			const windowId = key === "secondary" ? "7d" : "1h";
 			return limits.find(l => l.scope.windowId?.toLowerCase() === windowId);
 		};
-		return { primary: findLimit("primary"), secondary: findLimit("secondary") };
+		const primary = findLimit("primary");
+		// Codex can report the weekly meter in its primary slot. The 7d
+		// fallback above ranks it as secondary, not as a short window.
+		return {
+			primary: primary?.scope.windowId?.toLowerCase() === "7d" ? undefined : primary,
+			secondary: findLimit("secondary"),
+		};
 	},
 	windowDefaults: { primaryMs: 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
 	hasPriorityBoost(primary, primaryUncapped = false, context) {

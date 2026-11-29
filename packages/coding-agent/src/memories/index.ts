@@ -3,7 +3,14 @@ import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type ApiKey, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import {
+	type ApiKey,
+	type CacheRetention,
+	completeSimple,
+	Effort,
+	type Model,
+	retryTransientCompletion,
+} from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -15,6 +22,7 @@ import {
 	prompt,
 } from "@oh-my-pi/pi-utils";
 
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -26,6 +34,7 @@ import readPathTemplate from "../prompts/memories/read-path.md" with { type: "te
 import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with { type: "text" };
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { journalCompletion } from "../session/model-usage-journal";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -428,9 +437,20 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 
 		await runWithConcurrency(claims, config.stage1Concurrency, async claim => {
 			if (!isMemoryStartupActive(options)) return;
+			if (cfgOffline.get(session.settings) && session.model?.provider !== phase1Model.provider) {
+				markStage1Failed(db, {
+					threadId: claim.threadId,
+					ownershipToken: claim.ownershipToken,
+					retryDelaySeconds: config.stage1RetryDelaySeconds,
+					reason: "Memory model provider differs from the active session provider",
+					nowSec: unixNow(),
+				});
+				return;
+			}
 			const result = await runStage1Job({
 				claim,
 				model: phase1Model,
+				session,
 				apiKey: modelRegistry.resolver(phase1Model, session.sessionId),
 				sessionId: session.sessionId,
 				modelMaxTokens: computeModelTokenBudget(phase1Model, config),
@@ -591,9 +611,13 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 
 		try {
 			if (!isMemoryStartupActive(options)) return;
+			if (cfgOffline.get(session.settings) && session.model?.provider !== phase2Model.provider) {
+				throw new Error("Memory model provider differs from the active session provider");
+			}
 			const consolidated = await runConsolidationModel({
 				memoryRoot,
 				model: phase2Model,
+				session,
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
 				sessionId: session.sessionId,
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
@@ -777,6 +801,14 @@ function extractPersistableMessages(payload: string): AgentMessage[] {
 	return messages;
 }
 
+/**
+ * Memory requests are one-shot: each sends a prompt built from one rollout (or
+ * the current raw memories) and nothing reads its prefix again. A cache write
+ * would only add the write premium on top of the input price, and Anthropic
+ * OAuth would otherwise default it to the 1h tier (twice the input price).
+ */
+const MEMORY_CACHE_RETENTION: CacheRetention = "none";
+
 /** Byte window used when streaming rollout head/tail for stage-1 input. */
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
@@ -866,6 +898,7 @@ export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: n
 async function runStage1Job(options: {
 	claim: Stage1Claim;
 	model: Model;
+	session: AgentSession;
 	apiKey: ApiKey;
 	sessionId: string;
 	modelMaxTokens: number;
@@ -892,9 +925,14 @@ async function runStage1Job(options: {
 			response_items_json: truncatedItems,
 		});
 
+		// Billed to the session running the pipeline, whichever thread the rollout belongs to.
+		const journal = journalCompletion(options.session.sessionManager, { purpose: "memory:extract" });
 		const response = await retryTransientCompletion(
-			() =>
-				completeSimple(
+			() => {
+				if (cfgOffline.get(options.session.settings) && options.session.model?.provider !== model.provider) {
+					throw new Error("Memory model provider differs from the active session provider");
+				}
+				return completeSimple(
 					model,
 					{
 						systemPrompt: [stageOneSystemTemplate],
@@ -906,11 +944,14 @@ async function runStage1Job(options: {
 						metadata: options.metadata,
 						maxTokens: Math.max(1024, Math.min(4096, Math.floor(modelMaxTokens * 0.2))),
 						reasoning: clampThinkingLevelForModel(model, Effort.Low),
+						cacheRetention: MEMORY_CACHE_RETENTION,
 						// OpenAI chat-completions owns its transient retries in the HTTP
 						// transport; never restart that budget at the provider/oneshot layers.
 						maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+						onAttempt: message => journal?.(message, inputPrompt),
 					},
-				),
+				);
+			},
 			{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
 		);
 
@@ -1016,6 +1057,7 @@ async function readRolloutSummaries(memoryRoot: string): Promise<string> {
 async function runConsolidationModel(options: {
 	memoryRoot: string;
 	model: Model;
+	session: AgentSession;
 	apiKey: ApiKey;
 	sessionId: string;
 	metadata?: Record<string, unknown>;
@@ -1038,9 +1080,13 @@ async function runConsolidationModel(options: {
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
+	const journal = journalCompletion(options.session.sessionManager, { purpose: "memory:consolidate" });
 	const response = await retryTransientCompletion(
-		() =>
-			completeSimple(
+		() => {
+			if (cfgOffline.get(options.session.settings) && options.session.model?.provider !== model.provider) {
+				throw new Error("Memory model provider differs from the active session provider");
+			}
+			return completeSimple(
 				model,
 				{
 					systemPrompt: [consolidationSystemTemplate],
@@ -1052,9 +1098,12 @@ async function runConsolidationModel(options: {
 					metadata: options.metadata,
 					maxTokens: 8192,
 					reasoning: clampThinkingLevelForModel(model, Effort.Medium),
+					cacheRetention: MEMORY_CACHE_RETENTION,
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+					onAttempt: message => journal?.(message, input),
 				},
-			),
+			);
+		},
 		{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
 	);
 	if (response.stopReason === "error") {
@@ -1372,15 +1421,20 @@ async function resolveMemoryModel(options: {
 	fallbackRole: string;
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
+	const provider = session.model?.provider;
+	if (cfgOffline.get(session.settings) && !provider) return undefined;
+	const models = cfgOffline.get(session.settings)
+		? modelRegistry.getAll().filter(model => model.provider === provider)
+		: modelRegistry.getAll();
 	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
 	if (requestedModel) {
-		const resolved = resolveModelRoleValue(requestedModel, modelRegistry.getAll(), {
+		const resolved = resolveModelRoleValue(requestedModel, models, {
 			settings: session.settings,
 			matchPreferences: getModelMatchPreferences(session.settings),
 		});
 		if (resolved.model) return resolved.model;
 	}
-	return session.model ?? modelRegistry.getAll()[0];
+	return session.model ?? models[0];
 }
 
 function loadMemoryConfig(settings: Settings): MemoryRuntimeConfig {

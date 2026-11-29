@@ -1349,6 +1349,50 @@ describe("AuthStorage codex oauth ranking", () => {
 		expectExclusivePreference(counts, "api-acct-uncapped-pro", "api-acct-capped");
 	});
 
+	test.each([
+		[
+			"prefers the earlier weekly reset despite 85% usage",
+			{ windowId: "7d", windowLabel: "7 Days", durationMs: WEEK_MS },
+			20,
+			57,
+			"near",
+		],
+		[
+			"demotes a 5-hour window at 85% usage despite its earlier reset",
+			{ windowId: "5h", windowLabel: "5 Hours", durationMs: FIVE_HOUR_MS },
+			1,
+			4,
+			"far",
+		],
+	] as const)(
+		"%s when Codex reports a single primary-slot meter",
+		async (_behavior, primaryWindow, nearResetHours, farResetHours, preferred) => {
+			if (!authStorage) throw new Error("test setup failed");
+
+			await authStorage.credentials.set("openai-codex", [
+				{ type: "oauth", ...createCredential("acct-near", "near@example.com") },
+				{ type: "oauth", ...createCredential("acct-far", "far@example.com") },
+			]);
+			for (const [accountId, usedFraction, resetHours] of [
+				["acct-near", 0.85, nearResetHours],
+				["acct-far", 0.8, farResetHours],
+			] as const) {
+				const report = createCodexUsageReport({
+					accountId,
+					primary: { usedFraction, resetInMs: resetHours * HOUR_MS },
+					secondary: { usedFraction: 0, resetInMs: WEEK_MS },
+					primaryWindow,
+				});
+				report.limits = report.limits.filter(limit => limit.id === "openai-codex:primary");
+				usageByAccount.set(accountId, report);
+			}
+
+			const counts = await countApiKeySelections(authStorage, "openai-codex", `single-meter-${preferred}`);
+			const fallback = preferred === "near" ? "far" : "near";
+			expectExclusivePreference(counts, `api-acct-${preferred}`, `api-acct-${fallback}`);
+		},
+	);
+
 	test("does not boost incomplete or differently-scoped Codex usage over measured quota", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 
@@ -1511,6 +1555,54 @@ describe("AuthStorage codex oauth ranking", () => {
 		usageByAccount.set("acct-team", teamReport);
 
 		expect(await authStorage.keys.get("openai-codex", "allowed-team-at-100-percent")).toBe("api-acct-team");
+	});
+
+	test("selects an open Pro Max account over a blocked Pro account, including when pinned", async () => {
+		if (!authStorage) throw new Error("test setup failed");
+
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "oauth", ...createCredential("acct-pro", "pro@example.com") },
+			{ type: "oauth", ...createCredential("acct-promax", "promax@example.com") },
+		]);
+		usageByAccount.set(
+			"acct-pro",
+			addSparkUsage(
+				createCodexUsageReport({
+					accountId: "acct-pro",
+					primary: { usedFraction: 1, resetInMs: 3 * 24 * HOUR_MS },
+					secondary: { usedFraction: 1, resetInMs: 3 * 24 * HOUR_MS },
+					metadata: { allowed: false, limitReached: true, planType: "pro" },
+				}),
+				1,
+				1,
+			),
+		);
+		usageByAccount.set(
+			"acct-promax",
+			addSparkUsage(
+				createCodexUsageReport({
+					accountId: "acct-promax",
+					primary: { usedFraction: 0.2, resetInMs: HOUR_MS },
+					secondary: { usedFraction: 0.2, resetInMs: WEEK_MS },
+					metadata: { allowed: true, limitReached: false, planType: "promax" },
+				}),
+				0.2,
+				0.2,
+			),
+		);
+		const proMax = authStorage.oauth.accounts("openai-codex").find(account => account.accountId === "acct-promax");
+		if (!proMax) throw new Error("expected Pro Max account");
+
+		expect(
+			await authStorage.keys.get("openai-codex", "promax-over-blocked-pro", { modelId: "gpt-5.3-codex-spark" }),
+		).toBe("api-acct-promax");
+		expect(
+			await authStorage.keys.get("openai-codex", "promax-over-blocked-pro-paid", { modelId: "gpt-6.1-terra" }),
+		).toBe("api-acct-promax");
+		expect(authStorage.sessions.pin("openai-codex", "pinned-promax", proMax.credentialId)).toBe(true);
+		expect(await authStorage.keys.get("openai-codex", "pinned-promax", { modelId: "gpt-5.3-codex-spark" })).toBe(
+			"api-acct-promax",
+		);
 	});
 
 	test("temporarily blocks only the exhausted Codex OAuth credential after a quota 429", async () => {

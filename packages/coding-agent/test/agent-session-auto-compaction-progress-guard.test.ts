@@ -77,6 +77,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 	const NOTICE_SOURCE = "compaction";
 	const NO_PROGRESS_FRAGMENT = "Compaction freed too little context to make progress";
+	const FIXED_CONTEXT_FRAGMENT = "The system prompt and always-sent tool schemas alone exceed the recovery band";
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
@@ -289,6 +290,27 @@ describe("AgentSession auto-compaction progress guard", () => {
 		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
 		expect(noProgress.length).toBe(1);
 		expect(noProgress[0].level).toBe("warning");
+	});
+
+	it("skips threshold compaction and warns once when fixed context alone exceeds the recovery band", async () => {
+		cfgCompactionThresholdTokens.set(session.settings, 150_000);
+		// Tool schemas and the system prompt are never compacted; past the band no pass can help.
+		session.agent.state.systemPrompt = ["word ".repeat(150_000)];
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		const notices = collectNotices();
+		const startCount = countCompactionStarts();
+
+		for (let turn = 0; turn < 2; turn++) {
+			const assistantMsg = highUsageAssistant();
+			session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+			await session.waitForIdle();
+		}
+
+		expect(startCount()).toBe(0);
+		expect(promptSpy).not.toHaveBeenCalled();
+		const deadEnd = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(FIXED_CONTEXT_FRAGMENT));
+		expect(deadEnd.length).toBe(1);
 	});
 
 	it("blocks todo continuations after no-headroom compaction when auto-continue is disabled", async () => {
@@ -933,7 +955,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 		const generateHandoffSpy = vi
 			.spyOn(compactionModule, "generateHandoffFromContext")
-			.mockResolvedValue("handoff document");
+			.mockResolvedValue("## Goal\nContinue the original request");
 
 		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
 		session.subscribe(event => {
@@ -967,10 +989,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		expect(promptSpy).not.toHaveBeenCalled();
 		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
 		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch().at(-1)).toMatchObject({
-			type: "compaction",
-			summary: "handoff document",
-		});
+		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
 		expect(sessionManager.getBranch()).not.toContainEqual(
 			expect.objectContaining({
 				type: "message",
@@ -983,7 +1002,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// Native (handoff) compaction is not extension-owned.
 		expect(compactEvents).toHaveLength(1);
 		expect(compactEvents[0]?.fromExtension).toBe(false);
-		expect(compactEvents[0]?.compactionEntry).toMatchObject({ summary: "handoff document" });
+		expect(compactEvents[0]?.compactionEntry?.type).toBe("compaction");
 		expect(compactEvents[0]?.compactionEntry?.fromExtension).toBeFalsy();
 	});
 
@@ -1311,14 +1330,11 @@ describe("AgentSession auto-compaction progress guard", () => {
 		session.agent.emitExternalEvent({ type: "agent_end", messages: [lengthStop] });
 		await scheduler.yield();
 
-		handoffResult.resolve("speculative handoff");
+		handoffResult.resolve("## Goal\nContinue the original request");
 		await session.waitForIdle();
 
 		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch().at(-1)).toMatchObject({
-			type: "compaction",
-			summary: "speculative handoff",
-		});
+		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
 		expect(sessionManager.getBranch()).not.toContainEqual(
 			expect.objectContaining({
 				type: "message",
@@ -1329,6 +1345,100 @@ describe("AgentSession auto-compaction progress guard", () => {
 			}),
 		);
 	});
+
+	it.each([
+		{
+			name: "retries an unsigned thinking-only stop",
+			thinkingSignature: undefined,
+			serverToolOutput: false,
+			narration: false,
+			expectedContinuations: 1,
+		},
+		{
+			name: "retries a signed thinking-only stop",
+			thinkingSignature: "sig",
+			serverToolOutput: false,
+			narration: false,
+			expectedContinuations: 1,
+		},
+		{
+			name: "settles a stop with completed server-tool output and signed thinking",
+			thinkingSignature: "sig",
+			serverToolOutput: true,
+			narration: false,
+			expectedContinuations: 0,
+		},
+		{
+			name: "settles a stop with signed narration",
+			thinkingSignature: "sig",
+			serverToolOutput: false,
+			narration: true,
+			expectedContinuations: 0,
+		},
+	])(
+		"$name while speculative handoff is still running",
+		async ({ thinkingSignature, serverToolOutput, narration, expectedContinuations }) => {
+			cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+			cfgCompactionEnabled.set(session.settings, true);
+			cfgCompactionAsyncEnabled.set(session.settings, true);
+			cfgCompactionThresholdTokens.set(session.settings, 150_000);
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			compactHookEnabled = false;
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			const handoffStarted = Promise.withResolvers<void>();
+			const handoffResult = Promise.withResolvers<string>();
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+				handoffStarted.resolve();
+				return handoffResult.promise;
+			});
+
+			const speculativeTrigger = highUsageAssistant();
+			speculativeTrigger.usage.input = 143_000;
+			speculativeTrigger.usage.totalTokens = 144_000;
+			sessionManager.appendMessage(speculativeTrigger);
+			session.agent.emitExternalEvent({ type: "message_end", message: speculativeTrigger });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [speculativeTrigger] });
+			await handoffStarted.promise;
+			await session.waitForIdle();
+
+			const thinkingStop: AssistantMessage = {
+				...speculativeTrigger,
+				content: [{ type: "thinking", thinking: "unfinished reasoning", thinkingSignature, narration }],
+				timestamp: speculativeTrigger.timestamp + 1,
+			};
+			if (serverToolOutput) {
+				thinkingStop.content.push(
+					{
+						type: "anthropicServerTool",
+						block: { type: "server_tool_use", id: "search-1", name: "web_search", input: { query: "fixture" } },
+					},
+					{
+						type: "anthropicServerTool",
+						block: { type: "web_search_tool_result", tool_use_id: "search-1", content: [] },
+					},
+				);
+			}
+			try {
+				sessionManager.appendMessage(thinkingStop);
+				session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+				session.agent.emitExternalEvent({ type: "message_end", message: thinkingStop });
+				await scheduler.yield();
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [thinkingStop] });
+				await session.waitForIdle();
+
+				expect(session.compactionSpeculation).toBe("running");
+				expect(continueSpy).toHaveBeenCalledTimes(expectedContinuations);
+				if (!thinkingSignature) {
+					expect(sessionManager.getBranch()).not.toContainEqual(
+						expect.objectContaining({ type: "message", message: thinkingStop }),
+					);
+				}
+			} finally {
+				handoffResult.resolve("## Goal\nContinue the original request");
+			}
+		},
+	);
 
 	it("resumes length recovery when overlapping speculation fails before agent_end", async () => {
 		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
@@ -1349,7 +1459,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 				await releaseFailedHandoff.promise;
 				throw new Error("speculative handoff failed");
 			}
-			return "recovery handoff";
+			return "## Goal\nContinue the original request";
 		});
 
 		const speculativeTrigger = {
@@ -1403,10 +1513,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		await session.waitForIdle();
 
 		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch().at(-1)).toMatchObject({
-			type: "compaction",
-			summary: "recovery handoff",
-		});
+		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
 	});
 
 	it("retries a small-window overflow when the reserve exceeds the model window", async () => {

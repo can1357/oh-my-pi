@@ -1,8 +1,9 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { type OutputArtifactError, OutputSink } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { statusEventKey } from "@oh-my-pi/pi-tui/tools/eval";
+import { type ArtifactAllocator, type OutputArtifactError, OutputSink } from "../tools/streaming-output";
+import { statusEventKey } from "../tools/details/eval";
 import type { ToolSession } from "../tools";
+import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -11,7 +12,6 @@ import {
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
-import { getActiveEvalShadowCell } from "./speculation/runtime-context";
 import type { EvalDisplayOutput } from "./types";
 
 /**
@@ -29,6 +29,13 @@ export class EvalKernelNotRunningError extends Error {
 		);
 		this.name = "EvalKernelNotRunningError";
 	}
+}
+
+/** The error an aborted kernel call reports: the signal's own reason (`Interrupted by user`, …) or `fallback`. */
+export function abortReasonError(reason: unknown, fallback: string): Error {
+	if (reason instanceof Error) return reason;
+	if (typeof reason === "string") return new ToolAbortError(reason);
+	return new ToolAbortError(fallback);
 }
 
 /**
@@ -75,9 +82,9 @@ export interface KernelExecutorBaseOptions {
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
 	toolSession?: ToolSession;
+	parentToolCallId?: string;
 	bridgeSessionId?: string;
-	artifactId?: string;
-	artifactPath?: string;
+	allocateArtifact?: ArtifactAllocator;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
 	claimKernelRestartNotice?: () => boolean;
 }
@@ -100,9 +107,9 @@ export interface KernelExecutionResult {
 	stdinRequested: boolean;
 }
 
-/** Mirrors the `eval-state-context` reminder wording so agents recognise it. */
+/** Opens the first cell run on a replacement runtime: what earlier cells defined is gone. */
 export function formatKernelRestartNotice(runtimeLabel: string): string {
-	return `Kernel restarted: the previous ${runtimeLabel} is dead; state is unavailable. Re-run needed setup: variables, imports and definitions from earlier cells are gone.`;
+	return `[${runtimeLabel} restarted; earlier state gone]`;
 }
 
 /** Minimal kernel surface the base executor drives, satisfied by every backend kernel. */
@@ -142,27 +149,47 @@ export function getRemainingTimeoutMs(deadlineMs?: number): number | undefined {
 	return deadlineMs - Date.now();
 }
 
-export function isCancellationError(error: unknown, cancelledErrorClass: CancelledErrorClass): boolean {
-	return (
-		error instanceof cancelledErrorClass ||
-		(typeof DOMException !== "undefined" &&
-			error instanceof DOMException &&
-			(error.name === "AbortError" || error.name === "TimeoutError")) ||
-		(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))
-	);
+/** What can ask for a cell to stop: the caller's (or the cell's own) abort signal, and the caller's deadline. */
+export interface CancellationRequest {
+	signal?: AbortSignal;
+	deadlineMs?: number;
 }
 
+/**
+ * Whether `error` ended the cell because a cancellation was requested: it is
+ * the executor's own cancelled error (thrown only on an abort or a passed
+ * deadline), or the request's signal aborted, or its deadline has passed. The
+ * error's name proves nothing: a kernel's own startup budget, a transport's
+ * request timeout and the user's code all throw errors named "AbortError" or
+ * "TimeoutError" that nobody asked for, and those are failures to report
+ * with their text, not cancellations.
+ */
+export function isCancellationError(
+	error: unknown,
+	cancelledErrorClass: CancelledErrorClass,
+	request: CancellationRequest,
+): boolean {
+	if (error instanceof cancelledErrorClass) return true;
+	if (request.signal?.aborted) return true;
+	const remainingMs = getRemainingTimeoutMs(request.deadlineMs);
+	return remainingMs !== undefined && remainingMs <= 0;
+}
+
+/** For a cancellation (see {@link isCancellationError}): whether it was a timeout rather than an abort. */
 export function isTimedOutCancellation(
 	error: unknown,
 	cancelledErrorClass: CancelledErrorClass,
 	signal?: AbortSignal,
+	deadlineMs?: number,
 ): boolean {
 	if (error instanceof cancelledErrorClass) return error.timedOut;
 	if (typeof DOMException !== "undefined" && error instanceof DOMException) return error.name === "TimeoutError";
 	if (error instanceof Error && error.name === "TimeoutError") return true;
 	const reason = signal?.reason;
 	if (typeof DOMException !== "undefined" && reason instanceof DOMException) return reason.name === "TimeoutError";
-	return reason instanceof Error ? reason.name === "TimeoutError" : false;
+	if (reason instanceof Error) return reason.name === "TimeoutError";
+	const remainingMs = getRemainingTimeoutMs(deadlineMs);
+	return remainingMs !== undefined && remainingMs <= 0;
 }
 
 export async function waitForPromiseWithCancellation<T>(
@@ -414,6 +441,12 @@ export interface SessionOwners {
 	hasFallbackOwner: boolean;
 }
 
+/** Narrows owner-scoped retained-kernel disposal. */
+export interface DisposeByOwnerOptions {
+	/** Sessions with this (language-namespaced) session id keep their kernel and owner registration. */
+	keepSessionId?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Base executor implementation
 // ---------------------------------------------------------------------------
@@ -454,8 +487,7 @@ export async function executeWithKernelBase<
 	const settings = await Settings.init();
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
-		artifactPath: options?.artifactPath,
-		artifactId: options?.artifactId,
+		allocateArtifact: options?.allocateArtifact,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -508,11 +540,12 @@ export async function executeWithKernelBase<
 		options?.toolSession && options?.bridgeSessionId
 			? registerPyToolBridge(options.bridgeSessionId, runId, {
 					toolSession: options.toolSession,
+					parentToolCallId: options.parentToolCallId,
 					signal: options.signal,
+					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
 					emitStatus,
 					onReply: options.onReply,
-					shadowCell: getActiveEvalShadowCell(),
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},
@@ -543,7 +576,7 @@ export async function executeWithKernelBase<
 			const annotation = timedOut
 				? formatKernelTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs, result.kernelKilled ?? false)
 				: result.kernelKilled && !abortShield.abortRequested
-					? "Kernel died during execution; completion is uncertain. The cell was not replayed; check for partial side effects before retrying."
+					? "kernel died mid-cell; completion uncertain, not replayed"
 					: undefined;
 			const dumped = await sink.dump(annotation);
 			return {
@@ -564,7 +597,7 @@ export async function executeWithKernelBase<
 		}
 
 		if (result.stdinRequested) {
-			const dumped = await sink.dump("Kernel requested stdin; interactive input is not supported.");
+			const dumped = await sink.dump("stdin unsupported");
 			return {
 				exitCode: 1,
 				cancelled: false,
@@ -600,8 +633,12 @@ export async function executeWithKernelBase<
 			stdinRequested: false,
 		};
 	} catch (err) {
-		if (isCancellationError(err, cancelledErrorClass) || abortShield.abortRequested || abortShield.signal?.aborted) {
-			const timedOut = abortShield.timedOut || isTimedOutCancellation(err, cancelledErrorClass, abortShield.signal);
+		if (
+			isCancellationError(err, cancelledErrorClass, { signal: abortShield.signal, deadlineMs }) ||
+			abortShield.abortRequested
+		) {
+			const timedOut =
+				abortShield.timedOut || isTimedOutCancellation(err, cancelledErrorClass, abortShield.signal, deadlineMs);
 			const dumped = await sink.dump(
 				timedOut ? formatTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs) : undefined,
 			);

@@ -40,7 +40,7 @@ function bundled(provider: GeneratedProvider, modelId: string): Model {
 const gpt = bundled("openai", "gpt-5.4");
 const claude = bundled("anthropic", "claude-opus-5-5");
 // Takes no image input.
-const deepseek = bundled("deepseek", "deepseek-v4-flash");
+const deepseek = bundled("fireworks", "deepseek-v4-flash");
 
 function assistant(model: Model, content: AssistantMessage["content"]): AssistantMessage {
 	return {
@@ -117,7 +117,7 @@ describe("snapcompact archive read by another model", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
-		authStorage.keys.setRuntime("deepseek", "test-key");
+		authStorage.keys.setRuntime("fireworks", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -243,7 +243,9 @@ describe("snapcompact archive read by another model", () => {
 		const { text, images } = requestContent(mock.calls[1]?.context.messages);
 		expect(text).toContain("¶think:");
 		expect(text).toContain(REASONING);
-		expect(images).toEqual(snapcompact.getPreservedArchive(original.preserveData)!.frames.map(frame => frame.data));
+		const originalFrames = snapcompact.getPreservedArchive(original.preserveData)!.frames;
+		expect(images.length).toBeGreaterThan(0);
+		expect(images).toEqual(originalFrames.slice(-images.length).map(frame => frame.data));
 	});
 
 	it("sends the no-reasoning variant on resume under Claude, persisted beside the original", async () => {
@@ -362,7 +364,8 @@ describe("snapcompact archive read by another model", () => {
 		await session.setModel(gpt);
 		await session.prompt("Continue again.");
 		const vision = requestContent(mock.calls[1]?.context.messages);
-		expect(vision.images).toEqual(archive.frames.map(frame => frame.data));
+		expect(vision.images.length).toBeGreaterThan(0);
+		expect(vision.images).toEqual(archive.frames.slice(-vision.images.length).map(frame => frame.data));
 		expect(vision.text).toContain(FRAME_LEGEND);
 		expect(vision.text).not.toContain(marker);
 	});

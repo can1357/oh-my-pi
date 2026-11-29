@@ -198,7 +198,8 @@ describe("github-cache db layer", () => {
 			kind: "issue",
 			number: 314,
 			includeComments: true,
-			payload: issuePayload(314, "old-body"),
+			// Closed, so the short revalidation window for open issues does not apply.
+			payload: { ...issuePayload(314, "old-body"), state: "CLOSED" },
 			rendered: "fourteen-days-old",
 			fetchedAt: fourteenDaysAgo,
 		});
@@ -326,6 +327,36 @@ describe("getOrFetchView (TTL semantics)", () => {
 		expect(result.status).toBe("fresh");
 		expect(result.rendered).toBe("cached");
 		expect(fetchFresh).not.toHaveBeenCalled();
+	});
+
+	it("revalidates an open PR within the soft TTL but serves a merged one from cache", async () => {
+		for (const state of ["OPEN", "MERGED"]) {
+			const fetchFresh = vi.fn(async () => ({
+				rendered: "live",
+				sourceUrl: undefined,
+				payload: { number: 60, state: "MERGED" },
+			}));
+			putCached({
+				repo: TEST_REPO,
+				kind: "pr",
+				number: 60,
+				includeComments: true,
+				payload: { number: 60, state },
+				rendered: "cached",
+				fetchedAt: Date.now() - 60_000, // within the default soft TTL
+			});
+			const result = await getOrFetchView({
+				repo: TEST_REPO,
+				kind: "pr",
+				number: 60,
+				includeComments: true,
+				fetchFresh,
+			});
+			expect({ state, rendered: result.rendered }).toEqual({
+				state,
+				rendered: state === "OPEN" ? "live" : "cached",
+			});
+		}
 	});
 
 	it("refreshes issue rows synchronously past soft TTL", async () => {
@@ -820,5 +851,62 @@ describe("getOrFetchPr (gh-wired wrapper)", () => {
 		expect(second.status).toBe("fresh");
 		expect(second.rendered).toBe(first.rendered);
 		expect(spy).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("GitLab cache isolation and open-state soft TTL", () => {
+	it("uses 15s soft TTL for 'opened' MRs and isolates project paths when GH_HOST is set", async () => {
+		const prevGhHost = process.env.GH_HOST;
+		process.env.GH_HOST = "gitlab.example.com";
+		try {
+			const settings = Settings.isolated({ "github.cache.softTtlSec": 300 });
+			const project = "gitlab.example.com/acme/api";
+			const now = Date.now();
+			const fetchedAt = now - 10_000;
+			putCached({
+				repo: project,
+				kind: "mr",
+				number: 4,
+				includeComments: true,
+				payload: { state: "opened" },
+				rendered: "open-mr",
+				fetchedAt,
+			});
+			expect(getCached(project, "mr", 4, true)?.repo).toBe(project);
+
+			let fetches = 0;
+			const fresh = await getOrFetchView({
+				repo: project,
+				kind: "mr",
+				number: 4,
+				includeComments: true,
+				settings,
+				now,
+				fetchFresh: async () => {
+					fetches += 1;
+					return { rendered: "refreshed", sourceUrl: undefined, payload: { state: "opened" } };
+				},
+			});
+			expect(fresh.status).toBe("fresh");
+			expect(fetches).toBe(0);
+
+			const refreshed = await getOrFetchView({
+				repo: project,
+				kind: "mr",
+				number: 4,
+				includeComments: true,
+				settings,
+				now: now + 10_000,
+				fetchFresh: async () => {
+					fetches += 1;
+					return { rendered: "refreshed", sourceUrl: undefined, payload: { state: "opened" } };
+				},
+			});
+			expect(refreshed.status).toBe("refreshed");
+			expect(fetches).toBe(1);
+		} finally {
+			if (prevGhHost === undefined) delete process.env.GH_HOST;
+			else process.env.GH_HOST = prevGhHost;
+		}
 	});
 });
