@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { closeTranscriptIndex, syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "../session-manager/helpers";
@@ -27,6 +28,7 @@ describe("resume picker title index", () => {
 	afterEach(() => {
 		// Windows cannot delete the open history.db.
 		closeSessionIndex();
+		closeTranscriptIndex();
 		if (originalAgentDir) {
 			setAgentDir(originalAgentDir);
 		} else {
@@ -60,6 +62,27 @@ describe("resume picker title index", () => {
 		expect((await listing.complete).map(session => session.path)).toEqual([untitled]);
 	});
 
+	it("groups a cold All projects row under its real hyphenated directory before the title scan completes", async () => {
+		cwd = path.join(cwd, "design-system");
+		fs.mkdirSync(cwd);
+		const titled = await createSession("Draft guidelines");
+		await syncTranscriptIndex();
+		// Only the indexed header can supply the original cwd at first paint.
+		fs.truncateSync(titled, 0);
+		const listing = await SessionManager.listAllForPicker();
+		expect(listing.sessions.find(row => row.path === titled)?.cwd).toBe(cwd);
+		expect(await listing.complete).toEqual([]);
+	});
+
+	it("reads a real project header for the first All projects rows when no transcript index exists", async () => {
+		const titled = await createSession("Draft guidelines");
+		const listing = await SessionManager.listAllForPicker();
+		const row = listing.sessions.find(row => row.path === titled);
+		expect(row?.cwd).toBe(cwd);
+		expect(row?.size).toBe(fs.statSync(titled).size);
+		await listing.complete;
+	});
+
 	it("backfills header titles the index lacks, so the next listing starts with them", async () => {
 		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
 		fs.mkdirSync(sessionDir, { recursive: true });
@@ -68,7 +91,7 @@ describe("resume picker title index", () => {
 		const header = { type: "session", version: 4, id, timestamp: "2024-01-01T00:00:00.000Z", cwd, title: "Legacy" };
 		fs.writeFileSync(legacy, `${JSON.stringify(header)}\n`);
 
-		// Nothing indexed: the first listing waits for the full scan.
+		// Nothing indexed: the first listing reads the recent header.
 		const first = await SessionManager.listForPicker(cwd);
 		expect(first.sessions.map(session => session.title)).toEqual(["Legacy"]);
 		await first.complete;

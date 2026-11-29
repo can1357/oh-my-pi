@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { SessionStatus } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -179,8 +179,17 @@ describe("SessionManager.list first prompt past the prefix window", () => {
 				skill + assistant("stop", [textBlock("done")]) + recall + user("Now update the changelog"),
 			"after-image-only": imageOnly + user("Explain this diagram"),
 			"huge-prompt": user("p".repeat(200_000)),
+			"true-gap":
+				recall + user("the first prompt") + line({ type: "custom", data: "x".repeat(40_000) }) + user("later"),
 		});
+		const scans = spyOn(storage, "scanLines");
 		const byId = new Map((await SessionManager.list("/proj", SESSION_DIR, storage)).map(s => [s.id, s]));
+		expect(byId.get("true-gap")?.firstMessage).toBe("the first prompt");
+		// If the tail holds the entire transcript there is no gap to read again.
+		expect(scans.mock.calls.map(([file]) => file).sort()).toEqual([
+			`${SESSION_DIR}/huge-prompt.jsonl`,
+			`${SESSION_DIR}/true-gap.jsonl`,
+		]);
 
 		expect(byId.get("after-recall")?.firstMessage).toBe("Find the deployment runbook");
 		expect(byId.get("after-recall")?.allMessagesText).toBe("Find the deployment runbook");

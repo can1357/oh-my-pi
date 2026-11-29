@@ -2053,7 +2053,7 @@ export class SelectorController {
 			sessions = listing.sessions;
 			const historyStorage = this.ctx.historyStorage;
 			const historyMatcher = historyStorage
-				? (query: string) => historyStorage.matchingSessionIds(query)
+				? (query: string) => historyStorage.matchingSessionExcerpts(query)
 				: undefined;
 			onSelectSession = session => this.handleResumeSession(session.path, { followContinuation: true });
 			selectorOptions = {

@@ -98,3 +98,25 @@ export function wordQuery(query: string): WordQuery | undefined {
 		},
 	};
 }
+
+const SNIPPET_CONTEXT = 100;
+
+/** `text` cut to {@link SNIPPET_CONTEXT} characters around the first hit of `words`, `…` marking each cut. */
+export function matchingExcerpt(text: string, words: WordQuery): string {
+	return excerptAround(text, words.locate(text) ?? { start: 0, end: 0 });
+}
+
+/** A bounded, single-line passage around a known match, preserving surrogate pairs at both cuts. */
+export function excerptAround(text: string, hit: { start: number; end: number }, before = SNIPPET_CONTEXT): string {
+	let start = Math.max(0, hit.start - before);
+	let end = Math.min(text.length, Math.min(hit.end, hit.start + SNIPPET_CONTEXT) + SNIPPET_CONTEXT);
+	// Never split a surrogate pair.
+	if (start > 0 && isLowSurrogate(text.charCodeAt(start))) start--;
+	if (end < text.length && isLowSurrogate(text.charCodeAt(end))) end++;
+	const body = text.slice(start, end).replace(/\s+/g, " ").trim();
+	return `${start > 0 ? "…" : ""}${body}${end < text.length ? "…" : ""}`;
+}
+
+function isLowSurrogate(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
+}
