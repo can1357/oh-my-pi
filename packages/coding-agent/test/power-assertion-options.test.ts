@@ -23,14 +23,17 @@ describe("startPowerAssertion", () => {
 		resetPowerBackendUnavailableForTests();
 	});
 
+	// Absent (debug) and hung (warn) backends are not retried; other failures warn and retry.
 	it.each([
 		[
 			"PowerBackendUnavailable: Unable to connect to the system bus: I/O error: No such file or directory (os error 2)",
-			false,
+			1,
+			0,
 		],
-		["Unable to connect to the system bus: I/O error: Connection refused (os error 111)", true],
-		["login1 Inhibit failed: access denied", true],
-	] as const)("handles power backend error %s", (message, canRetry) => {
+		["PowerBackendUnresponsive: login1 Inhibit failed: I/O error: timed out", 1, 1],
+		["Unable to connect to the system bus: I/O error: Connection refused (os error 111)", 2, 2],
+		["login1 Inhibit failed: access denied", 2, 2],
+	] as const)("handles power backend error %s", (message, calls, warns) => {
 		resetPowerBackendUnavailableForTests();
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
@@ -39,9 +42,9 @@ describe("startPowerAssertion", () => {
 		});
 		expect(startPowerAssertion(options, start)).toBeUndefined();
 		expect(startPowerAssertion(options, start)).toBeUndefined();
-		expect(start).toHaveBeenCalledTimes(canRetry ? 2 : 1);
-		expect(warn).toHaveBeenCalledTimes(canRetry ? 2 : 0);
-		expect(debug).toHaveBeenCalledTimes(canRetry ? 0 : 1);
+		expect(start).toHaveBeenCalledTimes(calls);
+		expect(warn).toHaveBeenCalledTimes(warns);
+		expect(debug).toHaveBeenCalledTimes(calls - warns);
 	});
 
 	it("calls the native PowerAssertion.start with its class as the receiver by default", () => {
