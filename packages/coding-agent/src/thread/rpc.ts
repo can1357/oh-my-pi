@@ -206,20 +206,23 @@ export function remoteClass<P extends RpcApi>() {
 			static {
 				for (const [name, entry] of entries) {
 					const [mode, method] = typeof entry === "string" ? [entry, `${prefix ?? ""}${name}`] : entry;
-					const descriptor: PropertyDescriptor =
+					const forward =
 						mode === "get"
-							? {
-									get(this: Forwarder) {
-										return this.#remote.callSync(method);
-									},
+							? function (this: Forwarder) {
+									return this.#remote.callSync(method);
 								}
-							: {
-									value(this: Forwarder, ...args: unknown[]) {
-										return this.#remote[mode](method, ...args);
-									},
-									writable: true,
+							: function (this: Forwarder, ...args: unknown[]) {
+									return this.#remote[mode](method, ...args);
 								};
-					Object.defineProperty(this.prototype, name, { ...descriptor, configurable: true });
+					// Stack traces and profiles name the member, not an anonymous forwarder.
+					Object.defineProperty(forward, "name", { value: mode === "get" ? `get ${name}` : name });
+					Object.defineProperty(
+						this.prototype,
+						name,
+						mode === "get"
+							? { get: forward, configurable: true }
+							: { value: forward, writable: true, configurable: true },
+					);
 				}
 			}
 		}
