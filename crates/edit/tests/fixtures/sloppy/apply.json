@@ -1913,6 +1913,20 @@
    }
   },
   {
+   "name": "an empty block replacement closed by an end marker deletes the block",
+   "files": {
+    "a.ts": "function unused() {\n  old();\n}\nfunction main() {\n  run();\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: function unused(\n*** End Patch\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function main() {\n  run();\n}\n"
+    }
+   }
+  },
+  {
    "name": "different syntax blocks cannot be deleted by an ambiguous prefix",
    "files": {
     "a.ts": "function f() {\n  if (x) {\n    return \"}\";\n  } else {\n    run();\n  }\n}\nfunction g() {\n  run();\n}\n"
