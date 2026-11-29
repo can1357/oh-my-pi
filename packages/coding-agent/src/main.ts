@@ -54,6 +54,7 @@ import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
 import { formatModelSelectorValue } from "./config/model-selector";
+import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
@@ -2073,7 +2074,11 @@ export async function runRootCommand(
 		if (parsedArgs.invalidFlagValues.length === 0) {
 			rejectNoUiWithoutRpc(parsedArgs);
 		}
-		if (!parsedArgs.help && !isBunTestRuntime()) syncRelayInstallsOnStartup();
+		if (!parsedArgs.help && !isBunTestRuntime()) {
+			syncRelayInstallsOnStartup();
+			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
+			registerDebugSignal();
+		}
 		const mode = parsedArgs.mode || "text";
 		// RPC owns stdin. Claim its singleton stream before plugin/extension discovery can load an in-process consumer.
 		const rpcInput = mode === "rpc" || mode === "rpc-ui" ? claimRpcInput() : undefined;
