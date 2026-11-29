@@ -152,6 +152,10 @@
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
 
+### Fixed
+
+- Requests to OpenAI, Codex, xAI, Gemini, Factory Droid, Anthropic-compatible endpoints, Anthropic through a proxy and other providers on Bun's `fetch` whose connection drops before any response now say when, and whether a request body of 1 MB or more was still uploading or all written, with its size, instead of a bare `ECONNRESET` socket error or `Connection error.` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.4] - 2026-12-04
 
 ### Changed
@@ -265,10 +269,6 @@
 - Z.AI account ranking now handles usage reports that have multiple quota meters or no absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Pi-native streaming now honors a configured `Authorization` header regardless of capitalization and falls back to the API key when the header is missing or empty ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
 - Requests canceled while they are being prepared are no longer sent, even when a custom `fetch` ignores abort signals ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).
-
-### Fixed
-
-- Requests to OpenAI, Codex, xAI, Gemini, Antigravity, Factory Droid, Anthropic-compatible endpoints, Anthropic through a proxy and other providers on Bun's `fetch` whose connection drops before any response now say when, and whether a request body of 1 MB or more was still uploading or all written, with its size, instead of a bare `ECONNRESET` socket error or `Connection error.` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.3.0] - 2026-11-28
 
