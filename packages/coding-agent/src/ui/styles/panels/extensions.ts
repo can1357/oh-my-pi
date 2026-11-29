@@ -620,7 +620,7 @@ export function dashboardLayout(
 	const row = (content: string) =>
 		`${edge(box.vertical)} ${width > 4 ? padTo(truncate(content, width - 4, "…"), width - 4) : ""} ${edge(box.vertical)}`;
 	const divider = edge(`${box.teeRight}${box.horizontal.repeat(Math.max(0, width - 2))}${box.teeLeft}`);
-	const tabs = tabBar(theme, model.tabViews(), model.tabs[model.activeTab]?.id, inner, model.hoverTab ?? undefined);
+	const tabs = tabBar(theme, model.tabViews(), model.activeTab, inner, model.hoverTab ?? undefined);
 	const contentRows = Math.max(5, Math.max(14, height) - (tabs.rows.length + 5));
 	const left = Math.floor(inner / 2);
 	const right = Math.max(0, inner - left - 3);
