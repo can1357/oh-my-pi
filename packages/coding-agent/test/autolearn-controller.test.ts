@@ -444,6 +444,64 @@ describe("isolated auto-learn capture", () => {
 		expect(JSON.stringify(refusal?.content)).not.toContain("file contents");
 	});
 
+	it("reports each completed skill mutation of the capture turn and nothing else", async () => {
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "call_create", name: "manage_skill", arguments: { name: "fresh" } },
+						{ type: "toolCall", id: "call_shadow", name: "manage_skill", arguments: { name: "authored" } },
+						{ type: "toolCall", id: "call_learn", name: "learn", arguments: { name: "kept" } },
+						{ type: "toolCall", id: "call_lesson", name: "learn", arguments: {} },
+					],
+				},
+				{ content: ["Stopping."] },
+			],
+		});
+		const manageSkillTool: AgentTool = {
+			...captureTool("manage_skill", "Manage reusable skills"),
+			parameters: type({ name: "string" }),
+			execute: async (_id, params) => {
+				const { name } = params as { name: string };
+				if (name === "authored") {
+					return {
+						content: [{ type: "text", text: "shadowed" }],
+						isError: true,
+						details: { action: "create", name, shadowed: true },
+					};
+				}
+				return { content: [{ type: "text", text: "created" }], details: { action: "create", name } };
+			},
+		};
+		const learnTool: AgentTool = {
+			...captureTool("learn", "Remember a fact"),
+			parameters: type({ "name?": "string" }),
+			execute: async (_id, params) => {
+				const { name } = params as { name?: string };
+				return name
+					? { content: [{ type: "text", text: "updated" }], details: { skill: name, action: "update" } }
+					: { content: [{ type: "text", text: "remembered" }], details: { skill: null } };
+			},
+		};
+		const sourceAgent = new Agent({
+			initialState: { model: mock, systemPrompt: ["Test"], tools: [learnTool, manageSkillTool] },
+		});
+		const mutations: Array<{ name: string; action: string }> = [];
+		const runCapture = createAutoLearnCaptureRunner({
+			sourceAgent,
+			captureTools: () => [learnTool, manageSkillTool],
+			createAgent: options => new Agent({ ...options, convertToLlm, streamFn: mock.stream }),
+			onSkillMutated: mutation => mutations.push(mutation),
+		});
+
+		await runCapture("Automated capture prompt");
+
+		expect(mutations).toEqual([
+			{ name: "fresh", action: "create" },
+			{ name: "kept", action: "update" },
+		]);
+	});
+
 	const replayCases = [
 		{ api: "openai-responses", history: "native" },
 		{ api: "openrouter", history: "native" },
