@@ -2,15 +2,13 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed `:max` on a Bedrock inference-profile ARN being sent to Bedrock as part of the model id (HTTP 400); `:max` and `:auto` on those ARNs now set the thinking level, as they do on other models ([#16568](https://github.com/can1357/oh-my-pi/issues/16568), [#19954](https://github.com/can1357/oh-my-pi/pull/19954) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Added
 
 - Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
 
 ### Fixed
 
+- Fixed `:max` on a Bedrock inference-profile ARN being sent to Bedrock as part of the model id (HTTP 400); `:max` and `:auto` on those ARNs now set the thinking level, as they do on other models ([#16568](https://github.com/can1357/oh-my-pi/issues/16568), [#19954](https://github.com/can1357/oh-my-pi/pull/19954) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - The checkpoint tool now clarifies that it marks a conversation checkpoint for rewind, not a Git checkpoint ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Agent Activity now shows a subagent’s first response even if the previous refresh showed only its prompt. The subagent HUD and tray no longer show finished subagents as active after late updates or when a collaboration guest joins ([#20989](https://github.com/can1357/oh-my-pi/pull/20989) by [@sjawhar](https://github.com/sjawhar), [#20922](https://github.com/can1357/oh-my-pi/pull/20922) by [@Xytronix](https://github.com/Xytronix)).
