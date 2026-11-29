@@ -247,8 +247,8 @@ pub struct ShellRunResult {
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
-	/// `exit` or `set -e` ended the command before its end, so the commands
-	/// after the aborting one never ran.
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
 	pub exited:      bool,
 	pub minimized:   Option<MinimizerResult>,
 	pub working_dir: Option<String>,

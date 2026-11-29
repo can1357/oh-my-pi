@@ -15,7 +15,7 @@ afterEach(() => {
 	mock.restore();
 });
 
-function makeSession(): ToolSession {
+function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: "/tmp",
 		hasUI: false,
@@ -30,6 +30,7 @@ function makeSession(): ToolSession {
 			"astEdit.enabled": false,
 			"grep.enabled": false,
 			"glob.enabled": false,
+			...settings,
 		}),
 		getClientBridge: () => undefined,
 	} as unknown as ToolSession;
@@ -97,28 +98,55 @@ describe("BashTool execution results", () => {
 		expect(result.content.find(c => c.type === "text")?.text).toStartWith("(no output, exit code 0)");
 	});
 
-	it("marks a call that errexit cut short, so the model sees the rest never ran", async () => {
+	// The abort-notice tests below stub `Shell.run` so they hold on PR CI too,
+	// which restores main-built native addons (or fetches the npm release) that
+	// predate `ShellRunResult.exited`; the real-shell propagation suite later
+	// in this file covers the native flag where the addon is built from source.
+	it("marks a call that errexit cut short, so the model sees how it ended", async () => {
+		spyOn(Shell.prototype, "run").mockImplementation(function (this: Shell, _options, _onChunk) {
+			return Promise.resolve({
+				exitCode: 1,
+				cancelled: false,
+				timedOut: false,
+				workingDir: process.cwd(),
+				movedCwd: false,
+				errexit: true,
+				exited: true,
+			});
+		});
 		const tool = new BashTool(makeSession());
 		const result = await tool.execute("call-errexit-abort", { command: "set -e; false; echo after" });
 
 		// The abort still reads as a plain failed exit; the notice is the only
-		// thing that tells the model the `echo` never ran (#18879).
+		// thing that tells the model the call ended through errexit (#18879).
 		expect(result.isError).toBe(true);
 		const text = result.content.find(c => c.type === "text")?.text ?? "";
-		expect(text).not.toContain("after");
-		expect(text).toContain("[ended by exit/errexit; remaining commands never ran]");
+		expect(text).toContain("[ended by exit/errexit]");
 		expect(text).toContain("[exit code 1]");
+		expect(text).not.toContain("never ran");
 	});
 
 	it("marks a call an explicit exit cut short, even when it succeeds", async () => {
+		spyOn(Shell.prototype, "run").mockImplementation(function (this: Shell, _options, onChunk) {
+			onChunk?.(null, "before\n");
+			return Promise.resolve({
+				exitCode: 0,
+				cancelled: false,
+				timedOut: false,
+				workingDir: process.cwd(),
+				movedCwd: false,
+				errexit: false,
+				exited: true,
+			});
+		});
 		const tool = new BashTool(makeSession());
 		const result = await tool.execute("call-exit-early", { command: "echo before; exit 0; echo after" });
 
 		expect(result.isError).toBeUndefined();
 		const text = result.content.find(c => c.type === "text")?.text ?? "";
 		expect(text).toContain("before");
-		expect(text).not.toContain("after");
-		expect(text).toContain("[ended by exit/errexit; remaining commands never ran]");
+		expect(text).toContain("[ended by exit/errexit]");
+		expect(text).not.toContain("never ran");
 	});
 
 	it("leaves a plain failing command unmarked, so only aborts carry the notice", async () => {
@@ -348,6 +376,59 @@ describe("BashTool execution results", () => {
 			expect(result.isError).toBeUndefined();
 			expect(stdout).toBe(scenario.expected);
 		}
+	});
+});
+
+// Needs this PR's rust; PR CI restores main-built addons (or fetches the npm
+// release), neither of which exposes `ShellRunResult.exited` yet, so the
+// real-shell propagation cases run only where the addon is built from this
+// source: locally and on main.
+describe.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")("bash abort notices through the real shell", () => {
+	it("propagates an errexit abort through the segmented-chain runner", async () => {
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-errexit-abort-real", { command: "set -e; false; echo after" });
+
+		expect(result.isError).toBe(true);
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).not.toContain("after");
+		expect(text).toContain("[ended by exit/errexit]");
+		expect(text).toContain("[exit code 1]");
+	});
+
+	it("propagates an errexit abort through the single-run path", async () => {
+		const tool = new BashTool(makeSession({ "shellMinimizer.enabled": false }));
+		const result = await tool.execute("call-errexit-abort-unsegmented", { command: "set -e; false; echo after" });
+
+		expect(result.isError).toBe(true);
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).not.toContain("after");
+		expect(text).toContain("[ended by exit/errexit]");
+		expect(text).toContain("[exit code 1]");
+	});
+
+	it("propagates an explicit exit at a zero status", async () => {
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-exit-early-real", { command: "echo before; exit 0; echo after" });
+
+		expect(result.isError).toBeUndefined();
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).toContain("before");
+		expect(text).not.toContain("after");
+		expect(text).toContain("[ended by exit/errexit]");
+	});
+
+	it("marks a trailing exit without claiming commands were skipped", async () => {
+		const tool = new BashTool(makeSession());
+		const result = await tool.execute("call-trailing-exit", { command: "printf done; exit 3" });
+
+		// The VM sets the flag for a trailing `exit` too, so the notice
+		// names the termination path rather than claiming a skip.
+		expect(result.isError).toBe(true);
+		const text = result.content.find(c => c.type === "text")?.text ?? "";
+		expect(text).toContain("done");
+		expect(text).toContain("[ended by exit/errexit]");
+		expect(text).toContain("[exit code 3]");
+		expect(text).not.toContain("never ran");
 	});
 });
 

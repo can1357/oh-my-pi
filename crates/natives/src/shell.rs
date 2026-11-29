@@ -621,8 +621,8 @@ pub struct ShellRunResult {
 	pub cancelled: bool,
 	/// Whether the command timed out before completion.
 	pub timed_out: bool,
-	/// `exit` or `set -e` ended the command before its end, so the commands
-	/// after the aborting one never ran.
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
 	pub exited:    bool,
 
 	/// When the minimizer rewrote the captured output, this carries the

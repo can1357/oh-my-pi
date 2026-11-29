@@ -4696,8 +4696,8 @@ export interface ShellRunResult {
   /** Whether the command timed out before completion. */
   timedOut: boolean
   /**
-   * `exit` or `set -e` ended the command before its end, so the commands
-   * after the aborting one never ran.
+   * The command ended through `exit` or `set -e`: the termination path,
+   * not a claim about what was left; a trailing `exit` sets it too.
    */
   exited: boolean
   /**

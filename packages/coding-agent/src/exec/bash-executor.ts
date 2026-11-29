@@ -168,7 +168,7 @@ export interface BashResult extends OutputSummary {
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
-	/** `exit` or `set -e` ended the command before its end; the commands after the aborting one never ran. */
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
 	exited?: boolean;
 	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
 	trace?: ShellTrace;
