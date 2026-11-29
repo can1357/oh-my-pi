@@ -160,13 +160,18 @@ describe("AgentSession eager todo enforcement", () => {
 	});
 
 	it("retains eager todo enforcement for agent-attributed task assignments", async () => {
+		await createSession();
 		await session.prompt("inspect the parser implementation", { attribution: "agent" });
 
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.toolChoice).toBe("todo");
-		expect(observedCalls[0]?.messageRoles).toEqual(["developer", "user"]);
-		expect(observedCalls[0]?.lastMessageText).toBe("inspect the parser implementation");
+		expect(observedCalls()).toEqual([
+			{
+				toolChoice: { type: "tool", name: "todo" },
+				roles: ["developer", "user"],
+				texts: [expect.any(String), "inspect the parser implementation"],
+			},
+		]);
 	});
+
 	it("initializes todos once, then continues within the same user turn", async () => {
 		await createSession();
 		mock.push(todoInit("List all git worktrees"));
