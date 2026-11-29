@@ -6,6 +6,13 @@
 //! modules (e.g. [`crate::pty`]).
 
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::{
+	fs,
+	path::Path,
+	sync::LazyLock,
+	time::{SystemTime, UNIX_EPOCH},
+};
 
 use napi::{
 	Env, JsString, Result,
@@ -234,20 +241,58 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 /// the Unix epoch.
 #[cfg(target_os = "linux")]
 fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
-	// SAFETY: sysconf reads a process-global constant.
-	let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-	if hz <= 0 {
-		return None;
+	// Owner lookups and environment scans must share one clock origin.
+	static CLOCK: LazyLock<Option<LinuxStartClock>> =
+		LazyLock::new(|| LinuxStartClock::read(Path::new("/proc/stat")));
+	let clock = CLOCK.as_ref()?;
+	Some(move |ticks| clock.epoch_ms(ticks))
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxStartClock {
+	boot_secs: f64,
+	hz:        f64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxStartClock {
+	fn read(stat_path: &Path) -> Option<Self> {
+		// SAFETY: sysconf reads a process-global constant.
+		let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+		if hz <= 0 {
+			return None;
+		}
+		let boot_secs = fs::read_to_string(stat_path)
+			.ok()
+			.and_then(|stat| {
+				stat
+					.lines()
+					.find_map(|line| line.strip_prefix("btime "))?
+					.trim()
+					.parse()
+					.ok()
+			})
+			.or_else(|| {
+				// Android may deny global procfs files. Like /proc/<pid>/stat,
+				// CLOCK_BOOTTIME counts time spent suspended.
+				let mut uptime = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+				// SAFETY: uptime is writable for the duration of the call.
+				if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut uptime) } != 0 {
+					return None;
+				}
+				let now = SystemTime::now()
+					.duration_since(UNIX_EPOCH)
+					.ok()?
+					.as_secs_f64();
+				let uptime = uptime.tv_sec as f64 + uptime.tv_nsec as f64 / 1_000_000_000.0;
+				Some((now - uptime).floor())
+			})?;
+		Some(Self { boot_secs, hz: hz as f64 })
 	}
-	let stat = std::fs::read_to_string("/proc/stat").ok()?;
-	let boot_secs: f64 = stat
-		.lines()
-		.find_map(|line| line.strip_prefix("btime "))?
-		.trim()
-		.parse()
-		.ok()?;
-	let hz = hz as f64;
-	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+
+	const fn epoch_ms(&self, ticks: u64) -> f64 {
+		(self.boot_secs + ticks as f64 / self.hz) * 1000.0
+	}
 }
 
 /// Converts a kernel start time (µs since the epoch on macOS, the unit of
@@ -719,6 +764,22 @@ mod tests {
 				.unwrap()
 				.is_empty()
 		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_start_clock_works_without_global_proc_stat() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let before = now_ms();
+		let mut tagged = Tagged::new();
+		let child = tagged.sleeper("boot-clock", libc::SIG_DFL, Stdio::null());
+		let ticks = proc::info(child).expect("child process stat").start;
+
+		let clock = super::LinuxStartClock::read(&dir.path().join("missing-stat"))
+			.expect("kernel clock fallback");
+		let start = clock.epoch_ms(ticks);
+		// btime is floored to seconds; process starts are floored to ticks.
+		assert!((before - 2_000.0..=now_ms() + 1_000.0).contains(&start), "start time: {start}");
 	}
 
 	#[test]

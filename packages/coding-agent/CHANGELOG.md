@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed background process cleanup and recurring post-turn warnings on Android/Termux when `/proc/stat` is unreadable ([#20984](https://github.com/can1357/oh-my-pi/issues/20984)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes
