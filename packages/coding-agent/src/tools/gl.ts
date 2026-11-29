@@ -38,6 +38,37 @@ import { executeIssueView, executeRepoView } from "./gl-view";
 import type { ToolSession } from ".";
 import { toolResult } from "./tool-result";
 
+export {
+	defaultGitlabHost,
+	encodeProjectPath,
+	parseGitlabGroupRef,
+	parseGitlabIssueUrl,
+	parseGitlabJobUrl,
+	parseGitlabMrUrl,
+	parseGitlabPipelineUrl,
+	parseGitlabProjectRef,
+	resolveGitlabMrIid,
+	resolveGitlabProject,
+} from "./gl-common";
+export { stripGitlabTraceAnsi } from "./gl-ci";
+export {
+	fetchMrViewFresh,
+	formatMrView,
+	getOrFetchMr,
+	type GlIssueViewPayload,
+	type GlMrViewPayload,
+	type MrViewLookupOptions,
+} from "./gl-view";
+export {
+	assertGitlabHostTrustedForEnvToken,
+	formatGitlabProjectArg,
+	getOrFetchMrDiff,
+	GITLAB_HOST_PATTERN,
+	GITLAB_PATH_SEGMENT_PATTERN,
+	parseGitlabProjectWebUrl,
+	resolveDefaultGitlabProjectMemoized,
+} from "./glab-mr";
+
 /** Each op's handler (`pipeline_watch` takes the widest signature) and approval tier. */
 const GITLAB_OPS: Record<GitlabInput["op"], [typeof ci.executePipelineWatch, ToolApprovalDecision]> = {
 	repo_view: [executeRepoView, "read"],
