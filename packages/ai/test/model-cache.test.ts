@@ -1,31 +1,20 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { removeWithRetries } from "../../utils/src/temp";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { testModel } from "./helpers/uai7";
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 
 function createModel(id: string, name: string): Model<"openai-completions"> {
-	return buildModel({
+	return testModel({
 		id,
 		name,
 		api: "openai-completions",
 		provider: "ollama-cloud",
 		baseUrl: "https://ollama.com/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-		},
 		contextWindow: 4096,
 		maxTokens: 1024,
 	});
@@ -46,21 +35,14 @@ function syntheticModel(id: string): ModelSpec<"openai-completions"> {
 	};
 }
 
-let tempDir = "";
-let dbPath = "";
+let tempDir: TempDir;
+let dbPath: string;
 
 beforeEach(async () => {
-	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-model-cache-"));
-	dbPath = path.join(tempDir, "models.db");
+	tempDir = await TempDir.create();
+	dbPath = tempDir.join("models.db");
 });
-
-afterEach(async () => {
-	if (tempDir) {
-		await removeWithRetries(tempDir);
-		tempDir = "";
-		dbPath = "";
-	}
-});
+afterEach(() => tempDir.remove());
 
 describe("model cache migrations", () => {
 	it("invalidates and scrubs pre-v10 header-bearing cache rows", async () => {
@@ -86,7 +68,7 @@ describe("model cache migrations", () => {
 
 		const migrated = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, Date.now, dbPath);
 		expect(migrated).toBeNull();
-		expect((await fs.readFile(dbPath)).includes("legacy-cached-secret")).toBe(false);
+		expect((await Bun.file(dbPath).text()).includes("legacy-cached-secret")).toBe(false);
 
 		const replacementModel = createModel("fresh-cloud-model", "Fresh Cloud Model");
 		writeModelCache("ollama-cloud", Date.now(), [replacementModel], true, "static-v3", dbPath);
@@ -97,15 +79,12 @@ describe("model cache migrations", () => {
 	});
 
 	it("omits every model header before persisting (#5780)", () => {
-		const model = buildModel({
+		const model = testModel({
 			id: "gated-model",
 			name: "Gated Model",
 			api: "openai-completions",
 			provider: "runtime-ext",
 			baseUrl: "https://ext.example.com/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 4096,
 			maxTokens: 1024,
 			headers: {

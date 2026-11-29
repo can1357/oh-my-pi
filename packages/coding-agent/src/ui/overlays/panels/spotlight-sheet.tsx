@@ -62,19 +62,10 @@ function heatOf(heat: string, i: number): number | undefined {
 	return code >= 48 && code <= 57 ? (code - 48) / 9 : undefined;
 }
 
-/** A hidden line counts as hot at the top heat digit. */
-function isHot(heat: string, i: number): boolean {
-	return heat[i] === "9";
-}
-
-const SHOWN_TONE: Readonly<Record<string, TspTone>> = { a: "accent", s: "neutral", n: "user", c: "info" };
-
 /** Tone of a line: why it was shown, `error` when hidden though hot, else none. */
 function toneOf(original: SpotlightOriginal, i: number): TspTone | undefined {
-	const reason = reasonOf(original.why, i);
-	if (reason === undefined || reason === "-") return undefined;
-	if (reasonShows(reason)) return SHOWN_TONE[reason];
-	return isHot(original.heat, i) ? "error" : undefined;
+	const cls = classOf(original, i);
+	return cls === undefined || cls === "cut" ? undefined : LEGEND.find(entry => entry.cls === cls)?.tone;
 }
 
 /** The windows of an original (a single implicit window when it lists none). */
@@ -214,7 +205,8 @@ function classOf(original: SpotlightOriginal, i: number): LineClass | undefined 
 	const reason = reasonOf(original.why, i);
 	if (reason === undefined || reason === "-") return undefined;
 	if (reasonShows(reason)) return reason as LineClass;
-	return isHot(original.heat, i) ? "hot" : "cut";
+	// A hidden line counts as hot at the top heat digit.
+	return original.heat[i] === "9" ? "hot" : "cut";
 }
 
 function LegendKey(props: { readonly swatch: JSXNode; readonly label: string }): JSXNode {

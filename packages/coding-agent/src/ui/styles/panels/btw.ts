@@ -1,8 +1,4 @@
-/**
- * Side-answer looks: the `<inject>` card (a tone bar, a bold `➤` once sent,
- * the block's lines and its state label) and the `/btw` sheet (a rounded
- * box titled with the topic, the answer, and a footer of status and hints).
- */
+/** Side-answer looks: the `<inject>` card and the `/btw` sheet. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";

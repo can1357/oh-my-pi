@@ -1,21 +1,18 @@
 import { expect, it } from "bun:test";
 import { stream } from "@oh-my-pi/pi-ai";
-import type { AssistantMessage, Context, FetchImpl, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import { inspectPayload, modelFixture } from "./helpers/uai9";
 
 // vLLM's Llama 3 chat templates reject an assistant message holding several
 // tool calls ("This model only supports single tool-calls at once!"), and
 // OpenRouter turns adjacent function_call items into one such message. Each
 // call must reach the wire followed by its own output.
-const llama: Model<"openrouter"> = buildModel({
+const llama: Model<"openrouter"> = modelFixture({
 	id: "meta-llama/llama-3.1-8b-instruct",
 	name: "Llama 3.1 8B Instruct",
 	api: "openrouter",
 	provider: "openrouter",
 	baseUrl: "https://openrouter.ai/api/v1",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 131_072,
 	maxTokens: 16_384,
 });
@@ -36,24 +33,10 @@ interface WireItem {
 }
 
 async function captureInput(context: Context): Promise<WireItem[]> {
-	const { promise, resolve } = Promise.withResolvers<unknown>();
-	const controller = new AbortController();
-	controller.abort();
-	const fetchImpl: FetchImpl = Object.assign(async () => new Response("", { status: 500 }), {
-		preconnect: fetch.preconnect,
-	});
-	stream(llama, context, {
-		apiKey: "test-key",
-		signal: controller.signal,
-		fetch: fetchImpl,
-		onPayload: payload => resolve(payload),
-	});
-	const payload = await promise;
-	if (typeof payload !== "object" || payload === null || !("input" in payload) || !Array.isArray(payload.input)) {
-		throw new Error("Responses payload carries no input array");
-	}
-	const items: WireItem[] = payload.input;
-	return items.filter(item => item.type !== "reasoning");
+	const { payload } = await inspectPayload<{ input: WireItem[] }>(observer =>
+		stream(llama, context, { ...observer, apiKey: "test-key" }),
+	);
+	return payload.input.filter(item => item.type !== "reasoning");
 }
 
 function result(toolCallId: string, text: string): ToolResultMessage {

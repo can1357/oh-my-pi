@@ -10,12 +10,7 @@ for (const id of IDS) {
 	describe.skipIf(files.length === 0)(`${screen} corpus`, () => {
 		for (const file of files) {
 			for (const result of checkFlowCase(loadFlowCase(id, file))) {
-				const ref = {
-					screen,
-					case: file,
-					index: result.index,
-					label: result.label,
-				};
+				const ref = { screen, case: file, index: result.index, label: result.label };
 				if (result.painted)
 					captureStage({
 						screen,

@@ -1,22 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { owned } from "./helpers/Umnemopi1";
+import { describe, expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { storeFactStrings } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
 
-type TestBeam = BeamMemory;
+const makeBeam = () => owned(new BeamMemory({ sessionId: "precision", dbPath: ":memory:" }));
 
-const beams: TestBeam[] = [];
-
-function makeBeam(): TestBeam {
-	const beam = new BeamMemory({ sessionId: "precision", dbPath: ":memory:" });
-	beams.push(beam);
-	return beam;
-}
-
-afterEach(() => {
-	while (beams.length > 0) beams.pop()?.close();
-});
-
-function seedPrecisionFixture(beam: TestBeam): void {
+function seedPrecisionFixture(beam: BeamMemory): void {
 	for (const content of [
 		"Project Orion lab runner starts from the OpenJDK downloads directory with artifact orion-runner-2026.4.jar and must bind only to 127.0.0.1.",
 		"For training modules, display full course titles only: Application Security, Data Analysis, Database Design, Technical Writing, and Product Marketing; never use abbreviated module codes in user-facing summaries.",
@@ -34,9 +23,8 @@ function seedPrecisionFixture(beam: TestBeam): void {
 	}
 }
 
-async function expectTopContains(beam: TestBeam, query: string, expected: string): Promise<void> {
+async function expectTopContains(beam: BeamMemory, query: string, expected: string): Promise<void> {
 	const results = await beam.recall(query, 5, { queryTime: "2026-05-30T12:00:00.000Z" });
-	expect(results.length).toBeGreaterThan(0);
 	expect(results[0]?.content.toLowerCase()).toContain(expected.toLowerCase());
 }
 
@@ -50,18 +38,12 @@ function bulletLinesUnder(context: string, heading: string): string[] {
 }
 
 describe("recall precision regressions", () => {
-	it("prefers the artifact memory for a natural deployment question", async () => {
-		const beam = makeBeam();
-		seedPrecisionFixture(beam);
-
-		await expectTopContains(beam, "Where is the Orion runner jar and how should it bind?", "orion-runner-2026.4.jar");
-	});
-
 	it("ranks the correct fact first for specific memory probes", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		seedPrecisionFixture(beam);
 
 		for (const [query, expected] of [
+			["Where is the Orion runner jar and how should it bind?", "orion-runner-2026.4.jar"],
 			["What training module naming rule avoids abbreviated codes?", "Application Security"],
 			["How should scheduled automation handle context instead of hardcoding facts?", "dynamically"],
 			["What Hotel Meridian running route plan should be used?", "Central Park Loop"],
@@ -72,7 +54,7 @@ describe("recall precision regressions", () => {
 	});
 
 	it("abstains on nonsense and single-token overlap noise", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		seedPrecisionFixture(beam);
 		beam.remember("Quantum field theory research notes are stored in the physics archive.", {
 			source: "imported_fixture",
@@ -91,7 +73,7 @@ describe("recall precision regressions", () => {
 	});
 
 	it("keeps separate aspects of a multi-fact query in top results", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		seedPrecisionFixture(beam);
 		beam.remember("Ava profile URL is https://example.test/ava for her professional page.", {
 			source: "imported_fixture",
@@ -123,7 +105,7 @@ describe("recall precision regressions", () => {
 	});
 
 	it("prefers a current correction over stale history", async () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		const oldId = beam.remember(
 			"Project Atlas deployment target was legacy-cluster and should use Model-Old for background work.",
 			{ source: "imported_fixture", importance: 0.7, scope: "global" },
@@ -139,12 +121,14 @@ describe("recall precision regressions", () => {
 			queryTime: "2026-05-30T12:00:00.000Z",
 		});
 
-		expect(results.length).toBeGreaterThan(0);
 		expect(results[0]?.content).toContain("stable-cluster");
 	});
 
-	it("surfaces extracted flat facts proportionally and buckets each fact once", async () => {
-		const beam = makeBeam();
+	it.each([
+		[2, 1, 2],
+		[8, 3, 20],
+	])("surfaces %i flat facts, with %i in Top Facts and no duplicated bullets", async (total, primary, topK) => {
+		using beam = makeBeam();
 		const facts = [
 			"redis cluster runs on port 6379",
 			"api-server depends on redis for session storage",
@@ -154,38 +138,26 @@ describe("recall precision regressions", () => {
 			"worker queues are backed by redis streams",
 			"redis sentinel handles failover",
 			"cache invalidation publishes to redis pubsub",
-		];
+		].slice(0, total);
 		storeFactStrings(beam, facts, 0, "repro-source");
-
-		const results = await beam.recallEnhanced("redis", 20, { includeFacts: true });
-		const factContents = results.filter(result => result.tier === "fact").map(result => result.content);
-		expect(factContents.toSorted()).toEqual(facts.toSorted());
-
+		const results = await beam.recallEnhanced("redis", topK, { includeFacts: true });
+		expect(
+			results
+				.filter(result => result.tier === "fact")
+				.map(result => result.content)
+				.sort(),
+		).toEqual(facts.toSorted());
 		const context = beam.formatContext(results, "bullet");
-		expect(bulletLinesUnder(context, "## Top Facts")).toHaveLength(3);
-		expect(bulletLinesUnder(context, "## Supporting Context")).toHaveLength(5);
-		expect(context).not.toContain("## Recent Signals");
-		const bullets = context.split("\n").filter(line => line.startsWith("- "));
-		expect(new Set(bullets).size).toBe(bullets.length);
-	});
-
-	it("keeps small enhanced fact recalls filled and split into supporting context", async () => {
-		const beam = makeBeam();
-		const facts = ["redis alpha runs on port 6379", "redis beta handles failover"];
-		storeFactStrings(beam, facts, 0, "repro-source");
-
-		const results = await beam.recallEnhanced("redis", 2, { includeFacts: true });
-		const factContents = results.filter(result => result.tier === "fact").map(result => result.content);
-		expect(factContents.toSorted()).toEqual(facts.toSorted());
-
-		const context = beam.formatContext(results, "bullet");
-		expect(bulletLinesUnder(context, "## Top Facts")).toHaveLength(1);
-		expect(bulletLinesUnder(context, "## Supporting Context")).toHaveLength(1);
+		const top = bulletLinesUnder(context, "## Top Facts");
+		const supporting = bulletLinesUnder(context, "## Supporting Context");
+		expect(top).toHaveLength(primary);
+		expect(supporting).toHaveLength(total - primary);
+		expect(new Set([...top, ...supporting]).size).toBe(total);
 		expect(context).not.toContain("## Recent Signals");
 	});
 
 	it("does not recall flat facts through storage-only fact/entity fields", () => {
-		const beam = makeBeam();
+		using beam = makeBeam();
 		storeFactStrings(beam, ["redis cluster runs on port 6379"], 0, "repro-source");
 
 		expect(beam.factRecall("fact entity", 10)).toEqual([]);

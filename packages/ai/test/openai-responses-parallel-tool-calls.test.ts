@@ -2,42 +2,66 @@
 //
 // llama.cpp (and any OpenAI-Responses-compatible host that interleaves
 // multiple function_call items) emits `output_item.added` for every parallel
-// call before the deltas arrive, then routes deltas via `item_id`/`output_index`
-// instead of relying on a single in-flight item. `processResponsesStream`
-// previously kept a singleton `currentBlock` reference and ignored those
-// identifiers, so deltas for the first call were folded into the buffer of the
-// most-recently-added block. The dispatcher then received empty `{}` arguments
-// for every call except the last one.
-//
-// These tests pin the contract: each `function_call_arguments.{delta,done}` and
-// `output_item.done` event must be routed by `output_index`/`item_id`, not by
-// arrival order.
+// call before the deltas arrive, then routes deltas via `item_id`/`output_index`.
+// A singleton `currentBlock` folded every delta into the most recently added
+// block, so all calls but the last dispatched with `{}`. Each
+// `function_call_arguments.{delta,done}` and `output_item.done` event must be
+// routed by `output_index`/`item_id`, not by arrival order.
 import { describe, expect, test } from "bun:test";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
-function makeModel(): Model<"openai-responses"> {
-	return buildModel({
-		api: "openai-responses",
-		name: "Llama",
-		id: "llama-3",
-		provider: "llama.cpp",
-		baseUrl: "http://127.0.0.1:8080/v1",
-		contextWindow: 8192,
-		maxTokens: 2048,
-		input: ["text"],
-		reasoning: false,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	});
+const model = buildModel({
+	api: "openai-responses",
+	name: "Llama",
+	id: "llama-3",
+	provider: "llama.cpp",
+	baseUrl: "http://127.0.0.1:8080/v1",
+	contextWindow: 8192,
+	maxTokens: 2048,
+	input: ["text"],
+	reasoning: false,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+});
+
+type Args = Record<string, unknown>;
+type Key = { output_index?: number; item_id?: string };
+type FunctionCall = { call_id: string; id?: string; arguments?: string };
+
+const fc = ({ arguments: args = "", ...ids }: FunctionCall) => ({
+	type: "function_call",
+	...ids,
+	name: "read",
+	arguments: args,
+});
+/** The common shape: item `fc_<k>` with call id `call_<k>`. */
+const call = (k: string, args = "") => fc({ id: `fc_${k}`, call_id: `call_${k}`, arguments: args });
+const added = (item: object, output_index?: number) => ({ type: "response.output_item.added", output_index, item });
+const done = (item: object, output_index?: number) => ({ type: "response.output_item.done", output_index, item });
+const delta = (text: string, key: Key = {}) => ({
+	type: "response.function_call_arguments.delta",
+	...key,
+	delta: text,
+});
+const argsDone = (args: string, key: Key = {}) => ({
+	type: "response.function_call_arguments.done",
+	...key,
+	arguments: args,
+});
+
+interface RunResult {
+	blocks: unknown[];
+	ends: unknown[];
+	deltas: unknown[];
 }
 
-function makeOutput(): AssistantMessage {
-	return {
+async function run(events: object[]): Promise<RunResult> {
+	const output: AssistantMessage = {
 		role: "assistant",
 		content: [],
-		timestamp: Date.now(),
+		timestamp: 0,
 		provider: "llama.cpp",
 		model: "llama-3",
 		api: "openai-responses",
@@ -51,694 +75,175 @@ function makeOutput(): AssistantMessage {
 		},
 		stopReason: "stop",
 	};
+	const emitted: Array<{ type: string } & Record<string, unknown>> = [];
+	const stream = { push: (e: { type: string }) => emitted.push(e), end: () => {} } as never;
+	async function* source(): AsyncIterable<ResponseStreamEvent> {
+		for (const event of events) yield event as ResponseStreamEvent;
+	}
+	await processResponsesStream(source(), output, stream, model);
+	const blocks = output.content.map(block =>
+		block.type === "toolCall" ? { id: block.id.split("|")[0], arguments: block.arguments } : { type: block.type },
+	);
+	const ends = emitted
+		.filter(e => e.type === "toolcall_end")
+		.map(e => {
+			const { toolCall, contentIndex } = e as unknown as {
+				toolCall: { id: string; arguments: Args };
+				contentIndex: number;
+			};
+			return { id: toolCall.id.split("|")[0], arguments: toolCall.arguments, contentIndex };
+		});
+	const deltas = emitted
+		.filter(e => e.type === "toolcall_delta")
+		.map(e => ({ delta: e.delta, contentIndex: e.contentIndex }));
+	return { blocks, ends, deltas };
 }
 
-async function* makeStream(events: unknown[]): AsyncIterable<ResponseStreamEvent> {
-	for (const e of events) yield e as ResponseStreamEvent;
+/** Each call id finalizes with its own arguments, in its own content slot, in both the message and `toolcall_end`. */
+function expectCalls(result: RunResult, expected: Record<string, Args>) {
+	const entries = Object.entries(expected);
+	expect(result.blocks).toEqual(entries.map(([id, args]) => ({ id, arguments: args })));
+	expect(result.ends).toEqual(entries.map(([id, args], contentIndex) => ({ id, arguments: args, contentIndex })));
 }
-
-type EmittedEvent = { type?: string } & Record<string, unknown>;
 
 describe("processResponsesStream: parallel function_call items", () => {
-	test("routes deltas to the correct block when both items are added before any delta", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		const argsA = JSON.stringify({ i: "Reading test", path: "test.txt" });
-		const argsB = JSON.stringify({ i: "Reading test", path: "test.md" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "read", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "read", arguments: "" },
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					output_index: 0,
-					item_id: "fc_a",
-					delta: argsA,
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					output_index: 1,
-					item_id: "fc_b",
-					delta: argsB,
-				},
-				{
-					type: "response.function_call_arguments.done",
-					output_index: 0,
-					item_id: "fc_a",
-					arguments: argsA,
-				},
-				{
-					type: "response.function_call_arguments.done",
-					output_index: 1,
-					item_id: "fc_b",
-					arguments: argsB,
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "read", arguments: argsA },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "read", arguments: argsB },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		expect(output.content).toHaveLength(2);
-		const [blockA, blockB] = output.content;
-		expect(blockA?.type).toBe("toolCall");
-		expect(blockB?.type).toBe("toolCall");
-		if (blockA?.type !== "toolCall" || blockB?.type !== "toolCall") throw new Error("expected toolCalls");
-		expect(blockA.arguments).toEqual({ i: "Reading test", path: "test.txt" });
-		expect(blockB.arguments).toEqual({ i: "Reading test", path: "test.md" });
-
-		const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
-			toolCall: { id: string; arguments: Record<string, unknown> };
-			contentIndex: number;
-		}>;
-		expect(ends).toHaveLength(2);
-		const byCallId = new Map(ends.map(e => [e.toolCall.id.split("|")[0], e]));
-		expect(byCallId.get("call_a")?.toolCall.arguments).toEqual({ i: "Reading test", path: "test.txt" });
-		expect(byCallId.get("call_b")?.toolCall.arguments).toEqual({ i: "Reading test", path: "test.md" });
-		expect(byCallId.get("call_a")?.contentIndex).toBe(0);
-		expect(byCallId.get("call_b")?.contentIndex).toBe(1);
-
-		// Delta events must also carry the per-block contentIndex — otherwise the
-		// streaming UI updates the wrong block while args are still arriving.
-		const deltas = emitted.filter(e => e.type === "toolcall_delta") as Array<{
-			delta: string;
-			contentIndex: number;
-		}>;
-		expect(deltas).toHaveLength(2);
-		const deltaForA = deltas.find(d => d.delta === argsA);
-		const deltaForB = deltas.find(d => d.delta === argsB);
-		expect(deltaForA?.contentIndex).toBe(0);
-		expect(deltaForB?.contentIndex).toBe(1);
-	});
-
-	test("drops stale keyed deltas after their item closes instead of routing to a sibling", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		const argsA = JSON.stringify({ path: "a" });
-		const argsB = JSON.stringify({ path: "b" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "read", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "read", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "read", arguments: argsA },
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					output_index: 0,
-					item_id: "fc_a",
-					delta: JSON.stringify({ late: true }),
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "read", arguments: argsB },
-				},
-				{
-					type: "response.completed",
-					response: { id: "resp_parallel_stale_delta", status: "completed" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [, blockB] = output.content;
-		if (blockB?.type !== "toolCall") throw new Error("expected second toolCall");
-		expect(blockB.arguments).toEqual({ path: "b" });
-
-		const deltas = emitted.filter(e => e.type === "toolcall_delta");
-		expect(deltas).toEqual([]);
-	});
-
-	test("routes done-only finalization to the correct block when arguments stream as a single chunk on each item", async () => {
-		// Some local Responses-compat hosts skip the per-delta protocol entirely
-		// and stash the full arguments string on `output_item.added`/`done`.
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		const argsA = JSON.stringify({ path: "test.txt" });
-		const argsB = JSON.stringify({ path: "test.md" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "read", arguments: argsA },
-				},
-				{
-					type: "response.output_item.added",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "read", arguments: argsB },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "read", arguments: argsA },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "read", arguments: argsB },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [blockA, blockB] = output.content;
-		if (blockA?.type !== "toolCall" || blockB?.type !== "toolCall") throw new Error("expected toolCalls");
-		expect(blockA.arguments).toEqual({ path: "test.txt" });
-		expect(blockB.arguments).toEqual({ path: "test.md" });
-
-		const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
-			toolCall: { id: string; arguments: Record<string, unknown> };
-		}>;
-		expect(ends).toHaveLength(2);
-		const byCallId = new Map(ends.map(e => [e.toolCall.id.split("|")[0], e]));
-		expect(byCallId.get("call_a")?.toolCall.arguments).toEqual({ path: "test.txt" });
-		expect(byCallId.get("call_b")?.toolCall.arguments).toEqual({ path: "test.md" });
-	});
-
-	test("routes identifierless final argument events in item order", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		const argsA = JSON.stringify({ command: "printf a" });
-		const argsB = JSON.stringify({ command: "printf b" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.function_call_arguments.done",
-					arguments: argsA,
-				},
-				{
-					type: "response.function_call_arguments.done",
-					arguments: argsB,
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [blockA, blockB] = output.content;
-		if (blockA?.type !== "toolCall" || blockB?.type !== "toolCall") throw new Error("expected toolCalls");
-		expect(blockA.arguments).toEqual({ command: "printf a" });
-		expect(blockB.arguments).toEqual({ command: "printf b" });
-
-		const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
-			toolCall: { id: string; arguments: Record<string, unknown> };
-		}>;
-		expect(ends).toHaveLength(2);
-		const byCallId = new Map(ends.map(e => [e.toolCall.id.split("|")[0], e]));
-		expect(byCallId.get("call_a")?.toolCall.arguments).toEqual({ command: "printf a" });
-		expect(byCallId.get("call_b")?.toolCall.arguments).toEqual({ command: "printf b" });
-	});
-
-	test("routes identifierless argument deltas to sibling calls when a new JSON object starts", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		const argsA = JSON.stringify({ command: "echo hello" });
-		const argsB = JSON.stringify({ command: "echo goodbye" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					delta: '{"command":"echo hello\n',
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					delta: argsB,
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: argsA },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: argsB },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [blockA, blockB] = output.content;
-		if (blockA?.type !== "toolCall" || blockB?.type !== "toolCall") throw new Error("expected toolCalls");
-		expect(blockA.arguments).toEqual({ command: "echo hello" });
-		expect(blockB.arguments).toEqual({ command: "echo goodbye" });
-		expect(String(blockA.arguments.command)).not.toContain('{"command');
-
-		const deltas = emitted.filter(e => e.type === "toolcall_delta") as Array<{
-			delta: string;
-			contentIndex: number;
-		}>;
-		expect(deltas.map(delta => delta.contentIndex)).toEqual([0, 1]);
-	});
-
-	test("keeps split identifierless sibling argument chunks together", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-		const argsA = JSON.stringify({ command: "echo hello" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-				{ type: "response.function_call_arguments.delta", delta: argsA },
-				{ type: "response.function_call_arguments.delta", delta: '{"command":"echo ' },
-				{ type: "response.function_call_arguments.delta", delta: 'goodbye"}' },
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: argsA },
-				},
-				{
-					type: "response.output_item.done",
-					output_index: 1,
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [blockA, blockB] = output.content;
-		if (blockA?.type !== "toolCall" || blockB?.type !== "toolCall") throw new Error("expected toolCalls");
-		expect(blockA.arguments).toEqual({ command: "echo hello" });
-		expect(blockB.arguments).toEqual({ command: "echo goodbye" });
-
-		const deltas = emitted.filter(e => e.type === "toolcall_delta") as Array<{ contentIndex: number }>;
-		expect(deltas.map(delta => delta.contentIndex)).toEqual([0, 1, 1]);
-	});
-
-	test("keeps brace-prefixed chunks on a single identifierless function call", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					delta: '{"command":"echo ',
-				},
-				{
-					type: "response.function_call_arguments.delta",
-					delta: '{1..3}"}',
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [block] = output.content;
-		if (block?.type !== "toolCall") throw new Error("expected toolCall");
-		expect(block.arguments).toEqual({ command: "echo {1..3}" });
-
-		const deltas = emitted.filter(e => e.type === "toolcall_delta") as Array<{ contentIndex: number }>;
-		expect(deltas.map(delta => delta.contentIndex)).toEqual([0, 0]);
-	});
-
-	test("keeps brace-prefixed identifierless chunks on the current sibling when concatenation stays valid", async () => {
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-				{ type: "response.function_call_arguments.delta", delta: '{"command":"echo ' },
-				{ type: "response.function_call_arguments.delta", delta: '{1..3}"}' },
-				{ type: "response.function_call_arguments.delta", delta: '{"command":"echo goodbye"}' },
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", id: "fc_a", call_id: "call_a", name: "bash", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", id: "fc_b", call_id: "call_b", name: "bash", arguments: "" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		const [blockA, blockB] = output.content;
-		if (blockA?.type !== "toolCall" || blockB?.type !== "toolCall") throw new Error("expected toolCalls");
-		expect(blockA.arguments).toEqual({ command: "echo {1..3}" });
-		expect(blockB.arguments).toEqual({ command: "echo goodbye" });
-
-		const deltas = emitted.filter(e => e.type === "toolcall_delta") as Array<{
-			delta: string;
-			contentIndex: number;
-		}>;
-		expect(deltas.map(delta => ({ delta: delta.delta, contentIndex: delta.contentIndex }))).toEqual([
-			{ delta: '{"command":"echo ', contentIndex: 0 },
-			{ delta: '{1..3}"}', contentIndex: 0 },
-			{ delta: '{"command":"echo goodbye"}', contentIndex: 1 },
+	test("routes keyed deltas to the correct block when both items are added before any delta", async () => {
+		const a = JSON.stringify({ path: "test.txt" });
+		const b = JSON.stringify({ path: "test.md" });
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			delta(a, { output_index: 0, item_id: "fc_a" }),
+			delta(b, { output_index: 1, item_id: "fc_b" }),
+			argsDone(a, { output_index: 0, item_id: "fc_a" }),
+			argsDone(b, { output_index: 1, item_id: "fc_b" }),
+			done(call("a", a), 0),
+			done(call("b", b), 1),
+		]);
+		expectCalls(result, { call_a: { path: "test.txt" }, call_b: { path: "test.md" } });
+		// Deltas carry the per-block contentIndex, or the streaming UI updates the wrong block.
+		expect(result.deltas).toEqual([
+			{ delta: a, contentIndex: 0 },
+			{ delta: b, contentIndex: 1 },
 		]);
 	});
 
-	test("routes deltas by item.call_id when llama.cpp omits item.id and output_index (issue #2015)", async () => {
-		// llama.cpp's `to_json_oaicompat_resp` (tools/server/server-task.cpp) emits a
-		// function_call's `output_item.added` with only `item.call_id` — no `item.id`,
-		// no `output_index`. The matching `function_call_arguments.delta` then carries
-		// `item_id: "fc_<call_id>"` and again no `output_index`. Without secondary
-		// indexing on `call_id`, `processResponsesStream`'s lookup map stays empty and
-		// every delta lands on the trailing block, leaving earlier calls with empty
-		// arguments (= `{}`) — the read tool then rejects them with
-		// `path: Invalid input: expected string, received undefined`.
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
-
-		const argsA = JSON.stringify({ path: "a.txt" });
-		const argsB = JSON.stringify({ path: "b.txt" });
-		const argsC = JSON.stringify({ path: "c.txt" });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "fc_a", name: "read", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "fc_b", name: "read", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "fc_c", name: "read", arguments: "" },
-				},
-				{ type: "response.function_call_arguments.delta", item_id: "fc_a", delta: argsA },
-				{ type: "response.function_call_arguments.delta", item_id: "fc_b", delta: argsB },
-				{ type: "response.function_call_arguments.delta", item_id: "fc_c", delta: argsC },
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "fc_a", name: "read", arguments: argsA },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "fc_b", name: "read", arguments: argsB },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "fc_c", name: "read", arguments: argsC },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		expect(output.content).toHaveLength(3);
-		const [a, b, c] = output.content;
-		if (a?.type !== "toolCall" || b?.type !== "toolCall" || c?.type !== "toolCall") {
-			throw new Error("expected toolCalls");
-		}
-		expect(a.arguments).toEqual({ path: "a.txt" });
-		expect(b.arguments).toEqual({ path: "b.txt" });
-		expect(c.arguments).toEqual({ path: "c.txt" });
-
-		const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
-			toolCall: { id: string; arguments: Record<string, unknown> };
-			contentIndex: number;
-		}>;
-		expect(ends).toHaveLength(3);
-		const byCallId = new Map(ends.map(e => [e.toolCall.id.split("|")[0], e]));
-		expect(byCallId.get("fc_a")?.toolCall.arguments).toEqual({ path: "a.txt" });
-		expect(byCallId.get("fc_b")?.toolCall.arguments).toEqual({ path: "b.txt" });
-		expect(byCallId.get("fc_c")?.toolCall.arguments).toEqual({ path: "c.txt" });
-		expect(byCallId.get("fc_a")?.contentIndex).toBe(0);
-		expect(byCallId.get("fc_b")?.contentIndex).toBe(1);
-		expect(byCallId.get("fc_c")?.contentIndex).toBe(2);
+	test("drops stale keyed deltas after their item closes instead of routing to a sibling", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			done(call("a", '{"path":"a"}'), 0),
+			delta('{"late":true}', { output_index: 0, item_id: "fc_a" }),
+			done(call("b", '{"path":"b"}'), 1),
+			{ type: "response.completed", response: { id: "resp_parallel_stale_delta", status: "completed" } },
+		]);
+		expectCalls(result, { call_a: { path: "a" }, call_b: { path: "b" } });
+		expect(result.deltas).toEqual([]);
 	});
-	test("routes Ollama Responses deltas whose item_id prefixes the call_id", async () => {
-		// Ollama's OpenAI-compatible Responses stream can add parallel calls with
-		// only `call_id`, then send argument deltas with `item_id = fc_<call_id>`
-		// even when `call_id` already starts with `fc_`.
-		// If the parser only indexes the bare call_id, every delta falls back to the
-		// most recently added call and earlier ast_grep calls execute with `{}`.
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
 
-		const argsA = JSON.stringify({ pat: "console.log($$$)", paths: ["src/**/*.ts"] });
-		const argsB = JSON.stringify({ pat: "logger.$_($$$ARGS)", paths: ["src/**/*.ts"] });
-		const argsC = JSON.stringify({ pat: "processItems", paths: ["src/worker.ts"] });
-
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "x", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "fc_x", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "call_c", name: "ast_grep", arguments: "" },
-				},
-				{ type: "response.function_call_arguments.delta", item_id: "fc_x", delta: argsA },
-				{ type: "response.function_call_arguments.delta", item_id: "fc_fc_x", delta: argsB },
-				{ type: "response.function_call_arguments.delta", item_id: "fc_call_c", delta: argsC },
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "x", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "fc_x", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "call_c", name: "ast_grep", arguments: "" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
-
-		expect(output.content).toHaveLength(3);
-		const [a, b, c] = output.content;
-		if (a?.type !== "toolCall" || b?.type !== "toolCall" || c?.type !== "toolCall") {
-			throw new Error("expected toolCalls");
-		}
-		expect(a.arguments).toEqual({ pat: "console.log($$$)", paths: ["src/**/*.ts"] });
-		expect(b.arguments).toEqual({ pat: "logger.$_($$$ARGS)", paths: ["src/**/*.ts"] });
-		expect(c.arguments).toEqual({ pat: "processItems", paths: ["src/worker.ts"] });
-
-		const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
-			toolCall: { id: string; arguments: Record<string, unknown> };
-			contentIndex: number;
-		}>;
-		expect(ends).toHaveLength(3);
-		const byCallId = new Map(ends.map(e => [e.toolCall.id.split("|")[0], e]));
-		expect(byCallId.get("x")?.toolCall.arguments).toEqual({
-			pat: "console.log($$$)",
-			paths: ["src/**/*.ts"],
-		});
-		expect(byCallId.get("fc_x")?.toolCall.arguments).toEqual({
-			pat: "logger.$_($$$ARGS)",
-			paths: ["src/**/*.ts"],
-		});
-		expect(byCallId.get("call_c")?.toolCall.arguments).toEqual({
-			pat: "processItems",
-			paths: ["src/worker.ts"],
-		});
-		expect(byCallId.get("x")?.contentIndex).toBe(0);
-		expect(byCallId.get("fc_x")?.contentIndex).toBe(1);
-		expect(byCallId.get("call_c")?.contentIndex).toBe(2);
+	test("finalizes done-only items whose full arguments arrive on added/done", async () => {
+		// Some local Responses-compat hosts skip the per-delta protocol entirely.
+		const a = '{"path":"test.txt"}';
+		const b = '{"path":"test.md"}';
+		const result = await run([
+			added(call("a", a), 0),
+			added(call("b", b), 1),
+			done(call("a", a), 0),
+			done(call("b", b), 1),
+		]);
+		expectCalls(result, { call_a: { path: "test.txt" }, call_b: { path: "test.md" } });
 	});
-	test("routes prefixed deltas whose output_index was never registered (issue #2715)", async () => {
-		// The OpenAI Responses spec marks `output_index` as required on
-		// `function_call_arguments.{delta,done}`, so a spec-shaped delta always
-		// carries it. llama.cpp/Ollama still omit `output_index`/`item.id` on
-		// `output_item.added` (issue #2015), registering each parallel call only by
-		// `call_id`. The deltas then point at an `output_index` that was never
-		// registered while routing by `item_id = fc_<call_id>`. Trusting the stale
-		// output_index and skipping the prefixed-alias lookup folds every delta into
-		// the most-recently-added call, leaving earlier ast_grep calls with `{}`.
-		const output = makeOutput();
-		const emitted: EmittedEvent[] = [];
-		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
 
-		const argsA = JSON.stringify({ pat: "console.log($$$)", paths: ["src/**/*.ts"] });
-		const argsB = JSON.stringify({ pat: "logger.$_($$$ARGS)", paths: ["src/**/*.ts"] });
-		const argsC = JSON.stringify({ pat: "processItems", paths: ["src/worker.ts"] });
+	test("routes identifierless final argument events in item order", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			argsDone('{"command":"printf a"}'),
+			argsDone('{"command":"printf b"}'),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: { command: "printf a" }, call_b: { command: "printf b" } });
+	});
 
-		await processResponsesStream(
-			makeStream([
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "a", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "b", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: "c", name: "ast_grep", arguments: "" },
-				},
-				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_a", delta: argsA },
-				{ type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_b", delta: argsB },
-				{ type: "response.function_call_arguments.delta", output_index: 2, item_id: "fc_c", delta: argsC },
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "a", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "b", name: "ast_grep", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: "c", name: "ast_grep", arguments: "" },
-				},
-			]),
-			output,
-			stream,
-			makeModel(),
-		);
+	const hello = '{"command":"echo hello"}';
+	test.each([
+		{
+			name: "starts the next sibling when a new JSON object begins",
+			chunks: ['{"command":"echo hello\n', '{"command":"echo goodbye"}'],
+			doneArgs: [hello, '{"command":"echo goodbye"}'],
+			expected: [{ command: "echo hello" }, { command: "echo goodbye" }],
+			indexes: [0, 1],
+		},
+		{
+			name: "keeps split sibling chunks together",
+			chunks: [hello, '{"command":"echo ', 'goodbye"}'],
+			doneArgs: [hello, ""],
+			expected: [{ command: "echo hello" }, { command: "echo goodbye" }],
+			indexes: [0, 1, 1],
+		},
+		{
+			name: "keeps brace-prefixed chunks on a single call",
+			chunks: ['{"command":"echo ', '{1..3}"}'],
+			doneArgs: [""],
+			expected: [{ command: "echo {1..3}" }],
+			indexes: [0, 0],
+		},
+		{
+			name: "keeps brace-prefixed chunks on the current sibling while concatenation stays valid",
+			chunks: ['{"command":"echo ', '{1..3}"}', '{"command":"echo goodbye"}'],
+			doneArgs: ["", ""],
+			expected: [{ command: "echo {1..3}" }, { command: "echo goodbye" }],
+			indexes: [0, 0, 1],
+		},
+	])("identifierless deltas: $name", async ({ chunks, doneArgs, expected, indexes }) => {
+		const keys = ["a", "b"].slice(0, doneArgs.length);
+		const result = await run([
+			...keys.map(k => added(call(k))),
+			...chunks.map(chunk => delta(chunk)),
+			...keys.map((k, i) => done(call(k, doneArgs[i]))),
+		]);
+		expectCalls(result, Object.fromEntries(keys.map((k, i) => [`call_${k}`, expected[i]!])));
+		expect(result.deltas).toEqual(chunks.map((chunk, i) => ({ delta: chunk, contentIndex: indexes[i] })));
+	});
 
-		expect(output.content).toHaveLength(3);
-		const [a, b, c] = output.content;
-		if (a?.type !== "toolCall" || b?.type !== "toolCall" || c?.type !== "toolCall") {
-			throw new Error("expected toolCalls");
-		}
-		expect(a.arguments).toEqual({ pat: "console.log($$$)", paths: ["src/**/*.ts"] });
-		expect(b.arguments).toEqual({ pat: "logger.$_($$$ARGS)", paths: ["src/**/*.ts"] });
-		expect(c.arguments).toEqual({ pat: "processItems", paths: ["src/worker.ts"] });
-
-		const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
-			toolCall: { id: string; arguments: Record<string, unknown> };
-			contentIndex: number;
-		}>;
-		expect(ends).toHaveLength(3);
-		const byCallId = new Map(ends.map(e => [e.toolCall.id.split("|")[0], e]));
-		expect(byCallId.get("a")?.toolCall.arguments).toEqual({
-			pat: "console.log($$$)",
-			paths: ["src/**/*.ts"],
-		});
-		expect(byCallId.get("b")?.toolCall.arguments).toEqual({
-			pat: "logger.$_($$$ARGS)",
-			paths: ["src/**/*.ts"],
-		});
-		expect(byCallId.get("c")?.toolCall.arguments).toEqual({
-			pat: "processItems",
-			paths: ["src/worker.ts"],
-		});
-		expect(byCallId.get("a")?.contentIndex).toBe(0);
-		expect(byCallId.get("b")?.contentIndex).toBe(1);
-		expect(byCallId.get("c")?.contentIndex).toBe(2);
+	// llama.cpp/Ollama add each parallel call with only `call_id` (no `item.id`, no
+	// `output_index`) and route deltas by an `item_id` derived from it. Without
+	// indexing those aliases, every delta lands on the trailing call and the earlier
+	// calls dispatch with `{}`.
+	test.each([
+		{
+			// llama.cpp `to_json_oaicompat_resp`: delta `item_id` equals the `call_id`.
+			name: "item_id equals call_id (issue #2015)",
+			callIds: ["fc_a", "fc_b", "fc_c"],
+			itemIds: ["fc_a", "fc_b", "fc_c"],
+			outputIndexed: false,
+			argsOnDone: true,
+		},
+		{
+			// Ollama prefixes `fc_` even when the call_id already starts with it.
+			name: "item_id is fc_<call_id> (Ollama)",
+			callIds: ["x", "fc_x", "call_c"],
+			itemIds: ["fc_x", "fc_fc_x", "fc_call_c"],
+			outputIndexed: false,
+			argsOnDone: false,
+		},
+		{
+			// Spec-shaped deltas carry an `output_index` that was never registered; the
+			// prefixed alias must still win over the stale index.
+			name: "prefixed item_id with an unregistered output_index (issue #2715)",
+			callIds: ["a", "b", "c"],
+			itemIds: ["fc_a", "fc_b", "fc_c"],
+			outputIndexed: true,
+			argsOnDone: false,
+		},
+	])("routes call_id-only items: $name", async ({ callIds, itemIds, outputIndexed, argsOnDone }) => {
+		const args = callIds.map((_, i) => JSON.stringify({ path: `${i}.txt` }));
+		const result = await run([
+			...callIds.map(call_id => added(fc({ call_id }))),
+			...itemIds.map((item_id, i) => delta(args[i]!, { item_id, output_index: outputIndexed ? i : undefined })),
+			...callIds.map((call_id, i) => done(fc({ call_id, arguments: argsOnDone ? args[i] : "" }))),
+		]);
+		expectCalls(result, Object.fromEntries(callIds.map((id, i) => [id, { path: `${i}.txt` }])));
 	});
 });

@@ -19,8 +19,12 @@ describe("a bash call's shell-viz state", () => {
 		state.action("layer:effects");
 		state.action("split");
 
-		expect(state.preferences()).toMatchObject({ view: "raw", split: true, playing: false });
-		expect(state.preferences().layers.effects).toBe(false);
+		expect(state.preferences()).toMatchObject({
+			view: "raw",
+			split: true,
+			playing: false,
+			layers: { effects: false },
+		});
 		expect(state.preferences().cursor).toBeUndefined();
 		expect(state.replayEpoch()).toBe(0);
 	});
@@ -28,18 +32,16 @@ describe("a bash call's shell-viz state", () => {
 	it("steps and seeks the cursor within the history, restarting the replay on reset, seek and live", () => {
 		const state = new ShellVizState(() => traceOf([1, 2, 3]));
 
-		state.action("reset");
-		expect(state.preferences().cursor).toBe(0);
-		expect(state.replayEpoch()).toBe(1);
-		state.action("step");
-		expect(state.preferences().cursor).toBe(1);
-		expect(state.replayEpoch()).toBe(1);
-		state.action("seek:9");
-		expect(state.preferences().cursor).toBe(3);
-		expect(state.replayEpoch()).toBe(2);
-		state.action("live");
-		expect(state.preferences().cursor).toBeUndefined();
-		expect(state.replayEpoch()).toBe(3);
+		const after = (action: string) => {
+			state.action(action);
+			return [state.preferences().cursor, state.replayEpoch()];
+		};
+		expect(["reset", "step", "seek:9", "live"].map(after)).toEqual([
+			[0, 1],
+			[1, 1],
+			[3, 2],
+			[undefined, 3],
+		]);
 	});
 
 	it("plays the history at the replay clock's pace and pauses at its end", () => {
@@ -66,22 +68,16 @@ describe("a bash call's shell-viz state", () => {
 		expect(state.preferences()).toMatchObject({ playing: false, cursor: 3 });
 	});
 
-	it("stops a playing replay where it is, keeping the cursor and the view", () => {
+	it("stops a playing replay where it is, and does not play a run without history", () => {
 		const state = new ShellVizState(() => traceOf([1, 2, 3]));
 		state.action("view:raw");
 		state.action("play");
-
 		state.stop();
-
 		expect(state.preferences()).toMatchObject({ playing: false, cursor: 0, view: "raw" });
-	});
 
-	it("does not play a run without history", () => {
-		const state = new ShellVizState(() => undefined);
-
-		state.action("play");
-
-		expect(state.preferences().playing).toBe(false);
+		const empty = new ShellVizState(() => undefined);
+		empty.action("play");
+		expect(empty.preferences().playing).toBe(false);
 	});
 
 	it("keeps the cursor on the record it had applied when a newer trace arrives", () => {

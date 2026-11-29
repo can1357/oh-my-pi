@@ -1,57 +1,36 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { createRoot, resolveChildren, signal, type UiEvent } from "@oh-my-pi/pi-tui";
-import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import {
 	HookSelector,
 	type HookSelectorOptionInput,
 	type HookSelectorProps,
 } from "../../../../src/ui/overlays/pickers/hook-selector";
+import { withPainted } from "../../../helpers/codingagen-11";
 import { type Driver, pickerSuite } from "./harness";
 
-test("ASCII option markers distinguish selection and checked state", () => {
-	createRoot(dispose => {
-		try {
-			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
-			const env = staticEnvironment(theme);
-			for (const selectionMarker of ["radio", "checkbox"] as const) {
-				const [node] = resolveChildren(
-					<HookSelector
-						title="Select tools"
-						options={["Read", "Search"]}
-						selectionMarker={selectionMarker}
-						checkedIndices={[0]}
-						onSelect={() => {}}
-						onCancel={() => {}}
-					/>,
-				)();
-				const rows = paintNode(env, node!, 50).rows.map(stripEscapes);
-				expect(rows.find(row => row.includes("Read"))).toContain(selectionMarker === "radio" ? "(o) Read" : "[x] Read");
-				expect(rows.find(row => row.includes("Search"))).toContain(selectionMarker === "radio" ? "( ) Search" : "[ ] Search");
-			}
-		} finally {
-			dispose();
-		}
-	});
-});
+function asciiRows(props: Partial<HookSelectorProps> & Pick<HookSelectorProps, "options">, width = 50): string[] {
+	return withPainted(
+		() => <HookSelector title="Choose" onSelect={() => {}} onCancel={() => {}} {...props} />,
+		paint => paint(width),
+		{ ascii: true },
+	);
+}
+const rowWith = (rows: string[], text: string) => rows.find(row => row.includes(text));
 
-test("a selected option uses the ASCII cursor", () => {
-	createRoot(dispose => {
-		try {
-			const [node] = resolveChildren(
-				<HookSelector title="Choose" options={["Read", "Search"]} onSelect={() => {}} onCancel={() => {}} />,
-			)();
-			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
-			const rows = paintNode(staticEnvironment(theme), node!, 50).rows.map(stripEscapes);
-			expect(rows.find(row => row.includes("Read"))).toContain("> Read");
-			expect(rows.find(row => row.includes("Search"))).not.toContain("> Search");
-		} finally {
-			dispose();
-		}
+test.each([
+	[undefined, "> Read", "  Search"],
+	["radio", "(o) Read", "( ) Search"],
+	["checkbox", "[x] Read", "[ ] Search"],
+] as const)("ASCII %s markers distinguish selection and checked state", (selectionMarker, read, search) => {
+	const rows = asciiRows({
+		options: ["Read", "Search"],
+		...(selectionMarker && { selectionMarker, checkedIndices: [0] }),
 	});
+	expect(rowWith(rows, "Read")).toContain(read);
+	expect(rowWith(rows, "Search")).toContain(search);
+	expect(rowWith(rows, "Search")).not.toContain("> Search");
 });
 
 const DESCRIBED: HookSelectorOptionInput[] = [
@@ -76,24 +55,8 @@ const SLIDER = {
 };
 
 test("the hook slider uses the ASCII powerline caps and separator", () => {
-	createRoot(dispose => {
-		try {
-			const [node] = resolveChildren(
-				<HookSelector
-					options={["Yes", "No"]}
-					title="Continue?"
-					slider={{ ...SLIDER, index: 0 }}
-					onSelect={() => {}}
-					onCancel={() => {}}
-				/>,
-			)();
-			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
-			const rows = paintNode(staticEnvironment(theme), node!, 70).rows.map(stripEscapes);
-			expect(rows.find(row => row.includes("fast"))).toContain("< fast >  balanced > smart");
-		} finally {
-			dispose();
-		}
-	});
+	const rows = asciiRows({ options: ["Yes", "No"], slider: { ...SLIDER, index: 0 } }, 70);
+	expect(rowWith(rows, "fast")).toContain("< fast >  balanced > smart");
 });
 
 type Variant = [title: string, options: HookSelectorOptionInput[], opts?: Partial<HookSelectorProps>];

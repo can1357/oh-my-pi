@@ -52,12 +52,12 @@ import {
 	buildTimeline,
 	imageSrc,
 	isStep,
-	liveVerb,
 	resultError,
 	resultImages,
 	type Step,
 	type Thought,
 	type TimelineItem,
+	workingLabel,
 } from "./timeline";
 import { Favicon } from "./ui";
 
@@ -460,11 +460,12 @@ function SwapLabel({ text }: { text: string }): ReactNode {
 	);
 }
 
-function WorkingRow({ verb }: { verb: string }): ReactNode {
+/** The live mark under the transcript; `verb` is null while a running step row already says what is happening. */
+function WorkingRow({ verb }: { verb: string | null }): ReactNode {
 	return (
 		<div className="pn-working" role="status" aria-live="polite">
 			<span className="pn-sweep-mark" aria-hidden="true" />
-			<SwapLabel text={verb} />
+			{verb !== null && <SwapLabel text={verb} />}
 		</div>
 	);
 }
@@ -726,7 +727,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							<span className="pn-compaction-pct">{compaction}%</span>
 						</div>
 					)}
-					{working && compaction === null && <WorkingRow verb={liveVerb(snapshot)} />}
+					{working && compaction === null && <WorkingRow verb={workingLabel(items, snapshot)} />}
 					<div ref={sentinelRef} className="pn-sentinel" />
 				</div>
 			</div>

@@ -34,7 +34,6 @@ export function SessionAccountSelector(props: SessionAccountSelectorProps): JSXN
 				detail: accountDetail(account),
 				mark: { text: account.email ?? account.label, seed: account.label },
 			}))}
-			initial={active ? String(active.credentialId) : undefined}
 			current={active ? [String(active.credentialId)] : []}
 			confirmLabel="Pin"
 			// Natively the active account carries the current check; the terminal list says it in words.

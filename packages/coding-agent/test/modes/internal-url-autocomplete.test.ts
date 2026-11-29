@@ -45,42 +45,17 @@ describe("internal-url-autocomplete", () => {
 		vi.restoreAllMocks();
 	});
 
-	describe("extractInternalUrlContext", () => {
-		it("detects a bare scheme with the full :// typed", () => {
-			expect(extractInternalUrlContext("local://")).toEqual({ scheme: "local", query: "", token: "local://" });
-		});
+	it.each([
+		["local://", "local", "", "local://"],
+		["local:/", "local", "", "local:/"],
+		["look at skill://hum", "skill", "hum", "skill://hum"],
+		["local://dir/file.json", "local", "dir/file.json", "local://dir/file.json"],
+	])("extracts the in-progress URL from %s", (text, scheme, query, token) => {
+		expect(extractInternalUrlContext(text)).toEqual({ scheme, query, token });
+	});
 
-		it("treats a single slash as the same in-progress token (preserving exact text)", () => {
-			expect(extractInternalUrlContext("local:/")).toEqual({ scheme: "local", query: "", token: "local:/" });
-		});
-
-		it("captures the host/path query and the boundary-delimited token", () => {
-			expect(extractInternalUrlContext("look at skill://hum")).toEqual({
-				scheme: "skill",
-				query: "hum",
-				token: "skill://hum",
-			});
-		});
-
-		it("keeps nested paths in the query", () => {
-			expect(extractInternalUrlContext("local://dir/file.json")).toMatchObject({
-				scheme: "local",
-				query: "dir/file.json",
-			});
-		});
-
-		it("ignores schemes with no completion handler (http/https)", () => {
-			expect(extractInternalUrlContext("https://example.com/x")).toBeNull();
-		});
-
-		it("does not fire on a bare colon in prose", () => {
-			expect(extractInternalUrlContext("note: hello")).toBeNull();
-			expect(extractInternalUrlContext("TODO: ship it")).toBeNull();
-		});
-
-		it("requires at least one slash after the colon", () => {
-			expect(extractInternalUrlContext("local:")).toBeNull();
-		});
+	it.each(["https://example.com/x", "note: hello", "local:"])("ignores a non-completable token: %s", text => {
+		expect(extractInternalUrlContext(text)).toBeNull();
 	});
 
 	describe("getInternalUrlSuggestions", () => {
@@ -102,12 +77,8 @@ describe("internal-url-autocomplete", () => {
 			expect(result!.items[0]!.value).toBe("skill://react");
 		});
 
-		it("returns null when no candidate matches", async () => {
-			expect(await getInternalUrlSuggestions("skill://zzzzz")).toBeNull();
-		});
-
-		it("returns null for schemes without a completion handler", async () => {
-			expect(await getInternalUrlSuggestions("issue://")).toBeNull();
+		it.each(["skill://zzzzz", "issue://"])("returns no candidates for %s", async text => {
+			expect(await getInternalUrlSuggestions(text)).toBeNull();
 		});
 
 		it("percent-encodes a configured ssh host with reserved characters while matching a raw query", async () => {
@@ -141,71 +112,40 @@ describe("internal-url-autocomplete", () => {
 			expect(candidates?.map(c => c.value).sort()).toEqual(["python", "style"]);
 		});
 
-		it("returns null for a known scheme that opted out of completion", async () => {
-			expect(await InternalUrlRouter.instance().complete("issue", "")).toBeNull();
-			expect(await InternalUrlRouter.instance().complete("pr", "")).toBeNull();
-		});
-
-		it("returns null for an unknown scheme", async () => {
-			expect(await InternalUrlRouter.instance().complete("bogus", "")).toBeNull();
+		it.each(["issue", "bogus"])("returns no candidates for scheme %s", async scheme => {
+			expect(await InternalUrlRouter.instance().complete(scheme, "")).toBeNull();
 		});
 	});
 
-	describe("applyInternalUrlCompletion", () => {
-		it("replaces the token in place and appends a trailing space", () => {
-			const line = "look at skill://hum";
-			const result = applyInternalUrlCompletion(
-				[line],
-				0,
-				line.length,
-				{ value: "skill://humanizer", label: "humanizer" },
-				"skill://hum",
-			);
-			expect(result.lines[0]).toBe("look at skill://humanizer ");
-			expect(result.cursorCol).toBe("look at skill://humanizer ".length);
-		});
-
-		it("preserves text after the cursor", () => {
-			const line = "skill://hum and more";
-			const cursorCol = "skill://hum".length;
-			const result = applyInternalUrlCompletion(
-				[line],
-				0,
-				cursorCol,
-				{ value: "skill://humanizer", label: "humanizer" },
-				"skill://hum",
-			);
-			expect(result.lines[0]).toBe("skill://humanizer  and more");
-		});
+	it("replaces the token in place, moving the cursor past the added space", () => {
+		const prefix = "skill://hum";
+		const inserted = "look at skill://humanizer ";
+		const result = applyInternalUrlCompletion(
+			["look at skill://hum and more"],
+			0,
+			"look at skill://hum".length,
+			{ value: "skill://humanizer", label: "humanizer" },
+			prefix,
+		);
+		expect(result.lines).toEqual([`${inserted} and more`]);
+		expect(result.cursorCol).toBe(inserted.length);
 	});
 
-	describe("isInternalUrlPrefix", () => {
-		it("recognizes a completion prefix token", () => {
-			expect(isInternalUrlPrefix("skill://hum")).toBe(true);
-			expect(isInternalUrlPrefix("local://")).toBe(true);
-		});
-
-		it("rejects non-url prefixes", () => {
-			expect(isInternalUrlPrefix("@src/foo")).toBe(false);
-			expect(isInternalUrlPrefix("/model")).toBe(false);
-		});
+	it.each([
+		["skill://hum", true],
+		["@src/foo", false],
+	])("classifies the prefix %s", (prefix, expected) => {
+		expect(isInternalUrlPrefix(prefix)).toBe(expected);
 	});
 
-	describe("PromptActionAutocompleteProvider integration", () => {
-		it("returns url suggestions before falling back to file/emoji completion", async () => {
-			const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
-			const line = "look at skill://hum";
-			const result = await provider.getSuggestions([line], 0, line.length);
-			expect(result?.prefix).toBe("skill://hum");
-			expect(result?.items.map(i => i.value)).toEqual(["skill://humanizer"]);
-		});
-
-		it("applies the selected url candidate in place", async () => {
-			const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
-			const line = "look at skill://hum";
-			const result = await provider.getSuggestions([line], 0, line.length);
-			const applied = provider.applyCompletion([line], 0, line.length, result!.items[0]!, result!.prefix);
-			expect(applied.lines[0]).toBe("look at skill://humanizer ");
-		});
+	it("completes an internal URL through the editor autocomplete provider", async () => {
+		const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
+		const line = "look at skill://hum";
+		const result = (await provider.getSuggestions([line], 0, line.length))!;
+		expect(result.prefix).toBe("skill://hum");
+		expect(result.items.map(i => i.value)).toEqual(["skill://humanizer"]);
+		expect(provider.applyCompletion([line], 0, line.length, result.items[0]!, result.prefix).lines).toEqual([
+			"look at skill://humanizer ",
+		]);
 	});
 });

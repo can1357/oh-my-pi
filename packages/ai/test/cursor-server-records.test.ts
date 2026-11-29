@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { type CursorOptions, buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage, Context, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	type AgentClientMessage,
@@ -10,9 +10,9 @@ import {
 	AgentServerMessageSchema,
 	ConversationStateStructureSchema,
 	ExecServerMessageSchema,
+	GetBlobArgsSchema,
 	type InteractionUpdate,
 	InteractionUpdateSchema,
-	GetBlobArgsSchema,
 	KvServerMessageSchema,
 	McpArgsSchema,
 	McpToolCallSchema,
@@ -30,14 +30,17 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
+type RunRequest = Extract<AgentClientMessage["message"], { case: "runRequest" }>["value"];
+type ConversationState = NonNullable<RunRequest["conversationState"]>;
+
 // Records as Cursor's server writes them for one Kimi K3 turn that read a file:
 // its reasoning names the server's own model, and the tool record is Cursor's.
-const SERVER_MODEL_NAME = "accounts/fireworks/models/kimi-k3";
+const SERVER_MODEL = { cursor: { modelName: "accounts/fireworks/models/kimi-k3" } };
 const SPAN = [
 	JSON.stringify({
 		role: "assistant",
 		content: [
-			{ type: "reasoning", text: "Read the file.", providerOptions: { cursor: { modelName: SERVER_MODEL_NAME } } },
+			{ type: "reasoning", text: "Read the file.", providerOptions: SERVER_MODEL },
 			{ type: "tool-call", toolCallId: "call-read", toolName: "Read", args: { path: "/tmp/num.txt" } },
 		],
 		id: "1",
@@ -50,11 +53,7 @@ const SPAN = [
 	JSON.stringify({
 		role: "assistant",
 		content: [
-			{
-				type: "reasoning",
-				text: "7919 is the 1000th prime.",
-				providerOptions: { cursor: { modelName: SERVER_MODEL_NAME } },
-			},
+			{ type: "reasoning", text: "7919 is the 1000th prime.", providerOptions: SERVER_MODEL },
 			{ type: "text", text: "7919 is prime — the 1000th prime." },
 		],
 		id: "1",
@@ -62,10 +61,13 @@ const SPAN = [
 ];
 const SPAN_IDS = SPAN.map(record => blobId(record));
 const SERVER_SYSTEM_ID = Uint8Array.of(0xc0, 0xff, 0xee);
+const CONNECT = { ":status": 200, "content-type": "application/connect+proto" };
 
 function blobId(record: string): string {
 	return new Bun.CryptoHasher("sha256").update(record).digest("hex");
 }
+
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
 function userRecord(requestId: string): string {
 	return JSON.stringify({
@@ -73,6 +75,12 @@ function userRecord(requestId: string): string {
 		content: [{ type: "text", text: "<user_query>\nIs the number in /tmp/num.txt prime?\n</user_query>" }],
 		providerOptions: { cursor: { requestId } },
 	});
+}
+
+/** A text-only assistant record, optionally preceded by reasoning. */
+function assistantRecord(text: string, reasoning?: string): string {
+	const content = [...(reasoning ? [{ type: "reasoning", text: reasoning }] : []), { type: "text", text }];
+	return JSON.stringify({ role: "assistant", content });
 }
 
 function frame(message: AgentServerMessage["message"]): Buffer {
@@ -91,39 +99,41 @@ const thinkingFrame = (text: string) =>
 	interaction({ case: "thinkingDelta", value: create(ThinkingDeltaUpdateSchema, { text }) });
 const textFrame = (text: string) => interaction({ case: "textDelta", value: create(TextDeltaUpdateSchema, { text }) });
 const turnEndedFrame = () => interaction({ case: "turnEnded", value: create(TurnEndedUpdateSchema, {}) });
-const stepCompletedFrame = () => interaction({ case: "stepCompleted", value: create(StepCompletedUpdateSchema, {}) });
 
-function setBlobFrame(id: number, record: string): Buffer {
-	return frame({
-		case: "kvServerMessage",
-		value: create(KvServerMessageSchema, {
-			id,
-			message: {
-				case: "setBlobArgs",
-				value: create(SetBlobArgsSchema, {
-					blobId: Buffer.from(blobId(record), "hex"),
-					blobData: Buffer.from(record),
-				}),
-			},
-		}),
-	});
+function kvFrame(
+	id: number,
+	message: Extract<AgentServerMessage["message"], { case: "kvServerMessage" }>["value"]["message"],
+) {
+	return frame({ case: "kvServerMessage", value: create(KvServerMessageSchema, { id, message }) });
 }
 
-function getBlobFrame(id: number, hexId: string): Buffer {
-	return frame({
-		case: "kvServerMessage",
-		value: create(KvServerMessageSchema, {
-			id,
-			message: { case: "getBlobArgs", value: create(GetBlobArgsSchema, { blobId: Buffer.from(hexId, "hex") }) },
+/** One setBlob frame per record, ids counting up from `start`. */
+function blobFrames(start: number, records: string[]): Buffer[] {
+	return records.map((record, index) =>
+		kvFrame(start + index, {
+			case: "setBlobArgs",
+			value: create(SetBlobArgsSchema, {
+				blobId: Buffer.from(blobId(record), "hex"),
+				blobData: Buffer.from(record),
+			}),
 		}),
-	});
+	);
 }
 
-function checkpointFrame(root: Uint8Array[]): Buffer {
+function checkpointFrame(records: string[], serverSystem = false): Buffer {
+	const ids = records.map(record => Buffer.from(blobId(record), "hex"));
 	return frame({
 		case: "conversationCheckpointUpdate",
-		value: create(ConversationStateStructureSchema, { rootPromptMessagesJson: root }),
+		value: create(ConversationStateStructureSchema, {
+			rootPromptMessagesJson: serverSystem ? [SERVER_SYSTEM_ID, ...ids] : ids,
+		}),
 	});
+}
+
+/** Writes the user record + `records`, checkpoints them, and ends the turn. */
+function settle(requestId: string, records: string[], serverSystem = false): Buffer[] {
+	const user = userRecord(requestId);
+	return [...blobFrames(1, [user, ...records]), checkpointFrame([user, ...records], serverSystem), turnEndedFrame()];
 }
 
 /** Cursor's native todo read, a tool its server runs and reports. */
@@ -133,9 +143,19 @@ const readTodosCall = create(ToolCallSchema, {
 		value: create(ReadTodosToolCallSchema, { args: create(ReadTodosArgsSchema, {}) }),
 	},
 });
+const todoStarted = (callId: string) =>
+	interaction({
+		case: "toolCallStarted",
+		value: create(ToolCallStartedUpdateSchema, { callId, toolCall: readTodosCall }),
+	});
+const todoCompleted = (callId: string) =>
+	interaction({
+		case: "toolCallCompleted",
+		value: create(ToolCallCompletedUpdateSchema, { callId, toolCall: readTodosCall }),
+	});
 
-function execReadFrame(): Buffer {
-	return frame({
+const execReadFrame = () =>
+	frame({
 		case: "execServerMessage",
 		value: create(ExecServerMessageSchema, {
 			id: 1,
@@ -146,7 +166,6 @@ function execReadFrame(): Buffer {
 			},
 		}),
 	});
-}
 
 function decodeClientMessages(buffer: Buffer): AgentClientMessage[] {
 	const messages: AgentClientMessage[] = [];
@@ -160,13 +179,25 @@ function decodeClientMessages(buffer: Buffer): AgentClientMessage[] {
 	return messages;
 }
 
-const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
-
 type FixtureStream = (
 	stream: http2.ServerHttp2Stream,
 	headers: http2.IncomingHttpHeaders,
 	received: AgentClientMessage[],
 ) => void;
+
+/** Answers the opening run request once, ending the stream with `frames`. */
+function onRun(frames: (requestId: string, run: RunRequest) => Buffer[]): FixtureStream {
+	return (stream, headers, received) => {
+		const run = received[0]?.message;
+		if (received.length !== 1 || run?.case !== "runRequest") return;
+		const out = frames(String(headers["x-request-id"]), run.value);
+		stream.respond(CONNECT);
+		stream.end(Buffer.concat(out));
+	};
+}
+
+const hasExecReply = (received: AgentClientMessage[]) =>
+	received.some(message => message.message.case === "execClientMessage");
 
 /** Serves each Run stream with `handlers[n]`, called again on every client frame. */
 async function withCursorServer<T>(handlers: FixtureStream[], run: (baseUrl: string) => Promise<T>): Promise<T> {
@@ -222,82 +253,27 @@ const hookContext: Message = {
 	content: "Retrieved project memory: num.txt holds 7919.",
 	timestamp: 2,
 };
-
-/**
- * Turn 1 on K3: the model reads a file through the exec channel, the server
- * writes its records and checkpoints them behind its own system entry, then
- * ends the turn and the step after the checkpoint, as Cursor does.
- */
-const recordTurn: FixtureStream = (stream, headers, received) => {
-	if (received.length === 1 && received[0].message.case === "runRequest") {
-		stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-		stream.write(Buffer.concat([thinkingFrame("Read the file."), execReadFrame()]));
-		return;
-	}
-	if (!received.some(message => message.message.case === "execClientMessage")) return;
-	const user = userRecord(String(headers["x-request-id"]));
-	stream.end(
-		Buffer.concat([
-			setBlobFrame(2, user),
-			...SPAN.map((record, index) => setBlobFrame(3 + index, record)),
-			thinkingFrame("7919 is the 1000th prime."),
-			textFrame("7919 is prime — the 1000th prime."),
-			checkpointFrame([SERVER_SYSTEM_ID, ...[user, ...SPAN].map(record => Buffer.from(blobId(record), "hex"))]),
-			turnEndedFrame(),
-			stepCompletedFrame(),
-		]),
-	);
+const readResult: ToolResultMessage = {
+	role: "toolResult",
+	toolCallId: "call-read",
+	toolName: "read",
+	content: [{ type: "text", text: "1|7919" }],
+	isError: false,
+	timestamp: 2,
 };
+const answerRead = async () => structuredClone(readResult);
 
-async function recordK3Turn(
-	messages: Message[] = [firstUser],
-): Promise<{ assistant: AssistantMessage; toolResult: ToolResultMessage }> {
-	const paired: ToolResultMessage[] = [];
-	const assistant = await withCursorServer([recordTurn], async baseUrl => {
-		const response = streamCursor(
-			model("kimi-k3", baseUrl),
-			{ messages },
-			{
-				apiKey: "test-token",
-				sessionId: `records-${crypto.randomUUID()}`,
-				execHandlers: {
-					async read() {
-						return {
-							role: "toolResult",
-							toolCallId: "call-read",
-							toolName: "read",
-							content: [{ type: "text", text: "1|7919" }],
-							isError: false,
-							timestamp: 2,
-						};
-					},
-				},
-				onToolResult: result => {
-					paired.push(result);
-					return result;
-				},
-			},
-		);
-		for await (const _event of response) {
-			// drain
-		}
-		return await response.result();
-	});
-	expect(paired).toHaveLength(1);
-	// The session file stores both; resume reads them back from JSON.
-	return structuredClone({ assistant, toolResult: paired[0] });
-}
-
-/** Streams one turn of `modelId` against `handler` and returns the assistant message. */
-async function streamOnce(
-	handler: FixtureStream,
+/** Streams one turn against `handlers` (one per Run stream) and returns the assistant message. */
+async function streamTurn(
+	handlers: FixtureStream[],
 	modelId: string,
 	options: Omit<CursorOptions, "apiKey" | "sessionId"> = {},
+	messages: Message[] = [firstUser],
 ): Promise<AssistantMessage> {
-	return await withCursorServer([handler], async baseUrl => {
+	return await withCursorServer(handlers, async baseUrl => {
 		const response = streamCursor(
 			model(modelId, baseUrl),
-			{ messages: [firstUser] },
+			{ messages },
 			{ ...options, apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}` },
 		);
 		for await (const _event of response) {
@@ -307,19 +283,63 @@ async function streamOnce(
 	});
 }
 
-async function rootPromptIds(
-	target: Model<"cursor-agent">,
-	messages: Message[],
-	options?: CursorOptions,
-): Promise<{ ids: string[]; records: string[] }> {
+/**
+ * Turn 1 on K3: the model reads a file through the exec channel, the server
+ * writes its records and checkpoints them behind its own system entry, then
+ * ends the turn and the step after the checkpoint, as Cursor does.
+ */
+const recordTurn: FixtureStream = (stream, headers, received) => {
+	if (received.length === 1 && received[0].message.case === "runRequest") {
+		stream.respond(CONNECT);
+		stream.write(Buffer.concat([thinkingFrame("Read the file."), execReadFrame()]));
+		return;
+	}
+	if (!hasExecReply(received)) return;
+	stream.end(
+		Buffer.concat([
+			thinkingFrame("7919 is the 1000th prime."),
+			textFrame("7919 is prime — the 1000th prime."),
+			...settle(String(headers["x-request-id"]), SPAN, true),
+			interaction({ case: "stepCompleted", value: create(StepCompletedUpdateSchema, {}) }),
+		]),
+	);
+};
+
+async function recordK3Turn(messages: Message[] = [firstUser]) {
+	const paired: ToolResultMessage[] = [];
+	const assistant = await streamTurn(
+		[recordTurn],
+		"kimi-k3",
+		{
+			execHandlers: { read: answerRead },
+			onToolResult: result => {
+				paired.push(result);
+				return result;
+			},
+		},
+		messages,
+	);
+	expect(paired).toHaveLength(1);
+	// The session file stores both; resume reads them back from JSON.
+	return structuredClone({ assistant, toolResult: paired[0] });
+}
+
+async function buildRequest(target: Model<"cursor-agent">, messages: Message[], options?: CursorOptions) {
 	const blobStore = new Map<string, Uint8Array>();
-	const { conversationState } = await buildGrpcRequest(target, { messages } satisfies Context, options, {
+	const { requestBytes } = await buildGrpcRequest(target, { messages }, options, {
 		conversationId: `records-${crypto.randomUUID()}`,
 		blobStore,
 	});
-	const ids = conversationState.rootPromptMessagesJson.map(hex);
-	return { ids, records: ids.map(id => new TextDecoder().decode(blobStore.get(id))) };
+	// Read the root from the bytes sent, so a payload hook's copy is what counts.
+	const message = fromBinary(AgentClientMessageSchema, requestBytes).message;
+	if (message.case !== "runRequest") throw new Error("expected a run request");
+	const ids = (message.value.conversationState?.rootPromptMessagesJson ?? []).map(hex);
+	const records = ids.map(id => new TextDecoder().decode(blobStore.get(id)));
+	return { ids, records, run: message.value };
 }
+
+const roles = (records: string[]) => records.slice(2).map(record => JSON.parse(record).role);
+const fastParam = (run: RunRequest) => run.requestedModel?.parameters.find(parameter => parameter.id === "fast")?.value;
 
 const k3Payload = {
 	type: "cursorHistory" as const,
@@ -327,6 +347,44 @@ const k3Payload = {
 	digest: expect.any(String),
 	records: SPAN,
 };
+
+const todoSpan = [
+	JSON.stringify({
+		role: "assistant",
+		content: [{ type: "tool-call", toolCallId: "todo-1", toolName: "ReadTodos", args: {} }],
+	}),
+	JSON.stringify({
+		role: "tool",
+		content: [{ type: "tool-result", toolCallId: "todo-1", toolName: "ReadTodos", result: "No todos" }],
+	}),
+	assistantRecord("done"),
+];
+const readTodos = onRun(requestId => [
+	todoStarted("todo-1"),
+	todoCompleted("todo-1"),
+	textFrame("done"),
+	...settle(requestId, todoSpan),
+]);
+
+/** Streams `handler` on Composer, keeping whatever the host's `onToolResult` stores. */
+async function storedTurn(
+	handler: FixtureStream,
+	store: (result: ToolResultMessage) => ToolResultMessage | undefined = result => result,
+	options: Omit<CursorOptions, "apiKey" | "sessionId" | "onToolResult"> = {},
+) {
+	let stored: ToolResultMessage | undefined;
+	const assistant = await streamTurn([handler], "composer-2.5", {
+		...options,
+		onToolResult: result => {
+			const replied = store(result);
+			stored = replied ?? result;
+			return replied;
+		},
+	});
+	if (!stored) throw new Error("expected the host to store the tool result");
+	const next = await buildRequest(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
+	return { assistant, stored, ...next };
+}
 
 describe("Cursor server records", () => {
 	it("keeps the records the server wrote after the run's own user message", async () => {
@@ -344,8 +402,17 @@ describe("Cursor server records", () => {
 			const run = received[0]?.message;
 			if (received.length === 1 && run?.case === "runRequest") {
 				root = run.value.conversationState?.rootPromptMessagesJson.map(hex) ?? [];
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-				stream.write(Buffer.concat(SPAN_IDS.map((id, index) => getBlobFrame(10 + index, id))));
+				stream.respond(CONNECT);
+				stream.write(
+					Buffer.concat(
+						SPAN_IDS.map((id, index) =>
+							kvFrame(10 + index, {
+								case: "getBlobArgs",
+								value: create(GetBlobArgsSchema, { blobId: Buffer.from(id, "hex") }),
+							}),
+						),
+					),
+				);
 				return;
 			}
 			const results = received.flatMap(message =>
@@ -358,18 +425,8 @@ describe("Cursor server records", () => {
 			stream.end(Buffer.concat([textFrame("15840"), turnEndedFrame()]));
 		};
 
-		const result = await withCursorServer([answerFetches], async baseUrl => {
-			// A new session id: the blob store starts empty, as after a restart.
-			const response = streamCursor(
-				model("kimi-k3", baseUrl),
-				{ messages: [firstUser, assistant, toolResult, secondUser] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}` },
-			);
-			for await (const _event of response) {
-				// drain
-			}
-			return await response.result();
-		});
+		// A new session id: the blob store starts empty, as after a restart.
+		const result = await streamTurn([answerFetches], "kimi-k3", {}, [firstUser, assistant, toolResult, secondUser]);
 
 		expect(result.stopReason).toBe("stop");
 		// Default system prompt, the user message omp builds, then the server's
@@ -379,107 +436,71 @@ describe("Cursor server records", () => {
 		expect(fetched).toEqual(SPAN);
 	});
 
-	it("rebuilds the turn for another model", async () => {
-		const { assistant, toolResult } = await recordK3Turn();
-
-		const { ids, records } = await rootPromptIds(model("composer-2.5"), [
-			firstUser,
-			assistant,
-			toolResult,
-			secondUser,
-		]);
-
-		expect(ids.filter(id => SPAN_IDS.includes(id))).toEqual([]);
-		expect(records.slice(2).map(record => JSON.parse(record).role)).toEqual(["assistant", "tool", "assistant"]);
-	});
-
-	it("rebuilds a turn whose tool result changed after it was recorded", async () => {
-		const { assistant, toolResult } = await recordK3Turn();
-		const pruned: ToolResultMessage = { ...toolResult, content: [{ type: "text", text: "[pruned]" }] };
-
-		const { ids, records } = await rootPromptIds(model("kimi-k3"), [firstUser, assistant, pruned, secondUser]);
-
-		expect(ids.filter(id => SPAN_IDS.includes(id))).toEqual([]);
-		expect(records.map(record => JSON.parse(record)).find(record => record.role === "tool")?.content[0].result).toBe(
-			"[pruned]",
-		);
-	});
-
-	it("rebuilds the turn for another wire model of the same model", async () => {
-		const { assistant, toolResult } = await recordK3Turn();
-
-		const { ids } = await rootPromptIds(model("kimi-k3"), [firstUser, assistant, toolResult, secondUser], {
-			wireModelId: "kimi-k3-thinking",
-		});
-
-		expect(ids.filter(id => SPAN_IDS.includes(id))).toEqual([]);
-	});
-
-	it("rebuilds the turn when the same wire model routes with other parameters", async () => {
-		const { assistant, toolResult } = await recordK3Turn();
-		const rerouted: Model<"cursor-agent"> = {
-			...model("kimi-k3"),
-			cursorModelRoutes: { "kimi-k3": { modelId: "kimi-k3", parameters: [{ id: "thinking", value: "true" }] } },
+	it.each([
+		["another model", () => ({ target: model("composer-2.5") })],
+		["a tool result changed after recording", () => ({ prune: true })],
+		["a user message changed after recording", () => ({ editUser: true })],
+		["another wire model of the same model", () => ({ options: { wireModelId: "kimi-k3-thinking" } })],
+		[
+			"the same wire model routed with other parameters",
+			() => ({
+				target: {
+					...model("kimi-k3"),
+					cursorModelRoutes: {
+						"kimi-k3": { modelId: "kimi-k3", parameters: [{ id: "thinking", value: "true" }] },
+					},
+				},
+			}),
+		],
+	] as const)("rebuilds the turn for %s", async (_case, variant) => {
+		const {
+			target = model("kimi-k3"),
+			options,
+			prune,
+			editUser,
+		} = variant() as {
+			target?: Model<"cursor-agent">;
+			options?: CursorOptions;
+			prune?: boolean;
+			editUser?: boolean;
 		};
+		const { assistant, toolResult } = await recordK3Turn();
+		const user: Message = editUser ? { ...firstUser, content: "Is the number in /tmp/other.txt prime?" } : firstUser;
+		const tool: ToolResultMessage = prune
+			? { ...toolResult, content: [{ type: "text", text: "[pruned]" }] }
+			: toolResult;
 
-		const { ids } = await rootPromptIds(rerouted, [firstUser, assistant, toolResult, secondUser]);
+		const { ids, records } = await buildRequest(target, [user, assistant, tool, secondUser], options);
 
 		expect(ids.filter(id => SPAN_IDS.includes(id))).toEqual([]);
+		expect(roles(records)).toEqual(["assistant", "tool", "assistant"]);
+		if (prune) expect(JSON.parse(records[3]).content[0].result).toBe("[pruned]");
 	});
 
 	it("rebuilds a turn recorded on the discovered fallback route for the normalized route", async () => {
-		const reasoning = JSON.stringify({
-			role: "assistant",
-			content: [
-				{ type: "reasoning", text: "Signed on the discovered route." },
-				{ type: "text", text: "done" },
-			],
-		});
+		const reasoning = assistantRecord("done", "Signed on the discovered route.");
 		const routes: { modelId: string | undefined; parameters: string[][] }[] = [];
-		const recordRoute = (received: AgentClientMessage[]): boolean => {
-			const run = received[0]?.message;
-			if (received.length !== 1 || run?.case !== "runRequest") return false;
-			const requested = run.value.requestedModel;
+		const recordRoute = (run: RunRequest) =>
 			routes.push({
-				modelId: requested?.modelId,
-				parameters: requested?.parameters.map(parameter => [parameter.id, parameter.value]) ?? [],
+				modelId: run.requestedModel?.modelId,
+				parameters: run.requestedModel?.parameters.map(parameter => [parameter.id, parameter.value]) ?? [],
 			});
-			return true;
-		};
-		const rejectNormalized: FixtureStream = (stream, _headers, received) => {
-			if (!recordRoute(received)) return;
+		const rejectNormalized = onRun((_requestId, run) => {
+			recordRoute(run);
 			const error = Buffer.from(JSON.stringify({ error: { code: "not_found", message: "model not found" } }));
 			const end = Buffer.alloc(5 + error.length);
 			end[0] = 2;
 			end.writeUInt32BE(error.length, 1);
 			end.set(error, 5);
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(end);
-		};
-		const answerDiscovered: FixtureStream = (stream, headers, received) => {
-			if (!recordRoute(received)) return;
-			const user = userRecord(String(headers["x-request-id"]));
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					textFrame("done"),
-					setBlobFrame(1, user),
-					setBlobFrame(2, reasoning),
-					checkpointFrame([user, reasoning].map(record => Buffer.from(blobId(record), "hex"))),
-					turnEndedFrame(),
-				]),
-			);
-		};
-		const assistant = await withCursorServer([rejectNormalized, answerDiscovered], async baseUrl => {
-			const response = streamCursor(
-				model("gpt-5.6-sol", baseUrl),
-				{ messages: [firstUser] },
-				{ apiKey: "test-token", wireModelId: "gpt-5.6-sol-medium", sessionId: `records-${crypto.randomUUID()}` },
-			);
-			for await (const _event of response) {
-				// drain
-			}
-			return await response.result();
+			return [end];
+		});
+		const answerDiscovered = onRun((requestId, run) => {
+			recordRoute(run);
+			return [textFrame("done"), ...settle(requestId, [reasoning])];
+		});
+
+		const assistant = await streamTurn([rejectNormalized, answerDiscovered], "gpt-5.6-sol", {
+			wireModelId: "gpt-5.6-sol-medium",
 		});
 		expect(routes).toEqual([
 			{ modelId: "gpt-5.6-sol", parameters: [["reasoning", "medium"]] },
@@ -487,176 +508,83 @@ describe("Cursor server records", () => {
 		]);
 		expect(assistant.providerPayload?.type).toBe("cursorHistory");
 
-		const { ids } = await rootPromptIds(model("gpt-5.6-sol"), [firstUser, assistant, secondUser], {
+		const { ids } = await buildRequest(model("gpt-5.6-sol"), [firstUser, assistant, secondUser], {
 			wireModelId: "gpt-5.6-sol-medium",
 		});
-
 		expect(ids).not.toContain(blobId(reasoning));
 	});
 
-	it("rebuilds a turn whose user message changed after it was recorded", async () => {
-		const { assistant, toolResult } = await recordK3Turn();
-		const edited: Message = { ...firstUser, content: "Is the number in /tmp/other.txt prime?" };
-
-		const { ids, records } = await rootPromptIds(model("kimi-k3"), [edited, assistant, toolResult, secondUser]);
-
-		expect(ids.filter(id => SPAN_IDS.includes(id))).toEqual([]);
-		expect(records.slice(2).map(record => JSON.parse(record).role)).toEqual(["assistant", "tool", "assistant"]);
-	});
-
 	it("sends the user prompt, not context appended after it, as the run's user message", async () => {
-		const blobStore = new Map<string, Uint8Array>();
-		const { requestBytes } = await buildGrpcRequest(
-			model("kimi-k3"),
-			{ messages: [firstUser, hookContext] },
-			undefined,
-			{ conversationId: `records-${crypto.randomUUID()}`, blobStore },
-		);
-		const message = fromBinary(AgentClientMessageSchema, requestBytes).message;
-		const action = message.case === "runRequest" ? message.value.action?.action : undefined;
-		const root = message.case === "runRequest" ? (message.value.conversationState?.rootPromptMessagesJson ?? []) : [];
+		const { records, run } = await buildRequest(model("kimi-k3"), [firstUser, hookContext]);
+		const action = run.action?.action;
 
-		expect(action?.case).toBe("userMessageAction");
 		expect(action?.case === "userMessageAction" ? action.value.userMessage?.text : undefined).toBe(
 			"Is the number in /tmp/num.txt prime?",
 		);
-		const history = root.map(id => new TextDecoder().decode(blobStore.get(hex(id))));
-		expect(history.some(record => record.includes("Retrieved project memory"))).toBe(true);
+		expect(records.some(record => record.includes("Retrieved project memory"))).toBe(true);
 	});
 
 	it("replays a turn recorded beside transient context once that context leaves history", async () => {
 		const { assistant, toolResult } = await recordK3Turn([firstUser, hookContext]);
 
-		const { ids } = await rootPromptIds(model("kimi-k3"), [firstUser, assistant, toolResult, secondUser]);
+		const { ids } = await buildRequest(model("kimi-k3"), [firstUser, assistant, toolResult, secondUser]);
 
 		expect(assistant.providerPayload).toEqual(k3Payload);
 		expect(ids.filter(id => SPAN_IDS.includes(id))).toEqual(SPAN_IDS);
 	});
 
-	it("keeps the records of a turn that resumed from a checkpoint", async () => {
-		let firstRequestId = "";
-		const dropAfterUserRecord: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			firstRequestId = String(headers["x-request-id"]);
-			const user = userRecord(firstRequestId);
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					setBlobFrame(1, user),
-					textFrame("7919 is prime"),
-					checkpointFrame([SERVER_SYSTEM_ID, Buffer.from(blobId(user), "hex")]),
-				]),
-			);
-		};
-		const finishResumed: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			expect(headers["x-original-request-id"]).toBe(firstRequestId);
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					...SPAN.map((record, index) => setBlobFrame(2 + index, record)),
-					textFrame(" — the 1000th prime."),
-					checkpointFrame([
-						SERVER_SYSTEM_ID,
-						...[userRecord(firstRequestId), ...SPAN].map(record => Buffer.from(blobId(record), "hex")),
-					]),
-					turnEndedFrame(),
-				]),
-			);
-		};
-
-		const result = await withCursorServer([dropAfterUserRecord, finishResumed], async baseUrl => {
-			const response = streamCursor(
-				model("kimi-k3", baseUrl),
-				{ messages: [firstUser] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}`, providerRetryWait: async () => {} },
-			);
-			for await (const _event of response) {
-				// drain
-			}
-			return await response.result();
-		});
-
-		expect(result.stopReason).toBe("stop");
-		expect(result.providerPayload).toEqual(k3Payload);
-	});
-
-	it("keeps the records of a turn whose checkpoint came from a retried request", async () => {
+	it.each([
+		["resumed from a checkpoint", false],
+		["whose checkpoint came from a retried request", true],
+	])("keeps the records of a turn %s", async (_case, failFirst) => {
 		const requestIds: string[] = [];
-		const failBeforeProgress: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			requestIds.push(String(headers["x-request-id"]));
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end();
-		};
-		const dropAfterUserRecord: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			requestIds.push(String(headers["x-request-id"]));
-			// The retried run opens its own user record, stamped with its own id.
-			const user = userRecord(requestIds[1]);
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					setBlobFrame(1, user),
-					textFrame("7919 is prime"),
-					checkpointFrame([SERVER_SYSTEM_ID, Buffer.from(blobId(user), "hex")]),
-				]),
-			);
-		};
-		const finishResumed: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			requestIds.push(String(headers["x-request-id"]));
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					...SPAN.map((record, index) => setBlobFrame(2 + index, record)),
-					textFrame(" — the 1000th prime."),
-					checkpointFrame([
-						SERVER_SYSTEM_ID,
-						...[userRecord(requestIds[1]), ...SPAN].map(record => Buffer.from(blobId(record), "hex")),
-					]),
-					turnEndedFrame(),
-				]),
-			);
-		};
-
-		const result = await withCursorServer([failBeforeProgress, dropAfterUserRecord, finishResumed], async baseUrl => {
-			const response = streamCursor(
-				model("kimi-k3", baseUrl),
-				{ messages: [firstUser] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}`, providerRetryWait: async () => {} },
-			);
-			for await (const _event of response) {
-				// drain
-			}
-			return await response.result();
+		const track = (handler: (requestId: string) => Buffer[]) =>
+			onRun(requestId => {
+				requestIds.push(requestId);
+				return handler(requestId);
+			});
+		const failBeforeProgress = track(() => []);
+		// The run that opens the user record stamps it with its own id; the resumed one sends the original.
+		const dropAfterUserRecord = track(requestId => {
+			const user = userRecord(requestId);
+			return [...blobFrames(1, [user]), textFrame("7919 is prime"), checkpointFrame([user], true)];
 		});
+		const openerIndex = failFirst ? 1 : 0;
+		const finishResumed: FixtureStream = (stream, headers, received) => {
+			if (received.length === 1 && !failFirst) expect(headers["x-original-request-id"]).toBe(requestIds[0]);
+			track(() => [
+				...blobFrames(2, SPAN),
+				textFrame(" — the 1000th prime."),
+				checkpointFrame([userRecord(requestIds[openerIndex]), ...SPAN], true),
+				turnEndedFrame(),
+			])(stream, headers, received);
+		};
+		const handlers = failFirst
+			? [failBeforeProgress, dropAfterUserRecord, finishResumed]
+			: [dropAfterUserRecord, finishResumed];
 
-		expect(new Set(requestIds).size).toBe(3);
+		const result = await streamTurn(handlers, "kimi-k3", { providerRetryWait: async () => {} });
+
+		expect(new Set(requestIds).size).toBe(handlers.length);
 		expect(result.stopReason).toBe("stop");
 		expect(result.providerPayload).toEqual(k3Payload);
 	});
 
 	it("rebuilds a turn whose answer continued after the last checkpoint", async () => {
-		const partial = JSON.stringify({ role: "assistant", content: [{ type: "text", text: "first part" }] });
-		const continueAfterCheckpoint: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			const user = userRecord(String(headers["x-request-id"]));
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					textFrame("first part"),
-					setBlobFrame(1, user),
-					setBlobFrame(2, partial),
-					checkpointFrame([user, partial].map(record => Buffer.from(blobId(record), "hex"))),
-					textFrame("; final answer 7919"),
-					turnEndedFrame(),
-				]),
-			);
-		};
+		const partial = assistantRecord("first part");
+		const continueAfterCheckpoint = onRun(requestId => {
+			const user = userRecord(requestId);
+			return [
+				textFrame("first part"),
+				...blobFrames(1, [user, partial]),
+				checkpointFrame([user, partial]),
+				textFrame("; final answer 7919"),
+				turnEndedFrame(),
+			];
+		});
 
-		const assistant = await streamOnce(continueAfterCheckpoint, "composer-2.5");
-		const { records } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, secondUser]);
+		const assistant = await streamTurn([continueAfterCheckpoint], "composer-2.5");
+		const { records } = await buildRequest(model("composer-2.5"), [firstUser, assistant, secondUser]);
 
 		expect(assistant.stopReason).toBe("stop");
 		expect(assistant.providerPayload).toBeUndefined();
@@ -664,39 +592,22 @@ describe("Cursor server records", () => {
 	});
 
 	it("rebuilds a turn whose tool result was sent after the last checkpoint", async () => {
-		const call = JSON.parse(SPAN[0]).content[1];
-		const callRecord = JSON.stringify({ role: "assistant", content: [call] });
+		const callRecord = JSON.stringify({ role: "assistant", content: [JSON.parse(SPAN[0]).content[1]] });
 		const checkpointBeforeResult: FixtureStream = (stream, headers, received) => {
-			const user = userRecord(String(headers["x-request-id"]));
-			if (received.length === 1 && received[0].message.case === "runRequest") {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
+			if (received.length === 1) {
+				const user = userRecord(String(headers["x-request-id"]));
+				stream.respond(CONNECT);
 				stream.write(
 					Buffer.concat([
-						setBlobFrame(1, user),
-						setBlobFrame(2, callRecord),
+						...blobFrames(1, [user, callRecord]),
 						execReadFrame(),
-						checkpointFrame([user, callRecord].map(record => Buffer.from(blobId(record), "hex"))),
+						checkpointFrame([user, callRecord]),
 					]),
 				);
-				return;
-			}
-			if (received.some(message => message.message.case === "execClientMessage")) stream.end(turnEndedFrame());
+			} else if (hasExecReply(received)) stream.end(turnEndedFrame());
 		};
 
-		const assistant = await streamOnce(checkpointBeforeResult, "kimi-k3", {
-			execHandlers: {
-				async read() {
-					return {
-						role: "toolResult",
-						toolCallId: "call-read",
-						toolName: "read",
-						content: [{ type: "text", text: "1|7919" }],
-						isError: false,
-						timestamp: 2,
-					};
-				},
-			},
-		});
+		const assistant = await streamTurn([checkpointBeforeResult], "kimi-k3", { execHandlers: { read: answerRead } });
 
 		expect(assistant.stopReason).toBe("stop");
 		expect(assistant.providerPayload).toBeUndefined();
@@ -708,36 +619,15 @@ describe("Cursor server records", () => {
 				role: "assistant",
 				content: [{ type: "tool-call", toolCallId: "todo-open", toolName: "ReadTodos", args: {} }],
 			}),
-			JSON.stringify({ role: "assistant", content: [{ type: "text", text: "done" }] }),
+			assistantRecord("done"),
 		];
-		const leaveCallOpen: FixtureStream = (stream, headers, received) => {
-			if (received.length !== 1) return;
-			const user = userRecord(String(headers["x-request-id"]));
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					interaction({
-						case: "toolCallStarted",
-						value: create(ToolCallStartedUpdateSchema, { callId: "todo-open", toolCall: readTodosCall }),
-					}),
-					textFrame("done"),
-					setBlobFrame(1, user),
-					...span.map((record, index) => setBlobFrame(2 + index, record)),
-					checkpointFrame([user, ...span].map(record => Buffer.from(blobId(record), "hex"))),
-					turnEndedFrame(),
-				]),
-			);
-		};
-		let interrupted: ToolResultMessage | undefined;
+		const leaveCallOpen = onRun(requestId => [
+			todoStarted("todo-open"),
+			textFrame("done"),
+			...settle(requestId, span),
+		]);
 
-		const assistant = await streamOnce(leaveCallOpen, "composer-2.5", {
-			onToolResult: result => {
-				interrupted = result;
-				return result;
-			},
-		});
-		if (!interrupted) throw new Error("expected the flush to pair the open call");
-		const { records } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, interrupted, secondUser]);
+		const { assistant, records } = await storedTurn(leaveCallOpen);
 
 		expect(assistant.stopReason).toBe("stop");
 		expect(assistant.providerPayload).toBeUndefined();
@@ -755,18 +645,16 @@ describe("Cursor server records", () => {
 		});
 		const announceThenExec: FixtureStream = (stream, headers, received) => {
 			if (received.length === 1) {
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
+				const toolCall = create(ToolCallSchema, {
+					tool: { case: "mcpToolCall", value: create(McpToolCallSchema, { args }) },
+				});
+				stream.respond(CONNECT);
 				stream.write(
 					Buffer.concat([
 						thinkingFrame("Read the file."),
 						interaction({
 							case: "toolCallStarted",
-							value: create(ToolCallStartedUpdateSchema, {
-								callId: "envelope-mcp",
-								toolCall: create(ToolCallSchema, {
-									tool: { case: "mcpToolCall", value: create(McpToolCallSchema, { args }) },
-								}),
-							}),
+							value: create(ToolCallStartedUpdateSchema, { callId: "envelope-mcp", toolCall }),
 						}),
 						frame({
 							case: "execServerMessage",
@@ -780,33 +668,18 @@ describe("Cursor server records", () => {
 				);
 				return;
 			}
-			if (!received.some(message => message.message.case === "execClientMessage")) return;
-			const user = userRecord(String(headers["x-request-id"]));
+			if (!hasExecReply(received)) return;
 			stream.end(
 				Buffer.concat([
 					thinkingFrame("7919 is the 1000th prime."),
 					textFrame("7919 is prime — the 1000th prime."),
-					setBlobFrame(1, user),
-					...SPAN.map((record, index) => setBlobFrame(2 + index, record)),
-					checkpointFrame([user, ...SPAN].map(record => Buffer.from(blobId(record), "hex"))),
-					turnEndedFrame(),
+					...settle(String(headers["x-request-id"]), SPAN),
 				]),
 			);
 		};
 
-		const assistant = await streamOnce(announceThenExec, "kimi-k3", {
-			execHandlers: {
-				async mcp() {
-					return {
-						role: "toolResult",
-						toolCallId: "call-read",
-						toolName: "read",
-						content: [{ type: "text", text: "1|7919" }],
-						isError: false,
-						timestamp: 2,
-					};
-				},
-			},
+		const assistant = await streamTurn([announceThenExec], "kimi-k3", {
+			execHandlers: { mcp: answerRead },
 			onToolResult: result => result,
 		});
 
@@ -814,47 +687,11 @@ describe("Cursor server records", () => {
 		expect(assistant.providerPayload).toEqual(k3Payload);
 	});
 
-	const todoSpan = [
-		JSON.stringify({
-			role: "assistant",
-			content: [{ type: "tool-call", toolCallId: "todo-1", toolName: "ReadTodos", args: {} }],
-		}),
-		JSON.stringify({
-			role: "tool",
-			content: [{ type: "tool-result", toolCallId: "todo-1", toolName: "ReadTodos", result: "No todos" }],
-		}),
-		JSON.stringify({ role: "assistant", content: [{ type: "text", text: "done" }] }),
-	];
-	const readTodos: FixtureStream = (stream, headers, received) => {
-		if (received.length !== 1) return;
-		const user = userRecord(String(headers["x-request-id"]));
-		stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-		stream.end(
-			Buffer.concat([
-				interaction({
-					case: "toolCallStarted",
-					value: create(ToolCallStartedUpdateSchema, { callId: "todo-1", toolCall: readTodosCall }),
-				}),
-				interaction({
-					case: "toolCallCompleted",
-					value: create(ToolCallCompletedUpdateSchema, { callId: "todo-1", toolCall: readTodosCall }),
-				}),
-				textFrame("done"),
-				setBlobFrame(1, user),
-				...todoSpan.map((record, index) => setBlobFrame(2 + index, record)),
-				checkpointFrame([user, ...todoSpan].map(record => Buffer.from(blobId(record), "hex"))),
-				turnEndedFrame(),
-			]),
-		);
-	};
-
 	it("digests the result a server-owned tool's host stores once it settles", async () => {
 		let stored: ToolResultMessage | undefined;
-
-		const assistant = await streamOnce(readTodos, "composer-2.5", {
-			// The host stores the result asynchronously and the native todo path
-			// does not await it. A real delay: nothing observable sits between the
-			// transport's end and the capture for a gate to wait on.
+		const assistant = await streamTurn([readTodos], "composer-2.5", {
+			// The native todo path does not await the host's async store; a real
+			// delay because nothing observable sits between transport end and capture.
 			onToolResult: async result => {
 				await Bun.sleep(5);
 				stored = result;
@@ -862,47 +699,27 @@ describe("Cursor server records", () => {
 			},
 		});
 		if (!stored) throw new Error("expected the host to store the todo result before the turn ended");
-		const { ids } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
+		const { ids } = await buildRequest(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
 
 		expect(ids.slice(2)).toEqual(todoSpan.map(record => blobId(record)));
 	});
 
-	it("rebuilds a turn whose tool result the host rewrote", async () => {
-		let stored: ToolResultMessage | undefined;
-
-		const assistant = await streamOnce(readTodos, "composer-2.5", {
-			onToolResult: result => {
-				stored = { ...result, content: [{ type: "text", text: "No todos (stored)" }] };
-				return stored;
-			},
-		});
-		if (!stored) throw new Error("expected the host to store the todo result");
-		const { records } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
-
-		expect(assistant.providerPayload).toBeUndefined();
-		expect(records.some(record => record.includes("No todos (stored)"))).toBe(true);
-	});
-
 	it.each([
-		["returns the same object", (result: ToolResultMessage) => result],
-		["returns nothing", () => undefined],
-		["returns a copy sharing the content", (result: ToolResultMessage) => ({ ...result })],
-	])("rebuilds a turn whose tool result the host rewrote in place and %s", async (_case, reply) => {
-		let stored: ToolResultMessage | undefined;
-
-		const assistant = await streamOnce(readTodos, "composer-2.5", {
-			onToolResult: result => {
-				if (result.content[0]?.type === "text") result.content[0].text = "[redacted in place]";
-				const replied = reply(result);
-				stored = replied ?? result;
-				return replied;
-			},
-		});
-		if (!stored) throw new Error("expected the host to store the todo result");
-		const { records } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
+		[
+			"returns a rewritten copy",
+			(result: ToolResultMessage) => ({ ...result, content: [{ type: "text" as const, text: "[redacted]" }] }),
+		],
+		["rewrites in place and returns the same object", (result: ToolResultMessage) => redactInPlace(result)],
+		["rewrites in place and returns nothing", (result: ToolResultMessage) => void redactInPlace(result)],
+		[
+			"rewrites in place and returns a copy sharing the content",
+			(result: ToolResultMessage) => ({ ...redactInPlace(result) }),
+		],
+	])("rebuilds a turn whose tool result the host %s", async (_case, store) => {
+		const { assistant, records } = await storedTurn(readTodos, store);
 
 		expect(assistant.providerPayload).toBeUndefined();
-		expect(records.some(record => record.includes("[redacted in place]"))).toBe(true);
+		expect(records.some(record => record.includes("[redacted]"))).toBe(true);
 		expect(records).not.toContain(todoSpan[1]);
 	});
 
@@ -911,48 +728,23 @@ describe("Cursor server records", () => {
 		const storedOnce = Promise.withResolvers<void>();
 		const checkpointAfterRewrite: FixtureStream = (stream, headers, received) => {
 			if (received.length !== 1) return;
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.write(
-				Buffer.concat([
-					interaction({
-						case: "toolCallStarted",
-						value: create(ToolCallStartedUpdateSchema, { callId: "todo-1", toolCall: readTodosCall }),
-					}),
-					interaction({
-						case: "toolCallCompleted",
-						value: create(ToolCallCompletedUpdateSchema, { callId: "todo-1", toolCall: readTodosCall }),
-					}),
-					textFrame("done"),
-				]),
-			);
+			stream.respond(CONNECT);
+			stream.write(Buffer.concat([todoStarted("todo-1"), todoCompleted("todo-1"), textFrame("done")]));
 			void storedOnce.promise.then(async () => {
-				// The callback has returned and its result settled (microtasks run
-				// before the next macrotask); the host redacts what it stored later on.
+				// The callback returned and its result settled; the host redacts later.
 				const nextMacrotask = Promise.withResolvers<void>();
 				setImmediate(nextMacrotask.resolve);
 				await nextMacrotask.promise;
 				if (stored) stored.content = [{ type: "text", text: "[redacted later]" }];
-				const user = userRecord(String(headers["x-request-id"]));
-				stream.end(
-					Buffer.concat([
-						setBlobFrame(1, user),
-						...todoSpan.map((record, index) => setBlobFrame(2 + index, record)),
-						checkpointFrame([user, ...todoSpan].map(record => Buffer.from(blobId(record), "hex"))),
-						turnEndedFrame(),
-					]),
-				);
+				stream.end(Buffer.concat(settle(String(headers["x-request-id"]), todoSpan)));
 			});
 		};
 
-		const assistant = await streamOnce(checkpointAfterRewrite, "composer-2.5", {
-			onToolResult: result => {
-				stored = result;
-				storedOnce.resolve();
-				return result;
-			},
+		const { assistant, records } = await storedTurn(checkpointAfterRewrite, result => {
+			stored = result;
+			storedOnce.resolve();
+			return result;
 		});
-		if (!stored) throw new Error("expected the host to store the todo result");
-		const { records } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
 
 		expect(assistant.providerPayload).toBeUndefined();
 		expect(records.some(record => record.includes("[redacted later]"))).toBe(true);
@@ -974,56 +766,24 @@ describe("Cursor server records", () => {
 			content: form === "text" ? "private question" : [{ type: "text", text: "private question" }],
 			timestamp: 1,
 		};
-		const reasoning = JSON.stringify({
-			role: "assistant",
-			content: [
-				{ type: "reasoning", text: "Answering the private question." },
-				{ type: "text", text: "done" },
-			],
-		});
+		const reasoning = assistantRecord("done", "Answering the private question.");
 		let sentUser = "";
-		const editWhileRunning: FixtureStream = (stream, headers, received) => {
-			const run = received[0]?.message;
-			if (received.length !== 1 || run?.case !== "runRequest") return;
-			const action = run.value.action?.action;
+		const editWhileRunning = onRun((requestId, run) => {
+			const action = run.action?.action;
 			sentUser = action?.case === "userMessageAction" ? (action.value.userMessage?.text ?? "") : "";
 			redact(opening);
-			const user = userRecord(String(headers["x-request-id"]));
-			stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-			stream.end(
-				Buffer.concat([
-					textFrame("done"),
-					setBlobFrame(1, user),
-					setBlobFrame(2, reasoning),
-					checkpointFrame([user, reasoning].map(record => Buffer.from(blobId(record), "hex"))),
-					turnEndedFrame(),
-				]),
-			);
-		};
-		const assistant = await withCursorServer([editWhileRunning], async baseUrl => {
-			const response = streamCursor(
-				model("composer-2.5", baseUrl),
-				{ messages: [opening] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}` },
-			);
-			for await (const _event of response) {
-				// drain
-			}
-			return await response.result();
+			return [textFrame("done"), ...settle(requestId, [reasoning])];
 		});
-		const { ids } = await rootPromptIds(model("composer-2.5"), [opening, assistant, secondUser]);
+
+		const assistant = await streamTurn([editWhileRunning], "composer-2.5", {}, [opening]);
+		const { ids } = await buildRequest(model("composer-2.5"), [opening, assistant, secondUser]);
 
 		expect(sentUser).toBe("private question");
 		expect(assistant.providerPayload).toBeUndefined();
 		expect(ids).not.toContain(blobId(reasoning));
 	});
 
-	type RunRequest = Extract<AgentClientMessage["message"], { case: "runRequest" }>["value"];
-	type ConversationState = NonNullable<RunRequest["conversationState"]>;
-	/**
-	 * An `onPayload` hook that sends Composer on its Fast lane, editing in place or
-	 * returning a copy, and optionally edits the history it was given.
-	 */
+	/** An `onPayload` hook that sends Composer on its Fast lane, in place or as a copy, optionally editing history. */
 	const routeFast =
 		(replace: boolean, editHistory?: (state: ConversationState) => void) =>
 		(payload: unknown): RunRequest | undefined => {
@@ -1040,58 +800,26 @@ describe("Cursor server records", () => {
 	] as const;
 
 	/** Records a native todo turn on the Standard lane, then builds the next request through `onPayload`. */
-	async function sendThroughHook(
-		onPayload: (payload: unknown) => RunRequest | undefined,
-	): Promise<{ run: RunRequest; records: string[] }> {
-		let stored: ToolResultMessage | undefined;
-		const assistant = await streamOnce(readTodos, "composer-2.5", {
-			onToolResult: result => {
-				stored = result;
-				return result;
-			},
-		});
-		if (!stored) throw new Error("expected the host to store the todo result");
-		const messages = [firstUser, assistant, stored, secondUser];
-		expect((await rootPromptIds(model("composer-2.5"), messages)).ids).toContain(blobId(todoSpan[1]));
+	async function sendThroughHook(onPayload: (payload: unknown) => RunRequest | undefined) {
+		const { assistant, stored, ids } = await storedTurn(readTodos);
+		expect(ids).toContain(blobId(todoSpan[1]));
 
-		const blobStore = new Map<string, Uint8Array>();
-		const { requestBytes } = await buildGrpcRequest(
-			model("composer-2.5"),
-			{ messages },
-			{ onPayload },
-			{ conversationId: `records-${crypto.randomUUID()}`, blobStore },
-		);
-		const sent = fromBinary(AgentClientMessageSchema, requestBytes).message;
-		if (sent.case !== "runRequest") throw new Error("expected a run request");
-		const records = (sent.value.conversationState?.rootPromptMessagesJson ?? []).map(id =>
-			new TextDecoder().decode(blobStore.get(hex(id))),
-		);
-		expect(sent.value.requestedModel?.parameters.map(parameter => [parameter.id, parameter.value])).toEqual([
+		const sent = await buildRequest(model("composer-2.5"), [firstUser, assistant, stored, secondUser], { onPayload });
+		expect(sent.run.requestedModel?.parameters.map(parameter => [parameter.id, parameter.value])).toEqual([
 			["fast", "true"],
 		]);
-		return { run: sent.value, records };
+		return sent;
 	}
 
 	it.each(hookModes)("binds records to the route a payload hook sent when it %s", async (_mode, replace) => {
-		let stored: ToolResultMessage | undefined;
 		let sentFast: string | undefined;
 		const recordRoute: FixtureStream = (stream, headers, received) => {
 			const run = received[0]?.message;
-			if (received.length === 1 && run?.case === "runRequest") {
-				sentFast = run.value.requestedModel?.parameters.find(parameter => parameter.id === "fast")?.value;
-			}
+			if (received.length === 1 && run?.case === "runRequest") sentFast = fastParam(run.value);
 			readTodos(stream, headers, received);
 		};
 
-		const assistant = await streamOnce(recordRoute, "composer-2.5", {
-			onPayload: routeFast(replace),
-			onToolResult: result => {
-				stored = result;
-				return result;
-			},
-		});
-		if (!stored) throw new Error("expected the host to store the todo result");
-		const { ids } = await rootPromptIds(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
+		const { assistant, ids } = await storedTurn(recordRoute, undefined, { onPayload: routeFast(replace) });
 
 		expect(sentFast).toBe("true");
 		expect(assistant.providerPayload?.type).toBe("cursorHistory");
@@ -1101,25 +829,15 @@ describe("Cursor server records", () => {
 	it.each(hookModes)(
 		"rebuilds replayed records when a payload hook changes the route and %s",
 		async (_mode, replace) => {
-			const { records } = await sendThroughHook(routeFast(replace));
+			for (const editTurns of [false, true]) {
+				const { run, records } = await sendThroughHook(
+					routeFast(replace, editTurns ? state => void (state.turns = []) : undefined),
+				);
 
-			expect(records).not.toContain(todoSpan[1]);
-			expect(records.map(record => JSON.parse(record).role).slice(2)).toEqual(["assistant", "tool", "assistant"]);
-		},
-	);
-
-	it.each(hookModes)(
-		"rebuilds the history a rerouting payload hook left as built when it edits turns and %s",
-		async (_mode, replace) => {
-			const { run, records } = await sendThroughHook(
-				routeFast(replace, state => {
-					state.turns = [];
-				}),
-			);
-
-			expect(run.conversationState?.turns).toEqual([]);
-			expect(records).not.toContain(todoSpan[1]);
-			expect(records.map(record => JSON.parse(record).role).slice(2)).toEqual(["assistant", "tool", "assistant"]);
+				if (editTurns) expect(run.conversationState?.turns).toEqual([]);
+				expect(records).not.toContain(todoSpan[1]);
+				expect(roles(records)).toEqual(["assistant", "tool", "assistant"]);
+			}
 		},
 	);
 
@@ -1132,9 +850,8 @@ describe("Cursor server records", () => {
 		const { run } = await sendThroughHook(
 			routeFast(false, state => {
 				// Point a history entry at another blob id the request already holds.
-				const ids = state[field];
-				ids[index].set(state.rootPromptMessagesJson.at(-1) ?? new Uint8Array());
-				edited = hex(ids[index]);
+				state[field][index].set(state.rootPromptMessagesJson.at(-1) ?? new Uint8Array());
+				edited = hex(state[field][index]);
 			}),
 		);
 
@@ -1149,66 +866,36 @@ describe("Cursor server records", () => {
 		let firstRequestId = "";
 		const sentLanes: string[] = [];
 		// One record per request, each written on that request's lane.
-		const written = lanes.map((lane, index) =>
-			JSON.stringify({
-				role: "assistant",
-				content: [
-					{ type: "reasoning", text: `Written on the fast=${lane} lane.` },
-					{ type: "text", text: `part ${index}` },
-				],
-			}),
-		);
-		const checkpointThenDrop =
-			(index: number): FixtureStream =>
-			(stream, headers, received) => {
-				const run = received[0]?.message;
-				if (received.length !== 1 || run?.case !== "runRequest") return;
-				sentLanes.push(
-					run.value.requestedModel?.parameters.find(parameter => parameter.id === "fast")?.value ?? "",
-				);
-				if (index === 0) firstRequestId = String(headers["x-request-id"]);
+		const written = lanes.map((lane, index) => assistantRecord(`part ${index}`, `Written on the fast=${lane} lane.`));
+		const checkpointThenDrop = (index: number) =>
+			onRun((requestId, run) => {
+				sentLanes.push(fastParam(run) ?? "");
+				if (index === 0) firstRequestId = requestId;
 				const user = userRecord(firstRequestId);
-				const span = [user, ...written.slice(0, index + 1)];
-				const last = index === lanes.length - 1;
-				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-				stream.end(
-					Buffer.concat([
-						textFrame(`part ${index}`),
-						...(index === 0 ? [setBlobFrame(1, user)] : []),
-						setBlobFrame(2 + index, written[index]),
-						checkpointFrame(span.map(record => Buffer.from(blobId(record), "hex"))),
-						...(last ? [turnEndedFrame()] : []),
-					]),
-				);
-			};
+				return [
+					textFrame(`part ${index}`),
+					...(index === 0 ? blobFrames(1, [user]) : []),
+					...blobFrames(2 + index, [written[index]]),
+					checkpointFrame([user, ...written.slice(0, index + 1)]),
+					...(index === lanes.length - 1 ? [turnEndedFrame()] : []),
+				];
+			});
 		let requests = 0;
-		const assistant = await withCursorServer(
+		const assistant = await streamTurn(
 			lanes.map((_lane, index) => checkpointThenDrop(index)),
-			async baseUrl => {
-				const response = streamCursor(
-					model("composer-2.5", baseUrl),
-					{ messages: [firstUser] },
-					{
-						apiKey: "test-token",
-						sessionId: `records-${crypto.randomUUID()}`,
-						providerRetryWait: async () => {},
-						onPayload: payload => (lanes[requests++] === "true" ? routeFast(false)(payload) : undefined),
-					},
-				);
-				for await (const _event of response) {
-					// drain
-				}
-				return await response.result();
+			"composer-2.5",
+			{
+				providerRetryWait: async () => {},
+				onPayload: payload => (lanes[requests++] === "true" ? routeFast(false)(payload) : undefined),
 			},
 		);
-		const lastLane = lanes.at(-1);
 		const next: Model<"cursor-agent"> = {
 			...model("composer-2.5"),
 			cursorModelRoutes: {
-				"composer-2.5": { modelId: "composer-2.5", parameters: [{ id: "fast", value: lastLane ?? "false" }] },
+				"composer-2.5": { modelId: "composer-2.5", parameters: [{ id: "fast", value: lanes.at(-1) ?? "false" }] },
 			},
 		};
-		const { records } = await rootPromptIds(next, [firstUser, assistant, secondUser]);
+		const { records } = await buildRequest(next, [firstUser, assistant, secondUser]);
 
 		expect(sentLanes).toEqual([...lanes]);
 		expect(assistant.stopReason).toBe("stop");
@@ -1216,3 +903,8 @@ describe("Cursor server records", () => {
 		expect(records.filter(record => written.includes(record))).toEqual([]);
 	});
 });
+
+function redactInPlace(result: ToolResultMessage): ToolResultMessage {
+	if (result.content[0]?.type === "text") result.content[0].text = "[redacted]";
+	return result;
+}

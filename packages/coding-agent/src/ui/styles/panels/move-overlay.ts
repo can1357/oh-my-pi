@@ -1,8 +1,4 @@
-/**
- * The move dialog in the terminal: a box titled `Move to directory` with the
- * path field, the suggestions (`▶` and the accent on the highlighted one) or
- * the empty notice, and the dim key hints.
- */
+/** The move dialog: a `Move to directory` box with the path field, the suggestions and the key hints. */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";

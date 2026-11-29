@@ -2,24 +2,18 @@ import { expect, it } from "bun:test";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { nameFor, roleFor, selectorFor } from "../extension/teach/element";
 
-it("uses a stable ancestor and distinguishes repeated controls without confusing duplicate ids", () => {
-	const { document } = parseHTML(`
-		<main id="cart:panel"><button id="duplicate">Remove</button><button id="duplicate">Checkout</button></main>
-		<aside><button>Other</button><button>Ignore</button></aside>`);
-	const [, target] = document.querySelectorAll("main > button");
+it.each([
+	[
+		'<main id="cart:panel"><button id="duplicate">Remove</button><button id="duplicate">Checkout</button></main>',
+		"#cart\\:panel > button:nth-child(2)",
+	],
+	['<button>Cancel</button><button data-testid="checkout">Continue</button>', 'button[data-testid="checkout"]'],
+])("builds a unique selector from a stable attribute or ancestor in %s", (html, expected) => {
+	const { document } = parseHTML(html);
+	const target = document.querySelectorAll("button")[1];
 	const selector = selectorFor(target, document, value => value.replaceAll(":", "\\:"));
-	expect(selector).toBe("#cart\\:panel > button:nth-child(2)");
-	if (!selector) throw new Error("Teach did not produce a selector");
-	expect(document.querySelectorAll(selector)).toEqual([target]);
-});
-
-it("prefers a unique test attribute to a selector that would break when siblings move", () => {
-	const { document } = parseHTML(`<button>Cancel</button><button data-testid="checkout">Continue</button>`);
-	const [, target] = document.querySelectorAll("button");
-	const selector = selectorFor(target, document, value => value);
-	expect(selector).toBe('button[data-testid="checkout"]');
-	if (!selector) throw new Error("Teach did not produce a selector");
-	expect(document.querySelector(selector)).toBe(target);
+	expect(selector).toBe(expected);
+	expect(document.querySelectorAll(selector!)).toEqual([target]);
 });
 
 it("prefers referenced ARIA names (including hidden labels) over local text and resolves useful roles", () => {

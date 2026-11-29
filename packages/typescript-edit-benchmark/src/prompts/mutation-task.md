@@ -1,85 +1,71 @@
 # Fix a bug in `{{filename}}`
 
-{{#when name "==" "swap-comparison"}}
+{% if name == "swap-comparison" %}
 A comparison operator is subtly wrong.
-{{/when}}
-{{#when name "==" "swap-equality"}}
+{% elif name == "swap-equality" %}
 An equality operator is inverted.
-{{/when}}
-{{#when name "==" "swap-logical"}}
+{% elif name == "swap-logical" %}
 A boolean operator is incorrect.
-{{/when}}
-{{#when name "==" "remove-negation"}}
+{% elif name == "remove-negation" %}
 A logical negation (`!`) was accidentally removed.
-{{/when}}
-{{#when name "==" "swap-increment-decrement"}}
+{% elif name == "swap-increment-decrement" %}
 An increment/decrement operator points the wrong direction.
-{{/when}}
-{{#when name "==" "swap-arithmetic"}}
+{% elif name == "swap-arithmetic" %}
 An arithmetic operator was swapped.
-{{/when}}
-{{#when name "==" "flip-boolean"}}
+{% elif name == "flip-boolean" %}
 A boolean literal is inverted.
-{{/when}}
-{{#when name "==" "remove-optional-chain"}}
+{% elif name == "remove-optional-chain" %}
 Optional chaining was removed from a property access.
-{{/when}}
-{{#when name "==" "swap-call-args"}}
+{% elif name == "swap-call-args" %}
 Two arguments in a call are swapped.
-{{/when}}
-{{#when name "==" "swap-nullish"}}
+{% elif name == "swap-nullish" %}
 A nullish coalescing operator was swapped.
-{{/when}}
-{{#when name "==" "swap-regex-quantifier"}}
+{% elif name == "swap-regex-quantifier" %}
 A regex quantifier was swapped, changing whitespace matching.
-{{/when}}
-{{#when name "==" "unicode-hyphen"}}
+{% elif name == "unicode-hyphen" %}
 A string literal contains a lookalike unicode dash.
-{{/when}}
-{{#when name "==" "off-by-one"}}
+{% elif name == "off-by-one" %}
 A numeric boundary has an off-by-one error.
-{{/when}}
-{{#when name "==" "duplicate-line-flip"}}
+{% elif name == "duplicate-line-flip" %}
 One copy of a line that repeats elsewhere in this file was altered.
-{{/when}}
-{{#when name "==" "composite-multi-edit"}}
+{% elif name == "composite-multi-edit" %}
 This file contains several small, unrelated single-line bugs.
-{{/when}}
-{{#if functionName}}
+{% endif %}
+{% if functionName %}
 
 The bug is in the `{{functionName}}` function.
-{{/if}}
-{{#when region "==" "top"}}
+{% endif %}
+{% if region == "top" %}
 
 The bug is near the top of the file.
-{{/when}}
-{{#when region "==" "middle"}}
+{% endif %}
+{% if region == "middle" %}
 
 The bug is around the middle of the file.
-{{/when}}
-{{#when region "==" "end"}}
+{% endif %}
+{% if region == "end" %}
 
 The bug is near the end of the file.
-{{/when}}
-{{#each hunks}}
-{{#when ../hunkCount ">" 1}}
+{% endif %}
+{% for hunk in hunks %}
+{% if hunkCount > 1 %}
 
-## Change {{add @index 1}}
-{{/when}}
+## Change {{ loop.index }}
+{% endif %}
 
-{{#if isDelete}}Delete this block{{#if startLine}} (starting on line {{startLine}}){{/if}}:{{else}}Replace this{{#if startLine}} (starting on line {{startLine}}){{/if}}:{{/if}}
+{% if hunk.isDelete %}Delete this block{% if hunk.startLine %} (starting on line {{hunk.startLine}}){% endif %}:{% else %}Replace this{% if hunk.startLine %} (starting on line {{hunk.startLine}}){% endif %}:{% endif %}
 
-{{../fence}}{{../language}}
-{{oldCode}}
-{{../fence}}
-{{#unless isDelete}}
+{{fence}}{{language}}
+{{hunk.oldCode}}
+{{fence}}
+{% if not hunk.isDelete %}
 
 with:
 
-{{../fence}}{{../language}}
-{{newCode}}
-{{../fence}}
-{{/unless}}
-{{/each}}
+{{fence}}{{language}}
+{{hunk.newCode}}
+{{fence}}
+{% endif %}
+{% endfor %}
 
-{{#if nightmare}}This file contains near-identical code in multiple places — edit exactly the block shown and nothing else.{{else}}Make exactly this change; do not modify anything else.{{/if}}
+{% if nightmare %}This file contains near-identical code in multiple places — edit exactly the block shown and nothing else.{% else %}Make exactly this change; do not modify anything else.{% endif %}

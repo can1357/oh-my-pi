@@ -30,54 +30,29 @@ function createSession(id: string, title: string): SessionInfo {
 }
 
 describe("component escape bindings", () => {
-	it("cancels the session selector on Esc and exits on Ctrl+C by default", () => {
+	it.each([false, true])("uses the session selector cancel binding (remapped: %s)", remapped => {
+		setKeybindings(KeybindingsManager.inMemory(remapped ? { "app.interrupt": "alt+x" } : {}));
 		const onCancel = vi.fn();
 		const onExit = vi.fn();
 		const selector = mountLayer(() =>
 			SessionSelector({
-				sessions: [createSession("session-a", "Alpha"), createSession("session-b", "Beta")],
+				sessions: [createSession("session-a", "Alpha")],
 				onSelect: () => {},
 				onCancel,
 				onExit,
 			}),
 		);
-
-		selector.handleInput("\x1b");
-		expect(onCancel).toHaveBeenCalledTimes(1);
-		expect(onExit).not.toHaveBeenCalled();
-
-		selector.handleInput("\x03");
-		expect(onExit).toHaveBeenCalledTimes(1);
-		selector.dispose();
-	});
-
-	// Remapped selector keys: pending the picker keymap wiring (KeyRemaps).
-	it("uses app.interrupt for session selector cancel without changing Ctrl+C exit", () => {
-		const keybindings = KeybindingsManager.inMemory({
-			"app.interrupt": "alt+x",
-		});
-		setKeybindings(keybindings);
-
-		const onCancel = vi.fn();
-		const onExit = vi.fn();
-		const selector = mountLayer(() =>
-			SessionSelector({
-				sessions: [createSession("session-a", "Alpha"), createSession("session-b", "Beta")],
-				onSelect: () => {},
-				onCancel,
-				onExit,
-			}),
-		);
-
-		selector.handleInput("\x1b");
-		expect(onCancel).not.toHaveBeenCalled();
-
-		selector.handleInput("\x1bx");
-		expect(onCancel).toHaveBeenCalledTimes(1);
-
-		selector.handleInput("\x03");
-		expect(onExit).toHaveBeenCalledTimes(1);
-		selector.dispose();
+		try {
+			selector.handleInput("\x1b");
+			expect(onCancel).toHaveBeenCalledTimes(remapped ? 0 : 1);
+			if (remapped) selector.handleInput("\x1bx");
+			expect(onCancel).toHaveBeenCalledTimes(1);
+			expect(onExit).not.toHaveBeenCalled();
+			selector.handleInput("\x03");
+			expect(onExit).toHaveBeenCalledTimes(1);
+		} finally {
+			selector.dispose();
+		}
 	});
 
 	it("uses tui.select.cancel for model selector cancellation", () => {

@@ -1,6 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { AnthropicMessagesClient } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import {
+	type AnthropicClientOptions,
+	AnthropicMessagesClient,
+	type AnthropicRequestOptions,
+} from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { MessageCreateParamsStreaming } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 
@@ -11,723 +15,265 @@ const params: MessageCreateParamsStreaming = {
 	stream: true,
 };
 
-type FetchCall = { url: string; init: RequestInit };
-
-function createFetchMock(responses: Array<Response | Error>): { calls: FetchCall[]; fetch: FetchImpl } {
-	const calls: FetchCall[] = [];
-	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-		calls.push({ url: String(input), init: init ?? {} });
-		const next = responses[Math.min(calls.length - 1, responses.length - 1)];
-		if (next instanceof Error) throw next;
-		return next.clone();
-	}) as typeof fetch;
-	return { calls, fetch: fetchImpl };
+function fixture(responses: Array<Response | Error>, options: AnthropicClientOptions = {}) {
+	const calls: Array<{ url: string; init?: RequestInit }> = [];
+	const fetch: FetchImpl = async (input, init) => {
+		calls.push({ url: String(input), init });
+		const response = responses[Math.min(calls.length - 1, responses.length - 1)];
+		if (response instanceof Error) throw response;
+		return responses.length > 1 || !response.body ? (response.clone() as Response) : response;
+	};
+	const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 0, fetch, ...options });
+	return {
+		client,
+		calls,
+		send: (request?: AnthropicRequestOptions) => client.messages.create(params, request).asResponse(),
+	};
 }
 
-const anthropicErrorBody = JSON.stringify({
-	type: "error",
-	error: { type: "invalid_request_error", message: "The compiled grammar is too large." },
-});
-const anthropicOverloadedErrorBody = JSON.stringify({
-	type: "error",
-	error: { type: "overloaded_error", message: "Overloaded" },
-});
+async function apiError(pending: Promise<Response>) {
+	const error: unknown = await pending.catch((err: unknown) => err);
+	if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError", { cause: error });
+	return error;
+}
 
-describe("AnthropicMessagesClient error mapping", () => {
-	it("maps non-2xx responses to AnthropicApiError with status and body in message", async () => {
-		const { calls, fetch } = createFetchMock([
-			new Response(anthropicErrorBody, { status: 400, headers: { "request-id": "req_err" } }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", baseURL: "https://api.anthropic.com", fetch });
+function rejected(status: number, body: Bun.BodyInit | null, headers?: ResponseInit["headers"]) {
+	return new Response(body, { status, headers });
+}
 
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.then(
-				() => undefined,
-				err => err,
-			);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		const apiError = error as AIError.AnthropicApiError;
-		// Downstream classification reads `.status` (extractHttpStatusFromError) and
-		// regex-matches the message body (isAnthropicStrictGrammarTooLargeError).
-		expect(apiError.status).toBe(400);
-		expect(apiError.message).toStartWith("400 ");
-		expect(apiError.message).toContain("invalid_request_error");
-		expect(apiError.message).toContain("compiled grammar is too large");
-		expect(apiError.requestId).toBe("req_err");
-		// 400 is not retryable: exactly one attempt.
-		expect(calls.length).toBe(1);
+describe("AnthropicMessagesClient request and errors", () => {
+	it.each([
+		[400, "invalid_request_error", "The compiled grammar is too large.", undefined],
+		[403, "permission_error", "OAuth is not allowed.", "oauth_not_allowed_for_organization"],
+	] as const)("maps HTTP %i to a structured API error", async (status, type, message, code) => {
+		const body = JSON.stringify({ type: "error", error: { type, message, details: code && { error_code: code } } });
+		const { calls, send } = fixture([rejected(status, body, { "request-id": "req_bad" })], { maxRetries: 2 });
+		const error = await apiError(send());
+		expect(error).toMatchObject({ status, requestId: "req_bad" });
+		expect(error.code).toBe(code ?? type);
+		expect(error.message).toStartWith(`${status} `);
+		expect(error.message).toContain(type);
+		expect(error.message).toContain(message);
+		expect(calls).toHaveLength(1);
 	});
 
-	it("extracts error_code from details onto AnthropicApiError.code", async () => {
-		const body = JSON.stringify({
-			type: "error",
-			error: {
-				type: "permission_error",
-				message: "OAuth authentication is currently not allowed for this organization.",
-				details: { error_code: "oauth_not_allowed_for_organization" },
-			},
-			request_id: "req_oauth_403",
-		});
-		const { calls, fetch } = createFetchMock([
-			new Response(body, { status: 403, headers: { "request-id": "req_oauth_403" } }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", baseURL: "https://api.anthropic.com", fetch });
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.then(
-				() => undefined,
-				err => err,
-			);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		const apiError = error as AIError.AnthropicApiError;
-		expect(apiError.status).toBe(403);
-		expect(apiError.code).toBe("oauth_not_allowed_for_organization");
-		expect(apiError.requestId).toBe("req_oauth_403");
-		expect(calls.length).toBe(1);
-	});
-
-	it("does not invent a body when the error response is empty", async () => {
-		const { fetch } = createFetchMock([new Response(null, { status: 500 })]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 0, fetch });
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		expect((error as AIError.AnthropicApiError).message).toBe("500 status code (no body)");
+	it("does not invent a body for an empty HTTP error", async () => {
+		const error = await apiError(fixture([rejected(500, null)]).send());
+		expect(error.message).toBe("500 status code (no body)");
 	});
 
 	it("names the host and cause when the transport rejects", async () => {
-		const networkError = Object.assign(new TypeError("getaddrinfo ETIMEOUT api.anthropic.com"), {
-			code: "ETIMEOUT",
-		});
-		const { calls, fetch } = createFetchMock([networkError]);
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			baseURL: "https://api.anthropic.com",
-			maxRetries: 0,
-			fetch,
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err);
-
+		const cause = Object.assign(new TypeError("getaddrinfo ETIMEOUT api.anthropic.com"), { code: "ETIMEOUT" });
+		const { calls, send } = fixture([cause]);
+		const error: unknown = await send().catch((err: unknown) => err);
 		expect(error).toBeInstanceOf(AIError.AnthropicConnectionError);
-		expect((error as Error).message).toBe(
-			"No internet connection: couldn't reach api.anthropic.com (getaddrinfo ETIMEOUT). Check your network or proxy and try again.",
-		);
-		expect((error as Error).cause).toBe(networkError);
-		expect(calls.length).toBe(1);
+		expect(error).toMatchObject({
+			cause,
+			message: expect.stringContaining("couldn't reach api.anthropic.com (getaddrinfo ETIMEOUT)"),
+		});
+		expect(calls).toHaveLength(1);
 	});
 
-	it("does not let fetchOptions override core request fields", async () => {
-		const { calls, fetch } = createFetchMock([new Response(null, { status: 200 })]);
-		const preAborted = AbortSignal.abort();
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch,
-			fetchOptions: { method: "GET", signal: preAborted },
+	it("sends the beta URL and JSON with auth, ignoring overrides of the POST and internal signal", async () => {
+		const { calls, client } = fixture([new Response()], {
+			authToken: "oauth-token",
+			defaultHeaders: { "Anthropic-Version": "2023-06-01" },
+			fetchOptions: { method: "GET", signal: AbortSignal.abort() },
 		});
+		await client.beta.messages.create(params).asResponse();
+		const { url, init } = calls[0];
+		expect(url).toBe("https://api.anthropic.com/v1/messages?beta=true");
+		expect(init?.method).toBe("POST");
+		expect(init?.signal?.aborted).toBe(false);
+		expect(init?.headers).toMatchObject({ Authorization: "Bearer oauth-token", "Anthropic-Version": "2023-06-01" });
+		expect(JSON.parse(String(init?.body))).toEqual(params);
+	});
 
-		const response = await client.messages.create(params).asResponse();
+	it("preserves explicit auth headers on the standard URL regardless of casing", async () => {
+		const { calls, send } = fixture([new Response()], {
+			authToken: "wrong-token",
+			defaultHeaders: { "X-Api-Key": "sk-right", authorization: "Bearer right-token" },
+		});
+		await send();
+		const headers = calls[0].init?.headers;
+		expect(calls[0].url).toBe("https://api.anthropic.com/v1/messages");
+		expect(headers).toMatchObject({ "X-Api-Key": "sk-right", authorization: "Bearer right-token" });
+		expect(headers).not.toHaveProperty("Authorization");
+	});
 
-		// fetchOptions exists for transport extras (tls); a caller-supplied signal
-		// or method must not disconnect the timeout controller or break the POST.
-		expect(response.status).toBe(200);
-		expect(calls[0]?.init.method).toBe("POST");
-		expect(calls[0]?.init.signal?.aborted).toBe(false);
+	it("reports a connection timeout if fetch never returns headers", async () => {
+		const { send } = fixture([], {
+			fetch: (_input, init) => {
+				const { promise, reject } = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+				return promise;
+			},
+		});
+		const error: unknown = await send({ timeout: 5 }).catch((err: unknown) => err);
+		expect(error).toBeInstanceOf(AIError.AnthropicConnectionTimeoutError);
+		expect(error).toMatchObject({ message: expect.stringMatching(/timed out/i) });
+	});
+
+	it("maps a caller abort during fetch to AbortError without retrying", async () => {
+		const controller = new AbortController();
+		let attempts = 0;
+		const { send } = fixture([], {
+			maxRetries: 5,
+			fetch: async () => {
+				attempts++;
+				controller.abort();
+				throw new Error("network down");
+			},
+		});
+		await expect(send({ signal: controller.signal })).rejects.toThrow("Request was aborted.");
+		expect(attempts).toBe(1);
 	});
 });
 
 describe("AnthropicMessagesClient retries", () => {
-	it("retries 429 honoring retry-after-ms and succeeds", async () => {
-		const { calls, fetch } = createFetchMock([
-			new Response("overloaded", { status: 429, headers: { "retry-after-ms": "1" } }),
-			new Response("{}", { status: 200 }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 2, fetch });
-
-		const response = await client.messages.create(params).asResponse();
-
-		expect(response.status).toBe(200);
-		expect(calls.length).toBe(2);
+	it.each([undefined, -1])("retries a 429 with retry-after-ms and cap %s", async maxRetryDelayMs => {
+		const { calls, send } = fixture([rejected(429, "overloaded", { "retry-after-ms": "1" }), new Response()], {
+			maxRetries: 2,
+		});
+		expect((await send({ maxRetryDelayMs })).status).toBe(200);
+		expect(calls).toHaveLength(2);
 	});
 
-	it("obeys x-should-retry: false over a retryable status", async () => {
-		const { calls, fetch } = createFetchMock([
-			new Response("stop", { status: 503, headers: { "x-should-retry": "false" } }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 3, fetch });
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		expect((error as AIError.AnthropicApiError).status).toBe(503);
-		expect(calls.length).toBe(1);
+	it.each([
+		[{ "x-should-retry": "false" }, 1],
+		[{ "retry-after-ms": "1" }, 3],
+	] as const)("obeys retry headers and stops within the budget: %j", async (headers, attempts) => {
+		const { calls, send } = fixture([rejected(503, "first", headers), rejected(503, "last", headers)], {
+			maxRetries: 2,
+		});
+		const error = await apiError(send());
+		expect(error.status).toBe(503);
+		expect(error.message).toBe(attempts === 1 ? "503 first" : "503 last");
+		expect(calls).toHaveLength(attempts);
 	});
 
-	it("surfaces the final error after exhausting the retry budget", async () => {
-		const { calls, fetch } = createFetchMock([
-			new Response("err", { status: 500, headers: { "retry-after-ms": "1" } }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 2, fetch });
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		expect(calls.length).toBe(3); // initial attempt + 2 retries
-	});
-
-	it("disables the cap when maxRetryDelayMs is negative", async () => {
-		const { calls, fetch } = createFetchMock([
-			new Response("overloaded", { status: 429, headers: { "retry-after-ms": "1" } }),
-			new Response("{}", { status: 200 }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 5, fetch });
-
-		const response = await client.messages.create(params, { maxRetryDelayMs: -1 }).asResponse();
-
-		expect(response.status).toBe(200);
-		expect(calls.length).toBe(2);
-	});
+	it.each([undefined, 60_000])(
+		"preserves the original error when retry-after exceeds cap %s",
+		async maxRetryDelayMs => {
+			const { calls, send } = fixture(
+				[rejected(429, "overloaded", { "retry-after": "120", "request-id": "req_cap" })],
+				{ maxRetries: 5 },
+			);
+			const error = await apiError(send({ maxRetryDelayMs }));
+			expect(error).toMatchObject({ status: 429, message: "429 overloaded" });
+			expect(error.headers.get("request-id")).toBe("req_cap");
+			expect(calls).toHaveLength(1);
+		},
+	);
 });
 
-describe("AnthropicMessagesClient timeout and abort", () => {
-	it("throws AnthropicConnectionTimeoutError when no response arrives in time", async () => {
-		const hangingFetch = ((_input: string | URL | Request, init?: RequestInit) => {
-			const { promise, reject } = Promise.withResolvers<Response>();
-			init?.signal?.addEventListener("abort", () => reject(new Error("aborted by signal")), { once: true });
-			return promise;
-		}) as typeof fetch;
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", fetch: hangingFetch });
+const encode = (text: string) => new TextEncoder().encode(text);
+const bodyLimit = 64 * 1024;
+const truncated = "\n[Response body truncated after 64 KiB]";
 
-		const error = await client.messages
-			.create(params, { timeout: 5, maxRetries: 0 })
-			.asResponse()
-			.catch(err => err);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicConnectionTimeoutError);
-		// isRetryableError() keys off "timed out"/"timeout" phrasing.
-		expect((error as Error).message).toMatch(/timed out/i);
+function streamedError(
+	chunks: Uint8Array[],
+	end: "close" | "reject" | "stall" | Uint8Array,
+	status = 500,
+	headers?: ResponseInit["headers"],
+) {
+	const reading = Promise.withResolvers<void>();
+	const stalled = Promise.withResolvers<void>();
+	const state = { cancelled: false, pulls: 0 };
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const chunk of chunks) controller.enqueue(chunk);
+			if (end === "close") controller.close();
+		},
+		pull(controller) {
+			state.pulls++;
+			reading.resolve();
+			if (end === "reject") controller.error(new Error("socket closed"));
+			if (end === "stall") return stalled.promise;
+			if (end instanceof Uint8Array) controller.enqueue(end);
+		},
+		cancel() {
+			state.cancelled = true;
+			stalled.resolve();
+		},
 	});
+	return { ...fixture([rejected(status, body, headers)]), body, state, reading: reading.promise };
+}
 
-	it("maps caller aborts to 'Request was aborted.' without retrying", async () => {
+describe("Anthropic error-body reader", () => {
+	afterEach(() => AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(undefined));
+
+	it("cancels and unlocks a blocked reader after caller abort", async () => {
 		const controller = new AbortController();
-		const { calls, fetch } = createFetchMock([new Error("network down")]);
-		const abortingFetch = ((input: string | URL | Request, init?: RequestInit) => {
-			controller.abort();
-			return fetch(input, init);
-		}) as typeof fetch;
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 5, fetch: abortingFetch });
-
-		const error = await client.messages
-			.create(params, { signal: controller.signal })
-			.asResponse()
-			.catch(err => err);
-
-		expect((error as Error).message).toBe("Request was aborted.");
-		expect(calls.length).toBe(1);
-	});
-});
-
-describe("AnthropicMessagesClient request assembly", () => {
-	it("sends auth, body, and beta URL according to client options", async () => {
-		const { calls, fetch } = createFetchMock([new Response("{}", { status: 200 })]);
-		const client = new AnthropicMessagesClient({
-			authToken: "oauth-token",
-			baseURL: "https://api.anthropic.com",
-			defaultHeaders: { "Anthropic-Version": "2023-06-01" },
-			fetch,
-		});
-
-		await client.beta.messages.create(params).asResponse();
-
-		expect(calls[0].url).toBe("https://api.anthropic.com/v1/messages?beta=true");
-		expect(calls[0].init.method).toBe("POST");
-		const headers = calls[0].init.headers as Record<string, string>;
-		expect(headers.Authorization).toBe("Bearer oauth-token");
-		expect(headers["Anthropic-Version"]).toBe("2023-06-01");
-		expect(JSON.parse(String(calls[0].init.body))).toEqual(params);
-	});
-
-	it("never overrides auth headers already present in defaultHeaders", async () => {
-		const { calls, fetch } = createFetchMock([new Response("{}", { status: 200 })]);
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-wrong",
-			authToken: "wrong-token",
-			defaultHeaders: { "X-Api-Key": "sk-right", authorization: "Bearer right-token" },
-			fetch,
-		});
-
-		await client.messages.create(params).asResponse();
-
-		const headers = calls[0].init.headers as Record<string, string>;
-		expect(headers["X-Api-Key"]).toBe("sk-right");
-		expect(headers.authorization).toBe("Bearer right-token");
-		expect(headers.Authorization).toBeUndefined();
-		expect(calls[0].url).toBe("https://api.anthropic.com/v1/messages");
-	});
-});
-
-describe("AnthropicMessagesClient retry-after cap", () => {
-	it("uses the documented 60-second default cap when callers omit one", async () => {
-		const { calls, fetch } = createFetchMock([
-			new Response(anthropicOverloadedErrorBody, { status: 429, headers: { "retry-after": "120" } }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 5, fetch });
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		expect(error.status).toBe(429);
-		expect(calls.length).toBe(1);
-	});
-
-	it("declines a retry and preserves original status/body/headers when retry-after exceeds maxRetryDelayMs", async () => {
-		const errorHeaders = { "retry-after": "120", "request-id": "req_cap" };
-		const { calls, fetch } = createFetchMock([
-			new Response(anthropicOverloadedErrorBody, { status: 429, headers: errorHeaders }),
-		]);
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 5, fetch });
-
-		const error = await client.messages
-			.create(params, { maxRetryDelayMs: 60_000 })
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error).toBeInstanceOf(AIError.AnthropicApiError);
-		expect(error.status).toBe(429);
-		expect(error.message).toContain("overloaded");
-		expect(error.headers.get("request-id")).toBe("req_cap");
-		expect(calls.length).toBe(1);
-	});
-
-	it("cancels and releases an open error-body reader when the caller aborts", async () => {
-		const controller = new AbortController();
-		const encoder = new TextEncoder();
-		let readBlocked = false;
-		let bodyCancelled = false;
-		let response: Response | undefined;
-		const openBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(encoder.encode("overloaded"));
-			},
-			pull() {
-				readBlocked = true;
-				return Promise.withResolvers<void>().promise;
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const fetch: FetchImpl = async () => {
-			response = new Response(openBody, {
-				status: 429,
-				headers: { "retry-after": "120", "request-id": "req_abort" },
-			});
-			return response;
-		};
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 5, fetch });
-
-		const pending = client.messages
-			.create(params, { signal: controller.signal, maxRetryDelayMs: 60_000 })
-			.asResponse();
-		for (let i = 0; i < 1000 && !readBlocked; i++) await Promise.resolve();
-		if (!readBlocked) throw new Error("Anthropic error-body read did not block");
-
+		const { send, body, state, reading } = streamedError([encode("overloaded")], "stall", 429);
+		const pending = send({ signal: controller.signal });
+		await reading;
 		controller.abort();
-		const error = await pending.catch(err => err as Error);
-		if (!(error instanceof Error)) throw new Error("Expected request abort error");
-		for (let i = 0; i < 1000 && !bodyCancelled; i++) await Promise.resolve();
-		if (!bodyCancelled) throw new Error("Anthropic error-body reader was not cancelled");
-
+		const error: unknown = await pending.catch((err: unknown) => err);
 		expect(error).toBeInstanceOf(AIError.AbortError);
-		expect(error.message).toBe("Request was aborted.");
-		expect(response?.body?.locked).toBe(false);
+		expect(error).toMatchObject({ message: "Request was aborted." });
+		expect(state.cancelled).toBe(true);
+		expect(body.locked).toBe(false);
 	});
 
-	it("bounds a never-ending error body without a caller signal", async () => {
-		const encoder = new TextEncoder();
-		let readBlocked = false;
-		let bodyCancelled = false;
-		let response: Response | undefined;
-		const openBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(encoder.encode("overloaded"));
-			},
-			pull() {
-				readBlocked = true;
-				return new Promise<void>(() => {});
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
+	it("retains complete partial error details when a read rejects", async () => {
+		const { send, body, state } = streamedError([encode("partial detail")], "reject", 502, {
+			"request-id": "req_read",
 		});
-		const fetch: FetchImpl = async () => {
-			response = new Response(openBody, {
-				status: 529,
-				headers: { "retry-after": "120", "request-id": "req_body_timeout" },
-			});
-			return response;
-		};
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 5, fetch });
+		const error = await apiError(send());
+		expect(error).toMatchObject({ status: 502, message: "502 partial detail" });
+		expect(error.headers.get("request-id")).toBe("req_read");
+		expect(state.pulls).toBe(1);
+		expect(body.locked).toBe(false);
+	});
 
+	it.each([
+		["close", "partial �", false],
+		["reject", "partial ", false],
+		["stall", "partial ", true],
+	] as const)("only flushes incomplete UTF-8 on clean EOF, not %s", async (end, expected, cancelled) => {
 		AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(5);
-		try {
-			const error = await client.messages
-				.create(params, { maxRetryDelayMs: 60_000 })
-				.asResponse()
-				.catch(err => err as AIError.AnthropicApiError);
-			if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-			expect(readBlocked).toBe(true);
-			expect(error.status).toBe(529);
-			expect(error.message).toBe("529 overloaded");
-			expect(error.headers.get("request-id")).toBe("req_body_timeout");
-			expect(bodyCancelled).toBe(true);
-			expect(response?.body?.locked).toBe(false);
-		} finally {
-			AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(undefined);
-		}
+		const { send, body, state } = streamedError([new Uint8Array([...encode("partial "), 0xe2, 0x82])], end);
+		const error = await apiError(send());
+		expect(error.message).toBe(`500 ${expected.trimEnd()}`);
+		expect(state.cancelled).toBe(cancelled);
+		expect(body.locked).toBe(false);
 	});
 
-	it("preserves bounded partial error details when the body stream errors", async () => {
-		const encoder = new TextEncoder();
-		let response: Response | undefined;
-		const partialBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(encoder.encode("partial detail"));
-			},
-			pull(streamController) {
-				streamController.error(new Error("socket closed"));
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => {
-				response = new Response(partialBody, { status: 502, headers: { "request-id": "req_partial" } });
-				return response;
-			},
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error.status).toBe(502);
-		expect(error.message).toBe("502 partial detail");
-		expect(error.headers.get("request-id")).toBe("req_partial");
-		expect(response?.body?.locked).toBe(false);
+	it.each([
+		["exact limit", [new Uint8Array(bodyLimit).fill(120)], "close", bodyLimit, false],
+		["one byte over", [new Uint8Array(bodyLimit).fill(120), new Uint8Array([120])], "stall", bodyLimit, true],
+		["continuously ready", [], new Uint8Array(1024).fill(120), bodyLimit, true],
+		[
+			"split UTF-8",
+			[new Uint8Array([...new Uint8Array(bodyLimit - 1).fill(120), 0xe2, 0x82, 0xac])],
+			"stall",
+			bodyLimit - 1,
+			true,
+		],
+	] as const)("enforces the byte limit at %s", async (_, chunks, end, bytes, cancelled) => {
+		const { send, body, state } = streamedError([...chunks], end, 400);
+		const started = performance.now();
+		const error = await apiError(send());
+		expect(error.message).toBe(`400 ${"x".repeat(bytes)}${cancelled ? truncated : ""}`);
+		expect(state.cancelled).toBe(cancelled);
+		expect(body.locked).toBe(false);
+		expect(performance.now() - started).toBeLessThan(1000);
 	});
 
-	it("flushes an incomplete UTF-8 prefix at clean error-body EOF", async () => {
-		let response: Response | undefined;
-		const incompleteBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(new Uint8Array([0xe2, 0x82]));
-				streamController.close();
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => {
-				response = new Response(incompleteBody, { status: 500 });
-				return response;
-			},
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error.message).toBe("500 \uFFFD");
-		expect(response?.body?.locked).toBe(false);
-	});
-
-	it("keeps complete error text without flushing an incomplete UTF-8 prefix after a read rejection", async () => {
-		const completeText = new TextEncoder().encode("complete text");
-		const completeTextWithIncompletePrefix = new Uint8Array(completeText.byteLength + 2);
-		completeTextWithIncompletePrefix.set(completeText);
-		completeTextWithIncompletePrefix.set([0xe2, 0x82], completeText.byteLength);
-		let response: Response | undefined;
-		let pullErrored = false;
-		const rejectedBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(completeTextWithIncompletePrefix);
-			},
-			pull(streamController) {
-				pullErrored = true;
-				streamController.error(new Error("socket closed"));
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => {
-				response = new Response(rejectedBody, { status: 502 });
-				return response;
-			},
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error.message).toBe("502 complete text");
-		expect(error.message).not.toContain("\uFFFD");
-		expect(response?.body?.locked).toBe(false);
-		expect(pullErrored).toBe(true);
-	});
-
-	it("does not flush an incomplete UTF-8 prefix when the error body times out", async () => {
-		const readBlocked = Promise.withResolvers<void>();
-		let didBlockRead = false;
-		let bodyCancelled = false;
-		const incompleteBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(new Uint8Array([0xe2, 0x82]));
-			},
-			pull() {
-				didBlockRead = true;
-				return readBlocked.promise;
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => new Response(incompleteBody, { status: 500 }),
-		});
-
-		AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(5);
-		try {
-			const error = await client.messages
-				.create(params)
-				.asResponse()
-				.catch(err => err as AIError.AnthropicApiError);
-			if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-			expect(error.message).toBe("500 status code (no body)");
-			expect(error.message).not.toContain("\uFFFD");
-			expect(didBlockRead).toBe(true);
-			expect(bodyCancelled).toBe(true);
-		} finally {
-			AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(undefined);
-		}
-	});
-
-	it("bounds, marks, and cancels a continuously ready oversized error body", async () => {
-		const chunk = new TextEncoder().encode("x".repeat(1024));
-		let bodyCancelled = false;
-		let response: Response | undefined;
-		const oversizedBody = new ReadableStream<Uint8Array>({
-			pull(streamController) {
-				streamController.enqueue(chunk);
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const fetch: FetchImpl = async () => {
-			response = new Response(oversizedBody, { status: 400 });
-			return response;
-		};
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 0, fetch });
-
-		const startedAt = performance.now();
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-		for (let i = 0; i < 1000 && !bodyCancelled; i++) await Promise.resolve();
-		if (!bodyCancelled) throw new Error("Anthropic error-body reader was not cancelled");
-
-		expect(performance.now() - startedAt).toBeLessThan(1_000);
-		expect(error.message).toBe(`400 ${"x".repeat(64 * 1024)}\n[Response body truncated after 64 KiB]`);
-		expect(response?.body?.locked).toBe(false);
-	});
-
-	it("preserves an exact 64 KiB error body without marking or cancelling it", async () => {
-		const body = new Uint8Array(64 * 1024).fill(120);
-		let bodyCancelled = false;
-		const exactBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(body);
-				streamController.close();
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => new Response(exactBody, { status: 400 }),
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error.message).toBe(`400 ${"x".repeat(64 * 1024)}`);
-		expect(bodyCancelled).toBe(false);
-	});
-
-	it("marks and cancels only after observing the 64 KiB-plus-one error-body byte", async () => {
-		const firstChunk = new Uint8Array(64 * 1024).fill(120);
-		const overflowByte = new Uint8Array([120]);
-		let bodyCancelled = false;
-		const overflowingBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(firstChunk);
-				streamController.enqueue(overflowByte);
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => new Response(overflowingBody, { status: 400 }),
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error.message).toBe(`400 ${"x".repeat(64 * 1024)}\n[Response body truncated after 64 KiB]`);
-		expect(bodyCancelled).toBe(true);
-	});
-
-	it("does not append a replacement character for UTF-8 split by the truncation boundary", async () => {
-		const body = new Uint8Array(64 * 1024 + 2).fill(120);
-		body.set([0xe2, 0x82, 0xac], 64 * 1024 - 1);
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => new Response(body, { status: 400 }),
-		});
-
-		const error = await client.messages
-			.create(params)
-			.asResponse()
-			.catch(err => err as AIError.AnthropicApiError);
-		if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-		expect(error.message).toBe(`400 ${"x".repeat(64 * 1024 - 1)}\n[Response body truncated after 64 KiB]`);
-		expect(error.message).not.toContain("\uFFFD");
-	});
-
-	it("bounds continuously-ready empty error-body chunks without accumulating read reactions", async () => {
-		let pulls = 0;
-		let bodyCancelled = false;
-		const emptyBody = new ReadableStream<Uint8Array>({
-			pull(streamController) {
-				pulls += 1;
-				streamController.enqueue(new Uint8Array());
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const client = new AnthropicMessagesClient({
-			apiKey: "sk-test",
-			maxRetries: 0,
-			fetch: async () => new Response(emptyBody, { status: 500 }),
-		});
-
-		AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(5);
-		try {
-			const startedAt = performance.now();
-			const error = await client.messages
-				.create(params)
-				.asResponse()
-				.catch(err => err as AIError.AnthropicApiError);
-			if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-
-			expect(performance.now() - startedAt).toBeLessThan(1_000);
-			expect(pulls).toBeGreaterThan(0);
-			expect(pulls).toBeLessThan(100_000);
-			expect(bodyCancelled).toBe(true);
-			expect(error.message).toBe("500 status code (no body)");
-		} finally {
-			AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(undefined);
-		}
-	});
-
-	it("checks the deadline before an always-ready error body can starve timer callbacks", async () => {
-		let bodyCancelled = false;
-		let response: Response | undefined;
-		const alwaysReadyBody = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				streamController.enqueue(new Uint8Array([120]));
-			},
-			pull(streamController) {
-				streamController.enqueue(new Uint8Array([120]));
-			},
-			cancel() {
-				bodyCancelled = true;
-			},
-		});
-		const fetch: FetchImpl = async () => {
-			response = new Response(alwaysReadyBody, { status: 500 });
-			return response;
-		};
-		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 0, fetch });
-
-		AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(0);
-		try {
-			const startedAt = performance.now();
-			const error = await client.messages
-				.create(params)
-				.asResponse()
-				.catch(err => err as AIError.AnthropicApiError);
-			if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
-			for (let i = 0; i < 1000 && !bodyCancelled; i++) await Promise.resolve();
-			if (!bodyCancelled) throw new Error("Anthropic error-body reader was not cancelled");
-
-			expect(performance.now() - startedAt).toBeLessThan(1_000);
-			expect(error.message).toBe("500 status code (no body)");
-			expect(response?.body?.locked).toBe(false);
-		} finally {
-			AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(undefined);
-		}
+	it.each([
+		["empty chunks", new Uint8Array(), 5],
+		["immediate deadline", new Uint8Array([120]), 0],
+	] as const)("bounds continuously ready bodies with %s", async (_, chunk, deadline) => {
+		AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(deadline);
+		const { send, body, state } = streamedError([], chunk);
+		const started = performance.now();
+		const error = await apiError(send());
+		expect(error.message).toBe("500 status code (no body)");
+		expect(state.pulls).toBeGreaterThan(0);
+		expect(state.pulls).toBeLessThan(100_000);
+		expect(state.cancelled).toBe(true);
+		expect(body.locked).toBe(false);
+		expect(performance.now() - started).toBeLessThan(1000);
 	});
 });

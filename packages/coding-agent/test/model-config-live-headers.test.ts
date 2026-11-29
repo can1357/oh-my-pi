@@ -4,22 +4,8 @@ import {
 	invalidateAllCommandConfigs,
 } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 
-const TEMP_ENV_KEYS: string[] = [];
-
-function setEnv(key: string, value: string): void {
-	TEMP_ENV_KEYS.push(key);
-	process.env[key] = value;
-}
-
-function delayedValueCommand(value: string): string {
-	if (process.platform !== "win32") return `!sleep 0.15; printf %s ${JSON.stringify(value)}`;
-	return `!${JSON.stringify(process.execPath)} -e ${JSON.stringify(
-		`setTimeout(() => process.stdout.write(${JSON.stringify(value)}), 150)`,
-	)}`;
-}
-
 afterEach(() => {
-	for (const key of TEMP_ENV_KEYS.splice(0)) delete process.env[key];
+	delete process.env.OMP_TEST_LIVE_KEY;
 	invalidateAllCommandConfigs();
 });
 
@@ -32,8 +18,7 @@ describe("async config header materialization", () => {
 				started.resolve();
 				return release.promise;
 			},
-		]);
-		if (!resolver) throw new Error("Expected a header resolver");
+		])!;
 		const controller = new AbortController();
 		const pending = resolver(controller.signal);
 		try {
@@ -45,34 +30,25 @@ describe("async config header materialization", () => {
 		}
 	});
 
-	it("merges nested resolvers with later sources taking precedence", async () => {
-		const inner = createConfigHeaderResolver([{ "X-Tenant": "old", "X-Keep": "k" }]);
-		const outer = createConfigHeaderResolver([inner, { "X-Tenant": "new" }]);
-
-		expect(await outer?.()).toEqual({ "X-Tenant": "new", "X-Keep": "k" });
-	});
-
-	it("applies authHeader after explicit sources", async () => {
-		setEnv("OMP_TEST_LIVE_KEY", "sekret");
-		const resolver = createConfigHeaderResolver([{ Authorization: "wrong", "X-Keep": "k" }], {
+	it("merges nested resolvers in source order, applies authHeader last and re-reads env values per request", async () => {
+		process.env.OMP_TEST_LIVE_KEY = "v1";
+		const inner = createConfigHeaderResolver([{ "X-Tenant": "old", "X-Keep": "k", Authorization: "wrong" }]);
+		const outer = createConfigHeaderResolver([inner, { "X-Tenant": "new", "X-Dyn": "OMP_TEST_LIVE_KEY" }], {
 			authHeader: true,
 			apiKeyConfig: "OMP_TEST_LIVE_KEY",
-		});
+		})!;
 
-		expect(await resolver?.()).toEqual({ Authorization: "Bearer sekret", "X-Keep": "k" });
-	});
-
-	it("reads environment-backed values for every request", async () => {
-		setEnv("OMP_TEST_LIVE_DYN", "v1");
-		const resolver = createConfigHeaderResolver([{ "X-Dyn": "OMP_TEST_LIVE_DYN" }]);
-
-		expect((await resolver?.())?.["X-Dyn"]).toBe("v1");
-		setEnv("OMP_TEST_LIVE_DYN", "v2");
-		expect((await resolver?.())?.["X-Dyn"]).toBe("v2");
+		expect(await outer()).toEqual({ "X-Tenant": "new", "X-Keep": "k", "X-Dyn": "v1", Authorization: "Bearer v1" });
+		process.env.OMP_TEST_LIVE_KEY = "v2";
+		expect(await outer()).toMatchObject({ "X-Dyn": "v2", Authorization: "Bearer v2" });
 	});
 
 	it("does not block timers while a command-backed header resolves", async () => {
-		const resolver = createConfigHeaderResolver([{ Authorization: delayedValueCommand("token") }]);
+		const command =
+			process.platform === "win32"
+				? `!${JSON.stringify(process.execPath)} -e ${JSON.stringify('setTimeout(() => process.stdout.write("token"), 150)')}`
+				: "!sleep 0.15; printf %s token";
+		const resolver = createConfigHeaderResolver([{ Authorization: command }]);
 		let timerFired = false;
 		const timer = setTimeout(() => {
 			timerFired = true;
@@ -88,21 +64,13 @@ describe("async config header materialization", () => {
 	});
 
 	it("resolves a deeply composed parent-child chain once per layer", async () => {
-		const depth = 64;
 		let baseReads = 0;
-		const base = async (): Promise<Record<string, string>> => {
-			baseReads++;
-			return { "X-Base": "b" };
-		};
-		let resolver = createConfigHeaderResolver([base]);
-		for (let i = 0; i < depth; i++) {
-			resolver = createConfigHeaderResolver([resolver, { [`X-L${i}`]: String(i) }]);
-		}
+		let resolver = createConfigHeaderResolver([async () => ({ "X-Base": String(++baseReads) })]);
+		for (let i = 0; i < 64; i++) resolver = createConfigHeaderResolver([resolver, { [`X-L${i}`]: String(i) }]);
 
 		const headers = await resolver?.();
-		expect(Object.keys(headers ?? {})).toHaveLength(depth + 1);
-		expect(headers?.["X-Base"]).toBe("b");
-		expect(headers?.[`X-L${depth - 1}`]).toBe(String(depth - 1));
+		expect(Object.keys(headers ?? {})).toHaveLength(65);
+		expect(headers).toMatchObject({ "X-Base": "1", "X-L63": "63" });
 		expect(baseReads).toBe(1);
 	});
 });

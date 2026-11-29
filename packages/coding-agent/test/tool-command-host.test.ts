@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -258,5 +259,41 @@ describe("createToolCommandHandler", () => {
 		expect(reply.exitCode).toBe(1);
 		expect(reply.stderr).not.toBe("");
 		expect(dispatches).toEqual([expect.objectContaining({ tool: "propose", exitCode: 1 })]);
+	});
+});
+
+describe("createToolCommandHandler after the shell changed directory (#20271)", () => {
+	const pathSchema = type({ "path?": "string", "note?": "string" });
+	const pathTool = (executed: unknown[]): AgentTool<typeof pathSchema> => ({
+		name: "look",
+		label: "Look",
+		description: "Fixture tool taking a path.",
+		parameters: pathSchema,
+		async execute(_id, args) {
+			executed.push(args);
+			return { content: [{ type: "text", text: `look:${args.path}` }] };
+		},
+	});
+	const elsewhere = os.homedir();
+
+	it.each([
+		["refuses a relative path argument", ["--path", "src/a.ts"], elsewhere, 2],
+		["runs an absolute path argument", ["--path", path.join(elsewhere, "a.ts")], elsewhere, 0],
+		[
+			"ignores path-shaped values of non-path arguments",
+			["--path", path.join(elsewhere, "a.ts"), "--note", "./x"],
+			elsewhere,
+			0,
+		],
+		["runs a relative path from the session directory", ["--path", "src/a.ts"], os.tmpdir(), 0],
+		["refuses an omitted path argument, which defaults to the session directory", ["--note", "x"], elsewhere, 2],
+		["runs a host:port value, which is no filesystem path", ["--path", "localhost:8080/"], elsewhere, 0],
+	])("%s", async (_name, argv, cwd, exitCode) => {
+		const executed: unknown[] = [];
+		const handler = createToolCommandHandler({ session: commandSession([pathTool(executed)]), toolCallId: "call" });
+		const reply = await handler({ name: "look", argv, cwd, stdin: "" });
+		expect(reply.exitCode).toBe(exitCode);
+		expect(executed).toHaveLength(exitCode === 0 ? 1 : 0);
+		if (exitCode !== 0) expect(reply.stderr).toContain("--path");
 	});
 });

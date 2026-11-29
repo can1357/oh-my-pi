@@ -12,17 +12,13 @@ import type { MentionCategoryId, MentionQuery, MentionSubKind } from "./types";
 /** What an `@<namespace>:` token locks a mention to. */
 export interface MentionNamespaceRule {
 	readonly category: MentionCategoryId;
-	readonly subKind?: MentionSubKind;
 }
 
 /** Explicit category prefixes in palette order. */
 export const MENTION_NAMESPACES = {
 	m: { category: "models" },
-	p2p: { category: "agents" },
-	ses: { category: "sessions" },
+	chat: { category: "chat" },
 	git: { category: "vcs" },
-	pr: { category: "forge", subKind: "pr" },
-	iss: { category: "forge", subKind: "issue" },
 	mcp: { category: "mcp" },
 	ssh: { category: "ssh" },
 } as const satisfies Readonly<Record<string, MentionNamespaceRule>>;
@@ -63,8 +59,25 @@ function vcsSubKind(key: string): MentionSubKind | undefined {
 		case "commit":
 		case "tag":
 		case "diff":
+		case "pr":
+		case "issue":
+		case "github":
 			return key;
 	}
+}
+
+/**
+ * The `@git:` sub-kind and the query after it: `@git:pr:opus` narrows to pull requests, `@git:#12`
+ * names a GitHub number, and `@git:main` stays a plain ref query.
+ */
+function splitVcsSubKind(rest: string): { subKind?: MentionSubKind; rest: string } {
+	if (rest.startsWith("#")) return { subKind: "github", rest: rest.slice(1) };
+	const colon = rest.indexOf(":");
+	if (colon > 0) {
+		const subKind = vcsSubKind(rest.slice(0, colon).toLowerCase());
+		if (subKind) return { subKind, rest: rest.slice(colon + 1) };
+	}
+	return { rest };
 }
 
 /** Optional synchronous hints for disambiguating `head/tail` slash tokens. */
@@ -108,7 +121,7 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 		};
 	}
 
-	// 2. `#<N>` / `pr #<N>` / `issue #<N>` shortcut → unified engine locked to GitHub.
+	// 2. `#<N>` / `pr #<N>` / `issue #<N>` shortcut → the GitHub half of Git.
 	const ghRef = getGithubRefContext(textBeforeCursor);
 	if (ghRef) {
 		return {
@@ -116,8 +129,8 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 			prefix: ghRef.prefix,
 			rawBody: ghRef.number,
 			query: ghRef.number,
-			syntaxLock: "forge",
-			...(ghRef.qualifier ? { subKind: ghRef.qualifier } : {}),
+			syntaxLock: "vcs",
+			subKind: ghRef.qualifier ?? "github",
 		};
 	}
 
@@ -138,14 +151,15 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 		};
 	}
 
-	// `@#` or `@#123` → hard-lock GitHub PR/Issue lookup.
+	// `@#` or `@#123` → hard-lock the GitHub half of Git.
 	if (rawBody.startsWith("#")) {
 		return {
 			trigger: "@",
 			prefix: atPrefix,
 			rawBody,
 			query: rawBody.slice(1),
-			syntaxLock: "forge",
+			syntaxLock: "vcs",
+			subKind: "github",
 		};
 	}
 
@@ -153,14 +167,12 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 	const scoped = splitMentionNamespace(rawBody);
 	if (scoped.namespace) {
 		const rule: MentionNamespaceRule = MENTION_NAMESPACES[scoped.namespace];
+		let subKind: MentionSubKind | undefined;
 		let rest = scoped.rest;
-		let subKind = rule.subKind;
 		if (rule.category === "vcs") {
-			const colon = rest.indexOf(":");
-			if (colon > 0) {
-				subKind = vcsSubKind(rest.slice(0, colon).toLowerCase());
-				if (subKind) rest = rest.slice(colon + 1);
-			}
+			const split = splitVcsSubKind(rest);
+			subKind = split.subKind;
+			rest = split.rest;
 		}
 		const modelSplit = rule.category === "models" ? splitModelEffortSuffix(rest) : undefined;
 		return {

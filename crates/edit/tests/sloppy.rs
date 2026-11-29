@@ -6,7 +6,7 @@ use omp_edit::{
 	files::FileCache,
 	modes::sloppy::{
 		SloppyEngine,
-		apply::{Applied, ApplyContext, apply_sloppy, normalize_text},
+		apply::{Applied, ApplyContext, ApplyPass, apply_sloppy, normalize_text},
 		parse::extract_inline_sloppy_regions,
 	},
 	path_policy::canonical_key,
@@ -379,7 +379,7 @@ fn escalates_the_third_identical_no_op_with_stop_guidance() {
 			notes:     &mut notes,
 			store:     &store,
 			canonical: &canonical,
-			streaming: false,
+			pass:      ApplyPass::Stage,
 		})
 		.expect("payload parses");
 		let Applied::Unchanged(error) = applied else {
@@ -397,6 +397,34 @@ fn escalates_the_third_identical_no_op_with_stop_guidance() {
 			);
 		}
 	}
+}
+
+#[tokio::test]
+async fn previews_of_a_no_op_payload_do_not_count_toward_its_stop_escalation() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.ts", "const a = current;\nconst b = 1;\n");
+	let input =
+		"*** Edit File: a.ts\n*** Find\nconst a = current;\n*** Replace\nconst a = current;\n";
+	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let complete =
+		ArgSnapshot { input: Some(input.to_owned()), complete: true, ..ArgSnapshot::default() };
+	let mut files = FileCache::new(workspace.config.policy.clone());
+	// Every streamed delta and the final pass preview the same payload.
+	for _ in 0..3 {
+		let preview = engine.preview(&complete, false, &mut files, &workspace.store);
+		let error = preview[0]
+			.error
+			.as_deref()
+			.expect("a no-op preview reports it");
+		assert!(error.contains("Operation 1 makes no change to a.ts."), "{error}");
+	}
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("a no-op apply fails")
+		.to_string();
+	assert!(error.contains("Operation 1 makes no change to a.ts."), "{error}");
+	assert!(!error.contains("STOP"), "{error}");
 }
 
 #[tokio::test]

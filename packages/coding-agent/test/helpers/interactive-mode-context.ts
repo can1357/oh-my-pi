@@ -21,6 +21,8 @@
  *
  * - `present(factory, { live, before })` appends to `shell.transcript` (before
  *   `before`), settled unless `live`; `presentCommandOutput` appends settled.
+ *   `presentAssistant`, `presentMessage`, `presentEvent` and the other block
+ *   presenters run the real transcript presenter.
  * - `showEditorAreaDialog(factory, options)` opens the view as a shell overlay
  *   (focus moves in; closing restores it).
  * - Working rows keep real state: `working` follows `showWorking` /
@@ -323,6 +325,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		),
 		presentExecRun: vi.fn((...args: Parameters<TranscriptPresenter["presentExecRun"]>) =>
 			presenter().presentExecRun(...args),
+		),
+		presentEvent: vi.fn((...args: Parameters<TranscriptPresenter["presentEvent"]>) =>
+			presenter().presentEvent(...args),
 		),
 		flushPendingExecRuns: vi.fn(() => presenter().flushPendingExecRuns()),
 		clearPendingExecRuns: vi.fn(() => presenter().clearPendingExecRuns()),

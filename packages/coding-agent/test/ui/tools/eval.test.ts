@@ -1,11 +1,12 @@
 import { evalPresenter } from "../../../src/ui/tools/eval";
-import { type ToolScreen, toolScreenSuite } from "./screens";
+import { toolScreenSuite } from "./screens";
 
 /**
  * The corpus drove the eval renderer directly, with the transcript's viewport context. Its `inline` is the
  * old renderer's "no background box" flag, which never framed the transcript block (that stays a card).
  */
-export const evalScreen: ToolScreen = {
+
+toolScreenSuite({
 	dir: "tools/eval",
 	name: "eval",
 	presenter: { ...evalPresenter, inline: true },
@@ -23,6 +24,4 @@ export const evalScreen: ToolScreen = {
 			},
 		}),
 	},
-};
-
-toolScreenSuite(evalScreen);
+});

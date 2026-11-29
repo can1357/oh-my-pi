@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentProgress, SingleResult, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { toolCall, toolCallText } from "../../helpers/tool-text";
 
 function progressEntry(description: string): AgentProgress {
@@ -24,10 +23,12 @@ function progressEntry(description: string): AgentProgress {
 	};
 }
 
-function asyncSnapshot(description: string): {
+interface Snapshot {
 	content: Array<{ type: string; text: string }>;
 	details: TaskToolDetails;
-} {
+}
+
+function asyncSnapshot(description: string): Snapshot {
 	return {
 		content: [{ type: "text", text: "Background job started" }],
 		details: {
@@ -40,10 +41,7 @@ function asyncSnapshot(description: string): {
 	};
 }
 
-function finalSnapshot(output: string): {
-	content: Array<{ type: string; text: string }>;
-	details: TaskToolDetails;
-} {
+function finalSnapshot(output: string): Snapshot {
 	const result: SingleResult = {
 		index: 0,
 		id: "Anna",
@@ -69,13 +67,6 @@ function finalSnapshot(output: string): {
 	};
 }
 
-function makeCall(): ToolCall {
-	return toolCall({
-		name: "task",
-		args: { agent: "scout", id: "Anna", description: "scout auth", assignment: "investigate the auth flow" },
-	});
-}
-
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
@@ -84,21 +75,18 @@ describe("task tool card detached lifecycle", () => {
 		await Settings.init({ inMemory: true, cwd: process.cwd() });
 	});
 
-	it("keeps accepting live progress snapshots until settlement", () => {
-		const call = makeCall();
+	it("keeps accepting live progress snapshots until settlement, then applies the terminal result", () => {
+		const call = toolCall({
+			name: "task",
+			args: { agent: "scout", id: "Anna", description: "scout auth", assignment: "investigate the auth flow" },
+		});
 		call.updateResult(asyncSnapshot("initial progress"), true);
 		call.updateResult(asyncSnapshot("latest progress"), true);
+		const live = toolCallText(call, 100);
+		expect(live).toContain("latest progress");
+		expect(live).not.toContain("initial progress");
 
-		const rendered = toolCallText(call, 100);
-		expect(rendered).toContain("latest progress");
-		expect(rendered).not.toContain("initial progress");
-	});
-
-	it("applies the terminal result after live progress", () => {
-		const call = makeCall();
-		call.updateResult(asyncSnapshot("scouting the auth flow"), true);
 		call.updateResult(finalSnapshot("found it in src/auth.ts"), false);
-
 		expect(toolCallText(call, 100)).toContain("found it in src/auth.ts");
 	});
 });

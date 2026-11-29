@@ -30,7 +30,7 @@ export interface LeftoverProcessHost {
  * omp process owns: its own, and those of an omp that ran the session and is gone. A reminder
  * when the main agent yields, and the `&` ones killed at session end. Another live omp holding
  * the same session id (a render of a live session's copy, a second resume) never touches them.
- * Both gated on `bash.reapBackground` (forced off in RPC mode and `omp render`).
+ * Both gated on `bash.reapBackground` (forced off in non-interactive runs and `omp render`).
  */
 export class LeftoverProcessTracker {
 	readonly #host: LeftoverProcessHost;

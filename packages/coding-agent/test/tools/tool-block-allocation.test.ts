@@ -57,6 +57,33 @@ function taskCall(): ToolCall {
 	});
 }
 
+function expanded(name: string, args: unknown, output: string, image = false) {
+	return toolCall({
+		name,
+		args,
+		expanded: true,
+		result: {
+			content: [
+				{ type: "text", text: output },
+				...(image ? [{ type: "image" as const, data: PNG, mimeType: "image/png" }] : []),
+			],
+		},
+	});
+}
+
+function legacy(drawn: string[]) {
+	const call = new ToolCall({
+		id: "call-legacy",
+		name: "ext_tool",
+		args: {},
+		presenter: legacyPresenter({ renderResult: () => ({ render: () => drawn }) }, defaultPresenter),
+	});
+	call.setArgsComplete();
+	call.setExecutionStarted();
+	call.updateResult({ content: [{ type: "text", text: "ok" }] }, false);
+	return call;
+}
+
 describe("tool block viewport allocation", () => {
 	it("fills a tall allocation with the card's head and newest rows instead of a 2-row stub", () => {
 		const full = text(paint(taskCall(), undefined).rows).filter(row => row.trim().length > 0);
@@ -70,12 +97,7 @@ describe("tool block viewport allocation", () => {
 	});
 
 	it("keeps a boxed look's title row, not just its blank pad row", () => {
-		const call = toolCall({
-			name: "mcp__demo_search",
-			args: { query: "x" },
-			result: { content: [{ type: "text", text: lines("line", 30) }] },
-			expanded: true,
-		});
+		const call = expanded("mcp__demo_search", { query: "x" }, lines("line", 30));
 		const rows = text(paint(call, 8).rows);
 		expect(rows).toHaveLength(8);
 		expect(rows[0]?.trim()).toBe("");
@@ -84,12 +106,7 @@ describe("tool block viewport allocation", () => {
 
 	it("keeps every row of a wrapped title", () => {
 		const name = `inspect_${"very_long_segment_".repeat(5)}end`;
-		const call = toolCall({
-			name,
-			args: { q: "x" },
-			result: { content: [{ type: "text", text: lines("line", 30) }] },
-			expanded: true,
-		});
+		const call = expanded(name, { q: "x" }, lines("line", 30));
 		const rows = text(paint(call, 8).rows);
 		expect(rows).toHaveLength(8);
 		// The title wraps past the first row; its tail must stay above the newest output.
@@ -104,17 +121,7 @@ describe("tool block viewport allocation", () => {
 			rows: () => ({ rows: anchoredRows("\x1bPq~\x1b\\", 4), columns: 8, state: "image" }),
 			cell: () => ({ w: 10, h: 20 }),
 		};
-		const call = toolCall({
-			name: "bash",
-			args: { command: "echo hi" },
-			result: {
-				content: [
-					{ type: "text", text: lines("out", 30) },
-					{ type: "image", data: PNG, mimeType: "image/png" },
-				],
-			},
-			expanded: true,
-		});
+		const call = expanded("bash", { command: "echo hi" }, lines("out", 30), true);
 
 		// The untitled frame's edge and command, then three tail rows: the 4-row image cannot fit, so it is
 		// dropped whole with its blank separator, and the rows above it fill in.
@@ -140,17 +147,7 @@ describe("tool block viewport allocation", () => {
 			},
 			cell: () => ({ w: 10, h: 20 }),
 		};
-		const call = toolCall({
-			name: "bash",
-			args: { command: "x" },
-			result: {
-				content: [
-					{ type: "text", text: lines("out", 30) },
-					{ type: "image", data: PNG, mimeType: "image/png" },
-				],
-			},
-			expanded: true,
-		});
+		const call = expanded("bash", { command: "x" }, lines("out", 30), true);
 
 		// Head plus two tail rows: exactly the room the two reserved rows would take.
 		const rows = paint(call, 3, images).rows;
@@ -163,15 +160,7 @@ describe("tool block viewport allocation", () => {
 	it("keeps a tinted image's reserved rows with its draw row in a boxed legacy card", () => {
 		// An extension's rows: text, then a SIXEL-style image (three reserved rows, the draw on the last).
 		const drawn = [...lines("text", 10).split("\n"), ...anchoredRows("\x1bPq~\x1b\\", 4)];
-		const call = new ToolCall({
-			id: "call-legacy",
-			name: "ext_tool",
-			args: {},
-			presenter: legacyPresenter({ renderResult: () => ({ render: () => drawn }) }, defaultPresenter),
-		});
-		call.setArgsComplete();
-		call.setExecutionStarted();
-		call.updateResult({ content: [{ type: "text", text: "ok" }] }, false);
+		const call = legacy(drawn);
 
 		// The box tints every row, the reserved ones too; the draw still moves up three rows. Six rows fit
 		// pad, the first text row and the whole image (the blank bottom pad spends no room); five leave no
@@ -192,15 +181,7 @@ describe("tool block viewport allocation", () => {
 
 	it("spends no room on a tinted pending image's reserved rows in a boxed legacy card", () => {
 		const drawn = [...lines("text", 10).split("\n"), ...reservedRows(3)];
-		const call = new ToolCall({
-			id: "call-legacy-pending",
-			name: "ext_tool",
-			args: {},
-			presenter: legacyPresenter({ renderResult: () => ({ render: () => drawn }) }, defaultPresenter),
-		});
-		call.setArgsComplete();
-		call.setExecutionStarted();
-		call.updateResult({ content: [{ type: "text", text: "ok" }] }, false);
+		const call = legacy(drawn);
 
 		const rows = text(paint(call, 5).rows);
 		expect(rows).toHaveLength(5);
@@ -211,15 +192,7 @@ describe("tool block viewport allocation", () => {
 	it("keeps a scaled heading's spacer row under it in a boxed legacy card", () => {
 		// A 2x OSC 66 heading takes its own row and the blank one under it.
 		const drawn = [...lines("text", 10).split("\n"), textSized("Title", { scale: 2, widthCells: 10 }), "", "after"];
-		const call = new ToolCall({
-			id: "call-legacy-sized",
-			name: "ext_tool",
-			args: {},
-			presenter: legacyPresenter({ renderResult: () => ({ render: () => drawn }) }, defaultPresenter),
-		});
-		call.setArgsComplete();
-		call.setExecutionStarted();
-		call.updateResult({ content: [{ type: "text", text: "ok" }] }, false);
+		const call = legacy(drawn);
 
 		const rows = paint(call, 5).rows;
 		expect(rows).toHaveLength(5);
@@ -230,12 +203,7 @@ describe("tool block viewport allocation", () => {
 
 	it("keeps every row of a wrapped search header", () => {
 		const pattern = `needle_${"long_pattern_segment_".repeat(5)}end`;
-		const call = toolCall({
-			name: "grep",
-			args: { pattern, path: "packages/coding-agent/src" },
-			result: { content: [{ type: "text", text: lines("match.ts", 30) }] },
-			expanded: true,
-		});
+		const call = expanded("grep", { pattern, path: "packages/coding-agent/src" }, lines("match.ts", 30));
 		const full = text(paint(call, undefined).rows).filter(row => row.trim().length > 0);
 		const head = full.findIndex(row => row.includes("match.ts"));
 		expect(head).toBeGreaterThan(1);

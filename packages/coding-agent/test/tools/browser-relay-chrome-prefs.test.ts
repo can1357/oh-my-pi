@@ -22,61 +22,29 @@ const SEED = Buffer.from(
 );
 const DEVICE = "C0A0242B-31F5-5C2A-99E2-61A95E95FFC1";
 
+const API_PERMISSIONS =
+	"alarms debugger downloads nativeMessaging notifications storage tabs unlimitedStorage tabGroups scripting offscreen sidePanel";
+const PERMISSIONS: JsonValue = {
+	api: API_PERMISSIONS.split(" "),
+	explicit_host: ["<all_urls>"],
+	manifest_permissions: [],
+	scriptable_host: [],
+};
+
 /** Record Chrome itself wrote for the relay folder (unpacked, manual load), used as a hash regression. */
 const RELAY_RECORD: JsonValue = {
 	account_extension_type: 0,
-	active_permissions: {
-		api: [
-			"alarms",
-			"debugger",
-			"downloads",
-			"nativeMessaging",
-			"notifications",
-			"storage",
-			"tabs",
-			"unlimitedStorage",
-			"tabGroups",
-			"scripting",
-			"offscreen",
-			"sidePanel",
-		],
-		explicit_host: ["<all_urls>"],
-		manifest_permissions: [],
-		scriptable_host: [],
-	},
+	active_permissions: PERMISSIONS,
 	commands: {
-		_execute_action: {
-			was_assigned: true,
-		},
-		"toggle-side-panel": {
-			suggested_key: "Command+E",
-			was_assigned: true,
-		},
+		_execute_action: { was_assigned: true },
+		"toggle-side-panel": { suggested_key: "Command+E", was_assigned: true },
 	},
 	content_settings: [],
 	creation_flags: 32806,
 	disable_reasons: [],
 	first_install_time: "13439648642412859",
 	from_webstore: false,
-	granted_permissions: {
-		api: [
-			"alarms",
-			"debugger",
-			"downloads",
-			"nativeMessaging",
-			"notifications",
-			"storage",
-			"tabs",
-			"unlimitedStorage",
-			"tabGroups",
-			"scripting",
-			"offscreen",
-			"sidePanel",
-		],
-		explicit_host: ["<all_urls>"],
-		manifest_permissions: [],
-		scriptable_host: [],
-	},
+	granted_permissions: PERMISSIONS,
 	incognito_content_settings: [],
 	incognito_preferences: {},
 	install_time_for_action_metric: "13439648642414176",
@@ -92,6 +60,18 @@ const RELAY_RECORD: JsonValue = {
 	was_pinned_by_default: true,
 	withholding_permissions: false,
 };
+/** `browser.show_home_button = false` as authenticated by a profile on DEVICE under SEED. */
+const HOME_BUTTON_MAC = "6C8ECEFCB963DE7248577B0105A76C942F6EA574028474F3E822873CF6FA7622";
+
+/** Runs `run` with a fresh temp directory, removing it after. */
+async function withTempDir(run: (dir: string) => Promise<void>): Promise<void> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-chrome-prefs-"));
+	try {
+		await run(dir);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+}
 
 describe("chromiumJson", () => {
 	test("prunes empty containers, orders fields, and escapes only Chromium's special characters", () => {
@@ -141,38 +121,16 @@ async function writePak(file: string, payloads: Buffer[]): Promise<void> {
 }
 
 describe("discoverSeed", () => {
-	test("recovers the seed from a resource pack using the profile's own authenticators", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seed-"));
-		try {
+	const samples: AuthenticatorSample[] = [{ path: "browser.show_home_button", mac: HOME_BUTTON_MAC }];
+
+	test("recovers the seed from a resource pack using the profile's own authenticators, or rejects a pack without it", async () => {
+		await withTempDir(async dir => {
 			const pak = path.join(dir, "resources.pak");
 			await writePak(pak, [Buffer.from("noise"), SEED]);
-			const samples: AuthenticatorSample[] = [
-				{
-					path: "browser.show_home_button",
-					mac: "6C8ECEFCB963DE7248577B0105A76C942F6EA574028474F3E822873CF6FA7622",
-				},
-			];
 			expect((await discoverSeed([pak], DEVICE, samples)).equals(SEED)).toBe(true);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
-
-	test("rejects a pack that carries no matching seed", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seed-"));
-		try {
-			const pak = path.join(dir, "resources.pak");
 			await writePak(pak, [Buffer.from("not-the-seed")]);
-			const samples: AuthenticatorSample[] = [
-				{
-					path: "browser.show_home_button",
-					mac: "6C8ECEFCB963DE7248577B0105A76C942F6EA574028474F3E822873CF6FA7622",
-				},
-			];
 			await expect(discoverSeed([pak], DEVICE, samples)).rejects.toThrow("Could not recover");
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		});
 	});
 });
 
@@ -207,10 +165,9 @@ describe("registerUnpackedExtension", () => {
 		// on Linux), and macOS's encrypted hashes need the login keychain's Chrome Safe Storage key.
 		vi.spyOn(authenticators, "deviceId").mockResolvedValue(DEVICE);
 		vi.spyOn(oscrypt, "encryptString").mockImplementation((_service, data) => data.toString("base64"));
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-profile-"));
-		const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-extension-"));
-		const profileDir = path.join(dir, "Default");
-		try {
+		await withTempDir(async dir => {
+			const extensionDir = path.join(dir, "extension");
+			const profileDir = path.join(dir, "Default");
 			await fs.mkdir(profileDir);
 			await Bun.write(
 				path.join(extensionDir, "manifest.json"),
@@ -226,7 +183,7 @@ describe("registerUnpackedExtension", () => {
 					extensions: { settings: {}, ui: { developer_mode: false } },
 					protection: {
 						macs: {
-							browser: { show_home_button: "6C8ECEFCB963DE7248577B0105A76C942F6EA574028474F3E822873CF6FA7622" },
+							browser: { show_home_button: HOME_BUTTON_MAC },
 							extensions: {
 								ui: { developer_mode: authenticator(SEED, DEVICE, "extensions.ui.developer_mode", false) },
 							},
@@ -239,11 +196,7 @@ describe("registerUnpackedExtension", () => {
 				{ ...browser, resourceDirs: [dir] },
 				profileDir,
 				"abcdefghijklmnopabcdefghijklmnop",
-				{
-					location: 4,
-					path: extensionDir,
-					disable_reasons: [],
-				},
+				{ location: 4, path: extensionDir, disable_reasons: [] },
 			);
 			expect(result.protected).toBe(true);
 			expect(result.authenticators).toBe(process.platform === "darwin" ? "hmac+encrypted" : "hmac");
@@ -260,9 +213,6 @@ describe("registerUnpackedExtension", () => {
 			);
 			expect(written.protection.super_mac).toBe(authenticator(SEED, DEVICE, "", macs as JsonValue));
 			expect(await Bun.file(`${secureFile}.omp-backup`).exists()).toBe(true);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-			await fs.rm(extensionDir, { recursive: true, force: true });
-		}
+		});
 	});
 });

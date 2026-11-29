@@ -394,6 +394,11 @@
 		}
 		return Object.freeze(frame);
 	};
+	// Option names each intent helper (`tab.act`, `tab.expect`) takes, mapped to the host call's parameter names.
+	const intentOptions = {
+		act: { fill: "fill", select: "select", threshold: "threshold", dryRun: "dry_run" },
+		expect: { threshold: "threshold" },
+	};
 	const makeTab = name => {
 		const tab = {};
 		Object.defineProperty(tab, "name", { value: name, enumerable: true });
@@ -420,6 +425,26 @@
 		tab.frame = selector => makeFrame(name, selector);
 		tab.observe = (...args) =>
 			callValue(name, [{ method: "observe", args: encodeArgs("tab helper argument", args) }]).then(withPrintForm);
+		const intentCall = async (method, field, text, options) => {
+			if (typeof text !== "string" || text.trim() === "") {
+				throw new TypeError(`tab.${method}() expects a non-empty ${field} string`);
+			}
+			const opts = validateOptions(`tab.${method}`, options);
+			const parameters = { name, [field]: text };
+			for (const key in opts) {
+				const parameter = intentOptions[method][key];
+				if (parameter === undefined) {
+					throw new TypeError(
+						`tab.${method}() has no option "${key}"; it takes ${Object.keys(intentOptions[method]).join(", ")}`,
+					);
+				}
+				if (opts[key] !== undefined) parameters[parameter] = opts[key];
+			}
+			const details = await invoke(method, parameters);
+			return details.value;
+		};
+		tab.act = (intent, options) => intentCall("act", "intent", intent, options);
+		tab.expect = (condition, options) => intentCall("expect", "condition", condition, options);
 		tab.run = async (fnOrCode, options) => {
 			if (typeof fnOrCode !== "function" && typeof fnOrCode !== "string") {
 				throw new TypeError("tab.run() expects a function or code string");

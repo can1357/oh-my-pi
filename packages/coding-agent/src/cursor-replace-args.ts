@@ -14,13 +14,16 @@ const CURSOR_STRREPLACE_MCP_NAMES = new Set([
 	"Edit",
 ]);
 
-function stringArg(args: Record<string, unknown>, key: string): string | undefined {
-	const value = args[key];
-	return typeof value === "string" ? value : undefined;
-}
+const OLD_KEYS = ["old_string", "old_str", "old_text", "oldString", "oldText"];
+const NEW_KEYS = ["new_string", "new_str", "new_text", "newString", "newText"];
 
-export function isCursorStrReplaceMcpName(name: string): boolean {
-	return CURSOR_STRREPLACE_MCP_NAMES.has(name);
+/** First string value among `keys`, in priority order. */
+function stringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
+	for (const key of keys) {
+		const value = args[key];
+		if (typeof value === "string") return value;
+	}
+	return undefined;
 }
 
 /**
@@ -30,21 +33,11 @@ export function isCursorStrReplaceMcpName(name: string): boolean {
  * them instead of inventing an empty edit.
  */
 export function normalizeCursorReplaceArgs(args: Record<string, unknown>): Record<string, unknown> {
-	const path = stringArg(args, "path");
-	const old_string =
-		stringArg(args, "old_string") ??
-		stringArg(args, "old_str") ??
-		stringArg(args, "old_text") ??
-		stringArg(args, "oldString") ??
-		stringArg(args, "oldText");
-	const new_string =
-		stringArg(args, "new_string") ??
-		stringArg(args, "new_str") ??
-		stringArg(args, "new_text") ??
-		stringArg(args, "newString") ??
-		stringArg(args, "newText");
-	const replaceAll = args.replace_all ?? args.replaceAll;
+	const path = stringArg(args, ["path"]);
+	const old_string = stringArg(args, OLD_KEYS);
+	const new_string = stringArg(args, NEW_KEYS);
 	if (path === undefined || old_string === undefined || new_string === undefined) return args;
+	const replaceAll = args.replace_all ?? args.replaceAll;
 	return {
 		path,
 		old_string,
@@ -62,20 +55,8 @@ export function normalizeCursorReplaceArgs(args: Record<string, unknown>): Recor
  * fallback: our tool name plus the server's schema.
  */
 export function cursorMcpPrefersReplaceEdit(name: string, args: Record<string, unknown>): boolean {
-	if (isCursorStrReplaceMcpName(name)) return true;
+	if (CURSOR_STRREPLACE_MCP_NAMES.has(name)) return true;
 	if (name !== "edit") return false;
 	if (typeof args.input === "string" || typeof args._input === "string") return false;
-	const old_string =
-		stringArg(args, "old_string") ??
-		stringArg(args, "old_str") ??
-		stringArg(args, "old_text") ??
-		stringArg(args, "oldString") ??
-		stringArg(args, "oldText");
-	const new_string =
-		stringArg(args, "new_string") ??
-		stringArg(args, "new_str") ??
-		stringArg(args, "new_text") ??
-		stringArg(args, "newString") ??
-		stringArg(args, "newText");
-	return old_string !== undefined && new_string !== undefined;
+	return stringArg(args, OLD_KEYS) !== undefined && stringArg(args, NEW_KEYS) !== undefined;
 }

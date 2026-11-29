@@ -54,10 +54,7 @@ function buildRuntime(candidate: PythonRuntime, installDir: string): WorkerRunti
 		const value = candidate.env[key];
 		if (typeof value === "string") env[key] = value;
 	}
-	env.PYTHONUNBUFFERED = "1";
-	env.PYTHONIOENCODING = "utf-8";
-	env.IDADIR = installDir;
-	const idaUsr = $env.IDAUSR;
-	if (idaUsr) env.IDAUSR = idaUsr;
+	Object.assign(env, { PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8", IDADIR: installDir });
+	if ($env.IDAUSR) env.IDAUSR = $env.IDAUSR;
 	return { pythonPath: candidate.pythonPath, env };
 }
