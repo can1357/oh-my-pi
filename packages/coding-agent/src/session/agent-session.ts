@@ -5986,6 +5986,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await this.#recovery.discardPendingClassifierRefusalReminders();
 						return { status: "skipped", reason: "session-unavailable" };
 					}
+					if (
+						ownsClassifierRefusalReminders &&
+						lastMessage?.role === "assistant" &&
+						lastMessage.stopReason !== "error" &&
+						lastMessage.stopReason !== "aborted"
+					) {
+						this.#recovery.clearPendingClassifierRefusalReminders();
+					}
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;

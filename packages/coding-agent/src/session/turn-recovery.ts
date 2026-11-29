@@ -28,7 +28,14 @@ import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-cred
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import {
+	escapeXmlText,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	prompt,
+	sleepLong,
+	sleepUntil,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -875,12 +882,7 @@ export class TurnRecovery {
 					type: "text",
 					text: partialText
 						? prompt.render(classifierRefusalContinueTemplate, {
-								partialText: partialText
-									.replaceAll("&", "&amp;")
-									.replaceAll("<", "&lt;")
-									.replaceAll(">", "&gt;")
-									.replaceAll('"', "&quot;")
-									.replaceAll("'", "&apos;"),
+								partialText: escapeXmlText(partialText),
 								retryCount: this.#classifierRefusalContinueCount,
 								maxRetries: maxContinuations,
 							})
@@ -924,6 +926,10 @@ export class TurnRecovery {
 
 	hasPendingClassifierRefusalReminders(): boolean {
 		return this.#activeClassifierRefusalReminders.length > 0;
+	}
+
+	clearPendingClassifierRefusalReminders(): void {
+		this.#activeClassifierRefusalReminders = [];
 	}
 
 	async waitForPendingReminderCleanup(): Promise<void> {

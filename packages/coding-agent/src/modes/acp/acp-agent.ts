@@ -3051,20 +3051,26 @@ export class AcpAgent implements Agent {
 				const rawText = this.#extractReplayContent(message.content, undefined)
 					.map(block => (block.type === "text" ? block.text : ""))
 					.join("");
-				const match = /<work-already-shown>\n([\s\S]*?)\n<\/work-already-shown>/.exec(rawText);
-				if (!match?.[1]) return [];
-				const carriedText = match[1]
-					.replaceAll("&lt;", "<")
-					.replaceAll("&gt;", ">")
-					.replaceAll("&quot;", '"')
-					.replaceAll("&apos;", "'")
-					.replaceAll("&amp;", "&");
-				return this.#wrapReplayContent(
-					sessionId,
-					[{ type: "text", text: carriedText }],
-					"agent_message_chunk",
-					crypto.randomUUID(),
-				);
+				const isRefusalReminder =
+					rawText.includes("<system-injection>") &&
+					(rawText.includes("<work-already-shown>") ||
+						rawText.includes("Continue the unfinished task from its next concrete step."));
+				if (isRefusalReminder) {
+					const match = /<work-already-shown>\n([\s\S]*?)\n<\/work-already-shown>/.exec(rawText);
+					if (!match?.[1]) return [];
+					const carriedText = match[1]
+						.replaceAll("&lt;", "<")
+						.replaceAll("&gt;", ">")
+						.replaceAll("&quot;", '"')
+						.replaceAll("&apos;", "'")
+						.replaceAll("&amp;", "&");
+					return this.#wrapReplayContent(
+						sessionId,
+						[{ type: "text", text: carriedText }],
+						"agent_message_chunk",
+						crypto.randomUUID(),
+					);
+				}
 			}
 			return this.#wrapReplayContent(
 				sessionId,
