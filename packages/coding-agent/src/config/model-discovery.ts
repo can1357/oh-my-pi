@@ -1517,18 +1517,18 @@ export async function discoverLiteLLMModels(
 			}
 			return response;
 		};
-		const models = await withTimeoutSignal(timeoutMs, signal =>
-			fetchLiteLLMRichModels<Api>({
-				api: providerConfig.api,
-				provider: providerConfig.provider,
-				baseUrl,
-				headers: h,
-				fetch: authAwareFetch,
-				referenceResolver: resolveReference,
-				resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, providerConfig.api),
-				signal,
-			}),
-		);
+		// `timeoutMs` (not an outer race) lets a slow later endpoint fail on its
+		// own while metadata from the endpoints that already answered survives.
+		const models = await fetchLiteLLMRichModels<Api>({
+			api: providerConfig.api,
+			provider: providerConfig.provider,
+			baseUrl,
+			headers: h,
+			fetch: authAwareFetch,
+			referenceResolver: resolveReference,
+			resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, providerConfig.api),
+			timeoutMs,
+		});
 		if (authError && models === null) {
 			throw authError;
 		}
