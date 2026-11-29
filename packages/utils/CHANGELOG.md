@@ -8,6 +8,12 @@
 
 ### Added
 
+- Added `writeTarArchive` to write a plain tar one member at a time, streaming `Blob` members such as `Bun.file` instead of building the archive in memory ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `ArchiveReader.readFileChunks` to read an archive member in chunks, at most 1 MiB at a time from a plain tar ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time; it truncates an existing file and creates missing parent directories ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
+- Added `heldFileSource(handle)` to read archive byte ranges from an open file handle even if the path now points to a different file; the caller closes the handle ([#20833](https://github.com/can1357/oh-my-pi/pull/20833) by [@sjawhar](https://github.com/sjawhar))
 - Added `prompt.fragment`, `prompt.doc` and named `{% block %}` anchors for composing prompts from fragments, plus `prompt.filter` for custom template filters.
 - Added the `convertEol` option to the `vterm` terminal, as in xterm: each `\n` also returns the cursor to column 0, and `discardScrollback()` for readers that copy rows out as they scroll off the screen.
 - Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
