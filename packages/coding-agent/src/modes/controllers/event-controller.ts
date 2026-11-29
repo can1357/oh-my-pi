@@ -589,6 +589,19 @@ export class EventController {
 		this.#liveIrcCards.clear();
 	}
 
+	/** Forget the current turn's tool-call bookkeeping: timeline cards, streamed-call routing, and reply blocks. */
+	#clearTurnToolCalls(): void {
+		this.#toolTimelineComponents.clear();
+		this.#streamedToolCallIdByIndex.clear();
+		this.#pendingStreamPreviews.clear();
+		this.#retractedToolCallIds.clear();
+		this.#executionStartedCallIds.clear();
+		this.#syntheticFailureCards.clear();
+		this.#orphanedToolCompletions.clear();
+		this.#postToolAssistantComponents.clear();
+		this.#toolReplyBlocks.clear();
+	}
+
 	/** Close the open read group to new reads; it settles once no read in it is pending. */
 	#resetReadGroup(): void {
 		const group = this.#lastReadGroup;
@@ -1283,15 +1296,7 @@ export class EventController {
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
 		this.#resetToolIntents();
-		this.#toolTimelineComponents.clear();
-		this.#streamedToolCallIdByIndex.clear();
-		this.#pendingStreamPreviews.clear();
-		this.#retractedToolCallIds.clear();
-		this.#executionStartedCallIds.clear();
-		this.#syntheticFailureCards.clear();
-		this.#orphanedToolCompletions.clear();
-		this.#postToolAssistantComponents.clear();
-		this.#toolReplyBlocks.clear();
+		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
 		this.#settledBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
@@ -2709,16 +2714,8 @@ export class EventController {
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#priorTurnToolComponents = new Map(this.#toolTimelineComponents);
-		this.#toolTimelineComponents.clear();
-		this.#streamedToolCallIdByIndex.clear();
-		this.#pendingStreamPreviews.clear();
-		this.#retractedToolCallIds.clear();
-		this.#executionStartedCallIds.clear();
+		this.#clearTurnToolCalls();
 		this.#resetToolIntents();
-		this.#syntheticFailureCards.clear();
-		this.#orphanedToolCompletions.clear();
-		this.#postToolAssistantComponents.clear();
-		this.#toolReplyBlocks.clear();
 		this.#resetReadGroup();
 		// The turn is over: nothing else lands this turn, so the waiting poll is
 		// final history — seal it instead of letting its spinner tick while idle.
