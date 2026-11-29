@@ -196,6 +196,7 @@ interface HostHarness {
 interface HostReplicationSource {
 	getSessionId(): string;
 	getCwd(): string;
+	getEntry(id: string): SessionEntry | undefined;
 	snapshotForReplication(): { header: HostSnapshot["header"]; entries: readonly SessionEntry[] };
 	onEntryAppended?: ((entry: SessionEntry) => void) | undefined;
 }
@@ -204,6 +205,7 @@ function makeHostContext(snapshot: HostSnapshot): HostHarness {
 	return makeHostHarness({
 		getSessionId: () => snapshot.header.id,
 		getCwd: () => snapshot.header.cwd,
+		getEntry: id => snapshot.entries.find(entry => entry.id === id),
 		snapshotForReplication: () => snapshot,
 		onEntryAppended: undefined,
 	});
