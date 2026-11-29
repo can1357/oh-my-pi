@@ -17,6 +17,7 @@ import {
 	MATCH_TIER,
 	McpMentionSource,
 	SshMentionSource,
+	type MatchTier,
 	type MentionItem,
 	type MentionQuery,
 	type MentionSource,
@@ -37,11 +38,13 @@ import * as githubCache from "../../src/tools/github-cache";
 import { Composer } from "../../src/ui/composer/composer";
 import { key, sendKey } from "../ui/composer/harness";
 
+type Category = MentionItem["category"];
+
 function fakeItem(
-	category: MentionItem["category"],
+	category: Category,
 	id: string,
 	label: string,
-	tier: MentionItem["tier"],
+	tier: MatchTier,
 	extra?: Partial<MentionItem>,
 ): MentionItem {
 	return {
@@ -56,14 +59,45 @@ function fakeItem(
 	};
 }
 
+/** A source result over `items`: best tier and total derived from them unless overridden. */
+function res(category: Category, items: MentionItem[], extra?: Partial<MentionSourceResult>): MentionSourceResult {
+	const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+	return { category, items, bestTier, total: items.length, available: true, ...extra };
+}
+
+/** A synchronous source that always answers `items`. */
+function staticSource(
+	id: Category,
+	label: string,
+	items: MentionItem[],
+	extra?: Partial<MentionSourceResult>,
+): MentionSource {
+	return { id, label, querySync: () => res(id, items, extra) };
+}
+
+const opusEffort = (supported: Effort[]) => ({
+	modelEffort: {
+		selector: "anthropic/claude-opus-4-6",
+		displayName: "Claude Opus 4.6",
+		supported,
+		selected: "auto" as const,
+		provider: "anthropic",
+	},
+});
+const ask = (text: string): MentionQuery => parseMentionQuery(text)!;
+const inserts = (r: { items: readonly MentionItem[] } | null | undefined) => r?.items.map(item => item.insertText);
+const signal = () => new AbortController().signal;
+
 it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
 	const temp = TempDir.createSync("@pi-session-mentions-");
 	const cwd = temp.path();
 	const indexed = "01900000-0000-7000-8000-000000000001";
 	const unindexed = "01900000-0000-7000-8000-000000000002";
-	const sessionDir = spyOn(sessionPaths, "sessionDirForCwd").mockReturnValue(cwd);
-	const titles = spyOn(sessionIndex, "listSessionTitles").mockReturnValue(new Map([[indexed, "Indexed session"]]));
-	const recordTitles = spyOn(sessionIndex, "recordSessionTitles").mockImplementation(() => {});
+	const spies = [
+		spyOn(sessionPaths, "sessionDirForCwd").mockReturnValue(cwd),
+		spyOn(sessionIndex, "listSessionTitles").mockReturnValue(new Map([[indexed, "Indexed session"]])),
+		spyOn(sessionIndex, "recordSessionTitles").mockImplementation(() => {}),
+	];
 	try {
 		for (const [id, title] of [
 			[indexed, "Indexed session"],
@@ -75,133 +109,68 @@ it("lists cross-project peers before indexed and unindexed history, even when hi
 				`${JSON.stringify({ type: "session", id, cwd, title, timestamp })}\n`,
 			);
 		}
-		const query = parseMentionQuery("@chat:Indexed");
-		if (!query) throw new Error("Expected a session mention query");
+		const other: MeshPeer = {
+			pid: 4812,
+			project: "/work/other",
+			title: "Reindexed",
+			sessionFile: null,
+			status: "idle",
+			agents: [],
+		};
 		const source = new ChatMentionSource({
 			getCwd: () => cwd,
-			mesh: () => ({
-				project: cwd,
-				peers: ({ allProjects } = {}) =>
-					allProjects
-						? [
-								{
-									pid: 4812,
-									project: "/work/other",
-									title: "Reindexed",
-									sessionFile: null,
-									status: "idle",
-									agents: [],
-								},
-							]
-						: [],
-			}),
+			mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
 		});
 		await source.warm();
-		expect(source.querySync(query).items.map(item => item.insertText)).toEqual([
-			"agent://4812",
-			`session://${indexed}`,
-		]);
-		const refined = await source.queryAsync(query, new AbortController().signal);
-		expect(refined?.items.map(item => item.insertText)).toEqual([
+		const query = ask("@chat:Indexed");
+		expect(inserts(source.querySync(query))).toEqual(["agent://4812", `session://${indexed}`]);
+		expect(inserts(await source.queryAsync(query, signal()))).toEqual([
 			"agent://4812",
 			`session://${indexed}`,
 			`session://${unindexed}`,
 		]);
-		const historyOnly = source.querySync(parseMentionQuery("@chat:Unindexed")!);
-		expect(historyOnly.items.map(item => item.insertText)).toEqual([`session://${unindexed}`]);
+		expect(inserts(source.querySync(ask("@chat:Unindexed")))).toEqual([`session://${unindexed}`]);
 	} finally {
-		recordTitles.mockRestore();
-		titles.mockRestore();
-		sessionDir.mockRestore();
+		for (const spy of spies) spy.mockRestore();
 		await temp.remove();
 	}
 });
 
 describe("parseMentionQuery", () => {
-	it("routes @, ^, and #<N> into unified mention queries with proper syntax locks", () => {
-		const bareAt = parseMentionQuery("ask @");
-		expect(bareAt).toMatchObject({
-			trigger: "@",
-			prefix: "@",
-			query: "",
-		});
-		expect(bareAt?.syntaxLock).toBeUndefined();
-		expect(parseMentionQuery("ask ^opus:h")).toMatchObject({
-			trigger: "^",
-			prefix: "^opus:h",
-			query: "opus",
-			syntaxLock: "models",
-			modelEffortSuffix: "h",
-		});
-		expect(parseMentionQuery("see #3164")).toMatchObject({
-			trigger: "#",
-			prefix: "#3164",
-			query: "3164",
-			syntaxLock: "vcs",
-			subKind: "github",
-		});
-		expect(parseMentionQuery("see pr #42")).toMatchObject({
-			trigger: "#",
-			prefix: "pr #42",
-			query: "42",
-			syntaxLock: "vcs",
-			subKind: "pr",
-		});
+	const hints = {
+		isKnownProvider: (head: string) => head === "anthropic",
+		isKnownDir: (head: string) => head === "src",
+	};
+
+	it.each<[string, Partial<MentionQuery>]>([
+		["ask @", { trigger: "@", prefix: "@", query: "" }],
+		["ask ^opus:h", { trigger: "^", prefix: "^opus:h", query: "opus", syntaxLock: "models", modelEffortSuffix: "h" }],
+		["see #3164", { trigger: "#", prefix: "#3164", query: "3164", syntaxLock: "vcs", subKind: "github" }],
+		["see pr #42", { trigger: "#", prefix: "pr #42", query: "42", syntaxLock: "vcs", subKind: "pr" }],
+		["@chat:auth", { syntaxLock: "chat", query: "auth" }],
+		["@m:opus:high", { syntaxLock: "models", query: "opus", modelEffortSuffix: "high" }],
+		["@git:main", { syntaxLock: "vcs", query: "main" }],
+		["@git:branch:feat/x", { syntaxLock: "vcs", subKind: "branch", query: "feat/x" }],
+		["@git:diff:", { syntaxLock: "vcs", subKind: "diff", query: "" }],
+		["@git:pr:opus", { syntaxLock: "vcs", subKind: "pr", query: "opus" }],
+		["@git:#12", { syntaxLock: "vcs", subKind: "github", query: "12" }],
+		["@#99", { syntaxLock: "vcs", subKind: "github", query: "99" }],
+		["@mcp:notes", { syntaxLock: "mcp", query: "notes" }],
+		["@ssh:prod", { syntaxLock: "ssh", query: "prod" }],
+		["@composer.tsx:42-80", { syntaxLock: "files", query: "composer.tsx", fileLineSuffix: ":42-80" }],
+		["@a1b2c3d", { syntaxLock: "vcs", query: "a1b2c3d" }],
+		["@./x", { syntaxLock: "files", query: "./x" }],
+	])("parses %p", (text, expected) => {
+		expect(parseMentionQuery(text)).toMatchObject(expected);
 	});
 
-	it("handles explicit namespaces, line ranges, hex SHAs, and provider-vs-directory slash disambiguation", () => {
-		expect(parseMentionQuery("@chat:auth")).toMatchObject({ syntaxLock: "chat", query: "auth" });
-		expect(parseMentionQuery("@p2p:auth")?.syntaxLock).toBeUndefined();
-		expect(parseMentionQuery("@ses:auth")?.syntaxLock).toBeUndefined();
-		expect(parseMentionQuery("@m:opus:high")).toMatchObject({
-			syntaxLock: "models",
-			query: "opus",
-			modelEffortSuffix: "high",
-		});
-		expect(parseMentionQuery("@git:main")).toMatchObject({ syntaxLock: "vcs", query: "main" });
-		expect(parseMentionQuery("@git:branch:feat/x")).toMatchObject({
-			syntaxLock: "vcs",
-			subKind: "branch",
-			query: "feat/x",
-		});
-		expect(parseMentionQuery("@git:diff:")).toMatchObject({ syntaxLock: "vcs", subKind: "diff", query: "" });
-		expect(parseMentionQuery("@git:pr:opus")).toMatchObject({ syntaxLock: "vcs", subKind: "pr", query: "opus" });
-		expect(parseMentionQuery("@git:#12")).toMatchObject({ syntaxLock: "vcs", subKind: "github", query: "12" });
-		expect(parseMentionQuery("@mcp:notes")).toMatchObject({ syntaxLock: "mcp", query: "notes" });
-		expect(parseMentionQuery("@ssh:prod")).toMatchObject({ syntaxLock: "ssh", query: "prod" });
-		// The Git namespace carries PRs and issues: `@pr:` and `@iss:` no longer exist.
-		expect(parseMentionQuery("@pr:")?.syntaxLock).toBeUndefined();
-		expect(parseMentionQuery("@iss:")?.syntaxLock).toBeUndefined();
-		expect(parseMentionQuery("@#99")).toMatchObject({
-			syntaxLock: "vcs",
-			subKind: "github",
-			query: "99",
-		});
-		expect(parseMentionQuery("@composer.tsx:42-80")).toMatchObject({
-			syntaxLock: "files",
-			query: "composer.tsx",
-			fileLineSuffix: ":42-80",
-		});
-		expect(parseMentionQuery("@a1b2c3d")).toMatchObject({
-			syntaxLock: "vcs",
-			query: "a1b2c3d",
-		});
-
-		const hints = {
-			isKnownProvider: (head: string) => head === "anthropic",
-			isKnownDir: (head: string) => head === "src",
-		};
+	it("leaves removed or unknown tokens unlocked, disambiguates slashes by hints, and ignores prose", () => {
+		// `@pr:`/`@iss:` moved into Git; `@f:` gave way to path syntax.
+		for (const text of ["ask @", "@p2p:auth", "@ses:auth", "@pr:", "@iss:", "@f:"])
+			expect(parseMentionQuery(text)?.syntaxLock).toBeUndefined();
 		expect(parseMentionQuery("@anthropic/opus", hints)?.syntaxLock).toBe("models");
 		expect(parseMentionQuery("@src/ui", hints)?.syntaxLock).toBe("files");
 		expect(parseMentionQuery("@feat/auth", hints)?.syntaxLock).toBeUndefined();
-	});
-
-	it("locks to files by path syntax, not by the removed files token", () => {
-		expect(parseMentionQuery("@f:")?.syntaxLock).toBeUndefined();
-		expect(parseMentionQuery("@./x")).toMatchObject({ syntaxLock: "files", query: "./x" });
-	});
-
-	it("ignores embedded email addresses and plain prose", () => {
 		expect(parseMentionQuery("user@example.com")).toBeNull();
 		expect(parseMentionQuery("just typing prose")).toBeNull();
 	});
@@ -218,44 +187,24 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 	];
 
 	it("lists what Files predicts on a bare @ without locking it, beside every registered scope", () => {
-		const query: MentionQuery = { trigger: "@", prefix: "@", query: "", rawBody: "" };
-		const results: MentionSourceResult[] = [
-			{
-				category: "files",
-				items: Array.from({ length: 50 }, (_, i) => fakeItem("files", `@f${i}.ts`, `f${i}.ts`, MATCH_TIER.Medium)),
-				bestTier: MATCH_TIER.Medium,
-				total: 150,
-				available: true,
-			},
-			{
-				category: "models",
-				items: Array.from({ length: 20 }, (_, i) => fakeItem("models", `^m/${i}`, `Model ${i}`, MATCH_TIER.Medium)),
-				bestTier: MATCH_TIER.Medium,
-				total: 20,
-				available: true,
-			},
-			{
-				category: "chat",
-				items: [fakeItem("chat", "session://abc", "Auth debug", MATCH_TIER.Medium)],
-				bestTier: MATCH_TIER.Medium,
-				total: 1,
-				available: true,
-			},
-			{
-				category: "vcs",
-				items: [],
-				bestTier: MATCH_TIER.None,
-				total: 0,
-				available: false,
-			},
-		];
-
-		const out = arbitrateMentions(query, results, metas);
-		// Files alone, every one Files listed, though nothing locks the mention to it.
-		expect(out.items.map(i => i.insertText)).toEqual(Array.from({ length: 50 }, (_, i) => `@f${i}.ts`));
+		const files = Array.from({ length: 50 }, (_, i) => fakeItem("files", `@f${i}.ts`, `f${i}.ts`, MATCH_TIER.Medium));
+		const models = Array.from({ length: 20 }, (_, i) =>
+			fakeItem("models", `^m/${i}`, `Model ${i}`, MATCH_TIER.Medium),
+		);
+		const out = arbitrateMentions(
+			{ trigger: "@", prefix: "@", query: "", rawBody: "" },
+			[
+				res("files", files, { total: 150 }),
+				res("models", models),
+				res("chat", [fakeItem("chat", "session://abc", "Auth debug", MATCH_TIER.Medium)]),
+				res("vcs", [], { available: false }),
+			],
+			metas,
+		);
+		expect(inserts(out)).toEqual(files.map(item => item.insertText));
 		expect(out.palette.scope).toBeUndefined();
 		expect(out.palette.lockedScope).toBeUndefined();
-		// The scope bar Tern draws: ids, labels and icons in Tab order, a count only for 1..99 matches.
+		// Ids, labels and icons in Tab order, a count only for 1..99 matches.
 		expect(out.palette.scopes).toEqual([
 			{ id: "files", label: "Files", icon: "file" },
 			{ id: "models", label: "Models", icon: "cpu", count: 20 },
@@ -268,116 +217,82 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 
 	it("reports the scope a mention's syntax names and what is typed after the scope token", () => {
 		const palette = (text: string, sources = metas) => {
-			const { scope, typed } = arbitrateMentions(parseMentionQuery(text)!, [], sources).palette;
+			const { scope, typed } = arbitrateMentions(ask(text), [], sources).palette;
 			return { scope, typed };
 		};
 		expect(palette("@m:opus:high")).toEqual({ scope: "models", typed: "opus:high" });
 		expect(palette("@git:branch:feat")).toEqual({ scope: "git", typed: "branch:feat" });
 		expect(palette("@./src")).toEqual({ scope: "files", typed: "./src" });
 		expect(palette("^opus:h")).toEqual({ scope: "models", typed: "opus:h" });
-		// Any GitHub reference is a Git mention: `#123`, `pr #123` and `issue #123` alike.
 		expect(palette("see #3164")).toEqual({ scope: "git", typed: "3164" });
 		expect(palette("see issue #42")).toEqual({ scope: "git", typed: "42" });
 		// A category without a registered source has no scope to light.
 		expect(palette("^opus", [{ id: "files", label: "Files" }])).toEqual({ scope: undefined, typed: "opus" });
 
-		// Every GitHub reference (`@#7`, `@git:#7`, `pr #7`) narrows the same Git scope, and Git
-		// shows the merged refs-plus-GitHub match count.
-		const git: MentionSourceResult = {
-			category: "vcs",
-			items: [fakeItem("vcs", "pr://7", "#7", MATCH_TIER.Medium)],
-			bestTier: MATCH_TIER.Medium,
-			total: 7,
-			available: true,
-		};
-		const gitScope = (text: string) => {
-			const { scope, scopes } = arbitrateMentions(parseMentionQuery(text)!, [git], metas).palette;
-			return { scope, count: scopes.find(view => view.id === "git")?.count };
-		};
-		expect(gitScope("@git:")).toEqual({ scope: "git", count: 7 });
-		expect(gitScope("@#7")).toEqual({ scope: "git", count: 7 });
-		expect(gitScope("@git:#7")).toEqual({ scope: "git", count: 7 });
+		// Every GitHub reference narrows the same Git scope, which shows the merged match count.
+		const git = res("vcs", [fakeItem("vcs", "pr://7", "#7", MATCH_TIER.Medium)], { total: 7 });
+		for (const text of ["@git:", "@#7", "@git:#7"]) {
+			const { scope, scopes } = arbitrateMentions(ask(text), [git], metas).palette;
+			expect({ scope, count: scopes.find(view => view.id === "git")?.count }).toEqual({ scope: "git", count: 7 });
+		}
 	});
 
 	it("suppresses weak cross-category noise and auto-focuses a clear winner", () => {
-		const query: MentionQuery = { trigger: "@", prefix: "@opus", query: "opus", rawBody: "opus" };
-		const results: MentionSourceResult[] = [
-			{
-				category: "models",
-				items: [
+		const out = arbitrateMentions(
+			{ trigger: "@", prefix: "@opus", query: "opus", rawBody: "opus" },
+			[
+				res("models", [
 					fakeItem("models", "^anthropic/claude-opus-4-6", "Claude Opus 4.6", MATCH_TIER.Strong),
 					fakeItem("models", "^anthropic/claude-opus-4-5", "Claude Opus 4.5", MATCH_TIER.Strong),
-				],
-				bestTier: MATCH_TIER.Strong,
-				total: 2,
-				available: true,
-			},
-			{
-				category: "files",
-				items: [fakeItem("files", "@src/policy/utils/state.ts", "state.ts", MATCH_TIER.Weak)],
-				bestTier: MATCH_TIER.Weak,
-				total: 1,
-				available: true,
-			},
-		];
-
-		const out = arbitrateMentions(query, results, metas);
+				]),
+				res("files", [fakeItem("files", "@src/policy/utils/state.ts", "state.ts", MATCH_TIER.Weak)]),
+			],
+			metas,
+		);
 		expect(out.items.map(i => i.category)).toEqual(["models", "models"]);
 		expect(out.palette.lockedScope).toBe("models");
-		// The winner takes the list over; the mention is still in no scope.
 		expect(out.palette.scope).toBeUndefined();
 	});
 
 	it("keeps Files on top when tied with another strong category", () => {
-		const query: MentionQuery = { trigger: "@", prefix: "@main", query: "main", rawBody: "main" };
-		const results: MentionSourceResult[] = [
-			{
-				category: "vcs",
-				items: [fakeItem("vcs", "git://branch/main", "main", MATCH_TIER.Exact)],
-				bestTier: MATCH_TIER.Exact,
-				total: 1,
-				available: true,
-			},
-			{
-				category: "files",
-				items: [fakeItem("files", "@src/main.ts", "main.ts", MATCH_TIER.Exact)],
-				bestTier: MATCH_TIER.Exact,
-				total: 1,
-				available: true,
-			},
-		];
-
-		const out = arbitrateMentions(query, results, metas);
-		expect(out.items[0]!.category).toBe("files");
-		expect(new Set(out.items.map(i => i.category))).toEqual(new Set(["files", "vcs"]));
+		const out = arbitrateMentions(
+			{ trigger: "@", prefix: "@main", query: "main", rawBody: "main" },
+			[
+				res("vcs", [fakeItem("vcs", "git://branch/main", "main", MATCH_TIER.Exact)]),
+				res("files", [fakeItem("files", "@src/main.ts", "main.ts", MATCH_TIER.Exact)]),
+			],
+			metas,
+		);
+		expect(out.items.map(i => i.category)).toEqual(["files", "vcs"]);
 		expect(out.palette.lockedScope).toBeUndefined();
 	});
 });
 
-describe("FilesMentionSource", () => {
-	it("lists every entry of a directory a path names, past a search's depth", async () => {
-		const temp = TempDir.createSync("@pi-file-mentions-");
-		try {
-			const names = Array.from({ length: 40 }, (_, i) => `d${String(i).padStart(2, "0")}`);
-			for (const name of names) fs.mkdirSync(path.join(temp.path(), "crates", name), { recursive: true });
-			const query = parseMentionQuery("@crates/", { isKnownDir: head => head === "crates" });
-			if (!query) throw new Error("Expected a file mention query");
-			const source = new FilesMentionSource({ getBasePath: () => temp.path() });
-			const listed = await source.queryAsync(query, new AbortController().signal, () => {});
-			const out = arbitrateMentions(query, [listed!], [{ id: "files", label: "Files" }]);
-			expect(out.items.map(item => item.label)).toEqual(names.map(name => `${name}/`));
-		} finally {
-			await temp.remove();
-		}
-	});
+it("FilesMentionSource lists every entry of a directory a path names, past a search's depth", async () => {
+	const temp = TempDir.createSync("@pi-file-mentions-");
+	try {
+		const names = Array.from({ length: 40 }, (_, i) => `d${String(i).padStart(2, "0")}`);
+		for (const name of names) fs.mkdirSync(path.join(temp.path(), "crates", name), { recursive: true });
+		const query = parseMentionQuery("@crates/", { isKnownDir: head => head === "crates" })!;
+		const listed = await new FilesMentionSource({ getBasePath: () => temp.path() }).queryAsync(
+			query,
+			signal(),
+			() => {},
+		);
+		const out = arbitrateMentions(query, [listed!], [{ id: "files", label: "Files" }]);
+		expect(out.items.map(item => item.label)).toEqual(names.map(name => `${name}/`));
+	} finally {
+		await temp.remove();
+	}
 });
 
 describe("PeerMentions", () => {
+	const longTitle = "COMMIT: Very long session title that would truncate away subagent names";
 	const peers: MeshPeer[] = [
 		{
 			pid: 4812,
 			project: "/work/app",
-			title: "COMMIT: Very long session title that would truncate away subagent names",
+			title: longTitle,
 			sessionFile: null,
 			status: "idle",
 			agents: [
@@ -392,30 +307,24 @@ describe("PeerMentions", () => {
 		project: "/work/app",
 		peers: options => (options?.allProjects ? peers : peers.filter(peer => peer.project === "/work/app")),
 	};
-
 	const source = new PeerMentions({ mesh: () => mesh });
 
-	it("lists only peer sessions (never subagents) and drops parked instances from plain @", () => {
-		// Unlocked `@`: one row per live peer in this project, no `agent://<pid>/<id>` rows at all.
+	it("lists only this project's live peer sessions (never subagents) on plain @, every project's in @chat:", () => {
 		const all = source.querySync({ trigger: "@", prefix: "@", query: "", rawBody: "" });
-		expect(all.available).toBe(true);
-		expect(all.items.map(i => i.insertText)).toEqual(["agent://4812"]);
-		expect(all.items[0]!.label).toBe("COMMIT: Very long session title that would truncate away subagent names");
+		expect(inserts(all)).toEqual(["agent://4812"]);
+		expect(all.items[0]!.label).toBe(longTitle);
 		expect(all.items[0]!.pickerItem.badges?.some(b => b.text === "peer")).toBe(true);
-	});
 
-	it("includes every project's peers in @chat: (parked ones too) with their folder as the place", () => {
-		const locked = source.querySync(parseMentionQuery("@chat:")!);
-		expect(locked.items.map(i => i.insertText)).toEqual(["agent://4812", "agent://7001", "agent://7100"]);
-		expect(locked.items.find(i => i.insertText === "agent://7001")?.pickerItem.facts?.right).toBe(
-			"stencil · pid 7001",
-		);
+		const locked = source.querySync(ask("@chat:"));
+		expect(inserts(locked)).toEqual(["agent://4812", "agent://7001", "agent://7100"]);
+		expect(locked.items[1]!.pickerItem.facts?.right).toBe("stencil · pid 7001");
 	});
 });
 
 describe("GithubMentionPart (the GitHub half of Git)", () => {
-	/** A part whose cached repo and prefetched index already know `#12` is an issue, and nothing else. */
-	async function indexedPart(): Promise<GithubMentionPart> {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
 		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
@@ -432,29 +341,12 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 		]);
 		const part = new GithubMentionPart(() => "/repo");
 		// One async pass resolves the repo and reads the index; sync queries are deterministic after.
-		await part.queryAsync(parseMentionQuery("@git:#12")!, new AbortController().signal, () => {});
-		return part;
-	}
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("identifies a known number's kind from the prefetched index instead of offering both", async () => {
-		const part = await indexedPart();
-		expect(part.querySync(parseMentionQuery("@git:#12")!).items.map(i => i.insertText)).toEqual(["issue://12"]);
-
-		// The index knows nothing of `#99`: both kinds stay candidates for `gh` to resolve.
-		expect(part.querySync(parseMentionQuery("@git:#99")!).items.map(i => i.insertText)).toEqual([
-			"pr://99",
-			"issue://99",
-		]);
-	});
-
-	it("narrows @git:pr: and @git:issue: to that kind", async () => {
-		const part = await indexedPart();
-		expect(part.querySync(parseMentionQuery("@git:pr:")!).items.map(i => i.insertText)).toEqual([]);
-		expect(part.querySync(parseMentionQuery("@git:issue:")!).items.map(i => i.insertText)).toEqual(["issue://12"]);
+		await part.queryAsync(ask("@git:#12"), signal(), () => {});
+		expect(inserts(part.querySync(ask("@git:#12")))).toEqual(["issue://12"]);
+		// Unknown to the index: both kinds stay candidates.
+		expect(inserts(part.querySync(ask("@git:#99")))).toEqual(["pr://99", "issue://99"]);
+		expect(inserts(part.querySync(ask("@git:pr:")))).toEqual([]);
+		expect(inserts(part.querySync(ask("@git:issue:")))).toEqual(["issue://12"]);
 	});
 });
 
@@ -476,22 +368,15 @@ describe("McpMentionSource & SshMentionSource", () => {
 			},
 		};
 		const source = new McpMentionSource({ manager: () => manager as never });
-		const q = parseMentionQuery("@mcp:")!;
-
-		const sync = source.querySync(q);
-		expect(sync.items.map(i => i.insertText)).toEqual(["mcp://test://notes/today"]);
+		const sync = source.querySync(ask("@mcp:"));
+		expect(inserts(sync)).toEqual(["mcp://test://notes/today"]);
 		expect(sync.loading).toBe(true);
-
-		const final = await source.queryAsync(q, new AbortController().signal, () => {});
+		const final = await source.queryAsync(ask("@mcp:"), signal(), () => {});
 		expect(ensured).toEqual(["ibkr"]);
-		expect(final!.items.map(i => i.insertText)).toEqual([
-			"mcp://test://notes/today",
-			"mcp://ibkr://portfolio/positions",
-		]);
-
+		expect(inserts(final)).toEqual(["mcp://test://notes/today", "mcp://ibkr://portfolio/positions"]);
 		// Unlocked `@`: only strong label/uri matches surface, never fuzzy noise.
-		expect(source.querySync(parseMentionQuery("@pos")!).items.map(i => i.label)).toEqual(["Positions"]);
-		expect(source.querySync(parseMentionQuery("@tsn")!).items).toEqual([]);
+		expect(source.querySync(ask("@pos")).items.map(i => i.label)).toEqual(["Positions"]);
+		expect(source.querySync(ask("@tsn")).items).toEqual([]);
 	});
 
 	it("ranks configured SSH hosts and inserts ssh://<host>/", async () => {
@@ -503,127 +388,73 @@ describe("McpMentionSource & SshMentionSource", () => {
 					{ name: "staging", host: "staging.example.com" },
 				] as never,
 		});
-		const q = parseMentionQuery("@ssh:")!;
-		const cold = source.querySync(q);
-		expect(cold.loading).toBe(true);
-		const loaded = await source.queryAsync(q, new AbortController().signal, () => {});
-		expect(loaded!.items.map(i => i.insertText)).toEqual(["ssh://prod-db/", "ssh://staging/"]);
+		expect(source.querySync(ask("@ssh:")).loading).toBe(true);
+		const loaded = await source.queryAsync(ask("@ssh:"), signal(), () => {});
+		expect(inserts(loaded)).toEqual(["ssh://prod-db/", "ssh://staging/"]);
 		expect(loaded!.items[0]!.description).toBe("deploy@10.0.0.5");
-
-		const unlocked = source.querySync(parseMentionQuery("@stag")!);
-		expect(unlocked.items.map(i => i.label)).toEqual(["staging"]);
+		expect(source.querySync(ask("@stag")).items.map(i => i.label)).toEqual(["staging"]);
 	});
 });
 
-describe("UnifiedMentionEngine async streaming & composer integration", () => {
+describe("UnifiedMentionEngine async streaming", () => {
 	it("paints a continued query with the last hits that still match until the async pass refines them", async () => {
-		// The sync tier finds a dirty file whose path happens to hold the letters; the async pass finds the real matches.
 		const files: MentionSource = {
 			id: "files",
 			label: "Files",
-			querySync: () => ({
-				category: "files",
-				items: [fakeItem("files", "@crates/tern/CHANGELOG.md", "CHANGELOG.md", MATCH_TIER.Weak)],
-				bestTier: MATCH_TIER.Weak,
-				total: 1,
-				loading: true,
-				available: true,
-			}),
-			queryAsync: async () => ({
-				category: "files",
-				items: [
+			querySync: () =>
+				res("files", [fakeItem("files", "@crates/tern/CHANGELOG.md", "CHANGELOG.md", MATCH_TIER.Weak)], {
+					loading: true,
+				}),
+			queryAsync: async () =>
+				res("files", [
 					fakeItem("files", "@crates/", "crates/", MATCH_TIER.Strong),
 					fakeItem("files", "@crate/", "crate/", MATCH_TIER.Strong),
 					fakeItem("files", "@crumbs/", "crumbs/", MATCH_TIER.Medium),
-				],
-				bestTier: MATCH_TIER.Strong,
-				total: 3,
-				loading: false,
-				available: true,
-			}),
+				]),
 		};
 		const engine = new UnifiedMentionEngine({ getBasePath: () => process.cwd(), sources: [files] });
 		await engine.queryAsync(["@cr"], 0, 3, undefined);
-		// Typing on narrows what showed, in its order; backspacing keeps it until the async pass widens it.
-		expect(engine.querySync(["@cra"], 0, 4)?.items.map(i => i.label)).toEqual(["crates/", "crate/"]);
-		expect(engine.querySync(["@cr"], 0, 3)?.items.map(i => i.label)).toEqual(["crates/", "crate/"]);
+		const labels = (text: string) => engine.querySync([text], 0, text.length)?.items.map(i => i.label);
+		// Typing on narrows what showed; backspacing keeps it until the async pass widens it.
+		expect(labels("@cra")).toEqual(["crates/", "crate/"]);
+		expect(labels("@cr")).toEqual(["crates/", "crate/"]);
 		// An unrelated query has nothing to carry: the sync tier's own rows show.
-		expect(engine.querySync(["@zz"], 0, 3)?.items.map(i => i.label)).toEqual(["CHANGELOG.md"]);
+		expect(labels("@zz")).toEqual(["CHANGELOG.md"]);
 	});
 
 	it("returns Tier 0 sync results immediately while slow async source streams later", async () => {
-		const { promise: slowPromise, resolve: resolveSlow } = Promise.withResolvers<MentionSourceResult>();
-
-		const fastSource: MentionSource = {
-			id: "models",
-			label: "Models",
-			querySync: () => ({
-				category: "models",
-				items: [
-					fakeItem("models", "^anthropic/claude-opus-4-6", "Claude Opus 4.6", MATCH_TIER.Strong, {
-						modelEffort: {
-							selector: "anthropic/claude-opus-4-6",
-							displayName: "Claude Opus 4.6",
-							supported: [Effort.Low, Effort.Medium, Effort.High, Effort.Max],
-							selected: "auto",
-							provider: "anthropic",
-						},
-					}),
-				],
-				bestTier: MATCH_TIER.Strong,
-				total: 1,
-				available: true,
-			}),
-		};
-		const slowSource: MentionSource = {
-			id: "files",
-			label: "Files",
-			querySync: () => ({
-				category: "files",
-				items: [],
-				bestTier: MATCH_TIER.None,
-				total: 0,
-				loading: true,
-				available: true,
-			}),
-			queryAsync: async () => slowPromise,
-		};
-
+		const slow = Promise.withResolvers<MentionSourceResult>();
+		const opus = fakeItem(
+			"models",
+			"^anthropic/claude-opus-4-6",
+			"Claude Opus 4.6",
+			MATCH_TIER.Strong,
+			opusEffort([Effort.Low, Effort.High]),
+		);
 		const engine = new UnifiedMentionEngine({
 			getBasePath: () => process.cwd(),
-			sources: [fastSource, slowSource],
+			sources: [
+				staticSource("models", "Models", [opus]),
+				{ ...staticSource("files", "Files", [], { loading: true }), queryAsync: () => slow.promise },
+			],
 		});
-
-		const syncSnap = engine.querySync(["@op"], 0, 3);
-		expect(syncSnap).not.toBeNull();
-		expect(syncSnap!.items[0]!.insertText).toBe("^anthropic/claude-opus-4-6");
-		expect(syncSnap!.hasAsyncPending).toBe(true);
-		expect(syncSnap!.mention.loading).toBe(true);
+		const syncSnap = engine.querySync(["@op"], 0, 3)!;
+		expect(syncSnap.items[0]!.insertText).toBe("^anthropic/claude-opus-4-6");
+		expect(syncSnap.hasAsyncPending).toBe(true);
+		expect(syncSnap.mention.loading).toBe(true);
 
 		const partials: number[] = [];
-		const asyncTask = engine.queryAsync(["@op"], 0, 3, undefined, snap => {
-			partials.push(snap.items.length);
-		});
-		resolveSlow({
-			category: "files",
-			items: [fakeItem("files", "@src/op.ts", "op.ts", MATCH_TIER.Exact)],
-			bestTier: MATCH_TIER.Exact,
-			total: 1,
-			loading: false,
-			available: true,
-		});
-		const final = await asyncTask;
-		expect(final).not.toBeNull();
-		expect(final!.items.map(i => i.category)).toContain("files");
-		expect(final!.mention.loading).toBe(false);
+		const task = engine.queryAsync(["@op"], 0, 3, undefined, snap => partials.push(snap.items.length));
+		slow.resolve(res("files", [fakeItem("files", "@src/op.ts", "op.ts", MATCH_TIER.Exact)]));
+		const final = (await task)!;
+		expect(final.items.map(i => i.category)).toContain("files");
+		expect(final.mention.loading).toBe(false);
 		expect(partials.length).toBeGreaterThanOrEqual(1);
 	});
 });
 
 describe("mention scope bar in Composer", () => {
-	afterEach(() => {
-		setNativeRenderingForTest(false);
-	});
+	afterEach(() => setNativeRenderingForTest(false));
 
 	function findPicker(node: UiNode): UiNode<"picker"> | undefined {
 		if (node.kind === "picker") return node as UiNode<"picker">;
@@ -634,84 +465,64 @@ describe("mention scope bar in Composer", () => {
 		return undefined;
 	}
 
-	const fileSource: MentionSource = {
-		id: "files",
-		label: "Files",
-		querySync: () => ({
-			category: "files",
-			items: [fakeItem("files", "@src/index.ts", "index.ts", MATCH_TIER.Exact)],
-			bestTier: MATCH_TIER.Exact,
-			total: 1,
-			available: true,
-		}),
-	};
-	const modelSource: MentionSource = {
-		id: "models",
-		label: "Models",
-		querySync: () => ({
-			category: "models",
-			items: [
-				fakeItem("models", "^anthropic/claude-opus-4-6", "Claude Opus 4.6", MATCH_TIER.Exact, {
-					modelEffort: {
-						selector: "anthropic/claude-opus-4-6",
-						displayName: "Claude Opus 4.6",
-						supported: [Effort.Low, Effort.High, Effort.Max],
-						selected: "auto",
-						provider: "anthropic",
-					},
-				}),
-			],
-			bestTier: MATCH_TIER.Exact,
-			total: 1,
-			available: true,
-		}),
-	};
-	const chatSource: MentionSource = {
-		id: "chat",
-		label: "Chat",
-		querySync: () => ({ category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false }),
-	};
+	const fileSource = staticSource("files", "Files", [
+		fakeItem("files", "@src/index.ts", "index.ts", MATCH_TIER.Exact),
+	]);
+	const modelSource = staticSource("models", "Models", [
+		fakeItem(
+			"models",
+			"^anthropic/claude-opus-4-6",
+			"Claude Opus 4.6",
+			MATCH_TIER.Exact,
+			opusEffort([Effort.Low, Effort.High, Effort.Max]),
+		),
+	]);
+	const chatSource = staticSource("chat", "Chat", [], { available: false });
+	/** Predicts with nothing typed and matches nothing once something is. */
+	const unmatched = (source: MentionSource): MentionSource => ({
+		...source,
+		querySync: query => (query.query === "" ? source.querySync(query) : res(source.id, [])),
+	});
 
 	/** A composer over `sources`: by default one file, one model with thinking levels, and an empty Chat scope. */
 	function mentionComposer(sources: readonly MentionSource[] = [fileSource, modelSource, chatSource]) {
+		const noop = () => {};
 		const provider = createPromptActionAutocompleteProvider({
 			commands: [],
 			basePath: process.cwd(),
 			unifiedMentions: new UnifiedMentionEngine({ getBasePath: () => process.cwd(), sources }),
 			keybindings: KeybindingsManager.inMemory(),
-			copyCurrentLine: () => {},
-			copyPrompt: () => {},
-			undo: () => {},
-			moveCursorToMessageEnd: () => {},
-			moveCursorToMessageStart: () => {},
-			moveCursorToLineStart: () => {},
-			moveCursorToLineEnd: () => {},
+			copyCurrentLine: noop,
+			copyPrompt: noop,
+			undo: noop,
+			moveCursorToMessageEnd: noop,
+			moveCursorToMessageStart: noop,
+			moveCursorToLineStart: noop,
+			moveCursorToLineEnd: noop,
 		});
 		const composer = new Composer({ autocomplete: provider });
 		const env = corpusEnvironment("dark");
 		paintNode(env, composer.node, 80);
-		/** The props of the picker the native terminal draws; undefined while the popup is closed. */
 		const picker = (): TspPickerProps | undefined => findPicker(composer.node)?.props();
+		const press = (id: string, raw = "") => composer.handleDraftKey({ id, kind: "press", raw });
+		const act = (act: string, value?: string) =>
+			bubbleEvent([findPicker(composer.node)!], { type: "action", key: "", act, value, mods: [] });
 		return {
 			composer,
 			picker,
-			type(text: string): void {
+			press,
+			type: (text: string) => {
 				for (const char of text) sendKey(composer.node, composer.field, key(char));
 			},
-			tab: () => composer.handleDraftKey({ id: "tab", kind: "press", raw: "\t" }),
-			shiftTab: () => composer.handleDraftKey({ id: "shift+tab", kind: "press", raw: "\x1b[Z" }),
+			retype: (text: string) => {
+				composer.setText("");
+				for (const char of text) sendKey(composer.node, composer.field, key(char));
+			},
+			tab: () => press("tab", "\t"),
+			shiftTab: () => press("shift+tab", "\x1b[Z"),
 			backspace: () => sendKey(composer.node, composer.field, key("\x7f")),
-			/** A click on the empty state's Clear search. */
-			clear: () => bubbleEvent([findPicker(composer.node)!], { type: "action", key: "", act: "clear", mods: [] }),
-			/** A click on a scope button of the bar. */
-			click: (scope: string) =>
-				bubbleEvent([findPicker(composer.node)!], {
-					type: "action",
-					key: "",
-					act: "scope",
-					value: scope,
-					mods: [],
-				}),
+			clear: () => act("clear"),
+			click: (scope: string) => act("scope", scope),
 			/** The rows painted under the field: the scope strip, then the list. */
 			popup: (width = 80) => plainRows(paintNode(env, composer.node, width).rows).slice(2),
 			/** The draft, and the scope the open popup reports (`closed` without one). */
@@ -724,10 +535,7 @@ describe("mention scope bar in Composer", () => {
 			const ui = mentionComposer();
 			ui.type("@");
 			const bare = ui.popup();
-			// The strip names every scope; under it Files' predictions alone.
-			expect(bare[0]).toContain("Files");
-			expect(bare[0]).toContain("Models");
-			expect(bare[0]).toContain("Chat");
+			for (const label of ["Files", "Models", "Chat"]) expect(bare[0]).toContain(label);
 			expect(bare.slice(1).join("\n")).toContain("index.ts");
 			expect(bare.join("\n")).not.toContain("Claude Opus 4.6");
 			// Too narrow for its labels, the strip keeps a line of glyphs over the same list.
@@ -750,28 +558,23 @@ describe("mention scope bar in Composer", () => {
 			const ui = mentionComposer();
 			ui.type("@");
 			expect(ui.state()).toEqual({ text: "@", scope: undefined });
-			// Files has no token: the `@` itself is pinned to it.
-			ui.tab();
-			expect(ui.state()).toEqual({ text: "@", scope: "files" });
-			ui.tab();
-			expect(ui.state()).toEqual({ text: "@m:", scope: "models" });
-			// A scope that lists nothing stays open, so Tab walks on from it.
-			ui.tab();
-			expect(ui.state()).toEqual({ text: "@chat:", scope: "chat" });
-			expect(ui.popup().join("\n")).toContain("No matching mentions");
-			ui.tab();
-			expect(ui.state()).toEqual({ text: "@", scope: "files" });
-			// Back from the first scope is the last one.
-			ui.shiftTab();
-			expect(ui.state()).toEqual({ text: "@chat:", scope: "chat" });
-			ui.shiftTab();
-			expect(ui.state()).toEqual({ text: "@m:", scope: "models" });
+			const steps: [() => void, string, string][] = [
+				[ui.tab, "@", "files"], // Files has no token: the `@` itself is pinned to it.
+				[ui.tab, "@m:", "models"],
+				[ui.tab, "@chat:", "chat"], // A scope that lists nothing stays open.
+				[ui.tab, "@", "files"],
+				[ui.shiftTab, "@chat:", "chat"],
+				[ui.shiftTab, "@m:", "models"],
+			];
+			for (const [step, text, scope] of steps) {
+				step();
+				expect(ui.state()).toEqual({ text, scope });
+				if (scope === "chat") expect(ui.popup().join("\n")).toContain("No matching mentions");
+			}
 			ui.composer.undo();
 			expect(ui.composer.text()).toBe("@chat:");
-
 			// From no scope, Shift+Tab enters the last.
-			ui.composer.setText("");
-			ui.type("@");
+			ui.retype("@");
 			ui.shiftTab();
 			expect(ui.state()).toEqual({ text: "@chat:", scope: "chat" });
 		});
@@ -781,7 +584,7 @@ describe("mention scope bar in Composer", () => {
 		createRoot(() => {
 			const ui = mentionComposer();
 			ui.type("@");
-			ui.composer.handleDraftKey({ id: "down", kind: "press", raw: "\x1b[B" });
+			ui.press("down", "\x1b[B");
 			ui.tab();
 			expect(ui.state()).toEqual({ text: "@src/index.ts ", scope: "closed" });
 		});
@@ -795,15 +598,12 @@ describe("mention scope bar in Composer", () => {
 			ui.tab();
 			ui.type("c");
 			expect(ui.composer.text()).toBe("@m:c");
-
-			// Default model mention does NOT force a thinking suffix or show a Thinking bar.
-			const modelPainted = ui.popup().join("\n");
-			expect(modelPainted).toContain("Claude Opus 4.6");
-			expect(modelPainted).not.toContain("Thinking:");
-
-			// Opting into an explicit thinking level via Shift+Right reveals the Thinking bar.
-			ui.composer.handleDraftKey({ id: "shift+right", kind: "press", raw: "" });
-			ui.composer.handleDraftKey({ id: "shift+right", kind: "press", raw: "" });
+			// A default model mention shows no Thinking bar until Shift+Right opts into a level.
+			const painted = ui.popup().join("\n");
+			expect(painted).toContain("Claude Opus 4.6");
+			expect(painted).not.toContain("Thinking:");
+			ui.press("shift+right");
+			ui.press("shift+right");
 			expect(ui.popup().join("\n")).toContain("Thinking:");
 			ui.tab();
 			expect(ui.composer.text()).toBe("^anthropic/claude-opus-4-6:high ");
@@ -817,18 +617,18 @@ describe("mention scope bar in Composer", () => {
 			ui.tab();
 			ui.tab();
 			ui.type("c");
-			// With a query, Backspace deletes a character as anywhere.
-			ui.backspace();
-			expect(ui.state()).toEqual({ text: "@m:", scope: "models" });
-			ui.backspace();
-			expect(ui.state()).toEqual({ text: "@", scope: undefined });
-			// The files lock has no token to delete: one press clears it, the next deletes the `@`.
-			ui.tab();
-			expect(ui.state()).toEqual({ text: "@", scope: "files" });
-			ui.backspace();
-			expect(ui.state()).toEqual({ text: "@", scope: undefined });
-			ui.backspace();
-			expect(ui.state()).toEqual({ text: "", scope: "closed" });
+			const steps: [() => void, string, string | undefined][] = [
+				[ui.backspace, "@m:", "models"],
+				[ui.backspace, "@", undefined],
+				// The files lock has no token to delete: one press clears it, the next deletes the `@`.
+				[ui.tab, "@", "files"],
+				[ui.backspace, "@", undefined],
+				[ui.backspace, "", "closed"],
+			];
+			for (const [step, text, scope] of steps) {
+				step();
+				expect(ui.state()).toEqual({ text, scope });
+			}
 		});
 	});
 
@@ -836,13 +636,14 @@ describe("mention scope bar in Composer", () => {
 		createRoot(() => {
 			const ui = mentionComposer();
 			ui.type("@op");
-			ui.click("models");
-			expect(ui.state()).toEqual({ text: "@m:op", scope: "models" });
-			ui.click("models");
-			expect(ui.state()).toEqual({ text: "@op", scope: undefined });
-			// Files pins the token as typed, and its list is files alone.
-			ui.click("files");
-			expect(ui.state()).toEqual({ text: "@op", scope: "files" });
+			for (const [scope, expected] of [
+				["models", { text: "@m:op", scope: "models" }],
+				["models", { text: "@op", scope: undefined }],
+				["files", { text: "@op", scope: "files" }],
+			] as const) {
+				ui.click(scope);
+				expect(ui.state()).toEqual(expected);
+			}
 			expect(ui.popup().join("\n")).not.toContain("Claude Opus 4.6");
 			ui.click("models");
 			expect(ui.state()).toEqual({ text: "@m:op", scope: "models" });
@@ -850,19 +651,10 @@ describe("mention scope bar in Composer", () => {
 	});
 
 	it("keeps a scope whose rows are still loading open without calling it empty", async () => {
-		const { promise: hosts, resolve: resolveHosts } = Promise.withResolvers<MentionSourceResult>();
+		const hosts = Promise.withResolvers<MentionSourceResult>();
 		const sshSource: MentionSource = {
-			id: "ssh",
-			label: "SSH",
-			querySync: () => ({
-				category: "ssh",
-				items: [],
-				bestTier: MATCH_TIER.None,
-				total: 0,
-				loading: true,
-				available: true,
-			}),
-			queryAsync: () => hosts,
+			...staticSource("ssh", "SSH", [], { loading: true }),
+			queryAsync: () => hosts.promise,
 		};
 		const ui = createRoot(() => mentionComposer([fileSource, sshSource]));
 		ui.type("@");
@@ -872,13 +664,7 @@ describe("mention scope bar in Composer", () => {
 		expect(ui.picker()?.state).toBe("loading");
 		expect(ui.popup().join("\n")).not.toContain("No matching mentions");
 
-		resolveHosts({
-			category: "ssh",
-			items: [fakeItem("ssh", "ssh://prod/", "prod", MATCH_TIER.Medium)],
-			bestTier: MATCH_TIER.Medium,
-			total: 1,
-			available: true,
-		});
+		hosts.resolve(res("ssh", [fakeItem("ssh", "ssh://prod/", "prod", MATCH_TIER.Medium)]));
 		// The rows reach the popup over promise hops alone: yield to those, no clock involved.
 		for (let i = 0; i < 100 && ui.picker()?.state === "loading"; i++) await Promise.resolve();
 		expect(ui.picker()?.state).toBeUndefined();
@@ -909,8 +695,7 @@ describe("mention scope bar in Composer", () => {
 			expect(bar()).toMatchObject({ scope: "models", query: "c", placeholder: "Models" });
 
 			// `^` only reports its category: Tab completes even before anything is typed.
-			ui.composer.setText("");
-			ui.type("^");
+			ui.retype("^");
 			expect(bar()).toEqual({ layout: "rows", search: "bar", scope: "models", query: "", placeholder: "Models" });
 			ui.tab();
 			expect(ui.composer.text()).toBe("^anthropic/claude-opus-4-6 ");
@@ -929,48 +714,32 @@ describe("mention scope bar in Composer", () => {
 			expect(query()).toBe("fo");
 			ui.backspace();
 			expect(query()).toBe("f");
-
-			// A scope's token is not part of the query: what follows it is.
-			ui.composer.setText("");
-			ui.type("look at @m:op");
+			// Neither a scope's token nor `^` is part of the query: what follows it is.
+			ui.retype("look at @m:op");
 			expect(query()).toBe("op");
-
-			// `^` has no token: what follows it.
-			ui.composer.setText("");
-			ui.type("^cl");
+			ui.retype("^cl");
 			expect(query()).toBe("cl");
 		});
 	});
 
 	it("reads natively up from the bar, which completes the query with the highlighted row", () => {
-		const files: MentionSource = {
-			id: "files",
-			label: "Files",
-			querySync: () => ({
-				category: "files",
-				items: [
-					fakeItem("files", "@crates/", "crates/", MATCH_TIER.Strong),
-					fakeItem("files", "@docs/crate.md", "crate.md", MATCH_TIER.Weak),
-				],
-				bestTier: MATCH_TIER.Strong,
-				total: 2,
-				available: true,
-			}),
-		};
+		const files = staticSource("files", "Files", [
+			fakeItem("files", "@crates/", "crates/", MATCH_TIER.Strong),
+			fakeItem("files", "@docs/crate.md", "crate.md", MATCH_TIER.Weak),
+		]);
 		createRoot(() => {
 			setNativeRenderingForTest(true);
 			const ui = mentionComposer([files]);
 			ui.type("@crat");
 			expect(ui.picker()).toMatchObject({ flow: "up", query: "crat", completion: "es/" });
 			// Up walks away from the bar, to the second row, which does not extend what is typed.
-			ui.composer.handleDraftKey({ id: "up", kind: "press", raw: "\x1b[A" });
+			ui.press("up", "\x1b[A");
 			expect(ui.picker()?.selected).toBe("files:@docs/crate.md");
 			expect(ui.picker()?.completion).toBeUndefined();
 		});
 	});
 
 	it("follows a keystroke in the picker's query while its rows are still being looked up", () => {
-		// The lookup never settles: what the picker says comes from the draft alone.
 		const slowFiles: MentionSource = {
 			...fileSource,
 			querySync: query => ({ ...fileSource.querySync(query), loading: true }),
@@ -979,42 +748,24 @@ describe("mention scope bar in Composer", () => {
 		createRoot(() => {
 			const ui = mentionComposer([slowFiles]);
 			ui.type("@");
-			for (const [char, typed] of [
-				["i", "i"],
-				["n", "in"],
-				["d", "ind"],
-			] as const) {
-				ui.type(char);
+			for (const typed of ["i", "in", "ind"]) {
+				ui.type(typed.at(-1)!);
 				expect(ui.picker()?.query).toBe(typed);
 			}
 		});
 	});
 
 	it("keeps an unmatched mention open natively until Space, and closes it in a terminal", () => {
-		// Files predict on a bare `@` and match nothing once something is typed.
-		const noMatches: MentionSource = {
-			id: "files",
-			label: "Files",
-			querySync: query =>
-				query.query === ""
-					? fileSource.querySync(query)
-					: { category: "files", items: [], bestTier: MATCH_TIER.None, total: 0, available: true },
-		};
 		createRoot(() => {
-			const ui = mentionComposer([noMatches]);
+			const ui = mentionComposer([unmatched(fileSource)]);
 			ui.type("@zz");
 			expect(ui.composer.completing()).toBe(false);
 
-			ui.composer.setText("");
 			setNativeRenderingForTest(true);
-			ui.type("@");
+			ui.retype("@");
 			expect(ui.picker()?.items).toHaveLength(1);
 			ui.type("zz");
-			expect(ui.picker()).toMatchObject({
-				items: [],
-				query: "zz",
-				empty: "No matching mentions",
-			});
+			expect(ui.picker()).toMatchObject({ items: [], query: "zz", empty: "No matching mentions" });
 			expect(ui.picker()?.state).toBeUndefined();
 			// A match brings the rows back into the same picker.
 			ui.backspace();
@@ -1027,14 +778,6 @@ describe("mention scope bar in Composer", () => {
 	});
 
 	it("clears what is typed on the native picker's clear action, keeping the mention and its scope", () => {
-		// Each category predicts with nothing typed and matches nothing once something is.
-		const unmatched = (source: MentionSource): MentionSource => ({
-			...source,
-			querySync: query =>
-				query.query === ""
-					? source.querySync(query)
-					: { category: source.id, items: [], bestTier: MATCH_TIER.None, total: 0, available: true },
-		});
 		createRoot(() => {
 			setNativeRenderingForTest(true);
 			const ui = mentionComposer([unmatched(fileSource), unmatched(modelSource)]);
@@ -1048,8 +791,7 @@ describe("mention scope bar in Composer", () => {
 			ui.composer.undo();
 			expect(ui.composer.text()).toBe("look at @zzqx");
 
-			ui.composer.setText("");
-			ui.type("@m:zz");
+			ui.retype("@m:zz");
 			expect(ui.picker()).toMatchObject({ items: [], scope: "models", query: "zz" });
 			ui.clear();
 			expect(ui.state()).toEqual({ text: "@m:", scope: "models" });
