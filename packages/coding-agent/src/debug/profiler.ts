@@ -160,6 +160,13 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 	};
 }
 
+/** Profile this thread's VM for `seconds`, then stop and return the profile. */
+export async function captureCpuProfile(seconds: number): Promise<CpuProfile> {
+	const session = await startCpuProfile();
+	await Bun.sleep(seconds * 1000);
+	return session.stop();
+}
+
 /** Numeric-only process and heap statistics for memory reports, without heap contents. */
 export interface MemoryStats {
 	process: NodeJS.MemoryUsage;
