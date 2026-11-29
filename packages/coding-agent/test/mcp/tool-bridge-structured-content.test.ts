@@ -349,3 +349,30 @@ describe("MCP result rendering with structuredContent", () => {
 		expect(rendered).toContain("abc123");
 	});
 });
+
+// #14598: an embedded resource blob reached the model as `[Resource: uri]` only, and audio was dropped.
+describe("MCP bridge binary media", () => {
+	const ogg = Buffer.from("OggS fake opus payload").toString("base64");
+	const png = Buffer.from("fake png").toString("base64");
+
+	it("keeps an embedded image inline and saves other blobs and audio as files the agent can open", async () => {
+		using dir = TempDir.createSync("@mcp-media-");
+		const ctx = { sessionManager: { getArtifactsDir: () => dir.path() } } as unknown as CustomToolContext;
+		const result = await toolFor({
+			content: [
+				{ type: "resource", resource: { uri: "waplugin://media/42.ogg", mimeType: "audio/ogg", blob: ogg } },
+				{ type: "resource", resource: { uri: "waplugin://media/43", mimeType: "image/png", blob: png } },
+				{ type: "audio", data: ogg, mimeType: "audio/wav" },
+			],
+		}).execute("call-1", {}, undefined, ctx);
+
+		expect(result.content.filter(block => block.type === "image")).toEqual([
+			{ type: "image", data: png, mimeType: "image/png" },
+		]);
+		const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		const saved = [...text.matchAll(/saved to (\S+)\]/g)].map(match => match[1]!);
+		expect(saved.map(file => file.slice(file.lastIndexOf(".")))).toEqual([".ogg", ".wav"]);
+		for (const file of saved) expect(await Bun.file(file).text()).toBe("OggS fake opus payload");
+		expect(text).toContain("[Resource: waplugin://media/42.ogg (audio/ogg, 22 bytes) saved to");
+	});
+});
