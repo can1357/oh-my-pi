@@ -70,19 +70,22 @@ function newWorktreePath(parent: string): string {
 
 // Git's executable bit is a POSIX mode; Windows has no equivalent to check.
 describe.skipIf(process.platform === "win32")("worktreeAdd exec bits", () => {
-	test.skipIf(!cloneWorks)("clone takes each tracked file's executable bit from the index, as git checkout does", async () => {
-		const source = await sourceWithExecBitEdits();
-		const worktree = newWorktreePath(await tempDir("pi-natives-exec-bits-clone-"));
-		const repo = git(source);
-		if (!repo) throw new Error("git init did not create a repository");
+	test.skipIf(!cloneWorks)(
+		"clone takes each tracked file's executable bit from the index, as git checkout does",
+		async () => {
+			const source = await sourceWithExecBitEdits();
+			const worktree = newWorktreePath(await tempDir("pi-natives-exec-bits-clone-"));
+			const repo = git(source);
+			if (!repo) throw new Error("git init did not create a repository");
 
-		const added = await repo.worktreeAdd(worktree, "HEAD", { detach: true, clone: true });
-		expect(added.clonedWith).toBeDefined();
-		expect(added.cloneError).toBeUndefined();
+			const added = await repo.worktreeAdd(worktree, "HEAD", { detach: true, clone: true });
+			expect(added.clonedWith).toBeDefined();
+			expect(added.cloneError).toBeUndefined();
 
-		expect(await execBit(path.join(worktree, "plain.txt"))).toBe(false);
-		expect(await execBit(path.join(worktree, "run.sh"))).toBe(true);
-	});
+			expect(await execBit(path.join(worktree, "plain.txt"))).toBe(false);
+			expect(await execBit(path.join(worktree, "run.sh"))).toBe(true);
+		},
+	);
 
 	test("checkout takes each tracked file's executable bit from the index when core.filemode is off", async () => {
 		const source = await sourceWithExecBitEdits();
