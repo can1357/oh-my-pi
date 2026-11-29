@@ -1513,7 +1513,8 @@ describe("ModelHub", () => {
 			hub.handleInput("\n");
 			const searchStrip = footerLine(hub.render(400));
 			expect(searchStrip).toContain("web");
-			expect(searchStrip).toContain("fallbacks:perplexity");
+			// Fallback chains feed chat-section roles: a search model is no chain key.
+			expect(searchStrip).not.toContain("fallbacks:");
 			expect(searchStrip).not.toContain("default");
 			expect(searchStrip).not.toContain("smol");
 			expect(searchStrip).not.toContain("judge");
@@ -1618,7 +1619,7 @@ describe("ModelHub", () => {
 			expect(rendered).not.toContain("image-model");
 		});
 
-		test("model-keyed fallback candidates are not filtered by a role", () => {
+		test("model-keyed fallback candidates exclude models no chat-section role accepts", () => {
 			const chat = makeModel("test", "chat-model");
 			const image = makeModel("test", "image-model", 128_000, undefined, "image");
 			const { hub } = createHub({ models: [chat, image], scoped: true });
@@ -1630,7 +1631,8 @@ describe("ModelHub", () => {
 			hub.handleInput("\n");
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("Adding fallback for test/*");
-			expect(rendered).toContain("image-model");
+			expect(rendered).toContain("chat-model");
+			expect(rendered).not.toContain("image-model");
 		});
 
 		test("x removes a chain entry and Enter on an entry replaces it", () => {

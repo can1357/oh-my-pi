@@ -327,6 +327,7 @@ import {
 } from "./thinking/levels";
 import { type ConfiguredThinkingLevel } from "./utils/render-utils";
 import { EditTool } from "./edit";
+import { getEditStore } from "./edit/store";
 import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
 import { WebSearchTool } from "./web/search";
@@ -1704,11 +1705,38 @@ export interface AutoLearnCaptureRunnerOptions {
 	onPayload?: SimpleStreamOptions["onPayload"];
 	onResponse?: SimpleStreamOptions["onResponse"];
 	createSessionId?: () => string;
+	/**
+	 * Reports a successful skill mutation performed by the capture turn. The capture runs on a
+	 * detached agent with no UI event bridge, so its tool cards are invisible; a host uses this to
+	 * surface the mutation the same way a foreground `learn` / `manage_skill` call would.
+	 */
+	onSkillMutated?: (mutation: { name: string; action: "create" | "update" | "delete" }) => void;
 }
 
 /** A tool the provider runs itself (a refused copy could not stop it); resolved headers can switch one on. */
 function hostRunsTool(model: Model, name: string): boolean {
 	return model.api === "anthropic-messages" && anthropicHostRunsTool(model as Model<"anthropic-messages">, name);
+}
+/** The `details` object a tool returned, when it carries one (name/action for a skill mutation). */
+function toolResultDetails(result: unknown): Record<string, unknown> | undefined {
+	if (!result || typeof result !== "object" || !("details" in result)) return undefined;
+	const { details } = result;
+	return details && typeof details === "object" ? (details as Record<string, unknown>) : undefined;
+}
+
+/**
+ * The skill mutation a `learn` / `manage_skill` result reports, when it completed one. `manage_skill`
+ * names the skill as `name`, `learn` as `skill`; a refused shadowed create carries no action.
+ */
+function skillMutationFromDetails(
+	details: Record<string, unknown>,
+): { name: string; action: "create" | "update" | "delete" } | undefined {
+	const name = typeof details.name === "string" ? details.name : details.skill;
+	const action = details.action;
+	if (typeof name !== "string" || (action !== "create" && action !== "update" && action !== "delete")) {
+		return undefined;
+	}
+	return { name, action };
 }
 
 /** Build a private capture runner over a detached message snapshot and provider session. */
@@ -1793,6 +1821,19 @@ export function createAutoLearnCaptureRunner(
 			onResponse: options.onResponse,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
+		// The capture runs detached from the primary session, so its tool cards never reach the UI.
+		// Forward a successful skill mutation to the host so an automatic mint stays visible.
+		if (options.onSkillMutated) {
+			const report = options.onSkillMutated;
+			captureAgent.subscribe(event => {
+				if (event.type !== "tool_execution_end" || event.isError) return;
+				const details = toolResultDetails(event.result);
+				if (!details) return;
+				if (event.toolName !== "learn" && event.toolName !== "manage_skill") return;
+				const mutation = skillMutationFromDetails(details);
+				if (mutation) report(mutation);
+			});
+		}
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
@@ -5447,7 +5488,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// path gates it on the advisor's own `edit` grant.
 					createEditTool: () => createBridgeEditTool(advisorSession, extensionRunner, advisorAgent),
 					resetState: () => {
+						// Closed first, like the primary's at /new: dropped, the store would keep its
+						// native snapshots, and what a call still in flight records into it, until a
+						// collection its small JS wrapper never triggers.
+						advisorSession.state?.editStore?.close();
 						advisorSession.state = new ToolConversationState();
+					},
+					release: () => {
+						// Through the getter: a store no call created yet is created closed, so a
+						// late call cannot create an open one.
+						getEditStore(advisorSession).close();
 					},
 				};
 			},
@@ -5662,10 +5712,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// otherwise surface as "issued in this session" in mismatch diagnostics
 		// (#13370), and conflict ids, already-shown diagnostics and repeat-read
 		// counts would leak into the new conversation. The tools and @file
-		// mentions keep their state on THIS session.
+		// mentions keep their state on THIS session. The replaced state's edit
+		// store is closed first: dropped, it would keep its native snapshots, and
+		// what a call still in flight records into it, until a collection its
+		// small JS wrapper never triggers.
 		session.registerSessionChangeCallback(() => {
+			toolSession.state?.editStore?.close();
 			toolSession.state = new ToolConversationState();
 		});
+		// Dispose closes the tool session's edit store, or a parked subagent's
+		// keeps its native snapshots until a collection its small JS wrapper never
+		// triggers. Through the getter, so a store no call created yet is created
+		// closed and a late call records nothing. Each advisor's store closes when
+		// dispose tears the advisor down.
+		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(
@@ -6316,6 +6376,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				parentMnemopiSessionState: options.parentMnemopiSessionState,
 			});
 		};
+		// Skill mutations the auto-learn capture reports, batched into one notice per run: the capture
+		// is detached from the UI, so without this a mint writes to disk with nothing visible.
+		const skillMutations: string[] = [];
+		let skillNoticeTimer: NodeJS.Timeout | undefined;
+		const scheduleSkillNotice = () => {
+			clearTimeout(skillNoticeTimer);
+			// A short debounce collects the mutations of one capture turn before the single notice.
+			skillNoticeTimer = setTimeout(() => {
+				skillNoticeTimer = undefined;
+				if (skillMutations.length === 0) return;
+				const summary = skillMutations.splice(0);
+				session.emitNotice("info", `${summary.join(", ")}.`, "auto-learn");
+			}, 200);
+		};
 
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
 			sourceAgent: agent,
@@ -6326,6 +6400,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.filter((tool): tool is AgentTool => tool !== undefined),
 			onPayload,
 			onResponse,
+			// Auto-learn mints run on the detached capture agent, so their tool cards never reach the
+			// UI. Surface the mutation as a session notice, the same out-of-band signal the TUI shows
+			// for a background condition.
+			onSkillMutated: mutation => {
+				// One capture can mint several skills; collect them and announce once, so the single
+				// status line lists every mutation instead of collapsing to the last.
+				const verb =
+					mutation.action === "create" ? "Created" : mutation.action === "update" ? "Updated" : "Deleted";
+				skillMutations.push(`${verb} "${mutation.name}"`);
+				scheduleSkillNotice();
+			},
 			createAgent: captureOptions => {
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
