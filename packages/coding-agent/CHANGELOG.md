@@ -16,6 +16,7 @@
 - Fixed the MCP manager keeping the tool view of every finished subagent for the life of the process ([#20983](https://github.com/can1357/oh-my-pi/pull/20983) by [@sjawhar](https://github.com/sjawhar))
 - **Collab:** A guest that joins after tool calls, or stays through a host compaction, keeps the conversation before the last tool result, also after the host moves to another branch in `/tree` ([#20990](https://github.com/can1357/oh-my-pi/pull/20990) by [@sjawhar](https://github.com/sjawhar))
 - ACP terminal commands that a signal ends now report exit code 128 plus the signal's number (SIGTERM is 143) instead of 137 for every signal ([#20400](https://github.com/can1357/oh-my-pi/pull/20400) by [@JamieJ5926](https://github.com/JamieJ5926))
+- After `only()` or a whole-path `drop()`, a selective commit draft's summary lists the agent's deselected edits under Left out instead of as paths changed by other programs or by hand ([#20397](https://github.com/can1357/oh-my-pi/pull/20397) by [@alphastorm](https://github.com/alphastorm))
 
 ## [19.3.0] - 2026-11-28
 
