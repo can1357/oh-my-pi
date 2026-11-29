@@ -464,7 +464,7 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
 	#classifierRefusalContinueCount = 0;
-	#activeClassifierRefusalReminders: Array<() => void> = [];
+	#activeClassifierRefusalReminders: Array<{ message: AgentMessage; entryId: string | undefined }> = [];
 	/** The user cancelled a retry wait this prompt; a refusal follow-on must not undo that. */
 	#retryCancelledForPrompt = false;
 	#streamStallContinueCount = 0;
@@ -892,20 +892,7 @@ export class TurnRecovery {
 		}
 		this.#host.agent.appendMessage(reminder);
 		const reminderEntryId = this.#host.sessionManager.appendMessage(reminder);
-		let reminderDiscarded = false;
-		const discardReminder = (): void => {
-			if (reminderDiscarded) return;
-			reminderDiscarded = true;
-			const messages = this.#host.agent.state.messages;
-			const index = messages.lastIndexOf(reminder);
-			if (index !== -1) {
-				this.#host.agent.replaceMessages(messages.toSpliced(index, 1));
-			}
-			if (reminderEntryId) {
-				void this.#host.sessionManager.discardEntryDurably?.(reminderEntryId);
-			}
-		};
-		this.#activeClassifierRefusalReminders.push(discardReminder);
+		this.#activeClassifierRefusalReminders.push({ message: reminder, entryId: reminderEntryId });
 		const retireAllReminders = (): void => this.#discardAllClassifierRefusalReminders();
 		this.#host.scheduleAgentContinue({
 			source: "classifier-refusal-continue",
@@ -918,10 +905,32 @@ export class TurnRecovery {
 
 	#discardAllClassifierRefusalReminders(): void {
 		const reminders = this.#activeClassifierRefusalReminders;
+		if (reminders.length === 0) return;
 		this.#activeClassifierRefusalReminders = [];
-		for (let i = reminders.length - 1; i >= 0; i--) {
-			reminders[i]!();
+		const reminderSet = new Set(reminders.map(entry => entry.message));
+		const before = this.#host.agent.state.messages;
+		const lastReminderIndex = before.findLastIndex(message => reminderSet.has(message));
+		const trailingAssistants =
+			lastReminderIndex !== -1
+				? before.slice(lastReminderIndex + 1).filter(message => message.role === "assistant")
+				: [];
+		const filtered = before.filter(message => !reminderSet.has(message));
+		if (filtered.length !== before.length) {
+			this.#host.agent.replaceMessages(filtered);
 		}
+		const entryIds = reminders
+			.map(entry => entry.entryId)
+			.filter((id): id is string => typeof id === "string" && id.length > 0)
+			.reverse();
+		if (entryIds.length === 0 || !this.#host.sessionManager.discardEntryDurably) return;
+		void (async () => {
+			for (const entryId of entryIds) {
+				await this.#host.sessionManager.discardEntryDurably?.(entryId);
+			}
+			for (const assistant of trailingAssistants) {
+				this.#host.sessionManager.appendMessage(assistant);
+			}
+		})();
 	}
 
 	/**

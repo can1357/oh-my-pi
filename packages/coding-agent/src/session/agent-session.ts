@@ -5935,7 +5935,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						((lastMessage?.role === "assistant" && lastMessage.stopReason === "aborted") ||
 							(lastMessage?.role === "assistant" &&
 								lastMessage.stopReason === "error" &&
-								(abortedOrDisposed || this.#pendingAgentContinueCount === 0)) ||
+								(abortedOrDisposed ||
+									(this.#pendingAgentContinueCount === 0 && !this.agent.hasQueuedMessages()))) ||
 							(abortedOrDisposed && lastMessage?.role === "developer"))
 					) {
 						return { status: "skipped", reason: "session-unavailable" };
