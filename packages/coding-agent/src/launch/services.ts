@@ -3,15 +3,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
 import { formatDuration } from "@oh-my-pi/pi-utils";
-import { replaceTabs } from "../utils/text-width";
 import { ToolError } from "../tools/tool-errors";
-import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { compileNotifyPattern } from "../async/notify";
 import { canonicalProjectDir, DaemonTimeoutError, daemonClient } from "../daemon/client";
 import { daemonDir, unitLogDir } from "../daemon/paths";
 import {
 	DAEMON_OUTPUT_PATTERN_FLAGS,
 	type DaemonClient,
+	type DaemonLogs,
 	type DaemonOp,
 	type DaemonResult,
 	type ProcSpec,
@@ -271,17 +271,18 @@ export async function serviceLogPath(session: ToolSession, name: string): Promis
 	return unit ? serviceUnitLogPath(unit) : undefined;
 }
 
-export async function serviceLogsWithRows(
+async function readServiceLogs(
 	session: ToolSession,
 	name: string,
+	lines: number,
 	signal?: AbortSignal,
-): Promise<{ text: string; terminalRows?: string[] }> {
+): Promise<DaemonLogs> {
 	const result = await request(
 		session,
 		{
 			op: "logs",
 			unit: await serviceRef(session, name),
-			lines: 1_000,
+			lines,
 			head: false,
 			follow: false,
 			timeoutMs: 1_000,
@@ -289,10 +290,28 @@ export async function serviceLogsWithRows(
 		signal,
 	);
 	track(session, result.unit);
-	const rows = result.terminalOutput ? result.terminalOutput.split("\n") : undefined;
+	return result;
+}
+
+/** A service's last `lines` output lines in plain text for shell pipelines (`o2ctl services logs`), redraws resolved. */
+export async function serviceLogTail(
+	session: ToolSession,
+	name: string,
+	lines: number,
+	signal?: AbortSignal,
+): Promise<string> {
+	return (await readServiceLogs(session, name, lines, signal)).text;
+}
+
+export async function serviceLogsWithRows(
+	session: ToolSession,
+	name: string,
+	signal?: AbortSignal,
+): Promise<{ text: string; terminalRows?: string[] }> {
+	const result = await readServiceLogs(session, name, 1_000, signal);
 	return {
-		text: replaceTabs(sanitizeText(rows?.join("\n") ?? result.text)),
-		...(rows ? { terminalRows: rows } : {}),
+		text: result.text.replace(/\n$/, ""),
+		...(result.terminalOutput ? { terminalRows: result.terminalOutput.split("\n") } : {}),
 	};
 }
 
@@ -480,6 +499,31 @@ export async function stopService(session: ToolSession, name: string, signal?: A
 		signal,
 	);
 	track(session, unit);
+	return unit;
+}
+
+/** Read a named service's current status from this project's registry. */
+export async function describeService(session: ToolSession, name: string, signal?: AbortSignal): Promise<UnitSnapshot> {
+	const { unit } = await request(session, { op: "describe", unit: await serviceRef(session, name) }, signal);
+	track(session, unit);
+	return unit;
+}
+
+/** Restart a service from its saved launch command; adopted services have no such command. */
+export async function restartService(session: ToolSession, name: string, signal?: AbortSignal): Promise<UnitSnapshot> {
+	const { unit } = await request(session, { op: "restart", unit: await serviceRef(session, name) }, signal);
+	track(session, unit);
+	return unit;
+}
+
+/** Remove an adopted service from the project registry without signalling its process. */
+export async function detachService(session: ToolSession, name: string, signal?: AbortSignal): Promise<UnitSnapshot> {
+	const { unit } = await request(session, { op: "detach", unit: await serviceRef(session, name) }, signal);
+	const owned = serviceState(session).owned;
+	if (owned.get(name)?.id === unit.id) {
+		owned.delete(name);
+		notifyListeners(session);
+	}
 	return unit;
 }
 

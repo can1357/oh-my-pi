@@ -1,38 +1,25 @@
 import { describe, expect, it, vi } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 
 describe("InputController tool output expansion", () => {
-	it("flips the reactive expansion flag", () => {
+	it.each([
+		["flips the reactive expansion flag", "detailed", true, "Tool output expansion: enabled"],
+		["does not expand hidden tool activity and explains why", "hidden", false, expect.stringContaining("/settings")],
+	])("%s", (_name, toolActivity, expanded, status) => {
 		const showStatus = vi.fn();
 		const ctx = {
-			toolOutputExpanded: false,
-			toolActivity: "detailed",
-			showStatus,
-		} as unknown as InteractiveModeContext;
-
-		new InputController(ctx).toggleToolOutputExpansion();
-
-		expect(ctx.toolOutputExpanded).toBe(true);
-		expect(showStatus).toHaveBeenCalledWith("Tool output expansion: enabled");
-	});
-
-	it("does not expand hidden tool activity and explains why", () => {
-		const showStatus = vi.fn();
-		const ctx = {
-			toolActivity: "hidden",
+			toolActivity,
 			toolOutputExpanded: false,
 			keybindings: KeybindingsManager.inMemory(),
 			showStatus,
 		} as unknown as InteractiveModeContext;
-
 		new InputController(ctx).toggleToolOutputExpansion();
-
-		expect(ctx.toolOutputExpanded).toBe(false);
-		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
+		expect(ctx.toolOutputExpanded).toBe(expanded);
+		expect(showStatus).toHaveBeenCalledWith(status);
 	});
 });
 
@@ -43,7 +30,6 @@ describe("InputController tool activity cycle", () => {
 		const showStatus = vi.fn();
 		const ctx = {
 			toolActivity: "detailed",
-			toolOutputExpanded: true,
 			settings,
 			shell: { host: { replayHistory } },
 			showStatus,
@@ -53,7 +39,6 @@ describe("InputController tool activity cycle", () => {
 		for (const [index, mode] of (["concise", "hidden", "detailed"] as const).entries()) {
 			ctx.toolOutputExpanded = true;
 			controller.cycleToolActivity();
-
 			expect(ctx.toolActivity).toBe(mode);
 			expect(cfgDisplayToolActivity.get(settings)).toBe(mode);
 			expect(ctx.toolOutputExpanded).toBe(false);

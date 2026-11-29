@@ -12,13 +12,14 @@ import * as path from "node:path";
 import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
-import { errorMessage, isEnoent, logger, sanitizeText, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
 import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
-import { renderTerminalOutput } from "../launch/terminal-output";
+import { TerminalLines } from "../launch/terminal-lines";
+import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
@@ -46,6 +47,15 @@ import type { DaemonStore, StoredChildFds, StoredCompletionState, StoredUnit } f
 const MAX_LOG_BYTES = 25 * 1024 * 1024;
 const LOG_READ_BYTES = 2 * 1024 * 1024;
 const READINESS_BUFFER_CHARS = 64 * 1024;
+/** Bytes of text one log read returns at most. */
+const LOG_TEXT_BYTES = 256 * 1024;
+/** Lines (and styled rows) a log view keeps: the most a tail read returns. */
+const LOG_VIEW_LINES = 1_000;
+/** Unparsed output a log view holds before it replays it without a read asking. */
+const LOG_VIEW_PENDING_CHARS = LOG_READ_BYTES / 4;
+const DETACHED_READ_BYTES = 32 * 1024;
+const DETACHED_TAIL_BYTES = READINESS_BUFFER_CHARS * 4;
+const DETACHED_TUNNEL_DRAIN_MS = 2_000;
 const RESTART_MAX_DELAY_MS = 30_000;
 const RESTART_BACKOFF_BASE_MS = 1_000;
 /** Uptime after which a crash no longer counts toward the restart backoff. */
@@ -109,6 +119,9 @@ interface ProcRuntime {
 	stopReason?: string;
 	logReady: boolean;
 	portReady: boolean;
+	/** This launch's output so far, line by line as a terminal leaves each one. */
+	lines: TerminalLines;
+	/** The latest lines `lines` ended; readiness and `wait` patterns match them with the line in progress. */
 	readinessBuffer: string;
 	readyPattern?: RegExp;
 	notify?: { tap: TextTap; notifier: OutputNotifier };
@@ -136,6 +149,8 @@ interface UnitEntry {
 	moduleRuntime?: ModuleRuntime;
 	/** Connection that registered an `external` unit. */
 	externalConnection?: string;
+	/** A `detach` removed this adopted process while requests may still hold the entry. */
+	removedByDetach?: true;
 	leases: Set<string>;
 	lastUsed: number;
 	idleTimer?: NodeJS.Timeout;
@@ -151,12 +166,6 @@ interface UnitEntry {
 	/** Resolves when the unit is ready (or failed to be). */
 	ready: Promise<void>;
 	childFds?: StoredChildFds;
-}
-
-interface LogRead {
-	text: string;
-	terminalOutput: string;
-	cursor: number;
 }
 
 function isTerminal(state: UnitSnapshot["state"]): boolean {
@@ -177,58 +186,80 @@ function copySnapshot(snapshot: UnitSnapshot): UnitSnapshot {
 
 async function fileTextSlice(filePath: string, head: boolean): Promise<string> {
 	try {
-		const stat = await fsp.stat(filePath);
-		const file = Bun.file(filePath);
-		if (stat.size <= LOG_READ_BYTES) return await file.text();
-		return head
-			? await file.slice(0, LOG_READ_BYTES).text()
-			: await file.slice(Math.max(0, stat.size - LOG_READ_BYTES)).text();
+		const { size } = await fsp.stat(filePath);
+		if (size === 0) return "";
+		const start = head ? 0 : Math.max(0, size - LOG_READ_BYTES);
+		return await Bun.file(filePath)
+			.slice(start, Math.min(start + LOG_READ_BYTES, size))
+			.text();
 	} catch (error) {
 		if (isEnoent(error)) return "";
 		throw error;
 	}
 }
 
-/** Last `maxLines` lines; a trailing newline terminates the last line instead of counting as an empty one. */
-function tailLines(text: string, options: { maxLines: number; maxBytes: number }): string {
-	if (!text.endsWith("\n")) return truncateTail(text, options).content;
-	return `${truncateTail(text.slice(0, -1), options).content}\n`;
-}
-
-async function readLogFiles(
-	dir: string,
-	head: boolean,
-	lines: number,
-	cursor: number,
-	grep?: string,
-): Promise<LogRead> {
+/** The first or last {@link LOG_READ_BYTES} a unit wrote, across its previous and current log files. */
+async function readLogFiles(dir: string, head: boolean): Promise<string> {
 	const [previous, current] = await Promise.all([
 		fileTextSlice(path.join(dir, PREVIOUS_LOG_FILE), head),
 		fileTextSlice(path.join(dir, LOG_FILE), head),
 	]);
 	const combined = `${previous}${previous && current && !previous.endsWith("\n") ? "\n" : ""}${current}`;
-	const terminalOutput = head
-		? truncateHeadBytes(combined, LOG_READ_BYTES).text
-		: truncateTailBytes(combined, LOG_READ_BYTES).text;
-	let text = sanitizeText(terminalOutput);
-	if (grep) {
-		let pattern: RegExp;
-		try {
-			pattern = new RegExp(grep, "u");
-		} catch (error) {
-			throw new Error(`Invalid log regex: ${errorMessage(error)}`);
-		}
-		text = text
-			.split("\n")
-			.filter(line => pattern.test(line))
-			.join("\n");
+	return head ? truncateHeadBytes(combined, LOG_READ_BYTES).text : truncateTailBytes(combined, LOG_READ_BYTES).text;
+}
+
+/** The first (`head`) or last `count` of `lines` as text, each line ended, at most {@link LOG_TEXT_BYTES}. */
+function logText(lines: string[], head: boolean, count: number): string {
+	const text = (head ? lines.slice(0, count) : lines.slice(-count)).join("\n");
+	const options = { maxLines: count, maxBytes: LOG_TEXT_BYTES };
+	const kept = head ? truncateHead(text, options).content : truncateTail(text, options).content;
+	return kept ? `${kept}\n` : "";
+}
+
+/** Feed output to `runtime`'s line view; the lines it ends join the readiness window and are returned. */
+function takeLines(runtime: ProcRuntime, output: string): string {
+	const ended = runtime.lines.write(output);
+	if (ended) runtime.readinessBuffer = (runtime.readinessBuffer + ended).slice(-READINESS_BUFFER_CHARS);
+	return ended;
+}
+
+/**
+ * A unit log's tail kept replayed in memory for tail reads, in two slices: the
+ * replay (parsed) and the output appended since (unparsed). A read replays the
+ * unparsed slice first, and so does an append that grows it past
+ * {@link LOG_VIEW_PENDING_CHARS}: a read costs the output since the last one,
+ * not the whole read window.
+ */
+class LogView {
+	readonly #replay: TerminalReplay;
+	readonly #seeded: Promise<void>;
+	#pending = "";
+	#ready = false;
+
+	/** `seed` resolves to the log's tail on disk as of the view's creation; later output arrives through {@link append}. */
+	constructor(pty: boolean, seed: Promise<string>) {
+		this.#replay = new TerminalReplay({ pty, lines: LOG_VIEW_LINES, rows: pty ? LOG_VIEW_LINES : 0 });
+		this.#seeded = seed.then(output => {
+			this.#replay.write(output);
+			this.#ready = true;
+		});
 	}
-	const options = { maxLines: lines, maxBytes: 256 * 1024 };
-	return {
-		text: head ? truncateHead(text, options).content : tailLines(text, options),
-		terminalOutput,
-		cursor,
-	};
+
+	append(text: string): void {
+		this.#pending += text;
+		if (this.#ready && this.#pending.length >= LOG_VIEW_PENDING_CHARS) this.#consume();
+	}
+
+	async read(): Promise<TerminalReplayRead> {
+		await this.#seeded;
+		this.#consume();
+		return this.#replay.read();
+	}
+
+	#consume(): void {
+		this.#replay.write(this.#pending);
+		this.#pending = "";
+	}
 }
 
 /**
@@ -245,6 +276,8 @@ class UnitLog {
 	#closing: Promise<void> | undefined;
 	/** Set by {@link release}: the handle is closed and appends go straight to the file, holding no fd. */
 	#released = false;
+	/** In-memory replay of this log's tail, made by the first {@link tail} read. */
+	#view: LogView | undefined;
 
 	private constructor(dir: string, handle: fsp.FileHandle, currentBytes: number) {
 		this.#dir = dir;
@@ -288,6 +321,7 @@ class UnitLog {
 
 	append(text: string): void {
 		if (text.length === 0 || this.#closed) return;
+		this.#view?.append(text);
 		const data = Buffer.from(text, "utf8");
 		if (this.#released) {
 			this.#writeSync(data);
@@ -356,8 +390,23 @@ class UnitLog {
 		return this.#queue;
 	}
 
-	read(head: boolean, lines: number, cursor: number, grep?: string): Promise<LogRead> {
-		const snapshot = this.#queue.then(() => readLogFiles(this.#dir, head, lines, cursor, grep));
+	/**
+	 * The log's last lines (and styled rows of PTY output) as a terminal shows them. The first call
+	 * replays the tail on disk; later ones replay only what was appended since.
+	 */
+	async tail(pty: boolean): Promise<TerminalReplayRead> {
+		const view = (this.#view ??= new LogView(pty, this.read(false)));
+		try {
+			return await view.read();
+		} catch (error) {
+			// A failed seed must not fail every later read with it.
+			if (this.#view === view) this.#view = undefined;
+			throw error;
+		}
+	}
+
+	read(head: boolean): Promise<string> {
+		const snapshot = this.#queue.then(() => readLogFiles(this.#dir, head));
 		// Later appends queue behind the file snapshot; a failed read must not poison the queue.
 		this.#queue = snapshot.then(
 			() => undefined,
@@ -561,6 +610,7 @@ export class UnitTable {
 	async describe(operation: Op<"describe">): Promise<DaemonResults["describe"]> {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		return { unit: copySnapshot(entry.snapshot), proc: entry.proc };
 	}
 
@@ -593,6 +643,7 @@ export class UnitTable {
 			}
 			created = true;
 		}
+		this.#assertNotDetached(entry);
 		entry.lastUsed = Date.now();
 		let lease: string | undefined;
 		if (request.lease !== false) lease = this.#addLease(entry, connection);
@@ -618,6 +669,7 @@ export class UnitTable {
 				throw error;
 			}
 		}
+		this.#assertNotDetached(entry);
 		return { unit: copySnapshot(entry.snapshot), lease, created };
 	}
 
@@ -632,7 +684,18 @@ export class UnitTable {
 		const entry = this.#resolve(operation.unit);
 		if (operation.generation === undefined || operation.generation === entry.snapshot.generation) {
 			await this.#stopEntry(entry, operation.timeoutMs, "stopped");
+			this.#assertNotDetached(entry);
 		}
+		return { unit: copySnapshot(entry.snapshot) };
+	}
+
+	detach(operation: Op<"detach">): DaemonResults["detach"] {
+		const entry = this.#resolve(operation.unit);
+		if (!entry.snapshot.adopted) throw new Error(`Unit ${entry.snapshot.key} is not an adopted process`);
+		// A stop that already sent TERM may still escalate; do not claim the process was left alone.
+		if (entry.snapshot.state === "stopping") throw new Error(`Unit ${entry.snapshot.key} is already stopping`);
+		this.#removeEntry(entry, "detach");
+		this.#onLivenessChange();
 		return { unit: copySnapshot(entry.snapshot) };
 	}
 
@@ -647,6 +710,7 @@ export class UnitTable {
 		const proc = entry.proc;
 		if (!entry.procRuntime) throw new Error(`Unit ${entry.snapshot.key} is not a supervised process`);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
 			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
 		}
@@ -678,6 +742,7 @@ export class UnitTable {
 	async logs(operation: Op<"logs">, signal?: AbortSignal): Promise<DaemonLogs> {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		const cursor = operation.cursor ?? entry.snapshot.outputBytes;
 		if (operation.follow && entry.snapshot.outputBytes <= cursor && !isTerminal(entry.snapshot.state)) {
 			await this.#waitFor(
@@ -687,29 +752,50 @@ export class UnitTable {
 				signal,
 			);
 			if (signal?.aborted) throw new Error(`Unit ${entry.snapshot.key} logs request cancelled`);
+			this.#assertNotDetached(entry);
 		}
 		const lines = Math.max(1, Math.min(1_000, Math.floor(operation.lines)));
-		const log = entry.procRuntime?.log;
-		const output = log
-			? await log.read(operation.head, lines, entry.snapshot.outputBytes, operation.grep)
-			: await readLogFiles(
-					unitLogDir(entry.snapshot.id),
-					operation.head,
-					lines,
-					entry.snapshot.outputBytes,
-					operation.grep,
-				);
-		let terminalOutput = "";
-		if (entry.proc?.pty && operation.grep === undefined) {
-			const rows = await renderTerminalOutput(output.terminalOutput, { head: operation.head, maxRows: lines });
-			terminalOutput = rows === undefined ? output.terminalOutput : rows.join("\n");
+		let grep: RegExp | undefined;
+		if (operation.grep) {
+			try {
+				grep = new RegExp(operation.grep, "u");
+			} catch (error) {
+				throw new Error(`Invalid log regex: ${errorMessage(error)}`);
+			}
 		}
-		return { text: output.text, terminalOutput, cursor: output.cursor, unit: copySnapshot(entry.snapshot) };
+		const log = entry.procRuntime?.log;
+		const pty = entry.proc?.pty === true;
+		const rows = pty && !grep ? lines : 0;
+		let replayed: TerminalReplayRead;
+		let written: number;
+		if (log && !operation.head && !grep) {
+			replayed = await log.tail(pty);
+			// The view replays every append so far, those that arrived during the read included.
+			written = entry.snapshot.outputBytes;
+		} else {
+			// The bytes the read sees: appends queued before it land first.
+			written = entry.snapshot.outputBytes;
+			const output = log
+				? await log.read(operation.head)
+				: await readLogFiles(unitLogDir(entry.snapshot.id), operation.head);
+			const replay = new TerminalReplay({ pty, head: operation.head, lines: grep ? Infinity : lines, rows });
+			replay.write(output);
+			replayed = replay.read();
+		}
+		const matched = grep ? replayed.lines.filter(line => grep.test(line)) : replayed.lines;
+		return {
+			text: logText(matched, operation.head, lines),
+			// `slice(-0)` keeps everything: a zero limit keeps nothing.
+			terminalOutput: rows === 0 ? "" : replayed.rows.slice(-rows).join("\n"),
+			cursor: written,
+			unit: copySnapshot(entry.snapshot),
+		};
 	}
 
 	async wait(operation: Op<"wait">, signal?: AbortSignal): Promise<DaemonResults["wait"]> {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		const boundGeneration = entry.snapshot.generation;
 		let pattern: RegExp | undefined;
 		if (operation.pattern) {
@@ -729,7 +815,8 @@ export class UnitTable {
 		const condition = (): boolean => {
 			if (generationEnded()) return true;
 			if (pattern) {
-				const found = pattern.exec(entry.procRuntime?.readinessBuffer ?? "");
+				const runtime = entry.procRuntime;
+				const found = pattern.exec(runtime ? runtime.readinessBuffer + runtime.lines.current : "");
 				if (found) {
 					match = found[0].slice(0, 500);
 					return true;
@@ -741,6 +828,7 @@ export class UnitTable {
 		};
 		const woke = await this.#waitFor(entry, condition, operation.timeoutMs, signal);
 		if (signal?.aborted) throw new Error(`Unit ${entry.snapshot.key} wait cancelled`);
+		this.#assertNotDetached(entry);
 		if (generationEnded()) {
 			const exit = entry.snapshot.exitCode === undefined ? "" : ` with exit code ${entry.snapshot.exitCode}`;
 			throw new Error(
@@ -758,6 +846,7 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} accepts no input`);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
 			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
 		}
@@ -829,6 +918,7 @@ export class UnitTable {
 	async attachable(ref: UnitRef): Promise<UnitSnapshot> {
 		const entry = this.#resolve(ref);
 		await entry.ready;
+		this.#assertNotDetached(entry);
 		if (entry.moduleRuntime?.unit) return copySnapshot(entry.snapshot);
 		if (entry.procRuntime && !isTerminal(entry.snapshot.state)) return copySnapshot(entry.snapshot);
 		throw new Error(`Unit ${entry.snapshot.key} does not accept tunnels`);
@@ -1377,7 +1467,9 @@ export class UnitTable {
 			await this.#refreshDetached(existing);
 			if (!isTerminal(existing.snapshot.state)) {
 				await this.#stopEntry(existing, 2_000, "replaced");
-				if (!isTerminal(existing.snapshot.state)) throw new Error(`Service ${request.key} did not stop`);
+				if (!existing.removedByDetach && !isTerminal(existing.snapshot.state)) {
+					throw new Error(`Service ${request.key} did not stop`);
+				}
 			}
 			if (existing.pendingCompletions.length > 0 && !request.replace) {
 				throw new Error(`Service ${request.key} has unacknowledged completion notifications`);
@@ -1433,6 +1525,7 @@ export class UnitTable {
 			stopRequested: false,
 			logReady: !proc.ready?.log,
 			portReady: proc.ready?.port === undefined,
+			lines: new TerminalLines(),
 			readinessBuffer: "",
 			readyPattern: proc.ready?.log ? new RegExp(proc.ready.log, DAEMON_OUTPUT_PATTERN_FLAGS) : undefined,
 			consecutiveFailures: 0,
@@ -1530,6 +1623,7 @@ export class UnitTable {
 			stopRequested: false,
 			logReady: true,
 			portReady: true,
+			lines: new TerminalLines(),
 			readinessBuffer: "",
 			consecutiveFailures: 0,
 			monitoring: false,
@@ -1547,19 +1641,30 @@ export class UnitTable {
 		this.#onLivenessChange();
 	}
 
-	#removeEntry(entry: UnitEntry): void {
+	#removeEntry(entry: UnitEntry, reason?: "detach"): void {
 		const id = entry.snapshot.id;
 		if (this.#units.get(id) !== entry) return;
+		if (entry.externalConnection === undefined) this.#store.deleteUnit(id);
 		clearTimeout(entry.idleTimer);
-		clearTimeout(entry.procRuntime?.restartTimer);
+		entry.idleTimer = undefined;
+		entry.snapshot.idleAt = undefined;
+		const runtime = entry.procRuntime;
+		clearTimeout(runtime?.restartTimer);
 		this.#units.delete(id);
 		const key = identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key);
 		if (this.#byIdentity.get(key) === entry) this.#byIdentity.delete(key);
-		for (const leaseId of entry.leases) this.#leases.delete(leaseId);
+		for (const leaseId of entry.leases) this.#unlinkLease(leaseId);
 		entry.leases.clear();
-		if (entry.externalConnection === undefined) this.#store.deleteUnit(id);
-		if (entry.procRuntime) {
-			const runtime = entry.procRuntime;
+		entry.snapshot.leases = 0;
+		if (reason === "detach") {
+			entry.removedByDetach = true;
+			entry.pendingCompletions = [];
+			// Retire the polling loop and any log read in flight without settling the process.
+			runtime!.launch++;
+			for (const tunnel of entry.tunnels) tunnel.close();
+			this.#wake(entry);
+		}
+		if (runtime) {
 			void (async () => {
 				await runtime.log?.close();
 				await fsp.rm(unitLogDir(id), { recursive: true, force: true });
@@ -1619,11 +1724,20 @@ export class UnitTable {
 		this.#connectionLeases.delete(connectionId);
 	}
 
-	#dropLease(leaseId: string): void {
+	#unlinkLease(leaseId: string) {
 		const lease = this.#leases.get(leaseId);
+		if (lease) {
+			this.#leases.delete(leaseId);
+			const connectionId = lease.connection.client.connectionId;
+			const leases = this.#connectionLeases.get(connectionId);
+			if (leases?.delete(leaseId) && leases.size === 0) this.#connectionLeases.delete(connectionId);
+		}
+		return lease;
+	}
+
+	#dropLease(leaseId: string): void {
+		const lease = this.#unlinkLease(leaseId);
 		if (!lease) return;
-		this.#leases.delete(leaseId);
-		this.#connectionLeases.get(lease.connection.client.connectionId)?.delete(leaseId);
 		const entry = lease.entry;
 		entry.leases.delete(leaseId);
 		entry.snapshot.leases = entry.leases.size;
@@ -1722,6 +1836,7 @@ export class UnitTable {
 		snapshot.supervised = true;
 		runtime.logReady = !proc.ready?.log;
 		runtime.portReady = proc.ready?.port === undefined;
+		runtime.lines = new TerminalLines();
 		runtime.readinessBuffer = "";
 		entry.outputOffset = 0;
 		entry.childFds = undefined;
@@ -1910,43 +2025,92 @@ export class UnitTable {
 		const text = raw.toWellFormed();
 		runtime.log?.append(text);
 		entry.snapshot.outputBytes += Buffer.byteLength(text, "utf8");
-		this.#trackOutput(entry, launch, sanitizeText(text));
+		this.#trackOutput(entry, launch, text);
 	}
 
-	#readDetachedOutput(entry: UnitEntry, launch: number, report = true): Promise<void> {
+	#readDetachedOutput(entry: UnitEntry, launch: number, mode: "live" | "restore" = "live"): Promise<void> {
 		const runtime = entry.procRuntime;
 		if (!runtime || entry.snapshot.policy.survive !== "detached" || launch !== runtime.launch)
 			return Promise.resolve();
 		const read = (runtime.detachedRead ?? Promise.resolve()).then(async () => {
 			if (launch !== runtime.launch) return;
 			const logPath = path.join(unitLogDir(entry.snapshot.id), LOG_FILE);
-			let size: number;
+			const ownedLog = !entry.snapshot.adopted;
 			try {
-				size = (await fsp.stat(logPath)).size;
+				const file = await fsp.open(logPath, ownedLog ? "r+" : "r");
+				try {
+					const { size } = await file.stat();
+					if (launch !== runtime.launch) return;
+					const truncated = size < entry.outputOffset;
+					if (truncated) {
+						entry.outputOffset = 0;
+						if (!ownedLog) entry.snapshot.outputBytes = 0;
+						runtime.lines = new TerminalLines();
+						runtime.readinessBuffer = "";
+					}
+
+					// Recovery and truncation need only a recent window, not a replay of the file.
+					if (mode === "restore" || truncated) {
+						const start = Math.max(entry.outputOffset, size - DETACHED_TAIL_BYTES);
+						entry.snapshot.outputBytes += start - entry.outputOffset;
+						entry.outputOffset = start;
+					}
+					if (entry.outputOffset < size) {
+						const buffer = Buffer.allocUnsafe(Math.min(DETACHED_READ_BYTES, size - entry.outputOffset));
+						const decoder = new TextDecoder();
+						while (launch === runtime.launch && entry.outputOffset < size) {
+							const length = Math.min(buffer.length, size - entry.outputOffset);
+							const { bytesRead } = await file.read(buffer, 0, length, entry.outputOffset);
+							if (launch !== runtime.launch || bytesRead === 0) return;
+							entry.outputOffset += bytesRead;
+							entry.snapshot.outputBytes += bytesRead;
+							const chunk = buffer.subarray(0, bytesRead);
+							const text = decoder.decode(chunk, { stream: entry.outputOffset < size });
+							if (mode === "restore") {
+								takeLines(runtime, text);
+								continue;
+							}
+							let drains: Promise<void>[] | undefined;
+							for (const tunnel of entry.tunnels) {
+								if (tunnel.send(chunk)) continue;
+								// A slow reader must not queue the backlog or stall the unit indefinitely.
+								(drains ??= []).push(
+									withTimeout(
+										tunnel.drained(),
+										DETACHED_TUNNEL_DRAIN_MS,
+										"Service output tunnel stalled",
+									).catch(() => tunnel.close()),
+								);
+							}
+							this.#trackOutput(entry, launch, text);
+							if (drains) await Promise.all(drains);
+						}
+					}
+					if (ownedLog && size >= MAX_LOG_BYTES && launch === runtime.launch) {
+						// The child keeps its append fd. Rewind the file offset, not the client cursor.
+						await file.truncate(0);
+						if (launch !== runtime.launch) return;
+						entry.outputOffset = 0;
+						this.#persist(entry);
+					}
+				} finally {
+					await file.close();
+				}
 			} catch (error) {
-				if (isEnoent(error)) return;
+				if (launch !== runtime.launch || isEnoent(error)) return;
 				throw error;
 			}
-			if (size < entry.outputOffset) entry.outputOffset = 0;
-			if (size === entry.outputOffset) return;
-			const raw = await Bun.file(logPath).slice(entry.outputOffset, size).text();
-			if (launch !== runtime.launch) return;
-			entry.outputOffset = size;
-			entry.snapshot.outputBytes = size;
-			for (const tunnel of entry.tunnels) tunnel.send(raw);
-			if (report) this.#trackOutput(entry, launch, sanitizeText(raw));
-			else runtime.readinessBuffer = (runtime.readinessBuffer + sanitizeText(raw)).slice(-READINESS_BUFFER_CHARS);
 		});
 		runtime.detachedRead = read.catch(() => undefined);
 		return read;
 	}
 
-	#trackOutput(entry: UnitEntry, launch: number, text: string): void {
+	#trackOutput(entry: UnitEntry, launch: number, output: string): void {
 		const runtime = entry.procRuntime!;
 		if (launch !== runtime.launch) return;
-		runtime.readinessBuffer = (runtime.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
+		const ended = takeLines(runtime, output);
 		if (!runtime.logReady && runtime.readyPattern) {
-			const match = runtime.readyPattern.exec(runtime.readinessBuffer);
+			const match = runtime.readyPattern.exec(runtime.readinessBuffer + runtime.lines.current);
 			if (match) {
 				runtime.logReady = true;
 				entry.snapshot.readyMatch = match[0].slice(0, 500);
@@ -1956,7 +2120,7 @@ export class UnitTable {
 		this.#markReady(entry);
 		// Output printed while the owner is away is read past: neither reported nor counted.
 		if (runtime.notify) {
-			runtime.notify.tap.append(text);
+			runtime.notify.tap.append(ended);
 			if (this.#ownerConnection(entry)) runtime.notify.notifier.poll();
 			else runtime.notify.notifier.skip();
 		}
@@ -2054,6 +2218,7 @@ export class UnitTable {
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
 		// The last matches, the unterminated line included, go out ahead of the exit notice.
+		runtime.notify?.tap.append(runtime.lines.current);
 		runtime.notify?.notifier.finish();
 		runtime.notify = undefined;
 		runtime.child = undefined;
@@ -2120,6 +2285,7 @@ export class UnitTable {
 				: undefined;
 		if (completion) entry.pendingCompletions.push(completion);
 		await runtime.log?.close();
+		if (entry.removedByDetach) return;
 		runtime.log = undefined;
 		this.#transition(entry);
 		if (completion) this.#ownerConnections.get(completion.owner)?.connection.send(completion);
@@ -2175,7 +2341,7 @@ export class UnitTable {
 			return;
 		}
 		await this.#refreshDetached(entry);
-		if (isTerminal(entry.snapshot.state)) return;
+		if (entry.removedByDetach || isTerminal(entry.snapshot.state)) return;
 		runtime.stopRequested = true;
 		runtime.stopReason = reason;
 		runtime.notify?.notifier.stop();
@@ -2315,6 +2481,7 @@ export class UnitTable {
 			stopRequested: false,
 			logReady: !proc?.ready?.log || stored.snapshot.state === "ready",
 			portReady: proc?.ready?.port === undefined || stored.snapshot.state === "ready",
+			lines: new TerminalLines(),
 			readinessBuffer: "",
 			readyPattern: proc?.ready?.log ? new RegExp(proc.ready.log, DAEMON_OUTPUT_PATTERN_FLAGS) : undefined,
 			consecutiveFailures: 0,
@@ -2333,7 +2500,7 @@ export class UnitTable {
 			if (stored.snapshot.state === "restarting") entry.snapshot.state = proc?.ready ? "starting" : "running";
 			// The saved offset lags what the last daemon reported: read to the end before arming notify.
 			try {
-				await this.#readDetachedOutput(entry, runtime.launch, false);
+				await this.#readDetachedOutput(entry, runtime.launch, "restore");
 			} catch (error) {
 				logger.warn("Failed to read recovered detached output", { id: stored.id, error: errorMessage(error) });
 			}
@@ -2523,8 +2690,13 @@ export class UnitTable {
 		return entry;
 	}
 
-	/** Resolve after `condition` holds (true) or `timeoutMs`/`signal` end the wait (its last value). */
+	#assertNotDetached(entry: UnitEntry): void {
+		if (entry.removedByDetach) throw new Error(`Unit ${entry.snapshot.key} was detached`);
+	}
+
+	/** Resolve on a match, timeout, cancellation, or detach (false). */
 	#waitFor(entry: UnitEntry, condition: () => boolean, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+		if (entry.removedByDetach) return Promise.resolve(false);
 		if (condition()) return Promise.resolve(true);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		let done = false;
@@ -2534,10 +2706,10 @@ export class UnitTable {
 			entry.waiters.delete(check);
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", finish);
-			resolve(condition());
+			resolve(!entry.removedByDetach && condition());
 		};
 		const check = (): void => {
-			if (condition()) finish();
+			if (entry.removedByDetach || condition()) finish();
 		};
 		entry.waiters.add(check);
 		const timer = setTimeout(finish, Math.max(0, timeoutMs));
