@@ -177,7 +177,10 @@ export class AnthropicThreadTurn {
 	 * `system`); the documented API contract rejects them.
 	 */
 	readonly #resendSystemAndTools: boolean;
-	/** Anchor this call continues from, taken off the chain when first planned. */
+	/**
+	 * Anchor this call continues from, taken off the chain when first planned;
+	 * a replay of a refused continue still bridges its breakpoints from it.
+	 */
 	#claimed: AnthropicThreadAnchor | undefined;
 	/** The server refused this call's continue: plan creates from now on. */
 	#forceCreate = false;
@@ -238,10 +241,11 @@ export class AnthropicThreadTurn {
 			}
 			request = { kind: "continue", body };
 		} else {
-			// A thread past its reuse window still leaves the previous request's
-			// prompt-cache entry alive (1 h on subscriber sessions). The full body's
-			// tail breakpoint reaches it only when the turn appended fewer blocks than
-			// the ~20-block lookback, so mark the first appended block as a continue does.
+			// A thread past its reuse window, or one the server refused to continue,
+			// still leaves the previous request's prompt-cache entry alive (1 h on
+			// subscriber sessions). The full body's tail breakpoint reaches it only
+			// when the turn appended fewer blocks than the ~20-block lookback, so mark
+			// the first appended block as a continue does.
 			const previous = this.#claimed ?? this.#chain.anchor;
 			const messages =
 				previous &&
@@ -274,7 +278,6 @@ export class AnthropicThreadTurn {
 		}
 		// Expired, unstored, already continued, in flight, or the fixed fields
 		// drifted: the conversation itself is fine, so replay it in full.
-		this.#claimed = undefined;
 		this.#chain.refusedContinues++;
 		if (this.#chain.refusedContinues >= MAX_REFUSED_CONTINUES) {
 			this.#disableChain();
