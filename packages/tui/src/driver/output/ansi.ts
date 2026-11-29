@@ -61,8 +61,9 @@ const TRAILING_SPACES = / +$/;
 /**
  * Strip trailing ASCII spaces that carry no visible cell styling (default background,
  * no inverse, underline, strikethrough, overline, or open OSC 8 hyperlink).
- * Rows containing only such spaces collapse to `""`, while escape-only rows with no
- * spaces (such as `RESERVED_ROW` for anchored images) are preserved verbatim.
+ * Rows containing only such spaces collapse to `""`, while image reservation rows
+ * (`RESERVED_ROW`, bare or surrounded by indentation/padding spaces) and escape-only
+ * rows with no spaces are preserved.
  */
 export function stripTrailingBlankSpaces(text: string): string {
 	if (text.length === 0) return text;
@@ -129,7 +130,10 @@ export function stripTrailingBlankSpaces(text: string): string {
 		}
 		offset = end;
 	}
-	if (!hasVisible) return sawUnstyledSpace ? "" : text;
+	if (!hasVisible) {
+		if (text.trim() === SGR_RESET) return SGR_RESET;
+		return sawUnstyledSpace ? "" : text;
+	}
 	return trailingSpaces ? text.slice(0, cleanEnd) : text;
 }
 
