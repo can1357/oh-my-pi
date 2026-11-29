@@ -81,6 +81,12 @@ describe("limitMatchesActiveAccount", () => {
 		expect(limitMatchesActiveAccount(report, makeLimit({ accountId }), member)).toBe(false);
 	});
 
+	test("a shared email does not mark a different workspace's scoped column active", () => {
+		const identity = { email, accountId: "ws-personal" };
+		expect(matches(identity, { email }, { provider: "openai-codex", accountId: "ws-team" })).toBe(false);
+		expect(matches(identity, { email }, { provider: "openai-codex", accountId: "ws-personal" })).toBe(true);
+	});
+
 	test("matches on the org alone when no member identity is known", () => {
 		expect(matches({ orgId: team }, { email, orgId: team })).toBe(true);
 		expect(matches({ orgId: team }, { orgId: "other" })).toBe(false);
