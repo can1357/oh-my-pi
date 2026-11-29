@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Removed the unused `@oh-my-pi/pi-ai/oauth/google-oauth-shared` module (`OAUTH_REQUEST_TIMEOUT_MS`).
-
 ### Fixed
 
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
