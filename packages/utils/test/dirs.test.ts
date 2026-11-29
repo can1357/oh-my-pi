@@ -7,10 +7,16 @@ import {
 	__resetProjectDirCacheForTests,
 	directoryExists,
 	directoryIsMissing,
+	getBaseConfigRoot,
+	getConfigDirName,
+	getConfigRootDir,
 	getLogPath,
+	getPluginsDir,
+	getProfileRootDir,
 	getProjectDir,
 	getTestTempDir,
 	localDay,
+	refreshDirsFromEnv,
 	relativePathWithinNormalizedRoot,
 	relativePathWithinRoot,
 	resolveEquivalentPath,
@@ -197,5 +203,54 @@ describe("resolveEquivalentPath", () => {
 		} finally {
 			fs.rmSync(temp, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("absolute PI_CONFIG_DIR", () => {
+	const original = process.env.PI_CONFIG_DIR;
+	afterEach(() => {
+		if (original === undefined) delete process.env.PI_CONFIG_DIR;
+		else process.env.PI_CONFIG_DIR = original;
+		refreshDirsFromEnv();
+	});
+
+	it("uses an absolute PI_CONFIG_DIR as-is instead of joining it onto home", () => {
+		const abs = path.join(os.tmpdir(), "omp-config-abs");
+		process.env.PI_CONFIG_DIR = abs;
+		refreshDirsFromEnv();
+		expect(getBaseConfigRoot()).toBe(path.normalize(abs));
+		expect(getConfigRootDir()).toBe(path.normalize(abs));
+		expect(getProfileRootDir("work")).toBe(path.join(path.normalize(abs), "profiles", "work"));
+	});
+
+	it("normalizes a trailing slash on an absolute PI_CONFIG_DIR", () => {
+		const abs = path.join(os.tmpdir(), "omp-config-abs") + path.sep;
+		process.env.PI_CONFIG_DIR = abs;
+		expect(getBaseConfigRoot()).toBe(path.normalize(abs));
+	});
+
+	it("keeps resolving a bare name against home", () => {
+		process.env.PI_CONFIG_DIR = ".omp-custom-name";
+		refreshDirsFromEnv();
+		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), ".omp-custom-name"));
+		expect(getConfigRootDir()).toBe(path.join(os.homedir(), ".omp-custom-name"));
+	});
+
+	it("does not expand a leading ~ (preserved behavior)", () => {
+		process.env.PI_CONFIG_DIR = "~/omp-custom-name";
+		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "~/omp-custom-name"));
+		expect(getConfigDirName()).toBe("~/omp-custom-name");
+	});
+
+	it("ignores the home override in getPluginsDir when PI_CONFIG_DIR is absolute", () => {
+		const abs = path.join(os.tmpdir(), "omp-config-abs");
+		process.env.PI_CONFIG_DIR = abs;
+		expect(getPluginsDir(path.join(os.tmpdir(), "some-other-home"))).toBe(path.join(path.normalize(abs), "plugins"));
+	});
+
+	it("keeps joining the home override in getPluginsDir for a bare name", () => {
+		process.env.PI_CONFIG_DIR = ".omp-custom-name";
+		const home = path.join(os.tmpdir(), "some-other-home");
+		expect(getPluginsDir(home)).toBe(path.join(home, ".omp-custom-name", "plugins"));
 	});
 });

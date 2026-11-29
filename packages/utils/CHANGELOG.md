@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`); relative values still resolve against home.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

@@ -1055,6 +1055,8 @@ async function projectConfigDir(root: string): Promise<string> {
 async function legacyProjectConfigDir(root: string): Promise<string | undefined> {
 	const name = getConfigDirName();
 	if (name === SOURCE_PATHS.native.projectDir) return undefined;
+	// An absolute PI_CONFIG_DIR is a user config root, never a project subdir.
+	if (path.isAbsolute(name)) return undefined;
 	const dir = path.join(root, name);
 	const relative = path.relative(root, dir);
 	if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;

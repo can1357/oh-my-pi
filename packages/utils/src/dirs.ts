@@ -112,9 +112,15 @@ function readProfileFromEnvSafe(): string | undefined {
 	}
 }
 
-/** Profile-independent config root (~/.omp), shared by every omp profile. */
+/**
+ * Profile-independent config root. `PI_CONFIG_DIR` accepts an absolute path
+ * (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) or a name relative to home
+ * (default ".omp"). Absolute mirrors `PI_CODING_AGENT_DIR` semantics; relative
+ * values keep resolving against home, and `~` is not expanded.
+ */
 export function getBaseConfigRoot(): string {
-	return path.join(os.homedir(), getConfigDirName());
+	const raw = process.env.PI_CONFIG_DIR || CONFIG_DIR_NAME;
+	return path.isAbsolute(raw) ? path.normalize(raw) : path.join(os.homedir(), raw);
 }
 
 function getProfileConfigRoot(profile: string | undefined): string {
@@ -728,7 +734,9 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
  */
 export function getPluginsDir(home?: string): string {
 	if (home !== undefined && home !== RESOLVER_HOME) {
-		return path.join(home, getConfigDirName(), "plugins");
+		const name = getConfigDirName();
+		// An absolute PI_CONFIG_DIR is a full root, not a name under the home.
+		return path.isAbsolute(name) ? path.join(name, "plugins") : path.join(home, name, "plugins");
 	}
 	return dirs.rootSubdir("plugins", "data");
 }
