@@ -1624,7 +1624,7 @@ export interface AgentViewChangedEvent {
 
 interface ToolEventIdentity {
 	toolCallId: string;
-	/** ID of the eval or kernel-defined tool invocation that dispatched this call. Absent for direct calls. */
+	/** ID of the eval, kernel-defined tool, or `bash` invocation that dispatched this call. Absent for direct calls. */
 	parentToolCallId?: string;
 }
 
