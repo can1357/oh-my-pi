@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 
 const received = new Map<string, IrcMessage[]>();
 let registry: AgentRegistryApi;
@@ -32,16 +32,12 @@ function registerPeer(id: string, status: "running" | "idle" = "running"): void 
 }
 
 function makeSession(options: { senderId?: string; planMode?: boolean } = {}): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(),
-		getSessionFile: () => null,
+	return toolSession("/tmp", {
 		getSessionSpawns: () => "*",
 		getAgentId: () => options.senderId ?? "Main",
 		agentRegistry: registry,
-		getPlanModeState: () => (options.planMode ? { enabled: true } : undefined),
-	} as unknown as ToolSession;
+		getPlanModeState: () => (options.planMode ? { enabled: true, planFilePath: "/tmp/plan.md" } : undefined),
+	});
 }
 
 beforeEach(() => {
@@ -157,21 +153,18 @@ describe("write agent:// messaging", () => {
 		}
 	});
 
-	it("reports unknown and stopped recipients without delivering", async () => {
-		const tool = new WriteTool(makeSession());
-		const unknown = await tool.execute("unknown", { path: "agent://Missing", content: "hello" });
-		expect(unknown.content[0]).toMatchObject({
-			type: "text",
-			text: expect.stringContaining("Failed: Missing is not running."),
+	it.each(["Missing", "Stopped"])("reports unavailable recipient %s without delivering", async id => {
+		if (id === "Stopped") registry.register({ id, displayName: id, kind: "sub", session: null, status: "aborted" });
+		const result = await new WriteTool(makeSession()).execute("unavailable", {
+			path: `agent://${id}`,
+			content: "hello",
 		});
-		expect(unknown.isError).toBeTrue();
-		expect(unknown.details?.message?.receipts).toMatchObject([{ to: "Missing", outcome: "failed" }]);
-		registry.register({ id: "Stopped", displayName: "Stopped", kind: "sub", session: null, status: "aborted" });
-		const stopped = await tool.execute("stopped", { path: "agent://Stopped", content: "hello" });
-		expect(stopped.content[0]).toMatchObject({
+		expect(result.content[0]).toMatchObject({
 			type: "text",
-			text: expect.stringContaining("Failed: Stopped is not running."),
+			text: expect.stringContaining(`Failed: ${id} is not running.`),
 		});
+		expect(result.isError).toBeTrue();
+		expect(result.details?.message?.receipts).toMatchObject([{ to: id, outcome: "failed" }]);
 	});
 
 	it("rejects messaging when the session has no peer capability", async () => {

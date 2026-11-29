@@ -32,9 +32,12 @@ use std::{
 	sync::atomic::{AtomicU32, Ordering},
 };
 
+use xutf::Unit;
+
 use crate::utok::{
+	chars, decode, lossy,
 	pretoken::{self, Splitter},
-	utf::Unit,
+	utf8_units,
 };
 
 /// Firefox/rustc Fx hash: multiplicative word-at-a-time mixing. Rank
@@ -501,6 +504,23 @@ impl BpeEncoding {
 	}
 }
 
+/// Step `pos` backward by one UTF-16 scalar boundary (2 units for a valid
+/// surrogate pair, 1 unit otherwise), clamped to `0`.
+#[inline]
+pub(crate) fn prev_u16_boundary(units: &[u16], pos: usize) -> usize {
+	if pos == 0 {
+		return 0;
+	}
+	if pos >= 2
+		&& (0xdc00..=0xdfff).contains(&units[pos - 1])
+		&& (0xd800..=0xdbff).contains(&units[pos - 2])
+	{
+		pos - 2
+	} else {
+		pos - 1
+	}
+}
+
 /// Normalize/transcode as required, split with `splitter`, and feed each
 /// piece's UTF-8 bytes to `f`. Crate-visible so count-only families that
 /// price pieces differently (Jev) reuse the normalization and splitting
@@ -511,8 +531,8 @@ pub(crate) fn for_each_piece<U: Unit>(
 	units: &[U],
 	f: &mut impl FnMut(&[u8]),
 ) {
-	if let Some(bytes) = U::as_utf8(units) {
-		// UTF-8 flavor: valid by construction (`str`/`String` input).
+	if let Some(bytes) = utf8_units(units) {
+		// UTF-8 flavor: valid by construction (`str` input).
 		if nfc
 			&& let Ok(text) = std::str::from_utf8(bytes)
 			&& let Cow::Owned(norm) = pretoken::nfc(text)
@@ -528,12 +548,13 @@ pub(crate) fn for_each_piece<U: Unit>(
 	#[cfg(not(test))]
 	let regex_splitter = false;
 	if (nfc && !nfc_quick(units)) || regex_splitter {
-		let s = decode_lossy(units);
-		let s = match pretoken::nfc(&s) {
-			Cow::Owned(o) if nfc => o,
-			_ => s,
+		let text = lossy(units);
+		let text = if nfc {
+			pretoken::nfc(&text)
+		} else {
+			Cow::Borrowed(&*text)
 		};
-		return scan(splitter, s.as_bytes(), f);
+		return scan(splitter, text.as_bytes(), f);
 	}
 	scan(splitter, units, f);
 }
@@ -545,8 +566,8 @@ fn scan<U: Unit>(splitter: &Splitter, units: &[U], f: &mut impl FnMut(&[u8])) {
 
 /// UTF-8 bytes of one piece: identity for `u8`, otherwise re-encoded into
 /// `buf` (reused across pieces — one allocation per call, amortized nil).
-fn piece_bytes<'a, U: Unit>(piece: &'a [U], buf: &'a mut Vec<u8>) -> &'a [u8] {
-	if let Some(bytes) = U::as_utf8(piece) {
+pub(crate) fn piece_bytes<'a, U: Unit>(piece: &'a [U], buf: &'a mut Vec<u8>) -> &'a [u8] {
+	if let Some(bytes) = utf8_units(piece) {
 		return bytes;
 	}
 	buf.clear();
@@ -556,11 +577,12 @@ fn piece_bytes<'a, U: Unit>(piece: &'a [U], buf: &'a mut Vec<u8>) -> &'a [u8] {
 		// ASCII runs narrow 1:1 without the decode/encode round-trip
 		// (dominant for code/English u16 input, cf. xutf's ASCII kernels;
 		// the trivial loop autovectorizes).
-		if let Some(b) = piece[i].ascii() {
-			buf.push(b);
+		let unit = piece[i].to_u32();
+		if unit < 0x80 {
+			buf.push(unit as u8);
 			i += 1;
 		} else {
-			let (c, n) = U::decode(piece, i);
+			let (c, n) = decode(piece, i);
 			i += n;
 			let mut tmp = [0u8; char::MAX_LEN_UTF8];
 			buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
@@ -569,34 +591,10 @@ fn piece_bytes<'a, U: Unit>(piece: &'a [U], buf: &'a mut Vec<u8>) -> &'a [u8] {
 	buf
 }
 
-/// Permissive whole-input decode (malformed units → U+FFFD).
-fn decode_lossy<U: Unit>(units: &[U]) -> String {
-	let mut s = String::with_capacity(units.len());
-	let mut i = 0;
-	while i < units.len() {
-		let (c, n) = U::decode(units, i);
-		i += n;
-		s.push(c);
-	}
-	s
-}
-
 /// NFC quick-check over the decoded codepoint stream, allocation-free
 /// (conservative: `false` means "may need normalization").
-fn nfc_quick<U: Unit>(units: &[U]) -> bool {
-	struct Cps<'a, U: Unit>(&'a [U], usize);
-	impl<U: Unit> Iterator for Cps<'_, U> {
-		type Item = u32;
-
-		fn next(&mut self) -> Option<u32> {
-			(self.1 < self.0.len()).then(|| {
-				let (c, n) = U::decode(self.0, self.1);
-				self.1 += n;
-				c as u32
-			})
-		}
-	}
-	xutf::is_nfc_codepoints(Cps(units, 0))
+pub(crate) fn nfc_quick<U: Unit>(units: &[U]) -> bool {
+	xutf::is_nfc_codepoints(chars(units).map(u32::from))
 }
 
 #[cfg(test)]

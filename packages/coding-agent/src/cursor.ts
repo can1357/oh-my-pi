@@ -37,7 +37,8 @@ import {
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import { isEnoent, sanitizeText } from "@oh-my-pi/pi-utils";
-import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-bridge-tools";
+import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
+import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
 import {
@@ -50,12 +51,12 @@ import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
-	resolveReadPathAsync,
+	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
-import type { EditToolDetails } from "@oh-my-pi/pi-tui/tools/edit";
-import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
+import type { EditToolDetails } from "./tools/details/edit";
+import type { TodoPhase, TodoStatus } from "./tools/details/todo";
 
 /** Phase used for Cursor-owned tasks with no local phase grouping. */
 const CURSOR_TODO_PHASE = "Tasks";
@@ -382,7 +383,8 @@ async function materializeEdit(
 	pathArg: string,
 	content: string,
 ): Promise<ToolResultMessage> {
-	const absolutePath = resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd);
+	const cwd = options.getCwd?.() ?? options.cwd;
+	const absolutePath = resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
 	try {
 		before = await fs.promises.readFile(absolutePath, "utf8");
@@ -391,17 +393,36 @@ async function materializeEdit(
 	}
 	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
-	if (!written.isError && before !== undefined) {
-		// `write` restores the file's CRLF and BOM, so compare both sides as `edit` does.
-		const { diff, firstChangedLine } = editDiffString(
-			normalizeToLF(stripBom(before).text),
-			normalizeToLF(stripBom(content).text),
-			absolutePath,
-		);
+	if (!written.isError) {
 		const writeDetails =
 			typeof written.details === "object" && written.details !== null ? written.details : undefined;
-		const details: EditToolDetails = { ...writeDetails, diff, firstChangedLine, path: absolutePath };
-		result.details = details;
+		const resolvedPath =
+			writeDetails && "resolvedPath" in writeDetails && typeof writeDetails.resolvedPath === "string"
+				? writeDetails.resolvedPath
+				: absolutePath;
+		const checkoutNotice = createCheckoutNotice(cwd)?.({ path: resolvedPath, followSymlinks: true });
+		if (before !== undefined) {
+			// `write` restores the file's CRLF and BOM, so compare both sides as `edit` does.
+			const { diff, firstChangedLine } = editDiffString(
+				normalizeToLF(stripBom(before).text),
+				normalizeToLF(stripBom(content).text),
+				resolvedPath,
+			);
+			const details: EditToolDetails = {
+				...writeDetails,
+				diff,
+				firstChangedLine,
+				path: resolvedPath,
+				...(checkoutNotice ? { checkoutNotice } : {}),
+			};
+			result.details = details;
+		} else if (checkoutNotice) {
+			const details: EditToolDetails = { ...writeDetails, diff: "", path: resolvedPath, checkoutNotice };
+			result.details = details;
+		}
+		if (checkoutNotice) {
+			result.content = [...result.content, { type: "text", text: checkoutNotice }];
+		}
 	}
 	options.emitEvent?.({
 		type: "tool_execution_end",
@@ -510,7 +531,7 @@ async function resolveCursorReadOffset(
 	try {
 		const cwd = options.getCwd?.() ?? options.cwd;
 		const { path: filePath } = await splitPathAndSelPreferringLiteral(readPath, cwd);
-		const absolutePath = await resolveReadPathAsync(filePath, cwd);
+		const absolutePath = await resolveReadPath(filePath, cwd);
 		const handle = await fs.promises.open(absolutePath, "r");
 		try {
 			const stat = await handle.stat();
@@ -1049,7 +1070,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			// frame write anywhere this process can reach, so confine it here
 			// rather than trusting the declaration.
 			const cwd = this.options.getCwd?.() ?? this.options.cwd;
-			const absolutePath = confineToWorkspace(downloadPath, cwd);
+			const absolutePath = await confineToWorkspace(downloadPath, cwd);
 			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
 			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model

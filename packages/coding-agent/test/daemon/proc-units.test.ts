@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { DaemonCompletionEvent, DaemonEvent, DaemonNotifyEvent, DaemonOp } from "../../src/daemon/protocol";
 import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
@@ -120,6 +121,31 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 
 			const grep = await logs(conn, "counter", { grep: "^line 1\\d$" });
 			expect(visibleLines(grep.text)).toEqual(Array.from({ length: 10 }, (_, index) => `line ${index + 10}`));
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"tail reads after the first stay current once unread output outgrows a quarter of the read window",
+		async () => {
+			const { conn, root } = await startDaemon();
+			const pad = "x".repeat(64);
+			await conn.openProc(
+				"chatty",
+				shProc(
+					`echo ready; read go; i=0; while [ $i -lt 8000 ]; do echo "line $i ${pad}"; i=$((i+1)); done; printf 'saving 10%%\\rdone\\033[K\\n'; exec sleep 30`,
+					root,
+					{ ready: { log: "^ready$", timeoutMs: 5_000 } },
+				),
+			);
+			expect(visibleLines((await logs(conn, "chatty")).text)).toEqual(["ready"]);
+
+			await conn.request({ op: "send", unit: "chatty", data: "go\n" });
+			await conn.request({ op: "wait", unit: "chatty", for: "ready", pattern: "^done$", timeoutMs: 10_000 });
+			const tail = await logs(conn, "chatty", { lines: 3 });
+			expect(visibleLines(tail.text)).toEqual([`line 7998 ${pad}`, `line 7999 ${pad}`, "done"]);
+			const lines = Array.from({ length: 8000 }, (_, index) => `line ${index} ${pad}\n`).join("");
+			expect(tail.cursor).toBe(Buffer.byteLength(`ready\n${lines}saving 10%\rdone\x1b[K\n`));
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -269,6 +295,53 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	for (const pty of [false, true]) {
+		it(
+			`stop also ends a descendant that started its own session and ignores SIGTERM (pty: ${pty})`,
+			async () => {
+				const { conn, root } = await startDaemon();
+				const pidFile = path.join(root, "detached.pid");
+				const launcher = path.join(root, "launcher.js");
+				// Like Playwright's runner and webServer: the launcher stays up and dies on SIGTERM; its
+				// child runs in a new session, ignores SIGTERM, and reports its pid once that handler is set.
+				const child = `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+				await fs.writeFile(
+					launcher,
+					[
+						'const fs = require("node:fs");',
+						`require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { detached: true, stdio: "ignore" });`,
+						`const ready = setInterval(() => { if (fs.existsSync(${JSON.stringify(pidFile)}) && fs.readFileSync(${JSON.stringify(pidFile)}, "utf8").length > 0) { clearInterval(ready); console.log("up"); } }, 20);`,
+						"setInterval(() => {}, 1000);",
+					].join("\n"),
+				);
+				await conn.openProc(
+					`detached-${pty}`,
+					shProc(`exec "${process.execPath}" "${launcher}"`, root, {
+						pty,
+						ready: { log: "up", timeoutMs: 5_000 },
+					}),
+				);
+				const detached = Process.fromPid(Number(await fs.readFile(pidFile, "utf8")));
+				if (!detached) throw new Error("detached descendant already exited");
+				try {
+					expect(detached.status()).toBe(ProcessStatus.Running);
+
+					const stopped = await conn.request({ op: "stop", unit: `detached-${pty}`, timeoutMs: 500 });
+
+					expect(stopped.unit.state).toBe("exited");
+					await until(
+						() => (detached.status() === ProcessStatus.Running ? undefined : true),
+						"detached descendant to exit",
+						3_000,
+					);
+				} finally {
+					if (detached.status() === ProcessStatus.Running) detached.killTree();
+				}
+			},
+			TEST_TIMEOUT_MS,
+		);
+	}
+
 	it(
 		"restart on-failure relaunches a crashing unit with a growing backoff, and stop during the backoff ends it for good",
 		async () => {
@@ -357,6 +430,59 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 	);
 
 	it(
+		"detached readiness sees a UTF-8 marker split across chunks even when one burst outgrows the readiness buffer",
+		async () => {
+			const { conn, daemon: d, root } = await startDaemon();
+			const marker = "🟢 listening";
+			const { unit } = await conn.openProc(
+				"burst",
+				shProc("exec sleep 30", root, { ready: { log: marker, timeoutMs: 5_000 } }),
+				{ policy: { hold: "detached" }, awaitReady: false },
+			);
+
+			// Publish the whole burst before any poll can see only its prefix.
+			const payload = `${"x".repeat(32 * 1024 - 1)}${marker}\n${"x".repeat(128 * 1024)}\nlast\n`;
+			const staged = path.join(root, "burst.log");
+			await Bun.write(staged, payload);
+			await fs.rename(staged, path.join(d.dir, "units", unit.id, "output.log"));
+
+			const tail = await logs(conn, unit.id, { lines: 1 });
+			expect(tail.cursor).toBe(Buffer.byteLength(payload));
+			expect(tail.unit).toMatchObject({ state: "ready", readyMatch: marker });
+			expect(tail.text).toBe("last\n");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"clears a full detached log in place without breaking the child's output or a follow cursor",
+		async () => {
+			const { conn, daemon: d, root } = await startDaemon();
+			const go = path.join(root, "go");
+			const line = "after truncate\n";
+			const { unit } = await conn.openProc(
+				"trim",
+				shProc(`while [ ! -e "${go}" ]; do sleep 0.05; done; echo "after truncate"; exec sleep 30`, root),
+				{ policy: { hold: "detached" } },
+			);
+			const logPath = path.join(d.dir, "units", unit.id, "output.log");
+			const limit = 25 * 1024 * 1024;
+			await fs.truncate(logPath, limit);
+
+			const { cursor } = await logs(conn, unit.id);
+			expect(cursor).toBe(limit);
+			expect((await fs.stat(logPath)).size).toBe(0);
+
+			const following = logs(conn, unit.id, { follow: true, cursor, timeoutMs: 2_000 });
+			await Bun.write(go, "");
+			const next = await following;
+			expect(next.cursor).toBe(cursor + Buffer.byteLength(line));
+			expect(next.text).toBe(line);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"a detached unit asking for a PTY is rejected at open and never reaches the board",
 		async () => {
 			const { conn, root } = await startDaemon();
@@ -427,6 +553,30 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 			expect(notice.pattern).toBe("ERROR");
 			expect(notice.lines.some(line => line.includes("ERROR disk full"))).toBe(true);
 			expect(notice.lines.some(line => line.includes("ok"))).toBe(false);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"readiness, notify, and logs see a line a PTY service redrew in place once, in its last state",
+		async () => {
+			const { daemon: d, conn: opener, root } = await startDaemon();
+			const watcher = await d.connect();
+			await watcher.request({ op: "subscribe", subscriptionId: "sub-r", owners: ["owner-r"] });
+			const opened = await opener.openProc(
+				"redraw",
+				shProc(
+					String.raw`printf 'boot 10%%\rboot 60%%\r\033[2K\033[32mlistening on 8123\033[0m\n'; exec sleep 30`,
+					root,
+					{ pty: true, ready: { log: "^listening on \\d+$", timeoutMs: 5_000 }, notify: "boot|listening" },
+				),
+				{ owner: "owner-r" },
+			);
+
+			expect(opened.unit.readyMatch).toBe("listening on 8123");
+			const notice = await watcher.event(notifyOf("redraw"), "notify event");
+			expect(notice.lines).toEqual(["listening on 8123"]);
+			expect(visibleLines((await logs(opener, "redraw")).text)).toEqual(["listening on 8123"]);
 		},
 		TEST_TIMEOUT_MS,
 	);

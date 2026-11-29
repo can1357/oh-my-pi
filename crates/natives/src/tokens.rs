@@ -18,6 +18,9 @@
 //! `o200k_base` is the default. All vocabularies are zstd-embedded in the
 //! binary and decoded once on first use. Counting consumes the JS string's
 //! UTF-16 code units directly (no UTF-8 transcode on the napi crossing).
+//!
+//! `MessageCounter` ([`messages`]) prices whole agent messages, reading each
+//! string straight off the message object.
 
 use napi::{
 	JsString,
@@ -28,6 +31,10 @@ use omp_shell::rayon_global_pool_available;
 use rayon::prelude::*;
 
 use crate::{js, utok};
+
+mod json;
+mod messages;
+mod walk;
 
 /// Tokenizer encoding to use.
 #[napi(string_enum)]
@@ -123,4 +130,20 @@ pub fn count_tokens(
 			})
 		},
 	}
+}
+
+/// UTF-16 code-unit length of the longest prefix of `input` within
+/// `max_tokens` `Jev` tokens (as `countTokens(_, Encoding.Jev)` counts),
+/// never ending on half a surrogate pair. `Jev` only.
+///
+/// Merging stops at the piece that crosses the budget; the rest of the input
+/// is still read for the NFC quick-check.
+///
+/// Slice the original JS string with `input.slice(0, len)` (or keep `input`
+/// unchanged when `len === input.length`).
+#[napi]
+pub fn truncate_to_tokens(input: JsString, max_tokens: u32) -> napi::Result<u32> {
+	let units = js::utf16(input)?;
+	let len = utok::jev::truncate_u16(&units, max_tokens);
+	u32::try_from(len).map_err(|_| napi::Error::from_reason("truncated string length exceeds u32"))
 }

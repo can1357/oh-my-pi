@@ -6,176 +6,101 @@
  * mistaken for one guests already have.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
-
-interface Fixture {
-	ctx: InteractiveModeContext;
-	isStreaming: boolean;
-	emit: (event: { type: string; [key: string]: unknown }) => void;
-	append: (entry: SessionEntry) => void;
-}
-
-function makeFixture(): Fixture {
-	const sessionId = `sess-${crypto.randomUUID()}`;
-	const fixture = {
-		isStreaming: false,
-		emit: () => {},
-		append: () => {},
-	} as unknown as Fixture;
-	const sessionManager: { onEntryAppended?: (entry: SessionEntry) => void; [key: string]: unknown } = {
-		getSessionId: () => sessionId,
-		getCwd: () => "/tmp/collab-no-peer-test",
-		snapshotForReplication: () => ({
-			header: { type: "session", id: sessionId, timestamp: "2026-07-20T00:00:00Z", cwd: "/tmp/collab-no-peer-test" },
-			entries: [],
-		}),
-		onEntryAppended: undefined,
-	};
-	fixture.append = entry => sessionManager.onEntryAppended?.(entry);
-	fixture.ctx = {
-		settings: Settings.isolated(),
-		sessionManager,
-		session: {
-			isSessionTransitioning: false,
-			get isStreaming() {
-				return fixture.isStreaming;
-			},
-			queuedMessageCount: 0,
-			sessionName: "no-peer-test",
-			model: undefined,
-			thinkingLevel: undefined,
-			subscribe: (cb: Fixture["emit"]) => {
-				fixture.emit = cb;
-				return () => {};
-			},
-			emitNotice: () => {},
-			promptCustomMessage: () => Promise.resolve(),
-			abort: () => Promise.resolve(),
-		},
-		eventBus: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
-		},
-		ui: { requestRender: () => {} },
-		showStatus: () => {},
-		collabHost: undefined,
-	} as unknown as InteractiveModeContext;
-	return fixture;
-}
-
-const textEntry = (id: string): SessionEntry =>
-	({
-		type: "custom_message",
-		id,
-		parentId: null,
-		timestamp: "2026-07-20T00:00:00Z",
-		customType: "note",
-		content: id,
-		display: true,
-	}) as unknown as SessionEntry;
-
-let host: CollabHost | undefined;
+import { cleanupCollab, hostFixture, startHost } from "../helpers/ucodingagen12";
+import { installInMemoryRelay } from "./helpers/in-memory-relay";
 
 beforeEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	installInMemoryRelay();
-	host = undefined;
 });
 
 afterEach(async () => {
 	vi.useRealTimers();
-	if (host) await host.stop("test cleanup").catch(() => {});
-	uninstallInMemoryRelay();
+	await cleanupCollab();
+	vi.restoreAllMocks();
 	AgentRegistry.resetGlobalForTests();
 });
 
-async function startHost(fixture: Fixture): Promise<CollabSocket> {
-	const originalConnect = CollabSocket.prototype.connect;
+/** A host whose transport sends are recorded (and swallowed) by frame tag. */
+async function quietHost() {
+	const fixture = hostFixture();
+	const connect = CollabSocket.prototype.connect;
 	let transport: CollabSocket | undefined;
 	const capture = spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
 		transport = this;
-		return originalConnect.call(this);
+		return connect.call(this);
 	});
-	host = new CollabHost(fixture.ctx);
-	try {
-		await host.start("ws://localhost:8788");
-	} finally {
-		capture.mockRestore();
-	}
+	await startHost(fixture.ctx);
+	capture.mockRestore();
 	if (!transport) throw new Error("host transport missing");
-	return transport;
+	const socket = transport;
+	const send = spyOn(socket, "send").mockImplementation(() => true);
+	spyOn(socket, "broadcastAdvisory").mockImplementation(frame => socket.send(frame));
+	spyOn(socket, "sendBatch").mockImplementation((frames, peer) => {
+		for (const frame of frames) socket.send(frame, peer);
+		return true;
+	});
+	// Pre-serialized broadcasts lead with their frame tag.
+	const sent = () =>
+		send.mock.calls.map(([frame]) => (typeof frame === "string" ? /^\{"t":"([a-z-]+)"/.exec(frame)?.[1] : frame.t));
+	const hello = (peer: number) =>
+		socket.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "guest" } as CollabFrame, peer);
+	const setStreaming = (streaming: boolean) => {
+		Object.assign(fixture.ctx.session, { isStreaming: streaming });
+		fixture.emit({ type: streaming ? "agent_start" : "agent_end" } as AgentSessionEvent);
+	};
+	return { ...fixture, socket, sent, hello, setStreaming };
 }
 
-function frameType(frame: CollabFrame | string): string | undefined {
-	// Pre-serialized broadcasts lead with their frame tag.
-	return typeof frame === "string" ? /^\{"t":"([a-z-]+)"/.exec(frame)?.[1] : frame.t;
-}
+const note = (id: string) => ({
+	type: "custom_message" as const,
+	id,
+	parentId: null,
+	timestamp: "2026-07-20T00:00:00Z",
+	customType: "note",
+	content: id,
+	display: true,
+});
 
 describe("collab host with no joined guest", () => {
 	it("mirrors no events or entries until a guest joins, then delivers the first frame after its welcome", async () => {
-		const fixture = makeFixture();
-		const transport = await startHost(fixture);
-		const send = spyOn(transport, "send").mockImplementation(() => true);
-		spyOn(transport, "broadcastAdvisory").mockImplementation(frame => transport.send(frame));
-		spyOn(transport, "sendBatch").mockImplementation((frames, peer) => {
-			for (const frame of frames) transport.send(frame, peer);
-			return true;
-		});
+		const h = await quietHost();
+		h.emit({ type: "agent_start" });
+		h.append(note("before-join"));
+		expect(h.sent()).toEqual([]);
 
-		fixture.emit({ type: "agent_start" });
-		fixture.append(textEntry("before-join"));
-		expect(send.mock.calls).toEqual([]);
-
-		transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "guest" }, 1);
-		fixture.emit({ type: "agent_start" });
-		fixture.append(textEntry("after-join"));
-
-		const types = send.mock.calls.map(([frame]) => frameType(frame));
-		expect(types[0]).toBe("welcome");
-		expect(types).toContain("event");
-		expect(types).toContain("entry");
+		h.hello(1);
+		h.emit({ type: "agent_start" });
+		h.append(note("after-join"));
+		expect(h.sent()[0]).toBe("welcome");
+		expect(h.sent()).toEqual(expect.arrayContaining(["event", "entry"]));
 	});
 
 	it("re-sends a state that matches the last one sent before the room emptied", async () => {
-		const fixture = makeFixture();
-		const transport = await startHost(fixture);
-		const send = spyOn(transport, "send").mockImplementation(() => true);
-		spyOn(transport, "broadcastAdvisory").mockImplementation(frame => transport.send(frame));
-		spyOn(transport, "sendBatch").mockImplementation((frames, peer) => {
-			for (const frame of frames) transport.send(frame, peer);
-			return true;
-		});
+		const h = await quietHost();
 		vi.useFakeTimers();
-		const stateFrames = () => send.mock.calls.filter(([frame]) => frameType(frame) === "state");
+		const states = () => h.sent().filter(type => type === "state").length;
 
-		transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "first" }, 1);
-		fixture.isStreaming = true;
-		fixture.emit({ type: "agent_start" });
+		h.hello(1);
+		h.setStreaming(true);
 		vi.advanceTimersByTime(500);
-		expect(stateFrames()).toHaveLength(1);
+		expect(states()).toBe(1);
 
 		// The room empties and the session goes idle while nobody is watching.
-		transport.onControl!({ t: "peer-left", peer: 1 });
-		fixture.isStreaming = false;
-		fixture.emit({ type: "agent_end" });
+		h.socket.onControl!({ t: "peer-left", peer: 1 });
+		h.setStreaming(false);
 		vi.advanceTimersByTime(500);
-		expect(stateFrames()).toHaveLength(1);
+		expect(states()).toBe(1);
 
 		// The same guest rejoins; its welcome carries the idle state, and going busy
 		// again before the join's state refresh fires must still reach it.
-		transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "first" }, 2);
-		fixture.isStreaming = true;
-		fixture.emit({ type: "agent_start" });
+		h.hello(2);
+		h.setStreaming(true);
 		vi.advanceTimersByTime(500);
-		expect(stateFrames()).toHaveLength(2);
+		expect(states()).toBe(2);
 	});
 });

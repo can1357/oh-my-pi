@@ -16,7 +16,7 @@ import type { Database, Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { textContent } from "./transcript/transcript-entry";
 import {
 	getSessionsDir,
 	getTranscriptIndexDbPath,
@@ -27,8 +27,9 @@ import {
 	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
-import type { WordQuery } from "./search-query";
+import { matchingExcerpt, type WordQuery } from "./search-query";
 import { listSessionFiles } from "./session-listing";
+import type { TimeWindow } from "./time-window";
 
 const TRANSCRIPT_INDEX_DDL = `
 PRAGMA journal_mode=WAL;
@@ -68,8 +69,6 @@ const SYNC_CHUNK_BYTES = 16 * 1024 * 1024;
 const TYPE_PROBE_BYTES = 32;
 /** Leading bytes of a message line searched for its role before falling back to a full parse. */
 const ROLE_PROBE_BYTES = 1024;
-/** Characters a match snippet keeps on each side of the hit. */
-const SNIPPET_CONTEXT = 100;
 
 const NEWLINE = 0x0a;
 const decoder = new TextDecoder();
@@ -122,7 +121,7 @@ export interface TranscriptMatch {
 	role: TranscriptRole;
 	/** Unix milliseconds. */
 	at: number;
-	/** The message cut to {@link SNIPPET_CONTEXT} characters around the hit, whitespace collapsed. */
+	/** The message cut around the hit, whitespace collapsed. */
 	snippet: string;
 }
 
@@ -395,19 +394,21 @@ function parseLine(line: Uint8Array): unknown {
 
 /**
  * Ids of the sessions, of the project `cwd` or of every project, with a user or
- * assistant message matching `words`. Empty when the index is unavailable.
+ * assistant message matching `words`, sent within `window` when given. Empty
+ * when the index is unavailable.
  */
-export function transcriptSessionIds(words: WordQuery, cwd: string | undefined): Set<string> {
+export function transcriptSessionIds(words: WordQuery, cwd: string | undefined, window?: TimeWindow): Set<string> {
 	const db = openTranscriptIndex();
 	if (!db) return new Set();
 	try {
 		const rows = db
-			.query<{ session_id: string }, [string, string | null]>(`
+			.query<{ session_id: string }, [string, string | null, number | null, number | null]>(`
 SELECT DISTINCT f.session_id FROM messages_fts
 JOIN messages m ON m.id = messages_fts.rowid
 JOIN files f ON f.id = m.file
-WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.cwd = ?2)`)
-			.all(words.match, cwd ?? null);
+WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.cwd = ?2)
+	AND (?3 IS NULL OR m.at >= ?3) AND (?4 IS NULL OR m.at < ?4)`)
+			.all(words.match, cwd ?? null, window?.since ?? null, window?.until ?? null);
 		return new Set(rows.map(row => row.session_id));
 	} catch (error) {
 		logger.debug("Transcript index query failed", { error: String(error) });
@@ -438,6 +439,26 @@ GROUP BY session_id`)
 	}
 }
 
+/** Fill preliminary picker rows from indexed transcript headers, without decoding lossy bucket names. */
+export function fillIndexedSessionCwds(rows: readonly { path: string; id: string; cwd: string }[]): void {
+	if (!rows.length || !fs.existsSync(getTranscriptIndexDbPath())) return;
+	const db = openTranscriptIndex();
+	if (!db) return;
+	try {
+		const byPath = new Map(rows.map(row => [row.path, row]));
+		const paths = JSON.stringify(Array.from(byPath.keys()));
+		const statement = db.query<{ path: string; session_id: string; cwd: string }, [string]>(
+			"SELECT path, session_id, cwd FROM files WHERE path IN (SELECT value FROM json_each(?1)) AND typeof(cwd) = 'text'",
+		);
+		for (const match of statement.iterate(paths)) {
+			const row = byPath.get(match.path);
+			if (row?.id === match.session_id) row.cwd = match.cwd;
+		}
+	} catch (error) {
+		logger.debug("Indexed session folder lookup failed", { error: String(error) });
+	}
+}
+
 /**
  * Message records of every role in each of `files` the index holds through its
  * current `size`, by path; a file the index lags behind is missing. Empty when
@@ -463,45 +484,31 @@ export function indexedMessageCounts(files: readonly { path: string; size: numbe
 	return counts;
 }
 
-/** `text` cut to {@link SNIPPET_CONTEXT} characters around the first hit of `words`, `…` marking each cut. */
-function snippet(text: string, words: WordQuery): string {
-	const hit = words.locate(text) ?? { start: 0, end: 0 };
-	let start = Math.max(0, hit.start - SNIPPET_CONTEXT);
-	let end = Math.min(text.length, hit.end + SNIPPET_CONTEXT);
-	// Never split a surrogate pair.
-	if (start > 0 && isLowSurrogate(text.charCodeAt(start))) start--;
-	if (end < text.length && isLowSurrogate(text.charCodeAt(end))) end++;
-	const body = text.slice(start, end).replace(/\s+/g, " ").trim();
-	return `${start > 0 ? "…" : ""}${body}${end < text.length ? "…" : ""}`;
-}
-
-function isLowSurrogate(code: number): boolean {
-	return code >= 0xdc00 && code <= 0xdfff;
-}
-
 /**
  * The newest `perSession` messages matching `words` in each of `sessionIds`,
- * newest first, each cut to a snippet around the hit. Empty when the index is
- * unavailable.
+ * sent within `window` when given, newest first, each cut to a snippet around
+ * the hit. Empty when the index is unavailable.
  */
 export function transcriptMatches(
 	words: WordQuery,
 	sessionIds: readonly string[],
 	perSession: number,
+	window?: TimeWindow,
 ): TranscriptMatch[] {
 	const db = openTranscriptIndex();
 	if (!db || sessionIds.length === 0) return [];
 	try {
 		const ids = db
-			.query<{ id: number }, [string, string, number]>(`
+			.query<{ id: number }, [string, string, number, number | null, number | null]>(`
 SELECT id FROM (
 	SELECT m.id, row_number() OVER (PARTITION BY f.session_id ORDER BY m.at DESC, m.id DESC) AS rank
 	FROM messages_fts
 	JOIN messages m ON m.id = messages_fts.rowid
 	JOIN files f ON f.id = m.file
 	WHERE messages_fts MATCH ?1 AND f.session_id IN (SELECT value FROM json_each(?2))
+		AND (?4 IS NULL OR m.at >= ?4) AND (?5 IS NULL OR m.at < ?5)
 ) WHERE rank <= ?3`)
-			.all(words.match, JSON.stringify(sessionIds), perSession)
+			.all(words.match, JSON.stringify(sessionIds), perSession, window?.since ?? null, window?.until ?? null)
 			.map(row => row.id);
 		// FTS5's snippet() re-evaluates the whole MATCH per row: seconds for a common word.
 		const rows = db
@@ -515,7 +522,7 @@ ORDER BY m.at DESC, m.id DESC`)
 			sessionId: row.session_id,
 			role: row.role,
 			at: row.at,
-			snippet: snippet(row.text, words),
+			snippet: matchingExcerpt(row.text, words),
 		}));
 	} catch (error) {
 		logger.debug("Transcript index query failed", { error: String(error) });

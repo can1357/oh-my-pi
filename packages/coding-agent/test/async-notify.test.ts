@@ -1,9 +1,3 @@
-/**
- * `notify` on `bash`: the output lines a running background job or supervised
- * service is asked to report reach the session that started it as
- * `async-notify` notices, through the queue that also carries its result.
- * The broker side of a service's matches is in `launch/service-notify.test.ts`.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -23,15 +17,16 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type AsyncNotifyEntry, buildAsyncNotifyBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, type CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AsyncNotifyDetails } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import type { AsyncNotifyDetails } from "@oh-my-pi/pi-tui/chat/messages";
-import { buildAsyncNotifyBlock } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import "../src/ui/styles/messages";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { printRows } from "../src/ui/print-rows";
+import { AsyncNotify } from "../src/ui/transcript/messages/async-cards";
 import { until } from "./helpers/fake-clock";
 
 /** The `async-notify` notices among `messages`, oldest first. */
@@ -42,7 +37,21 @@ function notices(messages: readonly AgentMessage[]): CustomMessage<AsyncNotifyDe
 	);
 }
 
+const batch = (...lines: string[]): NotifyBatch => ({ lines, omitted: 0, stopped: false });
+type Report = AsyncNotifyDetails["reports"][number];
+const report = (id: string, lines: string[], fields: Partial<Report> = {}): Report => ({
+	id,
+	type: "bash",
+	pattern: "ERROR",
+	running: true,
+	...batch(...lines),
+	...fields,
+});
+const customTypes = (session: AgentSession) =>
+	session.agent.state.messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
+
 describe("OutputNotifier", () => {
+	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => {
 		vi.useRealTimers();
 	});
@@ -52,15 +61,15 @@ describe("OutputNotifier", () => {
 		const tap = new TextTap("out", "test output");
 		const batches: NotifyBatch[] = [];
 		const notifier = new OutputNotifier(compileNotifyPattern(pattern), tap, batch => batches.push(batch), options);
-		const feed = (text: string): void => {
+		const feed = (text: string, receiving = true): void => {
 			tap.append(text);
-			notifier.poll();
+			if (receiving) notifier.poll();
+			else notifier.skip();
 		};
 		return { notifier, batches, feed };
 	}
 
 	it("reports each matching line whole, grouping those that arrive within one window", () => {
-		vi.useFakeTimers();
 		const { batches, feed } = watch("ERROR");
 		// The match spans two appends: half a line must neither match nor be reported.
 		feed("starting\nfirst ERR");
@@ -69,15 +78,14 @@ describe("OutputNotifier", () => {
 		feed("second ERROR\n");
 		expect(batches).toEqual([]);
 		vi.advanceTimersByTime(50);
-		expect(batches).toEqual([{ lines: ["first ERROR here", "second ERROR"], omitted: 0, stopped: false }]);
+		expect(batches).toEqual([batch("first ERROR here", "second ERROR")]);
 
 		feed("third ERROR\n");
 		vi.advanceTimersByTime(200);
-		expect(batches[1]).toEqual({ lines: ["third ERROR"], omitted: 0, stopped: false });
+		expect(batches[1]).toEqual(batch("third ERROR"));
 	});
 
 	it("counts the matches of a burst past the line cap instead of reporting them", () => {
-		vi.useFakeTimers();
 		const { batches, feed } = watch("^fail");
 		const extra = 7;
 		feed(Array.from({ length: NOTIFY_MAX_LINES + extra }, (_, index) => `fail ${index}\n`).join(""));
@@ -88,82 +96,43 @@ describe("OutputNotifier", () => {
 		expect(batches[0].omitted).toBe(extra);
 	});
 
-	it("sends one last batch marked stopped once matches outrun the allowance, then stays silent", () => {
-		vi.useFakeTimers();
-		const { batches, feed } = watch("tick");
-		for (let index = 0; index < NOTIFY_BURST + 5; index++) {
-			feed(`tick ${index}\n`);
-			vi.advanceTimersByTime(200);
-		}
-		expect(batches).toHaveLength(NOTIFY_BURST);
-		expect(batches.map(batch => batch.stopped)).toEqual([
-			...Array.from({ length: NOTIFY_BURST - 1 }, () => false),
-			true,
-		]);
-	});
-
-	it("keeps reporting a job whose matches arrive slower than the allowance refills", () => {
-		vi.useFakeTimers();
-		const { batches, feed } = watch("tick");
-		const rounds = NOTIFY_BURST * 2;
-		for (let index = 0; index < rounds; index++) {
-			feed(`tick ${index}\n`);
-			vi.advanceTimersByTime(20_000);
-		}
-		expect(batches).toHaveLength(rounds);
-		expect(batches.some(batch => batch.stopped)).toBe(false);
-	});
-
-	it("stops a notifier without refill after one burst, however slowly its matches arrive", () => {
-		vi.useFakeTimers();
-		const { batches, feed } = watch("tick", { refill: false });
+	it.each([
+		["fast", 200, true, NOTIFY_BURST, true],
+		["slow with refill", 20_000, true, NOTIFY_BURST * 2, false],
+		["slow without refill", 20_000, false, NOTIFY_BURST, true],
+	] as const)("enforces the allowance for %s matches", (_name, interval, refill, expected, stopped) => {
+		const { batches, feed } = watch("tick", { refill });
 		for (let index = 0; index < NOTIFY_BURST * 2; index++) {
 			feed(`tick ${index}\n`);
-			vi.advanceTimersByTime(20_000);
+			vi.advanceTimersByTime(interval);
 		}
-		expect(batches).toHaveLength(NOTIFY_BURST);
-		expect(batches.at(-1)?.stopped).toBe(true);
+		expect(batches).toEqual(
+			Array.from({ length: expected }, (_, i) => ({
+				...batch(`tick ${i}`),
+				stopped: stopped && i === expected - 1,
+			})),
+		);
 	});
 
-	it("sends the matches not sent yet at once on finish, the unterminated last line included", () => {
-		vi.useFakeTimers();
+	it.each(["finish", "stop"] as const)("handles queued matches and an unterminated line on %s", action => {
 		const { notifier, batches, feed } = watch("ERROR");
 		feed("ERROR in the window\nERROR fatal: no newline");
-		notifier.finish();
-		expect(batches).toEqual([
-			{ lines: ["ERROR in the window", "ERROR fatal: no newline"], omitted: 0, stopped: false },
-		]);
+		notifier[action]();
+		const expected = action === "finish" ? [batch("ERROR in the window", "ERROR fatal: no newline")] : [];
+		expect(batches).toEqual(expected);
 		feed("ERROR after exit\n");
 		vi.advanceTimersByTime(1_000);
-		expect(batches).toHaveLength(1);
+		expect(batches).toEqual(expected);
 	});
 
 	it("keeps line boundaries across output it read past while nobody could receive it", () => {
-		vi.useFakeTimers();
-		const tap = new TextTap("out", "test output");
-		const batches: NotifyBatch[] = [];
-		const notifier = new OutputNotifier(compileNotifyPattern("ERROR"), tap, batch => batches.push(batch));
-		const print = (text: string, receiving: boolean): void => {
-			tap.append(text);
-			if (receiving) notifier.poll();
-			else notifier.skip();
-		};
-		// A line cut short when the owner leaves ends while it is away; another starts then.
-		print("ERROR first-ha", true);
-		print("lf\nERROR while away\nERROR la", false);
-		print("te\nERROR second\n", true);
+		const { batches, feed } = watch("ERROR");
+		// One line finishes while the owner is away; the next starts then.
+		feed("ERROR first-ha");
+		feed("lf\nERROR while away\nERROR la", false);
+		feed("te\nERROR second\n");
 		vi.advanceTimersByTime(200);
 		expect(batches).toEqual([{ lines: ["ERROR late", "ERROR second"], omitted: 0, stopped: false }]);
-	});
-
-	it("drops matches it has not sent yet once stopped", () => {
-		vi.useFakeTimers();
-		const { notifier, batches, feed } = watch("ERROR");
-		feed("ERROR just before exit\n");
-		notifier.stop();
-		feed("ERROR after exit\n");
-		vi.advanceTimersByTime(1_000);
-		expect(batches).toEqual([]);
 	});
 });
 
@@ -185,17 +154,39 @@ describe("async-notify notice", () => {
 			Array.from({ length: count }, (_, index) => `ERR ${from + index}`);
 		const message = buildAsyncNotifyBatchMessage([
 			entry("bg_1", numbered(0, NOTIFY_MAX_LINES - 10)),
-			entry("bg_2", ["ERR in the other job"], { stopped: true, running: () => false }),
-			entry("web", ["ERR in the service"], { type: "service", command: undefined }),
+			entry("bg_2", ["ERR in the other job"], {
+				stopped: true,
+				running: () => false,
+			}),
+			entry("web", ["ERR in the service"], {
+				type: "service",
+				command: undefined,
+			}),
 			entry("bg_1", numbered(NOTIFY_MAX_LINES - 10, 30), { omitted: 2 }),
 		]);
 		if (!message || typeof message.content !== "string") throw new Error("Expected a text notice");
 
 		const [first, second, third] = message.details?.reports ?? [];
-		expect(first).toMatchObject({ id: "bg_1", type: "bash", omitted: 22, running: true, stopped: false });
+		expect(first).toMatchObject({
+			id: "bg_1",
+			type: "bash",
+			omitted: 22,
+			running: true,
+			stopped: false,
+		});
 		expect(first.lines).toEqual(numbered(0, NOTIFY_MAX_LINES));
-		expect(second).toMatchObject({ id: "bg_2", lines: ["ERR in the other job"], running: false, stopped: true });
-		expect(third).toMatchObject({ id: "web", type: "service", lines: ["ERR in the service"], running: true });
+		expect(second).toMatchObject({
+			id: "bg_2",
+			lines: ["ERR in the other job"],
+			running: false,
+			stopped: true,
+		});
+		expect(third).toMatchObject({
+			id: "web",
+			type: "service",
+			lines: ["ERR in the service"],
+			running: true,
+		});
 
 		// The model reads the text: the last line kept, none past the cap, how many were left out,
 		// and what each block reports on.
@@ -214,32 +205,13 @@ describe("async-notify notice", () => {
 		expect(message.content.match(/<\/?system-/g)).toEqual(["<system-", "</system-"]);
 	});
 
-	it("draws matched lines without tabs or rows wider than the line limit", async () => {
-		await initTheme(false, undefined, undefined, "dark", "light");
-		const message: CustomMessage<AsyncNotifyDetails> = {
-			role: "custom",
-			customType: "async-notify",
-			content: "",
-			display: true,
-			timestamp: 0,
-			details: {
-				reports: [
-					{
-						id: "bg_1",
-						type: "bash",
-						pattern: "ERROR",
-						lines: ["\tERROR\tboom", `ERROR ${"x".repeat(500)}`],
-						omitted: 3,
-						running: true,
-						stopped: true,
-					},
-				],
-			},
-		};
-		// Rows come padded to the render width; the text they hold is what must stay short.
-		const rows = buildAsyncNotifyBlock(message)
-			.render(400)
-			.map(row => Bun.stripANSI(row).trimEnd());
+	it("draws matched lines without tabs or rows wider than the line limit", () => {
+		const details = {
+			reports: [report("bg_1", ["\tERROR\tboom", `ERROR ${"x".repeat(500)}`], { omitted: 3, stopped: true })],
+		} satisfies AsyncNotifyDetails;
+		const rows = printRows(() => AsyncNotify({ details, visible: true }), 400).map(row =>
+			Bun.stripANSI(row).trimEnd(),
+		);
 		const text = rows.join("\n");
 		expect(text).toContain("bg_1");
 		expect(text).toContain("5 lines");
@@ -279,7 +251,12 @@ describe("notify delivery", () => {
 
 	/** A session owning its jobs as `Main`, whose model plays `responses` and then answers "Done". */
 	function createSession(responses: MockHandler[] = []): AgentSession {
-		mock = createMockModel({ provider: "openai", id: "gpt-test", responses, handler: () => ({ content: ["Done"] }) });
+		mock = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			responses,
+			handler: () => ({ content: ["Done"] }),
+		});
 		const wait = new WaitTool({
 			cwd: tempDir.path(),
 			settings: Settings.isolated({ "launch.enabled": false }),
@@ -289,11 +266,19 @@ describe("notify delivery", () => {
 		} as unknown as ToolSession);
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [wait], messages: [] },
+			initialState: {
+				model: mock.model,
+				systemPrompt: ["Test"],
+				tools: [wait],
+				messages: [],
+			},
 			convertToLlm,
 			streamFn: mock.stream,
 		});
-		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"todo.enabled": false,
+		});
 		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
 		session = new AgentSession({
 			agent,
@@ -350,17 +335,7 @@ describe("notify delivery", () => {
 		const [notice] = notices(messages);
 		expect(JSON.stringify(messages[waitIndex])).toContain("Wait interrupted");
 		expect(messages.indexOf(notice)).toBeGreaterThan(waitIndex);
-		expect(notice.details?.reports).toEqual([
-			{
-				id: "build",
-				type: "bash",
-				pattern: "ERROR",
-				lines: ["src/a.ts: ERROR boom"],
-				omitted: 0,
-				running: true,
-				stopped: false,
-			},
-		]);
+		expect(notice.details?.reports).toEqual([report("build", ["src/a.ts: ERROR boom"])]);
 		expect(manager.getJob("build")?.status).toBe("running");
 	});
 
@@ -378,17 +353,7 @@ describe("notify delivery", () => {
 		await until(() => notices(active.agent.state.messages).length > 0, "the match to reach the transcript");
 		await active.waitForIdle();
 		const [notice] = notices(active.agent.state.messages);
-		expect(notice.details?.reports).toEqual([
-			{
-				id: jobId,
-				type: "bash",
-				pattern: "ERROR",
-				lines: ["ERROR early"],
-				omitted: 0,
-				running: true,
-				stopped: false,
-			},
-		]);
+		expect(notice.details?.reports).toEqual([report(jobId, ["ERROR early"])]);
 		// The turn it started showed the model the line.
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("ERROR early");
 
@@ -396,10 +361,7 @@ describe("notify delivery", () => {
 		await manager.waitForOwnerJobs("Main", { excludeSuppressed: true });
 		await manager.drainDeliveries({ filter: { ownerId: "Main" } });
 		await active.waitForRunEnd();
-		const kinds = active.agent.state.messages.flatMap(message =>
-			message.role === "custom" ? [message.customType] : [],
-		);
-		expect(kinds).toEqual(["async-notify", "async-result"]);
+		expect(customTypes(active)).toEqual(["async-notify", "async-result"]);
 	});
 
 	it("drops a job's matches once a new session replaced the transcript it started in", async () => {
@@ -413,44 +375,28 @@ describe("notify delivery", () => {
 		});
 
 		expect(await active.newSession()).toBe(true);
-		notify({ lines: ["ERROR from the old session"], omitted: 0, stopped: false });
+		notify(batch("ERROR from the old session"));
 
 		expect(active.yieldQueue.has("async-notify")).toBe(false);
 	});
 
+	function serviceMatch(owner: string, line: string, running = true): AsyncNotifyEntry {
+		return { ...batch(line), id: "web", type: "service", pattern: "ERROR", owner, running: () => running };
+	}
+
 	it("delivers a service's matches only while the session owning it holds the transcript", async () => {
 		const active = createSession();
-		const match = (owner: string, line: string): AsyncNotifyEntry => ({
-			id: "web",
-			type: "service",
-			pattern: "ERROR",
-			running: () => true,
-			owner,
-			lines: [line],
-			omitted: 0,
-			stopped: false,
-		});
 
 		// Another session's service: nothing a wait should end for, nothing to wake this session.
-		active.queueServiceNotify(match("some-other-session", "ERROR elsewhere"));
+		active.queueServiceNotify(serviceMatch("some-other-session", "ERROR elsewhere"));
 		expect(active.yieldQueue.hasDeliverable("async-notify")).toBe(false);
 		expect(active.wakeSources).toBeUndefined();
 
-		active.queueServiceNotify(match(active.sessionManager.getSessionId(), "ERROR here"));
+		active.queueServiceNotify(serviceMatch(active.sessionManager.getSessionId(), "ERROR here"));
 		await until(() => notices(active.agent.state.messages).length > 0, "the owned match to reach the transcript");
 		await active.waitForIdle();
 		expect(notices(active.agent.state.messages).map(notice => notice.details?.reports)).toEqual([
-			[
-				{
-					id: "web",
-					type: "service",
-					pattern: "ERROR",
-					lines: ["ERROR here"],
-					omitted: 0,
-					running: true,
-					stopped: false,
-				},
-			],
+			[report("web", ["ERROR here"], { type: "service" })],
 		]);
 	});
 
@@ -458,16 +404,7 @@ describe("notify delivery", () => {
 		const active = createSession();
 		const owner = active.sessionManager.getSessionId();
 		// The broker sends the matches first; the session's queue decides the order the model reads them in.
-		active.queueServiceNotify({
-			id: "web",
-			type: "service",
-			pattern: "ERROR",
-			running: () => false,
-			owner,
-			lines: ["ERROR fatal: boom"],
-			omitted: 0,
-			stopped: false,
-		});
+		active.queueServiceNotify(serviceMatch(owner, "ERROR fatal: boom", false));
 		const exited = active.queueLaunchCompletion({
 			ev: "completed",
 			completionId: "web-exit",
@@ -489,31 +426,27 @@ describe("notify delivery", () => {
 				outputBytes: 0,
 				owner,
 				leases: 0,
-				policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" },
+				policy: {
+					hold: "leases",
+					idleMs: 0,
+					onIdle: "stop",
+					restart: "no",
+					survive: "none",
+				},
 				supervised: true,
 			},
 		});
 		await exited;
 		await active.waitForIdle();
-		const kinds = active.agent.state.messages.flatMap(message =>
-			message.role === "custom" ? [message.customType] : [],
-		);
-		expect(kinds).toEqual(["async-notify", "launch-completion"]);
+		expect(customTypes(active)).toEqual(["async-notify", "launch-completion"]);
 	});
 
-	it("rejects an invalid regex without starting the command", async () => {
-		const tool = bashFor(createSession());
-		await expect(tool.execute("bad-regex", { command: "echo ran > ran.txt", notify: "(" })).rejects.toThrow(
-			/Invalid notify regex: regex parse error/,
-		);
-		expect(manager.getAllJobs()).toEqual([]);
-	});
-
-	it("refuses notify where no session can take the notices", async () => {
-		const tool = bashFor(createSession(), false);
-		await expect(tool.execute("no-channel", { command: "echo ran > ran.txt", notify: "ERROR" })).rejects.toThrow(
-			/notify is unavailable/,
-		);
+	it.each([
+		["invalid regex", "(", true, /Invalid notify regex: regex parse error/],
+		["unavailable channel", "ERROR", false, /notify is unavailable/],
+	] as const)("rejects %s before spawning bash", async (_name, notify, channel, error) => {
+		const tool = bashFor(createSession(), channel);
+		await expect(tool.execute("rejected", { command: "echo ran > ran.txt", notify })).rejects.toThrow(error);
 		expect(manager.getAllJobs()).toEqual([]);
 	});
 });

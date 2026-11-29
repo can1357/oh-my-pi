@@ -51,89 +51,69 @@ describe("uncaught JavaScript cell errors", () => {
 		expect(result.output).toContain(`(${filename}:`);
 	});
 
-	it("do not tell the cell to catch an error it never saw", async () => {
-		const result = await executeJs("process.exit(3);", options);
+	const multiline = "first\n    at map (native:1:11)\nlast";
+	const rejectAndYield = "const { promise, resolve } = Promise.withResolvers(); setImmediate(resolve); await promise;";
+	const cachedError = (stale: string, current: string) =>
+		`const error = new Error(${JSON.stringify(stale)}); void error.stack; error.message = ${JSON.stringify(current)};`;
+	const oldMessage = "old\n    at map (native:1:11)\nlast";
+	const currentMessage = "new $& $$\n    at eval (unknown)\ncurrent";
+	const staleHeader = "old\nError: new\n    at map (native:1:11)\nlast";
+	it.each([
+		{ name: "an exit the cell never caught", code: "process.exit(3);", has: [], lacks: ["catch the error"] },
+		{
+			name: "frame-looking lines inside a multiline message",
+			code: `throw new Error(${JSON.stringify(multiline)});`,
+			has: [`Error: ${multiline}\n`, "omp frames hidden;"],
+			lacks: [REPO_ROOT],
+		},
+		{
+			name: "cached multiline diagnostics after the message changes",
+			code: `${cachedError(multiline, "changed")} throw error;`,
+			has: [`Error: ${multiline}\n`],
+			lacks: ["omp frames hidden"],
+		},
+		{
+			name: "a decorated assertion stack",
+			code: 'import assert from "node:assert"; assert.strictEqual(1, 2);',
+			has: ["AssertionError [ERR_ASSERTION]", "omp frames hidden;"],
+			lacks: [REPO_ROOT],
+		},
+		{
+			name: "a folded unawaited rejection with replacement patterns",
+			code: `Promise.reject(new Error(${JSON.stringify("first $& $$\n    at map (native:1:11)\nlast")})); ${rejectAndYield}`,
+			has: ["Unhandled rejection (missing await?): first $& $$\n    at map (native:1:11)\nlast\n"],
+			lacks: [REPO_ROOT],
+		},
+		{
+			name: "a rejection with an empty message",
+			code: `Promise.reject(new Error()); ${rejectAndYield}`,
+			has: ["Error: Unhandled rejection (missing await?): "],
+			lacks: [],
+		},
+		{
+			name: "a cached rejection stack keeping old and current diagnostics",
+			code: `${cachedError(oldMessage, currentMessage)} Promise.reject(error); ${rejectAndYield}`,
+			has: [`Error: ${oldMessage}\n`, `Error: Unhandled rejection (missing await?): ${currentMessage}`],
+			lacks: ["omp frames hidden"],
+		},
+		{
+			name: "a current header embedded in a stale rejection diagnostic",
+			code: `${cachedError(staleHeader, "new")} Promise.reject(error); ${rejectAndYield}`,
+			has: [`Error: ${staleHeader}\n`, "Error: Unhandled rejection (missing await?): new"],
+			lacks: [],
+		},
+	])("formats $name", async ({ code, has, lacks }) => {
+		const result = await executeJs(code, options);
 		expect(result.exitCode).toBe(1);
-		expect(result.output).not.toContain("catch the error");
-	});
-
-	it("keeps frame-looking lines inside a multiline error message", async () => {
-		const message = "first\n    at map (native:1:11)\nlast";
-		const result = await executeJs(`throw new Error(${JSON.stringify(message)});`, options);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain(`Error: ${message}\n`);
-		expect(result.output).not.toContain(REPO_ROOT);
-		expect(result.output).toContain("omp frames hidden;");
-	});
-
-	it("keeps cached multiline diagnostics after the error message changes", async () => {
-		const message = "first\n    at map (native:1:11)\nlast";
-		const result = await executeJs(
-			`const error = new Error(${JSON.stringify(message)}); void error.stack; error.message = "changed"; throw error;`,
-			options,
-		);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain(`Error: ${message}\n`);
-		expect(result.output).not.toContain("omp frames hidden");
-	});
-
-	it("filters decorated assertion stacks without removing their diagnostic", async () => {
-		const result = await executeJs('import assert from "node:assert"; assert.strictEqual(1, 2);', options);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain("AssertionError [ERR_ASSERTION]");
-		expect(result.output).toContain("omp frames hidden;");
-		expect(result.output).not.toContain(REPO_ROOT);
-	});
-
-	it("keeps multiline diagnostics when folding an unawaited rejection", async () => {
-		const message = "first $& $$\n    at map (native:1:11)\nlast";
-		const result = await executeJs(
-			`Promise.reject(new Error(${JSON.stringify(message)})); const { promise, resolve } = Promise.withResolvers(); setImmediate(resolve); await promise;`,
-			options,
-		);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain(`Unhandled rejection (missing await?): ${message}\n`);
-		expect(result.output).not.toContain(REPO_ROOT);
-	});
-
-	it("annotates a rejection with an empty message", async () => {
-		const result = await executeJs(
-			"Promise.reject(new Error()); const { promise, resolve } = Promise.withResolvers(); setImmediate(resolve); await promise;",
-			options,
-		);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain("Error: Unhandled rejection (missing await?): ");
-	});
-
-	it("annotates cached rejection stacks without losing old or current diagnostics", async () => {
-		const oldMessage = "old\n    at map (native:1:11)\nlast";
-		const currentMessage = "new $& $$\n    at eval (unknown)\ncurrent";
-		const result = await executeJs(
-			`const error = new Error(${JSON.stringify(oldMessage)}); void error.stack; error.message = ${JSON.stringify(currentMessage)}; Promise.reject(error); const { promise, resolve } = Promise.withResolvers(); setImmediate(resolve); await promise;`,
-			options,
-		);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain(`Error: ${oldMessage}\n`);
-		expect(result.output).toContain(`Error: Unhandled rejection (missing await?): ${currentMessage}`);
-		expect(result.output).not.toContain("omp frames hidden");
-	});
-
-	it("does not rewrite a current header embedded in a stale rejection diagnostic", async () => {
-		const oldMessage = "old\nError: new\n    at map (native:1:11)\nlast";
-		const result = await executeJs(
-			`const error = new Error(${JSON.stringify(oldMessage)}); void error.stack; error.message = "new"; Promise.reject(error); const { promise, resolve } = Promise.withResolvers(); setImmediate(resolve); await promise;`,
-			options,
-		);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain(`Error: ${oldMessage}\n`);
-		expect(result.output).toContain("Error: Unhandled rejection (missing await?): new");
+		for (const text of has) expect(result.output).toContain(text);
+		for (const text of lacks) expect(result.output).not.toContain(text);
 	});
 
 	it("take omp's tree from its own code, not from PI_PACKAGE_DIR", async () => {
 		const stack = `Error: x\n    at asset (/opt/omp/lib.ts:1:2)\n    at host (${ERROR_TEXT}:1:2)`;
 		const script = `import { formatCellError } from ${JSON.stringify(ERROR_TEXT)};
 console.log(formatCellError(${JSON.stringify(stack)}, { filename: "js-cell-1.js", cwd: "/tmp" }));`;
-		const child = Bun.spawn(["bun", "-e", script], {
+		const child = Bun.spawn([process.execPath, "-e", script], {
 			env: { ...process.env, PI_PACKAGE_DIR: "/opt/omp" },
 			stdout: "pipe",
 			stderr: "pipe",
