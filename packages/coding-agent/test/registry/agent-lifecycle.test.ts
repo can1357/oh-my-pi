@@ -422,11 +422,13 @@ describe("AgentLifecycleManager", () => {
 			status: "parked",
 		});
 		lifecycle.setPersistedSubagentReviverFactory(
-			async () => undefined,
+			async () => ({ refused: "its workspace /gone no longer exists" }),
 			() => TTL,
 		);
 
-		await expect(lifecycle.ensureLive("7-Sub")).rejects.toThrow(/cannot be revived.*no reviver registered/);
+		await expect(lifecycle.ensureLive("7-Sub")).rejects.toThrow(
+			/is parked and cannot be resumed: its workspace \/gone no longer exists.*history:\/\/7-Sub/,
+		);
 	});
 
 	it("a permanently refused revive names the cause and is not retried on later wakes", async () => {

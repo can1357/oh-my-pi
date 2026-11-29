@@ -32,6 +32,7 @@
 - `omp --help` now works without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - `/usage` now displays percentage-only Z.AI quotas as percentages rather than labeling them as credits used ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed waking a parked subagent that cannot be resumed (such as an isolated run after a restart) reporting "no reviver registered"; the error now states the reason ([#16448](https://github.com/can1357/oh-my-pi/issues/16448), [#19967](https://github.com/can1357/oh-my-pi/pull/19967) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.3.0] - 2026-11-28
 

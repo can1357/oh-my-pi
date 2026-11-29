@@ -182,7 +182,7 @@ export function createPersistedSubagentReviverFactory(
 		try {
 			await fs.stat(peek.cwd);
 		} catch {
-			return undefined;
+			return { refused: `its workspace ${peek.cwd} no longer exists` };
 		}
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the persisted parent chain rather than
