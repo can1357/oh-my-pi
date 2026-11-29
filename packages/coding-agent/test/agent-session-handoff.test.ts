@@ -32,7 +32,7 @@ import {
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
-const UNRENDERABLE_SNAPCOMPACT_TEXT = "\u{10FFFF}".repeat(10);
+const UNRENDERABLE_SNAPCOMPACT_TEXT = "\u{378}".repeat(10);
 
 describe("AgentSession handoff", () => {
 	// Immutable across the whole file: the model registry's synchronous bundled-model
