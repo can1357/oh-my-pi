@@ -8,7 +8,6 @@
 
 ### Fixed
 
-- Fixed hold-Space push-to-talk stopping right after it starts when opening the microphone stalls for 250-350 ms, so a held Space no longer ends recording before any audio is captured ([#16121](https://github.com/can1357/oh-my-pi/issues/16121), [#19950](https://github.com/can1357/oh-my-pi/pull/19950) by [@JamieJ5926](https://github.com/JamieJ5926))
 - llama.cpp discovery now makes decision models available to the `judge` role without a custom provider entry ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
 - Sessions with missing images, such as sessions synced from another machine, now show text placeholders and continue instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - The checkpoint tool now clarifies that it marks a conversation checkpoint for rewind, not a Git checkpoint ([#20230](https://github.com/can1357/oh-my-pi/issues/20230), [#20404](https://github.com/can1357/oh-my-pi/pull/20404) by [@JamieJ5926](https://github.com/JamieJ5926)).
@@ -28,6 +27,7 @@
 - Ask forms and dialogs now fit the available terminal space, and arrow keys let you scroll through long form text before moving between questions ([#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon), [#20816](https://github.com/can1357/oh-my-pi/issues/20816)).
 - Sessions saved with a web-search model selected now restore the default chat model instead of failing on the next turn ([#17314](https://github.com/can1357/oh-my-pi/issues/17314), [#20383](https://github.com/can1357/oh-my-pi/pull/20383) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - SQL- and Redis-backed sessions remain writable when new entries arrive during a transcript rewrite. They also save idle recaps so `archive`’s `recaps()` and resumed sessions can display them ([#20740](https://github.com/can1357/oh-my-pi/pull/20740) by [@sjawhar](https://github.com/sjawhar), [#20743](https://github.com/can1357/oh-my-pi/pull/20743) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed hold-Space push-to-talk stopping right after it starts when opening the microphone stalls for 250-350 ms, so a held Space no longer ends recording before any audio is captured ([#16121](https://github.com/can1357/oh-my-pi/issues/16121), [#19950](https://github.com/can1357/oh-my-pi/pull/19950) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Sessions now show a notice when auto-learn creates a skill ([#20440](https://github.com/can1357/oh-my-pi/pull/20440) by [@BadAd84](https://github.com/BadAd84)).
 - `bash` now limits traces of large scripts loaded at runtime, reducing memory use and session file size. The visualization shows only the retained portion of the trace ([#20882](https://github.com/can1357/oh-my-pi/issues/20882)).
 - `omp --help` now works without loading the native addon ([#20733](https://github.com/can1357/oh-my-pi/pull/20733) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
