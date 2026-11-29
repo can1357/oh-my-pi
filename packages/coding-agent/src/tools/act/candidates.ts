@@ -143,6 +143,11 @@ export interface ActCandidate {
 	value?: string;
 	/** Element states: `disabled`, `checked`, `expanded`, … */
 	states?: string[];
+	/**
+	 * Where the element is on screen, in the tree's own units, when the tree says (`[box=x,y,w,h]` in a tab's
+	 * viewport CSS pixels). Checks a screenshot's answer; never shown to the judge.
+	 */
+	box?: { x: number; y: number; width: number; height: number };
 }
 
 /** Text a node shows, in document order, skipping `skip` subtrees and properties; stops past `budget` characters. */
@@ -263,6 +268,14 @@ function describe(
 	}
 	const states = node.attributes.filter(attribute => !DECORATION.test(attribute));
 	if (states.length > 0) candidate.states = states;
+	const box = node.attributes
+		.find(attribute => attribute.startsWith("box="))
+		?.slice(4)
+		.split(",")
+		.map(Number);
+	if (box?.length === 4 && box.every(Number.isFinite)) {
+		candidate.box = { x: box[0]!, y: box[1]!, width: box[2]!, height: box[3]! };
+	}
 	return candidate;
 }
 

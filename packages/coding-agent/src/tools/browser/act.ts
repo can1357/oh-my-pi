@@ -7,7 +7,14 @@
 import type { ToolSession } from "../../sdk";
 import { loadImageInput } from "../../utils/image-loading";
 import { type ActCandidate, actCandidates, type ActRoles } from "../act/candidates";
-import { type ActDecision, type ExpectVerdict, judgeCondition, pickTarget } from "../act/decide";
+import {
+	type ActDecision,
+	type ExpectVerdict,
+	judgeCondition,
+	type PickScreen,
+	pickTarget,
+	seesScreens,
+} from "../act/decide";
 import { ToolError } from "../tool-errors";
 import { INTERACTIVE_ROLES, parseAriaSnapshot } from "./snapshot-plus";
 import type { TabCallStep } from "./tab-call";
@@ -47,6 +54,31 @@ function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal
 }
 
 /**
+ * A screenshot of the tab's viewport, and each candidate's snapshot box as fractions of it (`[box=…]` is in
+ * viewport CSS pixels).
+ */
+async function tabScreen(
+	session: ToolSession,
+	call: (callChain: TabCallStep[]) => Promise<unknown>,
+	viewport: { width: number; height: number },
+): Promise<PickScreen | undefined> {
+	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
+	if (typeof shot !== "string") return undefined;
+	const loaded = await loadImageInput({ path: shot, cwd: session.cwd, autoResize: false });
+	if (!loaded) return undefined;
+	return {
+		image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
+		rectOf: ({ box }) =>
+			box && {
+				left: box.x / viewport.width,
+				top: box.y / viewport.height,
+				right: (box.x + box.width) / viewport.width,
+				bottom: (box.y + box.height) / viewport.height,
+			},
+	};
+}
+
+/**
  * Pick the element of tab `name` that carries out `intent`, and click, fill or select it.
  * @throws {ToolError} when the tab gives no snapshot, or as {@link pickTarget} refuses.
  */
@@ -59,20 +91,37 @@ export async function actInTab(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	const call = tabCaller(session, name, timeoutMs, signal);
-	const snapshot = await call([{ method: "ariaSnapshot", args: [] }]);
+	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true }] }]);
 	if (typeof snapshot !== "string") throw new ToolError("tab.act() needs a text ARIA snapshot of the tab");
-	const url = String(await call([{ method: "url", args: [] }]));
-	const title = String(await call([{ method: "title", args: [] }]));
+	const page = await call([
+		{
+			method: "evaluate",
+			args: ["({ url: location.href, title: document.title, width: innerWidth, height: innerHeight })"],
+		},
+	]);
+	if (
+		!page ||
+		typeof page !== "object" ||
+		!("url" in page && "title" in page && "width" in page && "height" in page)
+	) {
+		throw new ToolError("tab.act() could not read the tab's URL and viewport");
+	}
+	const { url, title, width, height } = page;
+	const screen =
+		typeof width === "number" && width > 0 && typeof height === "number" && height > 0 && seesScreens(session)
+			? () => tabScreen(session, call, { width, height })
+			: undefined;
 	const decision = await pickTarget(
 		session,
 		{
 			intent,
-			page: { url, title },
+			page: { url: String(url), title: String(title) },
 			candidates: snapshotCandidates(snapshot),
 			handle: "tab",
 			verb: "click",
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 			...(options.dryRun ? { dryRun: true } : {}),
+			...(screen ? { screen } : {}),
 		},
 		signal,
 	);
