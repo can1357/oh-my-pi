@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+	type Args,
 	parseArgs,
 	reportInvalidFlagValues,
 	validateGoalLaunch,
@@ -41,18 +42,20 @@ describe("STRING_VALUE_FLAGS table is honored by args.ts parseArgs", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
 		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) continue;
 		it(`${flag} consumes the next token unconditionally`, () => {
+			let result: Args;
 			try {
-				const result = parseArgs([flag, "--profile", "work"]);
-				expect(
-					result.profile,
-					`parseArgs should treat --profile as the value of ${flag}, not as a profile activation`,
-				).toBeUndefined();
+				result = parseArgs([flag, "--profile", "work"]);
 			} catch (error) {
 				// Value-validating flags (e.g. --max-time) reject "--profile" as their
 				// value; consuming-and-rejecting still proves the flag swallowed the
 				// token instead of activating the profile.
 				expect(error).toBeInstanceOf(CliUsageError);
+				return;
 			}
+			expect(
+				result.profile,
+				`parseArgs should treat --profile as the value of ${flag}, not as a profile activation`,
+			).toBeUndefined();
 		});
 	}
 });
