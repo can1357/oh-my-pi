@@ -356,6 +356,9 @@ struct Inner {
 	/// unit. Its events are not journaled. Once set, every later runtime-read
 	/// unit is elided.
 	elided:       Option<u32>,
+	/// Keys of units mapped to [`Self::elided`], so a fork re-announcing one
+	/// (a subshell, command substitution or pipeline stage) maps it there too.
+	elided_keys:  HashSet<(Option<u32>, UnitId)>,
 	segment:      Option<SegmentState>,
 	next_segment: u32,
 	viz_cache:    viz::printer::Cache,
@@ -445,6 +448,7 @@ impl RunTrace {
 				journal:      history::Journal::default(),
 				script_room:  (SCRIPT_NODES, SCRIPT_BYTES),
 				elided:       None,
+				elided_keys:  HashSet::new(),
 				segment:      None,
 				next_segment: 0,
 				viz_cache:    viz::printer::Cache::default(),
@@ -1074,6 +1078,7 @@ impl Inner {
 		let runtime = runner.is_some() && !callout;
 		let elided = self.elided.is_some()
 			&& (runtime
+				|| self.elided_keys.contains(&key)
 				|| syntax
 					.as_ref()
 					.and_then(|syntax| syntax.parent)
@@ -1100,6 +1105,7 @@ impl Inner {
 				self.units.len() as u32 - 1
 			});
 			self.by_id.entry(vpid).or_default().insert(key, u);
+			self.elided_keys.insert(key);
 			return;
 		}
 		if runtime {

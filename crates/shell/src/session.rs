@@ -1874,6 +1874,32 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_grow_with_forks_in_a_sourced_library() {
+		use std::fmt::Write;
+		let dir = tempfile::tempdir().unwrap();
+		let mut sizes = Vec::new();
+		for lines in [1000, 2000] {
+			let lib = dir.path().join(format!("forks{lines}.sh"));
+			let mut body = String::new();
+			for i in 0..lines {
+				writeln!(body, "v_{i}=$(echo {i}); ( : {i} ); echo {i} | cat >/dev/null").unwrap();
+			}
+			std::fs::write(&lib, &body).unwrap();
+			let script = format!(". '{}'; echo \"$v_{}\"", lib.display(), lines - 1);
+			let (captured, trace) = trace_capture(&mut session(), &script).await;
+			assert_eq!(captured.stdout, format!("{}\n", lines - 1));
+			let snapshot = trace.snapshot();
+			let units = snapshot.units.len();
+			sizes.push((trace.snapshot_json().len(), units));
+		}
+		// A fork re-announcing an elided unit maps it to the elided unit too.
+		assert!(
+			sizes[1].1 == sizes[0].1 && sizes[1].0 < sizes[0].0 * 11 / 10,
+			"trace sizes {sizes:?}"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_cancelled_run_detaches_its_observer_before_the_next_call() {
 		let mut session = session();
 		let trace = Arc::new(crate::bash::trace::RunTrace::new("/bin/sleep 30"));
