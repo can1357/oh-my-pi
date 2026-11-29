@@ -2919,6 +2919,10 @@
 					"type": "boolean",
 					"description": "The command ended with `set -e` on; the next command starts with it off."
 				},
+				"exited": {
+					"type": "boolean",
+					"description": "`exit` or `set -e` ended the command before its end; the commands after the aborting one never ran."
+				},
 				"images": {
 					"type": "array",
 					"items": {

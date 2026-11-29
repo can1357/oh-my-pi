@@ -621,6 +621,9 @@ pub struct ShellRunResult {
 	pub cancelled: bool,
 	/// Whether the command timed out before completion.
 	pub timed_out: bool,
+	/// `exit` or `set -e` ended the command before its end, so the commands
+	/// after the aborting one never ran.
+	pub exited:    bool,
 
 	/// When the minimizer rewrote the captured output, this carries the
 	/// original buffer + telemetry so the session layer can persist it as
@@ -643,6 +646,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			exit_code:   value.exit_code,
 			cancelled:   value.cancelled,
 			timed_out:   value.timed_out,
+			exited:      value.exited,
 			minimized:   value.minimized.map(Into::into),
 			working_dir: value.working_dir,
 			moved_cwd:   value.moved_cwd,
@@ -1127,6 +1131,7 @@ mod tests {
 			exit_code:   Some(0),
 			cancelled:   false,
 			timed_out:   false,
+			exited:      false,
 			minimized:   None,
 			working_dir: None,
 			moved_cwd:   false,
@@ -1165,6 +1170,7 @@ mod tests {
 			exit_code:   None,
 			cancelled:   false,
 			timed_out:   true,
+			exited:      false,
 			minimized:   None,
 			working_dir: None,
 			moved_cwd:   false,
