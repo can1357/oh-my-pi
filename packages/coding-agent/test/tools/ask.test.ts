@@ -860,3 +860,70 @@ describe("AskTool option note images", () => {
 		});
 	});
 });
+
+const DECK_FORM = `<form>
+  <p>Which findings should I fix?</p>
+  <booldeck yes="Fix" no="Ignore">
+    <card name="n_plus_one"><p>N+1 queries in /orders</p><p>12 queries per page.</p></card>
+    <card name="stale_badge"><p>Badge count lags after logout</p></card>
+    <card name="flaky"><p>Flaky upload test</p></card>
+  </booldeck>
+</form>`;
+
+describe("AskTool booldeck deck", () => {
+	it("returns swiped cards as booleans, a skipped card left out, each answer shown as its side's label", async () => {
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { n_plus_one: true, stale_badge: false } }));
+		const result = await new AskTool(createSession()).execute(
+			"call-deck",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		const body = text(result)!;
+		expect(JSON.parse(body.slice(body.indexOf("{")))).toEqual({ n_plus_one: true, stale_badge: false });
+		expect(result.details?.answers).toEqual([
+			{ name: "n_plus_one", question: "N+1 queries in /orders", answer: "Fix" },
+			{ name: "stale_badge", question: "Badge count lags after logout", answer: "Ignore" },
+			{ name: "flaky", question: "Flaky upload test", answer: "" },
+		]);
+	});
+
+	it("asks card by card without a form surface, the first card titled with the form's text", async () => {
+		const titles: string[] = [];
+		const picks = ["Fix", "Skip", "Ignore"];
+		const select = vi.fn<Select>(async (title, options) => {
+			titles.push(title);
+			expect(options.map(label)).toEqual(["Fix", "Ignore", "Skip"]);
+			return picks.shift();
+		});
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-fallback",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ select }),
+		);
+		const body = text(result)!;
+		expect(JSON.parse(body.slice(body.indexOf("{")))).toEqual({ n_plus_one: true, flaky: false });
+		expect(titles[0]).toBe("Which findings should I fix?\n\n12 queries per page.\n\nN+1 queries in /orders");
+		expect(titles[1]).toBe("Badge count lags after logout");
+	});
+
+	it("refuses a deck beside other controls or with an unnamed card, naming each problem", async () => {
+		const formDialog = vi.fn<FormDialog>();
+		const html = `<form><booldeck><card><p>No name here</p></card></booldeck><label>Why <input name="why"></label></form>`;
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-bad",
+			{ html },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		expect(formDialog).not.toHaveBeenCalled();
+		const body = text(result)!;
+		expect(body).toContain("other controls (why)");
+		expect(body).toContain("Cards without a `name`: No name here.");
+		expect(body).not.toContain("sharing a name");
+	});
+});
