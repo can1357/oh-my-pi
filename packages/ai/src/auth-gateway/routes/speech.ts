@@ -12,27 +12,19 @@ import {
 	recordGatewayUsage,
 	resolveGatewayApiKey,
 } from "../dispatch";
-import { gatewayResponseHeaders, resolveClientIdentity, codedErrorResponse } from "../http";
+import { codedErrorResponse, gatewayResponseHeaders, readGatewayJsonBody, resolveClientIdentity } from "../http";
 
 export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Request, peer: string): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => codedErrorResponse(499, "request_aborted", "client closed request");
-	if (controller.signal.aborted) return aborted();
-
-	let body: unknown;
-	try {
-		body = await req.json();
-	} catch (error) {
-		if (controller.signal.aborted) return aborted();
-		return codedErrorResponse(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
-	}
-	if (controller.signal.aborted) return aborted();
+	const read = await readGatewayJsonBody(req, controller.signal, codedErrorResponse);
+	if (read instanceof Response) return read;
 
 	let parsed: speechWire.SpeechParsedRequest;
 	try {
-		parsed = speechWire.parseRequest(body, req.headers);
+		parsed = speechWire.parseRequest(read.body, req.headers);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		return codedErrorResponse(400, "invalid_request_error", message);
