@@ -9839,9 +9839,8 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 // path, and exit-code mapping live in the crate-level `run` wrapper.
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
-	let utf8 = crate::locale::ctype_is_utf8(host);
-	let turkic = utf8 && crate::locale::ctype_is_turkic(host);
-	let mut context = build_context(matches, host.paths(), utf8, turkic);
+	let ctype = crate::locale::ctype(host);
+	let mut context = build_context(matches, host.paths(), ctype.is_utf8(), ctype.is_turkic());
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -11564,15 +11563,20 @@ mod tests {
 	/// GNU sed 4.9's answers, measured in locales made with `localedef`. In one
 	/// with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8, az_AZ.UTF-8,
 	/// crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `I` takes the dotless
-	/// `ı` as a case of `I` alone, so `i` does not match it, as a pattern
-	/// letter, in an ERE or as a member of a list. az_IR.UTF-8, an Azerbaijani
-	/// locale without those rules, takes `ı` as a case of `i` too, as other
-	/// UTF-8 locales do. The test runs tr_TR.UTF-8 and crh_UA.UTF-8 for those
-	/// rules and az_IR.UTF-8 for an Azerbaijani locale without them, each where
-	/// the system loads it. glibc's data gives the first two Turkish case
-	/// rules, so there a probe that misses them fails the test; elsewhere such
-	/// a locale is skipped. Regressed: `I` took `ı` as a case of `i` in every
-	/// UTF-8 locale.
+	/// `ı` as a case of `I` alone, and `i` and `İ` are cases of each other, so
+	/// `i` matches neither `I` nor `ı` and `I` and `ı` do not match `i`, as a
+	/// pattern letter, in an ERE or as a member of a list or of a negated one.
+	/// A range whose ends upper-case to `I`, such as `[ı-ı]`, holds `I`, `i`
+	/// and `ı`, and its negation holds `İ`: the rows pin `İ`, where GNU agrees,
+	/// and leave `i`, where it does not.
+	/// az_IR.UTF-8, an Azerbaijani locale without those rules, takes `ı` as a
+	/// case of `i` too, as other UTF-8 locales do. The test runs tr_TR.UTF-8
+	/// and crh_UA.UTF-8 for those rules and az_IR.UTF-8 for an Azerbaijani
+	/// locale without them, each where the system loads it. glibc's data gives
+	/// the first two Turkish case rules, so there a probe that misses them fails
+	/// the test; elsewhere such a locale is skipped. Regressed: `I` took `ı` as a
+	/// case of `i` in every UTF-8 locale, then still took `i` for `I` and `I` or
+	/// `ı` for `i`, and `İ` for none; then took `İ` for `[ı-ı]`.
 	#[test]
 	fn the_i_flag_takes_the_dotless_i_as_no_case_of_i_under_turkish_case_rules() {
 		let dotless = "\u{131}\n".as_bytes();
@@ -11583,11 +11587,12 @@ mod tests {
 		] {
 			let (mut probe, _) = Host::for_test("sed", "", "/");
 			probe.set_test_var("LC_ALL", locale);
-			if !crate::locale::ctype_is_utf8(&probe) {
+			let ctype = crate::locale::ctype(&probe);
+			if !ctype.is_utf8() {
 				eprintln!("skipping: the {locale} locale is not installed");
 				continue;
 			}
-			if turkish && !crate::locale::ctype_is_turkic(&probe) {
+			if turkish && !ctype.is_turkic() {
 				assert!(
 					!cfg!(all(target_os = "linux", target_env = "gnu")),
 					"{locale} loads here without Turkish case rules"
@@ -11614,6 +11619,16 @@ mod tests {
 				(&["s/\u{130}/x/I"], b"i\n", (0, b"x\n"), Some((0, b"i\n"))),
 				(&["s/[iI]/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, "\u{130}\n".as_bytes()))),
 				(&["s/[^iI]/x/I"], "\u{130}\n".as_bytes(), (0, "\u{130}\n".as_bytes()), Some((0, b"x\n"))),
+				// A range whose ends upper-case to `I` holds `I`, `i` and `ı`, and
+				// its negation holds `İ`, in every UTF-8 locale; GNU agrees on `İ`.
+				(&["s/[\u{131}-\u{131}]/x/I"], "\u{130}\n".as_bytes(), (0, "\u{130}\n".as_bytes()), Some((0, "\u{130}\n".as_bytes()))),
+				(&["s/[I-I]/x/I"], "\u{130}\n".as_bytes(), (0, "\u{130}\n".as_bytes()), Some((0, "\u{130}\n".as_bytes()))),
+				(&["-E", "s/[I-\u{131}]/x/I"], "\u{130}\n".as_bytes(), (0, "\u{130}\n".as_bytes()), Some((0, "\u{130}\n".as_bytes()))),
+				(&["-E", "s/[\u{131}-I]/x/I"], "\u{130}\n".as_bytes(), (0, "\u{130}\n".as_bytes()), Some((0, "\u{130}\n".as_bytes()))),
+				(&["s/[^\u{131}-\u{131}]/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, b"x\n"))),
+				(&["s/[^I-I]/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, b"x\n"))),
+				(&["-E", "s/[^I-\u{131}]/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, b"x\n"))),
+				(&["-E", "s/[^\u{131}-I]/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, b"x\n"))),
 				// Outside Turkish case rules, C.UTF-8's row pins this.
 				(&["s/I/x/I"], dotless, (0, b"x\n"), None),
 			] {

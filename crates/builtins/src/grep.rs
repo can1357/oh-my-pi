@@ -914,7 +914,8 @@ fn build_matcher(
 	// case folding are ASCII. A pattern byte that is not UTF-8 reaches grep as
 	// U+FFFD (the shell's and `-f`'s lossy reading), which only the Unicode
 	// matcher reads as one character, as before.
-	let ctype_utf8 = locale::ctype_is_utf8(host);
+	let ctype = locale::ctype(host);
+	let ctype_utf8 = ctype.is_utf8();
 	let utf8 = ctype_utf8
 		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
@@ -948,9 +949,8 @@ fn build_matcher(
 	} else {
 		bre::RangeCase::Exact
 	};
-	// Turkish case rules take `ı` as a case of `I` alone; the locale is asked
-	// for them only where the fold runs.
-	let dotless_i = bre::DotlessI::new(utf8_fold, utf8_fold && locale::ctype_is_turkic(host));
+	// Turkish case rules take `ı` as a case of `I` alone.
+	let dotless_i = bre::DotlessI::new(utf8_fold, ctype.is_turkic());
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(ignore_case)
@@ -3641,15 +3641,21 @@ mod tests {
 	/// GNU grep 3.11's answers, measured in locales made with `localedef`. In
 	/// one with Turkish case rules, which take `i` to `İ` (tr_TR.UTF-8,
 	/// az_AZ.UTF-8, crh_UA.UTF-8, ku_TR.UTF-8, tt_RU.UTF-8@iqtelif), `-i` takes
-	/// the dotless `ı` as a case of `I` alone, so `i` does not match it, as a
-	/// pattern letter, a word, through `-F` or `-E`, or as a member of a list.
+	/// `I` and the dotless `ı` as cases of each other, and `i` and `İ` as
+	/// cases of each other, and no case crosses from one pair to the other:
+	/// `i` matches neither `I` nor `ı`, and `I` and `ı` do not match `i`, as a
+	/// pattern letter, a word, through `-F` or `-E`, or as a member of a list
+	/// or of a negated one. A range whose ends upper-case to `I`, such as
+	/// `[ı-ı]`, holds `I`, `i` and `ı`, and its negation holds `İ`: the rows
+	/// pin `İ`, where GNU agrees, and leave `i`, where it does not.
 	/// az_IR.UTF-8, an Azerbaijani locale without those rules, takes `ı` as a
 	/// case of `i` too, as other UTF-8 locales do. The test runs tr_TR.UTF-8
 	/// and crh_UA.UTF-8 for those rules and az_IR.UTF-8 for an Azerbaijani
 	/// locale without them, each where the system loads it. glibc's data gives
 	/// the first two Turkish case rules, so there a probe that misses them
 	/// fails the test; elsewhere such a locale is skipped. Regressed: `-i` took
-	/// `ı` as a case of `i` in every UTF-8 locale.
+	/// `ı` as a case of `i` in every UTF-8 locale, then still took `i` for `I`
+	/// and `I` or `ı` for `i`, and `İ` for none; then took `İ` for `[ı-ı]`.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_dotless_i_is_no_case_of_i_under_turkish_case_rules() {
 		for (locale, turkish) in [
@@ -3659,11 +3665,12 @@ mod tests {
 		] {
 			let (mut probe, _) = Host::for_test_async("grep", "", "/");
 			probe.set_test_var("LC_ALL", locale);
-			if !crate::locale::ctype_is_utf8(&probe) {
+			let ctype = crate::locale::ctype(&probe);
+			if !ctype.is_utf8() {
 				eprintln!("skipping: the {locale} locale is not installed");
 				continue;
 			}
-			if turkish && !crate::locale::ctype_is_turkic(&probe) {
+			if turkish && !ctype.is_turkic() {
 				assert!(
 					!cfg!(all(target_os = "linux", target_env = "gnu")),
 					"{locale} loads here without Turkish case rules"
@@ -3691,6 +3698,16 @@ mod tests {
 				(&["-ic", "\u{130}"], "i\n", (0, "1\n"), Some((1, "0\n"))),
 				(&["-ic", "[iI]"], "\u{130}\n", (0, "1\n"), Some((1, "0\n"))),
 				(&["-ic", "[^iI]"], "\u{130}\n", (1, "0\n"), Some((0, "1\n"))),
+				// A range whose ends upper-case to `I` holds `I`, `i` and `ı`, and
+				// its negation holds `İ`, in every UTF-8 locale; GNU agrees on `İ`.
+				(&["-ic", "[\u{131}-\u{131}]"], "\u{130}\n", (1, "0\n"), Some((1, "0\n"))),
+				(&["-ic", "[I-I]"], "\u{130}\n", (1, "0\n"), Some((1, "0\n"))),
+				(&["-Eic", "[I-\u{131}]"], "\u{130}\n", (1, "0\n"), Some((1, "0\n"))),
+				(&["-Eic", "[\u{131}-I]"], "\u{130}\n", (1, "0\n"), Some((1, "0\n"))),
+				(&["-ic", "[^\u{131}-\u{131}]"], "\u{130}\n", (0, "1\n"), Some((0, "1\n"))),
+				(&["-ic", "[^I-I]"], "\u{130}\n", (0, "1\n"), Some((0, "1\n"))),
+				(&["-Eic", "[^I-\u{131}]"], "\u{130}\n", (0, "1\n"), Some((0, "1\n"))),
+				(&["-Eic", "[^\u{131}-I]"], "\u{130}\n", (0, "1\n"), Some((0, "1\n"))),
 				// Outside Turkish case rules, C.UTF-8's rows pin these.
 				(&["-ic", "I"], "\u{131}\n", (0, "1\n"), None),
 				(&["-ic", "\u{131}"], "I\n", (0, "1\n"), None),

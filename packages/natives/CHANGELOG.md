@@ -17,7 +17,7 @@
 - The built-in `xargs`, `find -exec`, and `env` now report directories as non-executable rather than missing, and refuse to run scripts whose shebang interpreter is missing or not executable ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar)).
 - Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
 - On macOS, completions, spelling suggestions, and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words that the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
-- Fixed the builtin `grep -i` and `sed`'s `I` flag matching the dotless `ı` with `i` in a UTF-8 locale with Turkish case rules (such as `tr_TR.UTF-8`, `az_AZ.UTF-8` or `crh_UA.UTF-8`), where GNU grep and GNU sed keep them apart; `ı` and `I` still match each other there
+- The built-in `grep -i` and `sed`'s `I` flag now keep Turkish case pairs apart in a UTF-8 locale with Turkish case rules (such as `tr_TR.UTF-8`, `az_AZ.UTF-8` or `crh_UA.UTF-8`): `I` and `ı` match each other, `i` and `İ` match each other, and no letter of one pair matches a letter of the other, as in GNU grep and GNU sed ([#21023](https://github.com/can1357/oh-my-pi/pull/21023) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 
