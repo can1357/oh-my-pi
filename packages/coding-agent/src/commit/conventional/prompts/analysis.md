@@ -73,16 +73,16 @@ Fixes: #123, #456
 </output_format>
 
 <!-- USER -->
-{{#if project_context}}
+{% if project_context %}
 <project_context>
 {{ project_context }}
 </project_context>
-{{/if}}
-{{#if types_description}}
+{% endif %}
+{% if types_description %}
 <commit_types>
 {{ types_description }}
 </commit_types>
-{{/if}}
+{% endif %}
 
 <diff_statistics>
 {{ stat }}
@@ -91,16 +91,16 @@ Fixes: #123, #456
 <scope_candidates>
 {{ scope_candidates }}
 </scope_candidates>
-{{#if common_scopes}}
+{% if common_scopes %}
 <common_scopes>
 {{ common_scopes }}
 </common_scopes>
-{{/if}}
-{{#if recent_commits}}
+{% endif %}
+{% if recent_commits %}
 <style_patterns>
 {{ recent_commits }}
 </style_patterns>
-{{/if}}
+{% endif %}
 
 <diff>
 {{ diff }}

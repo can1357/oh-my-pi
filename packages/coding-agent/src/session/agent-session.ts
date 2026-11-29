@@ -628,7 +628,7 @@ import {
 	cfgThemeLight,
 } from "../modes/settings";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
-import { cfgTaskBatch, cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
+import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
@@ -9124,10 +9124,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const content = this.#goalRuntime.buildActivePrompt();
 		if (!content) return null;
 		const todoContext = this.#buildGoalTodoContext();
+		const document = prompt.doc(goalModeContextPrompt, {});
+		document.block("goalContext").append(content);
+		if (todoContext) document.block("todoContext").append(todoContext);
 		return {
 			role: "custom",
 			customType: "goal-mode-context",
-			content: prompt.render(goalModeContextPrompt, { goalContext: content, todoContext }),
+			content: document.render(),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -9181,7 +9184,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}));
 
 		return prompt.render(goalTodoContextPrompt, {
-			canCallTodoTool,
 			closed: String(closed),
 			open: String(open),
 			phases: promptPhases,
@@ -9240,7 +9242,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!this.#magicKeywordEnabled(keyword.id) || !containsMagicKeyword(text, keyword.word)) continue;
 			context ??= {
 				tools: this.getEnabledToolNames(),
-				taskBatch: cfgTaskBatch.get(this.settings),
 				scoutAvailable: this.#isScoutAvailable(),
 				evalTools: cfgEvalToolsEnabled.get(this.settings),
 				py: cfgEvalPy.get(this.settings),

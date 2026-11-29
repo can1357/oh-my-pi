@@ -14,7 +14,7 @@ export interface ScopeConfig {
 	thinking: string | null;
 	/** File appended to the system prompt. */
 	appendSystemPrompt: string | null;
-	/** Handlebars file replacing the system prompt template. */
+	/** Template file replacing the system prompt. */
 	systemPromptTemplate: string | null;
 	/** JSON file of `{ find, replace }` pairs applied to the rendered prompt. Absent in results written before the flag existed. */
 	rewrite?: string | null;

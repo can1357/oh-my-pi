@@ -603,9 +603,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	readonly loadMode = "discoverable";
 	readonly summary = "Search file contents by regex";
 	get description(): string {
-		const displayMode = resolveFileDisplayMode(this.session);
-		const isHlMode = displayMode.hashLines;
-		const isLineNumberMode = !displayMode.hashLines && displayMode.lineNumbers;
 		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
@@ -613,16 +610,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			this.session.getSessionSpawns?.() ?? "*",
 		);
 		// Every render input is a boolean; pack them so repeat reads skip the template render.
-		const key =
-			(isHlMode ? 1 : 0) |
-			(isLineNumberMode ? 2 : 0) |
-			(hasFind ? 4 : 0) |
-			(eagerDelegation ? 8 : 0) |
-			(scoutAvailable ? 16 : 0);
+		const key = (hasFind ? 1 : 0) | (eagerDelegation ? 2 : 0) | (scoutAvailable ? 4 : 0);
 		if (key !== this.#descriptionKey) {
 			this.#description = prompt.render(grepDescription, {
-				IS_HL_MODE: isHlMode,
-				IS_LINE_NUMBER_MODE: isLineNumberMode,
 				hasFind,
 				eagerDelegation,
 				scoutAvailable,

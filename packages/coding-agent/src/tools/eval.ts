@@ -176,14 +176,17 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 			preludes.push({ name: prelude.name, summary });
 		}
 	}
-	return prompt.render(evalDescription, {
+	const inlineTopics = options.inlineTopics ? Object.values(getEvalDocTopics(options)) : [];
+	const description = prompt.doc(evalDescription, {
 		...evalTemplateContext(options),
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
 		toolNames: options.toolNames,
 		inlinePreludes,
-		inlineTopics: options.inlineTopics ? Object.values(getEvalDocTopics(options)).join("\n\n") : undefined,
+		inlineTopics: inlineTopics.length > 0,
 	});
+	for (const topic of inlineTopics) description.block("inlineTopics").append(topic);
+	return description.render();
 }
 
 export interface EvalToolOptions {
