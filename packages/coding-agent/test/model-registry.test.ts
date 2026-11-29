@@ -3857,7 +3857,7 @@ describe("ModelRegistry", () => {
 			litellmCurrentNamespaceCache = readonlyRegistry(litellmProxyConfig(), {
 				seedCache: dbPath =>
 					writeModelCache(
-						"litellm-proxy:litellm-rich-v8",
+						"litellm-proxy:litellm-rich-v9",
 						Date.now(),
 						[litellmCachedModel("MiniMax-M3")],
 						true,
