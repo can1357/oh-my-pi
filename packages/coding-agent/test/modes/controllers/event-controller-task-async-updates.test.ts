@@ -155,6 +155,9 @@ describe("EventController async update finalization", () => {
 
 	it("settles a read group closed before a turn boundary once its in-flight read ends", async () => {
 		const fixture = setup();
+		// The streamed call creates the read group; its start then marks the read executing.
+		const message = callMessage("tc-read", "read", { path: "a.ts" });
+		await fixture.feed({ type: "message_start", message }, { type: "message_update", message });
 		const group = await fixture.start("tc-read", "read", { path: "a.ts" });
 		// A later non-read call closes the read group to new reads.
 		await fixture.start("tc-bash", "bash", { command: "sleep 9" });
