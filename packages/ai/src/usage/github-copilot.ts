@@ -162,7 +162,7 @@ async function resolveGitHubUsername(
 	token: string,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	const data = await fetchOkJson(ctx.fetch, `${baseUrl}/user`, {
+	const data = await fetchOkJson(ctx, `${baseUrl}/user`, {
 		headers: {
 			Accept: "application/vnd.github+json",
 			Authorization: `Bearer ${token}`,
@@ -188,7 +188,7 @@ async function fetchInternalUsage(
 		Authorization: `Bearer ${token}`,
 		...COPILOT_GITHUB_HEADERS,
 	};
-	const data = await fetchOkJson(ctx.fetch, `${githubApiBaseUrl}/copilot_internal/user`, { headers, signal });
+	const data = await fetchOkJson(ctx, `${githubApiBaseUrl}/copilot_internal/user`, { headers, signal });
 	if (!isRecord(data)) throw new AIError.ProviderHttpError("Invalid Copilot usage response", 200);
 	return data as CopilotUsageResponse;
 }
@@ -201,7 +201,7 @@ async function fetchBillingUsage(
 	signal?: AbortSignal,
 ): Promise<BillingUsageResponse> {
 	const data = await fetchOkJson(
-		ctx.fetch,
+		ctx,
 		`${baseUrl}/users/${encodeURIComponent(username)}/settings/billing/premium_request/usage`,
 		{
 			headers: {
