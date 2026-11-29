@@ -426,16 +426,22 @@ function allJsonValues(input: CleanseParserInput): unknown[] {
 	return [...parseJsonValues(input.stdout), ...parseJsonValues(input.stderr)];
 }
 
-/** Diagnostics from the output lines (stdout, then stderr; trimmed) that `pattern` matches, mapped by `fields`. */
+/** Diagnostics from the output lines (stdout, then stderr; trimmed) that `pattern` matches: groups 1-3 are file, line and column, and `fields` maps the rest. */
 function lineMatchDiagnostics(
 	input: CleanseParserInput,
 	pattern: RegExp,
-	fields: (match: RegExpExecArray) => DiagnosticFields,
+	fields: (match: RegExpExecArray) => Omit<DiagnosticFields, "file" | "line" | "column">,
 ): CleanseDiagnostic[] {
 	const diagnostics: CleanseDiagnostic[] = [];
 	for (const line of sanitizeText(`${input.stdout}\n${input.stderr}`).split("\n")) {
 		const match = pattern.exec(line.trim());
-		if (match) addDiagnostic(diagnostics, input, fields(match));
+		if (!match) continue;
+		addDiagnostic(diagnostics, input, {
+			file: match[1],
+			line: Number.parseInt(match[2], 10),
+			column: Number.parseInt(match[3], 10),
+			...fields(match),
+		});
 	}
 	return diagnostics;
 }
@@ -601,9 +607,6 @@ function parseStaticcheck(input: CleanseParserInput): CleanseDiagnostic[] {
 
 function parseGolangci(input: CleanseParserInput): CleanseDiagnostic[] {
 	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+(.*?)\s+\(([A-Za-z0-9_-]+)\)$/, match => ({
-		file: match[1],
-		line: Number.parseInt(match[2], 10),
-		column: Number.parseInt(match[3], 10),
 		code: match[5],
 		severity: "warning",
 		message: match[4],
@@ -661,9 +664,6 @@ function parsePylint(input: CleanseParserInput): CleanseDiagnostic[] {
 
 function parseFlake8(input: CleanseParserInput): CleanseDiagnostic[] {
 	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+([A-Z]+\d+)\s+(.*)$/, match => ({
-		file: match[1],
-		line: Number.parseInt(match[2], 10),
-		column: Number.parseInt(match[3], 10),
 		code: match[4],
 		severity: match[4].startsWith("F") || match[4].startsWith("E9") ? "error" : "warning",
 		message: match[5],
@@ -672,9 +672,6 @@ function parseFlake8(input: CleanseParserInput): CleanseDiagnostic[] {
 
 function parseTy(input: CleanseParserInput): CleanseDiagnostic[] {
 	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+(error|warning|info)\[([^\]]+)\]\s+(.*)$/, match => ({
-		file: match[1],
-		line: Number.parseInt(match[2], 10),
-		column: Number.parseInt(match[3], 10),
 		code: match[5],
 		severity: match[4],
 		message: match[6],
@@ -724,9 +721,6 @@ function parseBiome(input: CleanseParserInput): CleanseDiagnostic[] {
 
 function parseUnixFormat(input: CleanseParserInput): CleanseDiagnostic[] {
 	return lineMatchDiagnostics(input, /^(.+?):(\d+):(\d+):\s+(.*?)\s+\[(Error|Warning)\/([^\]]+)\]$/i, match => ({
-		file: match[1],
-		line: Number.parseInt(match[2], 10),
-		column: Number.parseInt(match[3], 10),
 		code: match[6],
 		severity: match[5],
 		message: match[4],
