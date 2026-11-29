@@ -79,9 +79,9 @@ async function isFile(absolutePath: string): Promise<boolean> {
 export async function resolveBinaryViewPath(session: ToolSession, readPath: string): Promise<BinaryViewTarget | null> {
 	const backend = cfgDisasmBackend.get(session.settings);
 	if (!readPath.includes(":")) return null;
-	if (await isFile(resolveReadPath(readPath, session.cwd))) return null;
+	if (await isFile(await resolveReadPath(readPath, session.cwd))) return null;
 	for (let i = readPath.lastIndexOf(":"); i > 0; i = readPath.lastIndexOf(":", i - 1)) {
-		const absolutePath = resolveReadPath(readPath.slice(0, i), session.cwd);
+		const absolutePath = await resolveReadPath(readPath.slice(0, i), session.cwd);
 		if (!(await isFile(absolutePath))) continue;
 		if (databaseOwner(absolutePath) || (await isExecutableFile(absolutePath))) {
 			return { backend, absolutePath, ...splitSliceView(readPath.slice(i + 1)) };
