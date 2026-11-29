@@ -1,7 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessage, Model, ThinkingContent } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture } from "./helpers/uai9";
 
 interface AssistantWireMessage {
 	role: "assistant";
@@ -11,15 +11,11 @@ interface AssistantWireMessage {
 }
 
 function sambanovaModel(id = "gpt-oss-120b"): Model<"openai-completions"> {
-	return buildModel({
+	return modelFixture({
 		id,
-		name: id,
 		api: "openai-completions",
 		provider: "sambanova",
 		baseUrl: "https://api.sambanova.ai/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 131072,
 		maxTokens: null,
 	});
@@ -52,18 +48,16 @@ function wireAssistant(model: Model<"openai-completions">, thinking: ThinkingCon
 	return assistant as AssistantWireMessage;
 }
 
-describe("SambaNova reasoning replay wire format", () => {
-	// The gateway streams thinking as `reasoning`; replaying it must round-trip
-	// that exact field so the rendered turn matches the cached continuation.
-	test("replays a streamed `reasoning` block under the same field", () => {
-		const model = sambanovaModel();
-		const assistant = wireAssistant(model, {
-			type: "thinking",
-			thinking: "Two plus three is five.",
-			thinkingSignature: "reasoning",
-		});
-
-		expect(assistant.reasoning).toBe("Two plus three is five.");
-		expect(assistant).not.toHaveProperty("reasoning_content");
+// The gateway streams thinking as `reasoning`; replaying it must round-trip
+// that exact field so the rendered turn matches the cached continuation.
+test("replays a streamed `reasoning` block under the same field", () => {
+	const model = sambanovaModel();
+	const assistant = wireAssistant(model, {
+		type: "thinking",
+		thinking: "Two plus three is five.",
+		thinkingSignature: "reasoning",
 	});
+
+	expect(assistant.reasoning).toBe("Two plus three is five.");
+	expect(assistant).not.toHaveProperty("reasoning_content");
 });

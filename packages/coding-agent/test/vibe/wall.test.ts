@@ -5,6 +5,8 @@ import type { ToolSession } from "../../src/tools";
 import { VibeListTool, VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
 
+import { vibeParent } from "../helpers/Ucodingagen20";
+
 const OWNER = "test-owner";
 
 let manager: AsyncJobManager;
@@ -16,12 +18,7 @@ const textOf = (result: { content: Array<{ type: string; text?: string }> }): st
 beforeEach(() => {
 	VibeSessionRegistry.resetGlobalForTests();
 	manager = new AsyncJobManager({});
-	session = {
-		getAgentId: () => OWNER,
-		getSessionId: () => "test-parent-session",
-		getSessionFile: () => null,
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
+	session = vibeParent(manager, { getAgentId: () => OWNER, getSessionId: () => "test-parent-session" });
 });
 
 afterEach(async () => {

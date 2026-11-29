@@ -4335,14 +4335,24 @@ function fitKind(kind: ChartKind, series: readonly ChartSeries[], hasX: boolean)
 const MAX_STATS = 4;
 
 /**
+ * A row name marked by one of `words` (an alternation): as its first or last word, or opening a bracketed
+ * qualifier (`old`, `new parser`, `on main`, `Collect (old)`). Mid-sentence the same word describes the row
+ * (`feat: added previous chats and new chat tab handover`), not the condition it names.
+ */
+function rowMarker(words: string): RegExp {
+	return new RegExp(`^(?:${words})\\b|\\b(?:${words})$|[([](?:${words})\\b`, "i");
+}
+
+/**
  * Row names marking the before side of a comparison. Narrower than {@link BEFORE}: row names are prose
  * (`full writes to *.sh`), where `to`, `from` or `with` say nothing about a condition.
  */
-const ROW_BEFORE =
-	/\b(?:before|old|baseline|original|previous|prev|stock|unpatched|default|main|master|current|cold)\b/i;
+const ROW_BEFORE = rowMarker(
+	"before|old|baseline|original|previous|prev|stock|unpatched|default|main|master|current|cold",
+);
 
 /** Row names marking the after side of a comparison, narrower than {@link AFTER} for the same reason. */
-const ROW_AFTER = /\b(?:after|new|patched|fixed|optimi[sz]ed|proposed|pr|branch|head|ours|warm)\b/i;
+const ROW_AFTER = rowMarker("after|new|patched|fixed|optimi[sz]ed|proposed|pr|branch|head|ours|warm");
 
 /** Row names that are code identifiers (`` `PI_CHUNK_LINES` ``, `MAX_OP_RETURN_LEN`): settings, not metrics. */
 const IDENTIFIER = /^`|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;

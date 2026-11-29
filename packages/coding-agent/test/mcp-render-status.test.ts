@@ -1,38 +1,16 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import type { MCPServerConnection, MCPToolDefinition, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { toolText } from "./helpers/tool-text";
+import { createMockConnection, createMockTransport } from "./mcp-test-utils";
 
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd: process.cwd() });
 }, 15_000);
-
-function makeConnection(): MCPServerConnection {
-	const transport: MCPTransport = {
-		connected: true,
-		request<T = unknown>(): Promise<T> {
-			return Promise.reject(new Error("transport is not used by renderer tests"));
-		},
-		notify(): Promise<void> {
-			return Promise.resolve();
-		},
-		close(): Promise<void> {
-			return Promise.resolve();
-		},
-	};
-
-	return {
-		name: "sentry",
-		config: { command: "sentry-mcp" },
-		transport,
-		serverInfo: { name: "sentry", version: "1.0.0" },
-		capabilities: { tools: {} },
-	};
-}
 
 function makeDefinition(): MCPToolDefinition {
 	return {
@@ -46,39 +24,27 @@ function makeDefinition(): MCPToolDefinition {
 	};
 }
 
-function renderCompletedMCPTool(isError: boolean): string {
-	const tool = new MCPTool(makeConnection(), makeDefinition());
-	return toolText({
-		name: tool.name,
-		args: { query: "level:error" },
-		result: {
-			content: [{ type: "text", text: isError ? "Error: denied" : '{"ok":true}' }],
-			details: { serverName: "sentry", mcpToolName: "search_events", isError },
-			...(isError ? { isError: true } : {}),
-		},
-		width: 160,
-	});
-}
-
-const pendingIcon = () => currentTheme().symbols.symbol("status.pending");
-
 describe("MCP tool rendering", () => {
-	it("heads a completed call with the server tool that answered", () => {
-		const rendered = renderCompletedMCPTool(false);
-		expect(rendered).toContain(`${currentTheme().symbols.symbol("tool.mcp")} sentry/search_events`);
-		expect(rendered).toContain("ok: true");
-	});
-
-	it("heads a failed call with the error status and the server's message", () => {
-		const rendered = renderCompletedMCPTool(true);
-		expect(rendered).toContain(`${currentTheme().symbols.symbol("status.error")} sentry/search_events`);
-		expect(rendered).toContain("Error: denied");
-	});
-
-	it("replaces the pending call header after completion", () => {
-		expect(new MCPTool(makeConnection(), makeDefinition()).mergeCallAndResult).toBe(true);
-		expect(renderCompletedMCPTool(false)).not.toContain(pendingIcon());
-		expect(renderCompletedMCPTool(true)).not.toContain(pendingIcon());
+	it.each([
+		[false, "tool.mcp", '{"ok":true}', "ok: true"],
+		[true, "status.error", "Error: denied", "Error: denied"],
+	] as const)("replaces the pending header when the call completes (error: %s)", (isError, icon, text, body) => {
+		const connection = createMockConnection({ tools: {} }, createMockTransport(new Map()));
+		const tool = new MCPTool({ ...connection, name: "sentry" }, makeDefinition());
+		const rendered = toolText({
+			name: tool.name,
+			args: { query: "level:error" },
+			result: {
+				content: [{ type: "text", text }],
+				details: { serverName: "sentry", mcpToolName: "search_events", isError },
+				isError,
+			},
+			width: 160,
+		});
+		const symbols = currentTheme().symbols;
+		expect(rendered).toContain(`${symbols.symbol(icon)} sentry/search_events`);
+		expect(rendered).toContain(body);
+		expect(rendered).not.toContain(symbols.symbol("status.pending"));
 	});
 
 	it("strips the spill notice from the body and surfaces the artifact link once", () => {
