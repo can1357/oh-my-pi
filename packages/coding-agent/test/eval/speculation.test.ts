@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import * as timers from "node:timers/promises";
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
+import { setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { logger } from "@oh-my-pi/pi-utils";
+import {
+	type EvalCompletionResult,
+	releaseCompletionHandles,
+	retainCompletionHandle,
+} from "../../src/eval/completion-bridge";
 import { callSessionTool } from "../../src/eval/js/tool-bridge";
 import {
 	EvalSpeculationStore,
@@ -11,6 +18,17 @@ import {
 	streamedEvalCell,
 } from "../../src/eval/speculation/completion-store";
 import type { ToolSession } from "../../src/tools";
+
+const session = { cwd: "/tmp", getAgentId: () => "speculation-unit-test" } as unknown as ToolSession;
+
+function completionResult(text = "speculated"): EvalCompletionResult {
+	return { text, details: { model: "test", structured: false } };
+}
+
+afterEach(() => {
+	releaseCompletionHandles("speculation-unit-test");
+	vi.restoreAllMocks();
+});
 
 /** Prompts recovered from `code`, in source order. */
 function prompts(code: string, language: "js" | "py" = "js"): string[] {
@@ -41,8 +59,6 @@ describe("speculatable call scanner", () => {
 		expect(prompts('// completion("commented")')).toEqual([]);
 		expect(prompts('/* completion("blocked") */')).toEqual([]);
 		expect(prompts(`const s = 'completion("quoted")';`)).toEqual([]);
-		expect(prompts('# completion("hashed")', "py")).toEqual([]);
-		expect(prompts('s = """completion("tripled")"""', "py")).toEqual([]);
 	});
 
 	// Regression: an unlocatable terminator used to fall through to scanning the
@@ -79,8 +95,28 @@ describe("speculatable call scanner", () => {
 		expect(prompts('completion("a", {x:1}); completion("b");')).toEqual(["b"]);
 	});
 
-	test("reads python triple-quoted prompts", () => {
-		expect(prompts('x = completion("""multi\nline""")', "py")).toEqual(["multi\nline"]);
+	test("launches no speculative request for Python's default-model call", () => {
+		const { instance, calls } = store({});
+		instance.observe('completion("p")', "py");
+		expect(calls).toBeEmpty();
+		expect(instance.claim("__completion__", { prompt: "p", model: "default" })).toBeUndefined();
+	});
+
+	test("launches no request for a cell with a local completion binding", () => {
+		expect(prompts('const completion = x => x; completion("paid");')).toBeEmpty();
+		expect(prompts('completion("paid"); function completion(x) { return x; }')).toBeEmpty();
+	});
+
+	test("does not mistake a Unicode identifier suffix for the global helper", () => {
+		expect(prompts('const αcompletion = x => x; αcompletion("paid"); completion("real");')).toEqual(["real"]);
+		expect(prompts('const 𐐀completion = x => x; 𐐀completion("paid");')).toBeEmpty();
+	});
+
+	test("keys template prompts with the same LF line endings as JavaScript", () => {
+		const { instance } = store({});
+		instance.observe("completion(`a\r\nb\rc`)", "js");
+		expect(instance.claim("__completion__", { prompt: "a\nb\nc" })).toBeDefined();
+		expect(instance.claim("__completion__", { prompt: "a\r\nb\rc" })).toBeUndefined();
 	});
 });
 
@@ -101,18 +137,16 @@ describe("speculation key", () => {
 	});
 });
 
-function store(options: {
-	run?: (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
-	enabled?: boolean;
-	max?: number;
-}) {
+function store(options: { run?: () => Promise<EvalCompletionResult>; enabled?: boolean; max?: number }) {
 	const calls: Array<{ name: string; args: Record<string, unknown>; signal: AbortSignal }> = [];
 	const instance = new EvalSpeculationStore({
 		isEnabled: () => options.enabled ?? true,
 		maxPerTurn: () => options.max ?? 10,
 		run: (name, args, signal) => {
 			calls.push({ name, args, signal });
-			return options.run ? options.run(name, args, signal) : Promise.resolve("speculated");
+			return Promise.resolve(
+				retainCompletionHandle("spec", { session, signal }, options.run ?? (async () => completionResult())),
+			);
 		},
 	});
 	return { instance, calls };
@@ -125,7 +159,7 @@ describe("speculation store", () => {
 		expect(calls).toHaveLength(1);
 		const claim = instance.claim("__completion__", { prompt: "p" });
 		expect(claim).toBeDefined();
-		expect(await claim).toEqual({ ok: true, value: "speculated" });
+		expect(await claim).toMatchObject({ ok: true, value: { id: expect.any(String) } });
 	});
 
 	test("returns undefined for a call it never speculated", () => {
@@ -178,23 +212,23 @@ describe("speculation store", () => {
 	});
 
 	test("aborts unclaimed speculations on reset so an unused one stops billing", () => {
-		const pending = Promise.withResolvers<unknown>();
+		const pending = Promise.withResolvers<EvalCompletionResult>();
 		const { instance, calls } = store({ run: () => pending.promise });
 		instance.observe('completion("p")', "js");
 		expect(calls[0]?.signal.aborted).toBe(false);
 		instance.reset();
 		expect(calls[0]?.signal.aborted).toBe(true);
-		pending.resolve("ignored");
+		pending.resolve(completionResult());
 	});
 
 	test("leaves a claimed speculation running through reset", () => {
-		const pending = Promise.withResolvers<unknown>();
+		const pending = Promise.withResolvers<EvalCompletionResult>();
 		const { instance, calls } = store({ run: () => pending.promise });
 		instance.observe('completion("p")', "js");
 		instance.claim("__completion__", { prompt: "p" });
 		instance.reset();
 		expect(calls[0]?.signal.aborted).toBe(false);
-		pending.resolve("ignored");
+		pending.resolve(completionResult());
 	});
 
 	test("clears the ceiling and parked results on reset", () => {
@@ -211,66 +245,93 @@ describe("eval bridge integration", () => {
 	// A parked result must satisfy the real call without a second dispatch. The stub
 	// session has no model registry, so a miss throws rather than silently re-requesting.
 	test("returns a parked speculation instead of dispatching the completion", async () => {
-		const session = { cwd: "/tmp" } as unknown as ToolSession;
-		let dispatched = 0;
-		const speculation = new EvalSpeculationStore({
-			isEnabled: () => true,
-			maxPerTurn: () => 4,
-			run: () => {
-				dispatched++;
-				return Promise.resolve({ text: "from speculation" });
-			},
-		});
+		const { instance: speculation, calls } = store({});
 		registerEvalSpeculation(session, speculation);
 		speculation.observe('completion("cached prompt")', "js");
-		expect(dispatched).toBe(1);
+		expect(calls).toHaveLength(1);
 
 		const value = await callSessionTool("__completion__", { prompt: "cached prompt" }, { session });
 
-		expect(value).toEqual({ text: "from speculation" });
-		expect(dispatched).toBe(1);
+		expect(value).toMatchObject({ id: expect.any(String) });
+		expect(calls).toHaveLength(1);
 	});
 
 	test("falls through to the real bridge when nothing was speculated", async () => {
-		const session = { cwd: "/tmp" } as unknown as ToolSession;
-		const speculation = new EvalSpeculationStore({
-			isEnabled: () => true,
-			maxPerTurn: () => 4,
-			run: () => Promise.resolve({ text: "unused" }),
-		});
+		const { instance: speculation } = store({});
 		registerEvalSpeculation(session, speculation);
 		speculation.observe('completion("a different prompt")', "js");
 
 		// The specific rejection is incidental; reaching the real path is the contract.
 		await expect(callSessionTool("__completion__", { prompt: "uncached" }, { session })).rejects.toThrow();
 	});
+
+	test("unwinds an interrupted claim before the completion handle settles", async () => {
+		const pending = Promise.withResolvers<EvalCompletionResult>();
+		const { instance } = store({ run: () => pending.promise });
+		registerEvalSpeculation(session, instance);
+		instance.observe('completion("pending")', "js");
+		const controller = new AbortController();
+		const call = callSessionTool("__completion__", { prompt: "pending" }, { session, signal: controller.signal });
+		const outcome = call.then(
+			() => "completed",
+			error => error.name,
+		);
+		controller.abort();
+		try {
+			expect(await Promise.race([outcome, timers.setImmediate("blocked")])).toBe("AbortError");
+		} finally {
+			pending.resolve(completionResult());
+		}
+	});
 });
 
 /** Minimal streamed assistant event carrying one tool call. */
-function streamEvent(toolCall: unknown, options: { eventType?: string; contentIndex?: number } = {}): AgentEvent {
+function streamEvent(
+	toolCall: object,
+	options: { eventType?: string; contentIndex?: number; raw?: string } = {},
+): AgentEvent {
+	setStreamingPartialJson(toolCall, options.raw);
 	return {
 		type: "message_update",
 		message: { role: "assistant", content: [toolCall] },
 		assistantMessageEvent: {
-			type: options.eventType ?? "toolcall_delta",
+			type: options.eventType ?? "toolcall_end",
 			contentIndex: options.contentIndex ?? 0,
 		},
 	} as unknown as AgentEvent;
 }
 
 describe("streamed eval cell extraction", () => {
-	// Shape contract against the provider's progressive arg parsing; if it stopped
-	// matching, speculation would become a no-op with nothing else failing.
-	test("recovers code and language from a partially written eval call", () => {
-		const event = streamEvent({ name: "eval", arguments: { language: "js", code: 'completion("p")' } });
-		expect(streamedEvalCell(event)).toEqual({ code: 'completion("p")', language: "js" });
+	test("recovers a complete JavaScript cell before the tool-call end event", () => {
+		const args = { language: "js" as const, code: 'completion("p")' };
+		const event = streamEvent(
+			{ name: "eval", arguments: {} },
+			{ eventType: "toolcall_delta", raw: JSON.stringify(args) },
+		);
+		expect(streamedEvalCell(event)).toEqual(args);
 	});
 
-	test("accepts every streamed tool-call phase", () => {
-		for (const eventType of ["toolcall_start", "toolcall_delta", "toolcall_end"]) {
-			const event = streamEvent({ name: "eval", arguments: { language: "py", code: "x = 1" } }, { eventType });
-			expect(streamedEvalCell(event)).toEqual({ code: "x = 1", language: "py" });
-		}
+	test("does not launch from a prefix that may gain a shadowing declaration", () => {
+		const args = { language: "js", code: 'completion("p");' };
+		const { instance, calls } = store({});
+		instance.observeEvent(
+			streamEvent(
+				{ name: "eval", arguments: args },
+				{ eventType: "toolcall_delta", raw: JSON.stringify(args).slice(0, -2) },
+			),
+		);
+		instance.observeEvent(
+			streamEvent({
+				name: "eval",
+				arguments: { ...args, code: `${args.code} function completion(x) { return x; }` },
+			}),
+		);
+		expect(calls).toBeEmpty();
+	});
+
+	test("accepts final arguments when the provider does not expose raw deltas", () => {
+		const args = { language: "js" as const, code: 'completion("p")' };
+		expect(streamedEvalCell(streamEvent({ name: "eval", arguments: args }))).toEqual(args);
 	});
 
 	test("ignores other tools and other event types", () => {
@@ -282,10 +343,8 @@ describe("streamed eval cell extraction", () => {
 		).toBeUndefined();
 	});
 
-	// The scanner models JS and Python comment and string syntax only; handing it
-	// Ruby or Julia source would mis-tokenize rather than fail loudly.
-	test("ignores runtimes the scanner does not model", () => {
-		for (const language of ["rb", "jl"]) {
+	test("ignores runtimes whose calls are not speculated", () => {
+		for (const language of ["py", "rb", "jl"]) {
 			expect(streamedEvalCell(streamEvent({ name: "eval", arguments: { language, code: "x" } }))).toBeUndefined();
 		}
 	});
@@ -304,23 +363,20 @@ describe("streamed eval cell extraction", () => {
 });
 
 describe("claim accounting", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	/** Store whose single speculation settles only when the test says so. */
 	function deferredStore(): {
 		store: EvalSpeculationStore;
-		settle: (value: unknown) => void;
+		settle: (value: EvalCompletionResult) => void;
 		fail: (error: Error) => void;
 		claims: () => Record<string, unknown>[];
 	} {
-		const gate = Promise.withResolvers<unknown>();
+		const gate = Promise.withResolvers<EvalCompletionResult>();
 		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const store = new EvalSpeculationStore({
 			isEnabled: () => true,
 			maxPerTurn: () => 4,
-			run: () => gate.promise,
+			run: (_name, _args, signal) =>
+				Promise.resolve(retainCompletionHandle("spec", { session, signal }, () => gate.promise)),
 		});
 		return {
 			store,
@@ -336,7 +392,7 @@ describe("claim accounting", () => {
 	test("caps a successful claim's savings at the call, not at how early it started", async () => {
 		const { store, settle, claims } = deferredStore();
 		store.observe('const a = await completion("p");', "js");
-		settle({ text: "ok" });
+		settle(completionResult());
 		// Claim well after the call already resolved, so lead time far exceeds it.
 		await Bun.sleep(60);
 		const claimed = store.claim(SPECULATED_BRIDGE_TOOL, { prompt: "p" });
@@ -359,7 +415,7 @@ describe("claim accounting", () => {
 		const claimed = store.claim(SPECULATED_BRIDGE_TOOL, { prompt: "p" });
 		expect(claimed).toBeDefined();
 		await Bun.sleep(40);
-		settle({ text: "ok" });
+		settle(completionResult());
 		await claimed;
 		await Bun.sleep(5);
 
@@ -377,11 +433,11 @@ describe("claim accounting", () => {
 		// Lead time before the claim, so a savings figure that ignored the outcome
 		// would be positive here rather than coincidentally zero.
 		await Bun.sleep(40);
-		const claimed = store.claim(SPECULATED_BRIDGE_TOOL, { prompt: "p" });
-		expect(claimed).toBeDefined();
+		registerEvalSpeculation(session, store);
+		const claimed = callSessionTool("__completion__", { prompt: "p" }, { session });
 		await Bun.sleep(40);
 		fail(new Error("upstream 503"));
-		await claimed;
+		await expect(claimed).rejects.toThrow("completion() could not resolve a model");
 		await Bun.sleep(5);
 
 		const [entry] = claims();
