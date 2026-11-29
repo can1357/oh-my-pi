@@ -24,7 +24,6 @@ import {
 	type Usage,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
-import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -1013,6 +1012,8 @@ export async function generateSummary(
 		}
 	}
 	do {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
@@ -1133,6 +1134,11 @@ async function summarizeConversationWindow(
 		},
 	);
 
+	// Providers report cancellation as a resolved message with partial output.
+	// It is no summary, and the next window would start on the same aborted signal.
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Summarization failed", response);
 	}
@@ -2423,22 +2429,33 @@ export async function compact(
 		const inputTokens = getCompactionV2PreserveData(preserveData)?.usedTokens ?? 0;
 		summary = formatRemoteCompactionSummary(inputTokens);
 	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// Generate both summaries in parallel
-		const [historyResult, turnPrefixResult] = await Promise.all([
+		// Generate both summaries in parallel. The first failure aborts the other
+		// request with that failure as the reason, and compaction throws it only
+		// after both requests have stopped, so no summary request outlives the
+		// compaction that started it. The caller's signal, with its own reason,
+		// still reaches both requests.
+		const splitAbort = new AbortController();
+		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+		const requests = [
 			messagesToSummarize.length > 0 || previousSummaryForCompaction
 				? generateSummary(
 						messagesToSummarize,
 						model,
 						reserveTokens,
 						apiKey,
-						signal,
+						summarySignal,
 						customInstructions,
 						previousSummaryForCompaction,
 						summaryOptions,
 					)
 				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, signal, summaryOptions),
-		]);
+			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+		] as const;
+		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
+			splitAbort.abort(error);
+			await Promise.allSettled(requests);
+			throw error;
+		});
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
 	} else if (messagesToSummarize.length > 0) {

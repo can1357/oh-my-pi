@@ -21,6 +21,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
+import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
 	DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	type DiscoveryProviderConfig,
@@ -2847,7 +2848,7 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 		const bundled = getBundledModels("openai")[0];
 		writeModelCache(
-			`${provider}:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v6`,
+			`${provider}:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v7`,
 			Date.now(),
 			[{ ...bundled, provider, baseUrl, id: "offline-only" }],
 			true,
@@ -2914,6 +2915,64 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("vllm-fast", "Fresh")?.contextWindow).toBe(262_144);
 		expect(registry.find("vllm-fast", "Stale")).toBeUndefined();
 	});
+
+	test.each([
+		["openai-models-list", "gw:openai-models-list-context-v8"],
+		["proxy", "gw:proxy-v2-context-v6"],
+		["lm-studio", "gw"],
+		["litellm", "gw:litellm-rich-v7"],
+	] as const)(
+		"%s discovery refetches rows cached before the reasoning object ladder was read",
+		async (type, retiredCacheProviderId) => {
+			writeRawModelsJson({
+				gw: { baseUrl: "https://gw.example/v1", auth: "none", api: "openai-completions", discovery: { type } },
+			});
+			// A pre-fix build ignored the object and cached the row without its ladder.
+			writeModelCache(
+				retiredCacheProviderId,
+				Date.now(),
+				[
+					buildModel({
+						id: "acme-object",
+						name: "acme-object",
+						provider: "gw",
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						contextWindow: 128_000,
+						maxTokens: 32_768,
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					}),
+				],
+				true,
+				"",
+				cacheDbPath,
+			);
+			let modelListCalls = 0;
+			const fetchMock: FetchImpl = async input => {
+				if (String(input) !== "https://gw.example/v1/models") throw new Error(`Unexpected URL: ${String(input)}`);
+				modelListCalls++;
+				return Response.json({
+					data: [
+						{
+							id: "acme-object",
+							reasoning: { supported_efforts: ["none", "low", "high"], default_effort: "high" },
+						},
+					],
+				});
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refreshDiscoverableProviders(["gw"], "online-if-uncached");
+
+			expect(modelListCalls).toBe(1);
+			expect(registry.find("gw", "acme-object")?.thinking).toMatchObject({
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High],
+				defaultLevel: Effort.High,
+			});
+		},
+	);
 
 	test("uses default vllm baseUrl override for built-in discovery", async () => {
 		writeRawModelsJson({ vllm: { baseUrl: "http://192.168.5.3:8085/v1", auth: "none" } });
@@ -3767,6 +3826,156 @@ describe("ModelRegistry runtime discovery", () => {
 			{ apiKey: "TEST_KEY", fetch: chatFetch, reasoning: "high" },
 		).result();
 		expect(requestPayload?.reasoning_effort).toBe("high");
+	});
+
+	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {
+		// OpenRouter-style rows carry the ladder as `reasoning: { supported_efforts,
+		// default_effort }` rather than the flat `supported_reasoning_levels` dialect.
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url.endsWith("/v1/models")) {
+				return Response.json({
+					data: [
+						{
+							id: "acme-object",
+							reasoning: { supported_efforts: ["max", "none", "low", "high"], default_effort: "high" },
+						},
+						{
+							id: "acme-object-nested",
+							metadata: {
+								reasoning: {
+									supported_efforts: [{ effort: "low" }, { effort: "medium" }],
+									default_effort: "medium",
+								},
+							},
+						},
+						{
+							id: "acme-flat-and-object",
+							supported_reasoning_levels: ["low", "high"],
+							reasoning: { supported_efforts: ["medium", "high"], default_effort: "high" },
+						},
+						{
+							id: "acme-object-mandatory",
+							reasoning: { supported_efforts: ["low", "high"], mandatory: true },
+						},
+						{
+							id: "acme-object-mandatory-vetoed",
+							reasoning_required: false,
+							reasoning: { supported_efforts: ["low", "high"], mandatory: true },
+						},
+						{
+							id: "acme-object-thinking",
+							reasoning: { supported_efforts: ["low", "high"], mandatory: false },
+						},
+					],
+				});
+			}
+			return new Response(null, { status: 404 });
+		};
+		const models = await discoverOpenAIModelsList(
+			{
+				provider: "custom-discovery",
+				api: "openai-completions",
+				baseUrl: "https://custom.example/v1",
+				discovery: { type: "openai-models-list" },
+			},
+			{ fetch: fetchMock, getBearerApiKeyResolver: async () => undefined },
+		);
+		const find = (id: string) => models.find(model => model.id === id);
+		const object = find("acme-object");
+		expect(object?.reasoning).toBe(true);
+		// `none` is the wire off-switch, not an effort tier.
+		expect(object?.thinking).toMatchObject({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+			defaultLevel: Effort.High,
+		});
+		const compat = object?.compat;
+		expect(compat && "supportsReasoningEffort" in compat ? compat.supportsReasoningEffort : undefined).toBe(true);
+		expect(find("acme-object-nested")?.thinking).toMatchObject({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium],
+			defaultLevel: Effort.Medium,
+		});
+		// A row sending both shapes keeps the flat ladder and never borrows the
+		// object's `default_effort`, so the lowest tier stays the fallback default.
+		expect(find("acme-flat-and-object")?.thinking).toMatchObject({
+			efforts: [Effort.Low, Effort.High],
+			defaultLevel: Effort.Low,
+		});
+		// `mandatory: true` locks reasoning on unless a flat `reasoning_required` says otherwise,
+		// and `mandatory: false` leaves the identity lock of a `-thinking` id alone.
+		expect(find("acme-object-mandatory")?.thinking?.requiresEffort).toBe(true);
+		expect(find("acme-object-mandatory-vetoed")?.thinking?.requiresEffort).toBe(false);
+		expect(find("acme-object-thinking")?.thinking?.requiresEffort).toBe(true);
+		if (!object || object.api !== "openai-completions") {
+			throw new Error("expected the discovered model to use OpenAI Completions");
+		}
+		let requestPayload: Record<string, unknown> | undefined;
+		const chatFetch: FetchImpl = async (_input, init) => {
+			requestPayload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
+			const events = [
+				{ id: "chatcmpl-object-fixture", choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }] },
+				{ id: "chatcmpl-object-fixture", choices: [{ index: 0, finish_reason: "stop", delta: {} }] },
+			];
+			const body = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\ndata: [DONE]\n\n`;
+			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+		// A thinking-off request sends the `none` the object listed instead of the lowest tier.
+		await streamOpenAICompletions(
+			object as Model<"openai-completions">,
+			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+			{ apiKey: "TEST_KEY", fetch: chatFetch, disableReasoning: true },
+		).result();
+		expect(requestPayload?.reasoning_effort).toBe("none");
+	});
+
+	test("openai-models-list discovery locks reasoning on for a mandatory reasoning object without a ladder", async () => {
+		// Like the OpenRouter catalog mapper, `reasoning: { mandatory: true }` without
+		// `supported_efforts` keeps the ladder the row would otherwise get, locked on.
+		const discover = (rows: Record<string, unknown>[]) =>
+			discoverOpenAIModelsList(
+				{
+					provider: "custom-discovery",
+					api: "openai-completions",
+					baseUrl: "https://custom.example/v1",
+					discovery: { type: "openai-models-list" },
+				},
+				{
+					fetch: async input =>
+						String(input).endsWith("/v1/models")
+							? Response.json({ data: rows })
+							: new Response(null, { status: 404 }),
+					getBearerApiKeyResolver: async () => undefined,
+				},
+			);
+		const [silent] = await discover([{ id: "gpt-5" }]);
+		const [lockedSilent] = await discover([{ id: "gemini-3-pro" }]);
+		const models = await discover([
+			{ id: "gpt-5", reasoning: { mandatory: true } },
+			{ id: "acme-native", reasoning: true },
+			{ id: "acme-mandatory", reasoning: { mandatory: true } },
+			{ id: "acme-mandatory-vetoed", reasoning_required: false, reasoning: { mandatory: true } },
+			{ id: "gemini-3-pro", reasoning_required: false, reasoning: { mandatory: true } },
+		]);
+		const find = (id: string) => models.find(model => model.id === id);
+		// A referenced id keeps the bundled reference's ladder and gains the lock.
+		expect(silent?.thinking?.efforts?.length).toBeGreaterThan(0);
+		expect(silent?.thinking?.requiresEffort).not.toBe(true);
+		expect(find("gpt-5")?.thinking).toMatchObject({ efforts: silent?.thinking?.efforts, requiresEffort: true });
+		// Without a reference the row gets the ladder `reasoning: true` would, locked on.
+		const native = find("acme-native");
+		expect(native?.thinking?.efforts?.length).toBeGreaterThan(0);
+		expect(native?.thinking?.requiresEffort).not.toBe(true);
+		const mandatory = find("acme-mandatory");
+		expect(mandatory?.reasoning).toBe(true);
+		expect(mandatory?.thinking).toMatchObject({ efforts: native?.thinking?.efforts, requiresEffort: true });
+		expect(mandatory?.thinking?.unverified).not.toBe(true);
+		// A flat `reasoning_required: false` still outranks `mandatory`, and overrides the
+		// lock `gemini-3-pro` keeps from the catalog when its row is silent.
+		expect(lockedSilent?.thinking?.requiresEffort).toBe(true);
+		expect(find("gemini-3-pro")?.thinking?.requiresEffort).toBe(false);
+		expect(find("acme-mandatory-vetoed")?.thinking?.requiresEffort).toBe(false);
 	});
 
 	test("openai-models-list discovery carries advertised effort aliases and mandatory reasoning", async () => {
@@ -5345,10 +5554,8 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
-		// Startup hydrates credential-scoped caches twice (CLI, then session
-		// creation). Discovery keys the Copilot cache on the account it peeks; a
-		// rotating pick read account A's row first, then account B's empty
-		// namespace, whose bundled fallback replaced A's cached `-1m` variants.
+		// Repeated offline reads must keep selecting the same account rather than
+		// rotating from account A's row to account B's empty namespace.
 		const bundledBase = getBundledModel("github-copilot", "gpt-5.6-sol");
 		if (!bundledBase?.headers) {
 			throw new Error("Expected bundled Copilot base to carry transport headers");
@@ -5378,6 +5585,89 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(bundledBase.headers);
 	});
 
+	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {
+		const key = encodeKiroCredential({ kind: "api_key", token: "ksk_initial", region: "us-east-1" });
+		authStorage.keys.setRuntime("kiro", key);
+		authStorage.keys.setRuntime("github-copilot", "gho_copilot");
+		authStorage.keys.setRuntime("openrouter", "sk-or-unrelated");
+
+		const model = buildModel({
+			id: "scoped-kiro-model",
+			name: "Initial Kiro catalog",
+			api: "kiro-api",
+			provider: "kiro",
+			baseUrl: "https://q.us-east-1.amazonaws.com",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		});
+		const cacheProviderId = resolveModelCacheProviderId("kiro", { apiKey: key });
+		const fingerprint = fingerprintStaticModels([], { authoritative: true });
+		expect(writeModelCache(cacheProviderId, Date.now(), [model], true, fingerprint, cacheDbPath)).toBe("written");
+		const peek = vi.spyOn(authStorage.keys, "peek");
+		const fetchMock = vi.fn(async () => new Response(null, { status: 500 }));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		const hydrate = registry.createStartupModelCacheHydrator();
+		await Promise.all([hydrate(new Set(["GitHub-Copilot"])), hydrate(new Set(["github-copilot", "Kiro"]))]);
+
+		expect(peek.mock.calls.map(([provider]) => provider).sort()).toEqual(["github-copilot", "kiro"]);
+		expect(registry.find("kiro", model.id)?.name).toBe(model.name);
+		const cachedState = registry.getProviderDiscoveryState("kiro");
+		expect(cachedState?.status).toBe("cached");
+		const copilotBase = getBundledModel("github-copilot", "gpt-5.6-sol");
+		if (!copilotBase) throw new Error("Expected a bundled Copilot model");
+		const copilotId = "scoped-copilot-model";
+		expect(registry.find("github-copilot", copilotId)).toBeUndefined();
+		writeModelCache(
+			resolveModelCacheProviderId("github-copilot", { apiKey: "gho_copilot" }),
+			Date.now(),
+			[{ ...copilotBase, id: copilotId, requestModelId: copilotBase.id }],
+			true,
+			"",
+			cacheDbPath,
+			[copilotBase],
+		);
+		await hydrate(new Set(["github-copilot"]));
+		expect(registry.find("github-copilot", copilotId)?.name).toBe(copilotBase.name);
+
+		// An independent SQLite writer can replace the row without changing our
+		// auth/config or going through this process's model-cache invalidation.
+		const db = new Database(cacheDbPath);
+		try {
+			db.run("UPDATE model_cache SET models = replace(models, ?, ?) WHERE provider_id = ?", [
+				model.name,
+				"Rewritten Kiro catalog",
+				cacheProviderId,
+			]);
+		} finally {
+			db.close();
+		}
+		const kiroOnly = new Set(["kiro"]);
+		peek.mockClear();
+		await hydrate(kiroOnly);
+		expect(peek).toHaveBeenCalledTimes(1);
+		expect(registry.find("kiro", model.id)?.name).toBe(model.name);
+
+		await registry.hydrateCredentialScopedModelCaches(kiroOnly);
+		expect(registry.find("kiro", model.id)?.name).toBe("Rewritten Kiro catalog");
+		// A normal refresh superseded the launch's state; now cache this hit for
+		// the launch again and check the next call actually validates the key.
+		await hydrate(kiroOnly);
+
+		const rotatedKey = encodeKiroCredential({ kind: "api_key", token: "ksk_rotated", region: "us-east-1" });
+		const rotatedCacheId = resolveModelCacheProviderId("kiro", { apiKey: rotatedKey });
+		const rotated = { ...model, name: "Rotated Kiro catalog" };
+		expect(writeModelCache(rotatedCacheId, Date.now(), [rotated], true, fingerprint, cacheDbPath)).toBe("written");
+		authStorage.keys.setRuntime("kiro", rotatedKey);
+		peek.mockRejectedValueOnce(new Error("transient peek failure"));
+		await hydrate(kiroOnly);
+		expect(registry.find("kiro", model.id)?.name).toBe("Rewritten Kiro catalog");
+		await hydrate(kiroOnly);
+		expect(registry.find("kiro", model.id)?.name).toBe(rotated.name);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	test("Cursor startup hydration reads the row discovery wrote after the access token expired", async () => {
 		// Cursor rows are keyed on the token's account subject, so a rotated token
 		// keys the same row. Startup hydration reads offline, where peek drops an
@@ -5402,16 +5692,38 @@ describe("ModelRegistry runtime discovery", () => {
 		// Cursor discovery is authoritative: the row carries the manager's static fingerprint.
 		const fingerprint = fingerprintStaticModels(getBundledModels("cursor"), { authoritative: true });
 		writeModelCache(writeKey, Date.now(), [discovered], true, fingerprint, cacheDbPath);
-		await authStorage.credentials.set("cursor", {
-			type: "oauth",
-			access: expiredStoredToken,
-			refresh: "cursor-refresh",
-			expires: Date.now() - 60_000,
-		});
+		const authDbPath = path.join(tempDir, "startup-auth.db");
+		const reader = await AuthStorage.create(authDbPath);
+		authStorage.close();
+		authStorage = reader;
+		// Hydration must adopt credentials written through a separate connection
+		// after its auth store opened, before filtering key sources.
+		const writer = await AuthStorage.create(authDbPath);
+		try {
+			await writer.credentials.set("cursor", {
+				type: "oauth",
+				access: expiredStoredToken,
+				refresh: "cursor-refresh",
+				expires: Date.now() - 60_000,
+			});
+		} finally {
+			writer.close();
+		}
 
+		const poll = vi.spyOn(authStorage.credentials, "poll");
+		const peek = vi.spyOn(authStorage.keys, "peek");
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
-		await registry.hydrateCredentialScopedModelCaches();
+		await registry.hydrateCredentialScopedModelCaches(new Set());
+		await registry.hydrateCredentialScopedModelCaches(new Set(["openai", "cursor/not-a-provider"]));
+		expect(poll).not.toHaveBeenCalled();
+		expect(peek).not.toHaveBeenCalled();
 
+		await registry.hydrateCredentialScopedModelCaches(new Set(["CuRsOr"]));
+
+		expect(peek.mock.calls).toEqual([
+			["cursor", undefined],
+			["cursor", { includeExpired: true }],
+		]);
 		expect(registry.find("cursor", "claude-opus-5-5-1m")?.contextWindow).toBe(1_000_000);
 	});
 

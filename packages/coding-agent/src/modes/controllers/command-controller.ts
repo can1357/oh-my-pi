@@ -45,6 +45,7 @@ import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
+import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
@@ -262,6 +263,7 @@ export class CommandController {
 		const { focus, ...frame } = options;
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
+			mouse: "off",
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -275,7 +277,8 @@ export class CommandController {
 	/**
 	 * Show a read-only report, replacing the previous one. In text mode one that
 	 * fits the rows above the editor shows there like `/btw`: the editor keeps
-	 * focus and its Esc takes the report away. A taller one opens as a
+	 * focus and its Esc takes the report away. A taller one (any one in
+	 * fullscreen mode, which leaves it no rows there) opens as a
 	 * full-screen page on the terminal's alternate screen, scrolled with the
 	 * arrow/page keys and the wheel, so the main screen is never touched and
 	 * Esc returns to it as it was. Natively it is a focused sheet like
@@ -326,8 +329,10 @@ export class CommandController {
 		this.showCommandReport({ title, body: () => markdownView(markdown.trim()) });
 	}
 
+	/** Roll a failed move back, applying each cwd through `applyCwdChange` as a return to where the session was. */
 	async #restoreAfterMoveFailure(
 		previousState: Parameters<InteractiveModeContext["sessionManager"]["rollbackMove"]>[0],
+		applyCwdChange: (cwd: string, restore: boolean) => Promise<boolean>,
 		initialError?: unknown,
 	): Promise<void> {
 		if (initialError !== undefined) {
@@ -342,7 +347,7 @@ export class CommandController {
 			const actual = this.ctx.sessionManager.getCwd();
 			let realigned = false;
 			try {
-				realigned = await this.ctx.applyCwdChange(actual);
+				realigned = await applyCwdChange(actual, true);
 			} catch {}
 			if (!realigned) {
 				this.ctx.showError(
@@ -359,14 +364,14 @@ export class CommandController {
 
 		let sourceRestored = false;
 		try {
-			sourceRestored = await this.ctx.applyCwdChange(previousState.cwd);
+			sourceRestored = await applyCwdChange(previousState.cwd, true);
 		} catch {}
 		if (sourceRestored) return;
 
 		const actual = this.ctx.sessionManager.getCwd();
 		let realigned = false;
 		try {
-			realigned = await this.ctx.applyCwdChange(actual);
+			realigned = await applyCwdChange(actual, true);
 		} catch {}
 		if (!realigned) {
 			this.ctx.showError(`Failed to restore source workspace after rollback: workspace remains at ${actual}`);
@@ -620,6 +625,10 @@ export class CommandController {
 		}
 		if (!sameRuntimeIdentity(builds[builds.length - 1], running)) {
 			info += `${currentTheme().fg("dim", "Running:")} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
+		}
+		info += `\n${bold("Modes")}\n`;
+		for (const [label, value] of sessionModeRows(this.ctx.session)) {
+			info += `${currentTheme().fg("dim", `${label}:`)} ${replaceTabs(sanitizeText(value))}\n`;
 		}
 		info += `\n${bold("Provider")}\n`;
 		const model = this.ctx.session.model;
@@ -1874,21 +1883,38 @@ export class CommandController {
 			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
 			return false;
 		}
-		let applied = false;
+		// A failed move applies the source cwd again after rolling the session file back. Only the last
+		// application's memory warning names where the session ends up, so it shows once they all settled.
+		let memoryWarning: string | undefined;
+		const applyCwdChange = (cwd: string, restore: boolean): Promise<boolean> => {
+			memoryWarning = undefined;
+			return this.ctx.applyCwdChange(cwd, {
+				restore,
+				onWarning: warning => {
+					memoryWarning = warning;
+				},
+			});
+		};
 		try {
-			applied = await this.ctx.applyCwdChange(resolvedPath);
-		} catch (error) {
-			await this.#restoreAfterMoveFailure(previousState, error);
-			return false;
-		}
-		if (!applied) {
-			await this.#restoreAfterMoveFailure(previousState);
-			return false;
-		}
+			let applied = false;
+			try {
+				applied = await applyCwdChange(resolvedPath, false);
+			} catch (error) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange, error);
+				return false;
+			}
+			if (!applied) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange);
+				return false;
+			}
 
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.reloadTodos();
-		return true;
+			this.ctx.updateEditorBorderColor();
+			await this.ctx.reloadTodos();
+			return true;
+		} finally {
+			// A rollback that ended in shutdown disposed the session; nothing is left to warn about.
+			if (memoryWarning && !this.ctx.session.isDisposed) this.ctx.showWarning(memoryWarning);
+		}
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {
@@ -2279,7 +2305,7 @@ export class CommandController {
 				if (background) this.ctx.showStatus("Compaction complete");
 				// Rebuilding resets the transcript's emission ledger. Clear terminal
 				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.shell.host?.replayHistory();
+				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
 			if (error instanceof CompactionCancelledError) {

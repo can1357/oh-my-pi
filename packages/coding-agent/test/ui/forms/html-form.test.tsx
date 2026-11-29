@@ -111,6 +111,18 @@ test("terminal: a <mark> in a legend and a field label is highlighted", () => {
 	expect(highlighted(painted)).toEqual(["lease", "lease", " "]);
 });
 
+test("terminal: wrapping and detached labels with for each appear once", () => {
+	const painted = rows(
+		`<form>
+			<label for="notes">Anything to add? <input id="notes" name="notes"></label>
+			<label for="owner">Who owns this?</label><input id="owner" name="owner">
+		</form>`,
+		60,
+	);
+	const text = painted.map(row => stripEscapes(row)).join("\n");
+	expect(text.match(/Anything to add\?|Who owns this\?/g)).toEqual(["Anything to add?", "Who owns this?"]);
+});
+
 test("terminal: a <mark> in an option row is highlighted, wrapped rows too", () => {
 	const paint = (label: string) =>
 		rows(`<form><label><input type="radio" name="r" value="fix" checked> ${label}</label></form>`, 30);
@@ -153,6 +165,263 @@ test("wraps a long textarea line and keeps the caret row visible in a short term
 		expect(term.screen().join("\n")).not.toContain("at sunrise.");
 		term.press("enter");
 		expect(onSubmit).toHaveBeenCalledWith({ notes: edited + suffix }, []);
+	} finally {
+		term.dispose();
+	}
+});
+
+test.each(["radio", "checkbox"])("keeps a long %s Other answer visible and editable at both ends", type => {
+	const onSubmit = vi.fn();
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form>
+			<label><input type="${type}" name="route" value="road" checked> Road</label>
+			<label><input type="${type}" name="route" value="river"> River</label>
+		</form>`),
+		{ onSubmit, onCancel: () => {} },
+	);
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} /> }), {
+		columns: 42,
+		rows: 16,
+		theme: loadThemeSync("dark"),
+	});
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.press("down");
+		term.press("down");
+		const answer = "Use the marked trail past the river and meet at sunrise";
+		term.paste(answer + "界");
+		expect(term.screen().join("\n")).toMatch(/Other: ‹.*at sunrise界/);
+		term.press("left");
+		expect(highlighted(term.rows())).toContain("界");
+		term.resize(16, 16);
+		expect(highlighted(term.rows().filter(row => row.includes("Other:")))).toEqual([" "]);
+		term.resize(42, 16);
+		term.press("delete");
+		term.type("!");
+		term.press("home");
+		expect(term.screen().join("\n")).toMatch(/Other: Use the marked trail.*›/);
+		term.type("Please ");
+		term.press("enter");
+		const edited = `Please ${answer}!`;
+		expect(onSubmit).toHaveBeenCalledWith({ route: type === "checkbox" ? ["road", edited] : edited }, []);
+	} finally {
+		term.dispose();
+	}
+});
+
+test("keeps a full-width option note caret visible with the draft warning", () => {
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form><label><input type="radio" name="r" value="keep" checked> Keep</label></form>`),
+		{ onSubmit: () => {}, onCancel: () => {} },
+	);
+	const warning = "Sending your message skips these questions";
+	const term = createTestTerminal(
+		() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 10} skipNotice={() => warning} /> }),
+		{ columns: 42, rows: 10 },
+	);
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.press("n");
+		term.type("x".repeat(33));
+		const screen = term.screen().join("\n");
+		expect(screen).toContain("questions");
+		expect(screen).toContain("▏");
+	} finally {
+		term.dispose();
+	}
+});
+
+const LONG_NOTE = "Use the marked trail past the river and meet at sunrise.";
+
+test("wraps a long option note and keeps its caret on screen", () => {
+	const model = new HtmlFormModel(
+		parseHtmlForm(
+			`<form><label><input type="radio" name="r" value="keep" checked> Keep</label><label><input type="radio" name="r" value="drop"> Drop</label></form>`,
+		),
+		{ onSubmit: () => {}, onCancel: () => {} },
+	);
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 24} /> }), {
+		columns: 42,
+		rows: 24,
+	});
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.press("n");
+		term.type(LONG_NOTE);
+		const screen = term.screen().join("\n");
+		expect(screen).toContain("Use the marked trail");
+		expect(screen).toContain("at sunrise.▏");
+
+		term.press("home");
+		for (let i = 0; i < 10; i++) term.press("right");
+		const editing = term.screen().join("\n");
+		expect(editing).toContain("Use the marked trail");
+		expect(editing).toContain("at sunrise.");
+		expect(model.note()?.line.text).toBe(LONG_NOTE);
+
+		term.press("end");
+		term.resize(10, 24);
+		expect(term.screen().some(row => row.includes(".▏"))).toBe(true);
+	} finally {
+		term.dispose();
+	}
+});
+
+test("shows the caret on a pasted carriage return or tab without changing the saved option note", () => {
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form><label><input type="radio" name="r" value="keep" checked> Keep</label></form>`),
+		{ onSubmit: () => {}, onCancel: () => {} },
+	);
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 24} /> }), {
+		columns: 42,
+		rows: 24,
+		theme: loadThemeSync("dark"),
+	});
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.press("n");
+		term.paste("a\rb\tc");
+		for (let i = 0; i < 4; i++) term.press("left");
+		expect(term.screen().some(row => row.includes("a b c"))).toBe(true);
+		expect(highlighted(term.rows())).toEqual([" "]);
+
+		term.press("enter");
+		expect(model.notes()).toEqual([expect.objectContaining({ value: "keep", text: "a\rb\tc" })]);
+	} finally {
+		term.dispose();
+	}
+});
+
+test("keeps a long ordinary input visible and editable at both ends", () => {
+	const onSubmit = vi.fn();
+	const model = new HtmlFormModel(parseHtmlForm(`<form><label>Route <input name="route"></label></form>`), {
+		onSubmit,
+		onCancel: () => {},
+	});
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} /> }), { columns: 42, rows: 16 });
+	try {
+		term.focus(term.surface.dock()[0]!);
+		const answer = "Use the marked trail past the river and meet at sunrise";
+		term.paste(answer);
+		expect(term.screen().join("\n")).toMatch(/│ ‹.*at sunrise/);
+		term.type("!");
+		term.press("home");
+		expect(term.screen().join("\n")).toMatch(/│ Use the marked trail.*›/);
+		term.type("Please ");
+		term.press("enter");
+		expect(onSubmit).toHaveBeenCalledWith({ route: `Please ${answer}!` }, []);
+	} finally {
+		term.dispose();
+	}
+});
+
+test("places the masked password caret after one bullet for an emoji", () => {
+	const onSubmit = vi.fn();
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form><label>Code <input type="password" name="code"></label></form>`),
+		{
+			onSubmit,
+			onCancel: () => {},
+		},
+	);
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} /> }), {
+		columns: 32,
+		rows: 16,
+		theme: loadThemeSync("dark"),
+	});
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.paste("😀ab");
+		term.press("home");
+		term.press("right");
+		const spans = styledSpans(term.rows().find(row => row.includes("•")) ?? "");
+		const caret = spans.findIndex(span => span.s?.split(" ").includes("mark"));
+		expect(spans[caret]?.t).toBe("•");
+		const before = spans
+			.slice(0, caret)
+			.map(span => span.t)
+			.join("");
+		expect(before).toMatch(/│ •$/);
+		term.type("x");
+		term.press("enter");
+		expect(onSubmit).toHaveBeenCalledWith({ code: "😀xab" }, []);
+	} finally {
+		term.dispose();
+	}
+});
+
+test("wraps a long note on a dropdown option too", () => {
+	const model = new HtmlFormModel(
+		parseHtmlForm(
+			`<form><label>Region <select name="region"><option value="us">US</option><option value="eu">EU</option></select></label></form>`,
+		),
+		{ onSubmit: () => {}, onCancel: () => {} },
+	);
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 24} /> }), {
+		columns: 42,
+		rows: 24,
+	});
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.press("space");
+		term.press("down");
+		expect(term.screen().join("\n")).toContain("EU");
+		term.press("alt+n");
+		expect(term.screen().join("\n")).toContain("Note for EU");
+		term.type(LONG_NOTE);
+		const screen = term.screen().join("\n");
+		expect(screen).toContain("Use the marked trail");
+		expect(screen).toContain("at sunrise.▏");
+
+		term.paste(" Follow the river past the old bridge.".repeat(24) + " Bring the map.");
+		expect(term.screen().join("\n")).toContain("the map.▏");
+		term.press("home");
+		expect(term.screen().join("\n")).toContain("Use the marked trail");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("shows which parts of an oversized dropdown note are offscreen and saves the full note", () => {
+	const model = new HtmlFormModel(
+		parseHtmlForm(
+			`<form><label>Region <select name="region"><option value="us" selected>US</option><option value="eu">EU</option></select></label></form>`,
+		),
+		{ onSubmit: () => {}, onCancel: () => {} },
+	);
+	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 40} /> }), {
+		columns: 120,
+		rows: 40,
+		theme: loadThemeSync("dark"),
+	});
+	try {
+		const titleRow = () => term.screen().find(row => row.startsWith("╭"));
+		const family = "👨‍👩‍👧‍👦";
+		const draft = `BEGIN ${"x".repeat(5000)} MIDDLE ${"y".repeat(5000)} TAIL ${family}!`;
+		term.focus(term.surface.dock()[0]!);
+		term.press("space");
+		term.press("alt+n");
+		term.paste(draft);
+		term.press("end");
+		expect(term.screen().some(row => row.includes(`TAIL ${family}!▏`))).toBe(true);
+		expect(titleRow()).toContain("‹ Ask");
+
+		term.press("home");
+		expect(term.screen().some(row => row.includes("BEGIN"))).toBe(true);
+		expect(titleRow()).toContain("› Ask");
+
+		term.press("ctrl+right");
+		term.press("ctrl+right");
+		expect(term.screen().some(row => row.includes("MIDDLE"))).toBe(true);
+		expect(titleRow()).toContain("‹› Ask");
+
+		term.press("end");
+		term.press("left");
+		term.press("left");
+		expect(highlighted(term.rows())).toEqual([family]);
+		term.press("enter");
+		expect(model.notes()).toEqual([expect.objectContaining({ value: "us", text: draft })]);
+		expect(titleRow()).toStartWith("╭─ Ask");
 	} finally {
 		term.dispose();
 	}
