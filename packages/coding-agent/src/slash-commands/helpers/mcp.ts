@@ -1,6 +1,6 @@
 import { errorMessage, getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
 import { connectToServer, disconnectServer, listPrompts, listResources, listTools } from "../../mcp/client";
-import { isMcpServerEnabled } from "../../mcp/config";
+import { isMcpServerEnabled, mcpServerOverrideLists } from "../../mcp/config";
 import {
 	addMCPServer,
 	readDisabledServers,
@@ -51,10 +51,7 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpCo
 			? readMCPConfigFile(getMCPConfigPath("project", runtime.cwd))
 			: Promise.resolve(null),
 	]);
-	const overrideLists = {
-		disabledServers: new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []),
-		enabledServers: new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []),
-	};
+	const overrideLists = mcpServerOverrideLists(userConfig);
 	const entries = new Map<string, McpConfigEntry>();
 	const scopes = [
 		["project", projectConfig?.mcpServers],
@@ -287,7 +284,7 @@ async function handleEnableDisableCommand(
 }
 
 async function handleRemoveCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const parsed = parseNamedScopeArgs(rest, INVALID_SCOPE);
+	const parsed = parseNamedScopeArgs(rest.split(/\s+/).filter(Boolean));
 	if (parsed.error) return usage(parsed.error, runtime);
 	if (!parsed.name) return usage("Usage: /mcp remove <name> [--scope project|user]", runtime);
 	try {
