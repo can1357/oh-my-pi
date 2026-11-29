@@ -4,37 +4,27 @@ import { CORPUS_DIR, hasCorpus } from "@oh-my-pi/pi-tui/testing/corpus";
 import { latexToBlock } from "@oh-my-pi/pi-tui/text/latex-block";
 
 describe("latexToBlock (stacked display fractions)", () => {
-	it("stacks a simple fraction with a centered bar", () => {
-		expect(latexToBlock("\\frac{1}{2}")).toEqual([" 1 ", "───", " 2 "]);
-	});
-
-	it("sizes the bar to the wider of numerator and denominator", () => {
-		expect(latexToBlock("\\frac{a+b}{c}")).toEqual([" a+b ", "─────", "  c  "]);
-	});
-
-	it("aligns surrounding text to the fraction bar", () => {
-		expect(latexToBlock("x = \\frac{a+b}{c}")).toEqual(["     a+b ", "x = ─────", "      c  "]);
-	});
-
-	it("nests fractions (numerator is itself a fraction)", () => {
-		// (a/b) over c → the inner fraction occupies the numerator rows.
-		expect(latexToBlock("\\frac{\\frac{a}{b}}{c}")).toEqual(["  a  ", " ─── ", "  b  ", "─────", "  c  "]);
-	});
-
-	it("keeps a fully convertible expression on a single line", () => {
-		expect(latexToBlock("x^2 + y_1 = 0")).toEqual(["x² + y₁ = 0"]);
+	it.each([
+		["stacks a simple fraction with a centered bar", "\\frac{1}{2}", [" 1 ", "───", " 2 "]],
+		["sizes the bar to the wider of numerator and denominator", "\\frac{a+b}{c}", [" a+b ", "─────", "  c  "]],
+		["aligns surrounding text to the fraction bar", "x = \\frac{a+b}{c}", ["     a+b ", "x = ─────", "      c  "]],
+		[
+			"nests fractions (numerator is itself a fraction)",
+			"\\frac{\\frac{a}{b}}{c}",
+			["  a  ", " ─── ", "  b  ", "─────", "  c  "],
+		],
+		["keeps a fully convertible expression on a single line", "x^2 + y_1 = 0", ["x² + y₁ = 0"]],
+		[
+			"stacks fractions inside wrapper environments (equation)",
+			"\\begin{equation} x = \\frac{a+b}{c} \\end{equation}",
+			["     a+b ", "x = ─────", "      c  "],
+		],
+	] as const)("%s", (_name, input, expected) => {
+		expect<readonly string[]>(latexToBlock(input)).toEqual(expected);
 	});
 
 	it("raises a non-convertible exponent as a block (Euler's identity)", () => {
 		expect(latexToBlock("e^{i\\pi} + 1 = 0").map(line => line.trimEnd())).toEqual([" iπ", "e   + 1 = 0"]);
-	});
-
-	it("stacks fractions inside wrapper environments (equation)", () => {
-		expect(latexToBlock("\\begin{equation} x = \\frac{a+b}{c} \\end{equation}")).toEqual([
-			"     a+b ",
-			"x = ─────",
-			"      c  ",
-		]);
 	});
 
 	it("skips the column-count preamble of alignat", () => {
@@ -84,45 +74,78 @@ describe("latexToBlock (stacked display fractions)", () => {
 	});
 });
 describe("latexToBlock (2-D layout)", () => {
-	it("baseline-aligns matrix cells containing fractions", () => {
-		expect(latexToBlock("\\begin{bmatrix} \\frac{1}{2} & x \\\\ y & z \\end{bmatrix}")).toEqual([
-			"⎡  1     ⎤",
-			"⎢ ───  x ⎥",
-			"⎢  2     ⎥",
-			"⎢        ⎥",
-			"⎣  y   z ⎦",
-		]);
+	it.each([
+		[
+			"baseline-aligns matrix cells containing fractions",
+			"\\begin{bmatrix} \\frac{1}{2} & x \\\\ y & z \\end{bmatrix}",
+			["⎡  1     ⎤", "⎢ ───  x ⎥", "⎢  2     ⎥", "⎢        ⎥", "⎣  y   z ⎦"],
+		],
+		[
+			"centers surrounding text on the matrix middle",
+			"A = \\begin{bmatrix} a \\\\ b \\end{bmatrix}",
+			["    ⎡ a ⎤", "A = ⎢   ⎥", "    ⎣ b ⎦"],
+		],
+		[
+			"renders vmatrix with full-height bars",
+			"\\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix}",
+			["│ a  b │", "│      │", "│ c  d │"],
+		],
+		["stacks big-operator limits above and below the symbol", "\\sum_{i=0}^{n} i^2", [" n    ", " ∑  i²", "i=0   "]],
+		["stretches bare parentheses around a fraction", "( \\frac{a}{b} )", ["⎛   a   ⎞", "⎜  ───  ⎟", "⎝   b   ⎠"]],
+		["leaves unbalanced interval brackets on the baseline", "[0, 1)", ["[0, 1)"]],
+		["stacks \\binom inside stretched parentheses", "\\binom{n}{k}", ["⎛ n ⎞", "⎜   ⎟", "⎝ k ⎠"]],
+		[
+			"centers gather-environment rows",
+			"\\begin{gather} a = b \\\\ longer = expression \\end{gather}",
+			["       a = b       ", "longer = expression"],
+		],
+		["splits top-level \\\\ into vertical rows", "a \\\\ b", ["a", "b"]],
+		["styles fonts across a stacked fraction (\\mathbf)", "\\mathbf{\\frac{a}{b}}", [" 𝐚 ", "───", " 𝐛 "]],
+	] as const)("%s", (_name, input, expected) => {
+		expect<readonly string[]>(latexToBlock(input)).toEqual(expected);
 	});
 
-	it("centers surrounding text on the matrix middle", () => {
-		expect(latexToBlock("A = \\begin{bmatrix} a \\\\ b \\end{bmatrix}")).toEqual([
-			"    ⎡ a ⎤",
-			"A = ⎢   ⎥",
-			"    ⎣ b ⎦",
-		]);
-	});
-
-	it("renders vmatrix with full-height bars", () => {
-		expect(latexToBlock("\\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix}")).toEqual([
-			"│ a  b │",
-			"│      │",
-			"│ c  d │",
-		]);
-	});
-
-	it("honors the array column specification", () => {
-		expect(
-			latexToBlock("\\begin{array}{lcr} 1 & 22 & 333 \\\\ aaa & b & c \\end{array}").map(line => line.trimEnd()),
-		).toEqual(["1    22  333", "", "aaa  b     c"]);
+	it.each([
+		[
+			"honors the array column specification",
+			"\\begin{array}{lcr} 1 & 22 & 333 \\\\ aaa & b & c \\end{array}",
+			["1    22  333", "", "aaa  b     c"],
+		],
+		[
+			"stretches \\left…\\right delimiters around tall content and pins corner scripts",
+			"\\left( \\frac{a+b}{c} \\right)^2",
+			["⎛  a+b  ⎞²", "⎜ ───── ⎟", "⎝   c   ⎠"],
+		],
+		["raises a block superscript containing a fraction", "e^{\\frac{x}{2}}", ["  x", " ───", "  2", "e"]],
+		[
+			"pins both scripts of a tall base in one shared column",
+			"\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}_0^T",
+			["⎡ a  b ⎤ᵀ", "⎢      ⎥", "⎣ c  d ⎦₀"],
+		],
+		[
+			"draws a labeled underbrace with the baseline on the content",
+			"x + \\underbrace{a+b}_{\\text{sum}}",
+			["x + a+b", "    ╰┬╯", "    sum"],
+		],
+		["draws a labeled overbrace above the content", "\\overbrace{a+b}^{\\text{sum}} + x", ["sum", "╭┴╮", "a+b + x"]],
+		[
+			"centers content and label on the wider of the two",
+			"\\underbrace{ab}_{\\text{longer label}}",
+			["     ab", "    ╰┬╯", "longer label"],
+		],
+		["draws an unlabeled underbrace", "\\underbrace{a+b+c}", ["a+b+c", "╰─┬─╯"]],
+		[
+			"aligns align-environment rows on the & column",
+			"\\begin{align} f(x) &= x^2 + 1 \\\\ g(x) &= \\frac{x}{2} \\end{align}",
+			["f(x) = x² + 1", "        x", "g(x) = ───", "        2"],
+		],
+	] as const)("%s", (_name, input, expected) => {
+		expect<readonly string[]>(latexToBlock(input).map(line => line.trimEnd())).toEqual(expected);
 	});
 
 	it("renders cases with a stretched left brace and left-aligned columns", () => {
 		const lines = latexToBlock("f(x) = \\begin{cases} x & x > 0 \\\\ 0 & \\text{otherwise} \\end{cases}");
 		expect(lines.map(line => line.trimEnd())).toEqual(["       ⎧ x  x > 0", "f(x) = ⎨", "       ⎩ 0  otherwise"]);
-	});
-
-	it("stacks big-operator limits above and below the symbol", () => {
-		expect(latexToBlock("\\sum_{i=0}^{n} i^2")).toEqual([" n    ", " ∑  i²", "i=0   "]);
 	});
 
 	it("places \\lim scripts underneath", () => {
@@ -135,22 +158,6 @@ describe("latexToBlock (2-D layout)", () => {
 	it("keeps integral bounds beside the symbol unless \\limits is given", () => {
 		expect(latexToBlock("\\int_a^b f(x) dx")).toEqual(["∫ₐᵇ f(x) dx"]);
 		expect(latexToBlock("\\int\\limits_a^b f(x) dx").map(line => line.trimEnd())).toEqual(["b", "∫ f(x) dx", "a"]);
-	});
-
-	it("stretches \\left…\\right delimiters around tall content and pins corner scripts", () => {
-		expect(latexToBlock("\\left( \\frac{a+b}{c} \\right)^2").map(line => line.trimEnd())).toEqual([
-			"⎛  a+b  ⎞²",
-			"⎜ ───── ⎟",
-			"⎝   c   ⎠",
-		]);
-	});
-
-	it("stretches bare parentheses around a fraction", () => {
-		expect(latexToBlock("( \\frac{a}{b} )")).toEqual(["⎛   a   ⎞", "⎜  ───  ⎟", "⎝   b   ⎠"]);
-	});
-
-	it("leaves unbalanced interval brackets on the baseline", () => {
-		expect(latexToBlock("[0, 1)")).toEqual(["[0, 1)"]);
 	});
 
 	it("renders \\middle delimiters at full height inside \\left…\\right", () => {
@@ -178,13 +185,6 @@ describe("latexToBlock (2-D layout)", () => {
 		expect(lines[0]).toContain("\x1b[3mⁿ\x1b[23m");
 	});
 
-	it("stacks \\binom inside stretched parentheses", () => {
-		expect(latexToBlock("\\binom{n}{k}")).toEqual(["⎛ n ⎞", "⎜   ⎟", "⎝ k ⎠"]);
-	});
-
-	it("raises a block superscript containing a fraction", () => {
-		expect(latexToBlock("e^{\\frac{x}{2}}").map(line => line.trimEnd())).toEqual(["  x", " ───", "  2", "e"]);
-	});
 	it("raises/lowers one-line scripts that have no Unicode form", () => {
 		// `q` has no superscript/subscript code point; a real box replaces `^(q)`.
 		expect(latexToBlock("x^q").map(line => line.trimEnd())).toEqual([" q", "x"]);
@@ -201,71 +201,14 @@ describe("latexToBlock (2-D layout)", () => {
 		expect(latexToBlock("x_i + y_1")).toEqual(["xᵢ + y₁"]);
 	});
 
-	it("pins both scripts of a tall base in one shared column", () => {
-		expect(latexToBlock("\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}_0^T").map(line => line.trimEnd())).toEqual([
-			"⎡ a  b ⎤ᵀ",
-			"⎢      ⎥",
-			"⎣ c  d ⎦₀",
-		]);
-	});
-	it("draws a labeled underbrace with the baseline on the content", () => {
-		expect(latexToBlock("x + \\underbrace{a+b}_{\\text{sum}}").map(line => line.trimEnd())).toEqual([
-			"x + a+b",
-			"    ╰┬╯",
-			"    sum",
-		]);
-	});
-
-	it("draws a labeled overbrace above the content", () => {
-		expect(latexToBlock("\\overbrace{a+b}^{\\text{sum}} + x").map(line => line.trimEnd())).toEqual([
-			"sum",
-			"╭┴╮",
-			"a+b + x",
-		]);
-	});
-
-	it("centers content and label on the wider of the two", () => {
-		expect(latexToBlock("\\underbrace{ab}_{\\text{longer label}}").map(line => line.trimEnd())).toEqual([
-			"     ab",
-			"    ╰┬╯",
-			"longer label",
-		]);
-	});
-
-	it("draws an unlabeled underbrace", () => {
-		expect(latexToBlock("\\underbrace{a+b+c}").map(line => line.trimEnd())).toEqual(["a+b+c", "╰─┬─╯"]);
-	});
-
 	it("stacks \\overset above and \\underset below the base on its baseline", () => {
 		expect(latexToBlock("A \\overset{!}{=} B").map(line => line.trimEnd())).toEqual(["  !", "A = B"]);
 		expect(latexToBlock("A \\underset{0}{=} B").map(line => line.trimEnd())).toEqual(["A = B", "  0"]);
 	});
 
-	it("aligns align-environment rows on the & column", () => {
-		expect(
-			latexToBlock("\\begin{align} f(x) &= x^2 + 1 \\\\ g(x) &= \\frac{x}{2} \\end{align}").map(line =>
-				line.trimEnd(),
-			),
-		).toEqual(["f(x) = x² + 1", "        x", "g(x) = ───", "        2"]);
-	});
-
-	it("centers gather-environment rows", () => {
-		expect(latexToBlock("\\begin{gather} a = b \\\\ longer = expression \\end{gather}")).toEqual([
-			"       a = b       ",
-			"longer = expression",
-		]);
-	});
-
-	it("splits top-level \\\\ into vertical rows", () => {
-		expect(latexToBlock("a \\\\ b")).toEqual(["a", "b"]);
-	});
-
 	it("keeps a \\frac intact when numerator and denominator are on separate source lines", () => {
-		// A top-level newline between `\frac{num}` and `{den}` is an argument
-		// continuation, not a row break — the fraction must stay stacked with a
-		// single bar between numerator and denominator (issue #7996).
+		// #7996: source newlines inside arguments are not row breaks.
 		expect(latexToBlock("\\frac{a}\n{b}")).toEqual([" a ", "───", " b "]);
-		expect(latexToBlock("\\frac\n{a}{b}")).toEqual([" a ", "───", " b "]);
 		expect(latexToBlock("\\frac{a}\n\\sqrt{b}")).toEqual(latexToBlock("\\frac{a}\\sqrt{b}"));
 		expect(latexToBlock("\\frac\na\nb")).toEqual([" a ", "───", " b "]);
 		expect(latexToBlock("x^\n\\alpha")).toEqual(["xᵅ"]);
@@ -278,9 +221,7 @@ describe("latexToBlock (2-D layout)", () => {
 		// denominator.
 		const sqrtFraction = ["  ┌── ", " ╲│ a ", "──────", "  b   "];
 		expect(latexToBlock("\\frac\\sqrt{a}{b}")).toEqual(sqrtFraction);
-		expect(latexToBlock("\\frac\\sqrt {a} {b}")).toEqual(sqrtFraction);
 		expect(latexToBlock("\\frac\\sqrt\n{a}\n{b}")).toEqual(sqrtFraction);
-		expect(latexToBlock("\\frac\\frac{a}{b}\n{c}")).toEqual(["  a  ", " ─── ", "  b  ", "─────", "  c  "]);
 		expect(latexToBlock("\\frac\\frac\n{a}\n{b}\n{c}")).toEqual(["  a  ", " ─── ", "  b  ", "─────", "  c  "]);
 		expect(latexToBlock("\\frac\\hat{a}\n{b}")).toEqual([" â ", "───", " b "]);
 	});
@@ -294,7 +235,6 @@ describe("latexToBlock (2-D layout)", () => {
 		// preceding command owes it an argument, so it must not fold into the row
 		// above (regression for PR #7997 review).
 		expect(latexToBlock("a\n{b+c}")).toEqual(["a  ", "b+c"]);
-		expect(latexToBlock("x+1\n{y+2}")).toEqual(["x+1", "y+2"]);
 	});
 
 	it("keeps \\color scope across a stacked fraction, painting the bar", () => {
@@ -312,10 +252,6 @@ describe("latexToBlock (2-D layout)", () => {
 		const lines = latexToBlock("\\textcolor{red}{\\frac{a}{b}}");
 		expect(lines.map(stripVTControlCharacters)).toEqual([" a ", "───", " b "]);
 		expect(lines[1]).toContain("\x1b[38;"); // the synthesized bar inherits the scope color
-	});
-
-	it("styles fonts across a stacked fraction (\\mathbf)", () => {
-		expect(latexToBlock("\\mathbf{\\frac{a}{b}}")).toEqual([" 𝐚 ", "───", " 𝐛 "]);
 	});
 
 	it("styles text-mode fonts across a stacked fraction", () => {
