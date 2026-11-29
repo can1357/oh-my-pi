@@ -21,7 +21,7 @@ import {
 	type MatchTier,
 	type MentionItem,
 	type MentionQuery,
-	type MentionSource,
+	type MentionPart,
 	type MentionSourceResult,
 } from "../types";
 
@@ -94,7 +94,7 @@ function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 	const detail = entry.firstMessage && entry.firstMessage !== entry.title ? entry.firstMessage : shortId;
 	const head = sessionMentionHead(entry.title);
 	return {
-		category: "sessions",
+		category: "chat",
 		tier,
 		value: url,
 		insertText: url,
@@ -110,16 +110,14 @@ function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 			label: head.label,
 			detail,
 			icon: "message",
+			badges: [{ text: "history", tone: "muted" }],
 			facts: { right: age },
 		},
 	};
 }
 
-/** Past conversations mention source (`@ses:`). */
-export class SessionsMentionSource implements MentionSource {
-	readonly id = "sessions" as const;
-	readonly label = "Sessions";
-
+/** Past conversation matches for Chat, ranked by match strength and recency. */
+export class HistoryMentions implements MentionPart {
 	readonly #host: SessionsMentionHost;
 	#snapshot: SessionSnapshot | undefined;
 	#inflight: { cwd: string; promise: Promise<SessionSnapshot | undefined> } | undefined;
@@ -174,16 +172,16 @@ export class SessionsMentionSource implements MentionSource {
 	#querySnapshot(q: MentionQuery, snap: SessionSnapshot, loading: boolean): MentionSourceResult {
 		const currentId = this.#host.getCurrentSessionId?.();
 		const entries = currentId ? snap.entries.filter(e => e.id !== currentId) : snap.entries;
-		const explicit = q.syntaxLock === "sessions";
+		const explicit = q.syntaxLock === "chat";
 		if (entries.length === 0 && !explicit && !loading) {
-			return { category: "sessions", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
+			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 
 		const trimmed = q.query.trim();
 		if (!trimmed) {
 			const items = entries.slice(0, MAX_SESSION_ITEMS).map(e => buildSessionItem(e, MATCH_TIER.Medium));
 			return {
-				category: "sessions",
+				category: "chat",
 				items,
 				bestTier: items.length > 0 ? MATCH_TIER.Medium : MATCH_TIER.None,
 				total: entries.length,
@@ -228,7 +226,7 @@ export class SessionsMentionSource implements MentionSource {
 		const items = scored.slice(0, MAX_SESSION_ITEMS).map(row => row.item);
 		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
 		return {
-			category: "sessions",
+			category: "chat",
 			items,
 			bestTier,
 			total: scored.length,
@@ -239,14 +237,14 @@ export class SessionsMentionSource implements MentionSource {
 
 	querySync(q: MentionQuery): MentionSourceResult {
 		const cwd = this.#host.getCwd();
-		const explicit = q.syntaxLock === "sessions";
+		const explicit = q.syntaxLock === "chat";
 		const fresh = this.#isFresh(cwd);
 		if (!fresh) void this.#refresh(cwd);
 		if (this.#snapshot?.cwd === cwd) {
 			return this.#querySnapshot(q, this.#snapshot, !fresh && explicit);
 		}
 		return {
-			category: "sessions",
+			category: "chat",
 			items: [],
 			bestTier: MATCH_TIER.None,
 			total: 0,
@@ -255,11 +253,7 @@ export class SessionsMentionSource implements MentionSource {
 		};
 	}
 
-	async queryAsync(
-		q: MentionQuery,
-		signal: AbortSignal,
-		_onPartial: (result: MentionSourceResult) => void,
-	): Promise<MentionSourceResult | null> {
+	async queryAsync(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
 		const cwd = this.#host.getCwd();
 		if (signal.aborted) return null;
 		const snap = this.#isFresh(cwd) ? this.#snapshot : await this.#refresh(cwd);
