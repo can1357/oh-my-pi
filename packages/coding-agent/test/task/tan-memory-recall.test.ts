@@ -4,24 +4,19 @@
  * the work added to its own transcript.
  */
 import { afterEach, expect, it, vi } from "bun:test";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
 
-const model = getBundledModel("muse-code", "muse-spark-1.3-contributor");
 const MEMORY = "The deploy host is alpha-7.";
 
 afterEach(() => {
@@ -30,24 +25,11 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-async function createParent(dir: TempDir, authStorage: AuthStorage, settings: Settings): Promise<AgentSession> {
-	const { session } = await sdk.createAgentSession({
-		cwd: dir.path(),
-		agentDir: dir.path(),
-		authStorage,
-		model,
+function createParent(dir: TempDir, auth: AuthStorage, settings: Settings) {
+	return openMockSession(dir, auth, {
 		settings,
 		sessionManager: SessionManager.create(dir.path(), dir.join("parent")),
-		toolNames: [],
-		disableExtensionDiscovery: true,
-		skills: [],
-		contextFiles: [],
-		promptTemplates: [],
-		rules: [],
-		enableMCP: false,
-		enableLsp: false,
 	});
-	return session;
 }
 
 async function runTan(parent: AgentSession, work: string, onClone: () => Promise<void>) {
@@ -57,34 +39,7 @@ async function runTan(parent: AgentSession, work: string, onClone: () => Promise
 		await onClone();
 		return created;
 	});
-	const manager = parent.asyncJobManager;
-	if (!manager) throw new Error("Missing async job manager");
-	let runJob: (() => Promise<unknown>) | undefined;
-	vi.spyOn(manager, "register").mockImplementation((_type, _label, run) => {
-		runJob = () =>
-			run({
-				jobId: "tan-test",
-				signal: new AbortController().signal,
-				reportProgress: async () => {},
-				markRunning: () => {},
-			});
-		return "tan-test";
-	});
-	const context = {
-		session: parent,
-		sessionManager: parent.sessionManager,
-		showHookConfirm: async () => true,
-		rebuildChatFromMessages: () => {},
-		settings: parent.settings,
-		showError: (message: string) => {
-			throw new Error(message);
-		},
-		showWarning: () => {},
-		showStatus: () => {},
-	} as unknown as InteractiveModeContext;
-	await new TanCommandController(context).start(work);
-	if (!runJob) throw new Error("Tan did not register its job");
-	await runJob();
+	await runTanJob(parent, work);
 }
 
 it("sends the parent's recalled system prompt unchanged from a /tan clone", async () => {
@@ -92,19 +47,10 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
 	const systemPrompts: string[][] = [];
-	const mock = createMockModel({ handler: { content: [{ type: "text", text: "alpha-7" }] } });
-	const realStreamFactory = settingsStream.createSettingsAwareStreamFn;
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
-	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
-		realStreamFactory(
-			settings,
-			(streamModel, context, options) => {
-				systemPrompts.push([...(context.systemPrompt ?? [])]);
-				return mock.stream(streamModel, context, options);
-			},
-			slow,
-		),
-	);
+	mockSessionStream("alpha-7", (_model, context) => {
+		systemPrompts.push([...(context.systemPrompt ?? [])]);
+	});
 	// Sessions start Mnemopi in the background: [parent, clone] settle as each start finishes.
 	const mnemopiStarts = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 	const realStart = mnemopiBackend.start;
@@ -171,11 +117,7 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 	const fetchMock = Object.assign(captureRetain, { preconnect: globalThis.fetch.preconnect });
 	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 	let reply = "The parent deploy host is alpha-7.";
-	const mock = createMockModel({ handler: () => ({ content: [{ type: "text", text: reply }] }) });
-	const realStreamFactory = settingsStream.createSettingsAwareStreamFn;
-	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
-		realStreamFactory(settings, mock.stream, slow),
-	);
+	mockSessionStream(() => reply);
 	const parentStarted = Promise.withResolvers<void>();
 	const cloneStarted = Promise.withResolvers<void>();
 	const realStart = hindsightBackend.start;
