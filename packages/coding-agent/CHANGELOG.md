@@ -25,6 +25,7 @@
 - Reopening a pull or merge request in `/annotate` or `/review` checks for new revisions before reusing a cached diff ([#20905](https://github.com/can1357/oh-my-pi/pull/20905) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
 - Fixed finished subagents reappearing as active in the subagent HUD and tray after a late progress update or when joining a session as a collab guest ([#20922](https://github.com/can1357/oh-my-pi/pull/20922) by [@Xytronix](https://github.com/Xytronix))
 - Fixed collab ending the room with "collab send backlog exceeded its limit" when a guest joins a large session while the agent is running tools ([#17286](https://github.com/can1357/oh-my-pi/issues/17286))
+- Cursor sessions no longer compact or hand off early after a tool-heavy turn: context usage stopped counting the turn's tool results twice ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
 
 ## [19.3.0] - 2026-11-28
 
