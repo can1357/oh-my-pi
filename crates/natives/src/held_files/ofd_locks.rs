@@ -132,11 +132,7 @@ fn executable_segments() -> Vec<Segment> {
 						segments.push(Segment { start: relro_end, end, writable: true });
 					}
 				},
-				_ => segments.push(Segment {
-					start,
-					end,
-					writable: header.p_flags & libc::PF_W != 0,
-				}),
+				_ => segments.push(Segment { start, end, writable: header.p_flags & libc::PF_W != 0 }),
 			}
 		}
 		1
