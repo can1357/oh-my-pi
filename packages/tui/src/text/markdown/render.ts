@@ -16,6 +16,7 @@ import { highlightCode, supportsLanguage } from "../highlight";
 import { latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
+import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
 import { pieces, spaces, truncate, visibleWidth, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
@@ -48,6 +49,12 @@ export interface MarkdownOptions {
 	/** Wrap links in OSC 8 hyperlinks (default false). */
 	readonly hyperlinks?: boolean;
 	/**
+	 * Draw ` (href)` after a link label that is not the href itself (default:
+	 * the host's {@link markdownLook}). Only honored with `hyperlinks`: an
+	 * unlinked label alone would lose the destination.
+	 */
+	readonly linkUrls?: boolean;
+	/**
 	 * Draw top-level H1 headings at double size with OSC 66 text sizing, over
 	 * their row and one reserved blank row (default false: the terminal must
 	 * draw OSC 66).
@@ -74,11 +81,21 @@ export interface MarkdownOptions {
 	 */
 	readonly stream?: boolean;
 	/**
-	 * Columns code fence bodies are indented by (default 2). 0 draws them
-	 * literally: at the row's column 0 whatever quote, list or padding holds
-	 * them, wrapped by cells, so copying the rows yields the code.
+	 * Columns code fence bodies are indented by (default 2). 0 draws them and
+	 * their ``` fence rows literally: at the row's column 0 whatever quote,
+	 * list or padding holds them, wrapped by cells, so copying the rows yields
+	 * the code and copying the whole block yields its markdown (with
+	 * {@link codeFrame} on, the copied fence rows are hairlines instead).
 	 */
 	readonly codeIndent?: number;
+	/**
+	 * Draw code blocks, fenced and indented, as a dashed hairline carrying the
+	 * language above the code and a bare one below, in place of the literal ```
+	 * rows (default: the host's {@link markdownLook}). The frame adds no
+	 * characters to the body rows, so copying them yields the same text;
+	 * copying the whole block yields the hairlines, not the fence markdown.
+	 */
+	readonly codeFrame?: boolean;
 }
 
 /** A code row drawn at column 0 of the full width, outside every container. */
@@ -326,6 +343,23 @@ function fenceLanguage(token: Tokens.Code): string | undefined {
 	return lang ? lang : undefined;
 }
 
+/**
+ * A code frame's dashed hairline, `width` cells wide: with a `lang` it carries
+ * the language (`╌╌ lang ╌╌╌╌`), cut to fit; without one it is bare. The label is
+ * display text only: escapes and controls in an info string are dropped, since
+ * JS width and native truncation disagree on spans such as an out-of-range OSC 66 scale.
+ */
+function frameBar(theme: Theme, width: number, lang?: string): string {
+	const dash = theme.symbols.preset === "ascii" ? "-" : "╌";
+	// `fenceLanguage()` already drops whitespace; only controls and escapes remain to strip.
+	const text = lang === undefined ? "" : stripControl(lang);
+	// Two dashes and a space before the label, a space and at least one dash after it.
+	const room = width - 5;
+	if (!text || room < 1) return dash.repeat(width);
+	const label = truncate(text, room, "…");
+	return `${dash.repeat(2)} ${label} ${dash.repeat(width - 4 - visibleWidth(label))}`;
+}
+
 function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const { styles, options } = r;
 	const lang = fenceLanguage(token);
@@ -336,9 +370,18 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const code = token.text;
 	const lines =
 		lang !== undefined && supportsLanguage(lang) ? highlightCode(code, lang, options.theme) : code.split("\n");
-	const out: Row[] = wrap(styles.codeBorder(`\`\`\`${lang ?? ""}`), width);
-	const fence = r.fence?.token === token ? r.fence : undefined;
 	const indent = options.codeIndent ?? 2;
+	// A literal body takes its fence rows to column 0 with it, so the block stays aligned.
+	const border = (text: string): Row[] =>
+		indent > 0
+			? wrap(styles.codeBorder(text), width)
+			: wrap(styles.codeBorder(text), r.fullWidth).map(literal => ({ literal }));
+	// A frame's hairlines span what the fence rows would (the container's width, or the full row for a literal body),
+	// capped like a thematic break so wide terminals do not get a full-width row that reflows in history on resize.
+	const barWidth = Math.min(indent > 0 ? width : r.fullWidth, MAX_RULE);
+	const framed = options.codeFrame === true;
+	const out: Row[] = border(framed ? frameBar(options.theme, barWidth, lang) : `\`\`\`${lang ?? ""}`);
+	const fence = r.fence?.token === token ? r.fence : undefined;
 	for (let i = 0; i < lines.length; i++) {
 		// Every line another line follows is final; the last one can still grow or become the closing fence.
 		if (fence && i === lines.length - 1) fence.head = out.length;
@@ -347,7 +390,7 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 		else if (line === "") out.push({ literal: "" });
 		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
 	}
-	out.push(...wrap(styles.codeBorder("```"), width));
+	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
 	return out;
 }
 
@@ -527,6 +570,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 		inline: {
 			styles,
 			hyperlinks: options.hyperlinks ?? false,
+			linkUrls: drawsLinkUrls(options),
 			linkTarget: options.linkTarget,
 			extensionLink: extensionLinkTest(options.linkSchemes ?? []),
 			marks: options.marks,
@@ -745,13 +789,20 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.paddingX ?? 0,
 		options.colorful ?? true,
 		options.hyperlinks ?? false,
+		drawsLinkUrls(options),
 		options.textSizing ?? false,
 		options.mermaid ?? true,
+		options.codeFrame ?? false,
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
 		options.linkSchemes?.join(",") ?? "",
 		links,
 	].join("|");
+}
+
+/** Whether named links draw their ` (href)` suffix: always without OSC 8, where the label alone loses the target. */
+function drawsLinkUrls(options: MarkdownOptions): boolean {
+	return options.linkUrls !== false || options.hyperlinks !== true;
 }
 
 /** The reference definitions of a lexed document, as a key part ("" when there are none). */
@@ -869,11 +920,23 @@ export function renderMarkdown(source: string, width: number, options: MarkdownO
 	return [...renderMarkdownFrame(source, width, options).rows];
 }
 
-/** `options` with the host's look where they leave `colorful` or `mermaid` unset. */
+/** `options` with the host's look where they leave `colorful`, `mermaid`, `linkUrls` or `codeFrame` unset. */
 function withHostLook(options: MarkdownOptions): MarkdownOptions {
-	if (options.colorful !== undefined && options.mermaid !== undefined) return options;
+	if (
+		options.colorful !== undefined &&
+		options.mermaid !== undefined &&
+		options.linkUrls !== undefined &&
+		options.codeFrame !== undefined
+	)
+		return options;
 	const look = markdownLook();
-	return { ...options, colorful: options.colorful ?? look.colorful, mermaid: options.mermaid ?? look.mermaid };
+	return {
+		...options,
+		colorful: options.colorful ?? look.colorful,
+		mermaid: options.mermaid ?? look.mermaid,
+		linkUrls: options.linkUrls ?? look.linkUrls,
+		codeFrame: options.codeFrame ?? look.codeFrame,
+	};
 }
 
 /**

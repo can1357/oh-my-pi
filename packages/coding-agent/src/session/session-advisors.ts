@@ -152,6 +152,19 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
  */
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 
+export interface AdvisorUsageLimitWaitArgs {
+	retryAtMs?: number;
+	blockedUntilMs?: number;
+	retryAfterMs?: number;
+	reportResetAtMs?: number;
+	requestedBlockedUntilMs?: number;
+	priorBlockedUntilMs?: number;
+	priorBlockedUntilTimed?: boolean;
+	retry: { enabled: boolean; baseDelayMs: number; maxDelayMs: number; maxRetries: number };
+	attempt: number;
+	nowMs: number;
+}
+
 /**
  * Decide whether an advisor should wait out a usage-limit block and retry the
  * turn instead of latching {@link AdvisorRuntime}'s permanent quota state.
@@ -167,18 +180,7 @@ const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
  * @returns the wait in ms (≥0) when the advisor should sleep and retry, or
  *   `undefined` when it should decline (latch).
  */
-export function planAdvisorUsageLimitWait(args: {
-	retryAtMs?: number;
-	blockedUntilMs?: number;
-	retryAfterMs?: number;
-	reportResetAtMs?: number;
-	requestedBlockedUntilMs?: number;
-	priorBlockedUntilMs?: number;
-	priorBlockedUntilTimed?: boolean;
-	retry: { enabled: boolean; baseDelayMs: number; maxDelayMs: number; maxRetries: number };
-	attempt: number;
-	nowMs: number;
-}): number | undefined {
+export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): number | undefined {
 	const {
 		retryAtMs,
 		blockedUntilMs,
@@ -337,6 +339,8 @@ interface ActiveAdvisor {
 	agentUnsubscribe?: () => void;
 	/** Drops this advisor's tool state when its conversation restarts. */
 	resetToolState: (() => void) | undefined;
+	/** Frees what this advisor's tools hold outside the JS heap when the advisor is torn down. */
+	releaseToolState: (() => void) | undefined;
 	model: Model;
 	thinkingLevel: ThinkingLevel;
 	/**
@@ -455,6 +459,13 @@ export interface AdvisorToolSlate {
 	createEditTool?: () => AgentTool | undefined;
 	/** Start a new conversation: drop what these tools accumulated (snapshots, repeat-read counts, …). */
 	resetState?: () => void;
+	/**
+	 * The advisor these tools served is torn down (a roster rebuild, a toggle
+	 * off, dispose): free what they hold outside the JS heap (edit snapshots)
+	 * now rather than at a collection, and keep nothing a call still in flight
+	 * records afterwards.
+	 */
+	release?: () => void;
 }
 
 /**
@@ -1507,17 +1518,16 @@ export class SessionAdvisors {
 					...streamOptions,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 				};
+				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
+				// a retry discards stays out of it rather than landing in the primary session's journal.
+				options.onDiscardedAttempt ??= () => {};
 				if (requestModel.api === "openai-codex-responses") {
 					return baseAdvisorStreamFn(requestModel, context, {
 						...options,
 						codexSseMaxAttempts: ADVISOR_CODEX_SSE_MAX_ATTEMPTS,
 					});
 				}
-				if (
-					requestModel.api === "google-generative-ai" ||
-					requestModel.api === "google-gemini-cli" ||
-					requestModel.api === "google-vertex"
-				) {
+				if (requestModel.api === "google-generative-ai" || requestModel.api === "google-vertex") {
 					return baseAdvisorStreamFn(requestModel, context, { ...options, acceptEmptyResponse: true });
 				}
 				return baseAdvisorStreamFn(requestModel, context, options);
@@ -1773,6 +1783,7 @@ export class SessionAdvisors {
 				runtime,
 				adviseTool,
 				resetToolState: slate?.resetState,
+				releaseToolState: slate?.release,
 				recorder,
 				recorderClosed: Promise.resolve(),
 				model: advisorModel,
@@ -2038,6 +2049,8 @@ export class SessionAdvisors {
 			a.agentUnsubscribe?.();
 			a.agentUnsubscribe = undefined;
 			a.runtime.dispose();
+			// Torn down for good: a rebuild builds a fresh slate.
+			a.releaseToolState?.();
 			// Capture each close so dispose()/`/delete` can await the queued open+append+close —
 			// the last advisor turn would otherwise be lost on a fast process exit.
 			a.recorderClosed = a.recorder.close();

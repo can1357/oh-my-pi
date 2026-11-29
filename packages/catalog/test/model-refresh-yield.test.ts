@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { bypassCascadeMemoForTesting } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { bypassCascadeMemoForTesting, setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { clampsContextOverride, resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	getModelCacheWriteStats,
@@ -60,6 +61,23 @@ function resolvePolicyOutputs(spec: ModelSpec<Api>) {
 }
 
 describe("model policy resolution memo", () => {
+	it("uses the backend's context limits when a configured provider changes backends", () => {
+		const backend = "refresh-yield-context-backend";
+		const original = buildModel(refreshSpec(0, "v1"));
+		const rerouted = { ...original, providerType: backend };
+		setRuntimeProviderRule(backend, { "max-context-window": 256_000, "clamp-context-override": true });
+		try {
+			expect(resolveMaxContextWindow(original)).toBeUndefined();
+			expect(resolveMaxContextWindow(rerouted)).toBe(256_000);
+			expect(clampsContextOverride(original)).toBe(false);
+			expect(clampsContextOverride(rerouted)).toBe(true);
+		} finally {
+			setRuntimeProviderRule(backend, undefined);
+		}
+		expect(resolveMaxContextWindow(rerouted)).toBeUndefined();
+		expect(clampsContextOverride(rerouted)).toBe(false);
+	});
+
 	it("resolves 2,000 models of one provider identically with and without the rule-ranking memo", () => {
 		const bundled = getBundledModels("openrouter");
 		expect(bundled.length).toBeGreaterThan(0);
@@ -202,6 +220,57 @@ describe("time-sliced model refresh", () => {
 		expect(cachedNames(cacheDbPath)).toEqual(latest.map(model => model.name));
 	});
 
+	it("lands a refresh write when a later write of the same provider aborts before landing", async () => {
+		await using temp = await TempDir.create("@model-refresh-abort-later-");
+		const cacheDbPath = temp.join("models.db");
+		const earlier = refreshModels("earlier", 3);
+		const controller = new AbortController();
+
+		const pending = writeModelCacheAsync(PROVIDER, 1_000, earlier, true, "fp", cacheDbPath);
+		const aborted = writeModelCacheAsync(
+			PROVIDER,
+			2_000,
+			refreshModels("aborted", 3),
+			true,
+			"fp",
+			cacheDbPath,
+			[],
+			undefined,
+			controller.signal,
+		);
+		controller.abort();
+
+		expect(await aborted).toBe("aborted");
+		expect(await pending).toBe("written");
+		expect(cachedNames(cacheDbPath)).toEqual(earlier.map(model => model.name));
+	});
+
+	it("keeps a later landed write when a write after it aborts", async () => {
+		await using temp = await TempDir.create("@model-refresh-abort-after-landed-");
+		const cacheDbPath = temp.join("models.db");
+		const latest = refreshModels("latest", 3);
+		const controller = new AbortController();
+
+		const pending = writeModelCacheAsync(PROVIDER, 1_000, refreshModels("stale", 200), true, "fp", cacheDbPath);
+		expect(writeModelCache(PROVIDER, 2_000, latest, true, "fp", cacheDbPath)).toBe("written");
+		const aborted = writeModelCacheAsync(
+			PROVIDER,
+			3_000,
+			refreshModels("aborted", 3),
+			true,
+			"fp",
+			cacheDbPath,
+			[],
+			undefined,
+			controller.signal,
+		);
+		controller.abort();
+
+		expect(await aborted).toBe("aborted");
+		expect(await pending).toBe("superseded");
+		expect(cachedNames(cacheDbPath)).toEqual(latest.map(model => model.name));
+	});
+
 	it("waits out another connection's write lock without blocking the event loop", async () => {
 		await using temp = await TempDir.create("@model-refresh-lock-");
 		const cacheDbPath = temp.join("models.db");
@@ -234,5 +303,32 @@ describe("time-sliced model refresh", () => {
 			blocker.close();
 		}
 		expect(cachedNames(cacheDbPath)).toEqual(models.map(model => model.name));
+	});
+
+	it("keeps the writer running when a queued write aborts while the writer yields a spent turn", async () => {
+		await using temp = await TempDir.create("@model-refresh-abort-yield-");
+		const cacheDbPath = temp.join("models.db");
+		const controller = new AbortController();
+		const aborted = writeModelCacheAsync(
+			PROVIDER,
+			1_000,
+			refreshModels("aborted", 3),
+			true,
+			"fp",
+			cacheDbPath,
+			[],
+			undefined,
+			controller.signal,
+		);
+		// Spend this turn's slice budget so the writer yields before its first transaction.
+		Bun.sleepSync(20);
+		// Microtasks only: the row queues and the writer parks on the immediate queue.
+		for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+		controller.abort();
+
+		expect(await aborted).toBe("aborted");
+		const landed = refreshModels("landed", 2);
+		expect(await writeModelCacheAsync(PROVIDER, 2_000, landed, true, "fp", cacheDbPath)).toBe("written");
+		expect(cachedNames(cacheDbPath)).toEqual(landed.map(model => model.name));
 	});
 });

@@ -9,25 +9,25 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import { isSettingsInitialized, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme } from "../src/ui/theme/service";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { gate } from "./helpers/tcodingagen16";
 
 const PNG_1X1 = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
 	"base64",
 );
-
+const LARGE = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
 const restoreTheme = currentTheme();
-
-afterAll(() => {
-	setCurrentTheme(restoreTheme);
-});
 
 beforeAll(async () => {
 	initTheme();
 	if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
+});
+
+afterAll(() => {
+	setCurrentTheme(restoreTheme);
 });
 
 afterEach(() => {
@@ -47,42 +47,35 @@ function setup(readImage: () => Promise<{ data: Uint8Array; mimeType: string } |
 		isTerminalLocal: () => true,
 	});
 	controller.setupKeyHandlers();
-	ctx.composer.onSubmit = text => {
-		submitted.push(text);
-	};
-	const term = attachTerminal(ctx);
-	return { ctx, term, controller, submitted };
+	ctx.composer.onSubmit = text => void submitted.push(text);
+	const enter = (afterPaste: boolean) =>
+		ctx.shell.input({
+			type: "key",
+			key: { id: "enter", kind: "press", raw: "\r", ...(afterPaste ? { afterPaste } : {}) },
+		});
+	return { ctx, term: attachTerminal(ctx), submitted, enter };
 }
 
-const LARGE = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
-
-function enter(ctx: InteractiveModeContext, afterPaste: boolean): void {
-	ctx.shell.input({
-		type: "key",
-		key: { id: "enter", kind: "press", raw: "\r", ...(afterPaste ? { afterPaste } : {}) },
-	});
-}
-
-describe("paste then Enter in one read", () => {
-	it("stages the paste and submits it without the large-paste menu", async () => {
-		const { ctx, term, submitted } = setup();
+describe("paste then Enter", () => {
+	it("in one read stages the paste and submits it without the large-paste menu", async () => {
+		const { ctx, term, submitted, enter } = setup();
 		term.paste(LARGE);
-		enter(ctx, true);
+		enter(true);
 		await Promise.resolve();
 		expect(ctx.showHookSelector).not.toHaveBeenCalled();
 		// The chip is staged with the space after it, as a typed chip is.
 		expect(submitted).toEqual([`${LARGE} `]);
 	});
 
-	it("opens the menu when Enter comes in a later read", async () => {
-		const { ctx, term, submitted } = setup();
+	it("in a later read lets the open menu take the Enter", async () => {
+		const { ctx, term, submitted, enter } = setup();
 		const menu = new ExtensionUiController(ctx);
 		const opened = vi.spyOn(ctx, "showHookSelector").mockImplementation((...args) => menu.showHookSelector(...args));
 		term.paste(LARGE);
 		await Promise.resolve();
 		expect(opened).toHaveBeenCalledTimes(1);
-		// The open menu takes the Enter: it picks the first action instead of submitting the draft.
-		enter(ctx, false);
+		// It picks the first action instead of submitting the draft.
+		enter(false);
 		expect(await opened.mock.results[0]?.value).toBe("Attach as a wrapped block");
 		expect(submitted).toEqual([]);
 	});
@@ -90,18 +83,18 @@ describe("paste then Enter in one read", () => {
 
 describe("keys typed during an image paste", () => {
 	it("wait for the image and replay in order", async () => {
-		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-		const { ctx, term, submitted } = setup(async () => {
-			await gate;
+		const g = gate();
+		const { ctx, term, submitted, enter } = setup(async () => {
+			await g.hold();
 			return { data: new Uint8Array(PNG_1X1), mimeType: "image/png" };
 		});
 		term.paste("");
 		term.type("hi");
-		enter(ctx, false);
+		enter(false);
 		expect(ctx.composer.text()).toBe("");
 		expect(submitted).toEqual([]);
 
-		release();
+		g.release();
 		for (let i = 0; i < 200 && submitted.length === 0; i++) await Bun.sleep(5);
 		expect(submitted[0]).toMatch(/^\[Image #1[^\]]*\] hi$/);
 		// The submission carries the image the paste attached.

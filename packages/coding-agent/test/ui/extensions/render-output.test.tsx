@@ -1,8 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createRoot, isUiNode, type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { builtinThemes } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createTheme, type ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import {
 	extensionOutput,
@@ -24,15 +26,19 @@ function screenOf(output: JSXNode, columns = 20): string[] {
 }
 
 describe("extension render output", () => {
-	it("passes pi-tui nodes through untouched", () => {
+	// A terminal that draws bare text-default emoji inside one cell (kitty, Ghostty, WezTerm): slots stay bare.
+	let previousTheme: ResolvedTheme;
+	beforeEach(() => {
+		previousTheme = currentTheme();
+		setCurrentTheme(createTheme(builtinThemes().dark!, { emoji: { vs16Wide: true, bareFits: true } }));
+	});
+	afterEach(() => setCurrentTheme(previousTheme));
+	it("passes pi-tui nodes through untouched and draws nothing for empty values", () => {
 		createRoot(() => {
 			const node = <text text="hello" />;
 			expect(extensionOutput(node)).toBe(node);
 			expect(extensionOutput("plain")).toBe("plain");
 		});
-	});
-
-	it("draws nothing for undefined, null, booleans and the empty string", () => {
 		for (const output of [undefined, null, false, true, ""]) expect(extensionOutput(output)).toBeUndefined();
 	});
 
@@ -50,23 +56,15 @@ describe("extension render output", () => {
 		expect(screenOf(extensionOutput(output))).toEqual(["node", "rows"]);
 	});
 
-	it("reports a throwing renderer and draws nothing", () => {
+	it("reports a throwing renderer, or output that is neither nodes nor rows, and draws nothing", () => {
 		const onError = vi.fn();
-		const output = renderExtension(
-			() => {
-				throw new Error("boom");
-			},
-			{ onError },
-		);
-		expect(output).toBeUndefined();
-		expect(onError).toHaveBeenCalledTimes(1);
-		expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "boom" }));
-	});
-
-	it("reports output that is neither nodes nor rows", () => {
-		const onError = vi.fn();
+		const boom = () => {
+			throw new Error("boom");
+		};
+		expect(renderExtension(boom, { onError })).toBeUndefined();
+		expect(onError.mock.calls).toEqual([[expect.objectContaining({ message: "boom" })]]);
 		expect(extensionOutput({ nope: true }, { onError })).toBeUndefined();
-		expect(onError).toHaveBeenCalledTimes(1);
+		expect(onError).toHaveBeenCalledTimes(2);
 	});
 
 	it("draws one error row when rows throw while painting, reporting once", () => {
@@ -100,9 +98,7 @@ describe("extension render output", () => {
 		const received: string[] = [];
 		const rows: ExtensionRows = {
 			render: () => [`got ${received.length}`],
-			handleInput: data => {
-				received.push(data);
-			},
+			handleInput: data => void received.push(data),
 		};
 		const node = singleNode(extensionOutput(rows, { input: true }));
 		const term = createTestTerminal(() => ({ layer: node }), { columns: 20, rows: 4 });
@@ -127,14 +123,13 @@ describe("extension render output", () => {
 	});
 
 	it("reads compactness from a rows object, guarded", () => {
-		expect(isCompactOutput({ render: () => [], isTranscriptBlockCompact: () => true })).toBe(true);
-		expect(isCompactOutput({ render: () => [], isTranscriptBlockCompact: () => false })).toBe(false);
+		const compact = (isTranscriptBlockCompact: () => boolean) =>
+			isCompactOutput({ render: () => [], isTranscriptBlockCompact });
+		expect(compact(() => true)).toBe(true);
+		expect(compact(() => false)).toBe(false);
 		expect(
-			isCompactOutput({
-				render: () => [],
-				isTranscriptBlockCompact: () => {
-					throw new Error("broken");
-				},
+			compact(() => {
+				throw new Error("broken");
 			}),
 		).toBe(false);
 		createRoot(() => expect(isCompactOutput(<text text="x" />)).toBe(false));

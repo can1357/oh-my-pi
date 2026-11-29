@@ -21,11 +21,13 @@
  *
  * - `present(factory, { live, before })` appends to `shell.transcript` (before
  *   `before`), settled unless `live`; `presentCommandOutput` appends settled.
+ *   `presentAssistant`, `presentMessage`, `presentEvent` and the other block
+ *   presenters run the real transcript presenter.
  * - `showEditorAreaDialog(factory, options)` opens the view as a shell overlay
  *   (focus moves in; closing restores it).
  * - Working rows keep real state: `working` follows `showWorking` /
  *   `clearWorking` / `ensureWorkingRow` (all `vi.fn`).
- * - Display flags (`toolOutputExpanded`, `hideToolActivity`, `hideThinkingBlock`,
+ * - Display flags (`toolOutputExpanded`, `toolActivity`, `hideThinkingBlock`,
  *   `proseOnlyThinking`, `expandThinkingBlocks`) are signals behind plain
  *   properties ({@link contextDisplay} returns them).
  *
@@ -52,7 +54,7 @@ import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgTerminalShowImages, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -324,6 +326,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		presentExecRun: vi.fn((...args: Parameters<TranscriptPresenter["presentExecRun"]>) =>
 			presenter().presentExecRun(...args),
 		),
+		presentEvent: vi.fn((...args: Parameters<TranscriptPresenter["presentEvent"]>) =>
+			presenter().presentEvent(...args),
+		),
 		flushPendingExecRuns: vi.fn(() => presenter().flushPendingExecRuns()),
 		clearPendingExecRuns: vi.fn(() => presenter().clearPendingExecRuns()),
 		resolveAssistantMessageLinkHrefs: vi.fn(async () => new Map<string, string>()),
@@ -359,11 +364,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		set toolOutputExpanded(value: boolean) {
 			display.toolOutputExpanded.set(value);
 		},
-		get hideToolActivity() {
-			return display.hideToolActivity();
+		get toolActivity() {
+			return display.toolActivity();
 		},
-		set hideToolActivity(value: boolean) {
-			display.hideToolActivity.set(value);
+		set toolActivity(value: ToolActivityMode) {
+			display.toolActivity.set(value);
 		},
 		get hideThinkingBlock() {
 			return display.hideThinkingBlock();
@@ -422,9 +427,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			present(factory, options);
 		}),
 		flushPendingCommandOutput: vi.fn(),
+		dismissDeferredCommandOutput: vi.fn(() => false),
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		showWarning: vi.fn(),
+		showActiveModelNotice: vi.fn(),
 		showModelCycleTrack: vi.fn(),
 		showPinnedError: vi.fn(),
 		clearPinnedError: vi.fn(),
@@ -470,7 +477,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			},
 			display: {
 				toolOutputExpanded: display.toolOutputExpanded,
-				hideToolActivity: display.hideToolActivity,
+				toolActivity: display.toolActivity,
 				hideThinking: display.hideThinkingBlock,
 				proseOnlyThinking: display.proseOnlyThinking,
 				expandThinkingBlocks: display.expandThinkingBlocks,
@@ -488,7 +495,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			linkTargets: () => getAssistantMessageLinkTargets(built),
 			messages: {
 				expanded: () => display.toolOutputExpanded(),
-				activityVisible: () => !display.hideToolActivity(),
+				activityVisible: () => display.toolActivity() !== "hidden",
 				advisorCollapsedLines: () => 0,
 				renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
 				onRenderError: () => {},
@@ -509,7 +516,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 /** The display flags behind a fixture context's flag properties. */
 export interface ContextDisplay {
 	readonly toolOutputExpanded: Signal<boolean>;
-	readonly hideToolActivity: Signal<boolean>;
+	readonly toolActivity: Signal<ToolActivityMode>;
 	readonly hideThinkingBlock: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
@@ -520,7 +527,7 @@ const displays = new WeakMap<object, ContextDisplay>();
 function createDisplay(): ContextDisplay {
 	return {
 		toolOutputExpanded: signal(false),
-		hideToolActivity: signal(false),
+		toolActivity: signal<ToolActivityMode>("detailed"),
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),

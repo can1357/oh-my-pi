@@ -122,9 +122,20 @@ type TrackedPromise<T> = {
 /**
  * One session's view over a shared {@link MCPManager}, keyed by the session's
  * id; see {@link MCPManagerApi.getTools}. Opened with
- * {@link MCPManagerApi.openToolScope}; the owning session's view needs none.
+ * {@link MCPManagerApi.openToolScope} and closed with
+ * {@link MCPManagerApi.closeToolScope}; the owning session's view needs neither.
  */
 export type MCPToolScope = string;
+
+/**
+ * One tool a view sees that not every view sees: a tool its server added while
+ * a call to it ran (see {@link MCPManagerApi.getTools}). Plain data, so a parked
+ * session's registry record can keep its view's grants until its revive.
+ */
+export interface MCPToolGrant {
+	server: string;
+	tool: string;
+}
 
 /** Scope of the session that owns the manager. */
 const OWNER_TOOL_SCOPE: MCPToolScope = "owner";
@@ -220,6 +231,11 @@ export interface MCPDiscoverOptions {
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
 	startupTimeoutMs?: number;
+	/**
+	 * The session's startup connect: until a configured server's first tools are mounted (a timed-out
+	 * connect's automatic retry included), {@link MCPManager.isStartupMount} names its tools.
+	 */
+	startup?: boolean;
 }
 
 /** Handles an MCP `WWW-Authenticate` challenge and returns refreshed config. */
@@ -246,11 +262,24 @@ export interface MCPManagerApi {
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[];
 	/**
 	 * Open the view of the session `scope` names. A view opened for the first
-	 * time starts from `seed`'s (default: the owner's), so a child sees what its
-	 * spawner saw; reopening a view (a revived session) keeps what it was granted,
-	 * so the revived session renders the tools its earlier requests were cached against.
+	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
+	 * sees what its spawner saw; reopening a view still open keeps what it was granted.
 	 */
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope): void;
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): void;
+	/**
+	 * Close the view `scope` names, when its session is disposed, and return its
+	 * grants: the tools it saw that not every view sees, usually none. Its revive
+	 * opens the view with no seed and {@link grantToolScope}s them back, so the
+	 * revived session renders the tools its earlier requests were cached against.
+	 * A call of the closed view still running grants it nothing.
+	 */
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[];
+	/**
+	 * Let the open view `scope` see `tools`, grants {@link closeToolScope} returned
+	 * for it. A tool gone since, or no longer scoped (every view sees it), is
+	 * skipped. Announces no change: the revived session mints its tools afterwards.
+	 */
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void;
 	/**
 	 * Attribute one tool call, by tool-call id, to `scope` until the returned
 	 * callback runs. Calls not attributed belong to the owning session.
@@ -377,6 +406,10 @@ export class MCPManager implements MCPManagerApi {
 	#pendingConnections = new Map<string, Promise<HostedMCPConnection>>();
 	#pendingToolLoads = new Map<string, Promise<ToolLoadResult>>();
 	#startupUpdates = new Map<string, Promise<void>>();
+	/** Servers still in the session's startup connect, each with the token of the connect that claimed it. */
+	#startupOwned = new Map<string, object>();
+	/** Claimed servers' mounted tools by name, kept until the claim ends: a notice may name a tool removed since. */
+	#startupTools = new Map<string, string>();
 	#startupServers = new Set<string>();
 	#startupFailures = new Map<string, string>();
 	/** Newest connect/reconnect failure per server, cleared when it connects; explains "not connected". */
@@ -419,9 +452,13 @@ export class MCPManager implements MCPManagerApi {
 	#epoch = 0;
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
 	#connectAbort = new AbortController();
-	/** Views opened so far; never forgotten, so a revived session reopens its own. */
+	/** Views open now; each leaves at {@link closeToolScope}, when its session is disposed. */
 	#toolScopes = new Set<MCPToolScope>();
-	/** Scope of each attributed tool call still running, by tool-call id. */
+	/**
+	 * Scope of each attributed tool call still running, by tool-call id. A closed
+	 * view's entries stay until their calls release them, so a late call is still
+	 * that view's (and grants nothing), never the owner's.
+	 */
 	#toolCallScopes = new Map<string, MCPToolScope>();
 	/** Tool calls running per server. */
 	#inFlightToolCalls = new Map<string, number>();
@@ -429,7 +466,8 @@ export class MCPManager implements MCPManagerApi {
 	#callProvokedToolRefreshes = new Set<string>();
 	/**
 	 * Per server, tool name → scopes that see it, for tools a server added while
-	 * a call to it ran. Tools absent here are visible to every scope.
+	 * a call to it ran. Tools absent here are visible to every scope; an empty set
+	 * (a tool no view saw, or whose views all closed) is visible to none.
 	 */
 	#scopedTools = new Map<string, Map<string, Set<MCPToolScope>>>();
 	/** Bumped whenever any session's view of the tools may have changed; starts above a worker's empty cache (0). */
@@ -776,7 +814,13 @@ export class MCPManager implements MCPManagerApi {
 			throw error;
 		}
 		const { configs, exaApiKeys, sources } = loadedConfigs;
-		const result = await this.connectServers(configs, sources, options?.onStatus, options?.startupTimeoutMs);
+		const result = await this.connectServers(
+			configs,
+			sources,
+			options?.onStatus,
+			options?.startupTimeoutMs,
+			options?.startup,
+		);
 		result.exaApiKeys = exaApiKeys;
 		return result;
 	}
@@ -896,12 +940,14 @@ export class MCPManager implements MCPManagerApi {
 	 * Each newly resolved server is merged via {@link MCPManager.#replaceServerTools}.
 	 * Interactive enable (`/mcp enable`, `/extensions`) can pass a single
 	 * `{ [name]: config }` without wiping the rest of the registry.
+	 * `startup` claims each connect it starts for the session's startup (see {@link MCPDiscoverOptions.startup}).
 	 */
 	async connectServers(
 		configs: Record<string, MCPServerConfig>,
 		sources: Record<string, SourceMeta>,
 		onStatus?: (event: McpConnectionStatusEvent) => void,
 		startupTimeoutMs?: number,
+		startup?: boolean,
 	): Promise<MCPLoadResult> {
 		const notify = (event: McpConnectionStatusEvent) => {
 			onStatus?.(event);
@@ -1025,6 +1071,13 @@ export class MCPManager implements MCPManagerApi {
 			const tracked = trackPromise(toolsPromise);
 			connectionTasks.push({ name, config, tracked, toolsPromise, connectSignal });
 
+			// Only a connect started here is the startup's: a server already connected or connecting is not.
+			const owned = startup ? {} : undefined;
+			if (owned) this.#startupOwned.set(name, owned);
+			const release = (): void => {
+				if (owned && this.#startupOwned.get(name) === owned) this.#endStartup(name);
+			};
+			let retrying = false;
 			const startupUpdate = toolsPromise
 				.then(async ({ connection, serverTools }) => {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
@@ -1055,12 +1108,21 @@ export class MCPManager implements MCPManagerApi {
 								})
 							: undefined;
 						const retry = this.reconnectServer(name);
+						// The retry fires the owner's refresh without awaiting it: the startup ends once that drains.
+						retrying = true;
+						void retry
+							.then(
+								() => this.#ownerToolsRun?.catch(() => {}),
+								() => {},
+							)
+							.finally(release);
 						if (stopForwarding) void retry.then(stopForwarding, stopForwarding);
 						else void retry;
 					}
 				})
 				.finally(() => {
 					if (this.#startupUpdates.get(name) === startupUpdate) this.#startupUpdates.delete(name);
+					if (!retrying) release();
 				});
 			this.#startupUpdates.set(name, startupUpdate);
 		}
@@ -1124,6 +1186,7 @@ export class MCPManager implements MCPManagerApi {
 	#replaceServerTools(name: string, tools: CustomTool<TSchema, MCPToolDetails>[]): void {
 		this.#tools = this.#tools.filter(t => t.mcpServerName !== name);
 		this.#tools.push(...tools);
+		if (this.#startupOwned.has(name)) for (const tool of tools) this.#startupTools.set(tool.name, name);
 		// Stable sort by name so reconnect order does not perturb the array.
 		// See `sortMCPToolsByName` for the cache-stability rationale.
 		sortMCPToolsByName(this.#tools);
@@ -1157,10 +1220,15 @@ export class MCPManager implements MCPManagerApi {
 		};
 	}
 
-	/** Let `scope` see every tool `name` serves; notify it when that changed its view. */
+	/** Whether `scope` is the owner's view or one still open: only those take grants. */
+	#isOpenToolScope(scope: MCPToolScope): boolean {
+		return scope === OWNER_TOOL_SCOPE || this.#toolScopes.has(scope);
+	}
+
+	/** Let `scope` see every tool `name` serves; notify it when that changed its view. A closed view gets nothing. */
 	#grantServerTools(name: string, scope: MCPToolScope): void {
 		const scoped = this.#scopedTools.get(name);
-		if (!scoped) return;
+		if (!scoped || !this.#isOpenToolScope(scope)) return;
 		let granted = false;
 		for (const scopes of scoped.values()) {
 			if (scopes.has(scope)) continue;
@@ -1176,14 +1244,40 @@ export class MCPManager implements MCPManagerApi {
 		}
 	}
 
-	openToolScope(scope: MCPToolScope, seed: MCPToolScope = OWNER_TOOL_SCOPE): void {
+	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): void {
 		if (this.#toolScopes.has(scope)) return;
 		this.#toolScopes.add(scope);
+		if (seed === null) return;
 		for (const scoped of this.#scopedTools.values()) {
 			for (const scopes of scoped.values()) {
 				if (scopes.has(seed)) scopes.add(scope);
 			}
 		}
+	}
+
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
+		this.#toolScopes.delete(scope);
+		const grants: MCPToolGrant[] = [];
+		for (const [server, scoped] of this.#scopedTools) {
+			// A set left empty stays: the tool is then seen by no view, where an absent one is seen by all.
+			for (const [tool, scopes] of scoped) {
+				if (scopes.delete(scope)) grants.push({ server, tool });
+			}
+		}
+		if (grants.length > 0) this.#toolViewsRevision++;
+		return grants;
+	}
+
+	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void {
+		if (!this.#isOpenToolScope(scope)) return;
+		let granted = false;
+		for (const { server, tool } of tools) {
+			const scopes = this.#scopedTools.get(server)?.get(tool);
+			if (!scopes || scopes.has(scope)) continue;
+			scopes.add(scope);
+			granted = true;
+		}
+		if (granted) this.#toolViewsRevision++;
 	}
 
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {
@@ -1294,6 +1388,22 @@ export class MCPManager implements MCPManagerApi {
 			const scopes = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
 			return scopes === undefined || scopes.has(scope);
 		});
+	}
+
+	/**
+	 * Whether `toolName` belongs to a server still in the session's startup connect (see
+	 * {@link MCPDiscoverOptions.startup}): its first mount is no change to announce. Matched by the
+	 * server that mounted the tool, never a name prefix; a tool removed since still names its server.
+	 */
+	isStartupMount(toolName: string): boolean {
+		const server = this.#startupTools.get(toolName);
+		return server !== undefined && this.#startupOwned.has(server);
+	}
+
+	/** End `name`'s startup claim and forget its tools. */
+	#endStartup(name: string): void {
+		this.#startupOwned.delete(name);
+		for (const [tool, server] of this.#startupTools) if (server === name) this.#startupTools.delete(tool);
 	}
 
 	/**
@@ -1534,6 +1644,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#startupServers.delete(name);
 		this.#startupFailures.delete(name);
 		this.#startupUpdates.delete(name);
+		this.#endStartup(name);
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
 		this.#pendingReconnections.delete(name);
@@ -1590,6 +1701,8 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingConnections.clear();
 		this.#pendingToolLoads.clear();
 		this.#startupUpdates.clear();
+		this.#startupOwned.clear();
+		this.#startupTools.clear();
 		this.#startupServers.clear();
 		this.#startupFailures.clear();
 		this.#pendingReconnections.clear();

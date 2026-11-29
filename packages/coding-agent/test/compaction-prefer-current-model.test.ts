@@ -2,365 +2,482 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import type { Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
 
+let tempDir: TempDir;
+let authStorage: AuthStorage | undefined;
+let session: AgentSession | undefined;
+let modelRegistry: ModelRegistry;
+
+const key = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
+
+function bundled(provider: GeneratedProvider, id: string): Model {
+	const model = getBundledModel(provider, id);
+	if (!model) throw new Error(`Expected bundled model ${provider}/${id}`);
+	return model;
+}
+
+function withCompactionModel(base: Model, compactionModel: Model): Model {
+	return buildModel({ ...base, compactionModel: key(compactionModel), compat: base.compatConfig });
+}
+
+function makeSettings(overrides: Record<string, unknown>, roles: Record<string, Model> = {}): Settings {
+	const settings = Settings.isolated({ "compaction.keepRecentTokens": 1, ...overrides });
+	for (const role in roles) settings.setModelRole(role, key(roles[role]));
+	return settings;
+}
+
+const SOFT = { "compaction.methodOrder": ["soft"] };
+
+/** Session with runtime keys per provider and a two-turn conversation. */
+async function createSession(
+	model: Model,
+	settings: Settings,
+	keys: Record<string, string>,
+	promptCacheKey?: string,
+): Promise<AgentSession> {
+	authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]);
+	modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+	const created = new AgentSession({
+		agent: new Agent({ promptCacheKey, initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+		sessionManager: SessionManager.inMemory(),
+		settings,
+		modelRegistry,
+	});
+	session = created;
+	created.subscribe(() => {});
+	for (const turn of ["first", "second"]) {
+		for (const message of [userMsg(`${turn} question`), assistantMsg(`${turn} answer`)]) {
+			created.agent.appendMessage(message);
+			created.sessionManager.appendMessage(message);
+		}
+	}
+	return created;
+}
+
+const unexpected = (model: Model) => new Error(`Unexpected compaction model ${key(model)}`);
+const nativeError = (message: string, status?: number) =>
+	new compactionModule.NativeCompactionError(Object.assign(new Error(message), status ? { status } : {}));
+
+/** Stubs the summarizer: `outcome` returns the summary or the error to throw; records attempted models. */
+function stubCompact(
+	outcome: (model: Model, preparation: compactionModule.CompactionPreparation, attempt: number) => string | Error,
+) {
+	const attempts: string[] = [];
+	const spy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
+		attempts.push(key(model));
+		const result = outcome(model, preparation, attempts.length);
+		if (result instanceof Error) throw result;
+		return {
+			summary: result,
+			shortSummary: result,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: 42,
+			details: { provider: model.provider },
+		};
+	});
+	return { attempts, spy };
+}
+
+beforeEach(() => {
+	tempDir = TempDir.createSync("@pi-compact-current-");
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await session?.dispose();
+	session = undefined;
+	authStorage?.close();
+	authStorage = undefined;
+	tempDir.removeSync();
+});
+
 /**
- * Regression: when the user sets `modelRoles.default` to a model on a different
- * provider than the current chat, compaction must still pick the active chat's
- * model first. Otherwise an Anthropic chat would route compaction through the
- * OpenAI remote-compaction endpoint (gated by `shouldUseOpenAiRemoteCompaction`),
- * even though the live conversation never used OpenAI.
+ * Regression: a `modelRoles.default` on another provider must not route compaction away from the
+ * active chat's model (e.g. an Anthropic chat through the OpenAI remote-compaction endpoint).
  */
 describe("compaction prefers the current session model over modelRoles.default", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let modelRegistry: ModelRegistry;
+	it("uses the active Anthropic chat model and its prompt cache key when modelRoles.default is OpenAI", async () => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const defaultRole = bundled("openai", "gpt-5");
+		// Both providers are authenticated, so order alone drives the choice.
+		await createSession(
+			current,
+			makeSettings(SOFT, { default: defaultRole }),
+			{ anthropic: "anthropic-token", openai: "openai-token" },
+			"inherited-parent-cache",
+		);
+		const { attempts, spy } = stubCompact(() => "ok");
 
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-compact-current-");
-	});
+		await session!.compact();
 
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		if (session) {
-			await session.dispose();
-		}
-		authStorage?.close();
-		tempDir.removeSync();
-	});
-
-	it("uses the active Anthropic chat model when modelRoles.default points at an OpenAI model", async () => {
-		const currentModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const defaultRoleModel = getBundledModel("openai", "gpt-5");
-		if (!currentModel || !defaultRoleModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-
-		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1, "compaction.methodOrder": ["soft"] });
-		settings.setModelRole("default", `${defaultRoleModel.provider}/${defaultRoleModel.id}`);
-
-		const promptCacheKey = "inherited-parent-cache";
-		const agent = new Agent({
-			promptCacheKey,
-			initialState: {
-				model: currentModel,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-		});
-
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		// Both providers have credentials so an "auth failure" wouldn't be the
-		// reason a candidate is skipped — order alone must drive the choice.
-		authStorage.keys.setRuntime(currentModel.provider, "anthropic-token");
-		authStorage.keys.setRuntime(defaultRoleModel.provider, "openai-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		for (const [userText, assistantText] of [
-			["first question", "first answer"],
-			["second question", "second answer"],
-		] as const) {
-			const user = userMsg(userText);
-			const assistant = assistantMsg(assistantText);
-			session.agent.appendMessage(user);
-			session.sessionManager.appendMessage(user);
-			session.agent.appendMessage(assistant);
-			session.sessionManager.appendMessage(assistant);
-		}
-
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => ({
-			summary: "ok",
-			shortSummary: "ok short",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: 1,
-			details: { provider: model.provider },
-		}));
-
-		await session.compact();
-
-		expect(compactSpy).toHaveBeenCalled();
-		const [, firstCandidate] = compactSpy.mock.calls[0]!;
-		expect(`${firstCandidate.provider}/${firstCandidate.id}`).toBe(`${currentModel.provider}/${currentModel.id}`);
-		expect(compactSpy.mock.calls[0]?.[5]?.promptCacheKey).toBe(promptCacheKey);
+		expect(attempts[0]).toBe(key(current));
+		expect(spy.mock.calls[0]?.[5]?.promptCacheKey).toBe("inherited-parent-cache");
 	});
 
 	it("falls back when the authenticated Bedrock candidate cannot resolve AWS credentials", async () => {
-		const currentModel = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1");
-		const fallbackModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!currentModel || !fallbackModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-
-		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1, "compaction.methodOrder": ["soft"] });
-		settings.setModelRole("smol", `${fallbackModel.provider}/${fallbackModel.id}`);
-
-		const agent = new Agent({
-			initialState: {
-				model: currentModel,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
+		const current = bundled("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1");
+		const fallback = bundled("anthropic", "claude-sonnet-4-5");
+		await createSession(current, makeSettings(SOFT, { smol: fallback }), {
+			[current.provider]: "bedrock-credentials",
+			anthropic: "anthropic-token",
 		});
-
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime(currentModel.provider, "bedrock-credentials");
-		authStorage.keys.setRuntime(fallbackModel.provider, "anthropic-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		for (const [userText, assistantText] of [
-			["first question", "first answer"],
-			["second question", "second answer"],
-		] as const) {
-			const user = userMsg(userText);
-			const assistant = assistantMsg(assistantText);
-			session.agent.appendMessage(user);
-			session.sessionManager.appendMessage(user);
-			session.agent.appendMessage(assistant);
-			session.sessionManager.appendMessage(assistant);
-		}
-
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.provider === currentModel.provider && model.id === currentModel.id) {
-				throw new AIError.AwsCredentialsError("opaque provider setup failure", "resolution");
+		const { attempts } = stubCompact(model => {
+			if (key(model) === key(current)) {
+				return new AIError.AwsCredentialsError("opaque provider setup failure", "resolution");
 			}
-			if (model.provider !== fallbackModel.provider || model.id !== fallbackModel.id) {
-				throw new Error(`Unexpected compaction model ${model.provider}/${model.id}`);
-			}
-			return {
-				summary: "fallback summary",
-				shortSummary: "fallback short summary",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: 42,
-				details: { provider: model.provider },
-			};
+			return key(model) === key(fallback) ? "fallback summary" : unexpected(model);
 		});
 
-		const result = await session.compact();
-
-		expect(result.summary).toBe("fallback summary");
-		expect(compactSpy).toHaveBeenCalledTimes(2);
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${currentModel.provider}/${currentModel.id}`,
-			`${fallbackModel.provider}/${fallbackModel.id}`,
-		]);
+		expect((await session!.compact()).summary).toBe("fallback summary");
+		expect(attempts).toEqual([key(current), key(fallback)]);
 	});
 
 	it("keeps offline compaction fallbacks on the active provider", async () => {
-		const baseModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const sameProvider = getBundledModel("anthropic", "claude-opus-4-6");
-		const otherProvider = getBundledModel("openai", "gpt-5");
-		if (!baseModel || !sameProvider || !otherProvider) throw new Error("Expected bundled test models");
-		const currentModel = buildModel({
-			...baseModel,
-			compactionModel: `${otherProvider.provider}/${otherProvider.id}`,
-			compat: baseModel.compatConfig,
-		});
-		const settings = Settings.isolated({
-			"models.offline": true,
-			"compaction.keepRecentTokens": 1,
-			"compaction.methodOrder": ["soft"],
-		});
-		settings.setModelRole("smol", `${sameProvider.provider}/${sameProvider.id}`);
-		settings.setModelRole("default", `${otherProvider.provider}/${otherProvider.id}`);
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime(currentModel.provider, "anthropic-token");
-		authStorage.keys.setRuntime(otherProvider.provider, "openai-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model: currentModel, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-		for (const [userText, assistantText] of [
-			["first question", "first answer"],
-			["second question", "second answer"],
-		] as const) {
-			const user = userMsg(userText);
-			const assistant = assistantMsg(assistantText);
-			session.agent.appendMessage(user);
-			session.sessionManager.appendMessage(user);
-			session.agent.appendMessage(assistant);
-			session.sessionManager.appendMessage(assistant);
-		}
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-			if (model.id === currentModel.id) {
-				throw new AIError.AwsCredentialsError("credential failure", "resolution");
-			}
-			return {
-				summary: "fallback",
-				shortSummary: "fallback",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: 1,
-				details: { provider: model.provider },
-			};
-		});
+		const sameProvider = bundled("anthropic", "claude-opus-4-6");
+		const otherProvider = bundled("openai", "gpt-5");
+		const current = withCompactionModel(bundled("anthropic", "claude-sonnet-4-5"), otherProvider);
+		await createSession(
+			current,
+			makeSettings({ ...SOFT, "models.offline": true }, { smol: sameProvider, default: otherProvider }),
+			{ anthropic: "anthropic-token", openai: "openai-token" },
+		);
+		const { attempts } = stubCompact(model =>
+			model.id === current.id ? new AIError.AwsCredentialsError("credential failure", "resolution") : "fallback",
+		);
 
-		expect((await session.compact()).summary).toBe("fallback");
-		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
-			`${currentModel.provider}/${currentModel.id}`,
-			`${sameProvider.provider}/${sameProvider.id}`,
-		]);
+		expect((await session!.compact()).summary).toBe("fallback");
+		expect(attempts).toEqual([key(current), key(sameProvider)]);
 	});
 
 	it("uses compactionModel only for the summary call and leaves the active model unchanged", async () => {
-		const baseCurrentModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const compactionModel = getBundledModel("openai", "gpt-5");
-		if (!baseCurrentModel || !compactionModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-		const currentModel = buildModel({
-			...baseCurrentModel,
-			compactionModel: `${compactionModel.provider}/${compactionModel.id}`,
-			compat: baseCurrentModel.compatConfig,
-		});
+		const compactionModel = bundled("openai", "gpt-5");
+		const current = withCompactionModel(bundled("anthropic", "claude-sonnet-4-5"), compactionModel);
+		await createSession(current, makeSettings(SOFT), { anthropic: "anthropic-token", openai: "openai-token" });
+		const { attempts } = stubCompact(() => "ok");
 
-		const agent = new Agent({
-			initialState: {
-				model: currentModel,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-		});
+		await session!.compact();
 
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime(currentModel.provider, "anthropic-token");
-		authStorage.keys.setRuntime(compactionModel.provider, "openai-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.keepRecentTokens": 1, "compaction.methodOrder": ["soft"] }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		for (const [userText, assistantText] of [
-			["first question", "first answer"],
-			["second question", "second answer"],
-		] as const) {
-			const user = userMsg(userText);
-			const assistant = assistantMsg(assistantText);
-			session.agent.appendMessage(user);
-			session.sessionManager.appendMessage(user);
-			session.agent.appendMessage(assistant);
-			session.sessionManager.appendMessage(assistant);
-		}
-
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => ({
-			summary: "ok",
-			shortSummary: "ok short",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: 1,
-			details: { provider: model.provider },
-		}));
-
-		await session.compact();
-
-		expect(compactSpy).toHaveBeenCalled();
-		const [, firstCandidate] = compactSpy.mock.calls[0]!;
-		expect(`${firstCandidate.provider}/${firstCandidate.id}`).toBe(
-			`${compactionModel.provider}/${compactionModel.id}`,
-		);
-		expect(`${session.model?.provider}/${session.model?.id}`).toBe(`${currentModel.provider}/${currentModel.id}`);
+		expect(attempts[0]).toBe(key(compactionModel));
+		expect(key(session!.model!)).toBe(key(current));
 	});
 
 	it("/compact remote skips a non-remote-capable compactionModel and uses the active remote-capable model", async () => {
-		// Active model is OpenAI (provider-native remote-capable per
-		// shouldUseOpenAiRemoteCompaction). compactionModel points at an
-		// Anthropic model that is NOT remote-capable, so the default candidate
-		// chain would try Anthropic first and run a local summary — exactly the
-		// silent-fallback the reviewer flagged for `/compact remote`. The fix
-		// filters non-remote candidates in this mode, so the spy must observe
-		// the OpenAI model as the first invocation.
-		const baseCurrentModel = getBundledModel("openai", "gpt-5");
-		const nonRemoteCompactionModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!baseCurrentModel || !nonRemoteCompactionModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-		const currentModel = buildModel({
-			...baseCurrentModel,
-			compactionModel: `${nonRemoteCompactionModel.provider}/${nonRemoteCompactionModel.id}`,
-			compat: baseCurrentModel.compatConfig,
-		});
+		// Without filtering, the Anthropic compactionModel would run a silent local summary.
+		const current = withCompactionModel(bundled("openai", "gpt-5"), bundled("anthropic", "claude-sonnet-4-5"));
+		await createSession(current, makeSettings({}), { openai: "openai-token", anthropic: "anthropic-token" });
+		const { attempts } = stubCompact(() => "ok");
 
-		const agent = new Agent({
-			initialState: {
-				model: currentModel,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-		});
+		await session!.compact(undefined, { mode: "remote" });
 
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime(currentModel.provider, "openai-token");
-		authStorage.keys.setRuntime(nonRemoteCompactionModel.provider, "anthropic-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.keepRecentTokens": 1 }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		for (const [userText, assistantText] of [
-			["first question", "first answer"],
-			["second question", "second answer"],
-		] as const) {
-			const user = userMsg(userText);
-			const assistant = assistantMsg(assistantText);
-			session.agent.appendMessage(user);
-			session.sessionManager.appendMessage(user);
-			session.agent.appendMessage(assistant);
-			session.sessionManager.appendMessage(assistant);
-		}
-
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => ({
-			summary: "ok",
-			shortSummary: "ok short",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: 1,
-			details: { provider: model.provider },
-		}));
-
-		await session.compact(undefined, { mode: "remote" });
-
-		expect(compactSpy).toHaveBeenCalled();
-		const [, firstCandidate] = compactSpy.mock.calls[0]!;
-		expect(`${firstCandidate.provider}/${firstCandidate.id}`).toBe(`${currentModel.provider}/${currentModel.id}`);
+		expect(attempts[0]).toBe(key(current));
 	});
+});
+
+describe("compaction candidate fallback after native and auth failures", () => {
+	/** Codex session with remote compaction enabled and an Anthropic fallback (authenticated only when `withFallback`). */
+	async function createCodexSession(withFallback: boolean) {
+		const bundledCurrent = getTestModel(
+			"openai-codex",
+			model => model.api === "openai-codex-responses" && model.input.includes("text"),
+		);
+		const current: Model = {
+			...bundledCurrent,
+			remoteCompaction: {
+				...bundledCurrent.remoteCompaction,
+				enabled: true,
+				endpoint: "https://compact.example/v1/responses/compact",
+			},
+		};
+		const fallback = getTestModel(
+			"anthropic",
+			model => model.api === "anthropic-messages" && model.input.includes("text"),
+		);
+		await createSession(
+			current,
+			makeSettings({ "compaction.methodOrder": ["remote", "soft"] }, withFallback ? { smol: fallback } : {}),
+			withFallback
+				? { [current.provider]: "codex-token", [fallback.provider]: "anthropic-token" }
+				: { [current.provider]: "codex-token" },
+		);
+		return { current, fallback };
+	}
+
+	const isNative = (model: Model) =>
+		compactionModule.shouldUseProviderNativeCompaction(model, {
+			remoteEnabled: true,
+			remoteStreamingV2Enabled: true,
+		});
+
+	/** OpenAI session whose smol role is a second native-capable OpenAI model and slow role an Anthropic one. */
+	async function createNativeSession(options: { sameProviderNativeEnabled?: boolean; softFallback?: boolean } = {}) {
+		const current = getTestModel(
+			"openai",
+			model =>
+				model.api === "openai-responses" &&
+				model.input.includes("text") &&
+				(model.contextWindow ?? 0) > 0 &&
+				isNative(model),
+		);
+		const sameBase = getTestModel(
+			"openai",
+			model =>
+				model.id !== current.id &&
+				model.api === "openai-responses" &&
+				(model.requestModelId ?? model.id) !== (current.requestModelId ?? current.id) &&
+				model.input.includes("text") &&
+				isNative(model),
+		);
+		const same =
+			options.sameProviderNativeEnabled === false
+				? { ...sameBase, remoteCompaction: { ...sameBase.remoteCompaction, enabled: false } }
+				: sameBase;
+		const cross = getTestModel(
+			"anthropic",
+			model => model.api === "anthropic-messages" && model.input.includes("text"),
+		);
+		const settings = makeSettings(
+			{
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": options.softFallback ? ["remote", "soft"] : ["remote"],
+				"contextPromotion.enabled": false,
+			},
+			{ smol: same, slow: cross },
+		);
+		const created = await createSession(current, settings, { openai: "openai-token", anthropic: "anthropic-token" });
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current, same, cross]);
+		const apiKeySpy = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+
+		const triggerAutoCompaction = async (): Promise<string | undefined> => {
+			const { promise, resolve } = Promise.withResolvers<string | undefined>();
+			created.subscribe(event => {
+				if (event.type === "auto_compaction_end") resolve(event.errorMessage);
+			});
+			const contextWindow = current.contextWindow!;
+			const assistant = {
+				...assistantMsg("threshold reached"),
+				api: current.api,
+				provider: current.provider,
+				model: current.id,
+				usage: {
+					input: contextWindow,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: contextWindow + 1,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			};
+			created.agent.emitExternalEvent({ type: "message_end", message: assistant });
+			created.agent.emitExternalEvent({ type: "agent_end", messages: [assistant] });
+			const errorMessage = await promise;
+			await created.waitForIdle();
+			return errorMessage;
+		};
+
+		return { apiKeySpy, cross, current, same, triggerAutoCompaction };
+	}
+
+	it.each(["native compaction transport failed", "provider stream stall timeout"])(
+		"continues same-provider native candidates but stops before crossing providers after %s",
+		async message => {
+			const { cross, current, same, triggerAutoCompaction } = await createNativeSession();
+			const { attempts } = stubCompact(model => {
+				if (model.provider === current.provider) return nativeError(message);
+				return key(model) === key(cross) ? "cross-provider summary" : unexpected(model);
+			});
+
+			await triggerAutoCompaction();
+
+			expect(attempts).toEqual([key(current), key(same)]);
+		},
+	);
+
+	it("preserves a native transport failure when a later same-provider candidate fails authentication", async () => {
+		const { apiKeySpy, cross, current, same, triggerAutoCompaction } = await createNativeSession();
+		apiKeySpy.mockImplementation(async model => (model.provider === cross.provider ? undefined : "test-key"));
+		const { attempts } = stubCompact(model => {
+			if (key(model) === key(current)) return nativeError("native compaction transport failed");
+			if (key(model) === key(same)) return nativeError("native compaction authentication failed", 401);
+			return unexpected(model);
+		});
+
+		const errorMessage = await triggerAutoCompaction();
+
+		expect(attempts).toEqual([key(current), key(same)]);
+		expect(errorMessage).toContain("native compaction transport failed");
+	});
+
+	it("skips unauthenticated cross-provider candidates before enforcing the native boundary", async () => {
+		const { apiKeySpy, cross, current, same, triggerAutoCompaction } = await createNativeSession();
+		session!.settings.setModelRole("smol", key(cross));
+		session!.settings.setModelRole("slow", key(same));
+		apiKeySpy.mockImplementation(async model => (model.provider === cross.provider ? undefined : "test-key"));
+		const { attempts } = stubCompact(model => {
+			if (key(model) === key(current)) return nativeError("native compaction transport failed");
+			return key(model) === key(same) ? "authenticated same-provider summary" : unexpected(model);
+		});
+
+		await triggerAutoCompaction();
+
+		expect(attempts).toEqual([key(current), key(same)]);
+	});
+
+	it("retries a transient native compaction failure on the same candidate", async () => {
+		const { current, triggerAutoCompaction } = await createNativeSession();
+		cfgRetryEnabled.set(session!.settings, true);
+		cfgRetryBaseDelayMs.set(session!.settings, 1);
+		cfgRetryMaxRetries.set(session!.settings, 1);
+		const waitSpy = mockSchedulerWaitWithClock();
+		const { attempts } = stubCompact((model, _preparation, attempt) => {
+			if (key(model) !== key(current)) return unexpected(model);
+			if (attempt === 1) {
+				return new compactionModule.NativeCompactionError(
+					new AIError.ProviderHttpError("native compaction temporarily unavailable", 503),
+				);
+			}
+			return "native retry summary";
+		});
+
+		await triggerAutoCompaction();
+
+		expect(attempts).toEqual([key(current), key(current)]);
+		expect(waitSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("stops auto-compaction before a same-provider candidate with native compaction disabled", async () => {
+		const { current, triggerAutoCompaction } = await createNativeSession({ sameProviderNativeEnabled: false });
+		const { attempts } = stubCompact(model =>
+			key(model) === key(current) ? nativeError("native compaction transport failed") : "generic summary",
+		);
+
+		await triggerAutoCompaction();
+
+		expect(attempts).toEqual([key(current)]);
+	});
+
+	it("falls through to cross-provider soft compaction after native authentication failures", async () => {
+		const { cross, current, same, triggerAutoCompaction } = await createNativeSession({ softFallback: true });
+		const { attempts } = stubCompact((model, preparation) => {
+			if (model.provider === current.provider) {
+				return preparation.settings.remoteEnabled === true
+					? nativeError("native compaction authentication failed", 401)
+					: new AIError.ProviderHttpError("local compaction authentication failed", 401);
+			}
+			return preparation.settings.remoteEnabled !== true && key(model) === key(cross)
+				? "authenticated fallback summary"
+				: unexpected(model);
+		});
+
+		await triggerAutoCompaction();
+
+		expect(attempts).toEqual([key(current), key(same), key(current), key(same), key(cross)]);
+	});
+
+	it("tries same-provider native candidates during manual compaction before crossing providers", async () => {
+		const { current, same } = await createNativeSession();
+		const { attempts } = stubCompact(model => {
+			if (key(model) === key(current)) return nativeError("native manual compaction failed");
+			return key(model) === key(same) ? "same-provider manual summary" : unexpected(model);
+		});
+
+		expect((await session!.compact()).summary).toBe("same-provider manual summary");
+		expect(attempts).toEqual([key(current), key(same)]);
+	});
+
+	// auth_unavailable is the gateway's "no credential configured"; a real 401 is a rejected credential.
+	const REJECTIONS = [
+		{
+			name: "server auth_unavailable",
+			status: 503,
+			statusText: "Service Unavailable",
+			body: { error: { type: "auth_unavailable", message: "no auth available for codex" } },
+			leak: /auth_unavailable/i,
+		},
+		{
+			name: "real HTTP 401",
+			status: 401,
+			statusText: "Unauthorized",
+			body: {
+				type: "error",
+				error: { type: "authentication_error", message: "Invalid authentication credentials" },
+			},
+			leak: /authentication_error|\b401\b/,
+		},
+	];
+
+	/** The current model's remote call hits a fetch returning `rejection`; its local call fails with 401. */
+	function stubRejectedRemote(rejection: (typeof REJECTIONS)[number], current: Model, fallback?: Model) {
+		const originalCompact = compactionModule.compact;
+		const fetchMock = vi.fn(async () =>
+			Response.json(rejection.body, { status: rejection.status, statusText: rejection.statusText }),
+		);
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockImplementation(async (preparation, model, apiKey, customInstructions, signal, options) => {
+				if (key(model) === key(current)) {
+					if (preparation.settings.remoteEnabled !== true) {
+						throw new AIError.ProviderHttpError("local compaction authentication failed", 401);
+					}
+					return originalCompact(
+						{ ...preparation, settings: { ...preparation.settings, remoteStreamingV2Enabled: false } },
+						model,
+						apiKey,
+						customInstructions,
+						signal,
+						{ ...options, fetch: fetchMock },
+					);
+				}
+				if (!fallback || key(model) !== key(fallback)) throw unexpected(model);
+				return {
+					summary: "fallback summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: 42,
+				};
+			});
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async model => {
+			if (key(model) === key(current)) return "codex-token";
+			return fallback && key(model) === key(fallback) ? "anthropic-token" : undefined;
+		});
+		return { compactSpy, fetchMock };
+	}
+
+	it.each(REJECTIONS)("falls back across providers after a $name from server compaction", async rejection => {
+		const { current, fallback } = await createCodexSession(true);
+		const { compactSpy, fetchMock } = stubRejectedRemote(rejection, current, fallback);
+
+		expect((await session!.compact()).summary).toBe("fallback summary");
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(compactSpy.mock.calls.map(([, model]) => key(model))).toEqual([key(current), key(current), key(fallback)]);
+	});
+
+	it.each(REJECTIONS)(
+		"fails fast with a credentials hint after a $name without an authenticated fallback",
+		async rejection => {
+			const { current } = await createCodexSession(false);
+			const { fetchMock } = stubRejectedRemote(rejection, current);
+
+			const error: unknown = await session!.compact().catch((err: unknown) => err);
+
+			if (!(error instanceof Error)) throw new Error("Expected compaction to reject with an Error");
+			expect(error.message).toContain(`Compaction requires usable credentials for ${key(current)}`);
+			// The raw provider envelope must not leak into the actionable error.
+			expect(error.message).not.toMatch(rejection.leak);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
 });

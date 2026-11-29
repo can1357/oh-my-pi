@@ -9,7 +9,6 @@ import * as path from "node:path";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
 import * as client from "../../src/ovnfs/client";
-import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import * as daemon from "../../src/ovnfs/daemon";
 import { ISOLATION_OWNER_FILE } from "../../src/task/isolation-ownership";
 import * as isolationRunner from "../../src/task/isolation-runner";
@@ -18,6 +17,7 @@ import { ovnfsWorkspace } from "../../src/task/ovnfs";
 import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
+import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const COMMAND = "/opt/ovnfs/ovnfs";
 const STALE = "omp-authrefactor-stale1";
@@ -71,6 +71,25 @@ describe("ovnfs checkout recovery", () => {
 		);
 	}
 
+	async function makeRepo(name: string) {
+		const repo = path.join(root, name);
+		await fs.mkdir(repo);
+		return repo;
+	}
+
+	function removalDaemon(remove: (op: DaemonOp) => void) {
+		mockDaemon(op => {
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			if (op.op !== "rm") throw new Error(op.op);
+			remove(op);
+			return {};
+		});
+	}
+
+	function busy() {
+		throw new client.OvnfsError("busy", "checkout is busy");
+	}
+
 	async function plant(repo: string, agentId: string, checkout: string, pid: number): Promise<string> {
 		const baseDir = taskIsolationBaseDir(repo, agentId);
 		await fs.mkdir(baseDir, { recursive: true });
@@ -98,17 +117,11 @@ describe("ovnfs checkout recovery", () => {
 	it("reuses a slot after checkout removal fails without dropping the old record", async () => {
 		const removed: string[] = [];
 		let failRemoval = true;
-		mockDaemon(op => {
-			if (op.op === "rm") {
-				removed.push(op.checkout ?? "");
-				if (failRemoval) throw new client.OvnfsError("busy", "checkout is busy");
-				return {};
-			}
-			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
-			throw new Error(op.op);
+		removalDaemon(op => {
+			removed.push(op.checkout ?? "");
+			if (failRemoval) busy();
 		});
-		const repo = path.join(root, "reuse");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("reuse");
 		const agentId = "AuthRefactor";
 		const baseDir = await plant(repo, agentId, STALE, await deadPid());
 		const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text();
@@ -135,16 +148,10 @@ describe("ovnfs checkout recovery", () => {
 
 	it("replaces a slot once its previous checkout is removed", async () => {
 		const removed: string[] = [];
-		mockDaemon(op => {
-			if (op.op === "rm") {
-				removed.push(op.checkout ?? "");
-				return {};
-			}
-			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
-			throw new Error(op.op);
+		removalDaemon(op => {
+			removed.push(op.checkout ?? "");
 		});
-		const repo = path.join(root, "removed");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("removed");
 		const baseDir = await plant(repo, "Removed", STALE, await deadPid());
 
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, "Removed");
@@ -166,8 +173,7 @@ describe("ovnfs checkout recovery", () => {
 			throw new Error(op.op);
 		});
 		vi.spyOn(isolationRunner, "vacateIsolationSlot").mockResolvedValue(undefined);
-		const repo = path.join(root, "stuck");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("stuck");
 		const baseDir = await plant(repo, "Stuck", STALE, await deadPid());
 		const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text();
 
@@ -179,90 +185,61 @@ describe("ovnfs checkout recovery", () => {
 		expect(await retainedDirs(baseDir)).toEqual([]);
 	});
 
-	it("keeps the checkout record when creation fails after the request may have reached the daemon", async () => {
+	it.each([
+		{
+			id: "LostReply",
+			createError: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+			removeError: Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" }),
+			match: /socket hang up/,
+			retained: true,
+		},
+		{
+			id: "Confirmed",
+			createError: new client.OvnfsError("invalid", "rejected"),
+			removeError: new client.OvnfsError("not_found", "missing"),
+			match: /ovnfs: invalid: rejected/,
+			retained: false,
+		},
+		{
+			id: "Collision",
+			createError: new client.OvnfsError("exists", "already exists"),
+			match: /ovnfs: exists: already exists/,
+			retained: false,
+		},
+	])("recovers the checkout record after $id", async row => {
 		const removed: string[] = [];
 		let requested = "";
 		mockDaemon(op => {
 			if (op.op === "new") {
 				requested = op.name ?? "";
-				throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+				throw row.createError;
 			}
-			if (op.op === "rm") {
-				removed.push(op.checkout ?? "");
-				throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
-			}
-			throw new Error(op.op);
+			if (op.op !== "rm") throw new Error(op.op);
+			removed.push(op.checkout ?? "");
+			if (row.removeError) throw row.removeError;
+			return {};
 		});
-		const repo = path.join(root, "lost");
-		await fs.mkdir(repo);
-		const agentId = "LostReply";
+		const repo = await makeRepo(row.id);
+		const baseDir = taskIsolationBaseDir(repo, row.id);
+		await expect(ovnfsWorkspace(COMMAND)(repo, row.id)).rejects.toThrow(row.match);
 
-		await expect(ovnfsWorkspace(COMMAND)(repo, agentId)).rejects.toThrow(/socket hang up/);
-
-		const baseDir = taskIsolationBaseDir(repo, agentId);
-		const record = await readRecord(baseDir);
-		expect(requested).toMatch(/^omp-lostreply-[0-9a-f]{6}$/);
-		expect(record).toEqual({ command: COMMAND, checkout: requested });
-		expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()).toBe(true);
-		expect(removed).toContain(requested);
-		await expect(releaseOvnfsCheckout(baseDir)).rejects.toThrow(/connection refused/);
-		expect(await readRecord(baseDir)).toEqual(record);
-	});
-
-	it("deletes the checkout record when creation fails and removal is confirmed", async () => {
-		const removed: string[] = [];
-		let requested = "";
-		mockDaemon(op => {
-			if (op.op === "new") {
-				requested = op.name ?? "";
-				throw new client.OvnfsError("invalid", "rejected");
-			}
-			if (op.op === "rm") {
-				removed.push(op.checkout ?? "");
-				throw new client.OvnfsError("not_found", "missing");
-			}
-			throw new Error(op.op);
-		});
-		const repo = path.join(root, "confirmed");
-		await fs.mkdir(repo);
-		const baseDir = taskIsolationBaseDir(repo, "Confirmed");
-
-		await expect(ovnfsWorkspace(COMMAND)(repo, "Confirmed")).rejects.toThrow(/ovnfs: invalid: rejected/);
-
-		expect(requested).toMatch(/^omp-confirmed-[0-9a-f]{6}$/);
-		expect(removed).toEqual([requested]);
-		await expect(fs.stat(baseDir)).rejects.toMatchObject({ code: "ENOENT" });
-	});
-
-	it("keeps the older checkout when creation is refused because its name already exists", async () => {
-		const removed: string[] = [];
-		let requested = "";
-		mockDaemon(op => {
-			if (op.op === "new") {
-				requested = op.name ?? "";
-				throw new client.OvnfsError("exists", "already exists");
-			}
-			if (op.op === "rm") {
-				removed.push(op.checkout ?? "");
-				return {};
-			}
-			throw new Error(op.op);
-		});
-		const repo = path.join(root, "collision");
-		await fs.mkdir(repo);
-		const baseDir = taskIsolationBaseDir(repo, "Collision");
-
-		await expect(ovnfsWorkspace(COMMAND)(repo, "Collision")).rejects.toThrow(/ovnfs: exists: already exists/);
-
-		expect(requested).toMatch(/^omp-collision-[0-9a-f]{6}$/);
-		expect(removed).toEqual([]);
-		await expect(fs.stat(baseDir)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(requested).toMatch(new RegExp(`^omp-${row.id.toLowerCase()}-[0-9a-f]{6}$`));
+		if (row.retained) {
+			expect(removed).toContain(requested);
+			const record = { command: COMMAND, checkout: requested };
+			expect(await readRecord(baseDir)).toEqual(record);
+			expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()).toBe(true);
+			await expect(releaseOvnfsCheckout(baseDir)).rejects.toThrow(/connection refused/);
+			expect(await readRecord(baseDir)).toEqual(record);
+		} else {
+			expect(removed).toEqual(row.removeError ? [requested] : []);
+			await expect(fs.stat(baseDir)).rejects.toMatchObject({ code: "ENOENT" });
+		}
 	});
 
 	it("removes a new slot when the daemon cannot start", async () => {
 		vi.spyOn(daemon, "startDaemon").mockRejectedValue(new Error("cannot run /opt/ovnfs/ovnfs"));
-		const repo = path.join(root, "no-daemon");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("no-daemon");
 		const baseDir = taskIsolationBaseDir(repo, "NoDaemon");
 
 		await expect(ovnfsWorkspace(COMMAND)(repo, "NoDaemon")).rejects.toThrow(/cannot run \/opt\/ovnfs\/ovnfs/);
@@ -273,17 +250,11 @@ describe("ovnfs checkout recovery", () => {
 	it("keeps the checkout record when closing a workspace cannot remove its checkout", async () => {
 		let failRemoval = false;
 		const removed: string[] = [];
-		mockDaemon(op => {
-			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
-			if (op.op === "rm") {
-				removed.push(op.checkout ?? "");
-				if (failRemoval) throw new client.OvnfsError("busy", "checkout is busy");
-				return {};
-			}
-			throw new Error(op.op);
+		removalDaemon(op => {
+			removed.push(op.checkout ?? "");
+			if (failRemoval) busy();
 		});
-		const repo = path.join(root, "cleanup");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("cleanup");
 		const agentId = "Cleanup";
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, agentId);
 		const baseDir = taskIsolationBaseDir(repo, agentId);
@@ -302,8 +273,7 @@ describe("ovnfs checkout recovery", () => {
 	});
 
 	it("records the spawning session on the checkout only for a daemon that takes it", async () => {
-		const repo = path.join(root, "session");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("session");
 		// A daemon without `new.session` refuses the unknown field, so it must not be sent.
 		for (const [agentId, features, recorded] of [
 			["New", ["new.session"], "parent-1"],
@@ -337,8 +307,7 @@ describe("ovnfs checkout recovery", () => {
 	}
 
 	it("starts from the checkout's capture only when the daemon can diff and reopen it", async () => {
-		const repo = path.join(root, "features");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("features");
 		captureDaemon(repo, ["diff.binary"], () => ({}));
 		expect((await ovnfsWorkspace(COMMAND)(repo, "Old")).start).toBeUndefined();
 
@@ -354,8 +323,7 @@ describe("ovnfs checkout recovery", () => {
 	});
 
 	it("records the start checkout a branch baseline opens until it is removed", async () => {
-		const repo = path.join(root, "start");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("start");
 		const removed: string[] = [];
 		const opened: DaemonOp[] = [];
 		let failRemoval = false;
@@ -424,31 +392,10 @@ describe("ovnfs checkout recovery", () => {
 			rootPatch: patch,
 			nestedPatches: [],
 		});
-		const succeeded: SingleResult = {
-			index: 0,
-			id: agentId,
-			agent: "task",
-			agentSource: "bundled",
-			task: "Do work",
-			assignment: "Do work",
-			exitCode: 0,
-			output: "done",
-			stderr: "",
-			truncated: false,
-			durationMs: 1,
-			tokens: 0,
-			requests: 0,
-		};
+		const succeeded = taskResult(agentId, "task", { output: "done", durationMs: 1, requests: 0 });
 		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(succeeded);
 		const result = await isolationRunner.runIsolatedSubprocess({
-			baseOptions: {
-				cwd: repo,
-				agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
-				task: "Do work",
-				index: 0,
-				id: agentId,
-				keepAlive: false,
-			},
+			baseOptions: executorOptions(agentId, { cwd: repo, keepAlive: false }),
 			context: { repoRoot: repo },
 			openWorkspace: ovnfsWorkspace(COMMAND),
 			agentId,
@@ -463,8 +410,7 @@ describe("ovnfs checkout recovery", () => {
 		"diff --git a/logo.bin b/logo.bin\nnew file mode 100644\nindex 0000000..1b2c3d4\nGIT binary patch\nliteral 3\nKcmZQzWMT#Y01f~L\n\nliteral 0\nHcmV?d00001\n\n";
 
 	it("hands the daemon's binary patch to a patch-mode run without taking a baseline", async () => {
-		const repo = path.join(root, "patch-run");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("patch-run");
 		const { result, captured, committed } = await runOnCheckout(repo, "PatchRun", "patch", binaryPatch);
 		expect(result.error).toBeUndefined();
 		expect(await Bun.file(result.patchPath ?? "").text()).toBe(binaryPatch);
@@ -473,8 +419,7 @@ describe("ovnfs checkout recovery", () => {
 	});
 
 	it("commits the daemon's patch on the baseline of a checkout reopened on the same capture", async () => {
-		const repo = path.join(root, "branch-run");
-		await fs.mkdir(repo);
+		const repo = await makeRepo("branch-run");
 		const { result, opened, captured, committed, baseline } = await runOnCheckout(
 			repo,
 			"BranchRun",

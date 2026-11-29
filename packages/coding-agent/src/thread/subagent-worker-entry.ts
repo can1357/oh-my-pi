@@ -22,6 +22,7 @@ import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
+import { captureCpuProfile } from "../debug/profiler";
 import { isThreadId, setCurrentThreadId } from "./identity";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
@@ -82,6 +83,7 @@ function start(init: SubagentWorkerInit): void {
 	});
 	link.handle("ping", nonce => link.callSync("ping", nonce));
 	link.handle("warmUp", options => warmUpSubagentWorker(options));
+	link.handle("debugProfile", seconds => captureCpuProfile(seconds));
 	const ready: SubagentWorkerReady = { type: "subagent-worker-ready" };
 	port.postMessage(ready);
 }
