@@ -617,6 +617,13 @@ pub fn structured_patch_hunk_rows<'a, T: LineToken + ?Sized>(
 	hunks
 }
 
+/// Word-character classification for `diff_words`, derived from jsdiff's
+/// `extendedWordChars`. It intentionally goes beyond strict jsdiff parity:
+/// Greek and Cyrillic letter ranges are added (and Greek punctuation such as
+/// U+037E and U+0387 stays excluded), because whole-word highlighting in the
+/// TUI and git app is more useful than the narrower jsdiff set for those
+/// scripts. The module's jsdiff-compatibility claim applies to tie-breaking
+/// and change coalescing, not to this table's exact membership.
 const fn is_word_char(cp: u32) -> bool {
 	matches!(cp,
 		0x30..=0x39 // 0-9
@@ -629,7 +636,7 @@ const fn is_word_char(cp: u32) -> bool {
 		| 0xF8..=0x2C6
 		| 0x2C8..=0x2D7
 		| 0x2DE..=0x2FF
-		| 0x370..=0x3FF // Greek
+		| 0x370..=0x37D | 0x388..=0x3FF // Greek letters (excludes U+037E, U+0387 punctuation)
 		| 0x400..=0x52F // Cyrillic + Cyrillic Supplement
 		| 0x1E00..=0x1EFF)
 }
@@ -1092,6 +1099,36 @@ mod tests {
 			"+c",
 			"\\ No newline at end of file"
 		]);
+	}
+
+	#[test]
+	fn word_diff_treats_greek_letters_as_word_chars() {
+		let words = |old: &str, new: &str| -> Vec<(String, bool, bool)> {
+			diff_words_u16(&u16s(old), &u16s(new))
+				.into_iter()
+				.map(|change| {
+					(String::from_utf16(&change.value).unwrap(), change.added, change.removed)
+				})
+				.collect()
+		};
+		assert_eq!(
+			words("Ο σκύλος γαβγίζει.", "Ο σκύλος γαυγίζει."),
+			vec![
+				("Ο σκύλος γα".into(), false, false),
+				("β".into(), false, true),
+				("υ".into(), true, false),
+				("γίζει.".into(), false, false),
+			]
+		);
+		// Greek punctuation (ano teleia, U+0387) is not a word char.
+		assert_eq!(
+			words("σα·τα", "σα τα"),
+			vec![
+				("σα".into(), false, false),
+				("·".into(), false, true),
+				(" τα".into(), true, false),
+			]
+		);
 	}
 
 	#[test]

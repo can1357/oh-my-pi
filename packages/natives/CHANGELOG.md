@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Word diff now treats Greek and Cyrillic letters as word characters, so changed words are highlighted whole instead of character-by-character in the TUI and git app. Greek punctuation (such as the ano teleia U+0387) still separates words.
+
 ### Added
 
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, including tool-call arguments as their `JSON.stringify` text.
