@@ -10,8 +10,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
 
 const primary = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const fallback = getBundledModel("openai", "gpt-4o-mini")!;
@@ -36,7 +36,7 @@ describe("compaction releases primary-session refusal fallback pins", () => {
 
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-compaction-refusal-release-");
-		await initTheme();
+		initTheme();
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
@@ -100,6 +100,7 @@ describe("compaction releases primary-session refusal fallback pins", () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"compaction.methodOrder": ["soft"],
+			"compaction.idleMethodOrder": ["soft"],
 			"compaction.keepRecentTokens": 1,
 			"compaction.autoContinue": false,
 			"retry.baseDelayMs": 5,
