@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { listSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { listSessions, listSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const SESSION_DIR = "/sessions/project";
@@ -35,6 +35,52 @@ describe("session listing scan cache", () => {
 		const second = await listSessions(SESSION_DIR, storage);
 		expect(readSpy).toHaveBeenCalledTimes(1);
 		expect(second).toEqual(first);
+	});
+
+	it("opens on recent unindexed rows, then reuses a large directory's prompts on reopen", async () => {
+		const storage = new MemorySessionStorage();
+		const pinned = new Set<string>();
+		// Just over the old cache's 4096-file limit; only a few hundred bytes per file.
+		const count = 4100;
+		for (let i = 0; i < count; i++) writeSession(storage, `${SESSION_DIR}/${i}.jsonl`, `prompt ${i}`);
+		const readSpy = spyOn(storage, "readTextSlices");
+		const first = await listSessionsForPicker(SESSION_DIR, storage, pinned);
+		expect(first.sessions.length).toBeGreaterThan(0);
+		expect(first.sessions.length).toBeLessThan(count);
+		const full = await first.complete;
+		expect(full).toHaveLength(count);
+		expect(readSpy).toHaveBeenCalledTimes(count);
+
+		const revisedPath = `${SESSION_DIR}/0.jsonl`;
+		writeSession(storage, revisedPath, "update this session");
+		const reopened = await listSessionsForPicker(SESSION_DIR, storage, pinned);
+		expect(reopened.sessions.find(s => s.path === `${SESSION_DIR}/17.jsonl`)?.firstMessage).toBe("prompt 17");
+		const revised = await reopened.complete;
+		expect(revised.find(s => s.path === revisedPath)?.firstMessage).toBe("update this session");
+		expect(revised).toHaveLength(count);
+		expect(readSpy).toHaveBeenCalledTimes(count + 1);
+	});
+
+	it("does not report an empty scope when recent files are all hidden", async () => {
+		const storage = new MemorySessionStorage();
+		const older = `${SESSION_DIR}/older.jsonl`;
+		const clock = spyOn(Date, "now").mockReturnValue(1);
+		try {
+			writeSession(storage, older, "still resumable");
+			clock.mockReturnValue(2);
+			for (let i = 0; i < 64; i++) {
+				storage.writeTextSync(
+					`${SESSION_DIR}/${i}.jsonl`,
+					`${JSON.stringify({ type: "session", id: `stub-${i}` })}\n`,
+				);
+			}
+		} finally {
+			clock.mockRestore();
+		}
+
+		const listing = await listSessionsForPicker(SESSION_DIR, storage, new Set());
+		expect(listing.sessions.map(s => s.path)).toEqual([older]);
+		expect((await listing.complete).map(s => s.path)).toEqual([older]);
 	});
 
 	it("invalidates when the file's size changes", async () => {

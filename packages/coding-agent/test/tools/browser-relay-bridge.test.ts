@@ -3730,6 +3730,14 @@ describe("RelayBridge page overlay", () => {
 			access: "control" as const,
 		};
 		const installs = [{ dir: "/Users/me/omp-extension", version: "15.0.0", missing: false }];
+		const past = {
+			path: "/s/chat.jsonl",
+			id: "s-1",
+			cwd: "/Users/me/tmp",
+			title: null,
+			prompt: "Find my orders",
+			modified: 1,
+		};
 		const bridge = new RelayBridge({
 			panelSources: {
 				listHosts: async () => [host],
@@ -3738,6 +3746,7 @@ describe("RelayBridge page overlay", () => {
 					return "https://my.omp.sh/#room=abc&token=def";
 				},
 				installs: async () => installs,
+				pastSessions: async cwds => (cwds.includes("~/tmp") ? [past] : []),
 			},
 		});
 		const ext = new FakeExtSocket();
@@ -3748,6 +3757,8 @@ describe("RelayBridge page overlay", () => {
 		call(2, { op: "collabLink", instanceId: "host-1" });
 		call(3, { op: "collabLink", instanceId: "gone" });
 		call(4, { op: "installs" });
+		call(5, { op: "pastSessions", cwds: ["~", "~/tmp"] });
+		call(6, { op: "pastSessions" });
 		await flush();
 		const results = ext.messages.flatMap(msg => (msg.t === "callResult" ? [msg] : [])).sort((a, b) => a.id - b.id);
 		const { participants: _participants, relayConnected: _relayConnected, ...panelHost } = host;
@@ -3756,6 +3767,8 @@ describe("RelayBridge page overlay", () => {
 			{ t: "callResult", id: 2, ok: true, result: { url: "https://my.omp.sh/#room=abc&token=def" } },
 			{ t: "callResult", id: 3, ok: false, error: "no active Collab host matches gone" },
 			{ t: "callResult", id: 4, ok: true, result: installs },
+			{ t: "callResult", id: 5, ok: true, result: [past] },
+			{ t: "callResult", id: 6, ok: false, error: "pastSessions requires the cwds to list" },
 		]);
 	});
 });

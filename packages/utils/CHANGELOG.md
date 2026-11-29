@@ -6,6 +6,21 @@
 
 - `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) and `~`-prefixed paths (expanded via the shared `expandTilde`, including `~user/`, while a bare `~name` stays literal); relative values still resolve against home. The uninstaller `--purge` and the native crash reporter honor the same root ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
 
+### Breaking Changes
+
+- Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine: `{% if %}`, `{% for %}`, `{{ value | filter }}`; `prompt.registerHelper`, partials and `{{{ }}}` are gone, a value that is `undefined` throws unless the render is lenient, and interpolated values are no longer reformatted.
+
+### Added
+
+- Added `prompt.fragment`, `prompt.doc` and named `{% block %}` anchors for composing prompts from fragments, plus `prompt.filter` for custom template filters.
+- Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
+
+- Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- Fixed `readSalvageableRows()` so recovery from a damaged store preserves readable input history, session titles, and recaps even when those records lie between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

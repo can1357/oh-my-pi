@@ -8,7 +8,7 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { parseCpuProfile, renderCpuProfile } from "@oh-my-pi/pi-coding-agent/utils/cpuprofile";
+import { cpuProfileToFolded, parseCpuProfile, renderCpuProfile } from "@oh-my-pi/pi-coding-agent/utils/cpuprofile";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function frame(functionName: string, url?: string, lineNumber?: number) {
@@ -102,6 +102,25 @@ describe("renderCpuProfile", () => {
 		expect(fromHits).toContain("On-CPU total: 0.09 s (85.0% of wall clock)");
 		expect(fromHits).toContain("    50.0  58.8%  layout (…/app/src/render.ts:6)");
 		expect(fromHits).not.toContain("samples (avg interval");
+	});
+});
+
+describe("cpuProfileToFolded", () => {
+	it("emits one root-to-leaf stack per sampled node, in self µs, without (root) or idle", () => {
+		const main = "main (…/app/src/index.ts:10)";
+		const render = "render (…/app/src/render.ts:2)";
+		const layout = "layout (…/app/src/render.ts:6)";
+		expect(cpuProfileToFolded(FIXTURE)?.trimEnd().split("\n").sort()).toEqual(
+			[
+				`${main} 2000`,
+				`${main};${render} 5000`,
+				`${main};${render};${layout} 30000`,
+				`${main};${render};${layout};${layout} 20000`,
+				`${main};parse (…/app/src/parse.ts:4) 25000`,
+				"(garbage collector) 3000",
+			].sort(),
+		);
+		expect(cpuProfileToFolded("not json")).toBeNull();
 	});
 });
 

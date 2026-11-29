@@ -13,10 +13,6 @@ import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" wit
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 
-const COMPACTION_SUMMARY_TEMPLATE = compactionSummaryContextPrompt;
-const HANDOFF_SUMMARY_TEMPLATE = handoffSummaryContextPrompt;
-const BRANCH_SUMMARY_TEMPLATE = branchSummaryContextPrompt;
-
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
@@ -110,11 +106,11 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 }
 
 export function renderBranchSummaryContext(summary: string): string {
-	return prompt.render(BRANCH_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(branchSummaryContextPrompt, { summary });
 }
 
 export function renderCompactionSummaryContext(summary: string): string {
-	return prompt.render(COMPACTION_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(compactionSummaryContextPrompt, { summary });
 }
 /**
  * Wrap a handoff document for injection into the successor context. Unlike the
@@ -124,7 +120,7 @@ export function renderCompactionSummaryContext(summary: string): string {
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {
-	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(handoffSummaryContextPrompt, { summary });
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {

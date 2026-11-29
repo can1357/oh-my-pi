@@ -18,6 +18,7 @@ import {
 	getRowByRowId,
 	getTableSchema,
 	isSqliteFile,
+	formatRemainingRows,
 	listTables,
 	MAX_RAW_QUERY_ROWS,
 	openSqliteReadConnection,
@@ -49,7 +50,7 @@ export async function resolveSqliteReadPath(
 ): Promise<ResolvedSqliteReadPath | null> {
 	const candidates = parseSqlitePathCandidates(readPath);
 	for (const candidate of candidates) {
-		let absolutePath = resolveReadPath(candidate.sqlitePath, session.cwd);
+		let absolutePath = await resolveReadPath(candidate.sqlitePath, session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		try {
@@ -93,7 +94,7 @@ export async function resolveSqliteReadPath(
 
 	// A SQLite file without a database extension is recognized by its header alone.
 	for (const candidate of parseSqliteSelectorBoundaryCandidates(readPath)) {
-		const absolutePath = resolveReadPath(candidate.sqlitePath, session.cwd);
+		const absolutePath = await resolveReadPath(candidate.sqlitePath, session.cwd);
 		const stat = await Bun.file(absolutePath)
 			.stat()
 			.catch(() => null);
@@ -148,9 +149,9 @@ export async function readSqlite(
 					columns: sampleRows.columns,
 					rows: sampleRows.rows,
 				});
-				if (sampleRows.rows.length < sampleRows.totalCount) {
-					const remaining = sampleRows.totalCount - sampleRows.rows.length;
-					output += `\n[${remaining} more rows; append :${selector.table}?limit=20&offset=${sampleRows.rows.length} to the database path to continue]`;
+				const remaining = formatRemainingRows(sampleRows.totalCount, sampleRows.rows.length);
+				if (remaining !== null) {
+					output += `\n[${remaining}; append :${selector.table}?limit=20&offset=${sampleRows.rows.length} to the database path to continue]`;
 				}
 				return toolResult<ReadToolDetails>(details)
 					.text(prependSuffixResolutionNotice(output, resolvedSqlitePath.suffixResolution))
@@ -202,7 +203,7 @@ export async function readSqlite(
 			case "raw": {
 				const result = executeReadQuery(db, selector.sql, selector.page);
 				let output = renderTable(result.columns, result.rows, {
-					totalCount: result.rows.length,
+					totalCount: { kind: "exact", rows: result.rows.length },
 					offset: 0,
 					limit: result.rows.length || DEFAULT_MAX_LINES,
 					table: "query",

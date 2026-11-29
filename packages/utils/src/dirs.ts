@@ -677,6 +677,11 @@ export function getReportsDir(): string {
 	return dirs.rootSubdir("reports", "state");
 }
 
+/** Get the debug signal directory (~/.omp/debug): `omp debug` request and result files, keyed by pid. */
+export function getDebugSignalDir(): string {
+	return dirs.rootSubdir("debug", "state");
+}
+
 /**
  * Get the self-update state directory (~/.omp/update): the background
  * auto-update's status file and worker log, and the lock that keeps two
