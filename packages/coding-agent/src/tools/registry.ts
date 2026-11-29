@@ -314,6 +314,8 @@ export interface ToolSession {
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
+	/** Disable checkpoint/rewind pairing for a frontmatter allowlist. */
+	strictToolAllowlist?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**
@@ -722,12 +724,8 @@ async function buildBuiltinToolPlan(
 	// unreachable, in which case eval dispatches exclusively to the others.
 	const allowEval = effectivePythonAllowed || allowJs;
 
-	// Checkpoint and rewind are a pair: listing one without the other strands
-	// the agent (it can checkpoint but not rewind, or vice versa). Auto-include
-	// the sister tool so a one-sided frontmatter `tools:` entry still works.
-	// Unlike the AST/auto-learn convenience auto-includes below, this is a
-	// safety pairing — it applies to restricted sessions too.
-	if (requestedTools && cfgCheckpointEnabled.get(session.settings)) {
+	// Pair checkpoint and rewind unless the child uses a hard frontmatter allowlist.
+	if (requestedTools && !session.strictToolAllowlist && cfgCheckpointEnabled.get(session.settings)) {
 		if (requestedTools.includes("checkpoint") && !requestedTools.includes("rewind")) {
 			requestedTools.push("rewind");
 		} else if (requestedTools.includes("rewind") && !requestedTools.includes("checkpoint")) {

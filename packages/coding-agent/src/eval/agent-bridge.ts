@@ -2,6 +2,7 @@
  * Host-side handler for the eval `agent()` helper.
  */
 import { type } from "@oh-my-pi/omptype";
+import { resolveExactModelIdentity } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
@@ -110,18 +111,9 @@ function trimToUndefined(value: string | undefined): string | undefined {
 	return trimmed ? trimmed : undefined;
 }
 
-function resolveServedModelFamily(resolvedModel: string | undefined, session: ToolSession): string | undefined {
-	if (!resolvedModel) return undefined;
-	const model = session.modelRegistry?.getAvailable().find(candidate => {
-		const selector = `${candidate.provider}/${candidate.id}`;
-		return (
-			resolvedModel === selector ||
-			resolvedModel.startsWith(`${selector}:`) ||
-			resolvedModel.startsWith(`${selector}@`)
-		);
-	});
-	if (!model) return undefined;
-	return model.identity.class === "unknown" ? model.provider.toLowerCase() : model.identity.class;
+function resolveServedModelFamily(resolvedModelIdentity: string | undefined, session: ToolSession): string | undefined {
+	if (!resolvedModelIdentity || !session.modelRegistry) return undefined;
+	return resolveExactModelIdentity(resolvedModelIdentity, session.modelRegistry)?.identity.family;
 }
 
 function buildSubagentFailureMessage(agentName: string, result: SingleResult): string {
@@ -171,7 +163,7 @@ async function buildEvalAgentResult(
 	const schemaMode = structured ? structuredOutput?.mode : undefined;
 	const schemaStatus = structuredOutput?.status === "unavailable" ? undefined : structuredOutput?.status;
 	const model = result.resolvedModel;
-	const family = resolveServedModelFamily(result.resolvedModel, session);
+	const family = resolveServedModelFamily(result.resolvedModelIdentity, session);
 	const nestedPatches = result.nestedPatches?.length ? result.nestedPatches : undefined;
 	const isolationSummary = mergeSummary ? mergeSummary.trim() : undefined;
 	return {
