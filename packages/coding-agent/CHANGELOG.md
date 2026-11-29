@@ -31,6 +31,7 @@
 - Ask forms and ask dialogs no longer grow past the rows that the status row, the composer and the widgets below it leave on screen. Their title and first lines were pushed above the top of the terminal, where scrolling could not reach them ([#20816](https://github.com/can1357/oh-my-pi/issues/20816), [#20788](https://github.com/can1357/oh-my-pi/pull/20788) by [@jaredlyon](https://github.com/jaredlyon))
 - Fixed finished subagents, `/new` and advisor restarts keeping file snapshots in native memory until garbage collection ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
 - Fixed a session that restored a web-search model (`web/exa`) and failed on its next turn with `Unhandled API in mapOptionsForApi: web-search`; it now restores its default model ([#17314](https://github.com/can1357/oh-my-pi/issues/17314), [#20383](https://github.com/can1357/oh-my-pi/pull/20383) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Fixed SQL and Redis sessions reporting `Session file changed before rewrite` and refusing later writes when an entry was recorded during a transcript rewrite ([#20740](https://github.com/can1357/oh-my-pi/pull/20740) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 
