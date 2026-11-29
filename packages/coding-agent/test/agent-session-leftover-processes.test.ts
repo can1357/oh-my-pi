@@ -7,13 +7,13 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { BASH_SESSION_ENV } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
+import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { cfgBashReapBackground } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { listProcessesWithEnv, processInfo } from "@oh-my-pi/pi-natives";
+import { listProcessesWithEnvPrefix, processInfo } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -80,7 +80,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const result = await executeBash(script, {
 			cwd: tempDir.path(),
 			sessionKey: sessionId,
-			env: { [BASH_SESSION_ENV]: sessionId },
+			env: { [BASH_SESSION_ENV]: bashSessionTag(sessionId) },
 			timeout: 10_000,
 		});
 		expect(result.exitCode).toBe(0);
@@ -90,7 +90,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	function sessionProcesses() {
 		const sessionId = sessionManager.getSessionId();
 		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
-		return [...listProcessesWithEnv(BASH_SESSION_ENV, sessionId), ...processInfo(held)];
+		const tag = bashSessionTag(sessionId);
+		const tagged = listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
+		return [...tagged, ...processInfo(held)];
 	}
 
 	async function pidOf(match: (command: string) => boolean, what: string): Promise<number> {
@@ -277,6 +279,39 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		await session.dispose();
 		await waitFor(() => !alive(plain), "the unregistered leftover to die");
 		expect([alive(sub), alive(subChild)]).toEqual([true, true]);
+	});
+
+	it("leaves a tagged leaf under an untagged intermediate of a service alone", async () => {
+		const toolSession = { cwd: tempDir.path(), getSessionId: () => sessionManager.getSessionId() } as ToolSession;
+		const session = createSession({ toolSession });
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const dir = tempDir.path();
+		const bun = `'${process.execPath}'`;
+		// service (tagged) -> untagged wrapper (its env stripped, as macOS hides Apple-signed
+		// binaries) -> tagged leaf the env scan sees but the tagged chain misses.
+		await Bun.write(
+			path.join(dir, "service-tree.ts"),
+			"const env: Record<string, string | undefined> = { ...process.env };\n" +
+				"const sid = env.OMP_BASH_SESSION;\n" +
+				"delete env.OMP_BASH_SESSION;\n" +
+				`Bun.spawn(["sh", "-c", \`OMP_BASH_SESSION='\${sid}' ${bun} \${import.meta.dir}/sleeper.ts svc-leaf >/dev/null 2>&1\`], { env, stdio: ["ignore", "ignore", "ignore"] });\n` +
+				"await Bun.sleep(300_000);\n",
+		);
+		await Bun.write(path.join(dir, "sleeper.ts"), "await Bun.sleep(300_000);\n");
+		await runTagged(`${bun} service-tree.ts >/dev/null 2>&1 &`);
+		const service = await pidOf(command => command.endsWith("service-tree.ts"), "the service tree root");
+		const leaf = await pidOf(command => command.endsWith("sleeper.ts svc-leaf"), "the wrapped leaf");
+		// The untagged wrapper between them, for cleanup.
+		spawned.push(processInfo([leaf])[0]?.ppid ?? 0);
+		expect(processInfo([leaf])[0]?.ppid).not.toBe(service);
+		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [service] } as UnitSnapshot]);
+
+		textOnlyStop(session);
+		await session.waitForIdle();
+		expect(reminders()).toEqual([]);
+
+		await session.dispose();
+		expect(alive(leaf)).toBe(true);
 	});
 
 	it("does not remind subagents", async () => {

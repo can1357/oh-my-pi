@@ -562,4 +562,52 @@ describe("AgentSession session stats", () => {
 		expect(inlineTokens).toBeGreaterThanOrEqual(promptTokens);
 		expect(session.getContextUsage()?.tokens).toBe(inlineTokens - schemaTokens);
 	});
+
+	it("does not recount tool results a rebuilt Cursor turn's usage already holds", () => {
+		// Cursor ran the turn's tools server-side, so its reported context holds
+		// their results, which the host stored after the turn (#20510).
+		const target = model();
+		const calls = Array.from({ length: 37 }, (_, i) => ({
+			type: "toolCall" as const,
+			id: `t${i}`,
+			name: "bash",
+			arguments: {},
+		}));
+		const turn: AssistantMessage = {
+			role: "assistant",
+			content: [...calls, { type: "text", text: "done" }],
+			api: "cursor-agent",
+			provider: "cursor",
+			model: "gemini-4-neon",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				contextTokens: 183_384,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1_000,
+			completedAt: 100_000,
+		};
+		const messages: Message[] = [
+			{ role: "user", content: "go", timestamp: 999 },
+			turn,
+			...calls.map(call => ({
+				role: "toolResult" as const,
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text" as const, text: "x".repeat(13_558) }],
+				isError: false,
+				timestamp: 2_000,
+			})),
+		];
+		const sessionManager = SessionManager.inMemory();
+		for (const message of messages) sessionManager.appendMessage(message);
+		session = createStatsSession(sessionManager, target);
+
+		expect(session.getContextUsage()?.tokens).toBe(183_384);
+	});
 });
