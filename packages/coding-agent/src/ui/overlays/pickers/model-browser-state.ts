@@ -17,6 +17,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getFactoryDroidCreditRate } from "@oh-my-pi/pi-catalog/models";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -26,7 +27,6 @@ import {
 	buildSearchAffinity,
 	formatCostDetail,
 	formatCostPair,
-	fuzzyHits,
 	type HeldRole,
 	hasTieredPerf,
 	heldRoles,
@@ -38,6 +38,7 @@ import {
 	type ModelBrowserPerf,
 	type ModelBrowserSource,
 	ModelItemRanker,
+	type ModelSearchIndex,
 	measuredPerf,
 	modelIdentityKey,
 	modelSearchText,
@@ -55,7 +56,8 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
-import { fuzzyRank } from "../../../utils/fuzzy";
+import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
@@ -192,6 +194,7 @@ export interface ModelRowView {
 	readonly selector: string;
 	readonly provider: string;
 	readonly id: string;
+	readonly displayName?: string;
 	readonly labelColor?: string;
 	readonly current: boolean;
 	/** The context window the session exceeds (`4.1k`); undefined when it fits. */
@@ -251,6 +254,7 @@ export interface PickerCatalogue {
 
 /** Options of a {@link ModelBrowserState}. */
 export interface ModelBrowserOptions {
+	readonly searchIndex?: ModelSearchIndex;
 	/** Rows lead with a dim `provider/` (default true). */
 	readonly showProvider?: boolean;
 	/** Session tokens: rows whose window is smaller are flagged (when {@link markOverContext}). */
@@ -285,6 +289,7 @@ export class ModelBrowserState {
 	readonly #contextTokens: number;
 	readonly #emptyText: (() => string | undefined) | undefined;
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
+	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
 	/** When the earliest dated credit card of a listed model takes effect (the `free` search word follows it). */
 	#nextCreditChange = Number.POSITIVE_INFINITY;
@@ -305,6 +310,7 @@ export class ModelBrowserState {
 
 	constructor(source: ModelBrowserSource, options: ModelBrowserOptions = {}) {
 		this.source = source;
+		this.#searchIndex = options.searchIndex;
 		this.#showProvider = signal(options.showProvider ?? true);
 		this.#markOverContext = signal(options.markOverContext ?? false);
 		const tokens = options.currentContextTokens ?? 0;
@@ -691,6 +697,7 @@ export class ModelBrowserState {
 			provider: item.provider,
 			id: item.id,
 			...(item.labelColor ? { labelColor: item.labelColor } : {}),
+			...(providerEntry(item.provider)?.useModelNamesInPicker ? { displayName: model.name } : {}),
 			current: item.selector === this.#current(),
 			...(this.isOverContext(item) ? { overContext: tokenCount(window) } : {}),
 			...(intelligenceOf(model) !== undefined ? { intelligence: intelligenceOf(model) } : {}),
@@ -745,8 +752,9 @@ export class ModelBrowserState {
 
 	// ─── Picker (`picker` kind) ─────────────────────────────────────────────
 
-	/** A picker row's label: the model id, after `provider/` unless the provider shows as a logo. */
+	/** A picker row's name, or its ID with an optional provider prefix. */
 	pickerLabel(item: ModelBrowserItem): string {
+		if (providerEntry(item.provider)?.useModelNamesInPicker) return item.model.name;
 		return item.provider === "" || !this.#pickerProvider() ? item.id : item.selector;
 	}
 
@@ -934,7 +942,11 @@ export class ModelBrowserState {
 					const provider = (rest[start] as ModelBrowserItem).provider;
 					let end = start + 1;
 					while (end < rest.length && (rest[end] as ModelBrowserItem).provider === provider) end++;
-					order.push({ group: `provider:${provider}:${start}`, label: provider, count: end - start });
+					order.push({
+						group: `provider:${provider}:${start}`,
+						label: connectedProviderName(provider),
+						count: end - start,
+					});
 					push(rest.slice(start, end));
 					start = end;
 				}
@@ -979,8 +991,9 @@ export class ModelBrowserState {
 	// ─── Internals ──────────────────────────────────────────────────────────
 
 	#scopedHits(item: ModelBrowserItem, provider: string, model: string): [number, number][] | undefined {
+		const label = this.pickerLabel(item);
+		if (label !== item.selector) return fuzzyHits(label, model);
 		const idHits = fuzzyHits(item.id, model) ?? [];
-		if (this.pickerLabel(item) === item.id) return idHits.length > 0 ? idHits : undefined;
 		const offset = item.provider.length + 1;
 		const ranges = [
 			...(fuzzyHits(item.provider, provider) ?? []),
@@ -1034,8 +1047,10 @@ export class ModelBrowserState {
 	#rank(query: string): BrowserRow[] {
 		const items = this.#items.peek();
 		const models = items.filter((row): row is ModelBrowserItem => !isSeparator(row));
-		if (this.#preserveOrder.peek())
-			return this.#withSeparator(fuzzyRank(models, query, modelSearchText).map(r => r.item));
+		if (this.#preserveOrder.peek()) {
+			const matches = this.#searchIndex?.rank(models, query) ?? fuzzyRank(models, query, modelSearchText);
+			return this.#withSeparator(matches.map(r => r.item));
+		}
 		let cached = this.#ranker;
 		if (cached?.source !== items || cached.affinity !== this.#affinity) {
 			cached = {
@@ -1049,7 +1064,7 @@ export class ModelBrowserState {
 			};
 			this.#ranker = cached;
 		}
-		return this.#withSeparator(cached.ranker.rank(query));
+		return this.#withSeparator(cached.ranker.rank(query, this.#searchIndex));
 	}
 
 	/** Recompute the visible rows; the selection lands on `preferred` when listed, else the first model. */
