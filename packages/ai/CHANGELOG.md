@@ -20,6 +20,8 @@
 - Anthropic sessions now avoid rebuilding the entire prompt cache when a tool-heavy turn follows a pause of more than about 4.5 minutes ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98)).
 - Z.AI account ranking now handles usage reports with multiple quota meters or missing absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Opening the credential store at startup no longer fails with `database is locked` when another process is writing to the agent database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- OpenAI relays no longer show Fast mode as blocked when they echo a different tier ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Reject malformed priority entitlement in usage reports so it cannot break Fast mode status ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
 
 ## [19.3.0] - 2026-11-28
 

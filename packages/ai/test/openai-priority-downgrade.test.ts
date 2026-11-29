@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { markOpenAIPriorityDowngrade } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 function message(): AssistantMessage {
 	return {
@@ -22,7 +23,26 @@ function message(): AssistantMessage {
 	};
 }
 
-const openai = { provider: "openai" as const };
+function responsesModel<TApi extends "openai-responses" | "openai-codex-responses">(
+	api: TApi,
+	provider: string,
+	baseUrl: string,
+) {
+	return buildModel({
+		id: "gpt-5.2",
+		name: "GPT-5.2",
+		api,
+		provider,
+		baseUrl,
+		input: ["text"],
+		reasoning: true,
+		contextWindow: 128_000,
+		maxTokens: 16_000,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+}
+
+const openai = responsesModel("openai-responses", "openai", "https://api.openai.com/v1");
 
 describe("markOpenAIPriorityDowngrade", () => {
 	it("marks a priority request served at a lower tier", () => {
@@ -49,17 +69,17 @@ describe("markOpenAIPriorityDowngrade", () => {
 		expect(output.disabledFeatures).toBeUndefined();
 	});
 
-	it("ignores relays whose echoed tier is not OpenAI's", () => {
+	it("ignores a default-tier echo from a base URL override on the OpenAI provider", () => {
 		const output = message();
-		markOpenAIPriorityDowngrade({ provider: "openrouter" }, output, "default", "priority");
+		const relay = responsesModel("openai-responses", "openai", "https://relay.example/v1");
+		markOpenAIPriorityDowngrade(relay, output, "default", "priority");
 		expect(output.disabledFeatures).toBeUndefined();
 	});
 
 	it("ignores the Codex endpoint, whose tier echo is not authoritative", () => {
-		// Codex answers `service_tier` with a value unrelated to what it served,
-		// so marking on it reports every Codex turn as refused.
 		const output = message();
-		markOpenAIPriorityDowngrade({ provider: "openai-codex" }, output, "default", "priority");
+		const codex = responsesModel("openai-codex-responses", "openai-codex", "https://chatgpt.com/backend-api");
+		markOpenAIPriorityDowngrade(codex, output, "default", "priority");
 		expect(output.disabledFeatures).toBeUndefined();
 	});
 
