@@ -63,6 +63,7 @@ import {
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
 import type { SessionEntry } from "../session/session-entries";
+import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
 	SESSION_STATE_READERS as read,
@@ -74,7 +75,11 @@ import {
 	type SessionRunState,
 	type SessionSettingsSource,
 	type SessionViewState,
+	diffWireValue,
+	meteredDelta,
+	type TokenRateUpdate,
 	toWireData,
+	type WireStreamUpdate,
 } from "./session-mirror";
 
 /** Full state of a local session, as published to main. */
@@ -218,6 +223,11 @@ export class SessionPublisher {
 	#entriesRevision = 0;
 	#scheduled = false;
 	#closed = false;
+	/** Meter revision and open-bucket length main's tok/s mirror was last brought to (this watch). */
+	#rateRevision = -1;
+	#ratePending = 0;
+	/** Streaming assistant message main last received in an event (this watch); updates patch it. */
+	#streamBase: AgentMessage | undefined;
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
@@ -290,6 +300,7 @@ export class SessionPublisher {
 		}
 		this.#view = undefined;
 		this.#viewSources = undefined;
+		this.#streamBase = undefined;
 	}
 
 	/** Post `closed` and stop observing the session. Idempotent. */
@@ -323,14 +334,41 @@ export class SessionPublisher {
 		}
 		if (!tick || this.#scheduled) this.flush();
 		try {
-			this.#bridge.remote.notify("event", this.#key, toWireData(event));
+			this.#bridge.remote.notify("event", this.#key, this.#wireEvent(event), this.#tokenRateUpdate(event));
 		} catch (error) {
+			// Main may have missed a tok/s update or a stream patch: send both in full with the next event.
+			this.#rateRevision = -1;
+			this.#streamBase = undefined;
 			logger.warn("SessionPublisher failed to forward an event", {
 				key: this.#key,
 				type: event.type,
 				error: String(error),
 			});
 		}
+	}
+
+	/** `event` as forwarded: a streamed update patches the message main received last. */
+	#wireEvent(event: AgentSessionEvent): AgentSessionEvent | WireStreamUpdate {
+		switch (event.type) {
+			case "message_start":
+				this.#streamBase = event.message.role === "assistant" ? event.message : undefined;
+				break;
+			case "message_update": {
+				const base = this.#streamBase;
+				this.#streamBase = event.message;
+				const { partial, ...delta } = event.assistantMessageEvent as { partial?: unknown };
+				if (!base || partial !== event.message) break;
+				return {
+					type: "message_update",
+					assistantMessageEvent: toWireData(delta),
+					patch: diffWireValue(base, event.message) ?? { o: {} },
+				};
+			}
+			case "message_end":
+				this.#streamBase = undefined;
+				break;
+		}
+		return toWireData(event);
 	}
 
 	/**
@@ -358,6 +396,27 @@ export class SessionPublisher {
 		}
 		for (const message of candidates) if (!dropped.has(message)) Reflect.set(message, kQueuedMessageClaimed, true);
 		return [...dropped];
+	}
+
+	/** The session meter's snapshot, recorded as main's mirror state. */
+	#tokenRateSnapshot(): TokenRateSnapshot {
+		const meter = this.session.tokenRate;
+		this.#rateRevision = meter.revision;
+		this.#ratePending = meter.pending.length;
+		return meter.snapshot();
+	}
+
+	/** What main's tok/s mirror lacks after `event`, recorded as sent; see {@link TokenRateUpdate}. */
+	#tokenRateUpdate(event: AgentSessionEvent): TokenRateUpdate | undefined {
+		const meter = this.session.tokenRate;
+		if (meter.revision !== this.#rateRevision) return this.#tokenRateSnapshot();
+		const pending = meter.pending;
+		const from = this.#ratePending;
+		if (pending.length === from) return undefined;
+		this.#ratePending = pending.length;
+		const delta = meteredDelta(event);
+		if (delta !== undefined && delta.length === pending.length - from && pending.startsWith(delta, from)) return true;
+		return pending.slice(from);
 	}
 
 	#onRunState(state: SessionRunState): void {
@@ -428,7 +487,7 @@ export class SessionPublisher {
 				...next,
 				activeToolExecutionUpdates: toWireData([...this.session.activeToolExecutionUpdates()]),
 			};
-			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta());
+			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta(), this.#tokenRateSnapshot());
 			return;
 		}
 		const patch: Partial<SessionViewState> = {};

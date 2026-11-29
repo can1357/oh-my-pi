@@ -278,9 +278,9 @@ describe("focused view of a worker-homed agent session", () => {
 		const remote = mirrorOf("W1");
 		const applyView = remote.applyView.bind(remote);
 		const snapshots: Array<SessionEntriesDelta | undefined> = [];
-		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries) => {
+		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries, tokenRate) => {
 			snapshots.push(entries);
-			applyView(state, entries);
+			applyView(state, entries, tokenRate);
 		});
 		cleanups.push(() => onView.mockRestore());
 		const view = focusHarness();
