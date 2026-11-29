@@ -46,6 +46,9 @@ import type { DaemonStore, StoredChildFds, StoredCompletionState, StoredUnit } f
 const MAX_LOG_BYTES = 25 * 1024 * 1024;
 const LOG_READ_BYTES = 2 * 1024 * 1024;
 const READINESS_BUFFER_CHARS = 64 * 1024;
+const DETACHED_READ_BYTES = 32 * 1024;
+const DETACHED_TAIL_BYTES = READINESS_BUFFER_CHARS * 4;
+const DETACHED_TUNNEL_DRAIN_MS = 2_000;
 const RESTART_MAX_DELAY_MS = 30_000;
 const RESTART_BACKOFF_BASE_MS = 1_000;
 /** Uptime after which a crash no longer counts toward the restart backoff. */
@@ -179,12 +182,12 @@ function copySnapshot(snapshot: UnitSnapshot): UnitSnapshot {
 
 async function fileTextSlice(filePath: string, head: boolean): Promise<string> {
 	try {
-		const stat = await fsp.stat(filePath);
-		const file = Bun.file(filePath);
-		if (stat.size <= LOG_READ_BYTES) return await file.text();
-		return head
-			? await file.slice(0, LOG_READ_BYTES).text()
-			: await file.slice(Math.max(0, stat.size - LOG_READ_BYTES)).text();
+		const { size } = await fsp.stat(filePath);
+		if (size === 0) return "";
+		const start = head ? 0 : Math.max(0, size - LOG_READ_BYTES);
+		return await Bun.file(filePath)
+			.slice(start, Math.min(start + LOG_READ_BYTES, size))
+			.text();
 	} catch (error) {
 		if (isEnoent(error)) return "";
 		throw error;
@@ -1958,31 +1961,64 @@ export class UnitTable {
 		this.#trackOutput(entry, launch, sanitizeText(text));
 	}
 
-	#readDetachedOutput(entry: UnitEntry, launch: number, report = true): Promise<void> {
+	#readDetachedOutput(entry: UnitEntry, launch: number, mode: "live" | "restore" = "live"): Promise<void> {
 		const runtime = entry.procRuntime;
 		if (!runtime || entry.snapshot.policy.survive !== "detached" || launch !== runtime.launch)
 			return Promise.resolve();
 		const read = (runtime.detachedRead ?? Promise.resolve()).then(async () => {
 			if (launch !== runtime.launch) return;
 			const logPath = path.join(unitLogDir(entry.snapshot.id), LOG_FILE);
-			let size: number;
-			let raw: string;
 			try {
-				size = (await fsp.stat(logPath)).size;
-				if (launch !== runtime.launch) return;
-				if (size < entry.outputOffset) entry.outputOffset = 0;
-				if (size === entry.outputOffset) return;
-				raw = await Bun.file(logPath).slice(entry.outputOffset, size).text();
+				const file = await fsp.open(logPath, "r");
+				try {
+					const { size } = await file.stat();
+					if (launch !== runtime.launch) return;
+					const truncated = size < entry.outputOffset;
+					if (truncated) {
+						entry.outputOffset = 0;
+						entry.snapshot.outputBytes = 0;
+						runtime.readinessBuffer = "";
+					}
+					if (entry.outputOffset === size) return;
+
+					// Recovery and truncation need only a recent window, not a replay of the file.
+					if (mode === "restore" || truncated) {
+						entry.outputOffset = Math.max(entry.outputOffset, size - DETACHED_TAIL_BYTES);
+					}
+					const buffer = Buffer.allocUnsafe(Math.min(DETACHED_READ_BYTES, size - entry.outputOffset));
+					const decoder = new TextDecoder();
+					while (launch === runtime.launch && entry.outputOffset < size) {
+						const length = Math.min(buffer.length, size - entry.outputOffset);
+						const { bytesRead } = await file.read(buffer, 0, length, entry.outputOffset);
+						if (launch !== runtime.launch || bytesRead === 0) return;
+						entry.outputOffset += bytesRead;
+						entry.snapshot.outputBytes = entry.outputOffset;
+						const chunk = buffer.subarray(0, bytesRead);
+						const text = sanitizeText(decoder.decode(chunk, { stream: entry.outputOffset < size }));
+						if (mode === "restore") {
+							runtime.readinessBuffer = (runtime.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
+							continue;
+						}
+						let drains: Promise<void>[] | undefined;
+						for (const tunnel of entry.tunnels) {
+							if (tunnel.send(chunk)) continue;
+							// A slow reader must not queue the backlog or stall the unit indefinitely.
+							(drains ??= []).push(
+								withTimeout(tunnel.drained(), DETACHED_TUNNEL_DRAIN_MS, "Service output tunnel stalled").catch(
+									() => tunnel.close(),
+								),
+							);
+						}
+						this.#trackOutput(entry, launch, text);
+						if (drains) await Promise.all(drains);
+					}
+				} finally {
+					await file.close();
+				}
 			} catch (error) {
 				if (launch !== runtime.launch || isEnoent(error)) return;
 				throw error;
 			}
-			if (launch !== runtime.launch) return;
-			entry.outputOffset = size;
-			entry.snapshot.outputBytes = size;
-			for (const tunnel of entry.tunnels) tunnel.send(raw);
-			if (report) this.#trackOutput(entry, launch, sanitizeText(raw));
-			else runtime.readinessBuffer = (runtime.readinessBuffer + sanitizeText(raw)).slice(-READINESS_BUFFER_CHARS);
 		});
 		runtime.detachedRead = read.catch(() => undefined);
 		return read;
@@ -2381,7 +2417,7 @@ export class UnitTable {
 			if (stored.snapshot.state === "restarting") entry.snapshot.state = proc?.ready ? "starting" : "running";
 			// The saved offset lags what the last daemon reported: read to the end before arming notify.
 			try {
-				await this.#readDetachedOutput(entry, runtime.launch, false);
+				await this.#readDetachedOutput(entry, runtime.launch, "restore");
 			} catch (error) {
 				logger.warn("Failed to read recovered detached output", { id: stored.id, error: errorMessage(error) });
 			}

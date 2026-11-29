@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Large bursts of output from detached or adopted services no longer require loading the entire unread log into memory.
 - An edit rejected for a `*** Find` without a `*** Replace` or other action now says which `*** Find` it was (`*** Find 6 of 6`), so the agent fixes that one instead of guessing.
 - A stray last `*** Find` closed directly by `*** End Patch` no longer fails the whole edit: the other operations on its file apply and the result warns that it was ignored.
 - Background-process reminders no longer tell the agent to adopt self-managed daemons or register `nohup` jobs just to keep them alive.

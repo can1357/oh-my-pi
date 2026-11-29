@@ -405,6 +405,31 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 	);
 
 	it(
+		"detached readiness sees a UTF-8 marker split across chunks even when one burst outgrows the readiness buffer",
+		async () => {
+			const { conn, daemon: d, root } = await startDaemon();
+			const marker = "🟢 listening";
+			const { unit } = await conn.openProc(
+				"burst",
+				shProc("exec sleep 30", root, { ready: { log: marker, timeoutMs: 5_000 } }),
+				{ policy: { hold: "detached" }, awaitReady: false },
+			);
+
+			// Publish the whole burst before any poll can see only its prefix.
+			const payload = `${"x".repeat(32 * 1024 - 1)}${marker}\n${"x".repeat(128 * 1024)}\nlast\n`;
+			const staged = path.join(root, "burst.log");
+			await Bun.write(staged, payload);
+			await fs.rename(staged, path.join(d.dir, "units", unit.id, "output.log"));
+
+			const tail = await logs(conn, unit.id, { lines: 1 });
+			expect(tail.cursor).toBe(Buffer.byteLength(payload));
+			expect(tail.unit).toMatchObject({ state: "ready", readyMatch: marker });
+			expect(tail.text).toBe("last\n");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"a detached unit asking for a PTY is rejected at open and never reaches the board",
 		async () => {
 			const { conn, root } = await startDaemon();

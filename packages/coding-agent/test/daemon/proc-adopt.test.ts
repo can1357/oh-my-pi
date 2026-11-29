@@ -85,6 +85,61 @@ describe.skipIf(process.platform === "win32")("daemon adopted proc units", () =>
 	);
 
 	it(
+		"recovers the tail and byte cursor of an adopted log, then clears stale matches when the log is truncated",
+		async () => {
+			const started = await TestDaemon.start();
+			daemon = started.daemon;
+			const out = path.join(daemon.root, "adopted.log");
+			child = Bun.spawn(["/bin/sh", "-c", "echo initial; exec sleep 60"], {
+				cwd: daemon.root,
+				stdin: "ignore",
+				stdout: Bun.file(out),
+				stderr: "ignore",
+			});
+			await until(
+				async () =>
+					(await Bun.file(out)
+						.text()
+						.catch(() => "")) === "initial\n"
+						? true
+						: undefined,
+				"first output",
+			);
+			const { unit } = await started.conn.request({
+				op: "open",
+				kind: "proc",
+				scope: GLOBAL_SCOPE,
+				key: "recovered",
+				adopt: child.pid,
+				policy: { hold: "persist" },
+			});
+
+			await daemon.kill();
+			const marker = "written while daemon was down";
+			await fs.truncate(out, 768 * 1024);
+			await fs.appendFile(out, `\n${marker}\n`);
+			const conn = await daemon.spawn();
+			const wait = (pattern: string) =>
+				conn.request({ op: "wait", unit: unit.id, for: "ready", pattern, timeoutMs: 0 });
+			expect(await wait(marker)).toMatchObject({ matched: true, match: marker });
+			expect((await conn.describe(unit.id)).outputBytes).toBe((await fs.stat(out)).size);
+
+			await fs.truncate(out, 384 * 1024);
+			await fs.appendFile(out, "\nrotated log\n");
+			expect(await wait("rotated log")).toMatchObject({ matched: true, match: "rotated log" });
+			expect((await wait(marker)).matched).toBe(false);
+
+			await fs.truncate(out, 0);
+			expect((await conn.describe(unit.id)).outputBytes).toBe(0);
+			expect((await wait("rotated log")).matched).toBe(false);
+
+			await fs.appendFile(out, "new log\n");
+			expect(await wait("new log")).toMatchObject({ matched: true, match: "new log" });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"detaches an adopted process without stopping it and remembers the removal across a daemon restart",
 		async () => {
 			const started = await TestDaemon.start();
