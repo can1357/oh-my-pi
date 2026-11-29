@@ -11,14 +11,17 @@
  *      the failure backoff window — a repeat poll within the window is served
  *      from cache (no refetch); the entry expires and the next poll retries.
  */
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
+	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
 import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
@@ -174,6 +177,11 @@ function makeTieredReport(account: string): UsageReport {
 			endpoint: "https://api.anthropic.com/api/oauth/usage",
 		},
 	};
+}
+
+/** Expected shape of a stored-row report after collection: tagged with the probing row's id. */
+function withCredentialId(report: UsageReport, credentialId = 1): UsageReport {
+	return { ...report, metadata: { ...report.metadata, credentialId } };
 }
 
 function usageHeaders(fiveHour: string, sevenDay: string, sevenDayModelScoped?: string): Record<string, string> {
@@ -477,7 +485,7 @@ describe("AuthStorage usage cache: Claude rate limits", () => {
 		let usageRequests = 0;
 		const usageFetch = (async (input: string | URL | Request) => {
 			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-			if (url.search === "") usageRequests += 1;
+			if (url.pathname.endsWith("/usage") && url.search === "") usageRequests += 1;
 			if (usageRequests === 1) {
 				return Response.json(
 					{ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } },
@@ -543,8 +551,51 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 			expect(calls).toBe(1);
 
 			expireCachePayloads(store);
-			expect(await storage.usage.reports()).toEqual([recovered]);
+			expect(await storage.usage.reports()).toEqual([withCredentialId(recovered)]);
 			expect(calls).toBe(2);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("retains a referenced row's auth rejection across storage recreation until the failed probe recovers", async () => {
+		const store = makeStore([
+			{ id: 4, provider: "opencode-go", credential: { type: "api_key", key: "!read-key" }, disabledCause: null },
+			{ id: 5, provider: "opencode-go", credential: { type: "api_key", key: "OTHER_KEY" }, disabledCause: null },
+		]);
+		let rejecting = true;
+		let calls = 0;
+		const provider: UsageProvider = {
+			id: "opencode-go",
+			async fetchUsage(params) {
+				calls++;
+				if (rejecting && params.credential.apiKey === "resolved-4") throw new ProviderHttpError("revoked", 403);
+				return { provider: params.provider, fetchedAt: Date.now(), limits: [] };
+			},
+		};
+		const opts = {
+			configValueResolver: async (ref: string) => (ref === "!read-key" ? "resolved-4" : "resolved-5"),
+			usageProviderResolver: () => provider,
+		};
+		let storage = new AuthStorage(store, opts);
+		const poll = () => storage.usage.reports({ provider: "opencode-go" });
+		try {
+			await storage.credentials.reload();
+			expect(await poll()).toHaveLength(1);
+			expect(storage.usage.authRejection("opencode-go", 4)).toBe(403);
+			expect(storage.usage.authRejection("opencode-go", 5)).toBeUndefined();
+			storage.close();
+
+			storage = new AuthStorage(store, opts);
+			await storage.credentials.reload();
+			rejecting = false;
+			expect(await poll()).toHaveLength(1);
+			expect(calls).toBe(2);
+			expect(storage.usage.authRejection("opencode-go", 4)).toBe(403);
+			expireCachePayloads(store);
+			await poll();
+			expect(calls).toBe(4);
+			expect(storage.usage.authRejection("opencode-go", 4)).toBeUndefined();
 		} finally {
 			storage.close();
 		}
@@ -629,10 +680,11 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 			const peer = storage.usage.reports();
 			release.resolve(stale);
 
-			expect(await Promise.all([initial, refreshed, peer])).toEqual([[fresh], [fresh], [fresh]]);
+			const taggedFresh = withCredentialId(fresh);
+			expect(await Promise.all([initial, refreshed, peer])).toEqual([[taggedFresh], [taggedFresh], [taggedFresh]]);
 			expect(calls).toBe(2);
 			expect(peak).toBe(1);
-			expect(await storage.usage.reports()).toEqual([fresh]);
+			expect(await storage.usage.reports()).toEqual([withCredentialId(fresh)]);
 			expect(calls).toBe(2);
 		} finally {
 			release.resolve(null);
@@ -674,7 +726,7 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 			await storage.usage.invalidate("openai-codex");
 			release.resolve(report);
 
-			expect(await pending).toEqual([report]);
+			expect(await pending).toEqual([withCredentialId(report)]);
 			expect(calls).toBe(1);
 		} finally {
 			release.resolve(null);
@@ -1332,6 +1384,49 @@ describe("AuthStorage usage cache: terminal refresh failure", () => {
 		}
 	});
 
+	it("keeps a leased SQLite credential when the usage probe's refresh gets invalid_grant", async () => {
+		// The SQLite store serializes refreshes through durable leases; that path
+		// must apply the same advisory policy as lease-less stores.
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		await store.saveOAuth("anthropic", {
+			access: "oat-leased",
+			refresh: "refresh-leased",
+			expires: Date.now() + 30_000,
+			accountId: "account-leased",
+			email: "leased@example.com",
+		});
+		let refreshCalls = 0;
+		const storage = new AuthStorage(store, {
+			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+			refreshOAuthCredential: async () => {
+				refreshCalls += 1;
+				throw new Error(
+					'anthropic token refresh failed: 400 {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}',
+				);
+			},
+		});
+		await storage.credentials.reload();
+		const disabled: string[] = [];
+		storage.credentials.onDisabled(event => {
+			disabled.push(event.disabledCause);
+		});
+		const fetchSpy = vi
+			.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage")
+			.mockResolvedValue(makeReport("leased@example.com"));
+		try {
+			expect(anthropicReports(await storage.usage.reports())).toHaveLength(1);
+			expect(refreshCalls).toBe(1);
+			expect(fetchSpy.mock.calls[0]?.[0].credential.accessToken).toBe("oat-leased");
+			expect(disabled).toEqual([]);
+			expect(store.listAuthCredentials("anthropic").map(row => row.credential)).toMatchObject([
+				{ type: "oauth", refresh: "refresh-leased" },
+			]);
+		} finally {
+			storage.close();
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("suppresses last-good fallback when an expired OAuth access token has a definitive refresh failure", async () => {
 		const row = oauthRow(3, "expired@example.com");
 		if (row.credential.type !== "oauth") throw new Error("expected OAuth test credential");
@@ -1498,5 +1593,108 @@ describe("AuthStorage usage cache: organization scope identity", () => {
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, activeOrganizationId: "workos-b" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, region: "eu" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, inferenceRegion: "global" }));
+	});
+});
+
+describe("AuthStorage usage cache: runtime usage provider registration", () => {
+	const noResolver = { usageProviderResolver: () => undefined };
+
+	function extensionRow(): StoredAuthCredential {
+		return { ...oauthRow(1, "a@example.com"), provider: "anthropic-2" };
+	}
+
+	function extensionProvider(onFetch: () => void): UsageProvider {
+		return {
+			id: "anthropic-2",
+			supports: params => params.provider === "anthropic-2",
+			async fetchUsage() {
+				onFetch();
+				return { ...makeReport("a@example.com"), provider: "anthropic-2" };
+			},
+		};
+	}
+
+	async function extensionReports(storage: AuthStorage): Promise<UsageReport[]> {
+		return ((await storage.usage.reports()) ?? []).filter(report => report.provider === "anthropic-2");
+	}
+
+	it("keeps a gateway config key out of a fixed public adapter but supplies the registered gateway adapter", async () => {
+		const usageFetch = vi.fn(async () => new Response("{}"));
+		const storage = new AuthStorage(makeStore([]), { usageFetch: usageFetch as unknown as typeof fetch });
+		const options = { provider: "synthetic", baseUrlResolver: () => "https://gateway.example/v1" };
+		try {
+			await storage.credentials.reload();
+			storage.keys.setConfig("synthetic", "private-gateway-key");
+			expect(await storage.usage.reports(options)).toEqual([]);
+			expect(usageFetch).not.toHaveBeenCalled();
+
+			const adapter: UsageProvider = {
+				id: "synthetic",
+				async fetchUsage(params) {
+					expect(params.baseUrl).toBe(options.baseUrlResolver());
+					expect(params.credential.apiKey).toBe("private-gateway-key");
+					return { provider: params.provider, fetchedAt: Date.now(), limits: [] };
+				},
+			};
+			storage.usage.replaceConfiguredProviders(new Map([["synthetic", adapter]]));
+			expect(await storage.usage.reports(options)).toHaveLength(1);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("keeps another process's reports when an extension registers a provider with no other adapter", async () => {
+		const store = makeStore([extensionRow()]);
+		let calls = 0;
+		const first = new AuthStorage(store, noResolver);
+		await first.credentials.reload();
+		first.usage.setProvider(
+			"anthropic-2",
+			extensionProvider(() => calls++),
+		);
+		expect(await extensionReports(first)).toHaveLength(1);
+		first.close();
+
+		const second = new AuthStorage(store, noResolver);
+		await second.credentials.reload();
+		second.usage.setProvider(
+			"anthropic-2",
+			extensionProvider(() => calls++),
+		);
+		try {
+			expect(await extensionReports(second)).toHaveLength(1);
+			expect(calls).toBe(1);
+
+			await second.usage.invalidate("anthropic-2");
+			expect(await extensionReports(second)).toHaveLength(1);
+			expect(calls).toBe(2);
+		} finally {
+			second.close();
+		}
+	});
+
+	it("invalidates cached reports when an extension replaces the provider's adapter", async () => {
+		const store = makeStore([extensionRow()]);
+		let firstCalls = 0;
+		let secondCalls = 0;
+		const storage = new AuthStorage(store, noResolver);
+		await storage.credentials.reload();
+		try {
+			storage.usage.setProvider(
+				"anthropic-2",
+				extensionProvider(() => firstCalls++),
+			);
+			expect(await extensionReports(storage)).toHaveLength(1);
+
+			storage.usage.setProvider(
+				"anthropic-2",
+				extensionProvider(() => secondCalls++),
+			);
+			expect(await extensionReports(storage)).toHaveLength(1);
+			expect(firstCalls).toBe(1);
+			expect(secondCalls).toBe(1);
+		} finally {
+			storage.close();
+		}
 	});
 });

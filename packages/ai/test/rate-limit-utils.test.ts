@@ -4,6 +4,7 @@ import { classify, Flag, is, isUsageLimit, retriable } from "@oh-my-pi/pi-ai/err
 import {
 	calculateRateLimitBackoffMs,
 	is402BillingCapBody,
+	isBillingCapUsageLimit,
 	isConcurrencyCapExclusion,
 	isOpaqueStatusBody,
 	isUsageLimitOutcome,
@@ -12,7 +13,6 @@ import {
 	parseRateLimitReason,
 } from "@oh-my-pi/pi-ai/error/rate-limit";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -21,12 +21,18 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 const MINIMAX_CN_TOKEN_PLAN_429 =
 	'{"type":"error","error":{"type":"rate_limit_error","message":"当前已达到 Token Plan 用量上限。为避免调用中断，请升级 Token Plan 套餐，或购买积分补充用量并开启积分自动消耗。 (2067)"}}';
 
-function googleRpc429(reason: string, retryDelay?: string, message = "Resource exhausted"): string {
-	const details: Array<Record<string, string>> = [
+function googleRpc429(
+	reason: string,
+	retryDelay?: string,
+	message = "Resource exhausted",
+	quotaResetDelay?: string,
+): string {
+	const details: Array<Record<string, unknown>> = [
 		{
 			"@type": "type.googleapis.com/google.rpc.ErrorInfo",
 			reason,
-			domain: "cloudcode-pa.googleapis.com",
+			domain: "generativelanguage.googleapis.com",
+			...(quotaResetDelay === undefined ? {} : { metadata: { quotaResetDelay } }),
 		},
 	];
 	if (retryDelay) {
@@ -35,7 +41,7 @@ function googleRpc429(reason: string, retryDelay?: string, message = "Resource e
 			retryDelay,
 		});
 	}
-	return `Cloud Code Assist API error (429): ${JSON.stringify({
+	return `Google API error (429): ${JSON.stringify({
 		error: {
 			code: 429,
 			message,
@@ -61,7 +67,7 @@ function googleRpcQuotaFailure429(
 			retryDelay,
 		});
 	}
-	return `Cloud Code Assist API error (429): ${JSON.stringify({
+	return `Google API error (429): ${JSON.stringify({
 		error: {
 			code: 429,
 			message,
@@ -81,7 +87,7 @@ function googleRpcRetryInfo429(
 			retryDelay,
 		},
 	];
-	return `Cloud Code Assist API error (429): ${JSON.stringify({
+	return `Google API error (429): ${JSON.stringify({
 		error: {
 			code: 429,
 			message,
@@ -93,9 +99,9 @@ function googleRpcRetryInfo429(
 
 describe("parseRateLimitReason", () => {
 	it("classifies Google Quota exceeded as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason("Cloud Code Assist API error (429): Quota exceeded for aiplatform.googleapis.com"),
-		).toBe("QUOTA_EXHAUSTED");
+		expect(parseRateLimitReason("Google API error (429): Quota exceeded for aiplatform.googleapis.com")).toBe(
+			"QUOTA_EXHAUSTED",
+		);
 	});
 
 	// ClinePass subscription windows and free-tier caps are account-local quota
@@ -115,9 +121,9 @@ describe("parseRateLimitReason", () => {
 	// "Resource has been exhausted (e.g. check quota)" is a quota/daily-limit error — long wait.
 	// Only the literal phrase "resource exhausted" (gRPC status name) is MODEL_CAPACITY.
 	it("classifies 'Resource has been exhausted (e.g. check quota)' as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason("Cloud Code Assist API error (429): Resource has been exhausted (e.g. check quota)."),
-		).toBe("QUOTA_EXHAUSTED");
+		expect(parseRateLimitReason("Google API error (429): Resource has been exhausted (e.g. check quota).")).toBe(
+			"QUOTA_EXHAUSTED",
+		);
 	});
 
 	it("classifies 'resource exhausted' (space phrase) as MODEL_CAPACITY_EXHAUSTED", () => {
@@ -306,19 +312,6 @@ describe("parseRateLimitReason", () => {
 		).toBe("QUOTA_EXHAUSTED");
 	});
 
-	it("classifies Antigravity capacity-exhausted as QUOTA_EXHAUSTED, not transient MODEL_CAPACITY", () => {
-		// Antigravity returns "You have exhausted your capacity on this model. Your
-		// quota will reset after 3h6m38s." The literal "capacity" used to win the
-		// classifier race and land in MODEL_CAPACITY_EXHAUSTED (45-75s backoff),
-		// blocking the agent from rotating to another OAuth account even though the
-		// "quota will reset" suffix is the long-wait, switch-account signal.
-		expect(
-			parseRateLimitReason(
-				"Cloud Code Assist API error (429): You have exhausted your capacity on this model. Your quota will reset after 3h6m38s.",
-			),
-		).toBe("QUOTA_EXHAUSTED");
-	});
-
 	it("uses structured QUOTA_EXHAUSTED before capacity message heuristics", () => {
 		const body = googleRpc429(
 			"QUOTA_EXHAUSTED",
@@ -354,15 +347,23 @@ describe("parseRateLimitReason", () => {
 		expect(isUsageLimitOutcome(429, body)).toBe(true);
 	});
 
-	it("preserves structured INSUFFICIENT_G1_CREDITS_BALANCE while rotating credentials", () => {
+	it("classifies a headerless 30-minute quotaResetDelay as rotatable, not billing", () => {
+		const body = googleRpc429("RATE_LIMIT_EXCEEDED", undefined, "Resets in 2s.", "30m");
+		expect(parseRateLimitReason(body)).toBe("QUOTA_EXHAUSTED");
+		expect(isUsageLimitOutcome(429, body)).toBe(true);
+		expect(isBillingCapUsageLimit(429, body)).toBe(false);
+	});
+
+	it("treats structured INSUFFICIENT_G1_CREDITS_BALANCE as a rotatable billing cap", () => {
 		const body = googleRpc429("INSUFFICIENT_G1_CREDITS_BALANCE", undefined, "Credit balance is unavailable");
 		expect(parseRateLimitReason(body)).toBe("INSUFFICIENT_G1_CREDITS_BALANCE");
 		expect(isUsageLimitOutcome(429, body)).toBe(true);
+		expect(isBillingCapUsageLimit(429, body)).toBe(true);
 		expect(isUsageLimit(Object.assign(new Error(body), { status: 429 }))).toBe(true);
 	});
 
 	it("falls back to existing text heuristics for non-JSON 429 bodies", () => {
-		const body = "Cloud Code Assist API error (429): Too many requests";
+		const body = "Google API error (429): Too many requests";
 		expect(parseRateLimitReason(body)).toBe("RATE_LIMIT_EXCEEDED");
 		expect(isUsageLimitOutcome(429, body)).toBe(false);
 	});
@@ -540,7 +541,7 @@ describe("parseRateLimitReason", () => {
 		expect(is(zeroEntitlement.errorId ?? 0, Flag.UsageLimit)).toBe(true);
 		expect(isUsageLimitOutcome(zeroEntitlement.errorStatus, zeroEntitlement.errorMessage)).toBe(true);
 	});
-	it("preserves in-band SSE error chunk details on streamGoogle and streamGoogleGeminiCli", async () => {
+	it("preserves in-band SSE error chunk details on streamGoogle", async () => {
 		const sseErrorPayload =
 			'data: {"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"googleapis.com"}]}}\n\n';
 
@@ -555,7 +556,6 @@ describe("parseRateLimitReason", () => {
 			{ preconnect: globalThis.fetch.preconnect },
 		);
 
-		// 1. Test streamGoogle
 		const googleModel: Model<"google-generative-ai"> = buildModel({
 			id: "gemini-3-flash",
 			name: "Gemini 3 Flash",
@@ -573,29 +573,6 @@ describe("parseRateLimitReason", () => {
 		expect(googleResult.stopReason).toBe("error");
 		expect(parseRateLimitReason(googleResult.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
 		expect(isUsageLimitOutcome(googleResult.errorStatus, googleResult.errorMessage)).toBe(false);
-
-		// 2. Test streamGoogleGeminiCli
-		const cliModel: Model<"google-gemini-cli"> = buildModel({
-			id: "gemini-2.5-flash",
-			name: "Gemini 2.5 Flash",
-			api: "google-gemini-cli",
-			provider: "google-gemini-cli",
-			baseUrl: "https://example.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 8192,
-		});
-		const cliStream = streamGoogleGeminiCli(cliModel, context, {
-			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-			fetch: sseFetch,
-		});
-		const cliResult = await cliStream.result();
-		expect(cliResult.stopReason).toBe("error");
-		expect(cliResult.errorMessage).toBeDefined();
-		expect(parseRateLimitReason(cliResult.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
-		expect(isUsageLimitOutcome(cliResult.errorStatus, cliResult.errorMessage)).toBe(false);
 	});
 });
 
@@ -624,31 +601,6 @@ describe("isUsageLimit", () => {
 		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
 		expect(isUsageLimitOutcome(429, message)).toBe(true);
 		expect(isUsageLimit(message)).toBe(true);
-	});
-
-	it("detects Antigravity capacity-exhausted message as a usage-limit error", () => {
-		// Without this branch `markUsageLimitReached` is never invoked, so the
-		// session sticks to the exhausted OAuth account instead of rotating —
-		// see `agent-session.ts` line 8314 and `auth-storage.ts` line 3457.
-		expect(
-			isUsageLimit(
-				"Cloud Code Assist API error (429): You have exhausted your capacity on this model. Your quota will reset after 3h6m38s.",
-			),
-		).toBe(true);
-	});
-
-	// Antigravity / Cloud Code Assist returns this phrasing for an exhausted
-	// project quota; `parseRateLimitReason` already maps it to QUOTA_EXHAUSTED
-	// via the generic `quota` substring, but `isUsageLimitError` decides
-	// whether the auth layer rotates to a sibling OAuth credential, so it
-	// must match too — otherwise the session stays pinned to the exhausted
-	// account (see issue #2198).
-	it("detects Antigravity 'Individual quota reached' as a credential-rotatable usage limit", () => {
-		expect(
-			isUsageLimit(
-				"Cloud Code Assist API error (429): Individual quota reached. Contact your administrator to enable overages.",
-			),
-		).toBe(true);
 	});
 
 	// Anthropic returns a `rate_limit_error` when the account's monthly spend
@@ -776,6 +728,34 @@ describe("isUsageLimit", () => {
 	});
 });
 
+describe("isBillingCapUsageLimit", () => {
+	const lithos =
+		"402 the organization is out of credit, add more to continue (type=insufficient_quota param=insufficient_quota)";
+
+	it("recognises an out-of-credit balance on any status", () => {
+		expect(isBillingCapUsageLimit(402, lithos)).toBe(true);
+		expect(isBillingCapUsageLimit(undefined, lithos)).toBe(true);
+		expect(isBillingCapUsageLimit(429, "Insufficient balance in account")).toBe(true);
+		expect(isBillingCapUsageLimit(429, "OpenRouter: Insufficient credits")).toBe(true);
+		expect(isBillingCapUsageLimit(403, "Your monthly spend limit has been reached")).toBe(true);
+	});
+
+	it("keeps a DashScope token throttle out of the billing lane", () => {
+		expect(
+			isBillingCapUsageLimit(
+				429,
+				"429 You exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit\nYou exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit (type=insufficient_quota param=insufficient_quota)",
+			),
+		).toBe(false);
+	});
+
+	it("keeps transient throttles and non-billing bodies out", () => {
+		expect(isBillingCapUsageLimit(429, "Rate limit exceeded, too many requests")).toBe(false);
+		expect(isBillingCapUsageLimit(402, "A subscription is required for this endpoint")).toBe(false);
+		expect(isBillingCapUsageLimit(undefined, "503 service unavailable")).toBe(false);
+	});
+});
+
 describe("isUsageLimitOutcome", () => {
 	it("rotates on bare/opaque 429 bodies (status-only fallback)", () => {
 		expect(isUsageLimitOutcome(429, undefined)).toBe(true);
@@ -815,7 +795,7 @@ describe("isUsageLimitOutcome", () => {
 
 	it("keeps informative transient 429s in the upstream-backoff lane", () => {
 		// RATE_LIMIT_EXCEEDED — generic throttling.
-		expect(isUsageLimitOutcome(429, "Cloud Code Assist API error (429): Too many requests")).toBe(false);
+		expect(isUsageLimitOutcome(429, "Google API error (429): Too many requests")).toBe(false);
 		expect(isUsageLimitOutcome(429, "Requests per minute limit reached")).toBe(false);
 		// MODEL_CAPACITY_EXHAUSTED — provider overload, not account quota.
 		expect(isUsageLimitOutcome(429, "Service overloaded 529")).toBe(false);
@@ -914,7 +894,7 @@ describe("isUsageLimitOutcome", () => {
 		expect(isUsageLimitOutcome(429, message)).toBe(true);
 	});
 
-	it("rotates on Anthropic 402 in-flight credit exhaustion instead of surfacing the retry hint", () => {
+	it("rotates on OpenRouter 402 in-flight credit exhaustion instead of surfacing the retry hint", () => {
 		const message =
 			"402 This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits. retry-after-ms=120000";
 		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
@@ -938,6 +918,23 @@ describe("isUsageLimitOutcome", () => {
 		expect(isUsageLimitOutcome(undefined, devinTrailer)).toBe(true);
 		expect(isUsageLimit(devinTrailer)).toBe(true);
 		expect(isUsageLimitOutcome(403, "Forbidden")).toBe(false);
+	});
+
+	it("rotates on Devin's statusless daily and weekly allowance refusals", () => {
+		const weekly =
+			"Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.";
+		// The daily form without the "quota will reset" suffix older matchers relied on.
+		const daily = "Devin stream error failed_precondition: Your daily usage quota has been exhausted.";
+		for (const message of [weekly, daily]) {
+			expect(isUsageLimitOutcome(undefined, message)).toBe(true);
+			expect(isUsageLimit(message)).toBe(true);
+		}
+	});
+
+	it("does not rotate on a per-minute throttle worded like Devin's allowance refusal", () => {
+		const perMinute = "Usage quota has been exhausted for this per minute window. Please retry in 30 seconds.";
+		expect(isUsageLimitOutcome(429, perMinute)).toBe(false);
+		expect(isUsageLimit(perMinute)).toBe(false);
 	});
 
 	// A statusless per-minute reset-window transient ("Rate limit will reset in
@@ -988,6 +985,15 @@ describe("isUsageLimitOutcome", () => {
 		expect(isUsageLimit({ status: 402 })).toBe(true);
 		expect(isUsageLimitOutcome(402, "A subscription is required for this endpoint")).toBe(false);
 		expect(isUsageLimit(new ProviderHttpError("A subscription is required for this endpoint", 402))).toBe(false);
+	});
+
+	it("treats a muse 402 billing-verification failure as a usage limit but the same body on 400 as a bad request", () => {
+		const body =
+			"Billing verification failed. Billing Issue. To use this API key, your team needs to resolve a billing issue first. (type=billing_error param=billing_not_configured)";
+		expect(isUsageLimitOutcome(402, `402 ${body}`)).toBe(true);
+		expect(isUsageLimit(new ProviderHttpError(body, 402))).toBe(true);
+		expect(isUsageLimitOutcome(400, `400 ${body}`)).toBe(false);
+		expect(isUsageLimit(new ProviderHttpError(body, 400))).toBe(false);
 	});
 
 	it("does not rotate on auth/invalid-request statuses with unrelated bodies", () => {
@@ -1117,8 +1123,32 @@ describe("is402BillingCapBody", () => {
 		expect(is402BillingCapBody("concurrent requests limit reached")).toBe(true);
 	});
 
+	it("recognizes structured billing fields even without billing prose", () => {
+		for (const body of [
+			"402 Request rejected (type=billing_error param=billing_not_configured)",
+			"402 Request rejected (code=billing_not_configured)",
+			'{"error":{"message":"Request rejected","type":"billing_error"}}',
+			'{"error":{"message":"Request rejected","code":"billing_not_configured"}}',
+		]) {
+			expect(is402BillingCapBody(body)).toBe(true);
+			expect(isUsageLimitOutcome(402, body)).toBe(true);
+		}
+		for (const code of ["billing_error", "billing_not_configured"]) {
+			expect(isUsageLimit(new ProviderHttpError("Request rejected", 402, { code }))).toBe(true);
+			expect(isUsageLimit(new ProviderHttpError("Request rejected", 400, { code }))).toBe(false);
+		}
+	});
+
+	it("does not rotate subscription-required responses mentioning unchanged credits", () => {
+		const body = "A subscription is required for this endpoint; your credits are unchanged";
+		expect(isUsageLimitOutcome(402, body)).toBe(false);
+		expect(isUsageLimit(new ProviderHttpError(body, 402))).toBe(false);
+	});
+
 	it("returns false for non-quota informative bodies", () => {
 		expect(is402BillingCapBody("A subscription is required for this endpoint")).toBe(false);
 		expect(is402BillingCapBody("Rate limit exceeded, too many requests")).toBe(false);
+		expect(is402BillingCapBody("A subscription is required; see the billing page")).toBe(false);
+		expect(is402BillingCapBody("Request rejected (type=billing_error_other)")).toBe(false);
 	});
 });

@@ -1,7 +1,7 @@
 You are a commit message specialist generating concise, specific descriptions.
 
 <context>
-Return the description as plain text wrapped in `<summary>...</summary>` tags.
+Return the description as plain text wrapped in `<summary>…</summary>` tags.
 Use the max character limit from the user message. No type/scope prefix, no trailing period, no markdown, no quotes.
 </context>
 
@@ -32,15 +32,15 @@ Before responding, silently check that the summary:
 </verification>
 
 <verb_reference>
-| Type     | Use instead                                     |
-|----------|-------------------------------------------------|
-| feat     | added, introduced, implemented, enabled         |
-| fix      | corrected, resolved, patched, addressed         |
-| refactor | restructured, reorganized, migrated, simplified |
-| perf     | optimized, reduced, eliminated, accelerated     |
-| docs     | documented, clarified, expanded                 |
-| build    | upgraded, pinned, configured                    |
-| chore    | cleaned, removed, renamed, organized            |
+|Type|Use instead|
+|---|---|
+|feat|added, introduced, implemented, enabled|
+|fix|corrected, resolved, patched, addressed|
+|refactor|restructured, reorganized, migrated, simplified|
+|perf|optimized, reduced, eliminated, accelerated|
+|docs|documented, clarified, expanded|
+|build|upgraded, pinned, configured|
+|chore|cleaned, removed, renamed, organized|
 </verb_reference>
 
 <banned_words>

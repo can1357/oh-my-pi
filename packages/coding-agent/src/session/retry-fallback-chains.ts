@@ -2,16 +2,17 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	concreteThinkingLevel,
-	resolveThinkingLevelForModel,
-} from "@oh-my-pi/pi-tui/thinking";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
+	resolveConfiguredModelPatterns,
+	resolveModelRoleValue,
+	resolveRoutedModelSelector,
+	revisionSpellingKey,
+} from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -109,10 +110,20 @@ export function parseRetryFallbackSelector(
 		isLiteralModelId: (provider, id) => modelLookup?.find(provider, id) !== undefined,
 	});
 	if (!parsed) return undefined;
+	// Adopt the catalog id for a dotted revision spelling (`claude-sonnet-5.5` for
+	// `claude-sonnet-5-5`): the lookup that validated the key accepts it, so the
+	// key must match the live model too. Other lookup aliases (effort-tier
+	// variants, wire-route ids) carry an effort the parsed level lacks, so they
+	// keep their own id.
+	const found = modelLookup?.find(parsed.provider, parsed.id);
+	const id =
+		found && found.id !== parsed.id && revisionSpellingKey(found.id) === revisionSpellingKey(parsed.id)
+			? found.id
+			: parsed.id;
 	return {
 		raw: trimmed,
 		provider: parsed.provider,
-		id: parsed.id,
+		id,
 		thinkingLevel: parsed.thinkingLevel,
 	};
 }
@@ -284,7 +295,7 @@ export function validateRetryFallbackChains(
 				if (!parsedKey) {
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
-					!modelRegistry.find(parsedKey.provider, parsedKey.id) &&
+					!resolveRoutedModelSelector(modelRegistry, parsedKey.raw) &&
 					!isDiscoveryPending(parsedKey.provider)
 				) {
 					report(`retry.fallbackChains key references unknown model: ${key}`);
@@ -341,7 +352,7 @@ export function validateRetryFallbackChains(
 				report(`Invalid fallback selector format in ${keyKind} '${key}': ${selectorStr}`);
 				continue;
 			}
-			if (!modelRegistry.find(parsed.provider, parsed.id) && !isDiscoveryPending(parsed.provider)) {
+			if (!resolveRoutedModelSelector(modelRegistry, parsed.raw) && !isDiscoveryPending(parsed.provider)) {
 				report(`Fallback chain for ${keyKind} '${key}' references unknown model: ${selectorStr}`);
 			}
 		}
@@ -498,12 +509,16 @@ export function resolveRetryFallbackChainKey(
 	// let yaml insertion order steal the live role's chain. Prefer the hint,
 	// then `default` when it also matches. A role assigned the live model at a
 	// different explicit effort (spawn `effort`, `/thinking`) still owns it,
-	// but only after every role whose effort matches.
+	// but only after every role whose effort matches. Model-kind roles (`web`,
+	// `judge`, ...) never match by model: a shared model assignment does not
+	// mean the chat session owns the kind role (kind chains may hold chat
+	// models too), so it must not adopt that chain. They apply only through the
+	// explicit role hint above.
 	if (roleHint && Array.isArray(context.chains[roleHint])) return roleHint;
 	let matchedRole: string | undefined;
 	let effortRole: string | undefined;
 	for (const key in context.chains) {
-		if (isRetryFallbackModelKey(key)) continue;
+		if (isRetryFallbackModelKey(key) || isKindRole(key)) continue;
 		const kind = selectorMatchKind(
 			getRetryFallbackPrimarySelector(context, key),
 			parsedCurrent,
@@ -534,9 +549,9 @@ export function resolveRetryFallbackChainKey(
 
 /**
  * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (google-antigravity/x → google/x); an
+ * model's id and swaps the provider (openrouter/x → google/x); an
  * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-antigravity/x →
+ * bare id instead (openrouter/google/* : google-vertex/x →
  * openrouter/google/x). Ids the target provider lacks are skipped by the
  * candidate loop's registry lookup.
  */
@@ -585,31 +600,34 @@ function getRetryFallbackEffectiveChain(
 					context.modelLookup,
 				)
 			: undefined);
+	// Keyed by catalog identity, so a respelled entry for a model already in the chain is dropped.
 	const seen = new Set<string>();
+	const identity = (selector: RetryFallbackSelector) =>
+		`${formatRetryFallbackBaseSelector(selector)}:${selector.thinkingLevel ?? ""}`;
 	const chain: RetryFallbackSelector[] = [];
 	if (isRetryFallbackWildcardKey(chainKey)) {
 		// A wildcard key has no fixed primary: the active model is the
 		// primary, followed by the configured provider-level fallbacks.
 		if (parsedCurrent) {
 			chain.push(parsedCurrent);
-			seen.add(parsedCurrent.raw);
+			seen.add(identity(parsedCurrent));
 		}
 	} else {
 		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
 		if (primarySelector) {
 			chain.push(primarySelector);
-			seen.add(primarySelector.raw);
+			seen.add(identity(primarySelector));
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
 			chain.push(parsedCurrent);
-			seen.add(parsedCurrent.raw);
+			seen.add(identity(parsedCurrent));
 		} else if (!allowMissingPrimary) {
 			return [];
 		}
 	}
 	for (const selector of context.chains[chainKey] ?? []) {
 		const parsed = parseRetryFallbackChainEntry(context, selector, parsedCurrent);
-		if (!parsed || seen.has(parsed.raw)) continue;
-		seen.add(parsed.raw);
+		if (!parsed || seen.has(identity(parsed))) continue;
+		seen.add(identity(parsed));
 		chain.push(parsed);
 	}
 	return chain;

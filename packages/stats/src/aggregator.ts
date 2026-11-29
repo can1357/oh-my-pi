@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDbPath, getStatsDbPath, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getStatsDbPath, isRecord, logger, workerHostEntry } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	applySessionParseResults,
@@ -15,6 +15,8 @@ import {
 	markSessionBackfillsComplete,
 	type ParsedSession,
 	prepareSessionSync,
+	replayInheritedPrefixes,
+	setFileOffset,
 } from "./db";
 import {
 	getSessionEntry,
@@ -31,7 +33,6 @@ import {
 	getOverallStats,
 	getProviderHourlyBurn,
 	getProviderTimeSeries,
-	getStatsByAgentType,
 	getStatsByFolder,
 	getStatsByModel,
 	getStatsByProvider,
@@ -39,8 +40,10 @@ import {
 	getToolStats,
 	getToolStatsByModel,
 	getToolTimeSeries,
+	getUsageAttribution,
 	type RangeWindow,
 } from "./rollup";
+import { spotlightRowCount } from "./spotlight-ingest";
 import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so the compiled binary and npm bundle only need one
@@ -53,6 +56,8 @@ import type {
 	ProviderDashboardStats,
 	ProviderWindowStats,
 	RequestDetails,
+	SessionEntry,
+	SessionModelUsageEntry,
 	ToolDashboardStats,
 } from "./types";
 import { computeUsageWindowStats, fetchUsageData, type UsageDataSnapshot } from "./usage-windows";
@@ -158,7 +163,7 @@ function spawnWorker(): WorkerHandle {
 		if (!resolve || !reject) return;
 		const data = event.data;
 		if (!data.ok) {
-			reject(new Error(data.error));
+			reject(Object.assign(new Error(data.error), { code: data.code }));
 			return;
 		}
 		if (data.kind === "pong") {
@@ -213,7 +218,7 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
 	worker.onmessage = (event: MessageEvent<SyncWorkerResponse>) => {
 		const data = event.data;
 		if (!data.ok) {
-			reject(new Error(data.error));
+			reject(Object.assign(new Error(data.error), { code: data.code }));
 			return;
 		}
 		if (data.kind !== "pong") {
@@ -268,7 +273,9 @@ const INGEST_TIERS_MS = [24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
  * ownership of the entries the fork copied (first writer wins). The only
  * exception is a from-scratch ingest where a fork was touched more recently
  * than a parent idle for a day: the fork then owns the copied entries, which
- * changes per-session attribution but never totals.
+ * changes per-session attribution but never totals. A reset fork's copied calls
+ * never become its rows at all (`inheritedThroughEntryId`), since their cost was
+ * zeroed in the copy and would otherwise displace the parent's.
  */
 async function orderForIngest(files: string[]): Promise<string[]> {
 	const now = Date.now();
@@ -296,6 +303,7 @@ async function syncAllSessionsLocked(
 	opts?: SyncOptions,
 ): Promise<{ processed: number; files: number; reconcile: boolean }> {
 	await initDb();
+	await replayInheritedPrefixes();
 	const replay = prepareSessionSync();
 
 	const files = opts?.files ?? (await orderForIngest(await listAllSessionFiles()));
@@ -348,6 +356,14 @@ async function syncAllSessionsLocked(
 	};
 	if (files.length === 0) return finish();
 
+	// Set the obligation before finish() clears the global replay marker. The next successful
+	// parse writes a fresh cursor, leaving other unchanged transcripts on the fast path.
+	const deferReplay = (file: string, stored: FileOffset | undefined) => {
+		if (replay && stored?.parserState && !stored.parserState.replayPending) {
+			setFileOffset(file, stored.offset, stored.lastModified, { ...stored.parserState, replayPending: true });
+		}
+	};
+
 	const prepareFile = async (
 		index: number,
 		parse: (
@@ -368,6 +384,7 @@ async function syncAllSessionsLocked(
 					try {
 						return { fileStats: await fs.promises.stat(sessionFile), stored };
 					} catch {
+						deferReplay(sessionFile, stored);
 						return {};
 					}
 				}),
@@ -377,8 +394,9 @@ async function syncAllSessionsLocked(
 		const metadataIndex = index - metadataStart;
 		const { fileStats, stored } = (await metadata)[metadataIndex];
 		if (failed || !fileStats) return null;
+		const replayFile = replay || stored?.parserState?.replayPending === true;
 		if (
-			!replay &&
+			!replayFile &&
 			stored?.parserState &&
 			stored.lastModified === fileStats.mtimeMs &&
 			stored.parserState.size === fileStats.size &&
@@ -390,7 +408,21 @@ async function syncAllSessionsLocked(
 		const sessionFile = files[index];
 		const unknownIdentity = stored !== undefined && !stored.parserState;
 		const fromOffset = unknownIdentity ? 0 : (stored?.offset ?? 0);
-		const result = await parse(sessionFile, fromOffset, stored?.parserState, replay);
+		let result: ParseSessionResult;
+		try {
+			result = await parse(sessionFile, fromOffset, stored?.parserState, replayFile);
+		} catch (error) {
+			// One transcript the OS refuses to read (antivirus lock, permissions) must not fail the whole history.
+			if (!(error instanceof Error && "code" in error && typeof error.code === "string")) throw error;
+			deferReplay(sessionFile, stored);
+			logger.warn("Skipping unreadable session file in stats sync", {
+				sessionFile,
+				code: error.code,
+				error: error.message,
+			});
+			return null;
+		}
+		if (!result.parserState) deferReplay(sessionFile, stored);
 		if (unknownIdentity && result.parserState) result.reset = true;
 		return {
 			sessionFile,
@@ -398,10 +430,10 @@ async function syncAllSessionsLocked(
 			// During a full replay, a changed file can be a rewrite even if its old tail checkpoint matches.
 			rebuild:
 				!stored?.parserState ||
-				(replay &&
+				(replayFile &&
 					(result.parserState?.size !== stored.parserState.size ||
 						result.parserState?.mtimeMs !== stored.parserState.mtimeMs)),
-			replay,
+			replay: replayFile,
 		};
 	};
 
@@ -417,7 +449,10 @@ async function syncAllSessionsLocked(
 			result.userStats.length +
 			result.userLinks.length +
 			result.toolCalls.length +
-			result.toolResults.length;
+			result.toolResults.length +
+			result.toolApprovals.length +
+			result.snapcompactCompactions.length +
+			spotlightRowCount(result.spotlight);
 		if (pending.length >= SYNC_BATCH_FILES || pendingRows >= SYNC_BATCH_ROWS) flush();
 	};
 
@@ -487,7 +522,7 @@ async function syncAllSessionsLocked(
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
-type TimeRange = "1h" | "24h" | "7d" | "30d" | "90d" | "all";
+type TimeRange = "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all";
 
 const DEFAULT_TIME_RANGE: TimeRange = "24h";
 
@@ -495,6 +530,8 @@ const DEFAULT_TIME_RANGE: TimeRange = "24h";
 const TIME_RANGES: Record<TimeRange, { spanMs: number | null; bucketMs: number }> = {
 	"1h": { spanMs: HOUR_MS, bucketMs: 5 * 60 * 1000 },
 	"24h": { spanMs: DAY_MS, bucketMs: HOUR_MS },
+	"2d": { spanMs: 2 * DAY_MS, bucketMs: HOUR_MS },
+	"3d": { spanMs: 3 * DAY_MS, bucketMs: HOUR_MS },
 	"7d": { spanMs: 7 * DAY_MS, bucketMs: DAY_MS },
 	"30d": { spanMs: 30 * DAY_MS, bucketMs: DAY_MS },
 	"90d": { spanMs: 90 * DAY_MS, bucketMs: DAY_MS },
@@ -524,7 +561,7 @@ export async function getDashboardStats(range?: string | null): Promise<Dashboar
 		overall: getOverallStats(window.cutoff),
 		byModel: getStatsByModel(window.cutoff),
 		byFolder: getStatsByFolder(window.cutoff, FOLDER_LIMIT),
-		byAgentType: getStatsByAgentType(window.cutoff),
+		...getUsageAttribution(window.cutoff),
 		timeSeries: getTimeSeries(window),
 		modelSeries: getModelTimeSeries(window),
 		modelPerformanceSeries: getModelPerformanceSeries(window),
@@ -534,12 +571,12 @@ export async function getDashboardStats(range?: string | null): Promise<Dashboar
 
 export async function getOverviewStats(
 	range?: string | null,
-): Promise<Pick<DashboardStats, "overall" | "byAgentType" | "timeSeries">> {
+): Promise<Pick<DashboardStats, "overall" | "byAgentType" | "bySideChannel" | "timeSeries">> {
 	await initDb();
 	const window = getTimeRangeConfig(range);
 	return {
 		overall: getOverallStats(window.cutoff),
-		byAgentType: getStatsByAgentType(window.cutoff),
+		...getUsageAttribution(window.cutoff),
 		timeSeries: getTimeSeries(window),
 	};
 }
@@ -576,15 +613,27 @@ export async function getRecentErrors(range?: string | null, limit?: number): Pr
 	return dbGetRecentErrors(limit, getTimeRangeConfig(range).cutoff);
 }
 
+/**
+ * What a `model_usage` entry journaled of its response: the reply of a text
+ * completion, else the answers of a native judgment, else nothing. The entry is
+ * read back from a transcript, so the shapes are checked, not assumed.
+ */
+function modelUsageOutput(entry: SessionEntry): unknown {
+	const { completion, judgment } = entry as Partial<SessionModelUsageEntry>;
+	if (isRecord(completion) && typeof completion.reply === "string") return completion.reply;
+	if (isRecord(judgment) && isRecord(judgment.answers)) return judgment.answers;
+	return null;
+}
+
 export async function getRequestDetails(id: number): Promise<RequestDetails | null> {
 	await initDb();
 	const msg = getMessageById(id);
 	if (!msg) return null;
 
 	const entry = await getSessionEntry(msg.sessionFile, msg.entryId);
-	// Role-model attempts (judge, auto-thinking, …) journal only a `model_usage`
-	// record: usage and outcome, no request or response payload.
-	if (entry?.type === "model_usage") return { ...msg, messages: [entry], output: null };
+	// Off-transcript model calls (judge, auto-thinking, title, …) journal only a
+	// `model_usage` record: usage, outcome, and for some the reply or answers.
+	if (entry?.type === "model_usage") return { ...msg, messages: [entry], output: modelUsageOutput(entry) };
 	if (entry?.type !== "message" || !("message" in entry)) return null;
 
 	return {

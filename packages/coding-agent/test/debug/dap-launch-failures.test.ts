@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/dap/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { DebugTool } from "@oh-my-pi/pi-coding-agent/tools/debug";
+import { cfgDebugEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 
 const TEST_ADAPTER: DapResolvedAdapter = {
@@ -737,7 +738,7 @@ await Bun.sleep(60_000);
 });
 
 describe("DebugTool launch validation", () => {
-	it("rejects directory programs when the selected adapter cannot debug a directory", async () => {
+	it("rejects directory programs on first execution after enabling debug", async () => {
 		const launchSpy = spyOn(dapModule, "selectLaunchAdapter").mockReturnValue({
 			kind: "adapter",
 			adapter: TEST_ADAPTER,
@@ -746,18 +747,24 @@ describe("DebugTool launch validation", () => {
 			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-debug-program-"));
 			try {
 				await fs.mkdir(path.join(cwd, "python"));
+				const settings = Settings.isolated({ "debug.enabled": false });
 				const session: ToolSession = {
 					cwd,
 					hasUI: false,
 					getSessionFile: () => null,
 					getSessionSpawns: () => "*",
-					settings: Settings.isolated({ "debug.enabled": true }),
+					settings,
 				};
-				const tool = new DebugTool(session);
+				expect(DebugTool.createIf(session)).toBeNull();
+				cfgDebugEnabled.override(settings, true);
+				const tool = DebugTool.createIf(session);
+				if (!tool) throw new Error("debug tool not available after enabling it");
 
 				await expect(tool.execute("call", { action: "launch", program: "python" })).rejects.toThrow(
 					/launch program resolves to a directory.*python/,
 				);
+				cfgDebugEnabled.override(settings, false);
+				expect(DebugTool.createIf(session)).toBeNull();
 			} finally {
 				await removeWithRetries(cwd);
 			}
@@ -923,7 +930,7 @@ describe("DebugTool launch validation", () => {
 	});
 
 	it("validates missing attach targets before adapter discovery", async () => {
-		const selectAttachSpy = spyOn(dapModule, "selectAttachAdapter").mockReturnValue(null);
+		const selectAttachSpy = spyOn(dapModule, "selectAttachAdapter").mockResolvedValue(null);
 		const session: ToolSession = {
 			cwd: process.cwd(),
 			hasUI: false,
@@ -943,7 +950,7 @@ describe("DebugTool launch validation", () => {
 			name: "pico-openocd",
 			attachDefaults: { target: ":3334" },
 		};
-		const selectAttachSpy = spyOn(dapModule, "selectAttachAdapter").mockReturnValue(adapter);
+		const selectAttachSpy = spyOn(dapModule, "selectAttachAdapter").mockResolvedValue(adapter);
 		const sessionAttachSpy = spyOn(dapModule.dapSessionManager, "attach").mockImplementation(async opts => {
 			throw Object.assign(new Error("captured attach"), { capturedOptions: opts });
 		});
@@ -960,7 +967,11 @@ describe("DebugTool launch validation", () => {
 			await expect(tool.execute("call", { action: "attach", adapter: "pico-openocd" })).rejects.toThrow(
 				/captured attach/,
 			);
-			expect(selectAttachSpy).toHaveBeenCalledWith(process.cwd(), "pico-openocd", undefined);
+			expect(selectAttachSpy).toHaveBeenCalledWith(process.cwd(), "pico-openocd", {
+				pid: undefined,
+				port: undefined,
+				host: undefined,
+			});
 			expect(sessionAttachSpy).toHaveBeenCalledTimes(1);
 			const [opts] = sessionAttachSpy.mock.calls[0]!;
 			expect(opts.adapter).toBe(adapter);
@@ -974,7 +985,7 @@ describe("DebugTool launch validation", () => {
 	});
 
 	it("throws targeted 'python not found in PATH' when adapter:'debugpy' is unresolvable for attach", async () => {
-		const attachSpy = spyOn(dapModule, "selectAttachAdapter").mockReturnValue(null);
+		const attachSpy = spyOn(dapModule, "selectAttachAdapter").mockResolvedValue(null);
 		try {
 			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-debug-debugpy-attach-"));
 			try {

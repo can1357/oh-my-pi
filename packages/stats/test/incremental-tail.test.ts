@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { closeDb, getFileOffset, getRecentRequests, initDb } from "@oh-my-pi/omp-stats/db";
+import * as parser from "@oh-my-pi/omp-stats/parser";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
@@ -55,6 +56,29 @@ async function session(content: string): Promise<string> {
 	const file = path.join(getSessionsDir(), "--tmp--tail", "session.jsonl");
 	await Bun.write(file, content);
 	return file;
+}
+
+/** Counts bytes read through `Bun.file().bytes()` until `restore()`; `reset()` zeroes the count. */
+function observeReads(file: string): { readonly bytes: number; reset(): void; restore(): void } {
+	const prototype: Bun.BunFile = Object.getPrototypeOf(Bun.file(file));
+	const original = prototype.bytes;
+	let bytes = 0;
+	const observer = spyOn(prototype, "bytes").mockImplementation(async function (this: Bun.BunFile) {
+		const read = await original.call(this);
+		bytes += read.length;
+		return read;
+	});
+	return {
+		get bytes() {
+			return bytes;
+		},
+		reset() {
+			bytes = 0;
+		},
+		restore() {
+			observer.mockRestore();
+		},
+	};
 }
 
 describe("incremental stats ingestion", () => {
@@ -185,28 +209,56 @@ describe("incremental stats ingestion", () => {
 		closeDb();
 		const tail = assistant("second");
 		await fs.appendFile(file, tail);
-		const prototype: Bun.BunFile = Object.getPrototypeOf(Bun.file(file));
-		const original = prototype.bytes;
-		let readBytes = 0;
-		const observer = spyOn(prototype, "bytes").mockImplementation(async function (this: Bun.BunFile) {
-			const bytes = await original.call(this);
-			readBytes += bytes.length;
-			return bytes;
-		});
+		const reads = observeReads(file);
 		try {
 			await syncAllSessions({ workers: 1 });
-			expect(readBytes).toBeLessThan(Buffer.byteLength(tail) + 4096);
+			expect(reads.bytes).toBeLessThan(Buffer.byteLength(tail) + 4096);
 
 			await fs.copyFile(file, `${file}.replacement`);
 			await fs.rename(`${file}.replacement`, file);
-			readBytes = 0;
+			reads.reset();
 			await syncAllSessions({ workers: 1 });
-			expect(readBytes).toBeLessThan(Buffer.byteLength(content + tail) + 4096);
+			expect(reads.bytes).toBeLessThan(Buffer.byteLength(content + tail) + 4096);
 		} finally {
-			observer.mockRestore();
+			reads.restore();
 		}
 		expect(getOverallStats().totalRequests).toBe(2);
 		expect(getOverallStats().totalPremiumRequests).toBe(2);
+	});
+
+	it("keeps reading only new bytes after the filesystem's device number changes", async () => {
+		// ZFS and others renumber st_dev across mounts; cursors written before that must stay valid.
+		const renumberDevice = async (sessionFile: string): Promise<void> => {
+			const db = await initDb();
+			const row = db
+				.prepare<{ parser_state: string }, [string]>("SELECT parser_state FROM file_offsets WHERE session_file = ?")
+				.get(sessionFile);
+			const state = { ...JSON.parse(row!.parser_state), dev: 0x7fff_fff0 };
+			db.prepare("UPDATE file_offsets SET parser_state = ? WHERE session_file = ?").run(
+				JSON.stringify(state),
+				sessionFile,
+			);
+			closeDb();
+		};
+		const content = `${assistant("first")}${JSON.stringify({ type: "custom", padding: "x".repeat(2_000_000) })}\n`;
+		const file = await session(content);
+		await syncAllSessions({ workers: 1 });
+
+		const reads = observeReads(file);
+		try {
+			await renumberDevice(file);
+			await syncAllSessions({ workers: 1 });
+			expect(reads.bytes).toBe(0);
+
+			const tail = assistant("second");
+			await fs.appendFile(file, tail);
+			await renumberDevice(file);
+			await syncAllSessions({ workers: 1 });
+			expect(reads.bytes).toBeLessThan(Buffer.byteLength(tail) + 4096);
+		} finally {
+			reads.restore();
+		}
+		expect(getOverallStats().totalRequests).toBe(2);
 	});
 
 	for (const operation of ["replace", "truncate"] as const) {
@@ -388,6 +440,35 @@ describe("incremental stats ingestion", () => {
 		await syncAllSessions({ workers: 1 });
 		expect(getOverallStats().totalRequests).toBe(1);
 		await fs.writeFile(file, assistant("new"));
+		await syncAllSessions({ workers: 1 });
+		expect(
+			getRecentRequests()
+				.map(row => row.entryId)
+				.sort(),
+		).toEqual(["new", "shared"]);
+	});
+
+	it("recovers requests from an unchanged fork that was unreadable during reconciliation", async () => {
+		const original = await session(assistant("shared"));
+		await syncAllSessions({ workers: 1 });
+		const fork = path.join(path.dirname(original), "fork.jsonl");
+		await Bun.write(fork, assistant("shared"));
+		await syncAllSessions({ workers: 1 });
+		await fs.writeFile(original, assistant("new"));
+		await syncAllSessions({ workers: 1, files: [original] });
+
+		const parse = parser.parseSessionFile;
+		const probe = spyOn(parser, "parseSessionFile").mockImplementation((file, ...args) => {
+			if (file === fork) throw Object.assign(new Error("locked"), { code: "EACCES" });
+			return parse(file, ...args);
+		});
+		try {
+			await syncAllSessions({ workers: 1 });
+			expect(getRecentRequests().map(row => row.entryId)).toEqual(["new"]);
+		} finally {
+			probe.mockRestore();
+		}
+		closeDb();
 		await syncAllSessions({ workers: 1 });
 		expect(
 			getRecentRequests()

@@ -1,14 +1,15 @@
 import * as path from "node:path";
 import { type SummaryResult, summarizeCodeAsync } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { isMarkdownPath } from "@oh-my-pi/pi-tui/theme";
+import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ClientBridge } from "../session/client-bridge";
 import type { ToolSession } from "../sdk";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar } from "../utils/grammars";
 import { countTextLines } from "./read-format";
-import { formatReadSummary } from "@oh-my-pi/pi-tui/tools/read";
+import { formatReadSummary } from "./details/read";
 import { throwIfAborted } from "./tool-errors";
+import { getToolConversationState } from "./tool-state";
 
 import {
 	cfgReadSummarizeMinBodyLines,
@@ -30,17 +31,13 @@ import {
 // only ever renders `parsed && elided` summaries — caching the segments would
 // retain up to 48 near-2MiB sources just to remember "no summary".
 const SUMMARY_CACHE_MAX = 48;
-const summaryParseCaches = new WeakMap<object, LRUCache<string, SummaryResult | false>>();
-function getSummaryParseCache(session: object): LRUCache<string, SummaryResult | false> {
-	let cache = summaryParseCaches.get(session);
-	if (!cache) {
-		cache = new LRUCache<string, SummaryResult | false>({ max: SUMMARY_CACHE_MAX });
-		summaryParseCaches.set(session, cache);
-	}
-	return cache;
+function getSummaryParseCache(session: ToolSession): LRUCache<string, SummaryResult | false> {
+	const state = getToolConversationState(session);
+	state.summaryParses ??= new LRUCache<string, SummaryResult | false>({ max: SUMMARY_CACHE_MAX });
+	return state.summaryParses;
 }
-const MAX_SUMMARY_BYTES = 2 * 1024 * 1024;
-const MAX_SUMMARY_LINES = 20_000;
+export const MAX_SUMMARY_BYTES = 2 * 1024 * 1024;
+export const MAX_SUMMARY_LINES = 20_000;
 /**
  * Prose files (Markdown flavors and plain text) skip code-block summarization
  * unless `read.summarize.prose` opts them in.
@@ -65,10 +62,7 @@ export function routeReadThroughBridge(
  * Structural summary of `absolutePath`, or `null` when the file is too large,
  * too short, or unparseable. `diskText` lets a caller that already read the file
  * hand those bytes over instead of forcing a second read; an ACP bridge still
- * wins, since the editor's buffer is the source of truth. `languagePath`
- * overrides only parser-language inference (speculative reads pass the
- * requested lexical path while reading the resolved target); bytes and cache
- * identity stay on `absolutePath`.
+ * wins, since the editor's buffer is the source of truth.
  */
 export async function trySummarize(
 	session: ToolSession,
@@ -76,7 +70,6 @@ export async function trySummarize(
 	fileSize: number,
 	signal?: AbortSignal,
 	diskText?: string,
-	languagePath?: string,
 ): Promise<SummaryResult | null> {
 	if (fileSize > MAX_SUMMARY_BYTES) return null;
 
@@ -95,15 +88,14 @@ export async function trySummarize(
 		const unfoldUntilLines = cfgReadSummarizeUnfoldUntil.get(session.settings);
 		const unfoldLimitLines = cfgReadSummarizeUnfoldLimit.get(session.settings);
 		const cache = getSummaryParseCache(session);
-		const cacheKey = `${absolutePath}\0${languagePath ?? ""}\0${Bun.hash(code)}\0${minBodyLines},${minCommentLines},${unfoldUntilLines},${unfoldLimitLines}`;
+		const cacheKey = `${absolutePath}\0${Bun.hash(code)}\0${minBodyLines},${minCommentLines},${unfoldUntilLines},${unfoldLimitLines}`;
 		const memoized = cache.get(cacheKey);
 		if (memoized !== undefined) return memoized || null;
-		const summaryPath = languagePath ?? absolutePath;
-		await ensureGrammar({ path: summaryPath });
+		await ensureGrammar({ path: absolutePath });
 		throwIfAborted(signal);
 		const result = await summarizeCodeAsync({
 			code,
-			path: summaryPath,
+			path: absolutePath,
 			minBodyLines,
 			minCommentLines,
 			unfoldUntilLines,

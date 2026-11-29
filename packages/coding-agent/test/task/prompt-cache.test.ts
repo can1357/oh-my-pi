@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { buildRequest as buildGeminiRequest } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams as buildResponsesParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -18,6 +17,7 @@ import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stre
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { localSession } from "../helpers/local-session";
 
 describe("task sibling prompt-cache routing", () => {
 	const sessions: AgentSession[] = [];
@@ -151,7 +151,6 @@ describe("task sibling prompt-cache routing", () => {
 		],
 		["Luna keeps child keys", "openai-codex", "gpt-6-luna", "explicit-parent", "automatic-parent", undefined],
 		["OpenAI keeps child keys", "openai", "gpt-5.4", undefined, undefined, undefined],
-		["Gemini omits cache keys", "google-antigravity", "gemini-3.8-flash", "explicit-parent", undefined, undefined],
 		[
 			// Unopted-parent rows: the parent never opts into task caching, yet an
 			// agent override onto an eligible lane must still mint one family key
@@ -262,15 +261,6 @@ describe("task sibling prompt-cache routing", () => {
 								cacheOptions,
 								undefined,
 							).params.prompt_cache_key;
-						} else if (requestModel.api === "google-gemini-cli") {
-							const request = buildGeminiRequest(
-								requestModel as Model<"google-gemini-cli">,
-								context,
-								"test-project",
-								cacheOptions,
-								true,
-							);
-							wireKey = JSON.stringify(request).includes('"prompt_cache_key"');
 						}
 						requests.push({
 							modelId: requestModel.id,
@@ -318,6 +308,7 @@ describe("task sibling prompt-cache routing", () => {
 					const result = await tool.execute(name, {
 						name,
 						task: `Review ${name}.`,
+						outputSchema: {},
 					});
 					expect(result.isError, JSON.stringify(result)).not.toBe(true);
 					expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
@@ -333,16 +324,15 @@ describe("task sibling prompt-cache routing", () => {
 				expect(requests[0]?.state).not.toBe(requests[1]?.state);
 				if (model.api !== "openai-completions" && model.api !== "anthropic-messages") {
 					expect(requests.map(request => request.wireKey)).toEqual(
-						provider === "google-antigravity"
-							? [false, false]
-							: requests.map(request => expected ?? request.sessionId),
+						requests.map(request => expected ?? request.sessionId),
 					);
 				}
 				if (provider === "openai" || provider === "openai-codex") {
-					const child = AgentRegistry.global()
+					const childHandle = AgentRegistry.global()
 						.list()
 						.find(candidate => candidate.session && candidate.session !== parent)?.session;
-					if (!child) throw new Error("Expected a live Task child");
+					if (!childHandle) throw new Error("Expected a live Task child");
+					const child = localSession(childHandle);
 					const originalKey = child.agent.sessionId;
 					const originalFile = child.sessionManager.getSessionFile();
 					if (!originalFile) throw new Error("Expected a persisted Task child");
@@ -382,10 +372,10 @@ describe("task sibling prompt-cache routing", () => {
 						.list()
 						.find(candidate => candidate.session && candidate.session !== parent);
 					if (!ref?.session || !ref.sessionFile) throw new Error("Expected a revivable Task child");
-					await ref.session.sessionManager.setTaskPromptCacheKey("persisted:task");
+					await localSession(ref.session).sessionManager.setTaskPromptCacheKey("persisted:task");
 					const lifecycle = AgentLifecycleManager.global();
 					await lifecycle.park(ref.id);
-					const restored = await lifecycle.ensureLive(ref.id);
+					const restored = localSession(await lifecycle.ensureLive(ref.id));
 					await restored.prompt("Continue the review.");
 					expect(requests.findLast(request => request.sessionId === restored.agent.sessionId)?.wireKey).toBe(
 						"persisted:task",
@@ -399,7 +389,7 @@ describe("task sibling prompt-cache routing", () => {
 						if (record.type === "session") delete record.taskPromptCacheKey;
 					}
 					await Bun.write(ref.sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
-					const withoutCandidate = await lifecycle.ensureLive(ref.id);
+					const withoutCandidate = localSession(await lifecycle.ensureLive(ref.id));
 					await withoutCandidate.prompt("Continue without inherited affinity.");
 					expect(
 						requests.findLast(request => request.sessionId === withoutCandidate.agent.sessionId)?.wireKey,
@@ -516,7 +506,11 @@ describe("task sibling prompt-cache routing", () => {
 				// boundary verbatim; only the derivation step may decline to use it.
 				expect(parent.getPromptCacheKeyForModel(parent.agent.state.model)).toBe("");
 				const tool = parent.getToolByName("task") as TaskTool;
-				const result = await tool.execute(childName, { name: childName, task: "Review the sibling." });
+				const result = await tool.execute(childName, {
+					name: childName,
+					task: "Review the sibling.",
+					outputSchema: {},
+				});
 				expect(result.isError, JSON.stringify(result)).not.toBe(true);
 				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 			}
@@ -637,7 +631,7 @@ describe("task sibling prompt-cache routing", () => {
 		async function runTask(tool: TaskTool, name: string) {
 			inTaskExecute = true;
 			try {
-				const result = await tool.execute(name, { name, task: `Review ${name}.` });
+				const result = await tool.execute(name, { name, task: `Review ${name}.`, outputSchema: {} });
 				expect(result.isError, JSON.stringify(result)).not.toBe(true);
 				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 			} finally {
@@ -778,7 +772,7 @@ describe("task sibling prompt-cache routing", () => {
 					agentDir: directory.path(),
 					authStorage,
 					modelPattern: requested,
-					modelPatternAuthFallback: `${provider}/${modelId}`,
+					modelPatternParentFallback: `${provider}/${modelId}`,
 					taskPromptCacheKey: "parent:task",
 					sessionManager: SessionManager.inMemory(directory.path()),
 					settings: Settings.isolated({
@@ -1265,7 +1259,7 @@ describe("task sibling prompt-cache routing", () => {
 			if (!ref) throw new Error("Expected a registered Task child");
 			const lifecycle = AgentLifecycleManager.global();
 			await lifecycle.park(ref.id);
-			const revived = await lifecycle.ensureLive(ref.id);
+			const revived = localSession(await lifecycle.ensureLive(ref.id));
 
 			// The revival rebuilt the manager from disk: still no header copy,
 			// so only a captured-and-restored candidate can carry the family.

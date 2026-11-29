@@ -6,13 +6,19 @@ import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
+import {
+	type ApprovalContextSource,
+	type ApprovalPolicy,
+	resolveApproval,
+	resolveApprovalFromContext,
+} from "../approval";
 import type { ToolSession } from "../index";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import {
 	COMPUTER_WORKER_ARG,
 	type ComputerEscapeScope,
-	type ComputerRunOk,
+	type ComputerRunResult,
 	type ComputerSessionSnapshot,
 	type ComputerWorkerInbound,
 	type ComputerWorkerOutbound,
@@ -32,6 +38,15 @@ const SMOKE_TIMEOUT_MS = 5_000;
 const CAPABILITIES_TIMEOUT_MS = 10_000;
 const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were reset";
 
+/**
+ * The user's `tools.approval["computer.control"]` policy. The approval mode never decides it: the default `yolo`
+ * would hand the user's foreground to every headless run, so without an explicit entry the user is asked.
+ */
+function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
+	const { userPolicies } = resolveApprovalFromContext(context);
+	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
+}
+
 /** Runs desktop scripts and owns their persistent worker session. */
 export interface ComputerController {
 	run(
@@ -40,7 +55,7 @@ export interface ComputerController {
 		snapshot: ComputerSessionSnapshot,
 		signal?: AbortSignal,
 		context?: AgentToolContext,
-	): Promise<ComputerRunOk>;
+	): Promise<ComputerRunResult>;
 	revokeControl?(): Promise<void>;
 	/** The owner's agent turn `turn` ended: let the display sleep now, keeping control, refs and the worker. */
 	releaseDisplay?(turn: number): void;
@@ -52,6 +67,12 @@ export interface ComputerController {
 	/** The user's message acknowledges every Escape stop so far, lifting the refusal they set. */
 	resumeAfterEscape?(): void;
 	capabilities(snapshot: ComputerSessionSnapshot, signal?: AbortSignal): Promise<DesktopCapabilities | undefined>;
+	/**
+	 * Ends the desktop session the model sees (`computer.close()`): its handles, frames, refs and control go, the
+	 * user's Escape stops stay, and the next call opens a new session.
+	 */
+	reset(): Promise<void>;
+	/** Ends the controller for good when its agent session is disposed; later calls fail. */
 	close(): Promise<void>;
 }
 
@@ -93,7 +114,7 @@ const NATIVE_ESCAPE_STOPS: ComputerEscapeStops = { read: desktopEscapeStops, for
 export type ComputerWorkerFactory = () => ComputerWorkerHandle;
 
 interface PendingRun {
-	resolve(value: ComputerRunOk): void;
+	resolve(value: ComputerRunResult): void;
 	reject(error: unknown): void;
 	signal?: AbortSignal;
 	toolCalls: Map<string, AbortController>;
@@ -259,7 +280,7 @@ export class ComputerSupervisor implements ComputerController {
 		snapshot: ComputerSessionSnapshot,
 		signal?: AbortSignal,
 		context?: AgentToolContext,
-	): Promise<ComputerRunOk> {
+	): Promise<ComputerRunResult> {
 		if (this.#closed) throw new ToolError("Computer session is closed");
 		if (this.#escapeStopped()) throw new ToolError(ESCAPE_REFUSED_MESSAGE);
 		if (signal?.aborted) throw new ToolAbortError();
@@ -274,7 +295,7 @@ export class ComputerSupervisor implements ComputerController {
 		if (signal?.aborted || epoch !== this.#controlEpoch) throw new ToolAbortError();
 
 		const id = `computer-${++this.#nextId}`;
-		const { promise, resolve, reject } = Promise.withResolvers<ComputerRunOk>();
+		const { promise, resolve, reject } = Promise.withResolvers<ComputerRunResult>();
 		const pending: PendingRun = { resolve, reject, signal, context, toolCalls: new Map() };
 		this.#pending.set(id, pending);
 		const abort = (): void => {
@@ -286,7 +307,7 @@ export class ComputerSupervisor implements ComputerController {
 
 		try {
 			this.#worker?.send({ type: "run", id, code, timeoutMs, session, escape: this.#escapeScope() });
-			let result: ComputerRunOk;
+			let result: ComputerRunResult;
 			try {
 				result = await this.#raceWithGrace(promise, timeoutMs);
 			} catch (error) {
@@ -301,6 +322,23 @@ export class ComputerSupervisor implements ComputerController {
 			}
 			// The stop landed after the script finished, its input out: keep what it did, led by the user's stop.
 			if (this.#escapeStopped()) {
+				if (result.error) {
+					const reported =
+						result.error.message.includes(ESCAPE_STOPPED_MESSAGE) ||
+						result.error.message.includes(ESCAPE_AFTER_CALL_MESSAGE);
+					if (!reported && result.error.isAbort) {
+						return {
+							...result,
+							error: { name: "ToolError", message: ESCAPE_STOPPED_MESSAGE, isToolError: true, isAbort: false },
+						};
+					}
+					return reported
+						? result
+						: {
+								...result,
+								error: { ...result.error, message: `${result.error.message}\n\n${ESCAPE_STOPPED_MESSAGE}` },
+							};
+				}
 				return { ...result, displays: [{ type: "text", text: ESCAPE_AFTER_CALL_MESSAGE }, ...result.displays] };
 			}
 			return result;
@@ -357,7 +395,9 @@ export class ComputerSupervisor implements ComputerController {
 				controller.abort(new ToolAbortError("Computer run ended"));
 			this.#pending.delete(message.id);
 			if (message.ok) pending.resolve(message.payload);
-			else pending.reject(errorFromPayload(message.error));
+			else if (message.output && (message.output.displays.length > 0 || message.output.screenshots.length > 0)) {
+				pending.resolve({ ...message.output, error: message.error });
+			} else pending.reject(errorFromPayload(message.error));
 			return;
 		}
 		if (message.type === "capabilities") {
@@ -387,8 +427,13 @@ export class ComputerSupervisor implements ComputerController {
 		else pending.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			const context = pending.context ?? this.#session.getToolContext?.();
+			const policy = controlPolicy(context ?? { settings: this.#session.settings });
 			let verdict: ControlVerdict;
-			if (!context?.ui || context.hasUI === false) {
+			if (policy === "allow") {
+				verdict = "approved";
+			} else if (policy === "deny") {
+				verdict = "denied";
+			} else if (!context?.ui || context.hasUI === false) {
 				verdict = "no-ui";
 			} else if (message.timeoutMs <= 0) {
 				// The run has no time left to wait in; a prompt would close before anyone could answer it.
@@ -514,7 +559,7 @@ export class ComputerSupervisor implements ComputerController {
 		}
 	}
 
-	async #raceWithGrace(promise: Promise<ComputerRunOk>, timeoutMs: number): Promise<ComputerRunOk> {
+	async #raceWithGrace(promise: Promise<ComputerRunResult>, timeoutMs: number): Promise<ComputerRunResult> {
 		const timeoutSignal = AbortSignal.timeout(timeoutMs + GRACE_MS);
 		const timeout = Promise.withResolvers<never>();
 		const onTimeout = (): void => timeout.reject(new ToolError(RESTART_MESSAGE));
@@ -557,6 +602,11 @@ export class ComputerSupervisor implements ComputerController {
 		await worker?.terminate().catch(() => undefined);
 	}
 
+	async reset(): Promise<void> {
+		if (this.#closed) return;
+		await this.#shutdown();
+	}
+
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
@@ -567,6 +617,11 @@ export class ComputerSupervisor implements ComputerController {
 				// An addon without the Escape exports kept no count to drop; the worker must still close.
 			}
 		}
+		await this.#shutdown();
+	}
+
+	/** Asks the worker to close its native session, then terminates it; a later `#start()` spawns a new one. */
+	async #shutdown(): Promise<void> {
 		const worker = this.#worker;
 		if (!worker) return;
 		const closed = Promise.withResolvers<void>();
@@ -580,94 +635,13 @@ export class ComputerSupervisor implements ComputerController {
 			// Forced termination below is the bounded close fallback.
 		} finally {
 			unsubscribe();
-			await this.#terminate(new ToolError("Computer session closed"));
+			// A crash while closing already terminated this worker; a call since may have started its successor.
+			if (this.#worker === worker) await this.#terminate(new ToolError("Computer session closed"));
 		}
 	}
 }
 
-const ownedSupervisors = new Map<string, Set<ComputerController>>();
-/** Per owner with agent turns: the turn in flight, or between turns the one that ended last, counted from 1. */
-const ownerTurns = new Map<string, { turn: number; inFlight: boolean }>();
-
-/** Registers a controller for owner-scoped session cleanup. */
-export function registerComputerController(ownerId: string | undefined, controller: ComputerController): () => void {
-	if (!ownerId) return () => {};
-	const controllers = ownedSupervisors.get(ownerId) ?? new Set<ComputerController>();
-	controllers.add(controller);
-	ownedSupervisors.set(ownerId, controllers);
-	return () => {
-		controllers.delete(controller);
-		if (controllers.size === 0) ownedSupervisors.delete(ownerId);
-	};
-}
-
-/** Revoke task-scoped foreground ownership without resetting frames or the worker. */
-export async function revokeComputerControlForOwner(ownerId: string | undefined): Promise<void> {
-	if (!ownerId) return;
-	await Promise.allSettled(
-		Array.from(ownedSupervisors.get(ownerId) ?? [], controller => controller.revokeControl?.()),
-	);
-}
-
-/**
- * An agent session's turn began, or went on after the user answered a dialog: computer runs keep the display awake
- * until {@link endComputerTurnForOwner}.
- */
-export function beginComputerTurnForOwner(ownerId: string | undefined): void {
-	if (!ownerId) return;
-	const state = ownerTurns.get(ownerId);
-	ownerTurns.set(ownerId, { turn: (state?.turn ?? 0) + 1, inFlight: true });
-}
-
-/**
- * The turn ended or stopped to wait for the user's answer: let the display sleep now instead of a grace period later.
- * Nothing else ends with the turn; its next computer request after the answer, or the next turn's first, holds the
- * display again.
- */
-export function endComputerTurnForOwner(ownerId: string | undefined): void {
-	const state = ownerId ? ownerTurns.get(ownerId) : undefined;
-	if (!ownerId || !state?.inFlight) return;
-	state.inFlight = false;
-	for (const controller of ownedSupervisors.get(ownerId) ?? []) controller.releaseDisplay?.(state.turn);
-}
-
-/**
- * The turn went on after the dialog that ended it settled: later runs hold the display until the turn ends, and so
- * does a run of the turn that is still active, such as one whose control confirmation the dialog was.
- */
-export function resumeComputerTurnForOwner(ownerId: string | undefined): void {
-	const state = ownerId ? ownerTurns.get(ownerId) : undefined;
-	if (!ownerId || !state || state.inFlight) return;
-	const from = state.turn;
-	state.turn = from + 1;
-	state.inFlight = true;
-	for (const controller of ownedSupervisors.get(ownerId) ?? []) controller.resumeDisplay?.(from, state.turn);
-}
-
-/**
- * The owner's agent turn in flight, if any. Without one (between turns, while a dialog waits for the user, in a
- * subagent, or SDK and eval use with no agent session), a computer run keeps the native grace period.
- */
-export function computerTurnInFlight(ownerId: string | undefined): number | undefined {
-	const state = ownerId ? ownerTurns.get(ownerId) : undefined;
-	return state?.inFlight ? state.turn : undefined;
-}
-
-/** The user's next message lifts the refusal their Escape set on an agent session's computer use. */
-export function resumeComputerUseForOwner(ownerId: string | undefined): void {
-	if (!ownerId) return;
-	for (const controller of ownedSupervisors.get(ownerId) ?? []) controller.resumeAfterEscape?.();
-}
-
-/** Closes every computer session owned by an agent session. */
-export async function releaseComputerSessionsForOwner(ownerId: string | undefined): Promise<void> {
-	if (!ownerId) return;
-	ownerTurns.delete(ownerId);
-	const controllers = ownedSupervisors.get(ownerId);
-	if (!controllers) return;
-	ownedSupervisors.delete(ownerId);
-	await Promise.allSettled(Array.from(controllers, controller => controller.close()));
-}
+export * from "./owner-state";
 
 /** Verifies computer worker startup, messaging, and bounded shutdown. */
 export async function smokeTestComputerWorker(
