@@ -29,6 +29,7 @@
 - CPU profiles in `/debug` performance reports and `omp debug profile` now cover the whole capture and show idle time as `(idle)`. Before, they kept only the last fraction of a second, charged idle gaps to whichever function ran next, and stopped the event-loop watchdog's sampler for the rest of the session.
 - Two-row tables whose row names only mention words like "new" or "previous" in passing (commit summaries, for example) no longer get an auto-drawn comparison chart.
 - `edit`: a `*** Replace Block:` with no body, followed by another operation or `*** End Patch`, now deletes the block instead of failing the whole edit.
+- Large command outputs full of lines ending in `{` or `[` (code, logs, unbalanced text) no longer stall while their JSON blocks are compacted.
 - `/resume` opens and filters large histories more responsively. Prompt history matches by word prefix, and recent matching prompts no longer sit below weeks-old partial title matches.
 - Daemons that bash commands launch and that detach themselves (such as `ovnfs serve` started by `ovnfs start`) are no longer reported as leftover background processes or killed when the session ends.
 - Large bursts of output from detached or adopted services no longer require loading the entire unread log into memory.
