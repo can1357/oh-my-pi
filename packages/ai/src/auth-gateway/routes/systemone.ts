@@ -22,15 +22,14 @@ import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
 	gatewayRequestLogFields,
-	mirrorRequestAbort,
 	recordGatewayUsage,
 	resolveGatewayApiKey,
 } from "../dispatch";
 import {
+	beginGatewayJsonRequest,
 	gatewayResponseHeaders,
 	json,
 	noStoreErrorResponse,
-	readGatewayJsonBody,
 	resolveClientIdentity,
 } from "../http";
 
@@ -39,16 +38,13 @@ export async function handleSystemOne(
 	req: Request,
 	peer: string,
 ): Promise<Response> {
-	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const controller = mirrorRequestAbort(req);
-	const aborted = (): Response => noStoreErrorResponse(499, "request_aborted", "client closed request");
-	const read = await readGatewayJsonBody(req, controller.signal, noStoreErrorResponse);
-	if (read instanceof Response) return read;
+	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
+	if (begun instanceof Response) return begun;
+	const { startedAt, requestId, controller, aborted } = begun;
 
 	let parsed: systemOne.SystemOneParsedRequest;
 	try {
-		parsed = systemOne.parseRequest(read.body);
+		parsed = systemOne.parseRequest(begun.body);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		// TypeSafe answers body validation failures with 422.

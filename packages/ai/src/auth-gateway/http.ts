@@ -11,6 +11,7 @@ import { getInstallId } from "@oh-my-pi/pi-utils";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
+import { mirrorRequestAbort } from "./dispatch";
 
 const JSON_HEADERS = {
 	"Content-Type": "application/json",
@@ -61,6 +62,39 @@ export async function readGatewayJsonBody(
 	}
 	if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
 	return { body };
+}
+
+/** Per-request state every JSON gateway route starts from. */
+export interface GatewayJsonRequest {
+	startedAt: number;
+	requestId: string;
+	/** Mirrors the client's abort; routes hand its signal upstream. */
+	controller: AbortController;
+	/** The route's 499 answer for a client that went away. */
+	aborted: () => Response;
+	body: unknown;
+}
+
+/**
+ * Starts a JSON gateway request: stamps its start time and id, mirrors the client abort, and reads the
+ * body. Resolves the error response to send instead when the client left or the JSON is malformed.
+ */
+export async function beginGatewayJsonRequest(
+	req: Request,
+	errorResponse: (status: number, type: string, message: string) => Response,
+): Promise<GatewayJsonRequest | Response> {
+	const startedAt = performance.now();
+	const requestId = crypto.randomUUID();
+	const controller = mirrorRequestAbort(req);
+	const read = await readGatewayJsonBody(req, controller.signal, errorResponse);
+	if (read instanceof Response) return read;
+	return {
+		startedAt,
+		requestId,
+		controller,
+		aborted: () => errorResponse(499, "request_aborted", "client closed request"),
+		body: read.body,
+	};
 }
 
 /** OpenAI wire error body: `{ error: { message, type } }`. */
