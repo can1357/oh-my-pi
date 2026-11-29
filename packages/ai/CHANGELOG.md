@@ -15,6 +15,7 @@
 - Fixed a cancelled inference request still being sent through a custom fetch that ignores the abort signal, when the cancel came while the request body was being prepared ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar))
 - OpenAI Responses requests that replay stored output items no longer fail with `400 Unknown parameter: input[N].created_by`: the `created_by` field the API sets on output items (tool calls and their outputs, compaction items, shell output entries) is now dropped from every replayed item, whatever its value, on the OpenAI, Azure, Codex and WebSocket routes ([#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar))
 - Anthropic sessions no longer rewrite their whole prompt cache when a turn of many tool calls follows a pause longer than the message-thread window (~4.5 min); agent-end advisors hit this on nearly every long turn ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98))
+- Fixed Z.AI quota ranking when usage responses contain multiple meters or omit absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102))
 
 ## [19.3.0] - 2026-11-28
 
