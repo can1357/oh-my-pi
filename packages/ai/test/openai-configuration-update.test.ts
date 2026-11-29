@@ -10,6 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
+import { assistant as testAssistant, sseResponse } from "./helpers/uai5";
 
 /** Loose wire item for planner tests: replayed items carry output-only `status`/`id`. */
 interface TestItem {
@@ -148,23 +149,12 @@ describe("openai-codex configuration_update", () => {
 	}
 
 	const firstUser = { role: "user" as const, content: "one", timestamp: 1 };
-	const firstAssistant = {
-		role: "assistant" as const,
-		content: [{ type: "text" as const, text: "a" }],
-		api: "openai-codex-responses" as const,
+	const firstAssistant = testAssistant([{ type: "text", text: "a" }], {
+		api: "openai-codex-responses",
 		provider: "openai-codex",
 		model: "gpt-6-astra",
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop" as const,
 		timestamp: 2,
-	};
+	});
 	const secondUser = { role: "user" as const, content: "two", timestamp: 3 };
 	const secondAssistant = { ...firstAssistant, content: [{ type: "text" as const, text: "b" }], timestamp: 4 };
 
@@ -225,64 +215,40 @@ describe("openai-codex configuration_update", () => {
 		expect(shape(body.input)).toEqual(["user"]);
 	});
 
-	it("keeps reasoning.effort stable for gpt-6-astra and inserts the update before the new user turn", async () => {
-		const model = createCodexModel("gpt-6-astra");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = { apiKey: "token", sessionId: "astra-session", providerSessionState };
-
+	it.each([
+		["gpt-6-astra", {}, true],
+		["gpt-5.6-sol", {}, false],
+		[
+			"gpt-6-astra",
+			{
+				provider: "cc-switch",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				compat: { supportsConfigurationUpdate: false },
+			},
+			false,
+		],
+	] as const)("applies Codex effort changes for %s with overrides %j", async (id, spec, insertsUpdate) => {
+		const model = createCodexModel(id, spec);
+		const options = {
+			apiKey: "token",
+			sessionId: "codex",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		};
 		const first = await buildTransformedCodexRequestBody(model, turnContext([firstUser]), {
 			...options,
 			reasoning: "low",
 		});
+		const second = await buildTransformedCodexRequestBody(
+			model,
+			turnContext([firstUser, firstAssistant, secondUser]),
+			{
+				...options,
+				reasoning: "high",
+			},
+		);
 		expect(first.reasoning?.effort).toBe("low");
-
-		const second = await buildTransformedCodexRequestBody(
-			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
-			{ ...options, reasoning: "high" },
-		);
-		expect(second.reasoning?.effort).toBe("low");
-		const input = second.input ?? [];
-		const updateIndex = input.findIndex(item => item.type === "configuration_update");
-		expect(updateIndex).toBeGreaterThan(0);
-		expect(input[updateIndex]).toEqual(update("high"));
-		expect(input[updateIndex + 1]?.role).toBe("user");
-	});
-
-	it("sends the changed effort at the request level for models without configuration_update", async () => {
-		const model = createCodexModel("gpt-5.6-sol");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = { apiKey: "token", sessionId: "sol-session", providerSessionState };
-
-		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...options, reasoning: "low" });
-		const second = await buildTransformedCodexRequestBody(
-			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
-			{ ...options, reasoning: "high" },
-		);
-		expect(second.reasoning?.effort).toBe("high");
-		expect(second.input?.some(item => item.type === "configuration_update")).toBe(false);
-	});
-
-	it("sends the changed effort at the request level for a Codex-transport endpoint that opts out", async () => {
-		// A custom Codex-compatible proxy serving the gpt-6-astra id but rejecting
-		// the item type: the models.yml override must switch the update off.
-		const model = createCodexModel("gpt-6-astra", {
-			provider: "cc-switch",
-			baseUrl: "http://127.0.0.1:8080/v1",
-			compat: { supportsConfigurationUpdate: false },
-		});
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = { apiKey: "token", sessionId: "cc-switch-session", providerSessionState };
-
-		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...options, reasoning: "low" });
-		const second = await buildTransformedCodexRequestBody(
-			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
-			{ ...options, reasoning: "high" },
-		);
-		expect(second.reasoning?.effort).toBe("high");
-		expect(second.input?.some(item => item.type === "configuration_update")).toBe(false);
+		expect(second.reasoning?.effort).toBe(insertsUpdate ? "low" : "high");
+		expect(shape(second.input)).toEqual(insertsUpdate ? ["user", update("high"), "user"] : ["user", "user"]);
 	});
 });
 
@@ -301,89 +267,14 @@ describe("openai-responses configuration_update", () => {
 	});
 
 	function sse(id: string): Response {
-		const events = [
+		return sseResponse([
 			{ type: "response.created", response: { id, status: "in_progress" } },
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: `msg_${id}`,
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			},
+			{ type: "response.output_item.done", item: assistant(`msg_${id}`, "Hello") },
 			{
 				type: "response.completed",
-				response: {
-					id,
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
+				response: { id, status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } },
 			},
-		];
-		return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
-			status: 200,
-			headers: { "content-type": "text/event-stream" },
-		});
-	}
-
-	it("pins the request-level effort and replays the update on the platform Responses endpoint", async () => {
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const bodies: Array<Record<string, unknown>> = [];
-		const fetchMock: FetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-			bodies.push(typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {});
-			return sse(`resp_${bodies.length}`);
-		});
-		const run = (context: Context, reasoning: "low" | "high") =>
-			streamOpenAIResponses(model, context, {
-				apiKey: "test-key",
-				fetch: fetchMock,
-				providerSessionState,
-				sessionId: "astra-responses-session",
-				reasoning,
-			}).result();
-
-		const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
-		const firstResponse = await run({ systemPrompt: ["stable system"], messages: [firstUser] }, "low");
-		await run(
-			{
-				systemPrompt: ["stable system"],
-				messages: [firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }],
-			},
-			"high",
-		);
-
-		expect(bodies).toHaveLength(2);
-		expect(bodies[0]?.reasoning).toEqual({ effort: "low", summary: "auto" });
-		expect(bodies[1]?.reasoning).toEqual({ effort: "low", summary: "auto" });
-		const input = bodies[1]?.input;
-		if (!Array.isArray(input)) throw new Error("expected input array");
-		const updateIndex = input.findIndex(item => item.type === "configuration_update");
-		expect(input[updateIndex]).toEqual(update("high"));
-		expect(input[updateIndex + 1]?.role).toBe("user");
-	});
-
-	/** The gpt-6-astra id served by a custom Responses-compatible proxy — the shape a `models.yml` entry builds. */
-	function proxyModel(compat?: ModelSpec<"openai-responses">["compat"]): Model<"openai-responses"> {
-		return buildModel({
-			id: "gpt-6-astra",
-			name: "GPT-6 Astra (proxy)",
-			api: "openai-responses",
-			provider: "astra-proxy",
-			baseUrl: "https://proxy.example.com/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 272_000,
-			maxTokens: 128_000,
-			compat,
-		});
+		]);
 	}
 
 	type RequestBody = Record<string, unknown>;
@@ -399,96 +290,78 @@ describe("openai-responses configuration_update", () => {
 		return reasoning?.effort;
 	}
 
-	/**
-	 * Behaves like the reporter's proxy: records every request body and answers
-	 * any `configuration_update` input item with the 400 the issue captured.
-	 */
-	function strictProxy(bodies: RequestBody[]): FetchImpl {
-		return vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-			const body: RequestBody = typeof init?.body === "string" ? (JSON.parse(init.body) as RequestBody) : {};
-			bodies.push(body);
-			const items = Array.isArray(body.input) ? (body.input as TestItem[]) : [];
-			const rejected = items.findIndex(item => item.type === "configuration_update");
-			if (rejected !== -1) {
-				return new Response(
-					JSON.stringify({
-						error: {
-							message:
-								"Invalid value: 'configuration_update'. Supported values are: 'message', 'function_call', 'function_call_output', 'reasoning'.",
-							type: "invalid_request_error",
-							param: `input[${rejected}].type`,
-							code: "invalid_value",
-						},
-					}),
-					{ status: 400, headers: { "content-type": "application/json" } },
-				);
-			}
-			return sse(`resp_${bodies.length}`);
-		});
-	}
-
-	/** Two user turns on one session: the first at `medium`, the second at `second`. */
-	async function effortChange(model: Model<"openai-responses">, second: "low" | "high" | "xhigh") {
+	async function effortChange(model: Model<"openai-responses">, second: "low" | "high", strict = true) {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const bodies: RequestBody[] = [];
-		const fetchMock = strictProxy(bodies);
-		const run = (context: Context, reasoning: "medium" | "low" | "high" | "xhigh") =>
-			streamOpenAIResponses(model, context, {
-				apiKey: "test-key",
-				fetch: fetchMock,
-				providerSessionState,
-				sessionId: "astra-proxy-session",
-				reasoning,
-			}).result();
-
+		const fetch: FetchImpl = async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as RequestBody;
+			bodies.push(body);
+			const index = inputItems(body).findIndex(item => item.type === "configuration_update");
+			if (strict && index !== -1)
+				return Response.json(
+					{
+						error: {
+							message: "Invalid value: 'configuration_update'",
+							type: "invalid_request_error",
+							param: `input[${index}].type`,
+							code: "invalid_value",
+						},
+					},
+					{ status: 400 },
+				);
+			return sse(`resp_${bodies.length}`);
+		};
+		const run = (messages: Context["messages"], reasoning: "medium" | "low" | "high") =>
+			streamOpenAIResponses(
+				model,
+				{
+					systemPrompt: ["stable system"],
+					messages,
+				},
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId: "astra-responses-session", reasoning },
+			).result();
 		const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
-		const firstResponse = await run({ systemPrompt: ["stable system"], messages: [firstUser] }, "medium");
-		const secondResponse = await run(
-			{
-				systemPrompt: ["stable system"],
-				messages: [firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }],
-			},
-			second,
-		);
-		return { bodies, secondResponse };
+		const firstResponse = await run([firstUser], strict ? "medium" : "low");
+		const response = await run([firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }], second);
+		expect(bodies).toHaveLength(2);
+		return { first: bodies[0], next: bodies[1], response };
 	}
 
-	it("sends a medium -> high change at the request level and never emits configuration_update when compat.supportsConfigurationUpdate is false", async () => {
-		const { bodies, secondResponse } = await effortChange(proxyModel({ supportsConfigurationUpdate: false }), "high");
+	function expectUpdate(body: RequestBody, effort: string) {
+		const items = inputItems(body);
+		const index = items.findIndex(item => item.type === "configuration_update");
+		expect(items[index]).toEqual(update(effort));
+		expect(items[index + 1]?.role).toBe("user");
+	}
 
-		expect(bodies).toHaveLength(2);
-		expect(requestEffort(bodies[0])).toBe("medium");
-		expect(requestEffort(bodies[1])).toBe("high");
-		expect(inputItems(bodies[1]).some(item => item.type === "configuration_update")).toBe(false);
-		expect(secondResponse.stopReason).toBe("stop");
+	it("pins effort and replays the update on platform Responses", async () => {
+		const { first, next } = await effortChange(model, "high", false);
+		expect(first.reasoning).toEqual({ effort: "low", summary: "auto" });
+		expect(next.reasoning).toEqual(first.reasoning);
+		expectUpdate(next, "high");
 	});
 
-	it("sends effort changes at the request level in pro reasoning mode, which rejects configuration_update", async () => {
-		const { bodies, secondResponse } = await effortChange({ ...proxyModel(), reasoningMode: "pro" }, "high");
-
-		expect(requestEffort(bodies[1])).toBe("high");
-		expect(inputItems(bodies[1]).some(item => item.type === "configuration_update")).toBe(false);
-		expect(secondResponse.stopReason).toBe("stop");
-	});
-
-	it("keeps emitting configuration_update on a custom endpoint when the override is unset or true", async () => {
-		// Default unchanged: the gpt-6-astra class rule still applies on any host,
-		// so the reporter's strict proxy still sees the item — and rejects it.
-		const emitting: Array<ModelSpec<"openai-responses">["compat"]> = [
-			undefined,
-			{ supportsConfigurationUpdate: true },
-		];
-		for (const compat of emitting) {
-			const { bodies, secondResponse } = await effortChange(proxyModel(compat), "low");
-
-			expect(bodies).toHaveLength(2);
-			expect(requestEffort(bodies[1])).toBe("medium");
-			const items = inputItems(bodies[1]);
-			const updateIndex = items.findIndex(item => item.type === "configuration_update");
-			expect(items[updateIndex]).toEqual(update("low"));
-			expect(items[updateIndex + 1]?.role).toBe("user");
-			expect(secondResponse.stopReason).toBe("error");
-			expect(secondResponse.errorMessage).toContain("configuration_update");
+	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
+	it.each([
+		["disabled", { supportsConfigurationUpdate: false }, false, false],
+		["pro mode", undefined, true, false],
+		["default", undefined, false, true],
+		["explicitly enabled", { supportsConfigurationUpdate: true }, false, true],
+	] as const)("uses the correct proxy effort transport when %s", async (_name, compat, pro, emitsUpdate) => {
+		const proxyModel = buildModel({ ...model, ...proxy, compat } as ModelSpec<"openai-responses">);
+		const { first, next, response } = await effortChange(
+			pro ? { ...proxyModel, reasoningMode: "pro" } : proxyModel,
+			emitsUpdate ? "low" : "high",
+		);
+		expect(requestEffort(first)).toBe("medium");
+		expect(requestEffort(next)).toBe(emitsUpdate ? "medium" : "high");
+		if (emitsUpdate) {
+			expectUpdate(next, "low");
+			expect(response.stopReason).toBe("error");
+			expect(response.errorMessage).toContain("configuration_update");
+		} else {
+			expect(inputItems(next).some(item => item.type === "configuration_update")).toBe(false);
+			expect(response.stopReason).toBe("stop");
 		}
 	});
 });

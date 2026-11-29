@@ -1,40 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
-import type { AuthGatewayServerHandle } from "@oh-my-pi/pi-ai/auth-gateway/types";
-import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { type Gateway, startGateway } from "./helpers/tai7";
 
-interface UpstreamRequest {
-	url: string;
-	authorization: string | null;
-	body: unknown;
-}
-
-interface Harness {
-	url: string;
-	storage: AuthStorage;
-	upstream: UpstreamRequest[];
-	handle: AuthGatewayServerHandle;
-	dir: string;
-}
-
-function embeddingModel(
-	provider: string,
-	id: string,
-	api: Api = "openai-embeddings",
-	baseUrl = provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1",
-): Model<Api> {
-	return buildModel({
+const embeddingModel = (provider: string, id: string, api: Api = "openai-embeddings"): Model<Api> =>
+	buildModel({
 		id,
 		name: id,
 		api,
 		provider,
-		baseUrl,
+		baseUrl: provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1",
 		reasoning: false,
 		input: ["text"],
 		cost: { input: 0.02, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -43,270 +19,159 @@ function embeddingModel(
 		kind: "embedding",
 		supportsTools: false,
 	} satisfies ModelSpec<Api>);
-}
 
-async function boot(trustProxyHeaders = false): Promise<Harness> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-embeddings-"));
-	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
-	storage.keys.setRuntime("openai", "openai-secret");
-	storage.keys.setRuntime("openrouter", "openrouter-secret");
-	const direct = embeddingModel("openai", "text-embedding-3-small");
-	const routed = embeddingModel("openrouter", "qwen/qwen3-embedding-8b");
-	const wrongApi = embeddingModel("openai", "gpt-5.5", "openai-responses");
-	const upstream: UpstreamRequest[] = [];
-	const fetchImpl: FetchImpl = async (input, init) => {
-		const body: unknown = JSON.parse(String(init?.body));
-		upstream.push({
-			url: String(input),
-			authorization: new Headers(init?.headers).get("authorization"),
-			body,
-		});
-		if (body && typeof body === "object" && Reflect.get(body, "encoding_format") === "base64") {
-			return Response.json({
-				object: "list",
-				data: [{ object: "embedding", index: 0, embedding: "AACAPwAAAEA=" }],
-				model: "qwen/qwen3-embedding-8b",
-				usage: { prompt_tokens: 4, total_tokens: 4, cost: 0.00000004 },
-			});
-		}
-		return Response.json({
-			object: "list",
-			data: [{ object: "embedding", index: 0, embedding: [0.125, -0.25, 0.5] }],
-			model: "text-embedding-3-small",
-			usage: { prompt_tokens: 5, total_tokens: 5 },
-		});
-	};
-	const handle = startAuthGateway({
-		bind: "127.0.0.1:0",
-		bearerTokens: ["gw-token"],
-		trustProxyHeaders,
-		storage,
-		resolveModel: id => {
-			if (id === direct.id || id === `openai/${direct.id}`) return direct;
-			if (id === routed.id || id === `openrouter/${routed.id}`) return routed;
-			if (id === wrongApi.id || id === `openai/${wrongApi.id}`) return wrongApi;
-			return undefined;
-		},
-		version: "test",
-		fetch: fetchImpl,
-	});
-	return { url: handle.url, storage, upstream, handle, dir };
-}
-
-async function close(harness: Harness | undefined): Promise<void> {
-	if (!harness) return;
-	await harness.handle.close();
-	harness.storage.close();
-	await fs.rm(harness.dir, { recursive: true, force: true });
-}
-
-const HEADERS = { Authorization: "Bearer gw-token", "Content-Type": "application/json" };
+const FLOAT_ANSWER = {
+	object: "list",
+	data: [{ object: "embedding", index: 0, embedding: [0.125, -0.25, 0.5] }],
+	usage: { prompt_tokens: 5, total_tokens: 5 },
+};
+const BASE64_ANSWER = {
+	object: "list",
+	data: [{ object: "embedding", index: 0, embedding: "AACAPwAAAEA=" }],
+	usage: { prompt_tokens: 4, total_tokens: 4, cost: 0.00000004 },
+};
+const HELLO = { model: "openai/text-embedding-3-small", input: "hello" };
 
 describe("auth-gateway POST /v1/embeddings", () => {
-	let harness: Harness | undefined;
+	let gw: Gateway | undefined;
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await close(harness);
-		harness = undefined;
+		await gw?.close();
+		gw = undefined;
 	});
+	const boot = async (trustProxyHeaders = false) => {
+		gw = await startGateway({
+			trustProxyHeaders,
+			keys: { openai: "openai-secret", openrouter: "openrouter-secret" },
+			models: [
+				embeddingModel("openai", "text-embedding-3-small"),
+				embeddingModel("openrouter", "qwen/qwen3-embedding-8b"),
+				embeddingModel("openai", "gpt-5.5", "openai-responses"),
+			],
+			upstream: call =>
+				(call.json as { encoding_format?: string }).encoding_format === "base64"
+					? Response.json({ ...BASE64_ANSWER, model: "qwen/qwen3-embedding-8b" })
+					: Response.json({ ...FLOAT_ANSWER, model: "text-embedding-3-small" }),
+		});
+		return gw;
+	};
+	/** Collects log events with one of `messages` until the returned dispose runs. */
+	const captureLogs = (...messages: string[]) => {
+		const events: logger.LogEvent[] = [];
+		const dispose = logger.registerLogSink(event => {
+			if (messages.includes(event.message)) events.push(event);
+		});
+		return { events, dispose };
+	};
 
-	it("forwards OpenAI float requests and records calculated usage", async () => {
-		harness = await boot();
-		const observed: Array<{ provider: string; model: string; costUsd?: number; client?: { app?: string } }> = [];
-		vi.spyOn(harness.storage.usage, "observe").mockImplementation(entry => observed.push(entry));
-		const response = await fetch(`${harness.url}/v1/embeddings`, {
-			method: "POST",
-			headers: { ...HEADERS, "x-omp-app": "vector-client" },
-			body: JSON.stringify({
+	it.each([
+		{
+			name: "forwards OpenAI float requests and records calculated usage",
+			body: {
 				model: "openai/text-embedding-3-small",
 				input: "hello embeddings",
 				encoding_format: "float",
 				dimensions: 3,
 				user: "test-user",
-			}),
-		});
+			},
+			answer: FLOAT_ANSWER,
+			upstream: { url: "https://api.openai.com/v1/embeddings", auth: "Bearer openai-secret" },
+			observed: { provider: "openai", model: "text-embedding-3-small", costUsd: 0.0000001 },
+		},
+		{
+			name: "passes OpenRouter base64 embeddings and provider-reported cost through",
+			body: { model: "openrouter/qwen/qwen3-embedding-8b", input: [[101, 202, 303]], encoding_format: "base64" },
+			answer: BASE64_ANSWER,
+			upstream: { url: "https://openrouter.ai/api/v1/embeddings", auth: "Bearer openrouter-secret" },
+			observed: { provider: "openrouter", model: "qwen/qwen3-embedding-8b", costUsd: 0.00000004 },
+		},
+	])("$name", async ({ body, answer, upstream, observed }) => {
+		const harness = await boot();
+		const recorded: object[] = [];
+		vi.spyOn(harness.storage.usage, "observe").mockImplementation(entry => recorded.push(entry));
+		const response = await harness.post("/v1/embeddings", body, { "x-omp-app": "vector-client" });
 
 		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual({
-			object: "list",
-			data: [{ object: "embedding", index: 0, embedding: [0.125, -0.25, 0.5] }],
-			model: "openai/text-embedding-3-small",
-			usage: { prompt_tokens: 5, total_tokens: 5 },
-		});
-		expect(harness.upstream).toEqual([
-			{
-				url: "https://api.openai.com/v1/embeddings",
-				authorization: "Bearer openai-secret",
-				body: {
-					model: "text-embedding-3-small",
-					input: "hello embeddings",
-					encoding_format: "float",
-					dimensions: 3,
-					user: "test-user",
-				},
-			},
+		// The client sees the model id it asked for; upstream gets the bare id.
+		expect(await response.json()).toEqual({ ...answer, model: body.model });
+		const [provider] = body.model.split("/");
+		expect(harness.calls).toMatchObject([
+			{ ...upstream, json: { ...body, model: body.model.slice(provider.length + 1) } },
 		]);
-		expect(observed).toHaveLength(1);
-		expect(observed[0]).toMatchObject({
-			provider: "openai",
-			model: "text-embedding-3-small",
-			costUsd: 0.0000001,
-			client: { app: "vector-client" },
-		});
-	});
-
-	it("passes OpenRouter base64 embeddings and provider-reported cost through", async () => {
-		harness = await boot();
-		const response = await fetch(`${harness.url}/v1/embeddings`, {
-			method: "POST",
-			headers: HEADERS,
-			body: JSON.stringify({
-				model: "openrouter/qwen/qwen3-embedding-8b",
-				input: [[101, 202, 303]],
-				encoding_format: "base64",
-			}),
-		});
-
-		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual({
-			object: "list",
-			data: [{ object: "embedding", index: 0, embedding: "AACAPwAAAEA=" }],
-			model: "openrouter/qwen/qwen3-embedding-8b",
-			usage: { prompt_tokens: 4, total_tokens: 4, cost: 0.00000004 },
-		});
-		expect(harness.upstream).toEqual([
-			{
-				url: "https://openrouter.ai/api/v1/embeddings",
-				authorization: "Bearer openrouter-secret",
-				body: {
-					model: "qwen/qwen3-embedding-8b",
-					input: [[101, 202, 303]],
-					encoding_format: "base64",
-				},
-			},
-		]);
+		expect(recorded).toMatchObject([{ ...observed, client: { app: "vector-client" } }]);
 	});
 
 	it("rejects unknown and non-embedding models before upstream dispatch", async () => {
-		harness = await boot();
-		const unknown = await fetch(`${harness.url}/v1/embeddings`, {
-			method: "POST",
-			headers: HEADERS,
-			body: JSON.stringify({ model: "missing-model", input: "hello" }),
-		});
-		expect(unknown.status).toBe(404);
-		expect(await unknown.json()).toMatchObject({ error: { code: 404, type: "invalid_request_error" } });
-		const wrongApi = await fetch(`${harness.url}/v1/embeddings`, {
-			method: "POST",
-			headers: HEADERS,
-			body: JSON.stringify({ model: "openai/gpt-5.5", input: "hello" }),
-		});
-		expect(wrongApi.status).toBe(400);
-		expect(await wrongApi.json()).toMatchObject({ error: { code: 400, type: "invalid_request_error" } });
-		expect(harness.upstream).toHaveLength(0);
+		const harness = await boot();
+		for (const [model, code] of [
+			["missing-model", 404],
+			["openai/gpt-5.5", 400],
+		] as const) {
+			const response = await harness.post("/v1/embeddings", { model, input: "hello" });
+			expect(response.status).toBe(code);
+			expect(await response.json()).toMatchObject({ error: { code, type: "invalid_request_error" } });
+		}
+		expect(harness.calls).toHaveLength(0);
 	});
 
 	it("confines the gateway bearer after authorization and before provider dispatch", async () => {
-		harness = await boot();
-		const credentialLookup = vi.spyOn(harness.storage.keys, "get");
-		const request = (url: string, headers: Record<string, string>) =>
-			fetch(url, {
-				method: "POST",
-				headers,
-				body: JSON.stringify({ model: "openai/text-embedding-3-small", input: "hello" }),
-			});
-
-		const inHeader = await request(`${harness.url}/v1/embeddings`, {
-			...HEADERS,
-			"openai-organization": "org-gw-token",
-		});
-		const inStainlessHeader = await request(`${harness.url}/v1/embeddings`, {
-			...HEADERS,
-			"x-stainless-custom": "gw-token",
-		});
-		const inIdentityHeader = await request(`${harness.url}/v1/embeddings`, {
-			...HEADERS,
-			"x-omp-install-id": "gw-token",
-		});
-		const inForwardedHeader = await request(`${harness.url}/v1/embeddings`, {
-			...HEADERS,
-			forwarded: "for=gw-token",
-		});
-		const inQuery = await request(`${harness.url}/v1/embeddings?client=gw-token`, HEADERS);
-		const encodedQuery = await request(`${harness.url}/v1/embeddings?client=gw%2Dtoken`, HEADERS);
-		const encodedQueryWithMalformedEscape = await request(
-			`${harness.url}/v1/embeddings?client=gw%2Dtoken&junk=%zz`,
-			HEADERS,
-		);
-		const inPath = await request(`${harness.url}/v1/gw-token`, HEADERS);
-		const encodedPathWithMalformedEscape = await request(`${harness.url}/v1/videos/gw%2Dtoken%zz`, HEADERS);
-		for (const response of [
-			inHeader,
-			inStainlessHeader,
-			inIdentityHeader,
-			inForwardedHeader,
-			inQuery,
-			encodedQuery,
-			encodedQueryWithMalformedEscape,
-			inPath,
-			encodedPathWithMalformedEscape,
-		]) {
+		const harness = await boot();
+		const credentialLookup = vi.spyOn(harness.storage.keys, "getWithCredential");
+		const leaks: Array<[route: string, headers?: Record<string, string>]> = [
+			["/v1/embeddings", { "openai-organization": "org-gw-token" }],
+			["/v1/embeddings", { "x-stainless-custom": "gw-token" }],
+			["/v1/embeddings", { "x-omp-install-id": "gw-token" }],
+			["/v1/embeddings", { forwarded: "for=gw-token" }],
+			["/v1/embeddings?client=gw-token"],
+			["/v1/embeddings?client=gw%2Dtoken"],
+			["/v1/embeddings?client=gw%2Dtoken&junk=%zz"],
+			["/v1/gw-token"],
+			["/v1/videos/gw%2Dtoken%zz"],
+		];
+		for (const [route, headers] of leaks) {
+			const response = await harness.post(route, HELLO, headers);
 			expect(response.status).toBe(400);
 			expect(await response.text()).not.toContain("gw-token");
 		}
 		expect(credentialLookup).not.toHaveBeenCalled();
-		expect(harness.upstream).toHaveLength(0);
+		expect(harness.calls).toHaveLength(0);
 
-		const allowed = await request(`${harness.url}/v1/embeddings`, { ...HEADERS, "user-agent": "gw-token" });
-		expect(allowed.status).toBe(200);
-		expect(harness.upstream).toHaveLength(1);
+		expect((await harness.post("/v1/embeddings", HELLO, { "user-agent": "gw-token" })).status).toBe(200);
+		expect(harness.calls).toHaveLength(1);
 	});
 
 	it("logs unauthorized requests without leaked credentials or untrusted paths", async () => {
-		harness = await boot();
-		const events: logger.LogEvent[] = [];
-		const dispose = logger.registerLogSink(event => {
-			if (event.message === "auth-gateway request unauthorized") events.push(event);
-		});
+		const harness = await boot();
+		const { events, dispose } = captureLogs("auth-gateway request unauthorized");
 		try {
-			for (const url of [`${harness.url}/v1/gw-token?client=gw-token`, `${harness.url}/v1/models?client=gw-token`]) {
-				const response = await fetch(url, {
+			for (const route of ["/v1/gw-token?client=gw-token", "/v1/models?client=gw-token"]) {
+				const response = await fetch(`${harness.url}${route}`, {
 					headers: { Authorization: "Bearer wrong", "x-forwarded-for": "gw-token", "x-real-ip": "gw-token" },
 				});
 				expect(response.status).toBe(401);
 			}
-			expect(events).toHaveLength(2);
-			expect(events[0]?.context?.path).toBe("<unrouted>");
-			expect(events[1]?.context?.path).toBe("/v1/models");
+			expect(events.map(event => event.context?.path)).toEqual(["<unrouted>", "/v1/models"]);
 			for (const event of events) {
 				expect(event.context?.peer).toBe("127.0.0.1");
 				expect(JSON.stringify(event)).not.toContain("gw-token");
 			}
-			expect(harness.upstream).toHaveLength(0);
+			expect(harness.calls).toHaveLength(0);
 		} finally {
 			dispose();
 		}
 	});
 
 	it("uses proxy peer headers for authenticated requests only with explicit trust", async () => {
-		harness = await boot(true);
-		const events: logger.LogEvent[] = [];
-		const dispose = logger.registerLogSink(event => {
-			if (event.message === "auth-gateway request" || event.message === "auth-gateway request unauthorized")
-				events.push(event);
-		});
+		const harness = await boot(true);
+		const { events, dispose } = captureLogs("auth-gateway request", "auth-gateway request unauthorized");
+		const forwarded = { "x-forwarded-for": "203.0.113.42, 10.0.0.1" };
 		try {
 			const unauthorized = await fetch(`${harness.url}/v1/models`, {
-				headers: { Authorization: "Bearer wrong", "x-forwarded-for": "203.0.113.42, 10.0.0.1" },
+				headers: { Authorization: "Bearer wrong", ...forwarded },
 			});
 			expect(unauthorized.status).toBe(401);
 			expect(events.at(-1)?.context?.peer).toBe("127.0.0.1");
-			const authorized = await fetch(`${harness.url}/v1/embeddings`, {
-				method: "POST",
-				headers: { ...HEADERS, "x-forwarded-for": "203.0.113.42, 10.0.0.1" },
-				body: JSON.stringify({ model: "openai/text-embedding-3-small", input: "hello" }),
-			});
-			expect(authorized.status).toBe(200);
+			expect((await harness.post("/v1/embeddings", HELLO, forwarded)).status).toBe(200);
 			expect(events.at(-1)?.context?.peer).toBe("203.0.113.42");
 		} finally {
 			dispose();

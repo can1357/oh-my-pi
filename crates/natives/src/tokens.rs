@@ -18,6 +18,9 @@
 //! `o200k_base` is the default. All vocabularies are zstd-embedded in the
 //! binary and decoded once on first use. Counting consumes the JS string's
 //! UTF-16 code units directly (no UTF-8 transcode on the napi crossing).
+//!
+//! `MessageCounter` ([`messages`]) prices whole agent messages, reading each
+//! string straight off the message object.
 
 use napi::{
 	JsString,
@@ -28,6 +31,10 @@ use omp_shell::rayon_global_pool_available;
 use rayon::prelude::*;
 
 use crate::{js, utok};
+
+mod json;
+mod messages;
+mod walk;
 
 /// Tokenizer encoding to use.
 #[napi(string_enum)]

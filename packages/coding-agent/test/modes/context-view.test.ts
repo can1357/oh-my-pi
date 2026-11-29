@@ -261,11 +261,11 @@ describe("context snapshot prompt sources", () => {
 
 	it.each<{ listing: string; attributed: string[] }>([
 		{
-			listing: "{{#each skills}}\n* {{name}} — {{description}}\n{{/each}}",
+			listing: "{% for skill in skills %}\n* {{ skill.name }} — {{ skill.description }}\n{% endfor %}",
 			attributed: ["* fixture — Use <T> & {{literal}} without expansion"],
 		},
 		// Iterations that share a line cannot be isolated; the listing stays in System Prompt.
-		{ listing: "Skills: {{#each skills}}{{name}} {{/each}}", attributed: [] },
+		{ listing: "Skills: {% for skill in skills %}{{ skill.name }} {% endfor %}", attributed: [] },
 	])("attributes skills a custom template lists on their own lines: $listing", async ({ listing, attributed }) => {
 		const built = await buildSystemPrompt({
 			cwd: import.meta.dir,

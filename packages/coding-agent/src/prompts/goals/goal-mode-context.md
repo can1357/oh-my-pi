@@ -1,4 +1,2 @@
-{{goalContext}}
-{{#if todoContext}}
-{{todoContext}}
-{{/if}}
+{% slot goalContext %}
+{% slot todoContext %}

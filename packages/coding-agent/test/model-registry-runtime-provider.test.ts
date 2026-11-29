@@ -12,13 +12,19 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	ModelRegistry,
+	type ModelRegistryMirrorBatch,
+	type ProviderConfigInput,
+} from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+
+type ModelSpec = NonNullable<ProviderConfigInput["models"]>[number];
+type ModifyModels = NonNullable<NonNullable<ProviderConfigInput["oauth"]>["modifyModels"]>;
 
 describe("ModelRegistry runtime provider registration", () => {
 	let tempDir: string;
@@ -27,12 +33,8 @@ describe("ModelRegistry runtime provider registration", () => {
 	let registry: ModelRegistry;
 	let fetchRequests: string[];
 
-	const sourceIds = ["ext://atomic", "ext://runtime", "ext://oauth"];
-
-	// Stub transport: reject every request so refresh("online") drives the full
-	// online discovery path with deterministic, instant failures instead of real
-	// network. Provider fetches (dynamic + stencil.so) are caught and swallowed,
-	// leaving the registry with its bundled catalog plus runtime overlays.
+	// Reject every request so refresh("online") drives the full online discovery path with instant,
+	// swallowed failures, leaving the bundled catalog plus runtime overlays.
 	const offlineFetch: FetchImpl = input => {
 		fetchRequests.push(String(input));
 		return Promise.reject(new Error("network disabled in model-registry runtime test"));
@@ -49,17 +51,14 @@ describe("ModelRegistry runtime provider registration", () => {
 
 	afterEach(() => {
 		vi.useRealTimers();
+		vi.restoreAllMocks();
 		clearCustomApis();
-		for (const sourceId of sourceIds) {
-			unregisterOAuthProviders(sourceId);
-		}
+		for (const sourceId of ["ext://atomic", "ext://runtime", "ext://oauth"]) unregisterOAuthProviders(sourceId);
 		authStorage.close();
-		if (tempDir && fs.existsSync(tempDir)) {
-			removeSyncWithRetries(tempDir);
-		}
+		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
-	const baseModel: NonNullable<ProviderConfigInput["models"]>[number] = {
+	const baseModel: ModelSpec = {
 		id: "runtime-model",
 		name: "Runtime Model",
 		reasoning: false,
@@ -68,37 +67,78 @@ describe("ModelRegistry runtime provider registration", () => {
 		contextWindow: 128000,
 		maxTokens: 8192,
 	};
-
+	const runtimeUrl = "https://runtime.example.com/v1";
 	const streamSimple: NonNullable<ProviderConfigInput["streamSimple"]> = () =>
 		({}) as unknown as AssistantMessageEventStream;
 
-	function getProviderModels(registry: ModelRegistry, providerName: string) {
-		return registry.getAll().filter(model => model.provider === providerName);
+	const spec = (id: string, extra: Partial<ModelSpec> = {}): ModelSpec => ({ ...baseModel, id, ...extra });
+	const runtime = (config: ProviderConfigInput = {}): ProviderConfigInput => ({
+		baseUrl: runtimeUrl,
+		apiKey: "RUNTIME_KEY",
+		api: "openai-completions",
+		...config,
+	});
+	const register = (provider: string, config: ProviderConfigInput, source = "ext://runtime", target = registry) =>
+		target.registerProvider(provider, config, source);
+	const freshCreds = () => ({ access: "access-token", refresh: "refresh-token", expires: Date.now() + 60_000 });
+	const login = (provider: string) => authStorage.credentials.set(provider, { type: "oauth", ...freshCreds() });
+	const oauthConfig = (
+		provider: string,
+		modifyModels?: ModifyModels,
+		extra: ProviderConfigInput = {},
+	): ProviderConfigInput => ({
+		api: `custom-${provider}-api`,
+		baseUrl: "https://example.invalid/",
+		streamSimple,
+		models: [baseModel],
+		oauth: {
+			name: `${provider} OAuth`,
+			login: async () => freshCreds(),
+			refreshToken: async credentials => credentials,
+			getApiKey: credentials => credentials.access,
+			modifyModels,
+		},
+		...extra,
+	});
+	/** Log in, then register an OAuth provider whose catalog hook is `modifyModels`. */
+	async function project(provider: string, modifyModels: ModifyModels, extra?: ProviderConfigInput): Promise<void> {
+		await login(provider);
+		register(provider, oauthConfig(provider, modifyModels, extra), "ext://oauth");
 	}
+	const withConfig = (providers: Record<string, unknown>, fetch = offlineFetch) => {
+		fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
+		return new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+	};
+	const getProviderModels = (target: ModelRegistry, provider: string) =>
+		target.getAll().filter(model => model.provider === provider);
+	const ids = (provider: string) => getProviderModels(registry, provider).map(model => model.id);
+	const firstAnthropic = () => {
+		const model = registry.getAll().find(candidate => candidate.provider === "anthropic");
+		if (!model) throw new Error("Expected bundled anthropic model");
+		return model;
+	};
 
-	async function expectProviderHeader(
-		registry: ModelRegistry,
-		providerName: string,
-		headerName: string,
-		expectedValue: string | undefined,
-	): Promise<void> {
-		for (const model of getProviderModels(registry, providerName)) {
-			expect((await registry.resolveModelHeaders(model))?.[headerName]).toBe(expectedValue);
+	async function expectHeader(provider: string, header: string, value: string | undefined, target = registry) {
+		for (const model of getProviderModels(target, provider)) {
+			expect((await target.resolveModelHeaders(model))?.[header]).toBe(value);
 		}
 	}
 
-	async function expectProviderHeaderAcrossRefresh(
-		registry: ModelRegistry,
-		providerName: string,
-		headerName: string,
-		expectedValue: string | undefined,
-	): Promise<void> {
-		await expectProviderHeader(registry, providerName, headerName, expectedValue);
-		await registry.refresh("offline");
-		await expectProviderHeader(registry, providerName, headerName, expectedValue);
-		await registry.refreshProvider(providerName, "offline");
-		await expectProviderHeader(registry, providerName, headerName, expectedValue);
+	/** Runs `check` before and after a full offline refresh and a provider-scoped offline refresh. */
+	async function acrossRefresh(provider: string, check: () => unknown, target = registry): Promise<void> {
+		await check();
+		await target.refresh("offline");
+		await check();
+		await target.refreshProvider(provider, "offline");
+		await check();
 	}
+
+	const expectTransport = (provider: string, id: string, baseUrl: string, header: string, value?: string) =>
+		acrossRefresh(provider, async () => {
+			const model = registry.find(provider, id);
+			expect(model?.baseUrl).toBe(baseUrl);
+			expect(model && (await registry.resolveModelHeaders(model))?.[header]).toBe(value);
+		});
 
 	async function drainMicrotasksUntil(predicate: () => boolean, errorMessage: string): Promise<void> {
 		for (let i = 0; i < 1000; i++) {
@@ -108,157 +148,120 @@ describe("ModelRegistry runtime provider registration", () => {
 		throw new Error(errorMessage);
 	}
 
-	async function expectModelTransportAcrossRefresh(
-		registry: ModelRegistry,
-		providerName: string,
-		modelId: string,
-		baseUrl: string,
-		headerName: string,
-		headerValue: string | undefined,
-	): Promise<void> {
-		const model = registry.find(providerName, modelId);
-		expect(model?.baseUrl).toBe(baseUrl);
-		expect(model && (await registry.resolveModelHeaders(model))?.[headerName]).toBe(headerValue);
-		await registry.refresh("offline");
-		const refreshed = registry.find(providerName, modelId);
-		expect(refreshed?.baseUrl).toBe(baseUrl);
-		expect(refreshed && (await registry.resolveModelHeaders(refreshed))?.[headerName]).toBe(headerValue);
-		await registry.refreshProvider(providerName, "offline");
-		const providerRefreshed = registry.find(providerName, modelId);
-		expect(providerRefreshed?.baseUrl).toBe(baseUrl);
-		expect(providerRefreshed && (await registry.resolveModelHeaders(providerRefreshed))?.[headerName]).toBe(
-			headerValue,
-		);
-	}
-
 	test("does not discover ClinePass without credentials", async () => {
-		const peek = vi.spyOn(authStorage.keys, "peek").mockResolvedValue(undefined);
-		try {
-			await registry.refresh("online");
-		} finally {
-			peek.mockRestore();
-		}
-
+		vi.spyOn(authStorage.keys, "peek").mockResolvedValue(undefined);
+		await registry.refresh("online");
 		expect(fetchRequests).not.toContain("https://api.cline.bot/api/v1/ai/cline/recommended-models");
 		expect(registry.find("cline-pass", "kimi-k3")).toBeDefined();
 	});
 
 	test("validates provider config before mutating custom API state", () => {
-		const beforeAnthropicCount = registry.getAll().filter(model => model.provider === "anthropic").length;
-
-		const invalidConfig: ProviderConfigInput = {
+		const anthropicCount = getProviderModels(registry, "anthropic").length;
+		const invalid: ProviderConfigInput = {
 			api: "custom-atomic-api",
 			apiKey: "RUNTIME_KEY",
 			streamSimple,
-			models: [{ ...baseModel, id: "broken" }],
-			// baseUrl intentionally missing to force validation failure
+			models: [spec("broken")],
 		};
-
-		expect(() => registry.registerProvider("atomic-provider", invalidConfig, "ext://atomic")).toThrow(
+		expect(() => register("atomic-provider", invalid, "ext://atomic")).toThrow(
 			'Provider atomic-provider: "baseUrl" is required when defining custom models.',
 		);
 		expect(getCustomApi("custom-atomic-api")).toBeUndefined();
-
-		const afterAnthropicCount = registry.getAll().filter(model => model.provider === "anthropic").length;
-		expect(afterAnthropicCount).toBe(beforeAnthropicCount);
+		expect(getProviderModels(registry, "anthropic")).toHaveLength(anthropicCount);
 	});
 
-	test("extension runner models keep their kind across refresh", async () => {
-		registry.registerProvider(
+	test("runtime models, their fields, API keys and custom APIs survive offline and online refresh", async () => {
+		process.env.TEST_RUNTIME_KEY = "test-value";
+		const gatewayUrl = "https://gateway.example.com/v1";
+		const shape = { variant: "11on16-bw", frameSize: 1932 };
+		const isImage = (model: Model<Api>) => model.provider === "my-gateway" && model.id === "gpt-image-2";
+		register(
 			"my-gateway",
-			{
-				baseUrl: "https://gateway.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "gpt-image-2", api: "openai-images", kind: "image" }],
-			},
-			"ext://runtime",
+			runtime({
+				baseUrl: gatewayUrl,
+				models: [
+					spec("gpt-image-2", { api: "openai-images", kind: "image" }),
+					spec("gemini-3.5-flash", { snapcompactShape: shape }),
+				],
+			}),
 		);
-		const isGatewayImage = (model: Model<Api>) => model.provider === "my-gateway" && model.id === "gpt-image-2";
-
-		expect(registry.getAvailable("image").some(isGatewayImage)).toBe(true);
-		expect(registry.getAll().some(isGatewayImage)).toBe(false);
-		await registry.refresh("offline");
-		expect(registry.getAll("image").some(isGatewayImage)).toBe(true);
-	});
-
-	test("an extension model keeps its configured snapcompact shape across refresh", async () => {
-		const snapcompactShape = { variant: "11on16-bw", frameSize: 1932 };
-		registry.registerProvider(
-			"my-gateway",
-			{
-				baseUrl: "https://gateway.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "gemini-3.5-flash", snapcompactShape }],
-			},
-			"ext://runtime",
+		register(
+			"custom-provider",
+			runtime({ apiKey: "TEST_RUNTIME_KEY", api: "custom-runtime-api", streamSimple, models: [baseModel] }),
+			"ext://b",
 		);
-
-		expect(registry.find("my-gateway", "gemini-3.5-flash")?.snapcompactShape).toEqual(snapcompactShape);
-		await registry.refresh("offline");
-		expect(registry.find("my-gateway", "gemini-3.5-flash")?.snapcompactShape).toEqual(snapcompactShape);
+		const check = () => {
+			expect(registry.getAvailable("image").some(isImage)).toBe(true);
+			expect(registry.getAll().some(isImage)).toBe(false);
+			expect(registry.find("my-gateway", "gemini-3.5-flash")).toMatchObject({
+				snapcompactShape: shape,
+				baseUrl: gatewayUrl,
+				api: "openai-completions",
+			});
+			expect(registry.find("custom-provider", "runtime-model")?.api).toBe("custom-runtime-api");
+			expect(registry.authStorage.keys.source("custom-provider")).toBeDefined();
+			expect(getCustomApi("custom-runtime-api")).toBeDefined();
+		};
+		try {
+			check();
+			await registry.refresh("offline");
+			check();
+			await registry.refresh("online");
+			check();
+		} finally {
+			delete process.env.TEST_RUNTIME_KEY;
+		}
 	});
 
 	test("fetchDynamicModels drops a row whose api cannot serve its kind", async () => {
-		registry.registerProvider(
+		register(
 			"my-gateway",
-			{
-				baseUrl: "https://gateway.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
+			runtime({
 				fetchDynamicModels: async () => [
-					{ ...baseModel, id: "mismatched", api: "openai-images", kind: "chat" },
-					{ ...baseModel, id: "gpt-image-2", api: "openai-images" },
+					spec("mismatched", { api: "openai-images", kind: "chat" }),
+					spec("gpt-image-2", { api: "openai-images" }),
 				],
-			},
-			"ext://runtime",
+			}),
 		);
 		await registry.refreshRuntimeProviders("online");
-
 		expect(registry.find("my-gateway", "mismatched")).toBeUndefined();
 		expect(registry.find("my-gateway", "gpt-image-2")).toMatchObject({ kind: "image" });
 	});
 
-	test("registerProvider rebuilds inferred computer capability after OpenAI runtime reroutes", async () => {
-		const modelId = "gpt-5.4";
-		const directModel = registry.find("openai", modelId);
-		expect(directModel?.supportsComputerUse).toBe(true);
-
-		registry.registerProvider("openai", { baseUrl: "https://runtime-proxy.example.com/v1" }, "ext://runtime");
-		expect(registry.find("openai", modelId)?.supportsComputerUse).toBe(false);
-
-		await registry.refresh("offline");
-		expect(registry.find("openai", modelId)?.supportsComputerUse).toBe(false);
-		await registry.refreshProvider("openai", "offline");
-		expect(registry.find("openai", modelId)?.supportsComputerUse).toBe(false);
-
+	test("runtime reroutes and saved transport overrides rebuild OpenAI's inferred computer capability", async () => {
+		const proxyBaseUrl = "https://runtime-proxy.example.com/v1";
+		const computerUse = () => registry.find("openai", "gpt-5.4")?.supportsComputerUse;
+		expect(computerUse()).toBe(true);
+		register("openai", { baseUrl: proxyBaseUrl });
+		await acrossRefresh("openai", () => expect(computerUse()).toBe(false));
 		registry.clearSourceRegistrations("ext://runtime");
-		expect(registry.find("openai", modelId)?.supportsComputerUse).toBe(true);
+		expect(computerUse()).toBe(true);
+
+		// config.models re-registration after a saved transport override keeps the proxy URL.
+		register("openai", { baseUrl: proxyBaseUrl });
+		register(
+			"openai",
+			runtime({ baseUrl: "https://api.openai.com/v1", api: "openai-responses", models: [spec("gpt-5.4")] }),
+		);
+		expect(registry.find("openai", "gpt-5.4")).toMatchObject({ baseUrl: proxyBaseUrl, supportsComputerUse: false });
+		expect(registry.find("openai", "gpt-5.4")?.supportsComputerUseConfig).toBeUndefined();
 	});
 
-	test("fixed runtime models use provider transport before and after refresh", async () => {
-		const provider = "runtime-gateway";
-		const modelId = "gateway-model";
+	test("fixed runtime models use provider transport across refresh until an ordinary registration restores per-model URLs", async () => {
 		const gatewayUrl = "https://gateway.example.com/v1";
-		registry.registerProvider(
-			provider,
-			{
-				baseUrl: gatewayUrl,
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				transport: "pi-native",
-				models: [{ ...baseModel, id: modelId }],
-			},
-			"ext://runtime",
-		);
-
-		expect(registry.find(provider, modelId)).toMatchObject({
+		const modelUrl = "https://model.example/v1";
+		register("runtime-gateway", runtime({ baseUrl: gatewayUrl, transport: "pi-native", models: [baseModel] }));
+		expect(registry.find("runtime-gateway", baseModel.id)).toMatchObject({
 			baseUrl: gatewayUrl,
 			transport: "pi-native",
 		});
 		await registry.refresh("offline");
-		expect(registry.find(provider, modelId)?.transport).toBe("pi-native");
+		expect(registry.find("runtime-gateway", baseModel.id)?.transport).toBe("pi-native");
+
+		register("runtime-gateway", runtime({ models: [baseModel, spec("special", { baseUrl: modelUrl })] }));
+		expect(registry.find("runtime-gateway", baseModel.id)?.baseUrl).toBe(runtimeUrl);
+		expect(registry.find("runtime-gateway", "special")?.baseUrl).toBe(modelUrl);
+		expect(registry.find("runtime-gateway", "special")?.transport).toBeUndefined();
 	});
 
 	test("fixed gateway re-registration keeps the URL, bearer and roster from the same registration", async () => {
@@ -267,26 +270,20 @@ describe("ModelRegistry runtime provider registration", () => {
 		const fetch: FetchImpl = async (input, init) => {
 			const request = new Request(input instanceof Request ? input.url : String(input), init);
 			requests.push([request.url, request.headers.get("Authorization")]);
-			return Response.json({ models: [{ ...baseModel, id: "account-only", provider, api: "openai-completions" }] });
+			return Response.json({ models: [{ ...spec("account-only"), provider, api: "openai-completions" }] });
 		};
-		const register = (target: ModelRegistry, baseUrl: string, apiKey: string) =>
-			target.registerProvider(
+		const registerGateway = (target: ModelRegistry, baseUrl: string, apiKey: string) =>
+			register(
 				provider,
-				{
-					baseUrl,
-					apiKey,
-					transport: "pi-native",
-					api: "openai-completions",
-					models: [baseModel],
-				},
-				"ext://runtime",
+				runtime({ baseUrl, apiKey, transport: "pi-native", models: [baseModel] }),
+				undefined,
+				target,
 			);
-
-		const firstUrl = "https://first-gateway.example";
 		const secondUrl = "https://second-gateway.example";
+
 		const first = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
-		register(first, firstUrl, "first-key");
-		register(first, secondUrl, "second-key");
+		registerGateway(first, "https://first-gateway.example", "first-key");
+		registerGateway(first, secondUrl, "second-key");
 		const fixed = first.find(provider, baseModel.id);
 		if (!fixed) throw new Error("Expected fixed gateway model");
 		expect(fixed.baseUrl).toBe(secondUrl);
@@ -296,335 +293,209 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(first.find(provider, "account-only")).toBeDefined();
 
 		const reopened = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
-		register(reopened, secondUrl, "second-key");
+		registerGateway(reopened, secondUrl, "second-key");
 		await reopened.refreshProvider(provider, "offline");
 		expect(reopened.find(provider, "account-only")).toBeDefined();
-		register(reopened, secondUrl, "another-key");
+		registerGateway(reopened, secondUrl, "another-key");
 		await reopened.refreshProvider(provider, "offline");
 		expect(reopened.find(provider, "account-only")).toBeUndefined();
 		expect(requests).toHaveLength(1);
 	});
 
-	test("replacing a fixed gateway with an ordinary registration restores per-model URLs", () => {
-		const provider = "runtime-gateway";
-		const baseUrl = "https://new-provider.example/v1";
-		const modelUrl = "https://model.example/v1";
-		registry.registerProvider(provider, {
-			baseUrl: "https://old-gateway.example",
-			apiKey: "old-key",
-			api: "openai-completions",
-			transport: "pi-native",
-			models: [baseModel],
-		});
-		registry.getAll();
-		registry.registerProvider(provider, {
-			baseUrl,
-			apiKey: "new-key",
-			api: "openai-completions",
-			models: [baseModel, { ...baseModel, id: "special", baseUrl: modelUrl }],
-		});
-		expect(registry.find(provider, baseModel.id)?.baseUrl).toBe(baseUrl);
-		expect(registry.find(provider, "special")?.baseUrl).toBe(modelUrl);
-		expect(registry.find(provider, "special")?.transport).toBeUndefined();
-	});
-
-	test("config.models re-registration rebuilds inferred capability after a saved transport override", () => {
-		const providerName = "openai";
-		const modelId = "gpt-5.4";
-		const proxyBaseUrl = "https://runtime-proxy.example.com/v1";
-
-		registry.registerProvider(providerName, { baseUrl: proxyBaseUrl }, "ext://runtime");
-		registry.registerProvider(
-			providerName,
-			{
-				baseUrl: "https://api.openai.com/v1",
-				api: "openai-responses",
-				apiKey: "RUNTIME_KEY",
-				models: [{ ...baseModel, id: modelId }],
-			},
-			"ext://runtime",
-		);
-
-		const model = registry.find(providerName, modelId);
-		expect(model?.baseUrl).toBe(proxyBaseUrl);
-		expect(model?.supportsComputerUse).toBe(false);
-		expect(model?.supportsComputerUseConfig).toBeUndefined();
-	});
-
-	test("registerProvider applies headers-only overrides to existing provider models across refresh", async () => {
-		const providerName = "anthropic";
-		const runtimeHeader = "X-Runtime-Provider-Header";
-
-		expect(getProviderModels(registry, providerName).length).toBeGreaterThan(1);
-		registry.registerProvider(providerName, { headers: { [runtimeHeader]: "runtime-header" } }, "ext://runtime");
-		await expectProviderHeaderAcrossRefresh(registry, providerName, runtimeHeader, "runtime-header");
-
+	test.each<[string, ProviderConfigInput, string, string]>([
+		[
+			"headers",
+			{ headers: { "X-Runtime-Provider-Header": "runtime-header" } },
+			"X-Runtime-Provider-Header",
+			"runtime-header",
+		],
+		["authHeader", { apiKey: "RUNTIME_AUTH_KEY", authHeader: true }, "Authorization", "Bearer RUNTIME_AUTH_KEY"],
+	])("%s-only overrides apply to existing provider models across refresh", async (_, config, header, value) => {
+		expect(getProviderModels(registry, "anthropic").length).toBeGreaterThan(1);
+		register("anthropic", config);
+		await acrossRefresh("anthropic", () => expectHeader("anthropic", header, value));
 		registry.clearSourceRegistrations("ext://runtime");
-		await expectProviderHeader(registry, providerName, runtimeHeader, undefined);
+		await expectHeader("anthropic", header, undefined);
 	});
 
 	test("registerProvider keeps runtime header objects live for request-time reads", async () => {
 		const providerHeaders: Record<string, string> = { "X-Request-ID": "request-1" };
 		const modelHeaders: Record<string, string> = { "X-Message-ID": "message-1" };
-
-		registry.registerProvider(
+		register(
 			"runtime-provider",
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				headers: providerHeaders,
-				models: [{ ...baseModel, headers: modelHeaders }],
-			},
-			"ext://runtime",
+			runtime({ headers: providerHeaders, models: [{ ...baseModel, headers: modelHeaders }] }),
 		);
-
-		providerHeaders["X-Request-ID"] = "request-2";
-		providerHeaders["X-Turn-ID"] = "turn-2";
-		modelHeaders["X-Message-ID"] = "message-2";
-		modelHeaders["X-Model-Turn-ID"] = "model-turn-2";
+		Object.assign(providerHeaders, { "X-Request-ID": "request-2", "X-Turn-ID": "turn-2" });
+		Object.assign(modelHeaders, { "X-Message-ID": "message-2", "X-Model-Turn-ID": "model-turn-2" });
 
 		const model = registry.find("runtime-provider", "runtime-model");
 		if (!model) throw new Error("Expected runtime model");
-		expect(await registry.resolveModelHeaders(model)).toEqual({
-			"X-Request-ID": "request-2",
-			"X-Turn-ID": "turn-2",
-			"X-Message-ID": "message-2",
-			"X-Model-Turn-ID": "model-turn-2",
-		});
-	});
-
-	test("registerProvider applies authHeader overrides to existing provider models across refresh", async () => {
-		const providerName = "anthropic";
-
-		expect(getProviderModels(registry, providerName).length).toBeGreaterThan(1);
-		registry.registerProvider(providerName, { apiKey: "RUNTIME_AUTH_KEY", authHeader: true }, "ext://runtime");
-		await expectProviderHeaderAcrossRefresh(registry, providerName, "Authorization", "Bearer RUNTIME_AUTH_KEY");
-
-		registry.clearSourceRegistrations("ext://runtime");
-		await expectProviderHeader(registry, providerName, "Authorization", undefined);
+		expect(await registry.resolveModelHeaders(model)).toEqual({ ...providerHeaders, ...modelHeaders });
 	});
 
 	test("registerProvider applies remoteCompaction-only overrides to existing provider models across refresh", async () => {
-		const providerName = "anthropic";
-		const overrideEndpoint = "https://runtime.example.com/v1/compact";
-
-		expect(getProviderModels(registry, providerName).length).toBeGreaterThan(1);
-		registry.registerProvider(
-			providerName,
-			{ remoteCompaction: { enabled: false, endpoint: overrideEndpoint } },
-			"ext://runtime",
-		);
-
-		const expectCompaction = () => {
-			for (const model of getProviderModels(registry, providerName)) {
-				expect(model.remoteCompaction?.enabled).toBe(false);
-				expect(model.remoteCompaction?.endpoint).toBe(overrideEndpoint);
+		const endpoint = "https://runtime.example.com/v1/compact";
+		expect(getProviderModels(registry, "anthropic").length).toBeGreaterThan(1);
+		register("anthropic", { remoteCompaction: { enabled: false, endpoint } });
+		await acrossRefresh("anthropic", () => {
+			for (const model of getProviderModels(registry, "anthropic")) {
+				expect(model.remoteCompaction).toMatchObject({ enabled: false, endpoint });
 			}
-		};
-		expectCompaction();
-		await registry.refresh("offline");
-		expectCompaction();
-		await registry.refreshProvider(providerName, "offline");
-		expectCompaction();
-
+		});
 		registry.clearSourceRegistrations("ext://runtime");
-		for (const model of getProviderModels(registry, providerName)) {
-			expect(model.remoteCompaction?.endpoint).not.toBe(overrideEndpoint);
+		for (const model of getProviderModels(registry, "anthropic")) {
+			expect(model.remoteCompaction?.endpoint).not.toBe(endpoint);
 		}
 	});
 
 	test("refreshRuntimeProviders preserves model-level remoteCompaction over provider defaults", async () => {
-		const providerName = "dynamic-compact-provider";
-		const providerEndpoint = "https://runtime.example.com/v1/responses/provider-compact";
 		const modelEndpoint = "https://runtime.example.com/v1/responses/model-compact";
-
-		registry.registerProvider(
-			providerName,
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
+		register(
+			"dynamic-compact-provider",
+			runtime({
 				api: "openai-responses",
 				remoteCompaction: {
 					enabled: true,
 					api: "openai-responses",
-					endpoint: providerEndpoint,
+					endpoint: "https://runtime.example.com/v1/responses/provider-compact",
 					model: "provider-compact",
 				},
 				fetchDynamicModels: async () => [
-					{
-						...baseModel,
-						id: "dynamic-compact-model",
-						remoteCompaction: {
-							endpoint: modelEndpoint,
-							model: "model-compact",
-						},
-					},
+					spec("dynamic-compact-model", { remoteCompaction: { endpoint: modelEndpoint, model: "model-compact" } }),
 				],
-			},
-			"ext://runtime",
+			}),
 		);
-
 		await registry.refreshRuntimeProviders("online");
-		const model = registry.find(providerName, "dynamic-compact-model");
-		expect(model?.remoteCompaction).toEqual({
+		expect(registry.find("dynamic-compact-provider", "dynamic-compact-model")?.remoteCompaction).toEqual({
 			enabled: true,
 			api: "openai-responses",
 			endpoint: modelEndpoint,
 			model: "model-compact",
 		});
 	});
-	test("combines static fallback models with dynamic provider discovery", async () => {
-		const providerName = "combined-runtime-provider";
-		let dynamicFetches = 0;
-		registry.registerProvider(
-			providerName,
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "fallback-model" }],
-				fetchDynamicModels: async () => {
-					dynamicFetches++;
-					return [{ ...baseModel, id: "dynamic-model" }];
-				},
-			},
-			"ext://runtime",
-		);
 
+	test("re-discovering one provider resends mirrors no catalog and keeps them in step", async () => {
+		for (const provider of ["first-runtime-provider", "second-runtime-provider"]) {
+			register(provider, runtime({ models: [], fetchDynamicModels: async () => [spec(`${provider}-model`)] }));
+		}
 		await registry.refreshRuntimeProviders("online");
+		const runtimeIds = (catalog: ModelRegistry) =>
+			catalog
+				.getAll()
+				.filter(model => model.provider.endsWith("-runtime-provider"))
+				.map(model => model.id);
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
+		const batches: ModelRegistryMirrorBatch[] = [];
+		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => {
+			batches.push(batch);
+			mirror.applyMirrorBatch(batch);
+		});
+		mirror.applyMirrorBatch(snapshot);
+		expect(runtimeIds(mirror)).toEqual(["first-runtime-provider-model", "second-runtime-provider-model"]);
 
-		expect(dynamicFetches).toBe(1);
-		expect(registry.find(providerName, "dynamic-model")).toBeDefined();
-		expect(registry.find(providerName, "fallback-model")).toBeDefined();
+		// The pass queues its mirror flush before it settles.
+		await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
+		unsubscribe();
+
+		// It re-landed the first provider unchanged: the mirror already holds every row.
+		expect(batches.some(batch => batch.discovery?.catalog !== undefined)).toBe(false);
+		expect(batches.some(batch => batch.discovery?.reorder !== undefined)).toBe(true);
+		expect(runtimeIds(mirror)).toEqual(runtimeIds(registry));
 	});
 
-	test("retryUnavailableDiscovery recovers models a failed discovery left out", async () => {
-		const providerName = "flaky-runtime-provider";
+	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {
+		const provider = "flaky-runtime-provider";
 		let failing = true;
-		registry.registerProvider(
-			providerName,
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "fallback-model" }],
+		register(
+			provider,
+			runtime({
+				models: [spec("fallback-model")],
 				fetchDynamicModels: async () => {
 					if (failing) throw new Error("transient discovery failure");
-					return [{ ...baseModel, id: "dynamic-model" }];
-				},
-			},
-			"ext://runtime",
-		);
-		await registry.refreshRuntimeProviders("online");
-		expect(registry.find(providerName, "dynamic-model")).toBeUndefined();
-
-		failing = false;
-		await registry.retryUnavailableDiscovery();
-
-		expect(registry.find(providerName, "dynamic-model")).toBeDefined();
-	});
-
-	test("configured discovery suppresses extension fetchDynamicModels for the same provider", async () => {
-		const providerName = "runtime-configured-provider";
-		fs.writeFileSync(
-			modelsJsonPath,
-			JSON.stringify({
-				providers: {
-					[providerName]: {
-						baseUrl: "http://127.0.0.1:4893",
-						api: "openai-completions",
-						auth: "none",
-						discovery: { type: "openai-models-list" },
-					},
+					return [spec("dynamic-model")];
 				},
 			}),
 		);
-		const configuredFetch: FetchImpl = async input => {
-			const url = String(input);
-			if (url === "http://127.0.0.1:4893/v1/models") {
-				return Response.json({
-					data: [{ id: "shared-runtime-model", context_length: 32_768 }],
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		};
-		const configuredRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: configuredFetch });
-		let runtimeFetchCalls = 0;
-		configuredRegistry.registerProvider(
-			providerName,
+		await registry.refreshRuntimeProviders("online");
+		expect(ids(provider)).toEqual(["fallback-model"]);
+
+		failing = false;
+		await registry.retryUnavailableDiscovery();
+		expect(registry.find(provider, "dynamic-model")).toBeDefined();
+		expect(registry.find(provider, "fallback-model")).toBeDefined();
+	});
+
+	test("configured discovery suppresses extension fetchDynamicModels for the same provider", async () => {
+		const provider = "runtime-configured-provider";
+		const configured = withConfig(
 			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				fetchDynamicModels: async () => {
-					runtimeFetchCalls++;
-					return [{ ...baseModel, id: "shared-runtime-model", contextWindow: 999_999 }];
+				[provider]: {
+					baseUrl: "http://127.0.0.1:4893",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "openai-models-list" },
 				},
 			},
-			"ext://runtime",
+			async input => {
+				if (String(input) !== "http://127.0.0.1:4893/v1/models") throw new Error(`Unexpected URL: ${input}`);
+				return Response.json({ data: [{ id: "shared-runtime-model", context_length: 32_768 }] });
+			},
 		);
+		const runtimeFetch = vi.fn(async () => [spec("shared-runtime-model", { contextWindow: 999_999 })]);
+		register(provider, runtime({ fetchDynamicModels: runtimeFetch }), undefined, configured);
 
-		await configuredRegistry.refreshProvider(providerName, "online");
-
-		expect(runtimeFetchCalls).toBe(0);
-		expect(configuredRegistry.find(providerName, "shared-runtime-model")?.contextWindow).toBe(32_768);
+		await configured.refreshProvider(provider, "online");
+		expect(runtimeFetch).not.toHaveBeenCalled();
+		expect(configured.find(provider, "shared-runtime-model")?.contextWindow).toBe(32_768);
 	});
 
 	test("runtime-discovered models retain their extended context window across offline policy reload", async () => {
 		const provider = "runtime-extended-context";
 		const settings = Settings.isolated();
 		cfgExtendedContext.set(settings, false);
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+		const policyRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
 			settings,
 			cacheDbPath: path.join(tempDir, "models.db"),
 			fetch: offlineFetch,
 		});
 		const discover = vi.fn(async () => [{ ...baseModel, contextWindow: 272_000, maxContextWindow: 872_000 }]);
-		registry.registerProvider(
+		register(
 			provider,
 			{ api: "openai-responses", baseUrl: "https://example.invalid/v1", fetchDynamicModels: discover },
-			"ext://runtime",
+			undefined,
+			policyRegistry,
 		);
-		await registry.refreshProvider(provider, "online");
-		const window = () => registry.find(provider, baseModel.id)?.contextWindow;
+		await policyRegistry.refreshProvider(provider, "online");
+		const window = () => policyRegistry.find(provider, baseModel.id)?.contextWindow;
 		expect(window()).toBe(272_000);
 
-		cfgExtendedContext.set(settings, true);
-		await registry.reapplyModelPolicies();
-		expect(window()).toBe(872_000);
-
-		cfgExtendedContext.set(settings, false);
-		await registry.reapplyModelPolicies();
-		expect(window()).toBe(272_000);
+		for (const [extended, expected] of [
+			[true, 872_000],
+			[false, 272_000],
+		] as const) {
+			cfgExtendedContext.set(settings, extended);
+			await policyRegistry.reapplyModelPolicies();
+			expect(window()).toBe(expected);
+		}
 		expect(discover).toHaveBeenCalledTimes(1);
 	});
 
 	test("runtime provider manager supersedes the built-in shared catalog manager", async () => {
-		let catalogFetches = 0;
-		const catalogFetch: FetchImpl = async input => {
-			catalogFetches++;
+		const catalogFetch = vi.fn<FetchImpl>(async input => {
 			throw new Error(`Unexpected built-in catalog fetch: ${String(input)}`);
-		};
+		});
 		const overrideRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: catalogFetch });
-		let runtimeFetches = 0;
-		overrideRegistry.registerProvider(
+		const runtimeFetch = vi.fn(async () => [spec("runtime-anthropic-model")]);
+		register(
 			"anthropic",
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				api: "anthropic-messages",
-				fetchDynamicModels: async () => {
-					runtimeFetches++;
-					return [{ ...baseModel, id: "runtime-anthropic-model" }];
-				},
-			},
-			"ext://runtime",
+			{ baseUrl: runtimeUrl, api: "anthropic-messages", fetchDynamicModels: runtimeFetch },
+			undefined,
+			overrideRegistry,
 		);
 
 		await overrideRegistry.refreshProvider("anthropic", "online");
-
-		expect(runtimeFetches).toBe(1);
-		expect(catalogFetches).toBe(0);
+		expect(runtimeFetch).toHaveBeenCalledTimes(1);
+		expect(catalogFetch).not.toHaveBeenCalled();
 		expect(getProviderModels(overrideRegistry, "anthropic").map(model => model.id)).toEqual([
 			"runtime-anthropic-model",
 		]);
@@ -632,11 +503,9 @@ describe("ModelRegistry runtime provider registration", () => {
 
 	test("refreshProvider aborts and retries inherited shared-catalog fetches", async () => {
 		vi.useFakeTimers();
-		// Pin the keyless premise: a host ANTHROPIC_API_KEY (dev machines, agent
-		// harnesses) gives the anthropic manager a fetchDynamicModels hook whose
-		// endpoint fetch starts only after the catalog abort — its deadline timer
-		// arms after the last advanceTimersByTime and the refresh hangs forever.
-		const peekSpy = vi.spyOn(authStorage.keys, "peek").mockResolvedValue(undefined);
+		// Pin the keyless premise: a host ANTHROPIC_API_KEY adds an endpoint fetch whose deadline timer
+		// arms after the last advanceTimersByTime, hanging the refresh.
+		vi.spyOn(authStorage.keys, "peek").mockResolvedValue(undefined);
 		let catalogFetches = 0;
 		let abortedFetches = 0;
 		const stalledFetch: FetchImpl = (_input, init) => {
@@ -647,15 +516,12 @@ describe("ModelRegistry runtime provider registration", () => {
 				reject(new Error("catalog fetch did not receive an abort signal"));
 				return promise;
 			}
-			const rejectAborted = () => {
+			const onAbort = () => {
 				abortedFetches++;
 				reject(signal.reason);
 			};
-			if (signal.aborted) {
-				rejectAborted();
-			} else {
-				signal.addEventListener("abort", rejectAborted, { once: true });
-			}
+			if (signal.aborted) onAbort();
+			else signal.addEventListener("abort", onAbort, { once: true });
 			return promise;
 		};
 		const stalledRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: stalledFetch });
@@ -673,810 +539,298 @@ describe("ModelRegistry runtime provider registration", () => {
 		await drainMicrotasksUntil(() => catalogFetches === 2, "second shared-catalog fetch did not start");
 		vi.advanceTimersByTime(10_000);
 		await secondRefresh;
-		expect(abortedFetches).toBe(2);
-		expect(catalogFetches).toBe(2);
-		peekSpy.mockRestore();
+		expect([abortedFetches, catalogFetches]).toEqual([2, 2]);
 	});
 
 	test("refreshRuntimeProviders times out extension fetchDynamicModels that never resolves", async () => {
 		vi.useFakeTimers();
-		const hangingFetch = Promise.withResolvers<readonly NonNullable<ProviderConfigInput["models"]>[number][]>();
-		registry.registerProvider(
-			"hanging-runtime-provider",
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				fetchDynamicModels: () => hangingFetch.promise,
-			},
-			"ext://runtime",
-		);
+		const hanging = Promise.withResolvers<readonly ModelSpec[]>();
+		register("hanging-runtime-provider", runtime({ fetchDynamicModels: () => hanging.promise }));
 
 		const baselineTimers = vi.getTimerCount();
-		let outcome: "resolved" | "rejected" | undefined;
-		const refresh = registry.refreshRuntimeProviders("online").then(
-			() => {
-				outcome = "resolved";
-			},
-			error => {
-				outcome = "rejected";
-				throw error;
-			},
-		);
-
+		let settled = false;
+		const refresh = registry.refreshRuntimeProviders("online").finally(() => {
+			settled = true;
+		});
 		await drainMicrotasksUntil(
 			() => vi.getTimerCount() > baselineTimers,
 			"dynamic fetch timeout timer was not armed",
 		);
-		expect(outcome).toBeUndefined();
 		vi.advanceTimersByTime(14_999);
 		await Promise.resolve();
-		expect(outcome).toBeUndefined();
+		expect(settled).toBe(false);
 		vi.advanceTimersByTime(1);
 		await refresh;
-		expect(outcome).toBe("resolved");
-		expect(registry.find("hanging-runtime-provider", "any-model")).toBeUndefined();
+		expect(ids("hanging-runtime-provider")).toEqual([]);
 	});
 
 	test("registerProvider preserves explicit thinking and backfills wire facts", () => {
-		const config: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "RUNTIME_KEY",
-			api: "anthropic-messages",
-			models: [
-				{
-					...baseModel,
-					id: "runtime-thinking-model",
-					reasoning: true,
-					thinking: {
-						mode: "anthropic-adaptive",
-						efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-					},
-				},
-			],
-		};
-
-		registry.registerProvider("runtime-provider", config, "ext://runtime");
-		const model = registry.find("runtime-provider", "runtime-thinking-model");
-
-		expect(model?.thinking).toEqual({
+		const efforts = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
+		register(
+			"runtime-provider",
+			runtime({
+				api: "anthropic-messages",
+				models: [
+					spec("runtime-thinking-model", { reasoning: true, thinking: { mode: "anthropic-adaptive", efforts } }),
+				],
+			}),
+		);
+		// Adaptive ladders are wire-exact (no backfilled effortMap); only requiresEffort is backfilled.
+		expect(registry.find("runtime-provider", "runtime-thinking-model")?.thinking).toEqual({
 			mode: "anthropic-adaptive",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-			// Adaptive ladders are wire-exact (no backfilled effortMap); only
-			// requiresEffort is backfilled from identity.
+			efforts,
 			requiresEffort: true,
 		});
 	});
 
-	test("registerProvider preserves a standalone Codex WebSocket opt-out across refresh", async () => {
-		const config: ProviderConfigInput = {
-			baseUrl: "https://chatgpt.com/backend-api/codex",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-codex-responses",
-			models: [{ ...baseModel, id: "gpt-5.6-sol", preferWebsockets: false }],
-		};
-
-		registry.registerProvider("runtime-codex", config, "ext://runtime");
-		expect(registry.find("runtime-codex", "gpt-5.6-sol")?.preferWebsockets).toBe(false);
-
+	test.each([
+		["runtime-codex", "gpt-5.6-sol"],
+		["openai-codex", "gpt-5.4"],
+	])("%s/%s keeps an extension WebSocket opt-out across refresh", async (provider, id) => {
+		register(
+			provider,
+			runtime({
+				baseUrl: "https://chatgpt.com/backend-api/codex",
+				api: "openai-codex-responses",
+				models: [spec(id, { preferWebsockets: false })],
+			}),
+		);
+		expect(registry.find(provider, id)?.preferWebsockets).toBe(false);
 		await registry.refresh("offline");
-		expect(registry.find("runtime-codex", "gpt-5.6-sol")?.preferWebsockets).toBe(false);
-	});
-
-	test("registerProvider lets an extension disable WebSockets on a bundled Codex model", () => {
-		const config: ProviderConfigInput = {
-			baseUrl: "https://chatgpt.com/backend-api/codex",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-codex-responses",
-			models: [{ ...baseModel, id: "gpt-5.4", preferWebsockets: false }],
-		};
-
-		registry.registerProvider("openai-codex", config, "ext://runtime");
-
-		expect(registry.find("openai-codex", "gpt-5.4")?.preferWebsockets).toBe(false);
-	});
-
-	test("extension-registered models survive refresh('offline') cycle", async () => {
-		const config: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-completions",
-			models: [baseModel],
-		};
-
-		registry.registerProvider("runtime-provider", config, "ext://runtime");
-		expect(registry.find("runtime-provider", "runtime-model")).toBeDefined();
-
-		await registry.refresh("offline");
-
-		const model = registry.find("runtime-provider", "runtime-model");
-		expect(model?.baseUrl).toBe("https://runtime.example.com/v1");
-		expect(model?.api).toBe("openai-completions");
-	});
-
-	test("extension-registered models survive refresh('online') cycle", async () => {
-		// The shared registry uses a stub fetch that rejects every request, so
-		// refresh("online") exercises the full online discovery path without real
-		// network: each provider's fetch fails fast and is swallowed. The contract
-		// under test is overlay survival across the online cycle, not discovery.
-		const config: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-completions",
-			models: [{ ...baseModel, id: "online-survivor" }],
-		};
-
-		registry.registerProvider("runtime-provider", config, "ext://runtime");
-		expect(registry.find("runtime-provider", "online-survivor")).toBeDefined();
-
-		await registry.refresh("online");
-
-		const model = registry.find("runtime-provider", "online-survivor");
-		expect(model?.api).toBe("openai-completions");
+		expect(registry.find(provider, id)?.preferWebsockets).toBe(false);
 	});
 
 	test("headers-only runtime override preserves existing baseUrl across refresh", async () => {
-		const modelId = "runtime-headers-only-baseurl-survivor";
 		const overrideBaseUrl = "https://runtime-baseurl.example.com/v1";
-		const runtimeHeader = "X-Runtime-Headers-Only";
+		register("runtime-provider", runtime({ models: [baseModel] }));
+		register("runtime-provider", { baseUrl: overrideBaseUrl });
+		register("runtime-provider", { headers: { "X-Runtime-Headers-Only": "runtime-header" } });
 
-		registry.registerProvider(
+		await expectTransport(
 			"runtime-provider",
-			{
-				baseUrl: "https://runtime.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: modelId }],
-			},
-			"ext://runtime",
-		);
-		registry.registerProvider("runtime-provider", { baseUrl: overrideBaseUrl }, "ext://runtime");
-		registry.registerProvider(
-			"runtime-provider",
-			{ headers: { [runtimeHeader]: "runtime-header" } },
-			"ext://runtime",
-		);
-
-		await expectModelTransportAcrossRefresh(
-			registry,
-			"runtime-provider",
-			modelId,
+			baseModel.id,
 			overrideBaseUrl,
-			runtimeHeader,
+			"X-Runtime-Headers-Only",
 			"runtime-header",
 		);
 		registry.clearSourceRegistrations("ext://runtime");
-		expect(registry.find("runtime-provider", modelId)).toBeUndefined();
+		expect(registry.find("runtime-provider", baseModel.id)).toBeUndefined();
 	});
 
 	test("runtime headers override modelOverrides headers across refresh cycles", async () => {
-		const targetModel = registry.getAll().find(model => model.provider === "anthropic");
-		if (!targetModel) throw new Error("Expected bundled anthropic model");
+		const modelId = firstAnthropic().id;
+		const header = "X-Shared-Provider-Model-Header";
+		const configured = withConfig({
+			anthropic: { modelOverrides: { [modelId]: { headers: { [header]: "config-header" } } } },
+		});
+		const expectConfigHeader = async () => {
+			const model = configured.find("anthropic", modelId);
+			expect(model && (await configured.resolveModelHeaders(model))?.[header]).toBe("config-header");
+		};
+		await expectConfigHeader();
 
-		const modelId = targetModel.id;
-		const sharedHeader = "X-Shared-Provider-Model-Header";
-		const configHeaderValue = "config-header";
-		const runtimeHeaderValue = "runtime-header";
-
-		fs.writeFileSync(
-			modelsJsonPath,
-			JSON.stringify({
-				providers: {
-					anthropic: { modelOverrides: { [modelId]: { headers: { [sharedHeader]: configHeaderValue } } } },
-				},
-			}),
-		);
-
-		const configuredRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
-		const configuredModel = configuredRegistry.find("anthropic", modelId);
-		expect(configuredModel && (await configuredRegistry.resolveModelHeaders(configuredModel))?.[sharedHeader]).toBe(
-			configHeaderValue,
-		);
-
-		configuredRegistry.registerProvider(
+		register("anthropic", { headers: { [header]: "runtime-header" } }, undefined, configured);
+		await acrossRefresh(
 			"anthropic",
-			{ headers: { [sharedHeader]: runtimeHeaderValue } },
-			"ext://runtime",
+			() => expectHeader("anthropic", header, "runtime-header", configured),
+			configured,
 		);
-		await expectProviderHeaderAcrossRefresh(configuredRegistry, "anthropic", sharedHeader, runtimeHeaderValue);
 
-		configuredRegistry.clearSourceRegistrations("ext://runtime");
-		const restoredModel = configuredRegistry.find("anthropic", modelId);
-		expect(restoredModel && (await configuredRegistry.resolveModelHeaders(restoredModel))?.[sharedHeader]).toBe(
-			configHeaderValue,
-		);
+		configured.clearSourceRegistrations("ext://runtime");
+		await expectConfigHeader();
 	});
 
 	test("runtime-registered models inherit configured provider guardrails", () => {
-		const providerName = "amazon-bedrock";
-		const modelId = "runtime-bedrock-model";
-		const guardrailIdentifier = "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234";
-
-		fs.writeFileSync(
-			modelsJsonPath,
-			JSON.stringify({
-				providers: {
-					[providerName]: {
-						guardrailIdentifier,
-						guardrailVersion: "1",
-						guardrailTrace: "enabled",
-					},
-				},
-			}),
-		);
-		const configuredRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
-
-		configuredRegistry.registerProvider(
-			providerName,
-			{
+		const guardrails = {
+			guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
+			guardrailVersion: "1",
+			guardrailTrace: "enabled",
+		};
+		const configured = withConfig({ "amazon-bedrock": guardrails });
+		register(
+			"amazon-bedrock",
+			runtime({
 				baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-				apiKey: "RUNTIME_KEY",
 				api: "bedrock-converse-stream",
-				models: [{ ...baseModel, id: modelId }],
-			},
-			"ext://runtime",
+				models: [spec("runtime-bedrock-model")],
+			}),
+			undefined,
+			configured,
 		);
-
-		const model = configuredRegistry.find(providerName, modelId);
-		expect(model?.guardrailIdentifier).toBe(guardrailIdentifier);
-		expect(model?.guardrailVersion).toBe("1");
-		expect(model?.guardrailTrace).toBe("enabled");
-	});
-
-	test("extension-registered API keys survive refresh cycle for auth resolution", async () => {
-		// Set up the env var that the apiKey config references
-		process.env.TEST_RUNTIME_KEY = "test-value";
-
-		const config: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "TEST_RUNTIME_KEY",
-			api: "openai-completions",
-			models: [baseModel],
-		};
-
-		registry.registerProvider("runtime-provider", config, "ext://runtime");
-		expect(registry.authStorage.keys.source("runtime-provider") !== undefined).toBe(true);
-
-		await registry.refresh("offline");
-
-		// The fallback resolver should still find the API key after refresh
-		expect(registry.authStorage.keys.source("runtime-provider") !== undefined).toBe(true);
-
-		delete process.env.TEST_RUNTIME_KEY;
-	});
-
-	test("extension-registered custom API handler survives model refresh", async () => {
-		const config: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "RUNTIME_KEY",
-			api: "custom-runtime-api",
-			streamSimple,
-			models: [baseModel],
-		};
-
-		registry.registerProvider("runtime-provider", config, "ext://runtime");
-		expect(getCustomApi("custom-runtime-api")).toBeDefined();
-
-		// Custom API registry is separate from model registry — verify it persists
-		// Note: refresh clears+re-registers source registrations via sdk.ts,
-		// but the custom API registry itself is not cleared by refresh()
-		await registry.refresh("offline");
-
-		expect(getCustomApi("custom-runtime-api")).toBeDefined();
+		expect(configured.find("amazon-bedrock", "runtime-bedrock-model")).toMatchObject(guardrails);
 	});
 
 	test("re-registering a provider replaces overlays and keeps transport overrides stable", async () => {
-		const runtimeHeader = "X-ReRegister-Provider-Header";
+		const header = "X-ReRegister-Provider-Header";
 		const overrideBaseUrl = "https://runtime-override.example.com/v1";
-		const config1: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-completions",
-			models: [{ ...baseModel, id: "model-v1", name: "Model V1" }],
-		};
-		const config2: ProviderConfigInput = {
-			baseUrl: "https://runtime.example.com/v2",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-completions",
-			models: [{ ...baseModel, id: "model-v2", name: "Model V2" }],
-		};
-
-		registry.registerProvider("runtime-provider", config1, "ext://runtime");
-		registry.registerProvider(
-			"runtime-provider",
-			{ baseUrl: overrideBaseUrl, headers: { [runtimeHeader]: "runtime-header" } },
-			"ext://runtime",
-		);
-		registry.registerProvider("runtime-provider", config2, "ext://runtime");
+		register("runtime-provider", runtime({ models: [spec("model-v1")] }));
+		register("runtime-provider", { baseUrl: overrideBaseUrl, headers: { [header]: "runtime-header" } });
+		register("runtime-provider", runtime({ baseUrl: "https://runtime.example.com/v2", models: [spec("model-v2")] }));
 
 		expect(registry.find("runtime-provider", "model-v1")).toBeUndefined();
-		await expectModelTransportAcrossRefresh(
-			registry,
-			"runtime-provider",
-			"model-v2",
-			overrideBaseUrl,
-			runtimeHeader,
-			"runtime-header",
-		);
+		await expectTransport("runtime-provider", "model-v2", overrideBaseUrl, header, "runtime-header");
 	});
 
-	test("provider source handoff does not retain previous source transport overrides", async () => {
-		const providerName = "shared-runtime-provider";
-		const leakedHeader = "X-Old-Source-Header";
-		const sourceBBaseUrl = "https://source-b.example.com/v1";
-
-		registry.registerProvider(
-			providerName,
-			{
-				baseUrl: "https://source-a.example.com/v1",
-				apiKey: "KEY_A",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "model-a" }],
-			},
+	test("provider source handoff does not retain previous source transport overrides or headers", async () => {
+		const provider = "shared-runtime-provider";
+		const header = "X-Old-Source-Header";
+		const sourceBUrl = "https://source-b.example.com/v1";
+		register(provider, runtime({ baseUrl: "https://source-a.example.com/v1", models: [spec("model-a")] }), "ext://a");
+		register(
+			provider,
+			{ baseUrl: "https://override-a.example.com/v1", headers: { [header]: "from-source-a" } },
 			"ext://a",
 		);
-		registry.registerProvider(
-			providerName,
-			{ baseUrl: "https://override-a.example.com/v1", headers: { [leakedHeader]: "from-source-a" } },
-			"ext://a",
-		);
-		registry.registerProvider(
-			providerName,
-			{
-				baseUrl: sourceBBaseUrl,
-				apiKey: "KEY_B",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "model-b" }],
-			},
-			"ext://b",
-		);
+		register(provider, runtime({ baseUrl: sourceBUrl, models: [spec("model-b")] }), "ext://b");
 
-		expect(registry.find(providerName, "model-a")).toBeUndefined();
-		await expectModelTransportAcrossRefresh(
-			registry,
-			providerName,
-			"model-b",
-			sourceBBaseUrl,
-			leakedHeader,
-			undefined,
-		);
-	});
+		expect(registry.find(provider, "model-a")).toBeUndefined();
+		await expectTransport(provider, "model-b", sourceBUrl, header, undefined);
 
-	test("transport-only source handoff clears previous source headers immediately", async () => {
-		const providerName = "anthropic";
-		const sourceAHeader = "X-Source-A-Header";
-		const sourceBHeader = "X-Source-B-Header";
-
-		registry.registerProvider(providerName, { headers: { [sourceAHeader]: "from-source-a" } }, "ext://a");
-		await expectProviderHeader(registry, providerName, sourceAHeader, "from-source-a");
-
-		registry.registerProvider(providerName, { headers: { [sourceBHeader]: "from-source-b" } }, "ext://b");
-		await expectProviderHeaderAcrossRefresh(registry, providerName, sourceAHeader, undefined);
-		await expectProviderHeader(registry, providerName, sourceBHeader, "from-source-b");
-	});
-
-	test("multiple extension providers survive refresh independently", async () => {
-		registry.registerProvider(
-			"provider-a",
-			{
-				baseUrl: "https://a.example.com",
-				apiKey: "KEY_A",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "model-a" }],
-			},
-			"ext://a",
-		);
-		registry.registerProvider(
-			"provider-b",
-			{
-				baseUrl: "https://b.example.com",
-				apiKey: "KEY_B",
-				api: "openai-completions",
-				models: [{ ...baseModel, id: "model-b" }],
-			},
-			"ext://b",
-		);
-
-		expect(registry.find("provider-a", "model-a")).toBeDefined();
-		expect(registry.find("provider-b", "model-b")).toBeDefined();
-
-		await registry.refresh("offline");
-
-		expect(registry.find("provider-a", "model-a")).toBeDefined();
-		expect(registry.find("provider-b", "model-b")).toBeDefined();
+		// A transport-only handoff clears the previous source's headers immediately.
+		register("anthropic", { headers: { "X-Source-A-Header": "from-source-a" } }, "ext://a");
+		await expectHeader("anthropic", "X-Source-A-Header", "from-source-a");
+		register("anthropic", { headers: { "X-Source-B-Header": "from-source-b" } }, "ext://b");
+		await acrossRefresh("anthropic", () => expectHeader("anthropic", "X-Source-A-Header", undefined));
+		await expectHeader("anthropic", "X-Source-B-Header", "from-source-b");
 	});
 
 	test("clearSourceRegistrations and syncExtensionSources remove source-scoped API and OAuth providers", () => {
-		const oauthCredentials: OAuthCredentials = {
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
+		const config = oauthConfig("oauth-provider", undefined, { baseUrl: undefined, models: undefined });
+		const expectRegistered = (registered: boolean) => {
+			expect(getCustomApi("custom-oauth-provider-api") !== undefined).toBe(registered);
+			expect(getOAuthProviders().some(provider => provider.id === "oauth-provider")).toBe(registered);
 		};
-
-		const config: ProviderConfigInput = {
-			api: "custom-oauth-api",
-			streamSimple,
-			oauth: {
-				name: "Custom OAuth",
-				login: async () => oauthCredentials,
-				refreshToken: async credentials => credentials,
-				getApiKey: credentials => credentials.access,
-			},
-		};
-
-		registry.registerProvider("oauth-provider", config, "ext://oauth");
-		expect(getCustomApi("custom-oauth-api")).toBeDefined();
-		expect(getOAuthProviders().some(provider => provider.id === "oauth-provider")).toBe(true);
-
+		register("oauth-provider", config, "ext://oauth");
+		expectRegistered(true);
 		registry.clearSourceRegistrations("ext://oauth");
-		expect(getCustomApi("custom-oauth-api")).toBeUndefined();
-		expect(getOAuthProviders().some(provider => provider.id === "oauth-provider")).toBe(false);
+		expectRegistered(false);
 
-		registry.registerProvider("oauth-provider", config, "ext://oauth");
-		expect(getCustomApi("custom-oauth-api")).toBeDefined();
-		expect(getOAuthProviders().some(provider => provider.id === "oauth-provider")).toBe(true);
-
+		register("oauth-provider", config, "ext://oauth");
+		expectRegistered(true);
 		registry.syncExtensionSources([]);
-		expect(getCustomApi("custom-oauth-api")).toBeUndefined();
-		expect(getOAuthProviders().some(provider => provider.id === "oauth-provider")).toBe(false);
+		expectRegistered(false);
 	});
 
 	test("oauth.modifyModels projection survives refresh and refreshProvider", async () => {
-		await authStorage.credentials.set("projecting-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-
-		// Mirrors a credential-aware provider: the registered `models` array is a
-		// pre-discovery bootstrap, and modifyModels swaps in the catalog the
-		// account actually has.
-		const providerHeaders = { "X-Parent": "parent", "X-Mode": "base" };
-		const config: ProviderConfigInput = {
-			api: "custom-projection-api",
-			baseUrl: "https://example.invalid/",
-			streamSimple,
-			headers: providerHeaders,
-			models: [baseModel],
-			oauth: {
-				name: "Projecting OAuth",
-				login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-				refreshToken: async credentials => credentials,
-				getApiKey: credentials => credentials.access,
-				modifyModels: models => [
-					...models.filter(model => model.provider !== "projecting-provider"),
-					{
-						...(models.find(model => model.provider === "projecting-provider") as Model<Api>),
-						id: "projected-model",
-						name: "Projected Model",
-						headers: { "X-Mode": "projected" },
-					},
-				],
-			},
+		const provider = "projecting-provider";
+		// The registered `models` array is a pre-discovery bootstrap; modifyModels swaps in the account's catalog.
+		const headers = { "X-Parent": "parent", "X-Mode": "base" };
+		await project(
+			provider,
+			models => [
+				...models.filter(model => model.provider !== provider),
+				{
+					...(models.find(model => model.provider === provider) as Model<Api>),
+					id: "projected-model",
+					headers: { "X-Mode": "projected" },
+				},
+			],
+			{ headers },
+		);
+		const check = async (parent: string) => {
+			expect(ids(provider)).toEqual(["projected-model"]);
+			await expectHeader(provider, "X-Parent", parent);
+			await expectHeader(provider, "X-Mode", "projected");
 		};
+		await check("parent");
+		headers["X-Parent"] = "rotated";
 
-		registry.registerProvider("projecting-provider", config, "ext://oauth");
-
-		const projectedIds = () => getProviderModels(registry, "projecting-provider").map(model => model.id);
-		expect(projectedIds()).toEqual(["projected-model"]);
-		await expectProviderHeader(registry, "projecting-provider", "X-Parent", "parent");
-		await expectProviderHeader(registry, "projecting-provider", "X-Mode", "projected");
-		providerHeaders["X-Parent"] = "rotated";
-
-		// The model selector reloads the registry offline every time it opens; the
-		// projection must not fall back to the bootstrap `models` array.
+		// The model selector reloads offline on every open; the projection must not fall back to the bootstrap.
 		await registry.refresh("offline");
-		expect(projectedIds()).toEqual(["projected-model"]);
-		await expectProviderHeader(registry, "projecting-provider", "X-Parent", "rotated");
-		await expectProviderHeader(registry, "projecting-provider", "X-Mode", "projected");
-
-		await registry.refreshProvider("projecting-provider", "offline");
-		expect(projectedIds()).toEqual(["projected-model"]);
-		await expectProviderHeader(registry, "projecting-provider", "X-Parent", "rotated");
-		await expectProviderHeader(registry, "projecting-provider", "X-Mode", "projected");
+		await check("rotated");
+		await registry.refreshProvider(provider, "offline");
+		await check("rotated");
 
 		registry.clearSourceRegistrations("ext://oauth");
-		expect(getProviderModels(registry, "projecting-provider")).toEqual([]);
+		expect(ids(provider)).toEqual([]);
 	});
 
 	test("a provider lookup reflects another provider's catalog modifier once its OAuth login lands", async () => {
-		const config: ProviderConfigInput = {
-			api: "custom-gated-api",
-			baseUrl: "https://example.invalid/",
-			streamSimple,
-			models: [baseModel],
-			oauth: {
-				name: "Gated OAuth",
-				login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-				refreshToken: async credentials => credentials,
-				getApiKey: credentials => credentials.access,
-				modifyModels: models =>
-					models.map(model =>
-						model.provider === "anthropic" ? { ...model, name: `${model.name} (gated)` } : model,
-					),
-			},
-		};
-		registry.registerProvider("gated-provider", config, "ext://oauth");
+		const gated: ModifyModels = models =>
+			models.map(model => (model.provider === "anthropic" ? { ...model, name: `${model.name} (gated)` } : model));
+		register("gated-provider", oauthConfig("gated-provider", gated), "ext://oauth");
 		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
 		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
 		mirror.applyMirrorBatch(snapshot);
-		const anthropicNames = (catalog: ModelRegistry) =>
-			catalog.getProviderModels("anthropic").map(model => model.name);
+		const names = (catalog: ModelRegistry) => catalog.getProviderModels("anthropic").map(model => model.name);
 
-		// Without credentials the hook cannot run, so the lookup stays provider-scoped and untouched.
-		const before = anthropicNames(registry);
+		// Without credentials the hook cannot run.
+		const before = names(registry);
 		expect(before.length).toBeGreaterThan(0);
 		expect(before.some(name => name.endsWith(" (gated)"))).toBe(false);
-		expect(anthropicNames(mirror)).toEqual(before);
+		expect(names(mirror)).toEqual(before);
 
-		await authStorage.credentials.set("gated-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-		// The login flow refreshes only the authenticated provider; anthropic's lookup must still see the hook.
+		await login("gated-provider");
+		// Login refreshes only the authenticated provider; anthropic's lookup must still see the hook.
 		await registry.refreshProvider("gated-provider", "offline");
 		const expected = before.map(name => `${name} (gated)`);
-		expect(anthropicNames(registry)).toEqual(expected);
-		expect(anthropicNames(mirror)).toEqual(expected);
+		expect(names(registry)).toEqual(expected);
+		expect(names(mirror)).toEqual(expected);
 		unsubscribe();
 	});
 
-	test("oauth.modifyModels output is materialized through buildModel", async () => {
-		await authStorage.credentials.set("materializing-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-
-		// Extensions author specs, so a hook that builds its own catalog (rather
-		// than deriving it from the models it was handed) returns records with no
-		// resolved surface at all. The registry must still hand out built models:
-		// consumers read `identity` unconditionally.
-		const config: ProviderConfigInput = {
-			api: "custom-materialize-api",
-			baseUrl: "https://example.invalid/",
-			streamSimple,
-			models: [baseModel],
-			oauth: {
-				name: "Materializing OAuth",
-				login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-				refreshToken: async credentials => credentials,
-				getApiKey: credentials => credentials.access,
-				modifyModels: models => [
-					...models.filter(model => model.provider !== "materializing-provider"),
-					{
-						...baseModel,
-						id: "claude-sonnet-4-5",
-						name: "Synthesized Model",
-						provider: "materializing-provider",
-						api: "custom-materialize-api",
-						baseUrl: "https://example.invalid/",
-					} as unknown as Model<Api>,
-				],
-			},
-		};
-
-		registry.registerProvider("materializing-provider", config, "ext://oauth");
-
-		const [projected, ...rest] = getProviderModels(registry, "materializing-provider");
-		expect(rest).toEqual([]);
-		expect(projected?.id).toBe("claude-sonnet-4-5");
-		expect(projected?.identity).toEqual({ class: "anthropic", family: "sonnet", revision: "4.5.0" });
-		expect(projected?.tokenizer).toBe("claude-v3");
-	});
-
-	test("a spec-shaped projected model keeps its sparse compat override", async () => {
-		await authStorage.credentials.set("compat-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-
-		// On a spec the sparse override lives in `compat`, not `compatConfig`, so
-		// the row cannot be projected back to spec stage before it is built —
-		// that reads the absent `compatConfig` and drops the override, and the
-		// request handler stops sending the cache header the extension asked for.
-		const config: ProviderConfigInput = {
-			api: "openai-completions",
-			baseUrl: "https://example.invalid/",
-			models: [baseModel],
-			oauth: {
-				name: "Compat OAuth",
-				login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-				refreshToken: async credentials => credentials,
-				getApiKey: credentials => credentials.access,
-				modifyModels: models => [
-					...models.filter(model => model.provider !== "compat-provider"),
-					{
-						...baseModel,
-						id: "synthesized-model",
-						provider: "compat-provider",
-						api: "openai-completions",
-						baseUrl: "https://example.invalid/",
-						compat: { promptCacheSessionHeader: "x-grok-conv-id" },
-					} as unknown as Model<Api>,
-				],
-			},
-		};
-
-		registry.registerProvider("compat-provider", config, "ext://oauth");
-
-		const [projected] = getProviderModels(registry, "compat-provider") as Model<"openai-completions">[];
-		expect(projected?.id).toBe("synthesized-model");
-		expect(projected?.compat?.promptCacheSessionHeader).toBe("x-grok-conv-id");
-		expect(projected?.compatConfig).toEqual({ promptCacheSessionHeader: "x-grok-conv-id" });
-	});
-
-	test("a throwing modifyModels logs once per distinct failure", async () => {
-		await authStorage.credentials.set("noisy-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-
-		try {
-			registry.registerProvider(
-				"noisy-provider",
-				{
-					api: "custom-noisy-api",
-					baseUrl: "https://example.invalid/",
-					streamSimple,
-					models: [baseModel],
-					oauth: {
-						name: "Noisy OAuth",
-						login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-						refreshToken: async credentials => credentials,
-						getApiKey: credentials => credentials.access,
-						modifyModels: () => {
-							throw new Error("boom");
-						},
-					},
-				},
-				"ext://oauth",
-			);
-
-			const modifierWarnings = () =>
-				warn.mock.calls.filter(([message]) => String(message).includes("extension model projection failed"));
-			expect(modifierWarnings()).toHaveLength(1);
-			expect(modifierWarnings()[0]?.[1]).toMatchObject({ provider: "noisy-provider", error: "boom" });
-
-			// Same failure on every later recomposition must not spam the log.
-			await registry.refresh("offline");
-			expect(modifierWarnings()).toHaveLength(1);
-		} finally {
-			warn.mockRestore();
-		}
-	});
-
-	test("a non-idempotent modifyModels does not compound across refreshes", async () => {
-		await authStorage.credentials.set("appending-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-
-		// Deliberately append-only: the hook never strips its own prior output, so
-		// feeding it an already-projected list would duplicate on every rebuild.
-		let projectionCount = 0;
-		registry.registerProvider(
-			"appending-provider",
-			{
-				api: "custom-appending-api",
+	test("spec-shaped modifyModels output is built, keeping its sparse compat override", async () => {
+		const provider = "materializing-provider";
+		// Hooks may synthesize spec-shaped rows; consumers still read built facts like `identity`. On a spec the
+		// sparse override lives in `compat`, not `compatConfig`; projecting back to spec stage would drop it.
+		const synthesized = (id: string, extra: object = {}) =>
+			({
+				...spec(id),
+				provider,
+				api: "openai-completions",
 				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Appending OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models => {
-						projectionCount += 1;
-						const seed = models.find(model => model.provider === "appending-provider") as Model<Api>;
-						return [...models, { ...seed, id: `extra-${projectionCount}` }];
-					},
-				},
-			},
-			"ext://oauth",
+				...extra,
+			}) as unknown as Model<Api>;
+		await project(
+			provider,
+			models => [
+				...models.filter(model => model.provider !== provider),
+				synthesized("claude-sonnet-4-5"),
+				synthesized("synthesized-model", { compat: { promptCacheSessionHeader: "x-grok-conv-id" } }),
+			],
+			{ api: "openai-completions", streamSimple: undefined },
 		);
-
-		const ids = () => getProviderModels(registry, "appending-provider").map(model => model.id);
-		expect(ids()).toEqual(["runtime-model", "extra-1"]);
-
-		await registry.refresh("offline");
-		expect(ids()).toHaveLength(2);
-
-		await registry.refresh("online");
-		expect(ids()).toHaveLength(2);
+		const [claude, compat, ...rest] = getProviderModels(registry, provider) as Model<"openai-completions">[];
+		expect(rest).toEqual([]);
+		expect(claude).toMatchObject({
+			id: "claude-sonnet-4-5",
+			identity: { class: "anthropic", family: "sonnet", revision: "4.5.0" },
+			tokenizer: "claude-v3",
+		});
+		expect(compat?.id).toBe("synthesized-model");
+		expect(compat?.compat?.promptCacheSessionHeader).toBe("x-grok-conv-id");
+		expect(compat?.compatConfig).toEqual({ promptCacheSessionHeader: "x-grok-conv-id" });
 	});
 
-	test("a non-idempotent modifyModels does not compound when another provider registers", async () => {
-		// The SDK and CLI loaders drain pending registrations one at a time, so an
-		// earlier provider's projection is still in #models when the next arrives.
-		const registerAppending = async (providerName: string, apiId: string) => {
-			await authStorage.credentials.set(providerName, {
-				type: "oauth",
-				access: "access-token",
-				refresh: "refresh-token",
-				expires: Date.now() + 60_000,
-			});
-			let projectionCount = 0;
-			registry.registerProvider(
-				providerName,
-				{
-					api: apiId,
-					baseUrl: "https://example.invalid/",
-					streamSimple,
-					models: [baseModel],
-					oauth: {
-						name: `${providerName} OAuth`,
-						login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-						refreshToken: async credentials => credentials,
-						getApiKey: credentials => credentials.access,
-						modifyModels: models => {
-							projectionCount += 1;
-							const seed = models.find(model => model.provider === providerName) as Model<Api>;
-							return [...models, { ...seed, id: `extra-${projectionCount}` }];
-						},
-					},
-				},
-				"ext://oauth",
-			);
+	test("a non-idempotent modifyModels does not compound across registrations or refreshes", async () => {
+		// Append-only hook: feeding it already-projected output would duplicate on every rebuild. Loaders
+		// drain registrations one at a time, so earlier projections are live when the next provider arrives.
+		const appending = (provider: string): ModifyModels => {
+			let count = 0;
+			return models => {
+				count += 1;
+				const seed = models.find(model => model.provider === provider) as Model<Api>;
+				return [...models, { ...seed, id: `extra-${count}` }];
+			};
 		};
+		await project("appending-first", appending("appending-first"));
+		expect(ids("appending-first")).toEqual(["runtime-model", "extra-1"]);
 
-		await registerAppending("appending-first", "custom-appending-first-api");
-		expect(getProviderModels(registry, "appending-first").map(model => model.id)).toEqual([
-			"runtime-model",
-			"extra-1",
-		]);
+		await project("appending-second", appending("appending-second"));
+		expect(ids("appending-first")).toHaveLength(2);
+		expect(ids("appending-second")).toEqual(["runtime-model", "extra-1"]);
 
-		await registerAppending("appending-second", "custom-appending-second-api");
-		// Catalog changes rerun whole-catalog hooks, but each run must start from
-		// the unprojected snapshot rather than accumulating prior output.
-		expect(getProviderModels(registry, "appending-first")).toHaveLength(2);
-		expect(getProviderModels(registry, "appending-second").map(model => model.id)).toEqual([
-			"runtime-model",
-			"extra-1",
-		]);
-
-		await registry.refresh("offline");
-		expect(getProviderModels(registry, "appending-first")).toHaveLength(2);
-		expect(getProviderModels(registry, "appending-second")).toHaveLength(2);
+		for (const mode of ["offline", "online"] as const) {
+			await registry.refresh(mode);
+			expect(ids("appending-first")).toHaveLength(2);
+			expect(ids("appending-second")).toHaveLength(2);
+		}
 	});
 
 	test("an authenticated projected literal @smol wins over the configured role before a full catalog read", async () => {
 		const provider = "projecting-provider";
-		await authStorage.credentials.set(provider, {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-		registry.registerProvider(
-			provider,
-			{
-				api: "custom-projection-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Projecting OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models =>
-						models.map(model => (model.provider === provider ? { ...model, id: "@smol" } : model)),
-				},
-			},
-			"ext://oauth",
+		await project(provider, models =>
+			models.map(model => (model.provider === provider ? { ...model, id: "@smol" } : model)),
 		);
 		const settings = Settings.isolated({ modelRoles: { smol: "openai/gpt-4o" } });
 		const all = vi.spyOn(registry, "getAll");
@@ -1487,356 +841,156 @@ describe("ModelRegistry runtime provider registration", () => {
 	});
 
 	test("provider-scoped lookups preserve whole-catalog modifyModels projections", async () => {
-		const hiddenModel = registry.getAll().find(model => model.provider === "anthropic");
-		await authStorage.credentials.set("filtering-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
+		const hidden = firstAnthropic();
+		const isHidden = (model: Model<Api>) => model.provider === hidden.provider && model.id === hidden.id;
+		await project("filtering-provider", models => models.filter(model => !isHidden(model)));
 
-		registry.registerProvider(
-			"filtering-provider",
-			{
-				api: "custom-filtering-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Filtering OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models =>
-						models.filter(model => model.provider !== hiddenModel?.provider || model.id !== hiddenModel.id),
-				},
-			},
-			"ext://oauth",
-		);
-
-		expect(registry.find(hiddenModel!.provider, hiddenModel!.id)).toBeUndefined();
+		expect(registry.find(hidden.provider, hidden.id)).toBeUndefined();
 		const refreshPromise = registry.refresh("offline");
-		// While refresh is awaiting discovery, lookup takes the provider-scoped composition path.
-		expect(registry.find(hiddenModel!.provider, hiddenModel!.id)).toBeUndefined();
+		// While refresh awaits discovery, lookup takes the provider-scoped composition path.
+		expect(registry.find(hidden.provider, hidden.id)).toBeUndefined();
 		await refreshPromise;
-		expect(
-			registry.getAll().find(model => model.provider === hiddenModel!.provider && model.id === hiddenModel!.id),
-		).toBeUndefined();
+		expect(registry.getAll().some(isHidden)).toBe(false);
 	});
 
 	test("provider-scoped lookups do not intern other providers' transient projections", async () => {
-		const anthropicId = registry.getAll().find(model => model.provider === "anthropic")?.id;
-		await authStorage.credentials.set("changing-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
+		const anthropicId = firstAnthropic().id;
 		let projectedName = "registration";
-		registry.registerProvider(
-			"changing-provider",
-			{
-				api: "custom-changing-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Changing OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models => {
-						return models.map(model =>
-							model.provider === "changing-provider" ||
-							(model.provider === "anthropic" && model.id === anthropicId)
-								? { ...model, name: projectedName }
-								: model,
-						);
-					},
-				},
-			},
-			"ext://oauth",
+		await project("changing-provider", models =>
+			models.map(model =>
+				model.provider === "changing-provider" || (model.provider === "anthropic" && model.id === anthropicId)
+					? { ...model, name: projectedName }
+					: model,
+			),
 		);
 
 		const refreshPromise = registry.refresh("offline");
 		projectedName = "anthropic lookup";
-		expect(registry.find("anthropic", anthropicId!)?.name).toBe("anthropic lookup");
+		expect(registry.find("anthropic", anthropicId)?.name).toBe("anthropic lookup");
 		// The first lookup ran the hook on both providers, but only its anthropic row was requested.
 		projectedName = "changing-provider lookup";
 		expect(registry.find("changing-provider", "runtime-model")?.name).toBe("changing-provider lookup");
 		await refreshPromise;
 	});
 
-	test("registering another provider reapplies whole-catalog modifyModels projections", async () => {
-		await authStorage.credentials.set("filtering-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-		registry.registerProvider(
-			"filtering-provider",
-			{
-				api: "custom-filtering-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Filtering OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models => models.filter(model => model.provider !== "later-provider"),
-				},
-			},
-			"ext://oauth",
-		);
-
-		registry.registerProvider(
-			"later-provider",
-			{
-				api: "custom-later-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				apiKey: "RUNTIME_KEY",
-				models: [baseModel],
-			},
-			"ext://runtime",
-		);
-
-		expect(getProviderModels(registry, "later-provider")).toEqual([]);
-	});
-
-	test("runtime transport overrides reapply whole-catalog modifyModels projections", async () => {
+	test("registering another provider or a runtime transport override reapplies whole-catalog projections", async () => {
 		const proxyBaseUrl = "https://proxy.example.invalid/v1";
-		await authStorage.credentials.set("filtering-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-		registry.registerProvider(
-			"filtering-provider",
-			{
-				api: "custom-filtering-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Filtering OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models =>
-						models.filter(model => model.provider !== "anthropic" || model.baseUrl !== proxyBaseUrl),
-				},
-			},
-			"ext://oauth",
+		await project("filtering-provider", models =>
+			models.filter(
+				model =>
+					model.provider !== "later-provider" &&
+					(model.provider !== "anthropic" || model.baseUrl !== proxyBaseUrl),
+			),
 		);
-		expect(getProviderModels(registry, "anthropic").length).toBeGreaterThan(0);
-
-		registry.registerProvider("anthropic", { baseUrl: proxyBaseUrl }, "ext://runtime");
-
-		expect(getProviderModels(registry, "anthropic")).toEqual([]);
+		register(
+			"later-provider",
+			runtime({ api: "custom-later-api", baseUrl: "https://example.invalid/", streamSimple, models: [baseModel] }),
+		);
+		expect(ids("later-provider")).toEqual([]);
+		expect(ids("anthropic").length).toBeGreaterThan(0);
+		register("anthropic", { baseUrl: proxyBaseUrl });
+		expect(ids("anthropic")).toEqual([]);
 	});
 
 	test("online discovery reapplies modifiers to an unprojected full catalog", async () => {
-		const target = registry.getAll().find(model => model.provider === "anthropic");
-		await authStorage.credentials.set("renaming-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
-		registry.registerProvider(
-			"renaming-provider",
-			{
-				api: "custom-renaming-api",
-				baseUrl: "https://example.invalid/",
-				streamSimple,
-				models: [baseModel],
-				oauth: {
-					name: "Renaming OAuth",
-					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models =>
-						models.map(model =>
-							model.provider === target?.provider && model.id === target.id
-								? { ...model, name: `${model.name} projected` }
-								: model,
-						),
-				},
-			},
-			"ext://oauth",
+		const target = firstAnthropic();
+		await project("renaming-provider", models =>
+			models.map(model =>
+				model.provider === target.provider && model.id === target.id
+					? { ...model, name: `${model.name} projected` }
+					: model,
+			),
 		);
-		registry.registerProvider(
+		register(
 			"dynamic-provider",
-			{
+			runtime({
 				api: "custom-dynamic-api",
 				baseUrl: "https://example.invalid/",
-				apiKey: "RUNTIME_KEY",
 				streamSimple,
-				fetchDynamicModels: async () => [{ ...baseModel, id: "dynamic-model" }],
-			},
-			"ext://runtime",
+				fetchDynamicModels: async () => [spec("dynamic-model")],
+			}),
 		);
-
-		expect(registry.find(target!.provider, target!.id)?.name).toBe(`${target!.name} projected`);
+		expect(registry.find(target.provider, target.id)?.name).toBe(`${target.name} projected`);
 		await registry.refreshRuntimeProviders("online");
-		expect(registry.find(target!.provider, target!.id)?.name).toBe(`${target!.name} projected`);
+		expect(registry.find(target.provider, target.id)?.name).toBe(`${target.name} projected`);
 	});
 
-	test("a modifyModels that mutates in place then throws cannot corrupt the catalog", async () => {
-		await authStorage.credentials.set("mutating-provider", {
-			type: "oauth",
-			access: "access-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 60_000,
-		});
+	test("a modifyModels that mutates in place then throws logs once and cannot corrupt the catalog", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const warnings = () =>
+			warn.mock.calls.filter(([message]) => String(message).includes("extension model projection failed"));
+		const target = registry.getAll()[0]!;
+		const snapshot = structuredClone(target);
+		const anthropicCount = ids("anthropic").length;
+		expect(anthropicCount).toBeGreaterThan(0);
 
-		try {
-			const targetBefore = registry.getAll()[0];
-			const targetSnapshot = structuredClone(targetBefore!);
-			const anthropicBefore = registry.getAll().filter(model => model.provider === "anthropic").length;
-			expect(anthropicBefore).toBeGreaterThan(0);
-
-			registry.registerProvider(
-				"mutating-provider",
-				{
-					api: "custom-mutating-api",
-					baseUrl: "https://example.invalid/",
-					streamSimple,
-					models: [baseModel],
-					oauth: {
-						name: "Mutating OAuth",
-						login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-						refreshToken: async credentials => credentials,
-						getApiKey: credentials => credentials.access,
-						// Corrupts a model record and its nested cost, wipes the array,
-						// then fails. None of those mutations may reach the canonical
-						// unprojected catalog used for fallback or later refreshes.
-						modifyModels: models => {
-							models[0]!.name = "Corrupted by failing hook";
-							models[0]!.cost.input = -1;
-							models.length = 0;
-							throw new Error("mutated then failed");
-						},
-					},
-				},
-				"ext://oauth",
-			);
-
-			expect(registry.find(targetBefore!.provider, targetBefore!.id)).toEqual(targetSnapshot);
-			expect(registry.getAll().filter(model => model.provider === "anthropic")).toHaveLength(anthropicBefore);
-			expect(getProviderModels(registry, "mutating-provider").map(model => model.id)).toEqual(["runtime-model"]);
-
+		// Corrupts a record and its nested cost, wipes the array, then fails; none of it may reach
+		// the canonical unprojected catalog used for fallback or later refreshes.
+		await project("mutating-provider", models => {
+			models[0]!.name = "Corrupted by failing hook";
+			models[0]!.cost.input = -1;
+			models.length = 0;
+			throw new Error("mutated then failed");
+		});
+		for (let pass = 0; pass < 2; pass++) {
+			expect(registry.find(target.provider, target.id)).toEqual(snapshot);
+			expect(ids("anthropic")).toHaveLength(anthropicCount);
+			expect(ids("mutating-provider")).toEqual(["runtime-model"]);
+			expect(warnings()).toHaveLength(1);
+			expect(warnings()[0]?.[1]).toMatchObject({ provider: "mutating-provider", error: "mutated then failed" });
 			await registry.refresh("offline");
-			expect(registry.find(targetBefore!.provider, targetBefore!.id)).toEqual(targetSnapshot);
-			expect(registry.getAll().filter(model => model.provider === "anthropic")).toHaveLength(anthropicBefore);
-			expect(getProviderModels(registry, "mutating-provider").map(model => model.id)).toEqual(["runtime-model"]);
-		} finally {
-			warn.mockRestore();
 		}
 	});
 
-	test("resolves a configured provider base URL before any model is discovered", () => {
-		// `omp usage` constructs a registry and probes credentials immediately, so
-		// a discovery-only provider (no bundled rows) has no model to read a URL
-		// from yet. Deriving solely from discovered models returned `undefined`
-		// here, and the usage probe then sent a proxy-scoped key to the
-		// provider's canonical host.
-		const providerName = "charm-hyper";
-		fs.writeFileSync(
-			modelsJsonPath,
-			JSON.stringify({ providers: { [providerName]: { baseUrl: "https://gateway.internal" } } }),
-		);
-		const configured = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
-
-		// Cache-cold by construction: this provider bundles no rows.
-		expect(configured.getAll().some(model => model.provider === providerName)).toBe(false);
-		expect(configured.getProviderBaseUrl(providerName)).toBe("https://gateway.internal");
+	// `omp usage` probes credentials before discovery, so a discovery-only provider has no model to read
+	// a URL from; and a provider-scoped accessor must not answer with some model's own baseUrl.
+	test.each<[string, Record<string, unknown>, string | undefined]>([
+		["before any model is discovered", {}, undefined],
+		[
+			"over a model-level one",
+			{
+				api: "openai-completions",
+				auth: "none",
+				models: [spec("glm-5.3", { baseUrl: "https://model-level.example/v1" })],
+			},
+			"https://model-level.example/v1",
+		],
+	])("resolves a configured provider base URL %s", (_, extra, modelUrl) => {
+		const configured = withConfig({ "charm-hyper": { baseUrl: "https://gateway.internal", ...extra } });
+		if (modelUrl) expect(configured.find("charm-hyper", "glm-5.3")?.baseUrl).toBe(modelUrl);
+		else expect(configured.getAll().some(model => model.provider === "charm-hyper")).toBe(false);
+		expect(configured.getProviderBaseUrl("charm-hyper")).toBe("https://gateway.internal");
 	});
 
-	test("prefers a configured provider base URL over a model-level one", () => {
-		// The other half of the precedence contract, and the half a green suite
-		// cannot prove: every other `getProviderBaseUrl` caller in these tests
-		// stubs the method. `getProviderHeaders` is documented as provider-level
-		// "without including per-model overrides", so a provider-scoped accessor
-		// must not answer with some model's own baseUrl.
-		const providerName = "charm-hyper";
-		fs.writeFileSync(
-			modelsJsonPath,
-			JSON.stringify({
-				providers: {
-					[providerName]: {
-						baseUrl: "https://gateway.internal",
-						api: "openai-completions",
-						auth: "none",
-						models: [{ ...baseModel, id: "glm-5.3", baseUrl: "https://model-level.example/v1" }],
-					},
-				},
-			}),
-		);
-		const configured = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
-
-		// The model really does carry a different baseUrl, so this is a genuine
-		// conflict rather than a vacuous assertion.
-		expect(configured.find(providerName, "glm-5.3")?.baseUrl).toBe("https://model-level.example/v1");
-		expect(configured.getProviderBaseUrl(providerName)).toBe("https://gateway.internal");
-	});
 	describe("auth-gated discovery and the model cache", () => {
-		const providerName = "gated-runtime-provider";
+		const provider = "gated-runtime-provider";
 		const fakeKey = "gated-fake-credential-abc123";
-		const gatedModel = { ...baseModel, id: "gated-model", name: "Gated Model" };
+		const gatedModel = spec("gated-model");
 
 		test("provider-scoped online refresh after login re-runs discovery past a fresh empty cache", async () => {
-			registry.registerProvider(
-				providerName,
-				{
-					baseUrl: "https://runtime.example.com/v1",
-					api: "openai-completions",
-					authHeader: true,
-					// Model appears only once the credential exists.
-					fetchDynamicModels: async (apiKey?: string) => (apiKey ? [gatedModel] : []),
-				},
-				"ext://runtime",
-			);
-
-			// Refresh before login: stores an authoritative empty runtime-provider cache
-			// entry with the 24h TTL (fetchDynamicModels returned [] unauthenticated).
+			register(provider, {
+				baseUrl: runtimeUrl,
+				api: "openai-completions",
+				authHeader: true,
+				fetchDynamicModels: async (apiKey?: string) => (apiKey ? [gatedModel] : []),
+			});
+			// Unauthenticated refresh stores an authoritative empty cache entry with the 24h TTL.
 			await registry.refreshRuntimeProviders();
-			expect(registry.find(providerName, "gated-model")).toBeUndefined();
+			expect(registry.find(provider, "gated-model")).toBeUndefined();
 
-			await authStorage.credentials.set(providerName, { type: "api_key", key: fakeKey });
-
-			// /login, /logout, sign-in, and RPC login run a provider-scoped online
-			// refresh. It must bypass the fresh authoritative empty row and re-invoke
-			// fetchDynamicModels with the new credential.
-			await registry.refreshProvider(providerName, "online");
-			expect(registry.find(providerName, "gated-model")).toBeDefined();
+			await authStorage.credentials.set(provider, { type: "api_key", key: fakeKey });
+			// Login flows run a provider-scoped online refresh that must bypass the fresh empty row.
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "gated-model")).toBeDefined();
 		});
 
 		test("model cache does not serialize provider credentials", async () => {
-			// Provider config carries a literal credential + authHeader, mirroring an
-			// extension gateway. The dynamic factory itself never returns a credential.
-			registry.registerProvider(
-				providerName,
-				{
-					baseUrl: "https://runtime.example.com/v1",
-					api: "openai-completions",
-					apiKey: fakeKey,
-					authHeader: true,
-					fetchDynamicModels: async () => [gatedModel],
-				},
-				"ext://runtime",
+			register(
+				provider,
+				runtime({ apiKey: fakeKey, authHeader: true, fetchDynamicModels: async () => [gatedModel] }),
 			);
-			await registry.refreshProvider(providerName, "online");
-
-			// The model cache is a plaintext SQLite file; it must not carry the API key.
-			const raw = fs.readFileSync(path.join(tempDir, "models.db"));
-			expect(raw.includes(fakeKey)).toBe(false);
+			await registry.refreshProvider(provider, "online");
+			expect(fs.readFileSync(path.join(tempDir, "models.db")).includes(fakeKey)).toBe(false);
 		});
 	});
 });

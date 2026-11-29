@@ -11,6 +11,7 @@ import {
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createTools, HIDDEN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
+import { toolSession } from "../helpers/ucodingagen7";
 
 interface ToolSchemaEntry {
 	name: string;
@@ -20,13 +21,11 @@ interface ToolSchemaEntry {
 const testSettings = Settings.isolated({ "tools.commands": false });
 
 function createTestSession(): ToolSession {
-	return {
-		cwd: "/tmp/test",
+	return toolSession("/tmp/test", {
 		hasUI: true,
-		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: testSettings,
-	};
+	});
 }
 
 function asSchemaObject(value: unknown): Record<string, unknown> | null {
