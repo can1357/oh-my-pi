@@ -8,7 +8,19 @@
 
 ### Removed
 
-- Removed unused public configuration exports from @oh-my-pi/pi-mnemopi/config.
+- Fixed a memory store failing to open, or a model-change embedding rebuild stopping, when a memory row's content is not text: such rows, and rows without a text id, are now skipped with a warning ([#20613](https://github.com/can1357/oh-my-pi/pull/20613) by [@sjawhar](https://github.com/sjawhar))
+- Fixed an interrupted embedding rebuild resuming no memories when a stored embedding has no memory id ([#20613](https://github.com/can1357/oh-my-pi/pull/20613) by [@sjawhar](https://github.com/sjawhar))
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Removed unused public exports from `@oh-my-pi/pi-mnemopi/config`.
+
+### Fixed
+
+- Fixed repeated timeouts when rebuilding local embeddings for large memory backlogs ([#18559](https://github.com/can1357/oh-my-pi/issues/18559)).
+- Fixed an issue where some recovered memory databases could exceed the configured working memory limit and retain expired memories ([#20808](https://github.com/can1357/oh-my-pi/pull/20808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.1.0] - 2026-11-21
 

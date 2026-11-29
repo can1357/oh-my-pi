@@ -422,6 +422,75 @@ describe("buildOpenAiNativeHistory multimodal tool results", () => {
 		]);
 		expect(items.some(item => item.type === "message" && item.role === "user")).toBe(false);
 	});
+
+	test("degrades a bare blob:sha256 image_url in replayed raw history", () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const user: UserMessage = {
+			role: "user",
+			content: [{ type: "text", text: "what is in this screenshot?" }],
+			timestamp: Date.now(),
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openai-codex",
+				dt: true,
+				items: [
+					{
+						type: "message",
+						role: "user",
+						content: [
+							{ type: "input_text", text: "what is in this screenshot?" },
+							{ type: "input_image", detail: "auto", image_url: ref },
+						],
+					},
+				],
+			},
+		};
+		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
+
+		const items = buildOpenAiNativeHistory([user], model);
+
+		expect(JSON.stringify(items)).toContain("[image omitted: unresolved blob reference]");
+		expect(JSON.stringify(items)).not.toContain(ref);
+	});
+
+	test("uses a content-block url instead of wrapping unresolved blob data as a data URL", () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const user: UserMessage = {
+			role: "user",
+			content: [{ type: "image", data: ref, mimeType: "image/png", url: "https://cdn.example/shot.png" }],
+			timestamp: Date.now(),
+		};
+		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
+
+		const items = buildOpenAiNativeHistory([user], model);
+
+		expect(JSON.stringify(items)).toContain("https://cdn.example/shot.png");
+		expect(JSON.stringify(items)).not.toContain(`data:image/png;base64,${ref}`);
+		expect(JSON.stringify(items)).not.toContain(ref);
+	});
+
+	test("degrades a bare blob:sha256 image_url in the previous replacement history", () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const previous = [
+			{
+				type: "message",
+				role: "user",
+				content: [
+					{ type: "input_text", text: "earlier screenshot" },
+					{ type: "input_image", detail: "auto", image_url: ref },
+				],
+			},
+		];
+		const model = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
+
+		const items = buildOpenAiNativeHistory([], model, previous);
+
+		expect(items[0]?.content).toEqual([
+			{ type: "input_text", text: "earlier screenshot" },
+			{ type: "input_text", text: "[image omitted: unresolved blob reference]" },
+		]);
+		expect(previous[0]!.content[1]).toEqual({ type: "input_image", detail: "auto", image_url: ref });
+	});
 });
 
 describe("buildOpenAiNativeHistory interleaved assistant message (#8789)", () => {
@@ -2224,50 +2293,70 @@ describe("Responses Lite remote compaction", () => {
 
 	test("local Codex compaction isolates and closes transient websocket sessions", async () => {
 		let responseCount = 0;
-		const webSocket = installCodexCompactionWebSocket({
-			respond: socket => {
-				responseCount += 1;
-				const responseId = `response-${responseCount}`;
-				const messageId = `message-${responseCount}`;
-				const text = responseCount === 1 ? "main response" : "local summary";
-				const events: Record<string, unknown>[] = [
-					{
-						type: "response.output_item.added",
-						item: { type: "message", id: messageId, role: "assistant", status: "in_progress", content: [] },
-					},
-					{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-					{ type: "response.output_text.delta", delta: text },
-					{
-						type: "response.output_item.done",
-						item: {
-							type: "message",
-							id: messageId,
-							role: "assistant",
-							status: "completed",
-							content: [{ type: "output_text", text }],
+		const closes: Array<PromiseWithResolvers<void>> = [];
+		const closedSockets = new Set<number>();
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				const index = closes.length;
+				const upgraded = server.upgrade(request, {
+					data: { index },
+					headers: { "x-codex-turn-state": `compaction-state-${index}` },
+				});
+				if (!upgraded) return new Response("Expected a WebSocket upgrade", { status: 400 });
+				closes.push(Promise.withResolvers<void>());
+				return undefined;
+			},
+			websocket: {
+				message(socket) {
+					responseCount += 1;
+					const responseId = `response-${responseCount}`;
+					const messageId = `message-${responseCount}`;
+					const text = responseCount === 1 ? "main response" : "local summary";
+					const events: Record<string, unknown>[] = [
+						{
+							type: "response.output_item.added",
+							item: { type: "message", id: messageId, role: "assistant", status: "in_progress", content: [] },
 						},
-					},
-					{
-						type: "response.done",
-						response: {
-							id: responseId,
-							status: "completed",
-							usage: {
-								input_tokens: 8,
-								output_tokens: 2,
-								total_tokens: 10,
-								input_tokens_details: { cached_tokens: 0 },
+						{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+						{ type: "response.output_text.delta", delta: text },
+						{
+							type: "response.output_item.done",
+							item: {
+								type: "message",
+								id: messageId,
+								role: "assistant",
+								status: "completed",
+								content: [{ type: "output_text", text }],
 							},
 						},
-					},
-				];
-				for (const event of events) socket.emit(event);
+						{
+							type: "response.done",
+							response: {
+								id: responseId,
+								status: "completed",
+								usage: {
+									input_tokens: 8,
+									output_tokens: 2,
+									total_tokens: 10,
+									input_tokens_details: { cached_tokens: 0 },
+								},
+							},
+						},
+					];
+					for (const event of events) socket.send(JSON.stringify(event));
+				},
+				close(socket) {
+					closedSockets.add(socket.data.index);
+					closes[socket.data.index]?.resolve();
+				},
 			},
 		});
 
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		try {
-			const model = makeCodexLiteModel({ preferWebsockets: true });
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl: `${server.url.origin}/backend-api` });
 			const sessionId = "agent-compaction-isolation";
 			const fetchMock: FetchImpl = async () => {
 				throw new Error("Codex websocket compaction unexpectedly used SSE");
@@ -2279,12 +2368,12 @@ describe("Responses Lite remote compaction", () => {
 						systemPrompt: ["You are a helpful assistant."],
 						messages: [{ role: "user", content: "Start the turn", timestamp: Date.now() }],
 					},
-					{ apiKey: "test-key", fetch: fetchMock, sessionId, providerSessionState },
+					// A response observer, like the session's telemetry, makes the transport read the upgrade headers.
+					{ apiKey: "test-key", fetch: fetchMock, sessionId, providerSessionState, onResponse: async () => {} },
 				)
 				.result();
 			expect(main.stopReason).toBe("stop");
-			expect(webSocket.sockets).toHaveLength(1);
-			expect(webSocket.sockets[0]?.readyState).toBe(globalThis.WebSocket.OPEN);
+			expect(closes).toHaveLength(1);
 
 			const preparation: CompactionPreparation = {
 				firstKeptEntryId: "kept-1",
@@ -2308,10 +2397,10 @@ describe("Responses Lite remote compaction", () => {
 			});
 
 			expect(result.summary).toContain("local summary");
-			expect(webSocket.sockets).toHaveLength(3);
-			expect(webSocket.sockets[0]?.readyState).toBe(globalThis.WebSocket.OPEN);
-			expect(webSocket.sockets[1]?.readyState).toBe(globalThis.WebSocket.CLOSED);
-			expect(webSocket.sockets[2]?.readyState).toBe(globalThis.WebSocket.CLOSED);
+			expect(closes).toHaveLength(3);
+			// Server-side close events: a transient socket left open hangs here until the test times out.
+			await Promise.all([closes[1]?.promise, closes[2]?.promise]);
+			expect(closedSockets.has(0)).toBe(false);
 			expect(
 				getOpenAICodexTransportDetails(model, {
 					sessionId,
@@ -2324,7 +2413,7 @@ describe("Responses Lite remote compaction", () => {
 		} finally {
 			for (const state of providerSessionState.values()) state.close();
 			providerSessionState.clear();
-			webSocket.restore();
+			await server.stop(true);
 		}
 	});
 });
@@ -3139,6 +3228,67 @@ describe("compact() remote compaction failure handling", () => {
 			CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE,
 		);
 		expect(requestInput.at(-1)).toEqual({ type: "compaction_trigger" });
+	});
+
+	test("degrades a bare blob:sha256 image_url replayed into V2 streaming compaction", async () => {
+		const ref = `blob:sha256:${"a".repeat(64)}`;
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: true };
+		preparation.messagesToSummarize = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "what is in this screenshot?" }],
+				timestamp: 1,
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: "openai",
+					dt: true,
+					items: [
+						{
+							type: "message",
+							role: "user",
+							content: [
+								{ type: "input_text", text: "what is in this screenshot?" },
+								{ type: "input_image", detail: "auto", image_url: ref },
+							],
+						},
+					],
+				},
+			},
+		];
+		preparation.recentMessages = [];
+		const model = makeOpenAiModel({
+			input: ["text", "image"],
+			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+		});
+		let requestInput: Array<Record<string, unknown>> = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			const body: unknown = JSON.parse(String(init?.body));
+			if (!isRecord(body) || !Array.isArray(body.input) || !body.input.every(isRecord)) {
+				throw new Error("expected V2 compaction input");
+			}
+			requestInput = body.input;
+			return sseResponse([
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { type: "compaction", encrypted_content: "enc_blob" },
+				},
+				{
+					type: "response.completed",
+					response: { usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 } },
+				},
+			]);
+		};
+
+		await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock });
+
+		const user = requestInput.find(item => item.type === "message" && item.role === "user");
+		expect(user?.content).toEqual([
+			{ type: "input_text", text: "what is in this screenshot?" },
+			{ type: "input_text", text: "[image omitted: unresolved blob reference]" },
+		]);
+		expect(JSON.stringify(requestInput)).not.toContain(ref);
 	});
 
 	test("compacts the history before the kept tail when a final response pushes it over the window", async () => {

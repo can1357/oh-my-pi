@@ -91,27 +91,31 @@ pub(crate) fn update_reference(
 /// `expected` is the commit the update started from. `actual` is the value that
 /// broke the swap; a reference that disappeared leaves it `None`, the same way
 /// an unborn HEAD is reported.
-fn head_moved_at_commit(
-	expected: Option<gix::hash::ObjectId>,
-	err: &gix::reference::edit::Error,
-) -> Option<Error> {
-	let gix::reference::edit::Error::FileTransactionPrepare(prepare) = err else {
+fn head_moved_at_commit(expected: Option<gix::hash::ObjectId>, err: &gix::Error) -> Option<Error> {
+	use gix::refs::file::transaction::prepare::{MustNotExist, ReferenceOutOfDate};
+	let actual = if let Some(ReferenceOutOfDate { actual, .. }) = err.downcast_any_ref() {
+		match actual {
+			gix::refs::Target::Object(id) => Some(id.to_hex().to_string()),
+			gix::refs::Target::Symbolic(_) => None,
+		}
+	} else if let Some(MustNotExist { actual: gix::refs::Target::Object(id), .. }) =
+		err.downcast_any_ref()
+	{
+		Some(id.to_hex().to_string())
+	} else if is_missing_reference(err) {
+		None
+	} else {
 		return None;
 	};
-	let actual = match prepare {
-		gix::refs::file::transaction::prepare::Error::ReferenceOutOfDate {
-			actual: gix::refs::Target::Object(id),
-			..
-		}
-		| gix::refs::file::transaction::prepare::Error::MustNotExist {
-			actual: gix::refs::Target::Object(id),
-			..
-		} => Some(id.to_hex().to_string()),
-		gix::refs::file::transaction::prepare::Error::ReferenceOutOfDate { .. }
-		| gix::refs::file::transaction::prepare::Error::MustExist { .. } => None,
-		_ => return None,
-	};
 	Some(Error::HeadMoved { expected: commit_head_label(expected), actual })
+}
+
+/// A must-exist precondition failed: gix reports it as a not-found message,
+/// unlike filesystem not-found errors, which carry an I/O error.
+fn is_missing_reference(err: &gix::Error) -> bool {
+	err.classify().any(|classification| {
+		classification.class() == gix::error::Class::NotFound && classification.io_kind().is_none()
+	})
 }
 
 fn commit_head_label(head: Option<gix::ObjectId>) -> String {
@@ -265,7 +269,6 @@ impl GitRepo {
 		let sign = repo
 			.config_snapshot()
 			.try_boolean("commit.gpgSign")
-			.transpose()
 			.map_err(|err| Error::backend("git commit read commit.gpgSign", err))?
 			.unwrap_or(false);
 		let index_path = options.index_path.as_deref();
@@ -289,7 +292,7 @@ impl GitRepo {
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
 		if !options.no_verify {
-			run_commit_hook(self, "pre-commit", &[], index_path)?;
+			run_commit_hook(self, "pre-commit", &[], options)?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
@@ -382,7 +385,7 @@ impl GitRepo {
 		// message, as under `git commit`; only the private copy is read back.
 		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message);
 		if !options.no_verify {
-			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], index_path)?;
+			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
 		}
 		let message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read commit-msg result", err))?;
@@ -452,7 +455,7 @@ impl GitRepo {
 		} else {
 			Vec::new()
 		};
-		let _ = run_commit_hook(self, "post-commit", &[], index_path);
+		let _ = run_commit_hook(self, "post-commit", &[], options);
 		Ok((id.to_hex().to_string(), notes))
 	}
 
@@ -1256,7 +1259,7 @@ fn run_commit_hook(
 	repository: &GitRepo,
 	name: &str,
 	args: &[&OsStr],
-	index_path: Option<&Path>,
+	options: &CommitOptions,
 ) -> Result<()> {
 	let configured = hook_configured(repository, name)?;
 	let mut command = match repository.hook_path(name)? {
@@ -1280,8 +1283,14 @@ fn run_commit_hook(
 		stderr:    err.to_string(),
 	};
 	super::cli::detach_from_terminal(&mut command);
-	if let Some(index_path) = index_path {
+	if let Some(index_path) = &options.index_path {
 		command.env("GIT_INDEX_FILE", index_path);
+	}
+	if let Some(session) = &options.hook_session {
+		command
+			.env("PI_SESSION_ID", &session.session_id)
+			.env("PI_SESSION_FILE", &session.session_file)
+			.env("PI_TOOL_CALL_ID", &session.tool_call_id);
 	}
 	let (mut reader, writer) = io::pipe().map_err(io_failed)?;
 	let stderr = writer.try_clone().map_err(io_failed)?;
@@ -1324,12 +1333,7 @@ fn hook_configured(repository: &GitRepo, name: &str) -> Result<bool> {
 		.sections_by_name("hook")
 		.into_iter()
 		.flatten()
-		.any(|section| {
-			section
-				.values("event")
-				.iter()
-				.any(|event| event.as_ref() == name)
-		}))
+		.any(|section| section.values("event").iter().any(|event| event == name)))
 }
 
 /// Write a signed commit object through `git commit-tree -S`, which runs the
@@ -2343,7 +2347,7 @@ fn prune_nonrelocatable_clone_dirs(
 			} else if is_dotenv(&entry.file_name()) {
 				let path = entry.path();
 				let relative = path.strip_prefix(root).expect("cloned entry is under root");
-				let tracked = gix::path::try_into_bstr(relative).is_ok_and(|key| {
+				let tracked = gix::path::into_bstr(relative).is_ok_and(|key| {
 					index
 						.entry_by_path(&gix::path::to_unix_separators_on_windows(key))
 						.is_some()
@@ -2790,7 +2794,7 @@ mod tests {
 		let head = git(temp.path(), &["rev-parse", "HEAD"]);
 		let id = repo
 			.commit_create("alt", &CommitOptions {
-				index_path: Some(alt.clone()),
+				index_path: Some(alt),
 				expected_head: Some(head),
 				..Default::default()
 			})
