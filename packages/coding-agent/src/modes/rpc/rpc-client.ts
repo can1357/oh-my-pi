@@ -917,7 +917,7 @@ export class RpcClient {
 
 	/**
 	 * Start a GPT live voice session bound to this session; resolves once it is connected
-	 * and recording. `instructions` replaces the bundled live prompt (Handlebars:
+	 * and recording. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
 	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice: string }> {

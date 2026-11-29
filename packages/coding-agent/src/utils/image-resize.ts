@@ -125,23 +125,23 @@ function mayHaveAlpha(input: Uint8Array): boolean {
 	return false;
 }
 
-/** 8-bit RGBA pixels read back from `Bun.Image`. */
-interface RgbaPixels {
+/** 8-bit RGBA pixels, row-major. */
+export interface RgbaPixels {
 	width: number;
 	height: number;
 	pixels: Uint8Array;
 }
 
 /**
- * `image`'s pixels when it decodes to RGBA. `Bun.Image` has no raw output, so this reads
- * its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for RGB output (no
- * alpha) or any other layout.
+ * `image`'s pixels as RGBA (opaque when it decodes to RGB). `Bun.Image` has no raw output,
+ * so this reads its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for any
+ * other layout.
  */
 async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
 	const png = await image.png({ compressionLevel: 0 }).bytes();
 	let width = 0;
 	let height = 0;
-	let rgba8 = false;
+	let channels = 0;
 	const idat: Uint8Array[] = [];
 	for (let offset = 8; offset + 12 <= png.length; offset += 12 + readUint32BE(png, offset)) {
 		const type = String.fromCharCode(...png.subarray(offset + 4, offset + 8));
@@ -149,25 +149,46 @@ async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
 		if (type === "IHDR") {
 			width = readUint32BE(data, 0);
 			height = readUint32BE(data, 4);
-			// 8-bit depth, RGBA, not interlaced.
-			rgba8 = data[8] === 8 && data[9] === 6 && data[12] === 0;
+			// 8-bit depth, RGBA (6) or RGB (2), not interlaced.
+			const layout = data[8] === 8 && data[12] === 0 ? data[9] : undefined;
+			channels = layout === 6 ? 4 : layout === 2 ? 3 : 0;
 		} else if (type === "IDAT") {
 			idat.push(data);
 		} else if (type === "IEND") {
 			break;
 		}
 	}
-	if (!rgba8) return undefined;
+	if (channels === 0) return undefined;
 	const raw = inflateSync(Buffer.concat(idat));
-	const stride = width * 4;
+	const stride = width * channels;
 	if (raw.length !== (stride + 1) * height) return undefined;
-	const pixels = new Uint8Array(stride * height);
+	const pixels = new Uint8Array(width * 4 * height);
 	for (let y = 0; y < height; y++) {
 		const row = y * (stride + 1);
 		if (raw[row] !== 0) return undefined;
-		pixels.set(raw.subarray(row + 1, row + 1 + stride), y * stride);
+		const line = raw.subarray(row + 1, row + 1 + stride);
+		if (channels === 4) {
+			pixels.set(line, y * stride);
+			continue;
+		}
+		for (let x = 0; x < width; x++) {
+			const at = (y * width + x) * 4;
+			pixels[at] = line[x * 3]!;
+			pixels[at + 1] = line[x * 3 + 1]!;
+			pixels[at + 2] = line[x * 3 + 2]!;
+			pixels[at + 3] = 255;
+		}
 	}
 	return { width, height, pixels };
+}
+
+/**
+ * The pixels of an encoded image (any format `Bun.Image` reads) fitted inside `maxSide` px, never enlarged,
+ * for callers that draw it themselves (the swipe deck's terminal cards). Rejects when the bytes do not
+ * decode; undefined for a pixel layout other than 8-bit RGB(A).
+ */
+export async function decodePixels(bytes: Uint8Array, maxSide: number): Promise<RgbaPixels | undefined> {
+	return readRgba(new Bun.Image(bytes).resize(maxSide, maxSide, { fit: "inside", withoutEnlargement: true }));
 }
 
 /**

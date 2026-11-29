@@ -1,23 +1,23 @@
 import { describe, expect, it } from "bun:test";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { AnthropicCompat, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { AnthropicCompat, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
-/**
- * A direct Anthropic model carrying the disabled-thinking dialect a KDL route
- * rule would assign (these axes are rule-only, so they layer onto the resolved compat).
- */
-function model(id: string, compat: AnthropicCompat = {}): Model<"anthropic-messages"> {
-	const built = buildModel({
-		id,
-		name: id,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		baseUrl: "https://api.anthropic.com",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+const BINDING_BETA = "thinking-binding-controls-2026-08-01";
+const CF_BASE = "https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/anthropic";
+
+type Provider = "anthropic" | "cloudflare-ai-gateway" | "google-vertex";
+
+/** Rule-only compat axes layer onto the resolved compat, as a KDL route rule would. */
+function model(
+	id: string,
+	compat: AnthropicCompat = {},
+	provider: Provider = "anthropic",
+): Model<"anthropic-messages"> {
+	const baseUrl = provider === "anthropic" ? "https://api.anthropic.com" : CF_BASE;
+	const built = testModel("anthropic-messages", provider, id, {
+		baseUrl,
 		contextWindow: 1_000_000,
 		maxTokens: 128_000,
 	});
@@ -29,259 +29,143 @@ function thinkingLedHistory(id: string): Context {
 	return {
 		messages: [
 			{ role: "user", content: "Read probe.txt.", timestamp: 1 },
-			{
-				role: "assistant",
-				content: [
+			assistantMessage(
+				[
 					{ type: "thinking", thinking: "Read it.", thinkingSignature: "sig" },
 					{ type: "toolCall", id: "toolu_1", name: "read", arguments: { path: "probe.txt" } },
 				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: id,
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "toolUse",
-				timestamp: 2,
-			},
-			{
-				role: "toolResult",
-				toolCallId: "toolu_1",
-				toolName: "read",
-				content: [{ type: "text", text: "nonce" }],
-				isError: false,
-				timestamp: 3,
-			},
+				{ model: id },
+			),
+			toolResultMessage("toolu_1", "nonce"),
 		],
 		tools: [{ name: "read", description: "Read a file.", parameters: { type: "object", properties: {} } }],
 	};
 }
 
-interface Payload {
-	thinking?: { type: string };
-	output_config?: { effort?: string };
-	messages: Array<{ role: string; content: string | Array<{ type: string }> }>;
+interface Captured {
+	body: {
+		thinking?: { type: string; block_binding?: unknown };
+		output_config?: { effort?: string };
+		messages: Array<{ role: string; content: string | Array<{ type: string }> }>;
+		anthropic_beta?: string[];
+	};
+	beta: string;
 }
 
-async function payloadFor(target: Model<"anthropic-messages">, context: Context): Promise<Payload> {
-	const controller = new AbortController();
-	controller.abort();
-	let payload: unknown;
+const hello = (content = "hello"): Context => ({ messages: [{ role: "user", content, timestamp: 1 }] });
+
+/** First request as sent at the fetch boundary (answered with a 400). */
+async function request(target: Model<"anthropic-messages">, context: Context, options: AnthropicOptions = {}) {
+	let captured: Captured | undefined;
 	await streamAnthropic(target, context, {
 		apiKey: "sk-ant-api-test",
-		signal: controller.signal,
-		thinkingEnabled: false,
-		onPayload: captured => {
-			payload = captured;
+		thinkingEnabled: options.reasoning !== undefined,
+		...options,
+		fetch: async (_url, init) => {
+			captured ??= {
+				body: JSON.parse(String(init?.body)),
+				beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+			};
+			return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
 		},
 	}).result();
-	if (!payload) throw new Error("expected a built payload");
-	return payload as Payload;
-}
-
-const assistantBlockTypes = (payload: Payload) =>
-	payload.messages
-		.filter(message => message.role === "assistant")
-		.flatMap(message => (Array.isArray(message.content) ? message.content.map(block => block.type) : []));
-
-describe("Anthropic disabled-thinking compat", () => {
-	it("sends between_tools with the pinned effort when the route declares that disabled form", async () => {
-		const payload = await payloadFor(
-			model("claude-sonnet-5-5", { disabledThinking: "between-tools", betweenToolsEffort: "high" }),
-			thinkingLedHistory("claude-sonnet-5-5"),
-		);
-		expect(payload.thinking).toEqual({ type: "between_tools" });
-		expect(payload.output_config?.effort).toBe("high");
-	});
-
-	it("pins the declared effort on the model's own between_tools fallback too", async () => {
-		const payload = await payloadFor(
-			model("claude-sonnet-5-5", { betweenToolsEffort: "medium" }),
-			thinkingLedHistory("claude-sonnet-5-5"),
-		);
-		expect(payload.thinking).toEqual({ type: "between_tools" });
-		expect(payload.output_config?.effort).toBe("medium");
-	});
-
-	it("replays history without thinking blocks when a stripping route sends disabled", async () => {
-		const payload = await payloadFor(
-			model("claude-opus-4-8", { disabledThinking: "disabled", stripThinkingHistory: true }),
-			thinkingLedHistory("claude-opus-4-8"),
-		);
-		expect(payload.thinking).toEqual({ type: "disabled" });
-		expect(assistantBlockTypes(payload)).toEqual(["tool_use"]);
-	});
-
-	it("keeps replayed thinking on disabled turns for routes without the strip contract", async () => {
-		const payload = await payloadFor(
-			model("claude-opus-4-8", { disabledThinking: "disabled" }),
-			thinkingLedHistory("claude-opus-4-8"),
-		);
-		expect(payload.thinking).toEqual({ type: "disabled" });
-		expect(assistantBlockTypes(payload)).toEqual(["thinking", "tool_use"]);
-	});
-});
-
-/** Haiku 5.5 on a binding-controls host; the request is captured at the fetch boundary. */
-function haiku(provider: "anthropic" | "cloudflare-ai-gateway", id = "claude-haiku-5-5"): Model<"anthropic-messages"> {
-	return buildModel({
-		id,
-		name: id,
-		api: "anthropic-messages",
-		provider,
-		baseUrl:
-			provider === "anthropic"
-				? "https://api.anthropic.com"
-				: "https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/anthropic",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1_000_000,
-		maxTokens: 128_000,
-	});
-}
-
-async function haikuRequest(
-	target: Model<"anthropic-messages">,
-	messages: Context["messages"],
-	reasoning: Effort | undefined,
-): Promise<{ body: Payload & { thinking?: { type: string; block_binding?: unknown } }; beta: string }> {
-	let captured: { body: Payload & { thinking?: { type: string; block_binding?: unknown } }; beta: string } | undefined;
-	await streamAnthropic(
-		target,
-		{ messages },
-		{
-			apiKey: "sk-ant-api-test",
-			thinkingEnabled: reasoning !== undefined,
-			reasoning,
-			fetch: async (_url, init) => {
-				captured ??= {
-					body: JSON.parse(String(init?.body)),
-					beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
-				};
-				return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
-			},
-		},
-	).result();
 	if (!captured) throw new Error("expected a captured request");
 	return captured;
 }
 
-describe("Anthropic thinking-binding beta follows block_binding", () => {
-	it.each(["anthropic", "cloudflare-ai-gateway"] as const)(
-		"%s Haiku 5.5 Off sends neither, but its xhigh fallback to adaptive sends both",
-		async provider => {
-			const target = haiku(provider);
-			const off = await haikuRequest(target, [{ role: "user", content: "q0", timestamp: 1 }], undefined);
-			expect(off.body.thinking).toEqual({ type: "disabled" });
-			expect(off.beta).not.toContain("thinking-binding-controls-2026-08-01");
+const assistantBlockTypes = ({ body }: Captured) =>
+	body.messages
+		.filter(message => message.role === "assistant")
+		.flatMap(message => (Array.isArray(message.content) ? message.content.map(block => block.type) : []));
 
-			const controller = new AbortController();
-			controller.abort();
-			const first: AssistantMessage = await streamAnthropic(
-				target,
-				{ messages: [{ role: "user", content: "q0", timestamp: 1 }] },
-				{
-					apiKey: "sk-ant-api-test",
-					signal: controller.signal,
-					thinkingEnabled: true,
-					reasoning: Effort.XHigh,
-				},
-			).result();
-			const history: Context["messages"] = [
+describe("Anthropic disabled-thinking compat", () => {
+	it.each([
+		[{ disabledThinking: "between-tools", betweenToolsEffort: "high" }, "high"],
+		[{ betweenToolsEffort: "medium" }, "medium"],
+	] as const)("sends between_tools with the pinned effort for %p", async (compat, effort) => {
+		const { body } = await request(model("claude-sonnet-5-5", compat), thinkingLedHistory("claude-sonnet-5-5"));
+		expect(body.thinking).toEqual({ type: "between_tools" });
+		expect(body.output_config?.effort).toBe(effort);
+	});
+
+	it.each([
+		[true, ["tool_use"]],
+		[false, ["thinking", "tool_use"]],
+	] as const)("disabled turns with stripThinkingHistory=%p replay %p", async (strip, types) => {
+		const compat: AnthropicCompat = {
+			disabledThinking: "disabled",
+			...(strip ? { stripThinkingHistory: true } : {}),
+		};
+		const captured = await request(model("claude-opus-4-8", compat), thinkingLedHistory("claude-opus-4-8"));
+		expect(captured.body.thinking).toEqual({ type: "disabled" });
+		expect(assistantBlockTypes(captured)).toEqual([...types]);
+	});
+});
+
+describe("Anthropic thinking-binding beta follows block_binding", () => {
+	it.each([
+		["anthropic", "claude-haiku-5-5"],
+		["cloudflare-ai-gateway", "claude-haiku-5-5"],
+		["anthropic", "claude-sonnet-5-5"],
+		["cloudflare-ai-gateway", "claude-sonnet-5-5"],
+	] as const)("%s %s Off, then Off after an xhigh turn", async (provider, id) => {
+		const target = model(id, {}, provider);
+		const haiku = id === "claude-haiku-5-5";
+		const off = await request(target, hello("q0"));
+		expect(off.body.thinking).toEqual({ type: haiku ? "disabled" : "between_tools" });
+		expect(off.beta).not.toContain(BINDING_BETA);
+
+		const controller = new AbortController();
+		controller.abort();
+		const first = await streamAnthropic(target, hello("q0"), {
+			apiKey: "sk-ant-api-test",
+			signal: controller.signal,
+			thinkingEnabled: true,
+			reasoning: Effort.XHigh,
+		}).result();
+		const fallback = await request(target, {
+			messages: [
 				{ role: "user", content: "q0", timestamp: 1 },
 				{ ...first, content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: 2 },
 				{ role: "user", content: "q1", timestamp: 3 },
-			];
-			const fallback = await haikuRequest(target, history, undefined);
+			],
+		});
+		if (haiku) {
+			// Haiku's xhigh falls back to bound adaptive thinking: both field and beta.
 			expect(fallback.body.thinking?.type).toBe("adaptive");
 			expect(fallback.body.thinking?.block_binding).toEqual({ prefix_mismatch_behavior: "drop_block" });
-			expect(fallback.beta).toContain("thinking-binding-controls-2026-08-01");
-		},
-	);
-
-	it.each(["anthropic", "cloudflare-ai-gateway"] as const)(
-		"%s Sonnet 5.5 Off sends between_tools without binding, and after xhigh falls back to default adaptive, still unbound",
-		async provider => {
-			const target = haiku(provider, "claude-sonnet-5-5");
-			const off = await haikuRequest(target, [{ role: "user", content: "q0", timestamp: 1 }], undefined);
-			expect(off.body.thinking).toEqual({ type: "between_tools" });
-			expect(off.beta).not.toContain("thinking-binding-controls-2026-08-01");
-
-			const controller = new AbortController();
-			controller.abort();
-			const first: AssistantMessage = await streamAnthropic(
-				target,
-				{ messages: [{ role: "user", content: "q0", timestamp: 1 }] },
-				{ apiKey: "sk-ant-api-test", signal: controller.signal, thinkingEnabled: true, reasoning: Effort.XHigh },
-			).result();
-			const fallback = await haikuRequest(
-				target,
-				[
-					{ role: "user", content: "q0", timestamp: 1 },
-					{ ...first, content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: 2 },
-					{ role: "user", content: "q1", timestamp: 3 },
-				],
-				undefined,
-			);
+			expect(fallback.beta).toContain(BINDING_BETA);
+		} else {
 			// The API's default adaptive thinking (field omitted) carries no binding, so no beta.
 			expect(fallback.body.thinking).toBeUndefined();
-			expect(fallback.beta).not.toContain("thinking-binding-controls-2026-08-01");
-		},
-	);
-
-	it.each([
-		["adds block_binding", { prefix_mismatch_behavior: "drop_block" }, true],
-		["leaves block_binding explicitly undefined", undefined, false],
-	] as const)("an onPayload hook that %s gets the binding beta: %p", async (_label, binding, expected) => {
-		const target = haiku("anthropic");
-		let beta = "";
-		await streamAnthropic(
-			target,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
-			{
-				apiKey: "sk-ant-api-test",
-				thinkingEnabled: false,
-				onPayload: payload => ({
-					...(payload as Record<string, unknown>),
-					thinking: { type: "adaptive", block_binding: binding },
-				}),
-				fetch: async (_url, init) => {
-					beta = new Headers(init?.headers).get("anthropic-beta") ?? "";
-					return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
-				},
-			},
-		).result();
-		expect(beta.includes("thinking-binding-controls-2026-08-01")).toBe(expected);
+			expect(fallback.beta).not.toContain(BINDING_BETA);
+		}
 	});
 
-	const VERTEX_RAW_PREDICT =
-		"https://us-east5-aiplatform.googleapis.com/v1/projects/test/locations/us-east5/publishers/anthropic/models/claude-fable-5-1:streamRawPredict";
-	// Catalog Vertex rows keep binding controls off (Vertex rejects
-	// `block_binding`, #20765); an explicit compat opt-in still binds, so the
-	// rawPredict body path that carries the beta stays reachable.
-	const vertexFable = buildModel({
-		id: "claude-fable-5-1",
-		name: "claude-fable-5-1",
-		api: "anthropic-messages",
-		provider: "google-vertex",
-		baseUrl: VERTEX_RAW_PREDICT,
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	it.each([
+		[{ prefix_mismatch_behavior: "drop_block" }, true],
+		[undefined, false],
+	] as const)("an onPayload hook setting block_binding=%p gets the binding beta: %p", async (binding, expected) => {
+		const { beta } = await request(model("claude-haiku-5-5"), hello(), {
+			onPayload: payload => ({ ...(payload as object), thinking: { type: "adaptive", block_binding: binding } }),
+		});
+		expect(beta.includes(BINDING_BETA)).toBe(expected);
+	});
+
+	// Catalog Vertex rows keep binding controls off (Vertex rejects `block_binding`, #20765); an explicit
+	// compat opt-in still binds, so the rawPredict body path that carries the beta stays reachable.
+	const vertexFable = testModel("anthropic-messages", "google-vertex", "claude-fable-5-1", {
+		baseUrl:
+			"https://us-east5-aiplatform.googleapis.com/v1/projects/test/locations/us-east5/publishers/anthropic/models/claude-fable-5-1:streamRawPredict",
 		contextWindow: 1_000_000,
 		maxTokens: 128_000,
 		compat: { supportsThinkingBindingControls: true },
 	});
-	it.each([
+	type Hook = AnthropicOptions["onPayload"];
+	it.each<[string, Hook, boolean]>([
 		[
 			"a hook removes block_binding",
-			(payload: unknown) => {
+			payload => {
 				const p = payload as Record<string, unknown>;
 				const { block_binding: _dropped, ...thinking } = p.thinking as Record<string, unknown>;
 				return { ...p, thinking };
@@ -290,41 +174,20 @@ describe("Anthropic thinking-binding beta follows block_binding", () => {
 		],
 		[
 			"a hook switches thinking to disabled",
-			(payload: unknown) => ({ ...(payload as Record<string, unknown>), thinking: { type: "disabled" } }),
+			payload => ({ ...(payload as object), thinking: { type: "disabled" } }),
 			false,
 		],
 		["no hook runs on a bound request", undefined, true],
 		[
 			"a hook supplies the token without a binding",
-			(payload: unknown) => ({
-				...(payload as Record<string, unknown>),
-				thinking: { type: "disabled" },
-				anthropic_beta: ["thinking-binding-controls-2026-08-01"],
-			}),
+			payload => ({ ...(payload as object), thinking: { type: "disabled" }, anthropic_beta: [BINDING_BETA] }),
 			true,
 		],
-	] as const)(
-		"Vertex rawPredict carries the binding token in anthropic_beta when %s: %p",
-		async (_label, onPayload, expected) => {
-			let body: { anthropic_beta?: string[] } = {};
-			await streamAnthropic(
-				vertexFable,
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
-				{
-					apiKey: "sk-ant-api-test",
-					thinkingEnabled: true,
-					reasoning: Effort.High,
-					...(onPayload ? { onPayload } : {}),
-					fetch: async (_url, init) => {
-						body = JSON.parse(String(init?.body));
-						return Response.json(
-							{ error: { type: "invalid_request_error", message: "captured" } },
-							{ status: 400 },
-						);
-					},
-				},
-			).result();
-			expect(body.anthropic_beta?.includes("thinking-binding-controls-2026-08-01") ?? false).toBe(expected);
-		},
-	);
+	])("Vertex rawPredict carries the binding token in anthropic_beta when %s", async (_label, onPayload, expected) => {
+		const { body } = await request(vertexFable, hello(), {
+			reasoning: Effort.High,
+			...(onPayload ? { onPayload } : {}),
+		});
+		expect(body.anthropic_beta?.includes(BINDING_BETA) ?? false).toBe(expected);
+	});
 });

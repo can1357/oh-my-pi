@@ -177,9 +177,9 @@ impl Extra {
 				.collect();
 			self.running = Some(Running { done, cancel, requests: received, env_names });
 		}
-		// The externals of an ended command are no longer its label's.
+		// The externals of an ended command pass to the utility's tree.
 		for label in self.ended.drain(..) {
-			turn.log.forget(&[label]);
+			turn.log.adopt(&[label], self.child.label);
 			self.spare.push(label);
 		}
 		let running = self.running.as_ref()?;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,40 +11,40 @@ import {
 	writeInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import * as piUtils from "@oh-my-pi/pi-utils";
 import { printRows } from "@oh-my-pi/pi-coding-agent/ui/print-rows";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { tuiSlash } from "../helpers/codingagen-29";
 
 // A session refreshes skills with its own effective roots, never the process-wide CLI injection
 // (`--no-extensions` in an earlier in-process `runRootCommand` leaves it at explicit-only).
 const ROOTS: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
 
-function makeContext(cwd: string, refreshSkills: () => Promise<void>) {
-	const ctx = {
+const harness = (cwd: string, refreshSkillState: () => Promise<void>, extra: object = {}) =>
+	tuiSlash({
 		session: { effectiveExtensionRoots: ROOTS },
 		sessionManager: { getCwd: () => cwd },
 		settings: Settings.isolated({}),
-		refreshSkillState: refreshSkills,
+		refreshSkillState,
 		refreshSlashCommandState: async () => {},
-		showStatus: () => {},
-		composer: { setText: () => {} },
-	} as never as InteractiveModeContext;
-	return ctx;
-}
+		...extra,
+	});
+
+const skill = (name: string) => `---\nname: ${name}\ndescription: Fixture\n---\nSkill body\n`;
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("/plugins live enable and disable", () => {
 	let root: string;
 	let pluginsDir: string;
-	let registryPath: string;
 	let lockPath: string;
 
 	beforeEach(async () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plugins-slash-"));
 		pluginsDir = path.join(root, "plugins");
-		registryPath = path.join(pluginsDir, "installed_plugins.json");
 		lockPath = path.join(pluginsDir, "omp-plugins.lock.json");
 		spyOn(piUtils, "getPluginsDir").mockReturnValue(pluginsDir);
 		spyOn(piUtils, "getPluginsLockfile").mockReturnValue(lockPath);
@@ -52,88 +52,68 @@ describe("/plugins live enable and disable", () => {
 	});
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
 		await removeWithRetries(root);
 	});
 
-	test("marketplace toggle changes the discovered skills in the running TUI session", async () => {
-		const id = "example@local";
-		const installPath = path.join(root, "example");
-		await Bun.write(path.join(installPath, "package.json"), JSON.stringify({ name: "example", version: "1.0.0" }));
-		await Bun.write(
-			path.join(installPath, "skills", "market-skill", "SKILL.md"),
-			"---\nname: market-skill\ndescription: Marketplace fixture\n---\nSkill body\n",
-		);
-		await writeInstalledPluginsRegistry(registryPath, {
-			version: 2,
-			plugins: {
-				[id]: [
-					{
-						scope: "user",
-						installPath,
-						version: "1.0.0",
-						installedAt: "2026-01-01",
-						lastUpdated: "2026-01-01",
-						enabled: false,
-					},
-				],
-			},
-		});
-		await Bun.write(
-			lockPath,
-			JSON.stringify({
-				version: 1,
-				plugins: { example: { version: "1.0.0", enabled: false, enabledFeatures: null } },
-			}),
-		);
-
-		let visibleSkills = 0;
-		const ctx = makeContext(root, async () => {
-			const { skills } = await loadSkills({ cwd: root, extensionRoots: ROOTS });
-			visibleSkills = skills.filter(skill => skill.name === "market-skill").length;
-		});
-		await executeBuiltinSlashCommand(`/plugins enable ${id}`, { ctx });
-		expect(visibleSkills).toBe(1);
-
-		await executeBuiltinSlashCommand(`/plugins disable ${id}`, { ctx });
-		expect(visibleSkills).toBe(0);
-	});
-
-	test("npm toggle changes the discovered skills in the running TUI session", async () => {
-		const name = "example-npm";
-		await Bun.write(
+	const disabledInLock = (name: string) =>
+		Bun.write(
 			lockPath,
 			JSON.stringify({
 				version: 1,
 				plugins: { [name]: { version: "1.0.0", enabled: false, enabledFeatures: null } },
 			}),
 		);
-		await Bun.write(
-			path.join(pluginsDir, "node_modules", name, "package.json"),
-			JSON.stringify({ name, version: "1.0.0", omp: {} }),
-		);
-		await Bun.write(
-			path.join(pluginsDir, "node_modules", name, "skills", "npm-skill", "SKILL.md"),
-			"---\nname: npm-skill\ndescription: Npm fixture\n---\nSkill body\n",
-		);
-		let visibleSkills = 0;
-		const ctx = makeContext(root, async () => {
-			const { skills } = await loadSkills({ cwd: root, extensionRoots: ROOTS });
-			visibleSkills = skills.filter(skill => skill.name === "npm-skill").length;
-		});
-		await executeBuiltinSlashCommand(`/plugins enable ${name}`, { ctx });
-		expect(visibleSkills).toBe(1);
 
-		await executeBuiltinSlashCommand(`/plugins disable ${name}`, { ctx });
-		expect(visibleSkills).toBe(0);
-	});
+	const installers = {
+		marketplace: async () => {
+			const installPath = path.join(root, "example");
+			await Bun.write(path.join(installPath, "package.json"), JSON.stringify({ name: "example", version: "1.0.0" }));
+			await Bun.write(path.join(installPath, "skills", "plugin-skill", "SKILL.md"), skill("plugin-skill"));
+			const entry = {
+				scope: "user" as const,
+				installPath,
+				version: "1.0.0",
+				installedAt: "2026-01-01",
+				lastUpdated: "2026-01-01",
+				enabled: false,
+			};
+			await writeInstalledPluginsRegistry(path.join(pluginsDir, "installed_plugins.json"), {
+				version: 2,
+				plugins: { "example@local": [entry] },
+			});
+			await disabledInLock("example");
+			return "example@local";
+		},
+		npm: async () => {
+			const packageDir = path.join(pluginsDir, "node_modules", "example-npm");
+			await disabledInLock("example-npm");
+			await Bun.write(
+				path.join(packageDir, "package.json"),
+				JSON.stringify({ name: "example-npm", version: "1.0.0", omp: {} }),
+			);
+			await Bun.write(path.join(packageDir, "skills", "plugin-skill", "SKILL.md"), skill("plugin-skill"));
+			return "example-npm";
+		},
+	};
+
+	test.each(["marketplace", "npm"] as const)(
+		"%s toggle changes the discovered skills in the running TUI session",
+		async kind => {
+			const id = await installers[kind]();
+			let visibleSkills = 0;
+			const h = harness(root, async () => {
+				const { skills } = await loadSkills({ cwd: root, extensionRoots: ROOTS });
+				visibleSkills = skills.filter(entry => entry.name === "plugin-skill").length;
+			});
+			await h.run(`/plugins enable ${id}`);
+			expect(visibleSkills).toBe(1);
+			await h.run(`/plugins disable ${id}`);
+			expect(visibleSkills).toBe(0);
+		},
+	);
 });
 
 describe("/plugins list in the TUI", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	// #20653: the listing went to a status toast, which natively is one row, so its lines ran together.
 	test("shows the installed plugins as a report, one plugin per line", async () => {
 		spyOn(PluginManager.prototype, "list").mockResolvedValue([
@@ -143,20 +123,17 @@ describe("/plugins list in the TUI", () => {
 		spyOn(MarketplaceManager.prototype, "listInstalledPlugins").mockResolvedValue([
 			{ id: "foo@some-marketplace", scope: "user", entries: [{ version: "1.3.0" }] },
 		] as never);
-		const showStatus = vi.fn((_message: string) => {});
 		const reports: { title: string; rows: string[] }[] = [];
-		const ctx = {
-			...makeContext(os.tmpdir(), async () => {}),
-			showStatus,
+		const h = harness(os.tmpdir(), async () => {}, {
 			showCommandReport: (options: { title: string; body: () => JSXNode }) => {
 				const rows = printRows(options.body, 100).map(row => stripVTControlCharacters(row).trimEnd());
 				reports.push({ title: options.title, rows });
 			},
-		} as never as InteractiveModeContext;
+		});
 
-		await executeBuiltinSlashCommand("/plugins", { ctx });
+		await h.run("/plugins");
 
-		expect(showStatus).not.toHaveBeenCalled();
+		expect(h.showStatus).not.toHaveBeenCalled();
 		expect(reports).toEqual([
 			{
 				title: "Installed Plugins",

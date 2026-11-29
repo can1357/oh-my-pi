@@ -435,7 +435,7 @@ impl Launcher {
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}
-		self.spawns.record(lineage, child.pid());
+		child = self.spawns.track(lineage, child);
 		Ok(match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
