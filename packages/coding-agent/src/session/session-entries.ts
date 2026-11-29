@@ -351,11 +351,13 @@ export interface CredentialPinEntry extends SessionEntryBase {
 	hash: string;
 }
 
-/** Session init entry - captures initial context for subagent sessions (debugging/replay). */
-export interface SessionInitEntry extends SessionEntryBase {
-	type: "session_init";
-	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
-	systemPrompt: string[] | string;
+/**
+ * What a subagent session was spawned with: the `session_init` payload `SessionManager.appendSessionInit`
+ * records and a cold revive rebuilds the subagent from.
+ */
+export interface PersistedSessionInit {
+	/** System prompt blocks exactly as sent to the model. */
+	systemPrompt: string[];
 	/** Initial task/user message */
 	task: string;
 	/** Tools available to the agent */
@@ -396,6 +398,13 @@ export interface SessionInitEntry extends SessionEntryBase {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+}
+
+/** Session init entry - captures initial context for subagent sessions (debugging/replay). */
+export interface SessionInitEntry extends SessionEntryBase, Omit<PersistedSessionInit, "systemPrompt"> {
+	type: "session_init";
+	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
+	systemPrompt: string[] | string;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */

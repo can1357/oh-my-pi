@@ -31,12 +31,8 @@ import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
-import {
-	extractSessionInit,
-	hasConversationalHistory,
-	type PersistedSessionInit,
-	SessionManager,
-} from "../session/session-manager";
+import type { PersistedSessionInit } from "../session/session-entries";
+import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
