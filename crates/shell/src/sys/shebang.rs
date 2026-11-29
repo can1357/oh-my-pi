@@ -79,9 +79,30 @@ pub fn parse(head: &[u8]) -> Option<Shebang<'_>> {
 ///
 /// Linux splits the `#!` line on blanks only, so unlike [`parse`] this keeps
 /// a carriage return that ends the line right after the interpreter:
-/// `#!/bin/sh\r` names `/bin/sh\r`. `None` without `#!` or interpreter.
+/// `#!/bin/sh\r` names `/bin/sh\r`. A NUL ends the name as a blank does, and a
+/// NUL before any word leaves it empty (`Some("")`), which `execve` refuses
+/// with `EACCES`. The end of a `head` of fewer than 255 bytes with no newline
+/// ends the line like a NUL: on Linux 6.12, `#!` alone, or `#!` and blanks,
+/// fails with `EACCES` below 255 bytes, where a newline, or 255 bytes or
+/// more, gives `ENOEXEC`. With no newline in a `head` of [`HEAD_LEN`] bytes,
+/// the kernel takes the last byte as a terminator, never as part of a name, and
+/// trims the blanks before it: blanks alone up to a NUL there name nothing
+/// (`ENOEXEC`, `None`), where a NUL earlier leaves the name empty. `None`
+/// without `#!` or interpreter.
 pub fn exec_interpreter(head: &[u8]) -> Option<&BStr> {
-	split(line(head)?).map(|(interp, _)| interp.as_bstr())
+	let line = line(head)?;
+	let ended = line.find_byte(0).or_else(|| {
+		let ends_short = head.len() < HEAD_LEN - 1 && !head.contains(&b'\n');
+		ends_short.then_some(line.len())
+	});
+	let Some(end) = ended else {
+		return split(line).map(|(interp, _)| interp.as_bstr());
+	};
+	let name = split(&line[..end]);
+	if name.is_none() && end + 3 == HEAD_LEN && head.len() >= HEAD_LEN && !head.contains(&b'\n') {
+		return None;
+	}
+	Some(name.map_or_else(|| BStr::new(""), |(interp, _)| interp.as_bstr()))
 }
 
 /// The `#!` line at the start of `head`, after `#!` and up to the newline;
@@ -269,6 +290,74 @@ mod tests {
 		let mut long = b"#!/bin/".to_vec();
 		long.extend(std::iter::repeat_n(b'x', 400));
 		assert_eq!(parse(&long).unwrap().interpreter.len(), HEAD_LEN - 2, "truncated at HEAD_LEN");
+	}
+
+	#[test]
+	fn the_execve_interpreter_ends_at_a_blank_or_a_nul() {
+		assert_eq!(exec_interpreter(b"#!/bin/sh -e\nx"), Some(b("/bin/sh")));
+		assert_eq!(exec_interpreter(b"#!/bin/sh\r\nx"), Some(b("/bin/sh\r")), "a CR stays");
+		assert_eq!(exec_interpreter(b"#!/missing\0suffix\nx"), Some(b("/missing")));
+		assert_eq!(exec_interpreter(b"#! \t/bin/sh \0suffix\nx"), Some(b("/bin/sh")));
+		assert_eq!(exec_interpreter(b"#!/bin/sh\r\0suffix\nx"), Some(b("/bin/sh\r")));
+		assert_eq!(exec_interpreter(b"#!\0/bin/sh\nx"), Some(b("")), "a NUL before a word: empty");
+		assert_eq!(exec_interpreter(b"#! \0/bin/sh\nx"), Some(b("")));
+		assert_eq!(exec_interpreter(b"#!\n\0x"), None, "a NUL after the line is not in it");
+	}
+
+	#[test]
+	fn the_end_of_a_short_file_ends_the_execve_interpreter_like_a_nul() {
+		assert_eq!(exec_interpreter(b"#!"), Some(b("")));
+		assert_eq!(exec_interpreter(b"#!  "), Some(b("")));
+		assert_eq!(exec_interpreter(b"#!\t"), Some(b("")));
+		assert_eq!(exec_interpreter(b"#!/bin/sh"), Some(b("/bin/sh")));
+		assert_eq!(exec_interpreter(b"#!\n"), None, "a newline ends the line before any name");
+		assert_eq!(exec_interpreter(b"#!  \nx"), None);
+		let mut head = b"#!".to_vec();
+		head.resize(HEAD_LEN - 2, b' ');
+		assert_eq!(exec_interpreter(&head), Some(b("")), "254 bytes");
+		head.push(b' ');
+		assert_eq!(exec_interpreter(&head), None, "255 bytes");
+	}
+
+	#[test]
+	fn a_carriage_return_is_part_of_the_execve_interpreter_where_nothing_else_names_one() {
+		assert_eq!(exec_interpreter(b"#!\r"), Some(b("\r")));
+		assert_eq!(exec_interpreter(b"#!\r\nx"), Some(b("\r")));
+		assert_eq!(exec_interpreter(b"#!\r  "), Some(b("\r")));
+		assert_eq!(exec_interpreter(b"#!  \r"), Some(b("\r")));
+		assert_eq!(exec_interpreter(b"#!/x\r"), Some(b("/x\r")));
+		assert_eq!(exec_interpreter(b"#!/x\r\nx"), Some(b("/x\r")));
+	}
+
+	#[test]
+	fn a_nul_in_the_last_byte_of_the_head_ends_no_name() {
+		let mut head = b"#!".to_vec();
+		head.resize(HEAD_LEN - 1, b' ');
+		head.push(0);
+		assert_eq!(exec_interpreter(&head), None, "blanks, then a NUL as the 256th byte");
+		head.truncate(HEAD_LEN - 1);
+		head[2] = b'\t';
+		head.push(0);
+		assert_eq!(exec_interpreter(&head), None, "a tab first");
+		head.extend(b"y");
+		assert_eq!(exec_interpreter(&head), None, "more bytes after the head");
+		head.truncate(HEAD_LEN - 1);
+		head.push(b'\n');
+		assert_eq!(exec_interpreter(&head), None, "a newline in place of the NUL");
+		let mut head = b"#!".to_vec();
+		head.resize(HEAD_LEN - 2, b' ');
+		head.push(0);
+		assert_eq!(exec_interpreter(&head), Some(b("")), "a NUL as the 255th byte");
+		head.push(b'y');
+		assert_eq!(exec_interpreter(&head), Some(b("")), "the same, in a head of 256 bytes");
+		let mut head = b"#!".to_vec();
+		head.resize(HEAD_LEN - 2, b' ');
+		head.extend(b"x\0");
+		assert_eq!(exec_interpreter(&head), Some(b("x")), "a name before the NUL");
+		let mut head = b"#!".to_vec();
+		head.resize(HEAD_LEN - 2, b' ');
+		head.extend(b"\0\n");
+		assert_eq!(exec_interpreter(&head), Some(b("")), "a newline after the NUL, in the head");
 	}
 
 	#[test]

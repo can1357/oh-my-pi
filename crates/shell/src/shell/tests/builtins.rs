@@ -1515,6 +1515,52 @@ async fn uutils_xargs_and_env_run_external_programs() {
 	let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// `env`, `xargs` and `find -exec` refuse a name that only directories have
+/// on `PATH`, as `execvp` does, though the shell has a builtin of the name:
+/// `.` is a directory in every entry.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn uutils_exec_refuses_a_builtin_name_a_directory_has_on_path() {
+	let tmp = std::env::temp_dir().join(format!("pi-exec-dot-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&tmp);
+	std::fs::create_dir_all(tmp.join("bin")).expect("temp dir");
+	let tmp_str = tmp.to_str().expect("utf8");
+
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(format!("cd {}", quote_arg(tmp_str)), &TestStdio::null())
+		.await
+		.expect("cwd");
+	session
+		.run_test(format!("export PATH={}", quote_arg(&format!("{tmp_str}/bin"))), &TestStdio::null())
+		.await
+		.expect("path");
+	let params = TestStdio::null();
+
+	let mut wrong = Vec::new();
+	for (script, status) in
+		[("env .", 126), ("printf 'a\\n' | xargs .", 126), ("find . -maxdepth 0 -exec . {} +", 1)]
+	{
+		let outcome = session
+			.run_test(format!("{script} 2> err.txt"), &params)
+			.await
+			.expect(script);
+		let err = std::fs::read_to_string(tmp.join("err.txt")).unwrap_or_default();
+		if exit_code(&outcome) != status || !err.to_lowercase().contains("permission denied") {
+			wrong.push(format!("{script}: exit {}, stderr {err:?}", exit_code(&outcome)));
+		}
+	}
+	let _ = std::fs::remove_dir_all(&tmp);
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A program under a path past `MAX_PATH` can only be started by its verbatim
 /// `\\?\` name, which accepts no `/`: `env`, `xargs` and `find -exec` must
 /// hand that name to the spawn unchanged.
