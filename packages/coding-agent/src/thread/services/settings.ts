@@ -10,10 +10,9 @@
  * Write routing: the main instance is the single writer. Every write on a mirror itself (`set`,
  * `override`, `unset`, entries, members, pins, model roles) is replayed synchronously on its main
  * instance — exactly what an in-process subagent touching that shared object does — and the mirror
- * adopts the returned state before the call returns. `flush`, `reloadFromDisk`, `reloadForCwd` and
- * `cloneForCwd` run on main too. Overlays created from a mirror in the worker
- * (`overlay`, `createSubagentSettings`, `restoreOverlay`) are ordinary local overlays: their own
- * writes stay in the worker, and they read through to the mirror live.
+ * adopts the returned state before the call returns. Disk refreshes and `cloneForCwd` run on main.
+ * Worker-created overlays (`overlay`, `createSubagentSettings`, `restoreOverlay`) keep their own
+ * writes in the worker and read through to the mirror.
  *
  * Storage: a mirror's `getStorage()` is its main instance's agent.db handle as a remote
  * `"agent-storage"` object (exported by `./runtime`), so workers read and write main's database
