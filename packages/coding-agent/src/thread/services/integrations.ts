@@ -310,9 +310,11 @@ class PeerIntegrationState {
 	readonly subscriptions = new Set<() => void>();
 	readonly #toolScopes = new Map<MCPToolScope, WorkerToolScope>();
 
-	openToolScope(manager: MCPManager, scope: MCPToolScope, seed: MCPToolScope | null | undefined): void {
-		manager.openToolScope(scope, seed);
-		if (!this.#toolScopes.has(scope)) this.#toolScopes.set(scope, { manager });
+	/** Open `scope` for the worker; only a view this open opened is the worker's to close when it exits. */
+	openToolScope(manager: MCPManager, scope: MCPToolScope, seed: MCPToolScope | null | undefined): boolean {
+		const opened = manager.openToolScope(scope, seed);
+		if (opened) this.#toolScopes.set(scope, { manager });
+		return opened;
 	}
 
 	closeToolScope(manager: MCPManager, scope: MCPToolScope): MCPToolGrant[] {
