@@ -113,10 +113,35 @@ export interface SessionTreeRoot {
 	readonly artifactsPrefix: string;
 }
 
+/** The last absolute root {@link sessionTreeRoot} resolved: rosters test every ref against one root. */
+let lastSessionTreeRoot: { source: string; root: SessionTreeRoot } | undefined;
+
 /** Resolve `rootSessionFile` for {@link resolvedFileInSessionTree}. */
 export function sessionTreeRoot(rootSessionFile: string): SessionTreeRoot {
+	if (lastSessionTreeRoot?.source === rootSessionFile) return lastSessionTreeRoot.root;
 	const file = path.resolve(rootSessionFile);
-	return { file, artifactsPrefix: `${file.slice(0, -".jsonl".length)}${path.sep}` };
+	const root = { file, artifactsPrefix: `${file.slice(0, -".jsonl".length)}${path.sep}` };
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(rootSessionFile)) lastSessionTreeRoot = { source: rootSessionFile, root };
+	return root;
+}
+
+/** A ref's resolved transcript, reused while its `sessionFile` is the same absolute path. */
+const kResolvedSessionFile = Symbol("persisted-agents.resolved-session-file");
+
+interface ResolvedSessionFileRef {
+	[kResolvedSessionFile]?: { sessionFile: string; resolved: string };
+}
+
+/** `path.resolve(sessionFile)` of `ref`, without re-resolving an absolute path already seen for it. */
+function resolvedRefFile(ref: object, sessionFile: string): string {
+	const tagged = ref as ResolvedSessionFileRef;
+	const cached = tagged[kResolvedSessionFile];
+	if (cached?.sessionFile === sessionFile) return cached.resolved;
+	const resolved = path.resolve(sessionFile);
+	// A relative path resolves against the cwd of the moment.
+	if (path.isAbsolute(sessionFile)) tagged[kResolvedSessionFile] = { sessionFile, resolved };
+	return resolved;
 }
 
 /** {@link sessionFileBelongsToRoot} for an already-resolved `file` and root. */
@@ -131,7 +156,8 @@ export function resolvedFileInSessionTree(file: string, root: SessionTreeRoot): 
  * every ref while there is no root to compare against.
  */
 export function isSessionTreeRef(ref: { sessionFile: string | null }, rootSessionFile: string | undefined): boolean {
-	return !rootSessionFile || !ref.sessionFile || sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile);
+	if (!rootSessionFile || !ref.sessionFile) return true;
+	return resolvedFileInSessionTree(resolvedRefFile(ref, ref.sessionFile), sessionTreeRoot(rootSessionFile));
 }
 
 /** Keep old parked trees out of a new/current session's model-facing roster. */
