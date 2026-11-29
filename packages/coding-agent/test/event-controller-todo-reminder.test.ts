@@ -10,7 +10,7 @@ beforeAll(() => {
 
 function createFixture() {
 	const ctx = createInteractiveModeContext();
-	return { ctx, controller: new EventController(ctx), present: vi.spyOn(ctx, "present") };
+	return { ctx, controller: new EventController(ctx), present: vi.spyOn(ctx, "presentEvent") };
 }
 
 function reminder(controller: EventController, attempt: number, content = "pending task") {
