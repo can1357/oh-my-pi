@@ -8,7 +8,7 @@
  */
 import * as path from "node:path";
 
-import { hasTerminalMultiplexerSession } from "@oh-my-pi/pi-tui/terminal-capabilities";
+import { hasMultiplexerSession } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { postmortem } from "@oh-my-pi/pi-utils";
 
 import { splitCardTitle } from "./title-card";
@@ -172,7 +172,7 @@ export class TmuxWindowNamer {
 	 * the name sticks until {@link restore} puts the original back.
 	 */
 	sync(sessionName: string | undefined, cwd?: string, accentHex?: string): void {
-		if (this.#restored || !hasTerminalMultiplexerSession("tmux")) return;
+		if (this.#restored || !hasMultiplexerSession("tmux", Bun.env)) return;
 		const pane = Bun.env.TMUX_PANE;
 		if (!pane) return;
 		// Before the name gate and the name dedupe: a `/theme` switch or a

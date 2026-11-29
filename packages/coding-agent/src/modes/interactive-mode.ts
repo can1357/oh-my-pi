@@ -393,6 +393,7 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
+import { sessionAccentHex } from "../ui/status/accent";
 import { combine, type SettingValueOf } from "../config/registry";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import {
@@ -2024,7 +2025,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),
 			this.sessionManager.onSessionNameChanged(() => {
 				setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
-				this.#syncTmuxWindow();
 				this.#handleSessionAccentInputsChanged();
 			}),
 			// Fork and branch adopt a new session file without retitling.
@@ -3421,7 +3421,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgTuiTmuxWindowNameColor.get(this.settings)) return undefined;
 		const accentEnabled = cfgStatusLineSessionAccent.get(this.settings);
 		const sessionName = accentEnabled ? this.sessionManager.getSessionName() : undefined;
-		return sessionName ? getSessionAccentHex(sessionName, theme.sessionAccentInputs) : theme.getColorHex("accent");
+		const theme = currentTheme();
+		return sessionAccentHex(theme, sessionName) ?? theme.hex("accent");
 	}
 
 	/** Single point for tmux window name and accent updates. */
