@@ -2,182 +2,132 @@ import { describe, expect, test } from "bun:test";
 import { gzipCompress } from "../../src/ar/codecs/gzip";
 import { zstdCompress } from "../../src/ar/codecs/zstd";
 import { ArchiveError } from "../../src/ar/error";
-import { type ArchiveLimits, DEFAULT_ARCHIVE_LIMITS } from "../../src/ar/limits";
+import { DEFAULT_ARCHIVE_LIMITS } from "../../src/ar/limits";
 import { openArchive } from "../../src/ar/open";
-import { type ByteSource, memoryByteSource } from "../../src/ar/source";
+import type { ByteSource } from "../../src/ar/source";
 import { encodeTar, readTar, readTarEntriesFromBuffer, sniffTar } from "../../src/ar/tar";
 import type { ArchiveIndexEntry, FormatReadOptions } from "../../src/ar/types";
-import { arFixture as fixture, extractLargestMember } from "./fixtures";
+import { expectLimitFailures, findEntry, indexWith, memberText, readMember } from "../helpers/uutils1-archive";
+import { arFixture as fixture } from "./fixtures";
 
-const options: FormatReadOptions = { limits: DEFAULT_ARCHIVE_LIMITS };
-
-function index(bytes: Uint8Array, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS): Promise<ArchiveIndexEntry[]> {
-	return readTarEntriesFromBuffer(bytes, { limits });
-}
-
-function entryAt(entries: readonly ArchiveIndexEntry[], memberPath: string): ArchiveIndexEntry {
-	const entry = entries.find(candidate => candidate.path === memberPath);
-	if (!entry) throw new Error(`Missing test entry ${memberPath}`);
-	return entry;
-}
-
-async function memberBytes(entry: ArchiveIndexEntry): Promise<Uint8Array> {
-	if (entry.storage?.type !== "member") throw new Error(`Test entry ${entry.path} is not readable`);
-	return entry.storage.source.read(entry.size, entry.path);
-}
+const readFromBuffer = (source: ByteSource, options: FormatReadOptions) =>
+	source.read(0, source.size).then(bytes => readTarEntriesFromBuffer(bytes, options));
+const index = (input: string | Uint8Array) => indexWith(readFromBuffer, input);
+const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+const endingWith = (entries: ArchiveIndexEntry[], suffix: string) =>
+	entries.find(entry => entry.path.endsWith(suffix))!;
 
 describe("tar reader", () => {
 	test("indexes ustar paths, modes, mtimes, directories, and member bytes", async () => {
-		const bytes = await fixture("tar-ustar.tar");
-		expect(sniffTar(bytes)).toBe(true);
-		const entries = await index(bytes);
+		expect(sniffTar(await fixture("tar-ustar.tar"))).toBe(true);
+		const entries = await index("tar-ustar.tar");
 		expect(entries.map(entry => entry.path)).toEqual(["nested", "hello.txt", "nested/data.bin"]);
-		const hello = entryAt(entries, "hello.txt");
-		expect(hello.mode).toBe(0o640);
-		expect(hello.mtimeMs).toBe(1_700_000_000_000);
-		expect(new TextDecoder().decode(await memberBytes(hello))).toBe("hello tar\n");
-		expect(entryAt(entries, "nested").isDirectory).toBe(true);
-		expect(entryAt(entries, "nested/data.bin").mode).toBe(0o755);
-		expect([...(await memberBytes(entryAt(entries, "nested/data.bin")))]).toEqual([0, 1, 2, 255]);
+		expect(findEntry(entries, "hello.txt")).toMatchObject({ mode: 0o640, mtimeMs: 1_700_000_000_000 });
+		expect(await memberText(entries, "hello.txt")).toBe("hello tar\n");
+		expect(findEntry(entries, "nested").isDirectory).toBe(true);
+		expect(findEntry(entries, "nested/data.bin").mode).toBe(0o755);
+		expect([...(await readMember(findEntry(entries, "nested/data.bin")))]).toEqual([0, 1, 2, 255]);
 	});
 
 	test("reads a whole ByteSource once and rejects short source reads", async () => {
 		// An empty tar needs only its terminating header, read exactly once.
 		const bytes = (await encodeTar([])).subarray(0, 512);
 		let reads = 0;
-		const entries = await readTar(
-			{
-				size: bytes.byteLength,
-				async read(start, end) {
-					reads++;
-					return bytes.subarray(start, end);
-				},
+		const source = (shorten: number): ByteSource => ({
+			size: bytes.byteLength,
+			async read(start, end) {
+				reads++;
+				return bytes.subarray(start, end - shorten);
 			},
-			options,
-		);
+		});
+		expect(await readTar(source(0), { limits: DEFAULT_ARCHIVE_LIMITS })).toEqual([]);
 		expect(reads).toBe(1);
-		expect(entries).toEqual([]);
-		await expect(
-			readTar(
-				{
-					size: bytes.byteLength,
-					async read(start, end) {
-						return bytes.subarray(start, end - 1);
-					},
-				},
-				options,
-			),
-		).rejects.toThrow("truncated");
+		await expect(readTar(source(1), { limits: DEFAULT_ARCHIVE_LIMITS })).rejects.toThrow("truncated");
 	});
 
-	test("applies PAX local long paths and global set/delete records", async () => {
-		const longEntries = await index(await fixture("tar-pax-long.tar"));
-		const long = longEntries.find(entry => entry.path.endsWith("/payload.txt"));
-		expect(long?.path.length).toBeGreaterThan(160);
-		expect(new TextDecoder().decode(await memberBytes(long!))).toBe("pax long path\n");
+	test("applies PAX local long paths, PAX global set/delete records, and GNU L and K long records", async () => {
+		const paxLong = endingWith(await index("tar-pax-long.tar"), "/payload.txt");
+		expect(paxLong.path.length).toBeGreaterThan(160);
+		expect(decode(await readMember(paxLong))).toBe("pax long path\n");
 
-		const globalEntries = await index(await fixture("tar-pax-global.tar"));
-		expect(new TextDecoder().decode(await memberBytes(entryAt(globalEntries, "global.txt")))).toBe("global\n");
-		expect(new TextDecoder().decode(await memberBytes(entryAt(globalEntries, "literal.txt")))).toBe("literal\n");
+		const globalEntries = await index("tar-pax-global.tar");
+		expect(await memberText(globalEntries, "global.txt")).toBe("global\n");
+		expect(await memberText(globalEntries, "literal.txt")).toBe("literal\n");
 		expect(globalEntries.some(entry => entry.path === "ignored.txt")).toBe(false);
+
+		const gnuLong = endingWith(await index("tar-gnu-longlink.tar"), "payload.txt");
+		expect(gnuLong.path.length).toBeGreaterThan(150);
+		expect(decode(await readMember(gnuLong))).toBe("gnu long link payload\n");
+		expect(await memberText(await index("tar-gnu-long-links.tar"), "pkg/current")).toBe("long target\n");
 	});
 
-	test("applies GNU L and K long records", async () => {
-		const longNameEntries = await index(await fixture("tar-gnu-longlink.tar"));
-		const longName = longNameEntries.find(entry => entry.path.endsWith("payload.txt"));
-		expect(longName?.path.length).toBeGreaterThan(150);
-		expect(new TextDecoder().decode(await memberBytes(longName!))).toBe("gnu long link payload\n");
-
-		const longLinkEntries = await index(await fixture("tar-gnu-long-links.tar"));
-		const link = entryAt(longLinkEntries, "pkg/current");
-		expect(new TextDecoder().decode(await memberBytes(link))).toBe("long target\n");
+	test("resolves hard links, relative file symlinks, and directory aliases, keeping dangling links", async () => {
+		const entries = await index("tar-links.tar");
+		expect(await memberText(entries, "pkg/hard.txt")).toBe("shared content\n");
+		expect(await memberText(entries, "pkg/bin/tool")).toBe("export const tool = true;\n");
+		expect(findEntry(entries, "pkg/current")).toMatchObject({
+			isDirectory: true,
+			storage: { type: "link", targetPath: "pkg/lib", resolveTarget: false },
+		});
+		expect(findEntry(entries, "pkg/dangling").storage).toEqual({
+			type: "link",
+			targetPath: "pkg/missing-target",
+			resolveTarget: false,
+		});
+		await expect(index("tar-cyclic-links.tar")).rejects.toThrow("cyclic or unsupported links");
 	});
 
-	test("resolves hard links, relative file symlinks, and directory aliases", async () => {
-		const entries = await index(await fixture("tar-links.tar"));
-		expect(new TextDecoder().decode(await memberBytes(entryAt(entries, "pkg/hard.txt")))).toBe("shared content\n");
-		expect(new TextDecoder().decode(await memberBytes(entryAt(entries, "pkg/bin/tool")))).toBe(
-			"export const tool = true;\n",
-		);
-		const directoryAlias = entryAt(entries, "pkg/current");
-		expect(directoryAlias.isDirectory).toBe(true);
-		expect(directoryAlias.storage).toEqual({ type: "link", targetPath: "pkg/lib", resolveTarget: false });
-		const dangling = entryAt(entries, "pkg/dangling");
-		expect(dangling.storage).toEqual({ type: "link", targetPath: "pkg/missing-target", resolveTarget: false });
-	});
-
-	test("rejects dependency cycles while preserving self-cyclic and dangling symlink records", async () => {
-		await expect(fixture("tar-cyclic-links.tar").then(bytes => index(bytes))).rejects.toThrow(
-			"cyclic or unsupported links",
-		);
-		const source = await fixture("tar-links.tar");
-		const dangling = entryAt(await index(source), "pkg/dangling");
-		expect(dangling.storage?.type).toBe("link");
-	});
-
-	test("recognizes GNU sparse PAX 0.0, 0.1, and 1.0 but rejects extraction precisely", async () => {
-		for (const name of ["tar-sparse-pax-0.0.tar", "tar-sparse-pax-0.1.tar", "tar-sparse-pax.tar"]) {
-			const entries = await index(await fixture(name));
-			const sparse = entryAt(entries, "data/sparse.bin");
-			expect(sparse.size).toBe(33_554_432);
-			await expect(memberBytes(sparse)).rejects.toThrow("sparse file");
-			expect(new TextDecoder().decode(await memberBytes(entryAt(entries, "after.txt")))).toBe("after sparse\n");
-		}
-	});
-
-	test("consumes old-GNU sparse continuation metadata before later members", async () => {
-		const entries = await index(await fixture("tar-sparse-oldgnu.tar"));
-		await expect(memberBytes(entryAt(entries, "data/sparse.bin"))).rejects.toThrow("sparse file");
-		expect(new TextDecoder().decode(await memberBytes(entryAt(entries, "after.txt")))).toBe("after sparse\n");
-	});
+	test.each(["tar-sparse-pax-0.0.tar", "tar-sparse-pax-0.1.tar", "tar-sparse-pax.tar", "tar-sparse-oldgnu.tar"])(
+		"recognizes GNU sparse members in %s, rejects their extraction, and keeps later members",
+		async name => {
+			const entries = await index(name);
+			const sparse = findEntry(entries, "data/sparse.bin");
+			if (name !== "tar-sparse-oldgnu.tar") expect(sparse.size).toBe(33_554_432);
+			await expect(readMember(sparse)).rejects.toThrow("sparse file");
+			expect(await memberText(entries, "after.txt")).toBe("after sparse\n");
+		},
+	);
 
 	test("accepts base-256 numerics, signed checksums, and old-GNU rename records", async () => {
-		const base256 = entryAt(await index(await fixture("tar-base256.tar")), "binary.txt");
-		expect(base256.size).toBe(3);
-		expect(base256.mtimeMs).toBe(42_000);
-		expect(new TextDecoder().decode(await memberBytes(base256))).toBe("bin");
-		const signed = entryAt(await index(await fixture("tar-signed-checksum.tar")), "signed.txt");
-		expect(new TextDecoder().decode(await memberBytes(signed))).toBe("signed");
+		const base256 = findEntry(await index("tar-base256.tar"), "binary.txt");
+		expect(base256).toMatchObject({ size: 3, mtimeMs: 42_000 });
+		expect(decode(await readMember(base256))).toBe("bin");
+		expect(await memberText(await index("tar-signed-checksum.tar"), "signed.txt")).toBe("signed");
 
-		const renamed = await index(await fixture("tar-oldgnu-rename.tar"));
+		const renamed = await index("tar-oldgnu-rename.tar");
 		expect(renamed.some(entry => entry.path === "old/file.txt")).toBe(false);
-		expect(new TextDecoder().decode(await memberBytes(entryAt(renamed, "moved/file.txt")))).toBe("renamed\n");
-		expect(new TextDecoder().decode(await memberBytes(entryAt(renamed, "outside.txt")))).toBe("renamed\n");
+		expect(await memberText(renamed, "moved/file.txt")).toBe("renamed\n");
+		expect(await memberText(renamed, "outside.txt")).toBe("renamed\n");
 	});
 
 	test("drops traversal entries and rejects corrupt, truncated, unterminated, or multi-volume archives", async () => {
-		const traversal = await index(await fixture("tar-traversal.tar"));
+		const traversal = await index("tar-traversal.tar");
 		expect(traversal.map(entry => entry.path)).toEqual(["safe.txt"]);
-		expect(new TextDecoder().decode(await memberBytes(traversal[0]!))).toBe("safe");
+		expect(await memberText(traversal, "safe.txt")).toBe("safe");
 
-		const truncated = await fixture("tar-truncated.tar");
-		await expect(index(truncated)).rejects.toThrow("truncated");
+		await expect(index("tar-truncated.tar")).rejects.toThrow("truncated");
 		const valid = await fixture("tar-ustar.tar");
 		await expect(index(valid.subarray(0, valid.byteLength - 1024))).rejects.toThrow("missing terminating zero block");
 		const corrupt = valid.slice();
 		corrupt[0] ^= 1;
 		await expect(index(corrupt)).rejects.toThrow("corrupt tar archive header");
 		expect(sniffTar(corrupt)).toBe(false);
-
-		const multiVolume = await fixture("tar-unsupported-multivolume.tar");
-		await expect(index(multiVolume)).rejects.toThrow("multi-volume tar members are not supported");
+		await expect(index("tar-unsupported-multivolume.tar")).rejects.toThrow(
+			"multi-volume tar members are not supported",
+		);
 	});
 
 	test("enforces archive, member, path, entry, and metadata limits", async () => {
 		const bytes = await fixture("tar-ustar.tar");
-		await expect(index(bytes, { ...DEFAULT_ARCHIVE_LIMITS, maxInMemorySize: bytes.byteLength - 1 })).rejects.toThrow(
-			"too large to read in memory",
-		);
-		const memberLimits = { ...DEFAULT_ARCHIVE_LIMITS, maxMemberSize: 3 };
-		await expect(extractLargestMember("tar", await index(bytes, memberLimits), memberLimits)).rejects.toThrow(
-			"too large to extract",
-		);
-		await expect(index(bytes, { ...DEFAULT_ARCHIVE_LIMITS, maxPathBytes: 5 })).rejects.toThrow("exceeds 5 bytes");
-		await expect(index(bytes, { ...DEFAULT_ARCHIVE_LIMITS, maxEntries: 1 })).rejects.toThrow("too many entries");
-		const pax = await fixture("tar-pax-long.tar");
-		await expect(index(pax, { ...DEFAULT_ARCHIVE_LIMITS, maxIndexSize: 8 })).rejects.toThrow(
-			"PAX metadata is too large",
-		);
+		await expectLimitFailures("tar", readFromBuffer, bytes, [
+			[{ maxInMemorySize: bytes.byteLength - 1 }, "too large to read in memory"],
+			[{ maxMemberSize: 3 }, "too large to extract"],
+			[{ maxPathBytes: 5 }, "exceeds 5 bytes"],
+			[{ maxEntries: 1 }, "too many entries"],
+		]);
+		await expectLimitFailures("tar", readFromBuffer, "tar-pax-long.tar", [
+			[{ maxIndexSize: 8 }, "PAX metadata is too large"],
+		]);
 	});
 });
 
@@ -189,22 +139,24 @@ describe("compressed tar past maxInMemorySize", () => {
 	] as const;
 	// The decompressed tar is about 9 KB, so this ceiling forces the streaming walk.
 	const limits = { maxInMemorySize: 4096 };
+	const openFailure = (bytes: Uint8Array, format: "tar.gz" | "gz", extra = {}) =>
+		openArchive({ bytes, format }, { limits: { ...limits, ...extra } }).then(
+			() => undefined,
+			(reason: unknown) => reason,
+		);
 
-	for (const [format, compress] of [
+	test.each([
 		["tar.gz", gzipCompress],
 		["tar.zst", zstdCompress],
-	] as const) {
-		test(`${format} lists and reads members in any order`, async () => {
-			const bytes = await compress(await encodeTar(members));
-			const archive = await openArchive({ bytes, format }, { limits });
-			expect(archive.listDirectory("").map(entry => entry.name)).toEqual(["data", "first.txt"]);
-			expect(new TextDecoder().decode((await archive.readFile("data/last.txt")).bytes)).toBe("last\n");
-			expect((await archive.readFile("data/fill.bin")).bytes).toEqual(members[1][1]);
-			expect(new TextDecoder().decode((await archive.readFile("first.txt")).bytes)).toBe("first\n");
-		});
-	}
+	] as const)("%s lists and reads members in any order", async (format, compress) => {
+		const archive = await openArchive({ bytes: await compress(await encodeTar(members)), format }, { limits });
+		expect(archive.listDirectory("").map(entry => entry.name)).toEqual(["data", "first.txt"]);
+		expect(decode((await archive.readFile("data/last.txt")).bytes)).toBe("last\n");
+		expect((await archive.readFile("data/fill.bin")).bytes).toEqual(members[1][1]);
+		expect(decode((await archive.readFile("first.txt")).bytes)).toBe("first\n");
+	});
 
-	test("reading every member in archive order decompresses the stream once", async () => {
+	test("reading every member in archive order decompresses the stream once, holding only member bytes", async () => {
 		const bytes = await gzipCompress(await encodeTar(members));
 		let passes = 0;
 		const source: ByteSource = {
@@ -217,37 +169,20 @@ describe("compressed tar past maxInMemorySize", () => {
 		const archive = await openArchive({ source, format: "tar.gz" }, { limits });
 		const indexPasses = passes;
 		for (const [memberPath, content] of members) {
-			expect((await archive.readFile(memberPath)).bytes).toEqual(content);
+			const read = (await archive.readFile(memberPath)).bytes;
+			expect(read).toEqual(content);
+			expect(read.buffer.byteLength).toBe(read.byteLength);
 		}
 		expect(passes - indexPasses).toBe(1);
 	});
 
-	test("a streamed member read holds only the member's bytes", async () => {
-		const bytes = await gzipCompress(await encodeTar(members));
-		const archive = await openArchive({ bytes, format: "tar.gz" }, { limits });
-		const first = (await archive.readFile("first.txt")).bytes;
-		expect(new TextDecoder().decode(first)).toBe("first\n");
-		expect(first.buffer.byteLength).toBe(first.byteLength);
-	});
-
 	test("rejects a stream whose gzip trailer is cut off", async () => {
 		const bytes = await gzipCompress(await encodeTar(members));
-		const error = await openArchive(
-			{ bytes: bytes.subarray(0, bytes.byteLength - 8), format: "tar.gz" },
-			{ limits },
-		).then(
-			() => undefined,
-			(reason: unknown) => reason,
-		);
-		expect(error).toBeInstanceOf(ArchiveError);
+		expect(await openFailure(bytes.subarray(0, bytes.byteLength - 8), "tar.gz")).toBeInstanceOf(ArchiveError);
 	});
 
 	test("a stream that is not a tar fails on the in-memory limit", async () => {
-		const bytes = await gzipCompress(new TextEncoder().encode("log line\n".repeat(1000)));
-		const error = await openArchive({ bytes, format: "gz" }, { limits }).then(
-			() => undefined,
-			(reason: unknown) => reason,
-		);
+		const error = await openFailure(await gzipCompress(new TextEncoder().encode("log line\n".repeat(1000))), "gz");
 		expect(error).toBeInstanceOf(ArchiveError);
 		expect(String(error)).toContain("too large to read in memory");
 		expect(String(error)).toContain("4.0KB limit");
@@ -255,14 +190,9 @@ describe("compressed tar past maxInMemorySize", () => {
 
 	test("a decompression bomb stops at maxStreamSize", async () => {
 		// All zeros sniff as an empty tar, so only the stream ceiling stops the walk.
-		const bytes = await gzipCompress(new Uint8Array(64 * 1024));
-		const error = await openArchive(
-			{ bytes, format: "tar.gz" },
-			{ limits: { ...limits, maxStreamSize: 16 * 1024 } },
-		).then(
-			() => undefined,
-			(reason: unknown) => reason,
-		);
+		const error = await openFailure(await gzipCompress(new Uint8Array(64 * 1024)), "tar.gz", {
+			maxStreamSize: 16 * 1024,
+		});
 		expect(error).toBeInstanceOf(ArchiveError);
 		expect(String(error)).toContain("past the 16.0KB stream limit");
 	});
@@ -277,27 +207,25 @@ describe("tar writer", () => {
 			[longPath, new TextEncoder().encode("long name")],
 		] as const;
 		const first = await encodeTar(members);
-		const second = await encodeTar(members);
-		expect(first).toEqual(second);
+		expect(first).toEqual(await encodeTar(members));
 		expect(first.byteLength % 512).toBe(0);
 		expect(sniffTar(first)).toBe(true);
 		const entries = await index(first);
-		expect(entryAt(entries, "tree").isDirectory).toBe(true);
-		expect(entryAt(entries, "tree/deep").isDirectory).toBe(true);
-		expect(entryAt(entries, "tree/repeat.txt").mode).toBe(0o644);
-		expect(entryAt(entries, "tree").mode).toBe(0o755);
-		expect(await memberBytes(entryAt(entries, "tree/repeat.txt"))).toEqual(members[0][1]);
-		expect(new TextDecoder().decode(await memberBytes(entryAt(entries, longPath)))).toBe("long name");
+		expect(findEntry(entries, "tree")).toMatchObject({ isDirectory: true, mode: 0o755 });
+		expect(findEntry(entries, "tree/deep").isDirectory).toBe(true);
+		expect(findEntry(entries, "tree/repeat.txt").mode).toBe(0o644);
+		expect(await readMember(findEntry(entries, "tree/repeat.txt"))).toEqual(members[0][1]);
+		expect(await memberText(entries, longPath)).toBe("long name");
 	});
 
 	test("supports explicit empty directories and rejects unsafe or conflicting paths", async () => {
-		const encoded = await encodeTar([["empty/", new Uint8Array(0)]]);
-		expect(entryAt(await index(encoded), "empty").isDirectory).toBe(true);
-		await expect(encodeTar([["../escape", new Uint8Array(0)]])).rejects.toBeInstanceOf(ArchiveError);
+		const empty = new Uint8Array(0);
+		expect(findEntry(await index(await encodeTar([["empty/", empty]])), "empty").isDirectory).toBe(true);
+		await expect(encodeTar([["../escape", empty]])).rejects.toBeInstanceOf(ArchiveError);
 		await expect(
 			encodeTar([
-				["node", new Uint8Array(0)],
-				["node/child", new Uint8Array(0)],
+				["node", empty],
+				["node/child", empty],
 			]),
 		).rejects.toThrow("not a directory");
 		await expect(encodeTar([["empty/", new Uint8Array([1])]])).rejects.toThrow("cannot contain file data");
@@ -307,6 +235,6 @@ describe("tar writer", () => {
 		const encoded = await encodeTar([]);
 		expect(encoded.byteLength).toBe(1024);
 		expect(sniffTar(encoded)).toBe(true);
-		expect(await readTar(memoryByteSource(encoded), options)).toEqual([]);
+		expect(await index(encoded)).toEqual([]);
 	});
 });

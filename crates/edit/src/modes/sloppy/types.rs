@@ -10,8 +10,10 @@
 /// compiled op stream (`«`/`»` lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SloppySection {
-	pub path: String,
-	pub body: String,
+	pub path:     String,
+	pub body:     String,
+	/// Parse-time recoveries the result reports under `Warnings:`.
+	pub warnings: Vec<String>,
 }
 
 /// One stray sloppy payload region located inside plain prose.

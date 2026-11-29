@@ -1,64 +1,30 @@
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
+import { expectAllows } from "../helpers/tomptype1";
 
-it("entire expression", () => {
-	const T = type("(string)");
-	const Expected = type("string");
-	const _1: Eq<typeof T, typeof Expected> = true;
-	expect(T.json).toEqual(Expected.json);
+it("groups override precedence", () => {
+	expect(type("(string)").json).toEqual(type("string").json);
+	expect(type("(boolean|number)[]").json).toEqual(type("boolean|number").array().json);
+	expectAllows(
+		type("((boolean|number)[]|(string|undefined)[])[]"),
+		[
+			[
+				[true, 1],
+				["a", undefined],
+			],
+		],
+		[[[true, "a"]]],
+	);
 });
 
-it("overrides default precedence", () => {
-	const T = type("(boolean|number)[]");
-	const Expected = type("boolean|number").array();
-	const _2: Eq<typeof T, typeof Expected> = true;
-	expect(T.json).toEqual(Expected.json);
-});
-
-it("nested", () => {
-	const T = type("((boolean|number)[]|(string|undefined)[])[]");
-	const _3: Eq<typeof T.infer, ((number | boolean)[] | (string | undefined)[])[]> = true;
-});
-
-it("empty", () => {
-	expect(() => {
-		type("()");
-	}).toThrow();
-});
-
-it("unmatched (", () => {
-	expect(() => {
-		type("string|(boolean|number[]");
-	}).toThrow();
-});
-
-it("unmatched )", () => {
-	expect(() => {
-		type("string|number[]|boolean)");
-	}).toThrow();
-});
-
-it("lone )", () => {
-	expect(() => {
-		type(")");
-	}).toThrow();
-});
-
-it("lone (", () => {
-	expect(() => {
-		type("(");
-	}).toThrow();
-});
-
-it("deep unmatched (", () => {
-	expect(() => {
-		type("(null|(undefined|(1))|2");
-	}).toThrow();
-});
-
-it("deep unmatched )", () => {
-	expect(() => {
-		type("((string|number)[]|boolean))[]");
-	}).toThrow();
+it.each([
+	"()",
+	"string|(boolean|number[]",
+	"string|number[]|boolean)",
+	")",
+	"(",
+	"(null|(undefined|(1))|2",
+	"((string|number)[]|boolean))[]",
+])("rejects %s", def => {
+	expect(() => type(def)).toThrow();
 });

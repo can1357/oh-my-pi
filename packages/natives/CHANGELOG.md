@@ -4,12 +4,15 @@
 
 ### Added
 
+- Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, including tool-call arguments as their `JSON.stringify` text.
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
 - Commit creation now accepts `hookSession` to pass the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
 
 ### Fixed
 
 - Fixed the edit tool rewriting every line of a mixed CRLF and LF file with the file's first line ending, so each untouched line now keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Leftover-process reaping no longer fails after every turn on Android/Termux, where `/proc/stat` is unreadable: the kernel boot time now comes from the system clock instead ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
+- On Linux, a PTY command waiting at a prompt is now detected when the shell polls the terminal before reading, as bash's timed `read` and BusyBox `sh` do ([#20219](https://github.com/can1357/oh-my-pi/issues/20219)).
 - The built-in `grep` now matches GNU grep’s context output: it separates match groups across inputs, even with zero lines of context, and uses NUL terminators for counts, filenames, and context separators with `-z` ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar), [#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
 - The built-in `grep` now matches only ASCII digits with `\d` in `-P` mode, regardless of locale. In UTF-8 locales, POSIX classes such as `[[:alpha:]]` now recognize Unicode letters, with an ASCII fallback for patterns that would be too large to compile ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar), [#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar)).
 - The built-in `sed` now matches GNU sed when multiple `w` commands refer to the same file and still writes to all `w` destinations if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).

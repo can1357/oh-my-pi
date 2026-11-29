@@ -11,6 +11,7 @@ import { AudioChunkChannel, ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-
 import { resolveVocalizerSpeechChain, Vocalizer, type VocalizerPlayer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
 import { logger } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 let authStorage: AuthStorage;
 let tempDir: string;
@@ -77,14 +78,7 @@ function wavResult(samples: number[], sampleRate: number): speech.SpeechResult {
 	return {
 		audio: encodeWav(new Float32Array(samples), sampleRate),
 		mimeType: "audio/wav",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: createAssistantMessage("").usage,
 	};
 }
 
@@ -92,11 +86,16 @@ function wavResult(samples: number[], sampleRate: number): speech.SpeechResult {
 function stubLocalStream() {
 	const channel = new AudioChunkChannel();
 	channel.close();
-	return spyOn(ttsClient, "synthesizeStream").mockReturnValue({
-		push() {},
-		end() {},
-		chunks: channel.iterator(),
-	});
+	return spyOn(ttsClient, "synthesizeStream").mockReturnValue({ push() {}, end() {}, chunks: channel.iterator() });
+}
+
+/** A vocalizer over `settings` whose cloud synthesis is `synthesize`; returns it with its recording player. */
+function cloudVocalizer(settings: Settings, synthesize: typeof speech.synthesizeSpeech) {
+	spyOn(speech, "synthesizeSpeech").mockImplementation(synthesize);
+	const recording = recordingPlayer();
+	const vocalizer = new Vocalizer(() => recording.player);
+	vocalizer.setModelSource({ settings, registry: gatewayRegistry(settings) });
+	return { vocalizer, recording };
 }
 
 async function speakEach(vocalizer: Vocalizer, ...utterances: string[]): Promise<void> {
@@ -142,7 +141,7 @@ describe("cloud speech vocalizer", () => {
 		const settings = cloudSettings(["gw/gemini-tts"]);
 		const localStream = stubLocalStream();
 		const requests: Array<{ model: string; format: string }> = [];
-		spyOn(speech, "synthesizeSpeech").mockImplementation(async (model, request) => {
+		const { vocalizer, recording } = cloudVocalizer(settings, async (model, request) => {
 			requests.push({ model: model.id, format: request.format });
 			if (model.id === "eleven") {
 				if (requests.length > 1) throw new ProviderHttpError("gw/eleven speech API failed (503)", 503);
@@ -150,9 +149,6 @@ describe("cloud speech vocalizer", () => {
 			}
 			return wavResult([0, 0.5, 1, 0.5], 48_000);
 		});
-		const recording = recordingPlayer();
-		const vocalizer = new Vocalizer(() => recording.player);
-		vocalizer.setModelSource({ settings, registry: gatewayRegistry(settings) });
 
 		await speakEach(vocalizer, "Hello there. How are you?");
 
@@ -178,13 +174,11 @@ describe("cloud speech vocalizer", () => {
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		stubLocalStream();
 		const sent: string[] = [];
-		spyOn(speech, "synthesizeSpeech").mockImplementation(async model => {
+		const { vocalizer } = cloudVocalizer(settings, async model => {
 			sent.push(model.id);
 			if (sent.length === 1) throw error();
 			return wavResult([0.25], 24_000);
 		});
-		const vocalizer = new Vocalizer(() => recordingPlayer().player);
-		vocalizer.setModelSource({ settings, registry: gatewayRegistry(settings) });
 
 		await speakEach(vocalizer, "Hello there.", "Still there?");
 
@@ -200,13 +194,10 @@ describe("cloud speech vocalizer", () => {
 		});
 		const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
 		const sent: string[] = [];
-		spyOn(speech, "synthesizeSpeech").mockImplementation(async model => {
+		const { vocalizer, recording } = cloudVocalizer(settings, async model => {
 			sent.push(model.id);
 			throw new ProviderHttpError("gw/eleven speech API failed (401)", 401);
 		});
-		const recording = recordingPlayer();
-		const vocalizer = new Vocalizer(() => recording.player);
-		vocalizer.setModelSource({ settings, registry: gatewayRegistry(settings) });
 
 		await speakEach(vocalizer, "Hello there.", "Still there?");
 		expect(sent).toEqual(["eleven"]);
