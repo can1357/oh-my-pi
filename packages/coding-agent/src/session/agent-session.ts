@@ -1402,7 +1402,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	#usagePreflightSuppressedForClassifierContinuation = false;
-	#sessionStopContinuationPending = false;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/** Claude account lane (`cred:<id>`/`key:<hash>`) that served the latest Anthropic request. */
@@ -5805,7 +5804,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
-			if (sessionStopWillContinue) this.#sessionStopContinuationPending = true;
 			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
 		}
 	};
@@ -5924,7 +5922,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
-					this.#sessionStopContinuationPending = false;
 					if (classifierRefusalContinue) this.#usagePreflightSuppressedForClassifierContinuation = true;
 					try {
 						await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
@@ -5938,8 +5935,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						((lastMessage?.role === "assistant" && lastMessage.stopReason === "aborted") ||
 							(lastMessage?.role === "assistant" &&
 								lastMessage.stopReason === "error" &&
-								(abortedOrDisposed ||
-									(this.#pendingAgentContinueCount === 0 && !this.#sessionStopContinuationPending))) ||
+								(abortedOrDisposed || this.#pendingAgentContinueCount === 0)) ||
 							(abortedOrDisposed && lastMessage?.role === "developer"))
 					) {
 						await this.#recovery.discardPendingClassifierRefusalReminders();
@@ -10160,6 +10156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
+			await this.#recovery.waitForPendingReminderCleanup();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.

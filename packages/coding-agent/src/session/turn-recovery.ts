@@ -464,7 +464,13 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
 	#classifierRefusalContinueCount = 0;
-	#activeClassifierRefusalReminders: Array<{ message: AgentMessage; entryId: string | undefined }> = [];
+	#activeClassifierRefusalReminders: Array<{
+		message: AgentMessage;
+		entryId: string | undefined;
+		partialText: string;
+		templateMessage: AssistantMessage;
+	}> = [];
+	#pendingReminderCleanup: Promise<void> | undefined;
 	/** The user cancelled a retry wait this prompt; a refusal follow-on must not undo that. */
 	#retryCancelledForPrompt = false;
 	#streamStallContinueCount = 0;
@@ -828,6 +834,7 @@ export class TurnRecovery {
 				continue;
 			}
 			if (block.type === "thinking" || block.type === "redactedThinking") continue;
+			await this.discardPendingClassifierRefusalReminders();
 			return false;
 		}
 		let partialText = text.join("\n\n").trim();
@@ -892,7 +899,12 @@ export class TurnRecovery {
 		}
 		this.#host.agent.appendMessage(reminder);
 		const reminderEntryId = this.#host.sessionManager.appendMessage(reminder);
-		this.#activeClassifierRefusalReminders.push({ message: reminder, entryId: reminderEntryId });
+		this.#activeClassifierRefusalReminders.push({
+			message: reminder,
+			entryId: reminderEntryId,
+			partialText,
+			templateMessage: message,
+		});
 		const retireAllReminders = (): void => {
 			void this.discardPendingClassifierRefusalReminders();
 		};
@@ -905,9 +917,18 @@ export class TurnRecovery {
 		return true;
 	}
 
+	async waitForPendingReminderCleanup(): Promise<void> {
+		if (this.#pendingReminderCleanup) {
+			await this.#pendingReminderCleanup;
+		}
+	}
+
 	async discardPendingClassifierRefusalReminders(): Promise<void> {
 		const reminders = this.#activeClassifierRefusalReminders;
-		if (reminders.length === 0) return;
+		if (reminders.length === 0) {
+			await this.waitForPendingReminderCleanup();
+			return;
+		}
 		this.#activeClassifierRefusalReminders = [];
 		const reminderSet = new Set(reminders.map(entry => entry.message));
 		const before = this.#host.agent.state.messages;
@@ -921,19 +942,6 @@ export class TurnRecovery {
 								message.role === "assistant" && !this.isClassifierRefusal(message),
 						)
 				: [];
-		const filtered = before.filter(message => !reminderSet.has(message));
-		if (filtered.length !== before.length) {
-			this.#host.agent.replaceMessages(filtered);
-		}
-		const entryIds = reminders
-			.map(entry => entry.entryId)
-			.filter((id): id is string => typeof id === "string" && id.length > 0)
-			.reverse();
-		if (entryIds.length === 0 || !this.#host.sessionManager.discardEntryDurably) return;
-		for (const entryId of entryIds) {
-			await this.#host.sessionManager.discardEntryDurably(entryId);
-		}
-		if (trailingAssistants.length === 0) return;
 		const zeroUsage = {
 			input: 0,
 			output: 0,
@@ -942,8 +950,52 @@ export class TurnRecovery {
 			totalTokens: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
-		for (const assistant of trailingAssistants) {
-			this.#host.sessionManager.appendMessage({ ...assistant, usage: zeroUsage });
+		const carriedTexts = reminders.map(entry => entry.partialText).filter(text => text.length > 0);
+		const carriedAssistant: AssistantMessage | undefined =
+			carriedTexts.length > 0
+				? {
+						...reminders[reminders.length - 1]!.templateMessage,
+						content: [{ type: "text", text: carriedTexts.join("\n\n") }],
+						stopReason: "stop",
+						errorMessage: undefined,
+						stopDetails: undefined,
+						usage: zeroUsage,
+						timestamp: Date.now(),
+					}
+				: undefined;
+		const filtered = before.filter(message => !reminderSet.has(message));
+		if (carriedAssistant) {
+			const insertAt = Math.max(0, filtered.length - trailingAssistants.length);
+			filtered.splice(insertAt, 0, carriedAssistant);
+		}
+		if (filtered.length !== before.length || carriedAssistant) {
+			this.#host.agent.replaceMessages(filtered);
+		}
+		const entryIds = reminders
+			.map(entry => entry.entryId)
+			.filter((id): id is string => typeof id === "string" && id.length > 0)
+			.reverse();
+		if (entryIds.length === 0 || !this.#host.sessionManager.discardEntryDurably) return;
+		const previous = this.#pendingReminderCleanup;
+		const cleanup = (async () => {
+			if (previous) await previous;
+			for (const entryId of entryIds) {
+				await this.#host.sessionManager.discardEntryDurably?.(entryId);
+			}
+			if (carriedAssistant) {
+				this.#host.sessionManager.appendMessage(carriedAssistant);
+			}
+			for (const assistant of trailingAssistants) {
+				this.#host.sessionManager.appendMessage({ ...assistant, usage: zeroUsage });
+			}
+		})();
+		this.#pendingReminderCleanup = cleanup;
+		try {
+			await cleanup;
+		} finally {
+			if (this.#pendingReminderCleanup === cleanup) {
+				this.#pendingReminderCleanup = undefined;
+			}
 		}
 	}
 
