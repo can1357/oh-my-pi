@@ -54,6 +54,7 @@
 - `/usage` now displays percentage-only Z.AI quotas as percentages rather than labeling them as credits used ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Fixed startup failures when multiple `omp` processes initialize the same database or another process is writing to an up-to-date database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
 - The TUI no longer freezes and ignores input while `read`, `grep`, file mentions, pasted paths, or image loading wait on an unresponsive filesystem such as a dead network mount.
+- The TUI no longer freezes for minutes while an agent streams a large edit and a time-traveling stream rule (TTSR) applies to the edit tool.
 
 ## [19.3.0] - 2026-11-28
 
