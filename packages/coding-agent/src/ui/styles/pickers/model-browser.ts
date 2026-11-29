@@ -19,19 +19,19 @@
  * whose `term.browser` is its {@link ModelBrowserState}; its widget routes
  * the pointer (wheel pans, motion hovers, a press selects then activates).
  */
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type {
-	DetailView,
-	ModelBrowserState,
-	ModelBrowserView,
-	ModelRowView,
-	PerfMode,
+import {
+	type DetailView,
+	type ModelBrowserState,
+	type ModelBrowserView,
+	type ModelRowView,
+	type PerfMode,
+	thinkingGlyph,
 } from "../../overlays/pickers/model-browser-state";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { caretField } from "./common";
@@ -122,11 +122,7 @@ function padLeft(text: string, width: number): string {
 
 /** The thinking glyph of a role chip in `theme`: ⦸ for off, the level's own (its first word) otherwise. */
 export function themeThinkingGlyph(theme: Theme, level: ConfiguredThinkingLevel): string {
-	if (level === ThinkingLevel.Inherit) return "";
-	if (level === ThinkingLevel.Off) return theme.symbols.symbol("status.disabled");
-	const symbol = theme.symbols.symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
-	const space = symbol.indexOf(" ");
-	return space < 0 ? symbol : symbol.slice(0, space);
+	return thinkingGlyph(level, key => theme.symbols.symbol(key));
 }
 
 /** `🧠 71` intelligence cell. */
@@ -180,12 +176,13 @@ function modelRow(
 	if (!row) return `  ${theme.style("muted", "─".repeat(Math.max(0, width - 4)))}  `;
 	const symbols = theme.symbols;
 	const prefix = state.selected && view.focused ? `${theme.style("accent", symbols.symbol("nav.cursor"))} ` : "  ";
-	const provider = view.showProvider ? theme.style("dim", `${row.provider}/`) : "";
+	const provider = view.showProvider && row.displayName === undefined ? theme.style("dim", `${row.provider}/`) : "";
+	const label = row.displayName ?? row.id;
 	const name = row.labelColor
-		? theme.fg(row.labelColor, row.id)
+		? theme.fg(row.labelColor, label)
 		: state.selected
-			? theme.style("accent", row.id)
-			: row.id;
+			? theme.style("accent", label)
+			: label;
 	const current = row.current ? ` ${theme.style("success", symbols.symbol("status.enabled"))}` : "";
 	const over = row.overContext ? ` ${symbols.symbol("status.disabled")} context>${row.overContext}` : "";
 	const cells: string[] = [];

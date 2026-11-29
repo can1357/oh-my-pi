@@ -158,7 +158,8 @@ import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
-import type { PythonResult } from "../eval/py/executor";
+import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
+import { PythonMemoryGuard } from "../eval/py/memory-guard";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
@@ -423,6 +424,7 @@ import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	recordSessionActivation,
 	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
 	type SessionExitData,
@@ -547,8 +549,8 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
-import { type AiuTotals, sessionAiu } from "./aiu-billing";
-import { sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import type { AiuTotals } from "./aiu-billing";
+import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
@@ -627,7 +629,7 @@ import {
 	cfgThemeLight,
 } from "../modes/settings";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
-import { cfgTaskBatch, cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
+import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
@@ -950,6 +952,8 @@ type TurnObservation = {
 	turnEnded: boolean;
 	closed: boolean;
 	turnError: unknown;
+	/** Resolves once {@link finish} has returned: the observer has reported the turn. */
+	settled: PromiseWithResolvers<void>;
 };
 
 type ActiveAgentContinue = {
@@ -1070,7 +1074,7 @@ function isEvalActivity(message: AgentMessage): boolean {
  * host's SIGTERM or SIGHUP, a crash) rather than the user stopping it (a quit, Ctrl+C,
  * manual cleanup); see {@link AgentSessionDisposeOptions.reason}.
  */
-function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
+export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 	switch (reason) {
 		case undefined:
 		case postmortem.Reason.MANUAL:
@@ -1116,6 +1120,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
 		return this.#extensionRoots();
+	}
+
+	/**
+	 * The provider behind {@link effectiveExtensionRoots}: on a worker, a main-thread
+	 * function's proxy when the policy is inherited across threads (main evaluates it itself).
+	 */
+	get extensionRootsProvider(): () => EffectiveExtensionRoots {
+		return this.#extensionRoots;
 	}
 
 	/** Parent-imported extension factories, forwarded to session forks (`/tan`) to rebind runtime providers. */
@@ -1183,6 +1195,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
 	#disposers: Array<() => void> = [];
+	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
+	#retainedMemoryReleases: Array<() => void> = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
@@ -1310,6 +1324,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #eval: EvalRunner;
 	readonly #evalToolSession: ToolSession | undefined;
+	readonly #pythonMemory: PythonMemoryGuard;
 	/** Manager owned by this top-level session; subagents borrow but never dispose it. */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
 	/** Manager of this session's root, used for its own job queries and deliveries. */
@@ -1340,6 +1355,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircAwaitingAssignment = false;
 	/** The observation whose monitor is attached; at most one at a time. */
 	#openTurnObservation: TurnObservation | undefined;
+	/** Observations whose finish has not returned yet, open or closing; see {@link waitForTurnObservations}. */
+	readonly #unsettledTurnObservations = new Set<Promise<void>>();
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
@@ -2076,8 +2093,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Turn observer failed to start", { error: String(error) });
 		}
 		if (!finish) return undefined;
-		const observation: TurnObservation = { finish, turnEnded: false, closed: false, turnError: undefined };
+		const observation: TurnObservation = {
+			finish,
+			turnEnded: false,
+			closed: false,
+			turnError: undefined,
+			settled: Promise.withResolvers<void>(),
+		};
 		this.#openTurnObservation = observation;
+		this.#unsettledTurnObservations.add(observation.settled.promise);
 		return observation;
 	}
 
@@ -2118,6 +2142,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("Turn observer failed to finish", { error: String(error) });
 		}
+		this.#unsettledTurnObservations.delete(observation.settled.promise);
+		observation.settled.resolve();
 	}
 
 	/** Remove advisor concern/blocker cards from the agent-core steer/follow-up
@@ -2335,6 +2361,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			kernelOwnerId: config.evalKernelOwnerId ?? `agent-session:${Snowflake.next()}`,
 		});
 		this.#evalToolSession = config.evalToolSession;
+		const evalKernelOwnerId = this.#eval.getKernelOwnerId();
+		this.#pythonMemory = new PythonMemoryGuard(() => livePythonKernelsOwnedBy(evalKernelOwnerId));
 		const initialEvalStateContext = this.#buildEvalStateContextMessage(this.agent.state.messages);
 		if (initialEvalStateContext) {
 			// Persist the startup snapshot at the slot this process sends it from, so
@@ -2683,6 +2711,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setProviderResponseInterceptor(this.#onResponse);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
+			// Detached: a memory release must never hold up the loop.
+			void this.#pythonMemory.onTurnEnd();
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -2816,6 +2846,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
 			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null));
+			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
 			// Mid-run todo reconciliation — evaluated at injection time so a turn
 			// that flips a todo just before this poll suppresses the nudge.
 			thunks.push(() => this.#todo.takeMidRunNudge());
@@ -3374,6 +3405,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
 	addDisposer(dispose: () => void): void {
 		this.#disposers.push(dispose);
+	}
+
+	/**
+	 * Registers a release of memory held for this session, run after dispose's terminal flush and again once a
+	 * run that outlived the dispose drain settles (it may refill what the first pass freed), so it must be repeatable.
+	 */
+	addRetainedMemoryRelease(release: () => void): void {
+		this.#retainedMemoryReleases.push(release);
 	}
 
 	/**
@@ -5710,7 +5749,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#recovery.isClassifierRefusal(msg)) {
 				this.#prunedTerminalFailure = msg;
 				this.#recovery.removeAssistantMessageFromActiveContext(msg);
-			} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
+			} else if (
+				!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0) ||
+				// Compaction never runs for it, so overflow wording on it gets no continuation either.
+				AIError.isSignedContentRejection(this.model?.api, msg)
+			) {
 				// No retry, fallback, or compaction continuation fired: this errored
 				// turn ends the run. #persistSessionMessageIfMissing dropped it as an
 				// empty error turn, so record it here — otherwise the JSONL stops at
@@ -7514,7 +7557,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Drop the in-memory conversation state after the terminal dispose flush. */
+	/** Drop the in-memory conversation state and edit snapshots after the terminal dispose flush. */
 	#releaseRetainedSessionMemory(): void {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
@@ -7523,6 +7566,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		this.sessionManager.releaseRetainedEntries();
+		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
+		// never pressures a collection into freeing them; nothing reads them after dispose.
+		// Closed, and created closed when no call made one yet, so a call still in
+		// flight records nothing.
+		(this.editStore ??= new EditStore()).close();
+		for (const release of this.#retainedMemoryReleases) release();
 	}
 
 	/** Releases deferred TTSR deliveries discarded by a session reset. */
@@ -9096,10 +9145,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const content = this.#goalRuntime.buildActivePrompt();
 		if (!content) return null;
 		const todoContext = this.#buildGoalTodoContext();
+		const document = prompt.doc(goalModeContextPrompt, {});
+		document.block("goalContext").append(content);
+		if (todoContext) document.block("todoContext").append(todoContext);
 		return {
 			role: "custom",
 			customType: "goal-mode-context",
-			content: prompt.render(goalModeContextPrompt, { goalContext: content, todoContext }),
+			content: document.render(),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -9153,7 +9205,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}));
 
 		return prompt.render(goalTodoContextPrompt, {
-			canCallTodoTool,
 			closed: String(closed),
 			open: String(open),
 			phases: promptPhases,
@@ -9212,7 +9263,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!this.#magicKeywordEnabled(keyword.id) || !containsMagicKeyword(text, keyword.word)) continue;
 			context ??= {
 				tools: this.getEnabledToolNames(),
-				taskBatch: cfgTaskBatch.get(this.settings),
 				scoutAvailable: this.#isScoutAvailable(),
 				evalTools: cfgEvalToolsEnabled.get(this.settings),
 				py: cfgEvalPy.get(this.settings),
@@ -13031,6 +13081,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#recordActivation(): void {
+		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
+	}
+
 	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
@@ -13088,6 +13142,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
 				this.ttsrManager?.resetSession();
+				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				// The new session owns the transcript from here, so the previous
 				// conversation's advisor spend is retired with it. Clearing at the commit
@@ -13280,6 +13335,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
 
+			this.#recordActivation();
 			// Emit session_switch event with reason "fork" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -14457,6 +14513,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Resolves once no turn observation is open or still finishing: every turn the
+	 * {@link setIrcWakeTurnObserver} observer started has been reported. An observer
+	 * finishes after its turn's run ends, so {@link waitForIdle} can return first.
+	 */
+	async waitForTurnObservations(): Promise<void> {
+		while (this.#unsettledTurnObservations.size > 0) {
+			await Promise.all(this.#unsettledTurnObservations);
+		}
+	}
+
+	/**
 	 * Holds IRC wakes from anyone but the parent while the task executor drives
 	 * this session's run, whose monitor would take a wake turn's answer as the
 	 * run's result. Held messages wait as deferred wakes and get a monitored turn
@@ -15178,6 +15245,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
+			if (switchingToDifferentSession) this.#recordActivation();
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);
@@ -15410,6 +15478,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
 				}
+				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -16092,14 +16161,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return aiu ? { ...stats, aiu } : stats;
 	}
 
+	/** {@link getSessionStats} without `aiu`, the one part that reads the registry (see {@link getSessionAiu}). */
+	getSessionStatsWithoutAiu(): SessionStats {
+		return this.#stats.getSessionStats();
+	}
+
 	/**
 	 * The session's server-reported AI credits: its own recorded calls (assistant messages and
 	 * `model_usage`, from the usage index) plus its subagent tree's (see {@link getSubagentTreeSpend}).
 	 * Advisors bill apart, as their dollars do. Undefined until a call reported a charge or missed its frame.
 	 */
 	getSessionAiu(): AiuTotals | undefined {
-		const usage = this.sessionManager.getUsageStatistics();
-		return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, this.getSubagentTreeSpend().aiu);
+		return sessionTreeAiu(this.sessionManager.getUsageStatistics(), this.getSubagentTreeSpend());
 	}
 
 	/**

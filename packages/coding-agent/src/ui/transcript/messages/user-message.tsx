@@ -15,6 +15,7 @@
  *
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { For, type JSXNode, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -23,6 +24,15 @@ import { cardExpansion } from "../expansion";
 import { chipMarks, chipText, termChips } from "./chips";
 import { ImageNode, type ImagePart } from "./image";
 import { turnHoldEntries } from "./turn-actions";
+
+/** A sent prompt as its bubble's controls act on it (Copy copies its images too). */
+export interface SentPrompt {
+	readonly text: string;
+	/** Its attachments, positional against its `[Image #N]` markers. */
+	readonly images: readonly ImageContent[];
+	/** When it was sent (ms). */
+	readonly timestamp: number;
+}
 
 /** What a user bubble shows. */
 export interface UserMessageModel {

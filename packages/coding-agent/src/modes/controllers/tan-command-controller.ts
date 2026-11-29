@@ -18,6 +18,7 @@ import { AgentOutputManager } from "../../task/output-manager";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
+import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
@@ -146,6 +147,9 @@ export class TanCommandController {
 		const toolNames = session.getEnabledToolNames();
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
+		const hasEditTool = session.hasEditTool;
+		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
+		const ownerTools = session.agent.normalizedTools();
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -240,6 +244,8 @@ export class TanCommandController {
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
+								advertiseVibeTools: VIBE_TOOL_NAMES.some(name => toolNames.includes(name)),
+								hasEditTool,
 								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
 								providerPromptCacheKey: parentPromptCacheKey,
 								taskPromptCacheKey,
@@ -276,6 +282,7 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
+						clone.agent.inheritToolDescriptions(ownerTools);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,

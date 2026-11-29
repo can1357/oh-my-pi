@@ -6,7 +6,7 @@
 import { expect, test, vi } from "bun:test";
 import { nativeShell } from "../../helpers/native-shell";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
+import { batch, createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { styledSpans } from "@oh-my-pi/pi-tui/text/styled-spans";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -14,6 +14,7 @@ import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
+import "../../../src/ui/styles/dock/covering";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
@@ -27,37 +28,103 @@ interface FormInputs {
 	readonly cwd: string;
 }
 
-test("native form checkboxes and option-note menus reach the submitted answers", async () => {
-	await using ui = await nativeShell();
+const noop = () => {};
+const WORDS = `${"word ".repeat(10)}end`;
+const LONG_NOTE = "Use the marked trail past the river and meet at sunrise.";
+const ANSWER = "Use the marked trail past the river and meet at sunrise";
+
+const choice = (type: string, name: string, value: string, label: string, checked = false) =>
+	`<label><input type="${type}" name="${name}" value="${value}"${checked ? " checked" : ""}> ${label}</label>`;
+/** `count` paragraphs, the i-th reading `text(i)`. */
+const paragraphs = (count: number, text: (i: number) => string) =>
+	Array.from({ length: count }, (_, i) => `<p>${text(i)}</p>`).join("");
+/** A two-option radio question `Question n`, with `after` below its options. */
+const question = (n: number, after = "") =>
+	`<fieldset><legend>Question ${n}</legend>${choice("radio", `q${n}`, "a", `Q${n} first`, true)}${choice("radio", `q${n}`, "b", `Q${n} second`)}${after}</fieldset>`;
+const REGION = `<label>Region <select name="region"><option value="us">US</option><option value="eu">EU</option></select></label>`;
+
+interface FormTermOptions {
+	columns?: number;
+	rows?: number;
+	/** Rows the dialog may use; defaults to the terminal's. */
+	terminalRows?: number;
+	dark?: boolean;
+	skipNotice?: string;
+	vim?: boolean;
+	/** Places the dialog in a covering dock column above this many widget rows. */
+	widgets?: number;
+}
+
+/** A focused HTML form dialog in a test terminal; dispose with `using`. */
+function formTerm(html: string, options: FormTermOptions = {}) {
+	const { columns = 42, rows = 16, terminalRows = rows } = options;
 	const onSubmit = vi.fn();
 	const model = new HtmlFormModel(
-		parseHtmlForm(`<form>
-			<label><input type="checkbox" name="parts" value="arm"> Arm</label>
-			<label><input type="checkbox" name="parts" value="leg"> Leg</label>
-		</form>`),
-		{ onSubmit, onCancel: () => {} },
+		parseHtmlForm(html),
+		{ onSubmit, onCancel: noop },
+		options.vim ? { vim: { startMode: () => "normal" } } : undefined,
 	);
-	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
-	const list = ui.node("list", "f0");
-	const leg = ui.node("item", "o1");
-	// Open a note from the second row's own context menu while the first row is highlighted.
-	const menu = (leg.p.actions as { menu: string[] }).menu;
-	ui.send({ ev: "action", sf: ui.sf, id: leg.id, act: menu[0]! });
-	const note = ui.node("editor", "input");
-	ui.send({ ev: "edit", sf: ui.sf, id: note.id, from: 0, to: 0, len: 0, text: "repair", cursor: 6 });
-	ui.click("button", "save-note");
-	ui.send({ ev: "select", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
-	ui.send({ ev: "activate", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
-	expect(ui.node("item", "o1").p.icon).toBe("check");
-	ui.click("button", "submit");
-	expect(onSubmit).toHaveBeenCalledWith({ parts: ["leg"] }, [
-		expect.objectContaining({ name: "parts", value: "leg", text: "repair" }),
-	]);
-});
+	const skipNotice = options.skipNotice;
+	const dialog = () => (
+		<HtmlFormDialog
+			model={model}
+			terminalRows={() => terminalRows}
+			skipNotice={skipNotice === undefined ? undefined : () => skipNotice}
+		/>
+	);
+	const widgets = options.widgets;
+	const term = createTestTerminal(
+		() => ({
+			dock:
+				widgets === undefined
+					? dialog()
+					: [
+							<col key="ask" role="omp.dock.covering">
+								{dialog()}
+							</col>,
+							<col key="widgets">
+								{Array.from({ length: widgets }, (_, i) => (
+									<text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />
+								))}
+							</col>,
+						],
+		}),
+		{ columns, rows, ...(options.dark ? { theme: loadThemeSync("dark") } : {}) },
+	);
+	const top = term.surface.dock()[0]!;
+	term.focus(widgets === undefined ? top : top.children()[0]!);
+	return {
+		term,
+		model,
+		onSubmit,
+		text: () => term.screen().join("\n"),
+		/** Whether the terminal's visible rows (a taller frame scrolls its top away) contain `text`. */
+		shows: (text: string) =>
+			term
+				.screen()
+				.slice(-rows)
+				.some(row => row.includes(text)),
+		/** Dispatches the keys in one reactive batch, so the card paints only after the last of them. */
+		burst(...ids: string[]) {
+			batch(() => {
+				for (const id of ids) term.backend.dispatch({ type: "key", key: { id, kind: "press", raw: "" } });
+			});
+			term.render();
+		},
+		[Symbol.dispose]: () => term.dispose(),
+	};
+}
+
+/** Runs `act` until `done()` holds, at most `max` times; returns how many times it ran. */
+function repeatUntil(act: () => void, done: () => boolean, max = 60): number {
+	let runs = 0;
+	for (; runs < max && !done(); runs++) act();
+	return runs;
+}
 
 /** The dialog's terminal rows at `width` (dark theme). */
 function rows(html: string, width: number): string[] {
-	const model = new HtmlFormModel(parseHtmlForm(html), { onSubmit: () => {}, onCancel: () => {} });
+	const model = new HtmlFormModel(parseHtmlForm(html), { onSubmit: noop, onCancel: noop });
 	return createRoot(dispose => {
 		try {
 			const root = resolveChildren(<HtmlFormDialog model={model} />)()[0]!;
@@ -80,184 +147,582 @@ function highlighted(painted: readonly string[]): string[] {
 		.filter(text => text !== "");
 }
 
-const WORDS = `${"word ".repeat(10)}end`;
-
-test("terminal: a <mark> in form text is highlighted", () => {
-	expect(highlighted(rows(`<form><p>Review <mark>stale</mark> token</p></form>`, 60))).toEqual(["stale"]);
+test("native form checkboxes and option-note menus reach the submitted answers", async () => {
+	await using ui = await nativeShell();
+	const onSubmit = vi.fn();
+	const model = new HtmlFormModel(
+		parseHtmlForm(
+			`<form>${choice("checkbox", "parts", "arm", "Arm")}${choice("checkbox", "parts", "leg", "Leg")}</form>`,
+		),
+		{ onSubmit, onCancel: noop },
+	);
+	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	const list = ui.node("list", "f0");
+	const leg = ui.node("item", "o1");
+	// Open a note from the second row's own context menu while the first row is highlighted.
+	const menu = (leg.p.actions as { menu: string[] }).menu;
+	ui.send({ ev: "action", sf: ui.sf, id: leg.id, act: menu[0]! });
+	const note = ui.node("editor", "input");
+	ui.send({ ev: "edit", sf: ui.sf, id: note.id, from: 0, to: 0, len: 0, text: "repair", cursor: 6 });
+	ui.click("button", "save-note");
+	ui.send({ ev: "select", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
+	ui.send({ ev: "activate", sf: ui.sf, id: list.id, item: ui.node("item", "o1").id });
+	expect(ui.node("item", "o1").p.icon).toBe("check");
+	ui.click("button", "submit");
+	expect(onSubmit).toHaveBeenCalledWith({ parts: ["leg"] }, [
+		expect.objectContaining({ name: "parts", value: "leg", text: "repair" }),
+	]);
 });
 
-test("terminal: a <mark> in a table cell is highlighted, on the measured column width", () => {
+test.each<[string, string, number, string[]]>([
+	["form text", `<p>Review <mark>stale</mark> token</p>`, 60, ["stale"]],
+	[
+		"a table cell",
+		`<table><tr><th>Finding</th><th>Owner</th></tr><tr><td>Review <mark>stale</mark> x</td><td>a</td></tr></table>`,
+		60,
+		["stale"],
+	],
+	// The open text box's caret is inverse video too.
+	[
+		"a legend and a field label",
+		`<fieldset><legend>Rate the <mark>lease</mark></legend><label for="d">Fix the <mark>lease</mark></label><input id="d" name="d"></fieldset>`,
+		60,
+		["lease", "lease", " "],
+	],
+	["an option row", choice("radio", "r", "fix", "Keep the <mark>lease</mark>", true), 30, ["lease"]],
+])("terminal: a <mark> in %s is highlighted", (_label, body, width, expected) => {
+	expect(highlighted(rows(`<form>${body}</form>`, width))).toEqual(expected);
+});
+
+test("terminal: a table cell's <mark> sits on the measured column width", () => {
 	const painted = rows(
 		`<form><table><tr><th>Finding</th><th>Owner</th></tr><tr><td>Review <mark>stale</mark> x</td><td>a</td></tr></table></form>`,
 		60,
 	);
-	expect(highlighted(painted)).toEqual(["stale"]);
 	expect(painted.map(row => stripEscapes(row).trimEnd()).join("\n")).toContain("Review stale x  a");
 });
 
-test("terminal: a wrapped <mark> highlights its words only, not the padding or the border", () => {
-	const marked = highlighted(rows(`<form><p><mark>${WORDS}</mark></p></form>`, 30));
+test.each([
+	["a paragraph", `<p><mark>${WORDS}</mark></p>`],
+	["an option row", choice("radio", "r", "fix", `<mark>${WORDS}</mark>`, true)],
+])("terminal: a wrapped <mark> in %s highlights its words only, not the padding or the border", (_label, body) => {
+	const marked = highlighted(rows(`<form>${body}</form>`, 30));
 	expect(marked.length).toBeGreaterThan(1);
 	expect(marked.join(" ")).toBe(WORDS);
 });
 
-test("terminal: a <mark> in a legend and a field label is highlighted", () => {
+test("terminal: wrapping and detached labels with for each appear once", () => {
 	const painted = rows(
-		`<form><fieldset><legend>Rate the <mark>lease</mark></legend>
-		<label for="d">Fix the <mark>lease</mark></label><input id="d" name="d"></fieldset></form>`,
+		`<form>
+			<label for="notes">Anything to add? <input id="notes" name="notes"></label>
+			<label for="owner">Who owns this?</label><input id="owner" name="owner">
+		</form>`,
 		60,
 	);
-	// The open text box's caret is inverse video too.
-	expect(highlighted(painted)).toEqual(["lease", "lease", " "]);
+	const text = painted.map(row => stripEscapes(row)).join("\n");
+	expect(text.match(/Anything to add\?|Who owns this\?/g)).toEqual(["Anything to add?", "Who owns this?"]);
 });
 
-test("terminal: a <mark> in an option row is highlighted, wrapped rows too", () => {
-	const paint = (label: string) =>
-		rows(`<form><label><input type="radio" name="r" value="fix" checked> ${label}</label></form>`, 30);
-	expect(highlighted(paint("Keep the <mark>lease</mark>"))).toEqual(["lease"]);
-	const long = highlighted(paint(`<mark>${WORDS}</mark>`));
-	expect(long.length).toBeGreaterThan(1);
-	expect(long.join(" ")).toBe(WORDS);
+test("terminal: a multi-line textarea placeholder paints on one row", () => {
+	const painted = rows(
+		`<form><label>Copy<textarea name="copy" placeholder="A2 → one&#10;A5 → two&#10;A8 → three"></textarea></label></form>`,
+		80,
+	);
+	expect(painted.some(row => row.includes("\n"))).toBe(false);
+	expect(
+		painted.map(row => stripEscapes(row)).filter(row => row.includes("A2 → one A5 → two A8 → three")),
+	).toHaveLength(1);
 });
 
 test("wraps a long textarea line and keeps the caret row visible in a short terminal", () => {
-	const onSubmit = vi.fn();
-	const model = new HtmlFormModel(
-		parseHtmlForm(`<form><label>Notes <textarea name="notes" rows="4"></textarea></label></form>`),
-		{ onSubmit, onCancel: () => {} },
-	);
-	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 12} /> }), {
-		columns: 42,
-		rows: 12,
-	});
-	try {
-		term.focus(term.surface.dock()[0]!);
-		const start = "Use the marked trail rather than the road.";
-		term.type(start);
-		expect(term.screen().some(row => row.includes("Use the marked trail"))).toBe(true);
-		expect(term.screen().some(row => row.includes("the road.▏"))).toBe(true);
-		expect(term.screen().join("\n")).not.toContain("…");
+	using f = formTerm(`<form><label>Notes <textarea name="notes" rows="4"></textarea></label></form>`, { rows: 12 });
+	const { term } = f;
+	const start = "Use the marked trail rather than the road.";
+	term.type(start);
+	expect(f.shows("Use the marked trail")).toBe(true);
+	expect(f.shows("the road.▏")).toBe(true);
+	expect(f.text()).not.toContain("…");
 
-		// Up steps to the wrapped row above, keeping the caret's column, instead of leaving the field.
-		term.press("up");
-		term.type("X");
-		const edited = start.replace("Use the m", "Use the mX");
-		expect(term.screen().some(row => row.includes("Use the mXarked"))).toBe(true);
-		term.press("end");
-
-		const suffix = " Follow the signs by the river and continue past the bridge.".repeat(4) + " Meet at sunrise.";
-		term.paste(suffix);
-		expect(term.screen().join("\n")).toContain("at sunrise.▏");
-		term.press("home");
-		expect(term.screen().join("\n")).toContain("Use the mXarked trail");
-		expect(term.screen().join("\n")).not.toContain("at sunrise.");
-		term.press("enter");
-		expect(onSubmit).toHaveBeenCalledWith({ notes: edited + suffix }, []);
-	} finally {
-		term.dispose();
-	}
+	// Up steps to the wrapped row above, keeping the caret's column, instead of leaving the field.
+	term.press("up");
+	term.type("X");
+	expect(f.shows("Use the mXarked")).toBe(true);
+	term.press("end");
+	const suffix = " Follow the signs by the river and continue past the bridge.".repeat(4) + " Meet at sunrise.";
+	term.paste(suffix);
+	expect(f.text()).toContain("at sunrise.▏");
+	term.press("home");
+	expect(f.text()).toContain("Use the mXarked trail");
+	expect(f.text()).not.toContain("at sunrise.");
+	term.press("enter");
+	expect(f.onSubmit).toHaveBeenCalledWith({ notes: start.replace("Use the m", "Use the mX") + suffix }, []);
 });
 
 test.each(["radio", "checkbox"])("keeps a long %s Other answer visible and editable at both ends", type => {
-	const onSubmit = vi.fn();
-	const model = new HtmlFormModel(
-		parseHtmlForm(`<form>
-			<label><input type="${type}" name="route" value="road" checked> Road</label>
-			<label><input type="${type}" name="route" value="river"> River</label>
-		</form>`),
-		{ onSubmit, onCancel: () => {} },
+	using f = formTerm(
+		`<form>${choice(type, "route", "road", "Road", true)}${choice(type, "route", "river", "River")}</form>`,
+		{ dark: true },
 	);
-	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} /> }), {
-		columns: 42,
-		rows: 16,
-		theme: loadThemeSync("dark"),
-	});
-	try {
-		term.focus(term.surface.dock()[0]!);
-		term.press("down");
-		term.press("down");
-		const answer = "Use the marked trail past the river and meet at sunrise";
-		term.paste(answer + "界");
-		expect(term.screen().join("\n")).toMatch(/Other: ‹.*at sunrise界/);
-		term.press("left");
-		expect(highlighted(term.rows())).toContain("界");
-		term.resize(16, 16);
-		expect(highlighted(term.rows().filter(row => row.includes("Other:")))).toEqual([" "]);
-		term.resize(42, 16);
-		term.press("delete");
-		term.type("!");
-		term.press("home");
-		expect(term.screen().join("\n")).toMatch(/Other: Use the marked trail.*›/);
-		term.type("Please ");
-		term.press("enter");
-		const edited = `Please ${answer}!`;
-		expect(onSubmit).toHaveBeenCalledWith({ route: type === "checkbox" ? ["road", edited] : edited }, []);
-	} finally {
-		term.dispose();
-	}
+	const { term } = f;
+	term.press("down");
+	term.press("down");
+	term.paste(`${ANSWER}界`);
+	expect(f.text()).toMatch(/Other: ‹.*at sunrise界/);
+	term.press("left");
+	expect(highlighted(term.rows())).toContain("界");
+	term.resize(16, 16);
+	expect(highlighted(term.rows().filter(row => row.includes("Other:")))).toEqual([" "]);
+	term.resize(42, 16);
+	term.press("delete");
+	term.type("!");
+	term.press("home");
+	expect(f.text()).toMatch(/Other: Use the marked trail.*›/);
+	term.type("Please ");
+	term.press("enter");
+	const edited = `Please ${ANSWER}!`;
+	expect(f.onSubmit).toHaveBeenCalledWith({ route: type === "checkbox" ? ["road", edited] : edited }, []);
 });
 
 test("keeps a long ordinary input visible and editable at both ends", () => {
-	const onSubmit = vi.fn();
-	const model = new HtmlFormModel(parseHtmlForm(`<form><label>Route <input name="route"></label></form>`), {
-		onSubmit,
-		onCancel: () => {},
+	using f = formTerm(`<form><label>Route <input name="route"></label></form>`);
+	f.term.paste(ANSWER);
+	expect(f.text()).toMatch(/│ ‹.*at sunrise/);
+	f.term.type("!");
+	f.term.press("home");
+	expect(f.text()).toMatch(/│ Use the marked trail.*›/);
+	f.term.type("Please ");
+	f.term.press("enter");
+	expect(f.onSubmit).toHaveBeenCalledWith({ route: `Please ${ANSWER}!` }, []);
+});
+
+test("keeps a full-width option note caret visible with the draft warning", () => {
+	using f = formTerm(`<form>${choice("radio", "r", "keep", "Keep", true)}</form>`, {
+		rows: 10,
+		skipNotice: "Sending your message skips these questions",
 	});
-	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} /> }), { columns: 42, rows: 16 });
-	try {
-		term.focus(term.surface.dock()[0]!);
-		const answer = "Use the marked trail past the river and meet at sunrise";
-		term.paste(answer);
-		expect(term.screen().join("\n")).toMatch(/│ ‹.*at sunrise/);
-		term.type("!");
-		term.press("home");
-		expect(term.screen().join("\n")).toMatch(/│ Use the marked trail.*›/);
-		term.type("Please ");
-		term.press("enter");
-		expect(onSubmit).toHaveBeenCalledWith({ route: `Please ${answer}!` }, []);
-	} finally {
-		term.dispose();
-	}
+	f.term.press("n");
+	f.term.type("x".repeat(33));
+	expect(f.text()).toContain("questions");
+	expect(f.text()).toContain("▏");
+});
+
+test("wraps a long option note and keeps its caret on screen", () => {
+	using f = formTerm(
+		`<form>${choice("radio", "r", "keep", "Keep", true)}${choice("radio", "r", "drop", "Drop")}</form>`,
+		{
+			rows: 24,
+		},
+	);
+	const { term } = f;
+	term.press("n");
+	term.type(LONG_NOTE);
+	expect(f.text()).toContain("Use the marked trail");
+	expect(f.text()).toContain("at sunrise.▏");
+	term.press("home");
+	for (let i = 0; i < 10; i++) term.press("right");
+	expect(f.text()).toContain("Use the marked trail");
+	expect(f.text()).toContain("at sunrise.");
+	expect(f.model.note()?.line.text).toBe(LONG_NOTE);
+	term.press("end");
+	term.resize(10, 24);
+	expect(f.shows(".▏")).toBe(true);
+});
+
+test("shows the caret on a pasted carriage return or tab without changing the saved option note", () => {
+	using f = formTerm(`<form>${choice("radio", "r", "keep", "Keep", true)}</form>`, { rows: 24, dark: true });
+	const { term } = f;
+	term.press("n");
+	term.paste("a\rb\tc");
+	for (let i = 0; i < 4; i++) term.press("left");
+	expect(f.shows("a b c")).toBe(true);
+	expect(highlighted(term.rows())).toEqual([" "]);
+	term.press("enter");
+	expect(f.model.notes()).toEqual([expect.objectContaining({ value: "keep", text: "a\rb\tc" })]);
 });
 
 test("places the masked password caret after one bullet for an emoji", () => {
-	const onSubmit = vi.fn();
-	const model = new HtmlFormModel(
-		parseHtmlForm(`<form><label>Code <input type="password" name="code"></label></form>`),
-		{
-			onSubmit,
-			onCancel: () => {},
-		},
-	);
-	const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} /> }), {
+	using f = formTerm(`<form><label>Code <input type="password" name="code"></label></form>`, {
 		columns: 32,
-		rows: 16,
-		theme: loadThemeSync("dark"),
+		dark: true,
 	});
-	try {
-		term.focus(term.surface.dock()[0]!);
-		term.paste("😀ab");
-		term.press("home");
-		term.press("right");
-		const spans = styledSpans(term.rows().find(row => row.includes("•")) ?? "");
-		const caret = spans.findIndex(span => span.s?.split(" ").includes("mark"));
-		expect(spans[caret]?.t).toBe("•");
-		const before = spans
+	const { term } = f;
+	term.paste("😀ab");
+	term.press("home");
+	term.press("right");
+	const spans = styledSpans(term.rows().find(row => row.includes("•")) ?? "");
+	const caret = spans.findIndex(span => span.s?.split(" ").includes("mark"));
+	expect(spans[caret]?.t).toBe("•");
+	expect(
+		spans
 			.slice(0, caret)
 			.map(span => span.t)
-			.join("");
-		expect(before).toMatch(/│ •$/);
-		term.type("x");
-		term.press("enter");
-		expect(onSubmit).toHaveBeenCalledWith({ code: "😀xab" }, []);
-	} finally {
-		term.dispose();
-	}
+			.join(""),
+	).toMatch(/│ •$/);
+	term.type("x");
+	term.press("enter");
+	expect(f.onSubmit).toHaveBeenCalledWith({ code: "😀xab" }, []);
 });
+
+test("Up at the top of a question taller than the card scrolls up through its text before leaving it", () => {
+	const context = (name: string) => paragraphs(12, i => `${name} context ${i + 1}`);
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${context("first")}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}</fieldset>
+			<fieldset><legend>Second question</legend>${context("second")}${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}</fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	expect(shows("Alpha")).toBe(true);
+	expect(shows("First question")).toBe(false);
+	// The first question's own text, then back down to its options: once the highlight shows, Down moves it.
+	expect(
+		repeatUntil(
+			() => term.press("up"),
+			() => shows("First question"),
+		),
+	).toBeGreaterThan(1);
+	expect(model.active()).toBe(0);
+	// Neither a key release nor Up past the top of the form scrolls back down.
+	term.press("up", { kind: "release" });
+	term.press("up");
+	expect(shows("First question")).toBe(true);
+	repeatUntil(
+		() => term.press("down"),
+		() => shows("Alpha"),
+	);
+	expect(model.row()).toBe(0);
+	term.press("down");
+	expect(model.row()).toBe(1);
+
+	term.press("pageDown");
+	expect(model.active()).toBe(1);
+	expect(shows("Second question")).toBe(false);
+	expect(
+		repeatUntil(
+			() => term.press("up"),
+			() => shows("Second question"),
+		),
+	).toBeGreaterThan(1);
+	expect(shows("Second question")).toBe(true);
+	expect(model.active()).toBe(1);
+	// With its text all shown, Up leaves for the question above.
+	term.press("up");
+	expect(model.active()).toBe(0);
+});
+
+test("Down reads text below a question's last option before leaving, and Up scrolls back to its highlight", () => {
+	const after = paragraphs(12, i => `after context ${i + 1}${i === 11 ? " AFTER-END" : ""}`);
+	using f = formTerm(`<form>${question(1)}${question(2, after)}${question(3)}</form>`, { columns: 60 });
+	const { term, model, shows } = f;
+	/** Question 2's last row: its "Other" row, under both options. */
+	const last = model.rows(1).at(-1)!;
+	// Neither the field nor its last row has painted yet: Down must not skip its text.
+	f.burst("pageDown", "down", "down", "down");
+	expect([model.active(), model.row()]).toEqual([1, last]);
+	expect(model.scroll()).toBeLessThan(0);
+	repeatUntil(
+		() => {
+			term.press("down");
+			expect([model.active(), model.row()]).toEqual([1, last]);
+		},
+		() => shows("AFTER-END"),
+	);
+	expect(shows("AFTER-END")).toBe(true);
+	expect(shows("Other:")).toBe(false);
+	const scroll = model.scroll();
+	term.press("up", { kind: "release" });
+	expect(model.scroll()).toBe(scroll);
+	term.press("up");
+	expect(model.scroll()).toBe(scroll + 1);
+	expect(model.row()).toBe(last);
+	repeatUntil(
+		() => term.press("up"),
+		() => shows("Other:"),
+	);
+	expect(shows("Other:")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([1, last]);
+	term.press("up");
+	expect(model.row()).toBe(1);
+	expect(model.scroll()).toBe(0);
+	repeatUntil(
+		() => term.press("down"),
+		() => model.active() !== 1,
+	);
+	expect(model.active()).toBe(2);
+	expect(shows("Q3 first")).toBe(true);
+	term.press("up");
+	expect([model.active(), model.row()]).toEqual([1, last]);
+	expect(shows("Other:")).toBe(true);
+});
+
+test("arrow keys read a tall gap between fields in the same question before moving focus", () => {
+	const gap = paragraphs(12, i => `${i === 0 ? "GAP-START " : ""}gap context ${i + 1}${i === 11 ? " GAP-END" : ""}`);
+	using f = formTerm(
+		`<form><fieldset><legend>Question</legend>${choice("radio", "answer", "a", "Alpha", true)}${choice("radio", "answer", "b", "Beta")}${gap}<label>Additional note <input name="note"></label></fieldset></form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	const last = model.rows(0).at(-1)!;
+	repeatUntil(
+		() => term.press("down"),
+		() => model.row() === last,
+		3,
+	);
+	expect(model.row()).toBe(last);
+	expect(shows("Other:")).toBe(true);
+	repeatUntil(
+		() => {
+			term.press("down");
+			expect([model.active(), model.row()]).toEqual([0, last]);
+		},
+		() => shows("GAP-END"),
+	);
+	expect(shows("GAP-END")).toBe(true);
+	repeatUntil(
+		() => term.press("down"),
+		() => model.active() !== 0,
+	);
+	expect(model.active()).toBe(1);
+	expect(shows("Additional note")).toBe(true);
+	expect(shows("GAP-START")).toBe(false);
+	repeatUntil(
+		() => {
+			term.press("up");
+			expect(model.active()).toBe(1);
+		},
+		() => shows("GAP-START"),
+	);
+	expect(shows("GAP-START")).toBe(true);
+	repeatUntil(
+		() => term.press("up"),
+		() => model.active() !== 1,
+	);
+	expect([model.active(), model.row()]).toEqual([0, last]);
+	expect(shows("Other:")).toBe(true);
+});
+
+test.each([12, 13])("a wrapped skip warning leaves a form row above %s dock rows", widgets => {
+	using f = formTerm(
+		`<form><fieldset><legend>Confirm</legend>${choice("radio", "answer", "yes", "Approve", true)}</fieldset></form>`,
+		{ columns: 40, widgets, skipNotice: `SKIP-NOTICE ${"sending the draft skips this form ".repeat(12)}` },
+	);
+	expect(f.shows("Approve")).toBe(true);
+	expect(f.shows("SKIP-NOTICE")).toBe(widgets === 12);
+});
+
+test.each([
+	["k", "j"],
+	["-", "+"],
+])("Vim %s scrolls back to a text box hidden above the card after %s reads its trailing text", (up, down) => {
+	const context = paragraphs(12, i => `context ${i + 1}${i === 11 ? " VIM-AFTER-END" : ""}`);
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend><label>First <input name="a"></label>${context}</fieldset>
+			<fieldset><legend>Second question</legend><label>Second <input name="b"></label></fieldset>
+		</form>`,
+		{ columns: 60, vim: true },
+	);
+	const { term, model, shows } = f;
+	repeatUntil(
+		() => term.type(down),
+		() => shows("VIM-AFTER-END"),
+	);
+	expect(shows("VIM-AFTER-END")).toBe(true);
+	expect(shows("First")).toBe(false);
+	expect(model.active()).toBe(0);
+	const scroll = model.scroll();
+	term.type(up);
+	expect(model.scroll()).toBe(scroll + 1);
+	expect(model.active()).toBe(0);
+	repeatUntil(
+		() => term.type(up),
+		() => shows("First"),
+	);
+	expect(shows("First")).toBe(true);
+	repeatUntil(
+		() => term.type(down),
+		() => model.active() !== 0,
+	);
+	expect(model.active()).toBe(1);
+});
+
+test.each([
+	["k", "j"],
+	["-", "+"],
+])("Vim %s scrolls a tall question's text and %s scrolls back before leaving its text box", (up, down) => {
+	const context = paragraphs(12, i => `${i === 0 ? "TOP " : ""}context ${i + 1}`);
+	using f = formTerm(
+		`<form>${context}<label>First <input name="a"></label><label>Second <input name="b"></label></form>`,
+		{
+			columns: 60,
+			vim: true,
+		},
+	);
+	const { term, model, shows } = f;
+	repeatUntil(
+		() => term.type(up),
+		() => shows("TOP"),
+	);
+	expect(shows("TOP")).toBe(true);
+	// Back down: the first box keeps the keys, scrolling, until it is on screen again.
+	let shownBeforeLeaving = false;
+	const presses = repeatUntil(
+		() => {
+			shownBeforeLeaving = shows("First");
+			term.type(down);
+		},
+		() => model.active() !== 0,
+	);
+	expect(model.active()).toBe(1);
+	expect(presses).toBeGreaterThan(1);
+	expect(shownBeforeLeaving).toBe(true);
+});
+
+test("keys that arrive before the next frame scroll and move the ask form as if each were drawn", () => {
+	const context = paragraphs(12, i => `second context ${i + 1}`);
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${choice("radio", "a", "alpha", "Alpha", true)}</fieldset>
+			<fieldset><legend>Second question</legend>${context}${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}</fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	// The short first question was drawn last; Up right after PageDown scrolls the tall second one instead of leaving it.
+	f.burst("pageDown", "up");
+	expect(model.active()).toBe(1);
+	// Scroll until the highlighted option just leaves the card: one Down brings it back, the next moves it.
+	repeatUntil(
+		() => term.press("up"),
+		() => !shows("Gamma"),
+	);
+	expect(shows("Gamma")).toBe(false);
+	f.burst("down", "down");
+	expect([model.active(), model.row()]).toEqual([1, 1]);
+});
+
+test("a long question above other dock rows scrolls to its title on the screen, not above it", () => {
+	using f = formTerm(
+		`<form><fieldset><legend>Confirm the release</legend>${paragraphs(20, i => `context ${i + 1}`)}${choice("radio", "a", "approve", "Approve", true)}${choice("radio", "a", "reject", "Reject")}</fieldset></form>`,
+		{ columns: 60, rows: 24, widgets: 10 },
+	);
+	const { term, shows } = f;
+	repeatUntil(
+		() => term.press("up"),
+		() => shows("Confirm the release"),
+	);
+	expect(shows("Confirm the release")).toBe(true);
+	expect(shows("widget 10")).toBe(true);
+	repeatUntil(
+		() => term.press("down"),
+		() => shows("Approve"),
+	);
+	expect(f.model.row()).toBe(0);
+});
+
+test.each([
+	{ count: 3, rows: 40, fits: true },
+	{ count: 12, rows: 16, fits: false },
+])(
+	"context between two questions is readable from its top after Down opens the next ($count paragraphs, $rows rows)",
+	({ count, rows, fits }) => {
+		const context = paragraphs(count, i => `${i === 0 ? "MID-TOP " : ""}middle ${i + 1}`);
+		using f = formTerm(`<form>${question(1)}${question(2)}${context}${question(3)}</form>`, { columns: 60, rows });
+		const { term, model, shows } = f;
+		// Down from the second question's last row onto the third's first option.
+		repeatUntil(
+			() => term.press("down"),
+			() => model.active() === 2,
+			20,
+		);
+		expect(model.active()).toBe(2);
+		expect(shows("Q3 first")).toBe(true);
+		// Context that fits shows from its top at once; taller context scrolls there with Up, the question still open.
+		const ups = repeatUntil(
+			() => term.press("up"),
+			() => shows("MID-TOP"),
+		);
+		expect(shows("MID-TOP")).toBe(true);
+		expect(ups === 0).toBe(fits);
+		expect(model.active()).toBe(2);
+		repeatUntil(
+			() => term.press("down"),
+			() => shows("Q3 first"),
+		);
+		expect(model.row()).toBe(0);
+	},
+);
+
+test("wraps a long note on a dropdown option too", () => {
+	using f = formTerm(`<form>${REGION}</form>`, { rows: 24 });
+	const { term } = f;
+	term.press("space");
+	term.press("down");
+	expect(f.text()).toContain("EU");
+	term.press("alt+n");
+	expect(f.text()).toContain("Note for EU");
+	term.type(LONG_NOTE);
+	expect(f.text()).toContain("Use the marked trail");
+	expect(f.text()).toContain("at sunrise.▏");
+	term.paste(" Follow the river past the old bridge.".repeat(24) + " Bring the map.");
+	expect(f.text()).toContain("the map.▏");
+	term.press("home");
+	expect(f.text()).toContain("Use the marked trail");
+});
+
+test("shows which parts of an oversized dropdown note are offscreen and saves the full note", () => {
+	using f = formTerm(`<form>${REGION.replace(`value="us"`, `value="us" selected`)}</form>`, {
+		columns: 120,
+		rows: 40,
+		dark: true,
+	});
+	const { term } = f;
+	const titleRow = () => term.screen().find(row => row.startsWith("╭"));
+	const family = "👨‍👩‍👧‍👦";
+	const draft = `BEGIN ${"x".repeat(5000)} MIDDLE ${"y".repeat(5000)} TAIL ${family}!`;
+	term.press("space");
+	term.press("alt+n");
+	term.paste(draft);
+	term.press("end");
+	expect(f.shows(`TAIL ${family}!▏`)).toBe(true);
+	expect(titleRow()).toContain("‹ Ask");
+	term.press("home");
+	expect(f.shows("BEGIN")).toBe(true);
+	expect(titleRow()).toContain("› Ask");
+	term.press("ctrl+right");
+	term.press("ctrl+right");
+	expect(f.shows("MIDDLE")).toBe(true);
+	expect(titleRow()).toContain("‹› Ask");
+	term.press("end");
+	term.press("left");
+	term.press("left");
+	expect(highlighted(term.rows())).toEqual([family]);
+	term.press("enter");
+	expect(f.model.notes()).toEqual([expect.objectContaining({ value: "us", text: draft })]);
+	expect(titleRow()).toStartWith("╭─ Ask");
+});
+
+/** Corpus steps that drive the model as the native UI would: `[step, act, key]` actions and `[step, item]` selects. */
+const NATIVE_ACTIONS: [string, string, string?][] = [
+	["native open field 0", "open:0"],
+	["native open field 1", "open:1"],
+	["native open field 2", "open:2"],
+	["native pick field 0 option 1", "pick:0:1"],
+	["native pick field 1 option 1", "pick:1:1"],
+	["native submit", "submit", "actions/submit"],
+	["native note", "note"],
+	["native save-note", "save-note"],
+	["native cancel", "cancel"],
+];
+const NATIVE_SELECTS: [string, string][] = [
+	["native select body/g0/f0 item o1", "o1"],
+	["native select other", "other"],
+];
 
 corpusSuite({
 	dir: "forms/html-form",
-	mount(caseName, corpusCase, env): Mounted {
+	mount(_caseName, corpusCase, env): Mounted {
 		const inputs = corpusCase.inputs as FormInputs;
 		const events: string[] = [];
 		const form = parseHtmlForm(inputs.html);
@@ -276,16 +741,25 @@ corpusSuite({
 		const media = formMedia(form, inputs.cwd, { cell: { w: 9, h: 18 } });
 		const skipNotice = signal<string | undefined>(undefined);
 		const now = signal(CORPUS_NOW);
-		const native = (event: { type: string; key: string; act?: string; item?: string }) => (driver: Driver) => {
-			if (event.type === "action") model.action(event.act!, event.key);
-			else model.select(Number(/f(\d+)$/.exec(event.key)?.[1] ?? 0), event.item!, event.type === "activate");
-			void driver;
-		};
 		const idle = (ms: number) => async () => {
 			env.setNow(CORPUS_NOW + ms);
 			now.set(CORPUS_NOW + ms);
 			await settle();
 		};
+		const steps: Record<string, (driver: Driver) => void | Promise<void>> = {
+			unfocused: () => model.focused.set(false),
+			focused: () => model.focused.set(true),
+			"media settled": async () => {
+				await figureWorkSettled();
+				await settle();
+			},
+			"skip notice shown": () => skipNotice.set("sending the draft\nskips this form"),
+			"skip notice cleared": () => skipNotice.set(undefined),
+			"55.5s idle (countdown tick)": idle(55_500),
+			"61s idle (timeout fires)": idle(61_000),
+		};
+		for (const [step, act, key = "x"] of NATIVE_ACTIONS) steps[step] = () => model.action(act, key);
+		for (const [step, item] of NATIVE_SELECTS) steps[step] = () => model.select(0, item, false);
 		return {
 			view: () => (
 				<HtmlFormDialog
@@ -298,41 +772,8 @@ corpusSuite({
 					timeout={inputs.timeoutMs ?? undefined}
 				/>
 			),
-			steps: {
-				"native open field 2": native({ type: "action", key: "x", act: "open:2" }),
-				"native pick field 1 option 1": native({ type: "action", key: "x", act: "pick:1:1" }),
-				"native select body/g0/f0 item o1": native({ type: "select", key: "body/g0/f0", item: "o1" }),
-				"native submit": native({ type: "action", key: "actions/submit", act: "submit" }),
-				"native note": native({ type: "action", key: "x", act: "note" }),
-				"native save-note": native({ type: "action", key: "x", act: "save-note" }),
-				"native open field 0": native({ type: "action", key: "x", act: "open:0" }),
-				"native cancel": native({ type: "action", key: "x", act: "cancel" }),
-				"native select other": native({ type: "select", key: "body/g0/f0", item: "other" }),
-				"native pick field 0 option 1": native({ type: "action", key: "x", act: "pick:0:1" }),
-				"native open field 1": native({ type: "action", key: "x", act: "open:1" }),
-				unfocused: () => model.focused.set(false),
-				focused: () => model.focused.set(true),
-				"media settled": async () => {
-					await figureWorkSettled();
-					await settle();
-				},
-				"skip notice shown": () => skipNotice.set("sending the draft\nskips this form"),
-				"skip notice cleared": () => skipNotice.set(undefined),
-				"55.5s idle (countdown tick)": idle(55_500),
-				"61s idle (timeout fires)": idle(61_000),
-			},
+			steps,
 			events: () => events.splice(0),
 		};
 	},
-});
-
-test("terminal: a multi-line textarea placeholder paints on one row", () => {
-	const painted = rows(
-		`<form><label>Copy<textarea name="copy" placeholder="A2 → one&#10;A5 → two&#10;A8 → three"></textarea></label></form>`,
-		80,
-	);
-	expect(painted.some(row => row.includes("\n"))).toBe(false);
-	expect(
-		painted.map(row => stripEscapes(row)).filter(row => row.includes("A2 → one A5 → two A8 → three")),
-	).toHaveLength(1);
 });

@@ -34,7 +34,10 @@ import {
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
+import {
+	stripOpenAIResponsesInternalMetadataForReplay,
+	stripOpenAIResponsesOutputOnlyStatusesForReplay,
+} from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -76,6 +79,7 @@ import {
 import {
 	assertRemoteCompactionInputFits,
 	buildOpenAiNativeHistory,
+	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
 	requestOpenAiRemoteCompaction,
@@ -1012,6 +1016,8 @@ export async function generateSummary(
 		}
 	}
 	do {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
@@ -1132,6 +1138,11 @@ async function summarizeConversationWindow(
 		},
 	);
 
+	// Providers report cancellation as a resolved message with partial output.
+	// It is no summary, and the next window would start on the same aborted signal.
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Summarization failed", response);
 	}
@@ -1764,8 +1775,10 @@ function buildOpenAiResponsesCompactionInput(
 		}
 		nativeInput.push(item);
 	}
+	// The previous compaction's replacement history holds output items as the API sent them.
+	const previousInput = previousReplacementHistory?.map(item => stripOpenAIResponsesInternalMetadataForReplay(item));
 	return stripOpenAIResponsesOutputOnlyStatusesForReplay(
-		previousReplacementHistory ? [...previousReplacementHistory, ...nativeInput] : nativeInput,
+		previousInput ? [...previousInput, ...nativeInput] : nativeInput,
 	);
 }
 
@@ -2054,7 +2067,9 @@ export async function compact(
 					}
 					nativeInput.push(item);
 				}
-				remoteHistory = stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput);
+				remoteHistory = degradeUnresolvedBlobHistoryItems(
+					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput),
+				);
 				codexBody.input = remoteHistory;
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
@@ -2065,7 +2080,9 @@ export async function compact(
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
 			} else {
-				remoteHistory = buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory);
+				remoteHistory = degradeUnresolvedBlobHistoryItems(
+					buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory),
+				);
 				for (const message of userMessages) {
 					retainedUserItems.push(...buildOpenAiResponsesCompactionInput([message], model, undefined));
 				}

@@ -14,9 +14,15 @@ import {
 	ThemeController,
 } from "@oh-my-pi/pi-tui/theme/index";
 
-const TRUECOLOR_DARK = { truecolor: true, colors: 16_777_216, dark: true, emoji: CONSERVATIVE_EMOJI } as const;
-const TRUECOLOR_LIGHT = { truecolor: true, colors: 16_777_216, dark: false, emoji: CONSERVATIVE_EMOJI } as const;
-const PALETTE_DARK = { truecolor: false, colors: 256, dark: true, emoji: CONSERVATIVE_EMOJI } as const;
+const TRUECOLOR_DARK = {
+	truecolor: true,
+	colors: 16_777_216,
+	dark: true,
+	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
+} as const;
+const TRUECOLOR_LIGHT = { ...TRUECOLOR_DARK, dark: false };
+const PALETTE_DARK = { ...TRUECOLOR_DARK, truecolor: false, colors: 256 } as const;
 
 const originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
 let tempAgentDir: string;
@@ -24,10 +30,12 @@ let published: ResolvedTheme[];
 let onPublish: ((theme: ResolvedTheme) => void) | undefined;
 
 function controller(settings?: ConstructorParameters<typeof ThemeController>[0]): ThemeController {
-	return new ThemeController(settings, theme => {
+	const themes = new ThemeController(settings, theme => {
 		published.push(theme);
 		onPublish?.(theme);
 	});
+	themes.initSync(TRUECOLOR_DARK);
+	return themes;
 }
 
 beforeEach(async () => {
@@ -65,7 +73,6 @@ describe("current theme signal", () => {
 describe("ThemeController", () => {
 	it("picks the auto slot from the terminal appearance", async () => {
 		const themes = controller({ dark: "titanium", light: "light" });
-		themes.initSync(TRUECOLOR_DARK);
 		expect(themes.name).toBe("titanium");
 		await themes.applyCapabilities(TRUECOLOR_LIGHT);
 		expect(themes.name).toBe("light");
@@ -74,7 +81,6 @@ describe("ThemeController", () => {
 
 	it("re-resolves at the terminal's color depth", async () => {
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
 		await themes.applyCapabilities(PALETTE_DARK);
 		expect(published.at(-1)!.depth).toBe("256");
 		expect(published.at(-1)!.fg("accent", "x")).toStartWith("\x1b[38;5;");
@@ -85,19 +91,18 @@ describe("ThemeController", () => {
 
 	it("re-resolves symbols when the terminal's emoji support changes", async () => {
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
+		const emojiCaps = { ...TRUECOLOR_DARK, emoji: { vs16Wide: true, bareFits: true } };
 		expect(published.at(-1)!.symbols.symbol("status.warning")).toBe("▲");
-		await themes.applyCapabilities({ ...TRUECOLOR_DARK, emoji: { vs16Wide: true, bareFits: true } });
+		await themes.applyCapabilities(emojiCaps);
 		expect(published.at(-1)!.symbols.symbol("status.warning")).toBe("⚠");
 		expect(published.at(-1)!.symbols.symbol("tool.irc")).toBe("✉\uFE0F");
 		// An equal support value publishes nothing.
-		await themes.applyCapabilities({ ...TRUECOLOR_DARK, emoji: { vs16Wide: true, bareFits: true } });
+		await themes.applyCapabilities(emojiCaps);
 		expect(published).toHaveLength(2);
 	});
 
 	it("leaves auto mode on an explicit switch and returns on enableAuto", async () => {
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
 		expect(await themes.setTheme("titanium")).toEqual({ success: true });
 		await themes.applyCapabilities(TRUECOLOR_LIGHT);
 		expect(themes.name).toBe("titanium");
@@ -107,7 +112,6 @@ describe("ThemeController", () => {
 
 	it("falls back to dark when an explicit switch fails", async () => {
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
 		await themes.setTheme("titanium");
 		const result = await themes.setTheme("__missing__");
 		expect(result.success).toBe(false);
@@ -118,7 +122,6 @@ describe("ThemeController", () => {
 
 	it("previews without changing the remembered theme and keeps it on failure", async () => {
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
 		expect(await themes.preview("titanium")).toEqual({ success: true });
 		expect(published.at(-1)!.name).toBe("titanium");
 		expect(themes.name).toBe("dark");
@@ -131,7 +134,6 @@ describe("ThemeController", () => {
 
 	it("applies symbol preset and color-blind settings", async () => {
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
 		await themes.setSymbolPreset("ascii");
 		expect(published.at(-1)!.symbols.preset).toBe("ascii");
 		await themes.setColorBlindMode(true);
@@ -140,7 +142,6 @@ describe("ThemeController", () => {
 
 	it("falls back to dark at startup when the configured theme cannot load", () => {
 		const themes = controller({ dark: "__missing__" });
-		themes.initSync(TRUECOLOR_DARK);
 		expect(themes.name).toBe("dark");
 		expect(published[0]!.name).toBe("dark");
 	});
@@ -153,24 +154,23 @@ describe("ThemeController", () => {
 		json.name = "live";
 		await Bun.write(file, JSON.stringify(json));
 		const themes = controller();
-		themes.initSync(TRUECOLOR_DARK);
 		await themes.setTheme("live");
 		themes.watch();
 		try {
 			const reloaded = Promise.withResolvers<ResolvedTheme>();
-			onPublish = reloaded.resolve;
 			json.colors.accent = "#010203";
 			// A write that lands before the poll's first stat becomes its baseline:
 			// rewrite until the poll reports the change, as an editor saving again would.
 			let published: ResolvedTheme | undefined;
-			void reloaded.promise.then(theme => {
+			onPublish = theme => {
 				published = theme;
-			});
+				reloaded.resolve(theme);
+			};
 			for (let attempt = 0; attempt < 8 && !published; attempt++) {
 				await Bun.write(file, JSON.stringify(json));
 				await Promise.race([reloaded.promise, Bun.sleep(500)]);
 			}
-			expect((await reloaded.promise).fg("accent", "x")).toBe("\x1b[38;2;1;2;3mx\x1b[39m");
+			expect(published?.fg("accent", "x")).toBe("\x1b[38;2;1;2;3mx\x1b[39m");
 		} finally {
 			themes.dispose();
 		}

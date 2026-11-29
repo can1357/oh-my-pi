@@ -128,13 +128,16 @@ const CONTEXT_OVERFLOW_EVIDENCE_PATTERNS = [
 // Numeric limit pattern — also matches media budgets, so must never veto a payload flag (#9235).
 const GENERIC_LIMIT_OVERFLOW_PATTERN = /exceeds the limit of \d+/i;
 const OVERFLOW_PATTERNS = [...CONTEXT_OVERFLOW_EVIDENCE_PATTERNS, GENERIC_LIMIT_OVERFLOW_PATTERN];
+/** Provider error codes (`error.code` / `error.type`) that name a context-window overflow. An overflow the code names needs no message match. */
+const CONTEXT_OVERFLOW_CODE_PATTERN =
+	/^(?:context_length_exceeded|context_window_exceeded|model_context_window_exceeded)$/;
 
 /** Token-context evidence only — excludes GENERIC_LIMIT_OVERFLOW_PATTERN which media budgets also match (#9235). */
 function hasTokenContextOverflowEvidence(text: string): boolean {
 	return CONTEXT_OVERFLOW_EVIDENCE_PATTERNS.some(p => p.test(text));
 }
 
-/** Checks every cause-chain link; a wrapper whose nested 413 names the token budget stays overflow-only (#9235). */
+/** Checks every cause-chain link's message and code; a wrapper whose nested 413 names the token budget stays overflow-only (#9235). */
 function hasCauseTokenContextOverflowEvidence(error: unknown): boolean {
 	const seen = new Set<object>();
 	let link: unknown = error;
@@ -149,6 +152,7 @@ function hasCauseTokenContextOverflowEvidence(error: unknown): boolean {
 			const message: unknown = link.message;
 			if (typeof message === "string" && hasTokenContextOverflowEvidence(message)) return true;
 		}
+		if ("code" in link && typeof link.code === "string" && CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code)) return true;
 		if ("cause" in link) {
 			link = link.cause;
 			continue;
@@ -276,6 +280,24 @@ const IMMUTABLE_LATEST_THINKING_PATTERN =
  */
 export function isImmutableLatestThinkingText(text: string): boolean {
 	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text);
+}
+
+const COMPACTION_CONTENT_MISMATCH_PATTERN = /\bcompaction_content_mismatch\b/i;
+
+/**
+ * An Anthropic 400 rejecting replayed signed content as modified: latest-turn thinking that no longer
+ * verifies, or a server-compaction block (`compaction_content_mismatch`). The same request fails the
+ * same way on any credential or model and whatever its length, so nothing retries, rotates, falls back
+ * or compacts it (#15377). `api` is the API the request went to.
+ */
+export function isSignedContentRejection(
+	api: Api | undefined,
+	message: { readonly errorStatus?: number; readonly errorId?: number; readonly errorMessage?: string },
+): boolean {
+	if (api !== "anthropic-messages") return false;
+	const text = message.errorMessage ?? "";
+	if (message.errorStatus !== 400 && message.errorId !== 400 && !text.startsWith("400 ")) return false;
+	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text) || COMPACTION_CONTENT_MISMATCH_PATTERN.test(text);
 }
 
 const CODEX_CHATGPT_ACCOUNT_MODEL_POLICY_PATTERN =
@@ -808,6 +830,9 @@ export function classify(error: unknown, api?: Api): number {
 	// down so the terminal-4xx guard in classifyText sees it on the status-less
 	// cause.
 	let governingTerminalStatus: number | undefined;
+	// The outermost status on the chain. A 429 never becomes governingTerminalStatus, so the
+	// overflow-code guard reads this for a status-less cause: finalize puts a captured 429 on the outer link.
+	let governingStatus: number | undefined;
 	while (link !== undefined && link !== null) {
 		if (typeof link === "object") {
 			if (seen.has(link)) break;
@@ -821,6 +846,9 @@ export function classify(error: unknown, api?: Api): number {
 					kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
+				}
+				if (CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) && !isUsageLimitStatus(status(link) ?? governingStatus)) {
+					kinds |= Flag.ContextOverflow;
 				}
 			}
 		}
@@ -898,6 +926,7 @@ export function classify(error: unknown, api?: Api): number {
 		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
 		kinds |= textId & KIND_MASK;
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
+		if (governingStatus === undefined) governingStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}

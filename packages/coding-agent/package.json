@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.2.1",
+	"version": "19.3.0",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -63,6 +63,10 @@
 		"./async/*": {
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
+		},
+		"./autolearn/settings": {
+			"types": "./src/autolearn/settings.ts",
+			"import": "./src/autolearn/settings.ts"
 		},
 		"./autoresearch": {
 			"types": "./src/autoresearch/index.ts",

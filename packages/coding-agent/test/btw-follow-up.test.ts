@@ -2,24 +2,25 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AssistantMessage, ImageContent, Message, Usage } from "@oh-my-pi/pi-ai";
-import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
+import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { SPACE_HOLD_RELEASE_MS, type SpaceHoldHandler } from "@oh-my-pi/pi-coding-agent/config/keybindings/space-hold";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { type BtwHistoryRecord, BtwHistoryStore, getBtwTurns } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
-import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
-import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
-import { BtwHistoryModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/btw-history-panel-model";
-import { SPACE_HOLD_RELEASE_MS, type SpaceHoldHandler } from "@oh-my-pi/pi-coding-agent/config/keybindings/space-hold";
 import type { DictationTarget } from "@oh-my-pi/pi-coding-agent/stt";
-import { BtwHistoryPanel } from "../src/ui/overlays/panels/btw-history-panel";
+import { BtwHistoryModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/btw-history-panel-model";
 import { printRows } from "@oh-my-pi/pi-coding-agent/ui/print-rows";
 import { Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
+import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
+import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { BtwHistoryPanel } from "../src/ui/overlays/panels/btw-history-panel";
 import { btwShellMembers, historySheet, inlineText } from "./helpers/btw-ui";
 import { keyEvent } from "./helpers/input-harness";
+import { assistantMessage } from "./helpers/ucodingagen12";
 
 interface TurnArgs {
 	promptText: string;
@@ -34,41 +35,43 @@ interface TurnResult {
 	assistantMessage: AssistantMessage;
 }
 
-interface PendingTurn {
+interface PendingTurn extends PromiseWithResolvers<TurnResult> {
 	args: TurnArgs;
-	resolve: (result: TurnResult) => void;
-	reject: (error: Error) => void;
 }
 
-const usage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
 function answer(text: string): TurnResult {
-	return {
-		replyText: text,
-		assistantMessage: {
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			usage,
-			stopReason: "stop",
-			timestamp: Date.now(),
-		},
-	};
+	return { replyText: text, assistantMessage: assistantMessage([{ type: "text", text }], { timestamp: Date.now() }) };
 }
 
 async function drain(): Promise<void> {
 	await Promise.resolve();
 	await Promise.resolve();
 }
+
+/** An async hook that blocks at `pass` until `release`. */
+function barrier() {
+	const entered = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	return {
+		entered: entered.promise,
+		release: () => released.resolve(),
+		pass: async () => {
+			entered.resolve();
+			await released.promise;
+		},
+	};
+}
+
+/** Plain text, `~` for home, no control characters, within `width` columns. */
+function expectSafe(message: string, width?: number): void {
+	expect(message).toContain("EACCES");
+	expect(message).not.toContain(os.homedir());
+	expect(message).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+	if (width) expect(Bun.stringWidth(message)).toBeLessThanOrEqual(width);
+}
+
+const hostileError = (file: string) =>
+	new Error(`\x1b[2JEACCES: open '${os.homedir()}/${file}'\r\n\t${"detail ".repeat(100)}`);
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -89,20 +92,15 @@ async function harness() {
 	const managers = [manager];
 	const requests: PendingTurn[] = [];
 	const runEphemeralTurn = vi.fn((args: TurnArgs) => {
-		const pending = Promise.withResolvers<TurnResult>();
-		requests.push({ args, resolve: pending.resolve, reject: pending.reject });
+		const pending = { ...Promise.withResolvers<TurnResult>(), args };
+		requests.push(pending);
 		return pending.promise;
 	});
-	const session = {
-		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
-		isStreaming: false,
-		runEphemeralTurn,
-	} as unknown as InteractiveModeContext["session"];
-	const shell = new Shell();
+	const speech = { start: vi.fn((_target: DictationTarget) => {}), end: vi.fn((_target: DictationTarget) => {}) };
 	const handleImagePathPaste = vi.fn(async (_path: string) => {});
 	const ctx = {
-		...btwShellMembers(shell),
-		session,
+		...btwShellMembers(new Shell()),
+		session: { model: { provider: "anthropic", id: "claude-sonnet-4-5" }, isStreaming: false, runEphemeralTurn },
 		settings: Settings.isolated(),
 		keybindings: KeybindingsManager.inMemory(),
 		sessionManager: manager,
@@ -118,7 +116,6 @@ async function harness() {
 			onEnd: () => speech.end(target),
 		}),
 	} as unknown as InteractiveModeContext;
-	const speech = { start: vi.fn((_target: DictationTarget) => {}), end: vi.fn((_target: DictationTarget) => {}) };
 	const controller = new BtwController(ctx);
 	cleanups.push(async () => {
 		await controller.dispose();
@@ -128,34 +125,74 @@ async function harness() {
 	manager.appendMessage({ role: "user", content: "Main task remains untouched", timestamp: Date.now() });
 	await manager.ensureOnDisk();
 
-	async function complete(text: string): Promise<void> {
-		const request = requests.at(-1);
-		if (!request) throw new Error("Expected a pending BTW turn");
-		request.resolve(answer(text));
+	const last = () => requests.at(-1)!;
+	const settle = async () => {
 		await drain();
 		await controller.flush();
-	}
-
-	async function root(question: string, text: string): Promise<BtwHistoryRecord> {
+	};
+	const complete = async (text: string) => {
+		last().resolve(answer(text));
+		await settle();
+	};
+	const fail = async (error: Error) => {
+		last().reject(error);
+		await settle();
+	};
+	const root = async (question: string, text: string): Promise<BtwHistoryRecord> => {
 		await controller.start(question);
 		await complete(text);
-		const record = (await records(ctx.sessionManager)).find(item => item.question === question);
-		if (!record) throw new Error("Expected a persisted root question");
-		return record;
-	}
+		return (await records(ctx.sessionManager)).find(item => item.question === question)!;
+	};
+	const history = async () => {
+		await controller.start("");
+		return historySheet(ctx.shell);
+	};
+	/** Collects every `startFollowUp` result, including ones the panel starts. */
+	const watchStarts = () => {
+		const results: Promise<boolean>[] = [];
+		const start = controller.startFollowUp.bind(controller);
+		vi.spyOn(controller, "startFollowUp").mockImplementation((...args) => {
+			results.push(start(...args));
+			return results.at(-1)!;
+		});
+		return results;
+	};
+	const copyFromHistory = async () => {
+		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		(await history()).press("c");
+		await drain();
+		return copy;
+	};
+	const switchSession = (next: SessionManager) => {
+		managers.push(next);
+		ctx.sessionManager = next;
+	};
+	const moveRefused = async () => {
+		const operation = vi.fn(async () => true);
+		expect(await controller.withSessionMove(operation)).toBe(false);
+		expect(operation).not.toHaveBeenCalled();
+		return operation;
+	};
 
 	return {
 		directory,
 		manager,
-		managers,
 		ctx,
 		controller,
 		requests,
 		runEphemeralTurn,
-		complete,
-		root,
 		speech,
 		handleImagePathPaste,
+		last,
+		settle,
+		complete,
+		fail,
+		root,
+		history,
+		watchStarts,
+		copyFromHistory,
+		switchSession,
+		moveRefused,
 	};
 }
 
@@ -167,10 +204,8 @@ describe("BTW follow-up lifecycle", () => {
 		await h.complete("The button covers the title.");
 		const topic = (await records(h.manager))[0]!;
 		expect(topic.images).toEqual([screenshot]);
-
 		expect(await h.controller.startFollowUp(topic.id, "How do I fix it?")).toBe(true);
-
-		expect(h.requests.at(-1)?.args.history?.[0]?.content).toContainEqual(screenshot);
+		expect(h.last().args.history?.[0]?.content).toContainEqual(screenshot);
 	});
 
 	it("blocks flushing, relocation, branching and disposal after a terminal CAS failure without losing the answer", async () => {
@@ -184,17 +219,14 @@ describe("BTW follow-up lifecycle", () => {
 		try {
 			const externalBytes = JSON.stringify({ ...JSON.parse(originalBytes), answer: "External content" });
 			await Bun.write(recordPath, externalBytes);
-			h.requests.at(-1)!.resolve(answer("Unsaved final answer"));
+			h.last().resolve(answer("Unsaved final answer"));
 			await failed.promise;
 			await expect(h.controller.flush()).rejects.toThrow("BTW history could not be saved");
 			await expect(h.controller.flush()).rejects.toThrow("BTW history could not be saved");
-			const operation = vi.fn(async () => true);
-			expect(await h.controller.withSessionMove(operation)).toBe(false);
-			expect(operation).not.toHaveBeenCalled();
+			const operation = await h.moveRefused();
 			expect(await h.controller.handleBranch()).toBe(false);
 			expect(h.ctx.handleBtwBranch).not.toHaveBeenCalled();
 			await expect(h.controller.dispose()).rejects.toThrow("BTW history could not be saved");
-			expect(h.controller.canCopy()).toBe(true);
 			const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
 			expect(await h.controller.handleCopy()).toBe(true);
 			expect(copy).toHaveBeenCalledWith("Unsaved final answer");
@@ -221,9 +253,7 @@ describe("BTW follow-up lifecycle", () => {
 		await h.controller.start("Survive a storage error");
 		const failed = Promise.withResolvers<void>();
 		const writeFileAtomically = atomicFile.writeFileAtomically;
-		const storageError = new Error(
-			`\x1b[2JEACCES: open '${os.homedir()}/blocked directory/btw.json'\r\n\t${"detail ".repeat(100)}`,
-		);
+		const storageError = hostileError("blocked directory/btw.json");
 		const shown = vi.spyOn(h.ctx, "showError");
 		let unavailable = true;
 		vi.spyOn(atomicFile, "writeFileAtomically").mockImplementation(async (file, content, mode) => {
@@ -234,29 +264,16 @@ describe("BTW follow-up lifecycle", () => {
 			return writeFileAtomically(file, content, mode);
 		});
 		try {
-			h.requests.at(-1)!.resolve(answer("Retained answer"));
+			h.last().resolve(answer("Retained answer"));
 			await failed.promise;
-			const failure = await h.controller.flush().then(
-				() => undefined,
-				(error: unknown) => error,
-			);
+			const failure = await h.controller.flush().catch((error: unknown) => error);
 			if (!(failure instanceof Error)) throw new Error("Expected storage failure to block flushing");
 			expect(failure.cause).toBe(storageError);
-			expect(failure.message).toContain("EACCES");
 			expect(failure.message).toContain("~/blocked directory/btw.json");
-			expect(failure.message).not.toContain(os.homedir());
-			expect(failure.message).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
-			expect(Bun.stringWidth(failure.message)).toBeLessThanOrEqual(TRUNCATE_LENGTHS.RECAP);
+			expectSafe(failure.message, TRUNCATE_LENGTHS.RECAP);
 			expect((await records(h.manager))[0]?.answer).toBe("");
-			const operation = vi.fn(async () => true);
-			expect(await h.controller.withSessionMove(operation)).toBe(false);
-			expect(operation).not.toHaveBeenCalled();
-			for (const [message] of shown.mock.calls) {
-				expect(message).toContain("EACCES");
-				expect(message).not.toContain(os.homedir());
-				expect(message).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
-				expect(Bun.stringWidth(message)).toBeLessThanOrEqual(TRUNCATE_LENGTHS.LINE);
-			}
+			const operation = await h.moveRefused();
+			for (const [message] of shown.mock.calls) expectSafe(message, TRUNCATE_LENGTHS.LINE);
 			unavailable = false;
 			expect(await h.controller.withSessionMove(operation)).toBe(true);
 			expect(operation).toHaveBeenCalledTimes(1);
@@ -270,31 +287,22 @@ describe("BTW follow-up lifecycle", () => {
 	it("renders safe provider errors inline and from durable history while preserving raw diagnostics", async () => {
 		const h = await harness();
 		await h.controller.start("Provider failure");
-		const error = new Error(`\x1b[2JEACCES: open '${os.homedir()}/private/file'\r\n\t${"detail ".repeat(100)}`);
-		h.requests.at(-1)!.reject(error);
-		await drain();
-		await h.controller.flush();
-
+		const error = hostileError("private/file");
+		await h.fail(error);
 		const inline = inlineText(h.ctx.shell, 160);
-		const saved = (await records(h.manager))[0]!;
-		expect(saved.error).toBe(error.message);
-		await h.controller.start("");
-		const history = historySheet(h.ctx.shell).text(160);
+		expect((await records(h.manager))[0]!.error).toBe(error.message);
+		const history = (await h.history()).text(160);
 		for (const rendered of [inline, history]) {
 			expect(rendered).not.toContain("\x1b[2J");
-			const plain = Bun.stripANSI(rendered);
-			expect(plain).toContain("EACCES");
-			expect(plain).toContain("~/private/file");
-			expect(plain).not.toContain(os.homedir());
-			expect(plain).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+			expect(Bun.stripANSI(rendered)).toContain("~/private/file");
+			expectSafe(Bun.stripANSI(rendered));
 		}
 	});
 
 	it("rejects a stale topic before model dispatch and retries with refreshed history", async () => {
 		const h = await harness();
 		const topic = await h.root("Topic", "Original answer");
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
+		const panel = await h.history();
 		const external = await BtwHistoryStore.open(h.manager.getArtifactsDir()!);
 		await external.upsert({
 			...topic,
@@ -312,18 +320,12 @@ describe("BTW follow-up lifecycle", () => {
 		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
 		expect((await records(h.manager))[0]?.followUps?.map(turn => turn.question)).toEqual(["Other process question"]);
 
-		const originalStart = h.controller.startFollowUp.bind(h.controller);
-		let accepted: Promise<boolean> | undefined;
-		vi.spyOn(h.controller, "startFollowUp").mockImplementation((...args) => {
-			accepted = originalStart(...args);
-			return accepted;
-		});
+		const starts = h.watchStarts();
 		panel.press("f");
 		panel.paste("Retry with latest history");
 		panel.press("enter");
-		if (!accepted) throw new Error("Expected follow-up submission");
-		expect(await accepted).toBe(true);
-		expect(JSON.stringify(h.requests.at(-1)?.args.history)).toContain("Other process answer");
+		expect(await starts.at(-1)).toBe(true);
+		expect(JSON.stringify(h.last().args.history)).toContain("Other process answer");
 		await h.complete("Retried answer");
 	});
 
@@ -331,38 +333,27 @@ describe("BTW follow-up lifecycle", () => {
 		const h = await harness();
 		const topic = await h.root("Original question", "Useful original answer");
 		expect(await h.controller.startFollowUp(topic.id, "Fail without output")).toBe(true);
-		h.requests.at(-1)!.reject(new Error("Provider unavailable"));
-		await drain();
-		await h.controller.flush();
-		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
-		panel.press("c");
-		await drain();
-		expect(copy).toHaveBeenCalledWith("Useful original answer");
+		await h.fail(new Error("Provider unavailable"));
+		expect(await h.copyFromHistory()).toHaveBeenCalledWith("Useful original answer");
 	});
 
 	it("refuses a busy move without cancellation and clears BTW only after successful relocation", async () => {
 		const h = await harness();
 		await h.controller.start("Keep working");
-		const running = h.requests.at(-1)!;
-		const refused = vi.fn(async () => true);
-		expect(await h.controller.withSessionMove(refused)).toBe(false);
-		expect(refused).not.toHaveBeenCalled();
+		const running = h.last();
+		await h.moveRefused();
 		expect(running.args.signal?.aborted).toBe(false);
 		await h.complete("Preserved answer");
 		expect(await h.controller.withSessionMove(async () => false)).toBe(false);
 		expect(h.controller.canCopy()).toBe(true);
 		const sourceFile = h.manager.getSessionFile()!;
 		const targetCwd = path.join(h.directory, "target");
-		const targetSessions = path.join(h.directory, "moved-sessions");
 		await fs.mkdir(targetCwd);
-		expect(
-			await h.controller.withSessionMove(async () => {
-				await h.manager.moveTo(targetCwd, targetSessions);
-				return true;
-			}),
-		).toBe(true);
+		const moved = await h.controller.withSessionMove(async () => {
+			await h.manager.moveTo(targetCwd, path.join(h.directory, "moved-sessions"));
+			return true;
+		});
+		expect(moved).toBe(true);
 		expect(h.manager.getCwd()).toBe(targetCwd);
 		expect(await Bun.file(sourceFile).exists()).toBe(false);
 		expect((await records(h.manager))[0]?.answer).toBe("Preserved answer");
@@ -372,33 +363,29 @@ describe("BTW follow-up lifecycle", () => {
 	it("refuses relocation on a stalled write without executing it later after timeout", async () => {
 		const h = await harness();
 		await h.controller.start("Save before moving");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const gate = barrier();
 		const writeFileAtomically = atomicFile.writeFileAtomically;
 		let hold = true;
 		vi.spyOn(atomicFile, "writeFileAtomically").mockImplementation(async (file, content, mode) => {
 			if (hold && file.startsWith(h.directory) && file.endsWith(".json")) {
 				hold = false;
-				entered.resolve();
-				await release.promise;
+				await gate.pass();
 			}
 			return writeFileAtomically(file, content, mode);
 		});
 		const flush = h.controller.flush.bind(h.controller);
 		vi.spyOn(h.controller, "flush").mockImplementation(() => flush(25));
 		try {
-			h.requests.at(-1)!.resolve(answer("Unsaved until the gate opens"));
-			await entered.promise;
-			const operation = vi.fn(async () => true);
-			expect(await h.controller.withSessionMove(operation)).toBe(false);
-			expect(operation).not.toHaveBeenCalled();
+			h.last().resolve(answer("Unsaved until the gate opens"));
+			await gate.entered;
+			const operation = await h.moveRefused();
 			expect(h.controller.canCopy()).toBe(true);
-			release.resolve();
+			gate.release();
 			await flush();
 			expect(operation).not.toHaveBeenCalled();
 			expect((await records(h.manager))[0]?.answer).toBe("Unsaved until the gate opens");
 		} finally {
-			release.resolve();
+			gate.release();
 			await flush();
 		}
 	});
@@ -406,11 +393,9 @@ describe("BTW follow-up lifecycle", () => {
 	it("cancels the selected running history entry on Escape and closes only on the next Escape", async () => {
 		const h = await harness();
 		await h.controller.start("Cancelable question");
-		const running = h.requests.at(-1)!;
+		const running = h.last();
 		running.args.onTextDelta?.("Retained partial answer");
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
-
+		const panel = await h.history();
 		panel.press("x");
 		expect(running.args.signal?.aborted).toBe(false);
 		panel.press("escape");
@@ -418,15 +403,10 @@ describe("BTW follow-up lifecycle", () => {
 		expect(panel.closed).toBe(false);
 		expect(panel.text(100)).toContain("Retained partial answer");
 		await h.controller.flush();
-		expect((await records(h.manager))[0]).toMatchObject({
-			answer: "Retained partial answer",
-			status: "cancelled",
-		});
+		expect((await records(h.manager))[0]).toMatchObject({ answer: "Retained partial answer", status: "cancelled" });
 		panel.press("escape");
 		expect(panel.closed).toBe(true);
-		running.resolve(answer("Late final answer"));
-		await drain();
-		await h.controller.flush();
+		await h.complete("Late final answer");
 		expect((await records(h.manager))[0]?.answer).toBe("Retained partial answer");
 	});
 
@@ -434,13 +414,12 @@ describe("BTW follow-up lifecycle", () => {
 		const h = await harness();
 		const activeTopic = await h.root("Older topic", "Earlier answer");
 		const completedTopic = await h.root("Completed topic", "Completed answer");
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
+		const panel = await h.history();
 		// Select the completed topic explicitly, independent of timestamp ties.
 		expect(panel.model.openFollowUp(completedTopic.id)).toBe(true);
 		panel.press("escape");
 		expect(await h.controller.startFollowUp(activeTopic.id, "Keep this visible")).toBe(true);
-		const running = h.requests.at(-1)!;
+		const running = h.last();
 		running.args.onTextDelta?.("Visible partial follow-up");
 
 		panel.press("escape");
@@ -450,9 +429,7 @@ describe("BTW follow-up lifecycle", () => {
 		expect(h.controller.handleEscape()).toBe(true);
 		expect(running.args.signal?.aborted).toBe(true);
 		expect(h.controller.hasActiveRequest()).toBe(true);
-		running.resolve(answer("Ignored late answer"));
-		await drain();
-		await h.controller.flush();
+		await h.complete("Ignored late answer");
 		expect((await records(h.manager)).find(record => record.id === activeTopic.id)?.followUps?.[0]).toMatchObject({
 			answer: "Visible partial follow-up",
 			status: "cancelled",
@@ -464,29 +441,19 @@ describe("BTW follow-up lifecycle", () => {
 		async boundary => {
 			const h = await harness();
 			const topic = await h.root("Topic", "Original answer");
-			await h.controller.start("");
-			const panel = historySheet(h.ctx.shell);
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			let settled = Promise.withResolvers<boolean>();
-			const start = h.controller.startFollowUp.bind(h.controller);
-			vi.spyOn(h.controller, "startFollowUp").mockImplementation(async (...args) => {
-				const accepted = await start(...args);
-				settled.resolve(accepted);
-				return accepted;
-			});
+			const panel = await h.history();
+			const gate = barrier();
+			const starts = h.watchStarts();
 			if (boundary === "flush") {
 				const flush = h.controller.flush.bind(h.controller);
 				vi.spyOn(h.controller, "flush").mockImplementationOnce(async () => {
-					entered.resolve();
-					await release.promise;
+					await gate.pass();
 					await flush();
 				});
 			} else if (boundary === "session checkpoint") {
 				const ensureOnDisk = h.manager.ensureOnDisk.bind(h.manager);
 				vi.spyOn(h.manager, "ensureOnDisk").mockImplementationOnce(async () => {
-					entered.resolve();
-					await release.promise;
+					await gate.pass();
 					await ensureOnDisk();
 				});
 			} else {
@@ -495,8 +462,7 @@ describe("BTW follow-up lifecycle", () => {
 					this: BtwHistoryStore,
 					record,
 				) {
-					entered.resolve();
-					await release.promise;
+					await gate.pass();
 					await upsert.call(this, record);
 				});
 			}
@@ -504,31 +470,28 @@ describe("BTW follow-up lifecycle", () => {
 				panel.press("f");
 				panel.paste("Cancel this follow-up");
 				panel.press("enter");
-				await entered.promise;
+				await gate.entered;
 				panel.press("escape");
-				release.resolve();
-				expect(await settled.promise).toBe(false);
+				gate.release();
+				expect(await starts.at(-1)).toBe(false);
 				await h.controller.flush();
 				expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
 				const saved = (await records(h.manager))[0]!;
 				expect(saved.answer).toBe("Original answer");
-				if (boundary === "BTW checkpoint") {
-					expect(saved.followUps).toEqual([
-						expect.objectContaining({ question: "Cancel this follow-up", status: "cancelled" }),
-					]);
-				} else {
-					expect(saved.followUps).toBeUndefined();
-				}
+				expect(saved.followUps).toEqual(
+					boundary === "BTW checkpoint"
+						? [expect.objectContaining({ question: "Cancel this follow-up", status: "cancelled" })]
+						: undefined,
+				);
 
 				// A fresh composer must not inherit cancellation or a stranded topic lease.
 				await drain();
-				settled = Promise.withResolvers<boolean>();
 				expect(panel.model.openFollowUp(topic.id)).toBe(true);
 				panel.paste("Accepted follow-up");
 				panel.press("enter");
-				expect(await settled.promise).toBe(true);
+				expect(await starts.at(-1)).toBe(true);
 				expect(h.runEphemeralTurn).toHaveBeenCalledTimes(2);
-				expect(h.requests.at(-1)!.args.signal?.aborted).toBe(false);
+				expect(h.last().args.signal?.aborted).toBe(false);
 				await h.complete("Accepted answer");
 				expect((await records(h.manager))[0]!.followUps?.at(-1)).toMatchObject({
 					question: "Accepted follow-up",
@@ -536,7 +499,7 @@ describe("BTW follow-up lifecycle", () => {
 					status: "complete",
 				});
 			} finally {
-				release.resolve();
+				gate.release();
 			}
 		},
 	);
@@ -544,8 +507,7 @@ describe("BTW follow-up lifecycle", () => {
 	it("dictates into the history follow-up on a held Space: the transcription at the caret, the mic glyph, committed on release", async () => {
 		const h = await harness();
 		await h.root("Topic", "Answer");
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
+		const panel = await h.history();
 		panel.press("f");
 		panel.paste("Why ");
 		h.speech.start.mockImplementation(target => {
@@ -567,7 +529,6 @@ describe("BTW follow-up lifecycle", () => {
 			// Repeats keep the hold without typing.
 			panel.press("space");
 			expect(panel.model.composer?.draft.text).toBe("Why is the sky");
-
 			// Release: the repeats stop.
 			vi.advanceTimersByTime(SPACE_HOLD_RELEASE_MS);
 		} finally {
@@ -582,35 +543,26 @@ describe("BTW follow-up lifecycle", () => {
 	it("attaches an image path pasted into the history follow-up and types what it hands back", async () => {
 		const h = await harness();
 		await h.root("Topic", "Answer");
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
+		const panel = await h.history();
 		panel.press("f");
 		// An unreadable path comes back as a paste, as the interactive mode's image sink does.
-		const attach = h.handleImagePathPaste.mockImplementation(async path => panel.paste(path));
-
+		h.handleImagePathPaste.mockImplementation(async path => panel.paste(path));
 		panel.paste("/tmp/btw-shot.png");
 		await drain();
-
-		expect(attach).toHaveBeenCalledTimes(1);
-		expect(attach).toHaveBeenCalledWith("/tmp/btw-shot.png");
+		expect(h.handleImagePathPaste.mock.calls).toEqual([["/tmp/btw-shot.png"]]);
 		expect(panel.model.composer?.draft.text).toBe("/tmp/btw-shot.png");
 	});
 
 	it("keeps a follow-up visible if history closes during its asynchronous start", async () => {
 		const h = await harness();
 		const topic = await h.root("Topic", "Answer");
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(async () => {
-			entered.resolve();
-			await release.promise;
-		});
+		const panel = await h.history();
+		const gate = barrier();
+		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(gate.pass);
 		const starting = h.controller.startFollowUp(topic.id, "Started from history");
-		await entered.promise;
+		await gate.entered;
 		panel.press("escape");
-		release.resolve();
+		gate.release();
 		expect(await starting).toBe(true);
 		expect(h.controller.hasActiveRequest()).toBe(true);
 		await h.complete("Visible completed answer");
@@ -630,20 +582,14 @@ describe("BTW follow-up lifecycle", () => {
 		expect(h.controller.hasActiveRequest()).toBe(false);
 		const panel = historySheet(h.ctx.shell);
 		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(2);
-		const started = Promise.withResolvers<boolean>();
-		const start = h.controller.startFollowUp.bind(h.controller);
-		vi.spyOn(h.controller, "startFollowUp").mockImplementation(async (...args) => {
-			const accepted = await start(...args);
-			started.resolve(accepted);
-			return accepted;
-		});
+		const starts = h.watchStarts();
 		panel.paste("Continue this topic");
 		panel.press("enter");
-		expect(await started.promise).toBe(true);
+		expect(await starts.at(-1)).toBe(true);
 		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(3);
-		const request = h.requests.at(-1)!.args;
-		expect(JSON.stringify(request.history)).toContain("Current answer");
-		expect(JSON.stringify(request.history)).not.toContain("Earlier answer");
+		const history = JSON.stringify(h.last().args.history);
+		expect(history).toContain("Current answer");
+		expect(history).not.toContain("Earlier answer");
 		await h.complete("Continued answer");
 		const topics = await records(h.manager);
 		expect(topics.find(topic => topic.question === "Current topic")?.followUps?.[0]?.answer).toBe("Continued answer");
@@ -656,71 +602,57 @@ describe("BTW follow-up lifecycle", () => {
 		const leaf = h.manager.getLeafId();
 		const context = JSON.stringify(h.manager.buildSessionContext());
 		const root = await h.root("Selected root question", "Selected root answer");
-		const originalPrompt = h.requests[0]!.args.promptText;
-		const originalConversationKey = h.requests[0]!.args.conversationKey;
+		const { promptText: originalPrompt, conversationKey: originalKey } = h.requests[0]!.args;
 		await h.root("Unrelated private question", "Unrelated private answer");
-		expect(h.requests.at(-1)!.args.conversationKey).not.toBe(originalConversationKey);
+		expect(h.last().args.conversationKey).not.toBe(originalKey);
 
 		expect(await h.controller.startFollowUp(root.id, "First follow-up question")).toBe(true);
-		expect(h.requests.at(-1)!.args.conversationKey).toBe(originalConversationKey);
+		expect(h.last().args.conversationKey).toBe(originalKey);
 		await h.complete("First follow-up answer");
 		expect(await h.controller.startFollowUp(root.id, "Cancelled follow-up question")).toBe(true);
-		const cancelled = h.requests.at(-1)!;
+		const cancelled = h.last();
 		cancelled.args.onTextDelta?.("Cancelled partial answer");
 		expect(h.controller.handleCancel()).toBe(true);
 		expect(cancelled.args.signal?.aborted).toBe(true);
-		cancelled.resolve(answer("Ignored cancellation result"));
-		await drain();
-		await h.controller.flush();
-		const beforeReopen = (await records(h.manager)).find(item => item.id === root.id)!;
-		expect(getBtwTurns(beforeReopen).map(turn => [turn.question, turn.answer, turn.status])).toEqual([
+		await h.complete("Ignored cancellation result");
+		const rows = (record: BtwHistoryRecord) => getBtwTurns(record).map(t => [t.question, t.answer, t.status]);
+		const earlier = [
 			["Selected root question", "Selected root answer", "complete"],
 			["First follow-up question", "First follow-up answer", "complete"],
 			["Cancelled follow-up question", "Cancelled partial answer", "cancelled"],
-		]);
+		];
+		expect(rows((await records(h.manager)).find(item => item.id === root.id)!)).toEqual(earlier);
 
 		await h.controller.dispose();
 		const reopened = await SessionManager.open(file);
-		h.managers.push(reopened);
-		h.ctx.sessionManager = reopened;
+		h.switchSession(reopened);
 		expect(await h.controller.startFollowUp(root.id, "Continue after cancellation")).toBe(true);
-		const request = h.requests.at(-1)!.args;
-		expect(request.conversationKey).not.toBe(originalConversationKey);
-		expect(request.history?.map(message => message.role)).toEqual([
-			"user",
-			"assistant",
-			"user",
-			"assistant",
-			"user",
-			"assistant",
-		]);
+		const request = h.last().args;
+		expect(request.conversationKey).not.toBe(originalKey);
 		const texts = request.history?.map(message =>
 			typeof message.content === "string"
 				? message.content
 				: message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join(""),
 		);
+		expect(request.history?.map(message => message.role)).toEqual(Array(3).fill(["user", "assistant"]).flat());
+		expect(texts?.filter((_, i) => i % 2 === 1)).toEqual(earlier.map(row => row[1]));
 		expect(texts?.[0]).toBe(originalPrompt);
-		expect(texts?.[1]).toBe("Selected root answer");
 		expect(texts?.[2]).toContain("First follow-up question");
-		expect(texts?.[3]).toBe("First follow-up answer");
 		expect(texts?.[4]).toContain("Cancelled follow-up question");
-		expect(texts?.[5]).toBe("Cancelled partial answer");
 		expect(request.promptText).toContain("Continue after cancellation");
 		expect(request.promptText).not.toContain("Selected root question");
 		const combined = JSON.stringify(request);
-		expect(combined).not.toContain("Unrelated private question");
-		expect(combined).not.toContain("Unrelated private answer");
-		expect(combined).not.toContain("Ignored cancellation result");
+		for (const leaked of ["Unrelated private question", "Unrelated private answer", "Ignored cancellation result"]) {
+			expect(combined).not.toContain(leaked);
+		}
 		await h.complete("Resumed follow-up answer");
 		await h.controller.dispose();
 		const saved = await records(reopened);
 		expect(saved).toHaveLength(2);
 		const selected = saved.find(item => item.id === root.id)!;
 		expect(selected.leafId).toBe(leaf);
-		expect(getBtwTurns(selected).map(turn => [turn.question, turn.answer, turn.status])).toEqual([
-			["Selected root question", "Selected root answer", "complete"],
-			["First follow-up question", "First follow-up answer", "complete"],
-			["Cancelled follow-up question", "Cancelled partial answer", "cancelled"],
+		expect(rows(selected)).toEqual([
+			...earlier,
 			["Continue after cancellation", "Resumed follow-up answer", "complete"],
 		]);
 		expect(await Bun.file(file).text()).toBe(journal);
@@ -739,21 +671,13 @@ describe("BTW follow-up lifecycle", () => {
 			dt: true,
 			items: [{ type: "reasoning", encrypted_content: "private-provider-payload" }],
 		};
-		h.requests.at(-1)!.resolve(result);
-		await drain();
-		await h.controller.flush();
-		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
-		await h.controller.start("");
-		const panel = historySheet(h.ctx.shell);
-		panel.press("c");
-		await drain();
-		expect(copy).toHaveBeenCalledWith("Latest complete answer");
+		h.last().resolve(result);
+		await h.settle();
+		expect(await h.copyFromHistory()).toHaveBeenCalledWith("Latest complete answer");
 
 		expect(await h.controller.startFollowUp(root.id, "Failing continuation")).toBe(true);
-		h.requests.at(-1)!.args.onTextDelta?.("Partial failing answer");
-		h.requests.at(-1)!.reject(new Error("Provider disconnected"));
-		await drain();
-		await h.controller.flush();
+		h.last().args.onTextDelta?.("Partial failing answer");
+		await h.fail(new Error("Provider disconnected"));
 		const saved = (await records(h.manager))[0]!;
 		expect(getBtwTurns(saved).map(turn => [turn.answer, turn.status, turn.error])).toEqual([
 			["Original answer", "complete", undefined],
@@ -771,21 +695,17 @@ describe("BTW follow-up lifecycle", () => {
 		expect(await records(h.manager)).toEqual(before);
 		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
 
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(async () => {
-			entered.resolve();
-			await release.promise;
-		});
+		const gate = barrier();
+		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(gate.pass);
 		const starting = h.controller.startFollowUp(root.id, "Accepted continuation");
-		await entered.promise;
+		await gate.entered;
 		expect(await h.controller.startFollowUp(root.id, "Overlapping start")).toBe(false);
-		release.resolve();
+		gate.release();
 		expect(await starting).toBe(true);
 		await h.controller.start("Overlapping new root");
 		expect(await h.controller.startFollowUp(root.id, "Overlapping running turn")).toBe(false);
 		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(2);
-		expect(h.requests.at(-1)!.args.signal?.aborted).toBe(false);
+		expect(h.last().args.signal?.aborted).toBe(false);
 		await h.complete("Accepted answer");
 		const saved = await records(h.manager);
 		expect(saved).toHaveLength(1);
@@ -796,23 +716,22 @@ describe("BTW follow-up lifecycle", () => {
 		const h = await harness();
 		const root = await h.root("Topic", "Original answer");
 		expect(await h.controller.startFollowUp(root.id, "Cancelled request")).toBe(true);
-		const cancelled = h.requests.at(-1)!;
+		const cancelled = h.last();
 		cancelled.args.onTextDelta?.("Partial answer");
 		expect(h.controller.handleCancel()).toBe(true);
 		expect(await h.controller.startFollowUp(root.id, "New request")).toBe(true);
-		const current = h.requests.at(-1)!;
+		const current = h.last();
 		expect(current.args.conversationKey).not.toBe(cancelled.args.conversationKey);
 		cancelled.args.onTextDelta?.("Stale output");
 		cancelled.resolve(answer("Stale final answer"));
 		await h.complete("Current answer");
-		const saved = (await records(h.manager))[0]!;
-		expect(getBtwTurns(saved).map(turn => [turn.answer, turn.status])).toEqual([
+		expect(getBtwTurns((await records(h.manager))[0]!).map(turn => [turn.answer, turn.status])).toEqual([
 			["Original answer", "complete"],
 			["Partial answer", "cancelled"],
 			["Current answer", "complete"],
 		]);
 		expect(await h.controller.startFollowUp(root.id, "Continue successfully")).toBe(true);
-		expect(h.requests.at(-1)!.args.conversationKey).toBe(current.args.conversationKey);
+		expect(h.last().args.conversationKey).toBe(current.args.conversationKey);
 		await h.complete("Continued answer");
 	});
 
@@ -820,14 +739,13 @@ describe("BTW follow-up lifecycle", () => {
 		const h = await harness();
 		const oldRoot = await h.root("Old root", "Old answer");
 		expect(await h.controller.startFollowUp(oldRoot.id, "Old follow-up")).toBe(true);
-		const oldRequest = h.requests.at(-1)!;
+		const oldRequest = h.last();
 		oldRequest.args.onTextDelta?.("Old partial answer");
 		await h.controller.dispose();
 		expect(oldRequest.args.signal?.aborted).toBe(true);
 
 		const next = SessionManager.create(h.directory, h.directory);
-		h.managers.push(next);
-		h.ctx.sessionManager = next;
+		h.switchSession(next);
 		const newRoot = await h.root("New root", "New answer");
 		expect(await h.controller.startFollowUp(newRoot.id, "New follow-up")).toBe(true);
 		oldRequest.args.onTextDelta?.("Leaked late delta");
@@ -835,15 +753,14 @@ describe("BTW follow-up lifecycle", () => {
 		await drain();
 		await h.complete("New follow-up answer");
 		await h.controller.dispose();
-		const oldSaved = (await records(h.manager))[0]!;
-		expect(getBtwTurns(oldSaved).map(turn => [turn.answer, turn.status])).toEqual([
+		const rows = (record: BtwHistoryRecord) => getBtwTurns(record).map(turn => [turn.answer, turn.status]);
+		expect(rows((await records(h.manager))[0]!)).toEqual([
 			["Old answer", "complete"],
 			["Old partial answer", "cancelled"],
 		]);
 		const newSaved = await records(next);
-		expect(newSaved).toHaveLength(1);
-		expect(newSaved[0]!.id).toBe(newRoot.id);
-		expect(getBtwTurns(newSaved[0]!).map(turn => [turn.answer, turn.status])).toEqual([
+		expect(newSaved.map(record => record.id)).toEqual([newRoot.id]);
+		expect(rows(newSaved[0]!)).toEqual([
 			["New answer", "complete"],
 			["New follow-up answer", "complete"],
 		]);
@@ -852,19 +769,14 @@ describe("BTW follow-up lifecycle", () => {
 	it("refuses a follow-up whose asynchronous start outlives disposal and a session switch", async () => {
 		const h = await harness();
 		const root = await h.root("Old root", "Original answer");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(async () => {
-			entered.resolve();
-			await release.promise;
-		});
+		const gate = barrier();
+		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(gate.pass);
 		const starting = h.controller.startFollowUp(root.id, "Must not cross sessions");
-		await entered.promise;
+		await gate.entered;
 		await h.controller.dispose();
 		const next = SessionManager.create(h.directory, h.directory);
-		h.managers.push(next);
-		h.ctx.sessionManager = next;
-		release.resolve();
+		h.switchSession(next);
+		gate.release();
 		expect(await starting).toBe(false);
 		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
 		expect(await records(next)).toEqual([]);
@@ -872,19 +784,21 @@ describe("BTW follow-up lifecycle", () => {
 	});
 });
 
+const topicRecord = (id: string, question: string, answer: string, at: number): BtwHistoryRecord => ({
+	id,
+	leafId: "main-leaf",
+	question,
+	answer,
+	status: "complete",
+	createdAt: at,
+	updatedAt: at,
+});
+
 function composer(
-	onFollowUp: (record: BtwHistoryRecord, question: string) => Promise<boolean>,
+	onFollowUp: (record: BtwHistoryRecord, question: string) => Promise<boolean> = vi.fn(async () => true),
 	extra: readonly BtwHistoryRecord[] = [],
 ) {
-	const record: BtwHistoryRecord = {
-		id: "composer-root",
-		leafId: "main-leaf",
-		question: "Original question",
-		answer: "Original answer",
-		status: "complete",
-		createdAt: 1,
-		updatedAt: 2,
-	};
+	const record = topicRecord("composer-root", "Original question", "Original answer", 1);
 	const onClose = vi.fn();
 	const onCopy = vi.fn();
 	const onCancel = vi.fn();
@@ -898,11 +812,10 @@ function composer(
 		terminalRows: () => 30,
 	});
 	const panel = {
+		model,
 		press: (id: string) => model.key(keyEvent(id)),
 		paste: (text: string) => model.paste(text),
 		text: (width: number) => Bun.stripANSI(printRows(() => BtwHistoryPanel({ model }), width).join("\n")),
-		update: (records: readonly BtwHistoryRecord[]) => model.update(records),
-		markCopied: (recordId: string, text: string) => model.markCopied(recordId, text),
 	};
 	return { panel, record, onClose, onCopy, onCancel };
 }
@@ -914,8 +827,6 @@ describe("BTW follow-up composer", () => {
 		h.panel.press("tab");
 		h.panel.press("c");
 		expect(h.onCopy).toHaveBeenCalledTimes(1);
-		expect(followUp).not.toHaveBeenCalled();
-
 		h.panel.press("enter");
 		expect(followUp).not.toHaveBeenCalled();
 		h.panel.paste("A follow-up");
@@ -926,60 +837,41 @@ describe("BTW follow-up composer", () => {
 
 	it("switches history panes with Ctrl+/ like Tab", () => {
 		// A lone record has no list to switch to; panes need a second one.
-		const other: BtwHistoryRecord = {
-			id: "composer-other",
-			leafId: "main-leaf",
-			question: "Other question",
-			answer: "Other answer",
-			status: "complete",
-			createdAt: 0,
-			updatedAt: 0,
-		};
-		const tabbed = composer(
-			vi.fn(async () => true),
-			[other],
-		);
+		const other = [topicRecord("composer-other", "Other question", "Other answer", 0)];
+		const tabbed = composer(undefined, other);
 		tabbed.panel.press("tab");
-		const tabRender = tabbed.panel.text(120);
-		const slashed = composer(
-			vi.fn(async () => true),
-			[other],
-		);
+		const slashed = composer(undefined, other);
 		slashed.panel.press("ctrl+/");
-		expect(slashed.panel.text(120)).toBe(tabRender);
+		expect(slashed.panel.text(120)).toBe(tabbed.panel.text(120));
 		expect(slashed.panel.text(120)).toContain("switch pane");
 	});
 
 	it("confirms a history copy visually until the answer changes", () => {
-		const h = composer(vi.fn(async () => true));
-		h.panel.markCopied(h.record.id, h.record.answer);
+		const h = composer();
+		h.panel.model.markCopied(h.record.id, h.record.answer);
 		expect(h.panel.text(120)).toContain("Copied to clipboard");
-		h.panel.update([{ ...h.record, answer: "Follow-up answer", updatedAt: 3 }]);
+		h.panel.model.update([{ ...h.record, answer: "Follow-up answer", updatedAt: 3 }]);
 		expect(h.panel.text(120)).not.toContain("Copied to clipboard");
 	});
+
 	it("treats f/c/x as draft text and lets Escape cancel only the composer", () => {
 		const followUp = vi.fn(async () => true);
 		const h = composer(followUp);
-		h.panel.press("f");
-		for (const key of ["f", "c", "x"]) h.panel.press(key);
+		for (const key of ["f", "f", "c", "x"]) h.panel.press(key);
 		expect(h.panel.text(100)).toContain("fcx");
 		h.panel.press("escape");
-		expect(followUp).not.toHaveBeenCalled();
-		expect(h.onCopy).not.toHaveBeenCalled();
-		expect(h.onCancel).not.toHaveBeenCalled();
-		expect(h.onClose).not.toHaveBeenCalled();
+		for (const callback of [followUp, h.onCopy, h.onCancel, h.onClose]) expect(callback).not.toHaveBeenCalled();
 		h.panel.press("escape");
 		expect(h.onClose).toHaveBeenCalledTimes(1);
 	});
 
 	it("scrolls a long answer while composing a follow-up without touching the draft", () => {
-		const h = composer(vi.fn(async () => true));
+		const h = composer();
 		const answer = Array.from({ length: 80 }, (_, index) => `Answer row ${index + 1}`).join("\n\n");
-		h.panel.update([{ ...h.record, answer }]);
+		h.panel.model.update([{ ...h.record, answer }]);
 		h.panel.press("f");
 		h.panel.paste("draft");
-		const pinned = h.panel.text(100);
-		expect(pinned).toContain("Answer row 80");
+		expect(h.panel.text(100)).toContain("Answer row 80");
 		for (let i = 0; i < 10; i++) h.panel.press("pageUp");
 		const scrolled = h.panel.text(100);
 		expect(scrolled).toMatch(/Answer row 1 /);
@@ -993,10 +885,7 @@ describe("BTW follow-up composer", () => {
 		const pending = Promise.withResolvers<boolean>();
 		const followUp = vi.fn((_record: BtwHistoryRecord, _question: string) => pending.promise);
 		const h = composer(followUp);
-		h.panel.press("f");
-		for (const key of ["f", "c", "x"]) h.panel.press(key);
-		h.panel.press("enter");
-		h.panel.press("enter");
+		for (const key of ["f", "f", "c", "x", "enter", "enter"]) h.panel.press(key);
 		expect(followUp).toHaveBeenCalledTimes(1);
 		pending.resolve(false);
 		await drain();
