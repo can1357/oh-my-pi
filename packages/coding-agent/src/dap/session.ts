@@ -456,10 +456,11 @@ export class DapSessionManager {
 		command: string,
 		args: unknown,
 		prepare: (session: DapSession) => void,
-		apply: (session: DapSession, breakpoints: DapBreakpoint[] | undefined) => void,
+		apply: ((session: DapSession, breakpoints: DapBreakpoint[] | undefined) => void) | undefined,
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
-	): Promise<void> {
+	): Promise<DapBreakpoint[] | undefined> {
+		let originBreakpoints: DapBreakpoint[] | undefined;
 		const sessions = this.#getTreeSessions(origin).filter(
 			session => session.status !== "terminated" && session.client.isAlive(),
 		);
@@ -474,7 +475,8 @@ export class DapSessionManager {
 					signal,
 					timeoutMs,
 				);
-				apply(origin, response?.breakpoints);
+				originBreakpoints = response?.breakpoints;
+				apply?.(origin, originBreakpoints);
 			},
 			signal,
 		);
@@ -493,7 +495,7 @@ export class DapSessionManager {
 									signal,
 									timeoutMs,
 								);
-								apply(session, response?.breakpoints);
+								apply?.(session, response?.breakpoints);
 							},
 							signal,
 						);
@@ -506,6 +508,17 @@ export class DapSessionManager {
 					}
 				}),
 		);
+		return originBreakpoints;
+	}
+
+	/** The active session, `file` normalized, and a copy of the root session's breakpoints in it minus any at `line`. */
+	#sourceBreakpointsExcept(file: string, line: number) {
+		const session = this.#touchActiveSession();
+		const sourcePath = normalizePath(file);
+		const current = Array.from(this.#getRootSession(session).breakpoints.get(sourcePath) ?? []).filter(
+			entry => entry.line !== line,
+		);
+		return { session, sourcePath, current };
 	}
 
 	async setBreakpoint(
@@ -515,20 +528,14 @@ export class DapSessionManager {
 		signal?: AbortSignal,
 		timeoutMs: number = 30_000,
 	) {
-		const session = this.#touchActiveSession();
-		const sourcePath = normalizePath(file);
-		const root = this.#getRootSession(session);
-		const current = Array.from(root.breakpoints.get(sourcePath) ?? []).filter(entry => entry.line !== line);
+		const { session, sourcePath, current } = this.#sourceBreakpointsExcept(file, line);
 		current.push({ verified: false, line, condition });
 		current.sort((left, right) => left.line - right.line);
 		return this.#syncSourceBreakpoints(session, sourcePath, current, signal, timeoutMs);
 	}
 
 	async removeBreakpoint(file: string, line: number, signal?: AbortSignal, timeoutMs: number = 30_000) {
-		const session = this.#touchActiveSession();
-		const sourcePath = normalizePath(file);
-		const root = this.#getRootSession(session);
-		const current = Array.from(root.breakpoints.get(sourcePath) ?? []).filter(entry => entry.line !== line);
+		const { session, sourcePath, current } = this.#sourceBreakpointsExcept(file, line);
 		return this.#syncSourceBreakpoints(session, sourcePath, current, signal, timeoutMs);
 	}
 
@@ -658,18 +665,14 @@ export class DapSessionManager {
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 	) {
-		const args = { breakpoints: current } satisfies DapSetInstructionBreakpointsArguments;
-		let responseBreakpoints: DapBreakpoint[] | undefined;
-		await this.#syncBreakpointTree(
+		const responseBreakpoints = await this.#syncBreakpointTree(
 			session,
 			"setInstructionBreakpoints",
-			args,
+			{ breakpoints: current } satisfies DapSetInstructionBreakpointsArguments,
 			target => {
 				target.instructionBreakpoints = current.map(entry => ({ ...entry }));
 			},
-			(target, response) => {
-				if (target === session) responseBreakpoints = response;
-			},
+			undefined,
 			signal,
 			timeoutMs,
 		);
@@ -729,18 +732,14 @@ export class DapSessionManager {
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 	) {
-		const args = { breakpoints: current } satisfies DapSetDataBreakpointsArguments;
-		let responseBreakpoints: DapBreakpoint[] | undefined;
-		await this.#syncBreakpointTree(
+		const responseBreakpoints = await this.#syncBreakpointTree(
 			session,
 			"setDataBreakpoints",
-			args,
+			{ breakpoints: current } satisfies DapSetDataBreakpointsArguments,
 			target => {
 				target.dataBreakpoints = current.map(entry => ({ ...entry }));
 			},
-			(target, response) => {
-				if (target === session) responseBreakpoints = response;
-			},
+			undefined,
 			signal,
 			timeoutMs,
 		);
