@@ -1,13 +1,22 @@
 /** `gitlab` — glab CLI dispatch: projects, files, MRs, discussions, search, checkout/push, CI pipelines. */
 import type { ReactNode } from "react";
-import { Badge, Kv, KvGrid, Note, Output, ResultText, Row } from "../parts";
-import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, isRecord, normalizeWs, num, shortenPath, str, truncate } from "../util";
-import { ArgsGrid, shortSha } from "./github";
+import { Badge, Row } from "../parts";
+import { isRecord, num, str, truncate } from "../util";
+import {
+	CreateSalient,
+	ciTone,
+	createForgeRenderer,
+	FailedLogTail,
+	formatIdList,
+	SalientPair,
+	SearchSalient,
+	shortSha,
+} from "./forge";
 
 const SUCCESS_STATUSES: Record<string, true> = { success: true, skipped: true, manual: true };
 const FAILURE_STATUSES: Record<string, true> = { failed: true, canceled: true };
 const RUNNING_STATUSES: Record<string, true> = { running: true };
+const PIPELINE_STATUSES = { success: SUCCESS_STATUSES, failure: FAILURE_STATUSES, running: RUNNING_STATUSES };
 
 function mrId(value: string): string | null {
 	const trimmed = value.trim();
@@ -19,32 +28,10 @@ function mrId(value: string): string | null {
 	return truncate(trimmed, 40);
 }
 
-function formatMr(mr: unknown): string | null {
-	if (typeof mr === "string") return mrId(mr);
-	if (!Array.isArray(mr)) return null;
-	const parts: string[] = [];
-	for (const item of mr) {
-		if (typeof item !== "string") continue;
-		const id = mrId(item);
-		if (id) parts.push(id);
-	}
-	if (parts.length === 0) return null;
-	if (parts.length > 3) return `${parts.slice(0, 3).join(", ")}, +${parts.length - 3} more`;
-	return parts.join(", ");
-}
-
 function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 	const op = str(args.op) ?? "";
 	const repo = str(args.repo) ?? str(args.group);
-	if (op.startsWith("search_")) {
-		const query = str(args.query);
-		return (
-			<>
-				{query && <span className="tv-pattern">{truncate(normalizeWs(query), 60)}</span>}
-				{repo && <span className="tv-muted">{repo}</span>}
-			</>
-		);
-	}
+	if (op.startsWith("search_")) return <SearchSalient args={args} repo={repo} />;
 	if (
 		op === "mr_checkout" ||
 		op === "mr_push" ||
@@ -53,22 +40,12 @@ function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 		op === "mr_note" ||
 		op === "mr_discussion_resolve"
 	) {
-		const target = formatMr(args.mr) ?? str(args.ref);
-		return (
-			<>
-				{target && <span>{target}</span>}
-				{repo && <span className="tv-muted">{repo}</span>}
-			</>
-		);
+		return <SalientPair primary={formatIdList(args.mr, mrId) ?? str(args.ref)} muted={repo} />;
 	}
-	if (op === "mr_create") {
-		const title = str(args.title);
-		if (title) return <span>{truncate(normalizeWs(title), 60)}</span>;
-		return args.fill === true ? <span className="tv-muted">fill from commits</span> : null;
-	}
+	if (op === "mr_create") return <CreateSalient args={args} />;
 	if (op === "pipeline_watch" || op === "pipeline_view") {
 		const pipeline = str(args.pipeline);
-		const mr = formatMr(args.mr);
+		const mr = formatIdList(args.mr, mrId);
 		const ref = str(args.ref);
 		if (pipeline) return <span>pipeline {truncate(pipeline, 50)}</span>;
 		if (mr) return <span>{mr} pipeline</span>;
@@ -76,12 +53,7 @@ function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 	}
 	if (op === "job_log" || op === "job_retry") {
 		const job = str(args.job);
-		return (
-			<>
-				{job && <span>{truncate(job, 50)}</span>}
-				{repo && <span className="tv-muted">{repo}</span>}
-			</>
-		);
+		return <SalientPair primary={job && truncate(job, 50)} muted={repo} />;
 	}
 	const path = str(args.path);
 	const ref = str(args.ref);
@@ -90,15 +62,6 @@ function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 			{path && <span>{truncate(path, 50)}</span>}
 			{repo && <span className="tv-muted">{repo}</span>}
 			{ref && <span className="tv-muted">{ref}</span>}
-		</>
-	);
-}
-
-function Summary(props: ToolRenderProps): ReactNode {
-	const op = str(props.args.op);
-	return (
-		<>
-			{op ? <Badge tone="accent">{op}</Badge> : <Badge tone="warn">no op</Badge>} <Salient args={props.args} />
 		</>
 	);
 }
@@ -125,14 +88,7 @@ function WatchView({ watch }: { watch: Record<string, unknown> }): ReactNode {
 	const note = str(watch.note);
 	const jobs = Array.isArray(watch.jobs) ? watch.jobs : [];
 	const failedLogs = Array.isArray(watch.failedLogs) ? watch.failedLogs : [];
-	const tone =
-		status && SUCCESS_STATUSES[status]
-			? ("ok" as const)
-			: status && FAILURE_STATUSES[status]
-				? ("err" as const)
-				: status && RUNNING_STATUSES[status]
-					? ("warn" as const)
-					: undefined;
+	const tone = ciTone(status, status, PIPELINE_STATUSES);
 
 	return (
 		<>
@@ -168,101 +124,15 @@ function WatchView({ watch }: { watch: Record<string, unknown> }): ReactNode {
 				const stage = str(entry.stage);
 				const jobId = num(entry.jobId);
 				const title = `${jobName}${stage ? ` — ${stage}` : ""}${jobId !== null ? ` #${jobId}` : ""}`;
-				const tail = str(entry.tail);
-				if (!tail || entry.available === false) {
-					return (
-						<Note tone="warn" key={index}>
-							{title}: log tail unavailable
-						</Note>
-					);
-				}
-				return <Output text={tail} maxLines={12} error title={title} key={index} />;
+				return <FailedLogTail title={title} entry={entry} key={index} />;
 			})}
 		</>
 	);
 }
 
-function CheckoutRows({ checkouts }: { checkouts: readonly unknown[] }): ReactNode {
-	return (
-		<div className="tv-list">
-			{checkouts.map((entry, index) => {
-				if (!isRecord(entry)) return null;
-				const mrIid = num(entry.mrIid);
-				const worktree = str(entry.worktreePath);
-				return (
-					<Row k={mrIid !== null ? `!${mrIid}` : "MR"} key={mrIid ?? index}>
-						<span>{str(entry.branch) ?? ""}</span>
-						{worktree && <span className="tv-muted"> {shortenPath(worktree)}</span>}
-						{entry.reused === true && <Badge>reused</Badge>}
-					</Row>
-				);
-			})}
-		</div>
-	);
-}
-
-const DETAIL_KEYS = [
-	"repo",
-	"branch",
-	"worktreePath",
-	"remote",
-	"remoteBranch",
-	"headSha",
-	"pipelineId",
-	"jobId",
-	"status",
-];
-
-function DetailsGrid({ details }: { details: Record<string, unknown> }): ReactNode {
-	const rows: ReactNode[] = [];
-	for (const key of DETAIL_KEYS) {
-		const value = details[key];
-		if (typeof value === "number") {
-			rows.push(
-				<Kv k={key} key={key}>
-					{String(value)}
-				</Kv>,
-			);
-		} else if (typeof value === "string" && value) {
-			const text = key === "worktreePath" ? shortenPath(value) : key === "headSha" ? shortSha(value) : value;
-			rows.push(
-				<Kv k={key} key={key}>
-					{text}
-				</Kv>,
-			);
-		}
-	}
-	if (Array.isArray(details.failedJobs)) {
-		const jobs: string[] = [];
-		for (const job of details.failedJobs) {
-			if (typeof job === "string") jobs.push(job);
-		}
-		if (jobs.length > 0) {
-			rows.push(
-				<Kv k="failedJobs" key="failedJobs">
-					<span className="tv-err-text">{jobs.join(", ")}</span>
-				</Kv>,
-			);
-		}
-	}
-	return rows.length > 0 ? <KvGrid>{rows}</KvGrid> : null;
-}
-
-function Body({ args, result }: ToolRenderProps): ReactNode {
-	const details = detailsRecord(result);
-	const watch = details && isRecord(details.watch) ? details.watch : null;
-	const checkouts = details && Array.isArray(details.checkouts) ? details.checkouts : null;
-	const bodyText = str(args.body);
-	return (
-		<>
-			<ArgsGrid args={args} />
-			{bodyText && <Output text={bodyText} maxLines={8} title="body" />}
-			{watch && <WatchView watch={watch} />}
-			{checkouts && checkouts.length > 0 && <CheckoutRows checkouts={checkouts} />}
-			{details && !watch && <DetailsGrid details={details} />}
-			<ResultText result={result} maxLines={12} lang="markdown" />
-		</>
-	);
-}
-
-export const gitlabRenderer: ToolRenderer = { Summary, Body };
+export const gitlabRenderer = createForgeRenderer({
+	Salient,
+	WatchView,
+	checkout: { idKey: "mrIid", prefix: "!", label: "MR" },
+	detailKeys: ["repo", "branch", "worktreePath", "remote", "remoteBranch", "headSha", "pipelineId", "jobId", "status"],
+});
