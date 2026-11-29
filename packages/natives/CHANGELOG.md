@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, including tool-call arguments as their `JSON.stringify` text.
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
 - Commit creation now accepts `hookSession` to pass the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
 
