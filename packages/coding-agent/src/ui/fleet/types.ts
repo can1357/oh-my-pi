@@ -34,11 +34,12 @@ export const FLEET_RECEIPT_MESSAGE_TYPE = "fleet-receipt";
 /** The custom message type of a draft sent to an addressed agent (display only, never in context). */
 export const FLEET_SENT_MESSAGE_TYPE = "fleet-sent";
 
-/** What a receipt shows (`omp.fleet.receipt`). */
+/** What a finished background agent's receipt shows (`omp.fleet.receipt`). */
 export interface FleetReceiptDetails {
 	/** Unique per receipt: a live-drawn one is not drawn again when the session records it. */
 	readonly fleetId: string;
 	readonly ref: string;
+	/** Always `agent` now; `job` receipts are in sessions recorded before, and are not drawn. */
 	readonly kind: "agent" | "job";
 	readonly name: string;
 	readonly status: "done" | "failed" | "stopped";

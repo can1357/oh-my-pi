@@ -228,7 +228,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<FleetReceiptDetails>).details;
-		return details ? { face: () => <FleetReceipt details={details} /> } : undefined;
+		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<FleetSentDetails>).details;
