@@ -42,6 +42,8 @@ export type TerminalReply =
 			readonly heightPx: number;
 			readonly widthPx: number;
 	  }
+	/** iTerm2 `OSC 1337 ; ReportCellSize = height ; width [; scale] ST`: the cell in points and the backing scale. */
+	| { readonly type: "itermCellSize"; readonly height: number; readonly width: number; readonly scale: number }
 	/** OSC 10/11/12 (`index`) or OSC 4 palette (`index` = 4, `slot`) color reports. */
 	| { readonly type: "color"; readonly index: number; readonly slot?: number; readonly rgb: Rgb | null }
 	/** XTVERSION `DCS > | text ST`. */
@@ -137,6 +139,11 @@ function oscReply(seq: string): TerminalReply {
 	if (color) return { type: "color", index: Number(color[1]), rgb: parseColorSpec(color[2]!) };
 	const palette = /^4;(\d+);(.*)$/s.exec(body);
 	if (palette) return { type: "color", index: 4, slot: Number(palette[1]), rgb: parseColorSpec(palette[2]!) };
+	const itermCell = /^1337;ReportCellSize=([\d.]+);([\d.]+)(?:;([\d.]+))?$/.exec(body);
+	if (itermCell) {
+		const scale = itermCell[3] ? Number(itermCell[3]) : 1;
+		return { type: "itermCellSize", height: Number(itermCell[1]), width: Number(itermCell[2]), scale };
+	}
 	return { type: "other", raw: seq };
 }
 

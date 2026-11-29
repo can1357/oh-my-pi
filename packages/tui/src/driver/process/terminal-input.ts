@@ -256,6 +256,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#forcedImages: boolean;
 	/** The attached tmux client draws SIXEL (asked once). */
 	#tmuxClientSixel: boolean | undefined;
+	/** iTerm2 reported its cell with the backing scale; its `CSI 16 t` answer (points) no longer sets the cell. */
+	#scaledCell = false;
 	// Cursor position.
 	#cpr: PromiseWithResolvers<{ row: number; col: number } | null> | null = null;
 	/** Herdr only: drops an applied in-band report the pty size has not come to match. */
@@ -806,8 +808,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p";
 		// Grapheme clustering (emoji presentation widths); a multiplexer's grid decides those itself.
 		if (!insideMultiplexer(this.#env)) out += "\x1b[?2027$p";
-		// XTVERSION and the cell size in pixels.
+		// XTVERSION and the cell size in pixels. iTerm2 answers `CSI 16 t` in points, so it is also asked
+		// for the cell and backing scale (no passthrough for OSC 1337 inside a multiplexer).
 		out += "\x1b[>0q\x1b[16t";
+		if (this.#identity.id === "iterm2" && !insideMultiplexer(this.#env)) out += "\x1b]1337;ReportCellSize\x1b\\";
 		// XTSMGRAPHICS (SIXEL geometry), when no protocol is known: the one image upgrade a probe makes.
 		if (this.#capabilities.images === null && !this.#forcedImages) out += "\x1b[?2;1;0S";
 		// Structured OSC 99 notifications only once the terminal lists `title` among its payload types.
@@ -1057,8 +1061,17 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			}
 			case "windowSize": {
-				if (reply.unit === "cell" && reply.width > 0 && reply.height > 0) {
+				if (reply.unit === "cell" && reply.width > 0 && reply.height > 0 && !this.#scaledCell) {
 					this.#update({ cell: { w: reply.width, h: reply.height } });
+				}
+				return;
+			}
+			case "itermCellSize": {
+				const w = Math.round(reply.width * reply.scale);
+				const h = Math.round(reply.height * reply.scale);
+				if (w > 0 && h > 0) {
+					this.#scaledCell = true;
+					this.#update({ cell: { w, h } });
 				}
 				return;
 			}
