@@ -538,7 +538,6 @@ fn a_structural_header_requires_a_supported_action_and_one_literal_selector() {
 		("*** Insert Before Block: first\nnew", "for insertion use *** Find"),
 		("*** Insert Block: first\nnew", "for insertion use *** Find"),
 		("*** Replace Block: first\nnew\n*** Insert After\nnew", "already names its action"),
-		("*** Replace Block: first\n*** Find\nx\n*** Replace\ny", "nonempty replacement body"),
 	] {
 		let input = format!("*** Edit File: a.ts\n{body}");
 		assert!(message(&input, "").contains(diagnostic), "{input}");

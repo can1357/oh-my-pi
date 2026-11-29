@@ -547,12 +547,19 @@ fn section_ir(sections: &mut Vec<CompiledSection>) -> &mut Vec<String> {
 	&mut sections.last_mut().expect("section exists").ir
 }
 
+/// Compile one block operation into the current section's IR.
+///
+/// `tail` is how the payload ends when the body runs to it; `None` means the
+/// next header closed the body. An empty Replace Block body closed by a header
+/// deletes the block, like `*** Delete Block:`. At the payload end it may be
+/// truncated output instead: a streaming preview skips it and a final payload
+/// fails rather than delete.
 fn compile_block(
 	sections: &mut Vec<CompiledSection>,
 	action: BlockAction,
 	selector: &str,
 	body: &[String],
-	streaming_tail: bool,
+	tail: Option<Tail>,
 ) -> Result<(), EditError> {
 	if !matches!(action, BlockAction::Replace) && body.iter().any(|line| !line.trim().is_empty()) {
 		return Err(parse_error(format!(
@@ -567,11 +574,11 @@ fn compile_block(
 		BlockAction::Replace => {
 			let text = body.join("\n");
 			if text.is_empty() {
-				return if streaming_tail {
-					Ok(())
-				} else {
-					Err(parse_error(BLOCK_REPLACE_EMPTY))
-				};
+				match tail {
+					Some(Tail::Streaming) => return Ok(()),
+					Some(_) => return Err(parse_error(BLOCK_REPLACE_EMPTY)),
+					None => {},
+				}
 			}
 			let encoded = serde_json::to_string(&text).expect("string serialization");
 			format!("{BLOCK_REPLACE_HEADER}{encoded}")
@@ -690,7 +697,7 @@ fn compile_sections(
 			continue;
 		};
 		if let State::Block { action, selector, body_start } = state {
-			compile_block(&mut sections, action, selector, &lines[body_start..index], false)?;
+			compile_block(&mut sections, action, selector, &lines[body_start..index], None)?;
 			if let Header::Action(next) = header {
 				return Err(parse_error(format!(
 					"Invalid block edit: {} already names its action. Start a new selector before {}.",
@@ -751,7 +758,7 @@ fn compile_sections(
 	}
 	let streaming = tail == Tail::Streaming;
 	if let State::Block { action, selector, body_start } = state {
-		compile_block(&mut sections, action, selector, &lines[body_start..], streaming)?;
+		compile_block(&mut sections, action, selector, &lines[body_start..], Some(tail))?;
 	} else {
 		if matches!(state, State::Find) && !finish_find(&mut find_lines, streaming) {
 			if tail != Tail::ClosedFind || !ignore_stray_find(&mut sections) {

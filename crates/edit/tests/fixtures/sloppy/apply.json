@@ -1969,6 +1969,20 @@
      "a.ts": "log();\n\nif (ok) {\n  f();\n}\nnext();\n"
     }
    }
+   "name": "an empty block replacement closed by the next header deletes the block",
+   "files": {
+    "a.ts": "function unused() {\n  old();\n}\nfunction main() {\n  run();\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: function unused(\n*** Find\n  run();\n*** Replace\n  go();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function main() {\n  go();\n}\n"
+    }
+   }
+  },
+  {
   }
  ]
 }
