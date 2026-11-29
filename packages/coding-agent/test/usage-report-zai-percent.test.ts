@@ -17,7 +17,7 @@ describe("/usage with Z.AI credit quotas", () => {
 		);
 
 		const text = await buildUsageReportText({
-			session: { model: undefined, fetchUsageReports: async () => [report!] },
+			session: { model: undefined, getSessionStats: () => ({}), fetchUsageReports: async () => [report!] },
 		} as never);
 
 		expect(text).toContain("42.00% used");
