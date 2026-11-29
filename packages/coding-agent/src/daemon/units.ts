@@ -136,6 +136,8 @@ interface UnitEntry {
 	moduleRuntime?: ModuleRuntime;
 	/** Connection that registered an `external` unit. */
 	externalConnection?: string;
+	/** A `detach` removed this adopted process while requests may still hold the entry. */
+	removedByDetach?: true;
 	leases: Set<string>;
 	lastUsed: number;
 	idleTimer?: NodeJS.Timeout;
@@ -561,6 +563,7 @@ export class UnitTable {
 	async describe(operation: Op<"describe">): Promise<DaemonResults["describe"]> {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		return { unit: copySnapshot(entry.snapshot), proc: entry.proc };
 	}
 
@@ -593,6 +596,7 @@ export class UnitTable {
 			}
 			created = true;
 		}
+		this.#assertNotDetached(entry);
 		entry.lastUsed = Date.now();
 		let lease: string | undefined;
 		if (request.lease !== false) lease = this.#addLease(entry, connection);
@@ -618,6 +622,7 @@ export class UnitTable {
 				throw error;
 			}
 		}
+		this.#assertNotDetached(entry);
 		return { unit: copySnapshot(entry.snapshot), lease, created };
 	}
 
@@ -632,7 +637,18 @@ export class UnitTable {
 		const entry = this.#resolve(operation.unit);
 		if (operation.generation === undefined || operation.generation === entry.snapshot.generation) {
 			await this.#stopEntry(entry, operation.timeoutMs, "stopped");
+			this.#assertNotDetached(entry);
 		}
+		return { unit: copySnapshot(entry.snapshot) };
+	}
+
+	detach(operation: Op<"detach">): DaemonResults["detach"] {
+		const entry = this.#resolve(operation.unit);
+		if (!entry.snapshot.adopted) throw new Error(`Unit ${entry.snapshot.key} is not an adopted process`);
+		// A stop that already sent TERM may still escalate; do not claim the process was left alone.
+		if (entry.snapshot.state === "stopping") throw new Error(`Unit ${entry.snapshot.key} is already stopping`);
+		this.#removeEntry(entry, "detach");
+		this.#onLivenessChange();
 		return { unit: copySnapshot(entry.snapshot) };
 	}
 
@@ -647,6 +663,7 @@ export class UnitTable {
 		const proc = entry.proc;
 		if (!entry.procRuntime) throw new Error(`Unit ${entry.snapshot.key} is not a supervised process`);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
 			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
 		}
@@ -678,6 +695,7 @@ export class UnitTable {
 	async logs(operation: Op<"logs">, signal?: AbortSignal): Promise<DaemonLogs> {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		const cursor = operation.cursor ?? entry.snapshot.outputBytes;
 		if (operation.follow && entry.snapshot.outputBytes <= cursor && !isTerminal(entry.snapshot.state)) {
 			await this.#waitFor(
@@ -687,6 +705,7 @@ export class UnitTable {
 				signal,
 			);
 			if (signal?.aborted) throw new Error(`Unit ${entry.snapshot.key} logs request cancelled`);
+			this.#assertNotDetached(entry);
 		}
 		const lines = Math.max(1, Math.min(1_000, Math.floor(operation.lines)));
 		const log = entry.procRuntime?.log;
@@ -710,6 +729,7 @@ export class UnitTable {
 	async wait(operation: Op<"wait">, signal?: AbortSignal): Promise<DaemonResults["wait"]> {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		const boundGeneration = entry.snapshot.generation;
 		let pattern: RegExp | undefined;
 		if (operation.pattern) {
@@ -741,6 +761,7 @@ export class UnitTable {
 		};
 		const woke = await this.#waitFor(entry, condition, operation.timeoutMs, signal);
 		if (signal?.aborted) throw new Error(`Unit ${entry.snapshot.key} wait cancelled`);
+		this.#assertNotDetached(entry);
 		if (generationEnded()) {
 			const exit = entry.snapshot.exitCode === undefined ? "" : ` with exit code ${entry.snapshot.exitCode}`;
 			throw new Error(
@@ -758,6 +779,7 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} accepts no input`);
 		await this.#refreshDetached(entry);
+		this.#assertNotDetached(entry);
 		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
 			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
 		}
@@ -829,6 +851,7 @@ export class UnitTable {
 	async attachable(ref: UnitRef): Promise<UnitSnapshot> {
 		const entry = this.#resolve(ref);
 		await entry.ready;
+		this.#assertNotDetached(entry);
 		if (entry.moduleRuntime?.unit) return copySnapshot(entry.snapshot);
 		if (entry.procRuntime && !isTerminal(entry.snapshot.state)) return copySnapshot(entry.snapshot);
 		throw new Error(`Unit ${entry.snapshot.key} does not accept tunnels`);
@@ -1377,7 +1400,9 @@ export class UnitTable {
 			await this.#refreshDetached(existing);
 			if (!isTerminal(existing.snapshot.state)) {
 				await this.#stopEntry(existing, 2_000, "replaced");
-				if (!isTerminal(existing.snapshot.state)) throw new Error(`Service ${request.key} did not stop`);
+				if (!existing.removedByDetach && !isTerminal(existing.snapshot.state)) {
+					throw new Error(`Service ${request.key} did not stop`);
+				}
 			}
 			if (existing.pendingCompletions.length > 0 && !request.replace) {
 				throw new Error(`Service ${request.key} has unacknowledged completion notifications`);
@@ -1547,19 +1572,30 @@ export class UnitTable {
 		this.#onLivenessChange();
 	}
 
-	#removeEntry(entry: UnitEntry): void {
+	#removeEntry(entry: UnitEntry, reason?: "detach"): void {
 		const id = entry.snapshot.id;
 		if (this.#units.get(id) !== entry) return;
+		if (entry.externalConnection === undefined) this.#store.deleteUnit(id);
 		clearTimeout(entry.idleTimer);
-		clearTimeout(entry.procRuntime?.restartTimer);
+		entry.idleTimer = undefined;
+		entry.snapshot.idleAt = undefined;
+		const runtime = entry.procRuntime;
+		clearTimeout(runtime?.restartTimer);
 		this.#units.delete(id);
 		const key = identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key);
 		if (this.#byIdentity.get(key) === entry) this.#byIdentity.delete(key);
-		for (const leaseId of entry.leases) this.#leases.delete(leaseId);
+		for (const leaseId of entry.leases) this.#unlinkLease(leaseId);
 		entry.leases.clear();
-		if (entry.externalConnection === undefined) this.#store.deleteUnit(id);
-		if (entry.procRuntime) {
-			const runtime = entry.procRuntime;
+		entry.snapshot.leases = 0;
+		if (reason === "detach") {
+			entry.removedByDetach = true;
+			entry.pendingCompletions = [];
+			// Retire the polling loop and any log read in flight without settling the process.
+			runtime!.launch++;
+			for (const tunnel of entry.tunnels) tunnel.close();
+			this.#wake(entry);
+		}
+		if (runtime) {
 			void (async () => {
 				await runtime.log?.close();
 				await fsp.rm(unitLogDir(id), { recursive: true, force: true });
@@ -1619,11 +1655,20 @@ export class UnitTable {
 		this.#connectionLeases.delete(connectionId);
 	}
 
-	#dropLease(leaseId: string): void {
+	#unlinkLease(leaseId: string) {
 		const lease = this.#leases.get(leaseId);
+		if (lease) {
+			this.#leases.delete(leaseId);
+			const connectionId = lease.connection.client.connectionId;
+			const leases = this.#connectionLeases.get(connectionId);
+			if (leases?.delete(leaseId) && leases.size === 0) this.#connectionLeases.delete(connectionId);
+		}
+		return lease;
+	}
+
+	#dropLease(leaseId: string): void {
+		const lease = this.#unlinkLease(leaseId);
 		if (!lease) return;
-		this.#leases.delete(leaseId);
-		this.#connectionLeases.get(lease.connection.client.connectionId)?.delete(leaseId);
 		const entry = lease.entry;
 		entry.leases.delete(leaseId);
 		entry.snapshot.leases = entry.leases.size;
@@ -1921,15 +1966,17 @@ export class UnitTable {
 			if (launch !== runtime.launch) return;
 			const logPath = path.join(unitLogDir(entry.snapshot.id), LOG_FILE);
 			let size: number;
+			let raw: string;
 			try {
 				size = (await fsp.stat(logPath)).size;
+				if (launch !== runtime.launch) return;
+				if (size < entry.outputOffset) entry.outputOffset = 0;
+				if (size === entry.outputOffset) return;
+				raw = await Bun.file(logPath).slice(entry.outputOffset, size).text();
 			} catch (error) {
-				if (isEnoent(error)) return;
+				if (launch !== runtime.launch || isEnoent(error)) return;
 				throw error;
 			}
-			if (size < entry.outputOffset) entry.outputOffset = 0;
-			if (size === entry.outputOffset) return;
-			const raw = await Bun.file(logPath).slice(entry.outputOffset, size).text();
 			if (launch !== runtime.launch) return;
 			entry.outputOffset = size;
 			entry.snapshot.outputBytes = size;
@@ -2120,6 +2167,7 @@ export class UnitTable {
 				: undefined;
 		if (completion) entry.pendingCompletions.push(completion);
 		await runtime.log?.close();
+		if (entry.removedByDetach) return;
 		runtime.log = undefined;
 		this.#transition(entry);
 		if (completion) this.#ownerConnections.get(completion.owner)?.connection.send(completion);
@@ -2175,7 +2223,7 @@ export class UnitTable {
 			return;
 		}
 		await this.#refreshDetached(entry);
-		if (isTerminal(entry.snapshot.state)) return;
+		if (entry.removedByDetach || isTerminal(entry.snapshot.state)) return;
 		runtime.stopRequested = true;
 		runtime.stopReason = reason;
 		runtime.notify?.notifier.stop();
@@ -2523,8 +2571,13 @@ export class UnitTable {
 		return entry;
 	}
 
-	/** Resolve after `condition` holds (true) or `timeoutMs`/`signal` end the wait (its last value). */
+	#assertNotDetached(entry: UnitEntry): void {
+		if (entry.removedByDetach) throw new Error(`Unit ${entry.snapshot.key} was detached`);
+	}
+
+	/** Resolve on a match, timeout, cancellation, or detach (false). */
 	#waitFor(entry: UnitEntry, condition: () => boolean, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+		if (entry.removedByDetach) return Promise.resolve(false);
 		if (condition()) return Promise.resolve(true);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		let done = false;
@@ -2534,10 +2587,10 @@ export class UnitTable {
 			entry.waiters.delete(check);
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", finish);
-			resolve(condition());
+			resolve(!entry.removedByDetach && condition());
 		};
 		const check = (): void => {
-			if (condition()) finish();
+			if (entry.removedByDetach || condition()) finish();
 		};
 		entry.waiters.add(check);
 		const timer = setTimeout(finish, Math.max(0, timeoutMs));
