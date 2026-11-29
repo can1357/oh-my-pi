@@ -494,7 +494,8 @@ struct Options {
 	zero_context_groups: bool,
 	/// A context option was given (a count of 0 too, and beside `-o`): as in
 	/// GNU grep, the first group of lines of an input follows the group
-	/// separator when an earlier input selected a line.
+	/// separator when an earlier input selected a line or started a group of
+	/// lines (under `-I`, a file can print lines and then be skipped as binary).
 	separate_inputs:     bool,
 	line_buffered:       bool,
 	binary_files:        BinaryFiles,
@@ -504,16 +505,17 @@ struct Options {
 }
 
 impl Options {
-	/// Writes the group separator and the record terminator after it, and
-	/// returns whether there is a separator (none under
-	/// `--no-group-separator`). The sink and [`FileSearch::publish`] both
-	/// write it through here.
+	/// Writes the group separator and a newline after it, and returns whether
+	/// there is a separator (none under `--no-group-separator`). The sink and
+	/// [`FileSearch::publish`] both write it through here.
 	fn write_group_separator(&self, out: &mut impl Write) -> io::Result<bool> {
 		let Some(separator) = &self.group_separator else {
 			return Ok(false);
 		};
 		out.write_all(separator)?;
-		out.write_all(&[self.record.terminator])?;
+		// GNU grep ends the separator with a newline under `-z` too, where
+		// the records it separates end with NUL.
+		out.write_all(b"\n")?;
 		Ok(true)
 	}
 }
@@ -960,8 +962,9 @@ struct SearchResult {
 	last_end:     Option<u64>,
 	binary_match: bool,
 	/// Whether the input started a group of lines while searched as though no
-	/// earlier input had selected a line (see [`scan`]); its output then
-	/// follows the group separator when one had ([`FileSearch::publish`]).
+	/// earlier input had selected a line or started a group (see [`scan`]); its
+	/// output then follows the group separator when one had
+	/// ([`FileSearch::publish`]).
 	opened_group: bool,
 }
 
@@ -1032,8 +1035,8 @@ struct GrepSink<'a, M: Matcher, W: Write> {
 	result:      SearchResult,
 	after_left:  usize,
 	/// Until the input's first group of lines starts, whether an earlier
-	/// input selected a line, so that the group follows the group separator;
-	/// `None` once it started, and with no context option.
+	/// input selected a line or started a group, so that the group follows the
+	/// group separator; `None` once it started, and with no context option.
 	first_group: Option<bool>,
 }
 
@@ -1138,7 +1141,7 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 	}
 
 	/// Starts the input's first group of lines: after the group separator
-	/// when an earlier input selected a line, else marked for
+	/// when an earlier input selected a line or started a group, else marked for
 	/// [`FileSearch::publish`].
 	fn start_group(&mut self) -> io::Result<()> {
 		match self.first_group.take() {
@@ -1290,19 +1293,21 @@ struct FileSearch {
 
 impl FileSearch {
 	/// Delivers a completed file's buffered output and tracks its errors.
-	/// `grouped` says an earlier input selected a line: a file that started a
-	/// group of lines unaware of it gets the group separator first.
+	/// `grouped` says an earlier input selected a line or started a group of
+	/// lines: a file that started a group of lines unaware of it gets the group
+	/// separator first. It is set once this file did either.
 	fn publish(
 		self,
 		host: &mut Host,
 		out: &mut StreamWriter,
 		had_error: &mut bool,
-		grouped: bool,
+		grouped: &mut bool,
 		opts: &Options,
 	) -> io::Result<bool> {
-		if self.opened_group && grouped {
+		if self.opened_group && *grouped {
 			opts.write_group_separator(out)?;
 		}
+		*grouped |= self.opened_group || matches!(self.matched, Ok(true));
 		if !self.out.is_empty() {
 			out.write_all(&self.out)?;
 		}
@@ -1389,7 +1394,7 @@ impl ScanInput<'_> {
 }
 
 /// Searches raw reads and drains any live output before awaiting more input.
-/// `grouped` says an earlier input selected a line (see
+/// `grouped` says an earlier input selected a line or started a group (see
 /// [`Options::separate_inputs`]). Returns what the search selected and
 /// printed, also when an error ended it early, with that error.
 #[allow(clippy::too_many_arguments)]
@@ -1693,9 +1698,9 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 }
 
 /// Recursively searches a directory operand ([`exec::adaptive`]: inline, then on parallel workers), pruning
-/// excluded directories and writing each file's output in path order. `grouped` says an input of an earlier
-/// operand selected a line; the parallel searches run as if none had, and each file that starts a group of
-/// lines gets its separator as its output is written.
+/// excluded directories and writing each file's output in path order. `grouped` says an earlier input selected a
+/// line or started a group of lines, and is set as the directory's files do; the parallel searches run as if none
+/// had, and each file that starts a group of lines gets its separator as its output is written.
 #[allow(clippy::too_many_arguments)]
 async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 	host: &mut Host,
@@ -1707,7 +1712,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 	rules: &PathRules,
 	follow_links: bool,
 	outer: &Arc<AtomicBool>,
-	grouped: bool,
+	grouped: &mut bool,
 	out: &mut StreamWriter,
 	had_error: &mut bool,
 ) -> io::Result<bool> {
@@ -1762,8 +1767,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 	if opts.line_buffered {
 		let mut worker = shared.worker();
 		for index in 0..count {
-			let grouped = grouped || any;
-			let found = shared.search_listed(&mut worker, index, Some((host, out)), grouped).await;
+			let found = shared.search_listed(&mut worker, index, Some((host, out)), *grouped).await;
 			any |= found.publish(host, out, had_error, grouped, opts)?;
 			host.sync_output().await?;
 			if opts.quiet && any {
@@ -1786,7 +1790,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 		}
 	});
 	while let Some(found) = results.next().await {
-		match found.publish(host, out, had_error, grouped || any, opts) {
+		match found.publish(host, out, had_error, grouped, opts) {
 			Ok(matched) => any |= matched,
 			Err(error) => {
 				failed = Some(error);
@@ -2078,6 +2082,10 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 	let (_guard, outer) = HaltGuard::new();
 	let mut out = host.stdout_writer();
 	let mut any_match = false;
+	// Whether an input selected a line or started a group of lines: the next
+	// input's first group follows the group separator. Apart from `any_match`
+	// because a file `-I` skips as binary after it printed lines selected none.
+	let mut grouped = false;
 	let mut had_error = false;
 
 	for operand in files {
@@ -2104,10 +2112,11 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 				continue;
 			}
 			let display = input_name.as_encoded_bytes();
-			let (result, searched) = search_stdin(host, matcher, &builder, display, opts, any_match, &mut out).await;
+			let (result, searched) = search_stdin(host, matcher, &builder, display, opts, grouped, &mut out).await;
 			// The lines selected before an error count too: the next input's
 			// first group follows a separator.
 			any_match |= result.count != 0;
+			grouped |= result.count != 0 || result.opened_group;
 			match searched {
 				Ok(()) => {
 					let _ = result.report_binary(&mut host.stderr, display);
@@ -2141,7 +2150,7 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 							rules,
 							follow_links,
 							&outer,
-							any_match,
+							&mut grouped,
 							&mut out,
 							&mut had_error,
 						)
@@ -2178,7 +2187,6 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 					opts:     opts.clone(),
 					stdout:   host.stdout_file(),
 				};
-				let grouped = any_match;
 				let found = if opts.line_buffered {
 					shared.search(&mut shared.worker(), &resolved, Some((host, &mut out)), grouped).await
 				} else {
@@ -2193,7 +2201,7 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 						Err(join) => std::panic::resume_unwind(join.into_panic()),
 					}
 				};
-				match found.publish(host, &mut out, &mut had_error, grouped, opts) {
+				match found.publish(host, &mut out, &mut had_error, &mut grouped, opts) {
 					Ok(matched) => any_match |= matched,
 					Err(_) => return crate::host::SIGPIPE_EXIT_CODE,
 				}
@@ -2396,7 +2404,7 @@ mod tests {
 	use crate::openfile as openfiles;
 	use crate::host::{Host, run_async_util, run_caught_async};
 	#[cfg(unix)]
-	use crate::host::tree_with_sparse_file;
+	use crate::host::{Invocation, run_async_utility, tree_with_sparse_file};
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn path_separator_rewrites_the_native_separator_on_windows() {
@@ -3499,8 +3507,9 @@ mod tests {
 	/// earlier input selected a line, even one that printed nothing (`-o`, a
 	/// binary file) and even where the two groups' lines would be adjacent;
 	/// an input that selects nothing adds none, and `-c`, `-l` and `-L` print
-	/// none. Each answer is GNU grep 3.11's, measured in the C and C.UTF-8
-	/// locales. Under `-r` the files of a directory are in path order.
+	/// none. Under `-z` the separator ends with a newline, though the records
+	/// end with NUL. Each answer is GNU grep 3.11's, measured in the C and
+	/// C.UTF-8 locales. Under `-r` the files of a directory are in path order.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn context_groups_of_different_inputs_are_separated() {
 		let tree = tempfile::tempdir().unwrap();
@@ -3514,6 +3523,10 @@ mod tests {
 			("dsep/1", b"a\nb\nc\n"),
 			("dsep/2", b"a\nb\nc\n"),
 			("dsep2/f", b"b\n"),
+			("zabc", b"a\0b\0c\0"),
+			("ztwog", b"b\0x\0y\0z\0b\0"),
+			("dz/1", b"a\0b\0c\0"),
+			("dz/2", b"a\0b\0c\0"),
 		] {
 			let path = tree.path().join(name);
 			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3524,6 +3537,7 @@ mod tests {
 		let stdin = "(standard input):b\n(standard input)-c\n";
 		let sep = std::path::MAIN_SEPARATOR_STR;
 		let dirs = &"dsep/1:b\ndsep/1-c\n--\ndsep/2:b\ndsep/2-c\n".replace('/', sep);
+		let zdirs = &"dz/1:b\0dz/1-c\0--\ndz/2:b\0dz/2-c\0".replace('/', sep);
 		// Standard input holds the lines of `abc`. Each row exits 0 and writes
 		// nothing to stderr.
 		for (args, want) in [
@@ -3551,6 +3565,9 @@ mod tests {
 			(&["-A1", "--group-separator=XX", "b", "abc", "abc"], "abc:b\nabc-c\nXX\nabc:b\nabc-c\n"),
 			(&["-A1", "--group-separator=", "b", "abc", "abc"], "abc:b\nabc-c\n\nabc:b\nabc-c\n"),
 			(&["-A1", "--no-group-separator", "b", "abc", "abc"], "abc:b\nabc-c\nabc:b\nabc-c\n"),
+			(&["-z", "-A1", "b", "zabc", "zabc"], "zabc:b\0zabc-c\0--\nzabc:b\0zabc-c\0"),
+			(&["-z", "-A1", "b", "ztwog"], "b\0x\0--\nb\0"),
+			(&["-z", "-r", "-A1", "b", "dz"], zdirs),
 			(&["b", "abc", "abc"], "abc:b\nabc:b\n"),
 			(&["-o", "b", "abc", "abc"], "abc:b\nabc:b\n"),
 			(&["-o", "-A1", "b", "abc", "abc"], "abc:b\n--\nabc:b\n"),
@@ -3584,72 +3601,147 @@ mod tests {
 		}
 	}
 
-	/// Failure: under `-r -I`, a file whose NUL comes after its first read
-	/// printed the lines before the NUL with no `--` in front, though an
-	/// earlier file had selected a line: skipping the file as binary also
-	/// dropped the mark that it had started a group. GNU grep 3.11 prints these
-	/// lines and separators and exits 0, measured in the C and C.UTF-8
-	/// locales, with the files in the order it reads the directory.
+	/// Failure: under `-I`, a file whose NUL comes after its first read printed
+	/// the lines before the NUL, then was skipped as binary, which dropped both
+	/// its lines' place among the groups and its selected lines: under `-r`
+	/// those lines had no `--` in front though an earlier file had selected a
+	/// line, and the lines of the inputs after it had no `--` in front either.
+	/// Each answer is GNU grep 3.11's, measured in the C and C.UTF-8 locales;
+	/// under `-r` the files of a directory are in path order.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_file_skipped_as_binary_after_printing_keeps_its_group_separator() {
 		let tree = tempfile::tempdir().unwrap();
 		let late_nul = [&b"b\n"[..], &b"x\n".repeat(600_000)[..], b"\0\nb\n"].concat();
-		std::fs::create_dir(tree.path().join("ipqr")).unwrap();
-		for (name, text) in [("p", &b"a\nb\nc\n"[..]), ("q", &late_nul[..]), ("r", b"a\nb\nc\n")] {
-			std::fs::write(tree.path().join("ipqr").join(name), text).unwrap();
-		}
-		let want = "ipqr/p:b\nipqr/p-c\n--\nipqr/q:b\nipqr/q-x\n--\nipqr/r:b\nipqr/r-c\n"
-			.replace('/', std::path::MAIN_SEPARATOR_STR);
-		let args = ["-r", "-I", "-A1", "b", "ipqr"];
-		let (code, capture) = run_async_util::<Grep>(&args, "", tree.path()).await;
-		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, want.as_str(), ""), "{args:?}");
-	}
-
-	/// Failure: a file whose search failed after it printed a line lost its
-	/// place among the groups: under `-r` its lines had no `--` in front, and
-	/// no input after it was separated from it. Each failing input here prints
-	/// `b`, then stops at its line of more than 256 MiB. GNU grep reads a line
-	/// of any length, so these answers are its rule, not a measurement: the
-	/// lines an input printed before it stopped keep the group separators
-	/// around them, as any input's lines do. GNU keeps that rule after a read
-	/// error (measured: on a terminal whose other side closes after `b\nx\n`,
-	/// `grep -A0 b abc tty abc` prints `abc:b`, `--`, `tty:b`, `--`, `abc:b`
-	/// and exits 2). The status and the message are the builtin's line limit.
-	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
-	async fn a_search_that_fails_after_printing_keeps_its_group_separators() {
-		use std::os::unix::fs::FileExt as _;
-
-		let tree = tree_with_sparse_file();
-		let big = tree.path().join("big");
-		let file = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
-		file.write_all_at(b"b\n", 0).unwrap();
-		for (name, text) in [("abc", "a\nb\nc\n"), ("d/1", "a\nb\nc\n"), ("d/3", "a\nb\nc\n"), ("e/2", "b\n")] {
+		for (name, text) in [
+			("ipqr/p", &b"a\nb\nc\n"[..]),
+			("ipqr/q", &late_nul[..]),
+			("ipqr/r", b"a\nb\nc\n"),
+			("iq/1", &late_nul[..]),
+			("iq/2", b"a\nb\nc\n"),
+		] {
 			let path = tree.path().join(name);
 			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 			std::fs::write(path, text).unwrap();
 		}
-		std::fs::hard_link(&big, tree.path().join("d/2")).unwrap();
-		std::fs::hard_link(&big, tree.path().join("e/1")).unwrap();
-		let limit = |name: &str| format!("grep: {name}: line longer than 256 MiB, not searched\n");
-		for (args, want, failed) in [
-			(&["-a", "-A0", "b", "big", "abc"][..], "big:b\n--\nabc:b\n", "big"),
-			(&["--line-buffered", "-a", "-A0", "b", "big", "abc"], "big:b\n--\nabc:b\n", "big"),
-			(&["-r", "-a", "-A0", "b", "d"], "d/1:b\n--\nd/2:b\n--\nd/3:b\n", "d/2"),
-			(&["-r", "-a", "-A0", "b", "e"], "e/1:b\n--\ne/2:b\n", "e/1"),
-			(&["--line-buffered", "-r", "-a", "-A0", "b", "e"], "e/1:b\n--\ne/2:b\n", "e/1"),
+		let sep = std::path::MAIN_SEPARATOR_STR;
+		let ipqr = "ipqr/p:b\nipqr/p-c\n--\nipqr/q:b\nipqr/q-x\n--\nipqr/r:b\nipqr/r-c\n";
+		let ipqr = ipqr.replace('/', sep);
+		let iq = "iq/1:b\n--\niq/2:b\n".replace('/', sep);
+		// Standard input holds the lines of `ipqr/q`. Each row exits 0 and
+		// writes nothing to stderr.
+		let stdin = std::str::from_utf8(&late_nul).unwrap();
+		for (args, want) in [
+			(&["-r", "-I", "-A1", "b", "ipqr"][..], ipqr.as_str()),
+			(&["-I", "-A0", "b", "ipqr/q", "ipqr/p"], "ipqr/q:b\n--\nipqr/p:b\n"),
+			(&["-I", "-A0", "b", "-", "ipqr/p"], "(standard input):b\n--\nipqr/p:b\n"),
+			(&["-r", "-I", "-A0", "b", "iq"], iq.as_str()),
+			(&["--line-buffered", "-r", "-I", "-A0", "b", "iq"], iq.as_str()),
 		] {
-			let (code, capture) = run_async_util::<Grep>(args, "", tree.path()).await;
-			assert_eq!((code, capture.out().as_str(), capture.err()), (2, want, limit(failed)), "{args:?}");
+			let (code, capture) = run_async_util::<Grep>(args, stdin, tree.path()).await;
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, want, ""), "{args:?}");
 		}
-		// The same file as standard input.
-		let (mut host, capture) = Host::for_test_async("grep", "", tree.path());
-		host.set_test_stdin(openfiles::OpenFile::File(Arc::new(std::fs::File::open(&big).unwrap())));
-		let code = run_parsed(&["-a", "-A0", "b", "-", "abc"], &mut host).await;
-		assert_eq!(
-			(code, capture.out().as_str(), capture.err()),
-			(2, "(standard input):b\n--\nabc:b\n", limit("(standard input)"))
-		);
+	}
+
+	/// Reads as `b\n`, then fails with `Input/output error`, as a terminal does
+	/// once its other side is gone.
+	#[cfg(unix)]
+	#[derive(Debug, Default)]
+	struct FailsAfterALine(Mutex<bool>);
+
+	#[cfg(unix)]
+	#[async_trait::async_trait]
+	impl omp_vfs::FileHandle for FailsAfterALine {
+		async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+			if std::mem::replace(&mut *self.0.lock(), true) {
+				return Err(io::Error::from_raw_os_error(libc::EIO));
+			}
+			buf[..2].copy_from_slice(b"b\n");
+			Ok(2)
+		}
+
+		async fn write(&self, _buf: &[u8]) -> io::Result<usize> {
+			Err(io::ErrorKind::PermissionDenied.into())
+		}
+
+		async fn seek(&self, _pos: io::SeekFrom) -> io::Result<u64> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+
+		async fn metadata(&self) -> io::Result<omp_vfs::Metadata> {
+			let kind = omp_vfs::FileType::from_kind(omp_vfs::FileKind::File);
+			Ok(omp_vfs::Metadata::new(kind, 2, omp_vfs::Permissions::from_mode(0o644)))
+		}
+	}
+
+	/// The whole text written to `file`.
+	#[cfg(unix)]
+	fn written(file: &mut std::fs::File) -> String {
+		use std::io::Seek as _;
+
+		file.rewind().unwrap();
+		let mut text = String::new();
+		file.read_to_string(&mut text).unwrap();
+		text
+	}
+
+	/// Failure: a file whose search failed after it printed a line lost its
+	/// place among the groups: under `-r` its lines had no `--` in front, and
+	/// no input after it was separated from it. Each failing input here reads
+	/// as `b` and then fails with `Input/output error`. The answers are those
+	/// GNU grep 3.11 gives where the failing input is a terminal that sends
+	/// `b` and then closes its other side, measured in the C and C.UTF-8
+	/// locales as an operand and as standard input (`grep -A0 b abc tty abc`
+	/// prints `abc:b`, `--`, `tty:b`, `--`, `abc:b`, reports `grep: tty:
+	/// Input/output error` and exits 2). GNU was not measured with a terminal
+	/// in a directory: the `-r` rows follow the same rule, with the files in
+	/// path order.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_search_that_fails_after_printing_keeps_its_group_separators() {
+		let tree = tempfile::tempdir().unwrap();
+		let root = tree.path().canonicalize().unwrap();
+		// The failing inputs exist, so that `-r` lists them; each row mounts
+		// the failing file on the one it names, and reads standard input from
+		// a failing file too.
+		for (name, text) in [
+			("abc", "a\nb\nc\n"),
+			("bad", ""),
+			("d/1", "a\nb\nc\n"),
+			("d/2", ""),
+			("d/3", "a\nb\nc\n"),
+			("e/1", ""),
+			("e/2", "b\n"),
+		] {
+			let path = root.join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		let failing = || omp_vfs::File::from_handle(FailsAfterALine::default());
+		for (args, want, failed) in [
+			(&["-A0", "b", "bad", "abc"][..], "bad:b\n--\nabc:b\n", "bad"),
+			(&["--line-buffered", "-A0", "b", "bad", "abc"], "bad:b\n--\nabc:b\n", "bad"),
+			(&["-r", "-A0", "b", "d"], "d/1:b\n--\nd/2:b\n--\nd/3:b\n", "d/2"),
+			(&["-r", "-A0", "b", "e"], "e/1:b\n--\ne/2:b\n", "e/1"),
+			(&["--line-buffered", "-r", "-A0", "b", "e"], "e/1:b\n--\ne/2:b\n", "e/1"),
+			(&["-A0", "b", "-", "abc"], "(standard input):b\n--\nabc:b\n", "(standard input)"),
+		] {
+			let fs = omp_vfs::Fs::native().mount_file(root.join(failed), failing());
+			let argv = std::iter::once("grep").chain(args.iter().copied()).map(str::to_owned);
+			let mut invocation = Invocation::new(argv.collect(), root.clone(), fs);
+			let (mut out, mut err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+			invocation.stdio = [
+				openfiles::Fd::Vfs(failing()),
+				openfiles::Fd::File(out.try_clone().unwrap()),
+				openfiles::Fd::File(err.try_clone().unwrap()),
+			];
+			let code = run_async_utility::<Grep>(invocation).await;
+			let want_err = format!("grep: {failed}: Input/output error\n");
+			assert_eq!(
+				(code, written(&mut out), written(&mut err)),
+				(2, want.to_owned(), want_err),
+				"{args:?}"
+			);
+		}
 	}
 
 	/// Failure: a missing operand or `-f` file printed Rust's ` (os error 2)`
