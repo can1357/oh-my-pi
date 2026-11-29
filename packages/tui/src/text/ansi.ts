@@ -117,6 +117,15 @@ export function sgrParams(sequence: string): string | undefined {
 		: undefined;
 }
 
+const MARK = "\u0000";
+
+/** The opening and closing escapes `style` wraps around its text: lets painters reopen a style after resets inside other styled text. */
+export function sgrPair(style: (text: string) => string): [string, string] {
+	const styled = style(MARK);
+	const at = styled.indexOf(MARK);
+	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
+}
+
 /** Attribute SGR codes (bold, faint, italic, underline, blink, inverse, hidden, strike, overline). */
 const ATTRIBUTE_CODES: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 7, 8, 9, 53]);
 
