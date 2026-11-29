@@ -65,12 +65,14 @@ function makeTempDir(prefix: string): string {
 	return dir.path();
 }
 
-/** Inert shared manager exposing the members a revived subagent reads: its tools and change feed. */
+/** Inert shared manager exposing the members a revived subagent reads: its tools, change feed and view. */
 function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>): MCPManager {
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
 		openToolScope: () => {},
+		closeToolScope: () => [],
+		grantToolScope: () => {},
 	} as unknown as MCPManager;
 }
 
