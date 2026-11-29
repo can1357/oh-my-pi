@@ -1,13 +1,13 @@
 /**
  * `proc` units over processes the daemon did not launch (`o2ctl services add`): adoption keeps the
- * process (same pid), lists it, links the file its stdout writes as the unit log, and `stop`
- * kills it.
+ * process (same pid), lists it, and links the file its stdout writes as the unit log. `stop`
+ * kills it; `detach` forgets it.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
-import { pidAlive, rejection, TestDaemon, until } from "../fixtures/daemon-proc-harness";
+import { pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
 const TEST_TIMEOUT_MS = 30_000;
 
@@ -80,6 +80,51 @@ describe.skipIf(process.platform === "win32")("daemon adopted proc units", () =>
 			expect(stopped.unit.state).toBe("exited");
 			await child.exited;
 			expect(pidAlive(pid)).toBe(false);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"detaches an adopted process without stopping it and remembers the removal across a daemon restart",
+		async () => {
+			const started = await TestDaemon.start();
+			daemon = started.daemon;
+			const { conn } = started;
+			child = Bun.spawn(["/bin/sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+			const pid = child.pid;
+			const ref = { kind: "proc", scope: GLOBAL_SCOPE, key: "web" };
+			const adopt = { op: "open", ...ref, adopt: pid, policy: { hold: "persist" } } as const;
+			await conn.request({ op: "watch" });
+			const { unit } = await conn.request(adopt);
+			const { unit: launched } = await conn.openProc("worker", shProc("exec sleep 60", daemon.root), {
+				policy: { hold: "detached" },
+				lease: false,
+			});
+
+			const [waitError, detached] = await Promise.all([
+				rejection(conn.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 5_000 })),
+				conn.request({ op: "detach", unit: ref }),
+			]);
+			expect(waitError).toContain("was detached");
+			expect(detached.unit).toMatchObject({ id: unit.id, pids: [pid], state: "running", leases: 0 });
+			expect(conn.events).toContainEqual({ ev: "unit", unit: detached.unit, removed: true });
+			expect(pidAlive(pid)).toBe(true);
+			expect((await conn.request({ op: "list" })).units.map(row => row.id)).toEqual([launched.id]);
+			expect(await rejection(conn.request({ op: "describe", unit: ref }))).toContain("Unknown proc unit web");
+
+			await daemon.kill();
+			const restored = await daemon.spawn();
+			expect((await restored.request({ op: "list" })).units.map(row => row.id)).toEqual([launched.id]);
+			expect(await rejection(restored.request({ op: "detach", unit: launched.id }))).toContain(
+				"not an adopted process",
+			);
+			expect(await restored.describe(launched.id)).toMatchObject({ state: "running", pids: launched.pids });
+			expect(pidAlive(launched.pids[0]!)).toBe(true);
+			expect(pidAlive(pid)).toBe(true);
+
+			const readopted = await restored.request(adopt);
+			expect(readopted.unit.pids).toEqual([pid]);
+			expect(readopted.unit.id).not.toBe(unit.id);
 		},
 		TEST_TIMEOUT_MS,
 	);

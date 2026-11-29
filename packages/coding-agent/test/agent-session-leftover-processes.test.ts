@@ -256,7 +256,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(first).not.toContain(`pid ${subChild} `);
 		expect(first).toContain("o2ctl services add <name> <pid>");
 		expect(first).toContain("killed when this session ends");
-		expect(first).toContain("must be registered as a service");
+		expect(first).toMatch(/NEVER adopt or kill\b.*self-managed daemon/);
+		expect(first).toMatch(/`nohup`.*survive session cleanup/);
 
 		textOnlyStop(session);
 		await session.waitForIdle();

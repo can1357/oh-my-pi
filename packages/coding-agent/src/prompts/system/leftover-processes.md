@@ -4,13 +4,12 @@ Your bash calls left {{count}} process{{#if plural}}es{{/if}} running:
 - pid {{pid}} ({{kind}}, started {{age}} ago): `{{command}}`
 {{/each}}
 
-For each one, decide now:
-- Keep it: register it with `o2ctl services add <name> <pid>` so it is supervised, listed and stoppable like any service.
-- Otherwise kill it (`kill <pid>`) if you no longer need it.
+An inherited session tag is not proof of ownership. NEVER adopt or kill another tool's self-managed daemon; report any cleanup risk instead.
+For jobs you intentionally backgrounded: use `o2ctl services add <name> <pid>` if they need supervision; stop them if no longer needed.
 {{#if hasAmpersand}}
 `&` processes not registered as a service are killed when this session ends.
 {{/if}}
 {{#if hasNohup}}
-`nohup` processes are never killed for you: if you keep one, it must be registered as a service.
+`nohup` processes already survive session cleanup; they do not need registration to stay alive.
 {{/if}}
 </system-reminder>
