@@ -6,6 +6,10 @@
 
 - Python `eval` kernels watch their memory: above 2GB and unused for five turns they clear the caches of functions defined in cells and collect garbage; at 4GB the agent is asked to reset the kernel. On macOS, kernels now return freed memory to the system (`MallocLargeCache=0`, unless set in the environment).
 
+### Fixed
+
+- Fixed sessions whose image blobs are missing (for example after syncing a session to another machine) failing every turn with HTTP 400; the unresolved images are now replaced by a text placeholder ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria))
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

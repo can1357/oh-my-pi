@@ -6,6 +6,7 @@
 
 - Fixed a 402 whose body says `A positive credit balance is required` being treated as a rejection: it now rotates to a sibling account or fallback model ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Context-overflow errors whose provider error code names the context window now compact and retry even when the message wording is not one the overflow patterns recognize ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed unresolved `blob:sha256:` image references reaching OpenAI Responses, Chat Completions, and Cursor requests as invalid data URLs; such images are now sent as a text placeholder ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria))
 
 ## [19.3.0] - 2026-11-28
 
