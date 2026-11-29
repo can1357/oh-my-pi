@@ -900,12 +900,14 @@ export class TermBackend {
 		const nodes = this.#surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
+		const fits = (candidate: Block) => Boolean(candidate.covering || candidate.fits);
 		for (let i = 0; i < blocks.length; i++) {
 			const node = nodes[i]!;
 			const block = blocks[i]!;
-			if (!block.covering && !block.fits) continue;
-			const room = Math.max(1, height - (total - block.rows.length));
 			const fit = this.#dockFit.get(node);
+			// A block that stopped fitting still drops a height remembered from when it did.
+			if (!fits(block) && fit === undefined) continue;
+			const room = Math.max(1, height - (total - block.rows.length));
 			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
 			let next = block;
 			if (fit !== undefined) {
@@ -913,7 +915,7 @@ export class TermBackend {
 				next = this.#paint(node, width);
 				this.#dockFit.delete(node);
 			}
-			if (next.rows.length > room) {
+			if (fits(next) && next.rows.length > room) {
 				releasePaintTree(node);
 				next = this.#paint(node, width, room);
 				this.#dockFit.set(node, { height: room, block: next });
