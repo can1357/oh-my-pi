@@ -2,30 +2,24 @@
  * Kept-alive subagent turns publish consumed parent follow-ups from focused,
  * peer-woken, queued and async continuations without adopting peer-only replies.
  */
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
-import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { type } from "@oh-my-pi/omptype";
+import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { cfgInlineToolDescriptors } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ContextFile } from "@oh-my-pi/pi-coding-agent/capability/context-file";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "FocusedYield";
 const PARENT_ID = "Main";
@@ -40,54 +34,7 @@ const mountedTool: CustomTool = {
 		return { content: [{ type: "text", text: "ok" }] };
 	},
 };
-const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-
-let savedEnv: Record<string, string | undefined> = {};
-let root: string;
-let manager: AsyncJobManager;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
-
-beforeEach(async () => {
-	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-focused-yield-"));
-	const home = path.join(root, "home");
-	await fs.mkdir(home, { recursive: true });
-	restoreEnvValue("HOME", home);
-	vi.spyOn(os, "homedir").mockReturnValue(home);
-	setAgentDir(path.join(home, ".omp", "agent"));
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-	registerMockApi(MOCK_API_SOURCE);
-	manager = new AsyncJobManager({ maxRunningJobs: 4 });
-	AsyncJobManager.setInstance(manager);
-});
-
-afterEach(async () => {
-	await AgentLifecycleManager.global().dispose();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
-	AsyncJobManager.setInstance(undefined);
-	await manager.dispose({ timeoutMs: 1_000 });
-	unregisterCustomApis(MOCK_API_SOURCE);
-	vi.restoreAllMocks();
-	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
-	// The subagent session opened agent.db and models.db under root; Windows cannot delete open files.
-	AgentStorage.close();
-	closeModelCache();
-	await removeWithRetries(root);
-});
+const workspace = useMockWorkspace("@omp-focused-yield-", MOCK_API_SOURCE, { irc: true, jobs: true });
 
 /** Result each typed prompt asks for; the spawn task and any non-user turn yield `initial result`. */
 const PROMPT_RESULTS: Record<string, string> = { "go on": "manual result", "finish up": "final result" };
@@ -123,13 +70,8 @@ async function spawnKeptAliveChild(options?: {
 }) {
 	const agentId = options?.agentId ?? AGENT_ID;
 	const systemPreset = options?.systemPreset;
-	// Under the isolated HOME: project discovery walks up from cwd and stops at os.homedir(). On Windows
-	// os.tmpdir() lives under the real home, so a cwd outside the fake HOME would walk into the real
-	// ~/.omp and load the developer's installed plugins as project plugins.
-	const cwd = path.join(root, "home", "work");
-	const artifactsDir = path.join(root, "artifacts");
-	await fs.mkdir(cwd, { recursive: true });
-	await fs.mkdir(artifactsDir, { recursive: true });
+	const cwd = workspace.join("home", "work");
+	const artifactsDir = workspace.join("artifacts");
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -171,7 +113,7 @@ async function spawnKeptAliveChild(options?: {
 
 	const deliveries: string[] = [];
 	const firstDelivery = Promise.withResolvers<string>();
-	const unregisterSink = manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
+	const unregisterSink = workspace.manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
 		deliveries.push(text);
 		firstDelivery.resolve(text);
 	});
@@ -195,20 +137,15 @@ async function spawnKeptAliveChild(options?: {
 			index: 0,
 			id: agentId,
 			parentAgentId: PARENT_ID,
-			asyncJobManager: manager,
+			asyncJobManager: workspace.manager,
 			outputSchema: options?.structured === false ? undefined : {},
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
 			settings:
 				options?.settings ??
-				Settings.isolated({
-					"task.agentIdleTtlMs": 0,
-					"compaction.enabled": false,
-					"retry.enabled": false,
+				quietWorkerSettings({
 					"todo.enabled": false,
-					"todo.reminders": false,
-					"advisor.enabled": false,
 					inlineToolDescriptors: "on",
 					modelRoles: { default: "mock/mock-model" },
 				}),
@@ -243,6 +180,11 @@ async function spawnKeptAliveChild(options?: {
 		[Symbol.dispose]: close,
 		mock,
 	};
+}
+
+async function drainParentDeliveries() {
+	await workspace.manager.waitForOwnerJobs(PARENT_ID);
+	await workspace.manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
 }
 
 it("a focused manual prompt's yield rewrites the artifact and notifies the parent", async () => {
@@ -325,7 +267,7 @@ it("a prompt typed while the previous turn awaits owned background work reports 
 		// Owned background work keeps the first manual turn's observation open
 		// after the turn itself returns, leaving the child idle for another prompt.
 		const gate = Promise.withResolvers<void>();
-		manager.register(
+		workspace.manager.register(
 			"bash",
 			"background build",
 			async () => {
@@ -339,8 +281,7 @@ it("a prompt typed while the previous turn awaits owned background work reports 
 		gate.resolve();
 
 		await child.firstDelivery;
-		await manager.waitForOwnerJobs(PARENT_ID);
-		await manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
+		await drainParentDeliveries();
 		// One completion per turn, each carrying only that turn's yield.
 		const manual = child.deliveries.filter(text => text.includes("manual result"));
 		const final = child.deliveries.filter(text => text.includes("final result"));
@@ -379,8 +320,7 @@ it("publishes a consumed parent injection during a peer wake without publishing 
 		expect(positive.outcome).toBe("woken");
 		await child.session.waitForIdle();
 		await child.session.waitForIrcReplies();
-		await manager.waitForOwnerJobs(PARENT_ID);
-		await manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
+		await drainParentDeliveries();
 		expect(await Bun.file(child.artifact).text()).toContain("POSITIVE_FINAL");
 		expect(child.deliveries.filter(text => text.includes("POSITIVE_FINAL"))).toHaveLength(1);
 		const peer = await bus.send({ from: "Peer", to: AGENT_ID, body: "Can you check?" });
@@ -391,26 +331,25 @@ it("publishes a consumed parent injection during a peer wake without publishing 
 		// Receiving the request is not consumption; the prior result is still authoritative.
 		expect(await Bun.file(child.artifact).text()).toContain("POSITIVE_FINAL");
 		expect(child.deliveries).toHaveLength(1);
-		expect(manager.getAllJobs({ ownerId: PARENT_ID })).toHaveLength(1);
+		expect(workspace.manager.getAllJobs({ ownerId: PARENT_ID })).toHaveLength(1);
 		releasePeer.resolve();
 		await child.session.waitForIdle();
 		await child.session.waitForIrcReplies();
-		await manager.waitForOwnerJobs(PARENT_ID);
-		await manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
+		await drainParentDeliveries();
 		expect(JSON.stringify(child.mock.calls.at(-1)?.context.messages)).toContain("Publish the follow-up");
 		expect(await Bun.file(child.artifact).text()).toContain("NEGATIVE_FINAL");
 		expect(child.deliveries.filter(text => text.includes("NEGATIVE_FINAL"))).toHaveLength(1);
 		expect(
-			manager.getAllJobs({ ownerId: PARENT_ID }).filter(job => job.resultText?.includes("NEGATIVE_FINAL")),
+			workspace.manager.getAllJobs({ ownerId: PARENT_ID }).filter(job => job.resultText?.includes("NEGATIVE_FINAL")),
 		).toHaveLength(1);
 		const peerOnly = await bus.send({ from: "Peer", to: AGENT_ID, body: "One more check?" });
 		expect(peerOnly.outcome).toBe("woken");
 		await child.session.waitForIdle();
 		await child.session.waitForIrcReplies();
-		await manager.waitForOwnerJobs(PARENT_ID);
+		await workspace.manager.waitForOwnerJobs(PARENT_ID);
 		expect(await Bun.file(child.artifact).text()).toContain("NEGATIVE_FINAL");
 		expect(child.deliveries).toHaveLength(2);
-		expect(manager.getAllJobs({ ownerId: PARENT_ID })).toHaveLength(2);
+		expect(workspace.manager.getAllJobs({ ownerId: PARENT_ID })).toHaveLength(2);
 	} finally {
 		releasePeer.resolve();
 		child.close();
@@ -442,7 +381,7 @@ for (const source of ["queued steering", "async completion"] as const) {
 			if (source === "queued steering") {
 				await child.session.steer("Continue the task", undefined, { attribution: "agent" });
 			} else {
-				manager.register("bash", "child-owned work", async () => "work complete", {
+				workspace.manager.register("bash", "child-owned work", async () => "work complete", {
 					ownerId: AGENT_ID,
 					agentId: AGENT_ID,
 				});
@@ -454,13 +393,14 @@ for (const source of ["queued steering", "async completion"] as const) {
 			releaseContinuation.resolve();
 			await child.session.waitForRunEnd();
 			await child.session.waitForIrcReplies();
-			await manager.waitForOwnerJobs(PARENT_ID);
-			await manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
+			await drainParentDeliveries();
 			expect(JSON.stringify(child.mock.calls.at(-1)?.context.messages)).toContain("Publish fresh result");
 			expect(await Bun.file(child.artifact).text()).toContain("PARENT_FRESH_FINAL");
 			expect(child.deliveries.filter(text => text.includes("PARENT_FRESH_FINAL"))).toHaveLength(1);
 			expect(
-				manager.getAllJobs({ ownerId: PARENT_ID }).filter(job => job.resultText?.includes("PARENT_FRESH_FINAL")),
+				workspace.manager
+					.getAllJobs({ ownerId: PARENT_ID })
+					.filter(job => job.resultText?.includes("PARENT_FRESH_FINAL")),
 			).toHaveLength(1);
 			if (source === "queued steering") {
 				await child.session.steer("Continue without parent input", undefined, { attribution: "agent" });

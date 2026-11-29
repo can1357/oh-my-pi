@@ -7,11 +7,14 @@
  */
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
 	isRecord,
 	logger,
@@ -33,7 +36,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
-import { replaceTabs } from "../utils/text-width";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import {
 	formatModelStringWithRouting,
@@ -47,7 +50,6 @@ import {
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
-	buildServiceTierByFamily,
 	isServiceTierForFamily,
 	resolveAgentServiceTierOverride,
 	resolveSubagentServiceTier,
@@ -64,7 +66,7 @@ import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
-import type { MCPManagerApi, MCPToolScope } from "../mcp/manager";
+import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
@@ -173,9 +175,7 @@ import {
 } from "./settings";
 import {
 	cfgTierSubagent,
-	cfgTierGoogle,
-	cfgTierAnthropic,
-	cfgTierOpenai,
+	cfgTiers,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
 	cfgInlineToolDescriptors,
@@ -268,6 +268,23 @@ function formatSalvageSnippet(text: string, maxLength = 500): string {
 /** The model reasons, or writes prose: the stream states without a payload, shared by every snapshot. */
 const STREAMING_THINKING: AgentStreaming = { kind: "thinking" };
 const STREAMING_TEXT: AgentStreaming = { kind: "text" };
+
+/** Whether two line lists hold the same lines in order. */
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
+/** Whether two flat records hold the same keys with identical values. */
+function sameFields(a: object, b: object): boolean {
+	const aKeys = Object.keys(a);
+	if (aKeys.length !== Object.keys(b).length) return false;
+	for (const key of aKeys) {
+		if (!Object.hasOwn(b, key) || a[key as keyof typeof a] !== b[key as keyof typeof b]) return false;
+	}
+	return true;
+}
 
 /** Events the run monitor tracks: the core loop events plus the session's `agent_pause`. */
 type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" }>;
@@ -511,6 +528,8 @@ export interface ExecutorOptions {
 	journalTaskLabel?: CompletionJournal;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
+	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
+	callerSelectedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
@@ -614,8 +633,8 @@ export interface ExecutorOptions {
 	/**
 	 * Parent session's live per-family service tiers, the source of truth for a
 	 * subagent whose `tier.subagent` is `"inherit"`. `null` = the parent
-	 * explicitly has no tier (e.g. `/fast off`); omitted = no live session, so
-	 * inherit falls back to the subagent's configured `tier.*` settings.
+	 * explicitly has no tier; omitted = no live session, so inherit falls back
+	 * to the subagent's configured `tier.*` settings.
 	 */
 	parentServiceTier?: ServiceTierByFamily | null;
 	/**
@@ -731,7 +750,7 @@ function resolveFallbackCompletion(rawOutput: string, outputSchema: unknown): { 
 	return { data: candidate };
 }
 
-interface FinalizeSubprocessOutputArgs {
+export interface FinalizeSubprocessOutputArgs {
 	rawOutput: string;
 	exitCode: number;
 	stderr: string;
@@ -958,9 +977,44 @@ function editResultStats(result: unknown): { added: number; removed: number } | 
 	return isRecord(details) && typeof details.diff === "string" && details.diff ? diffStats(details.diff) : undefined;
 }
 
+/** Raw characters a long argument's preview reads first; it reads further only while that cannot fill the row. */
+const PREVIEW_PREFIX_CHARS = 256;
+/** Cells past the row a prefix's preview must reach, so the cell clusters shown end well before the cut. */
+const PREVIEW_PREFIX_MARGIN = 8;
+/** Characters sanitizing removes or that start an escape sequence: C0/C1 controls (tab and line feed aside) and U+FFFD. */
+const PREVIEW_UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]/;
+
+/**
+ * One-row preview of a streamed argument, re-derived on every progress emit while the call streams.
+ * A long value is previewed from a prefix ending at a space when that gives the same row, so the cost
+ * stays bounded as the argument grows: with no control character, U+FFFD or lone surrogate before the
+ * cut, sanitizing leaves the prefix as is; a POSIX home without whitespace cannot span the space, so
+ * tab expansion, home shortening (matched up to whitespace, by space-separated segment) and whitespace
+ * collapsing treat the text before the cut as in the whole value; a prefix row reaching past the width
+ * then truncates exactly as the whole value does. A `url` argument is parsed whole.
+ */
 function formatToolArgsPreview(value: string, key: string): { value: string; key: string } {
+	const width = TRUNCATE_LENGTHS.CONTENT;
+	if (key !== "url" && homeCannotSpanSpaces()) {
+		for (let from = PREVIEW_PREFIX_CHARS; from * 2 <= value.length; from *= 4) {
+			const cut = value.indexOf(" ", from);
+			if (cut < 0) break;
+			const prefix = value.slice(0, cut + 1);
+			if (PREVIEW_UNSAFE.test(prefix) || !prefix.isWellFormed()) break;
+			const row = flattenLine(shortenToolArgumentPaths(replaceTabs(prefix), key));
+			if (truncateToWidth(row, width + PREVIEW_PREFIX_MARGIN) !== row) {
+				return { value: truncateToWidth(row, width), key };
+			}
+		}
+	}
 	const safe = shortenToolArgumentPaths(replaceTabs(sanitizeText(value)), key);
-	return { value: previewLine(safe, TRUNCATE_LENGTHS.CONTENT), key };
+	return { value: previewLine(safe, width), key };
+}
+
+/** Whether every spelling of home is free of whitespace: a POSIX home without any (a Windows home also matches aliases). */
+function homeCannotSpanSpaces(): boolean {
+	const home = os.homedir();
+	return !/\s/.test(home) && !/^[A-Za-z]:[\\/]/.test(home) && !home.startsWith("\\\\");
 }
 
 /**
@@ -1122,9 +1176,12 @@ export interface MCPToolFollower {
 	readonly scope: MCPToolScope;
 	/** Mint the child's proxy tools from its own view of the manager. */
 	proxyTools(): CustomTool[];
-	/** Attach the created session; replays any change seen since subscribing, then follows later ones. */
+	/**
+	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
+	 * The session's dispose closes the view and hands its grants to {@link MCPToolView.onClose}.
+	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription when the session was never created. */
+	/** Drop the subscription and close the view when the session was never created; no grants are handed over. */
 	dispose(): void;
 }
 
@@ -1134,6 +1191,25 @@ export interface MCPToolView {
 	scope: MCPToolScope;
 	/** View a newly opened one starts from: the spawning session's (default: the owner's). */
 	seed?: MCPToolScope;
+	/**
+	 * The view's grants when its session last closed, from the agent's registry record: a revive opens
+	 * the view with no seed and grants exactly these back, since they hold what the seed gave it too.
+	 * Absent, the view opens from {@link seed}.
+	 */
+	grants?: readonly MCPToolGrant[];
+	/** Receives the view's grants when the bound session is disposed and the view closes. */
+	onClose?: (grants: readonly MCPToolGrant[]) => void;
+}
+
+/**
+ * {@link MCPToolView.onClose} of a session with a registry record: keeps the closed view's grants on
+ * record `id` as `history.mcpToolGrants`, where its revive reads them back. Built at module scope, so
+ * the hook holds nothing but `id`.
+ */
+export function recordMCPToolGrants(id: string): (grants: readonly MCPToolGrant[]) => void {
+	return grants => {
+		AgentRegistry.global().setHistory(id, { mcpToolGrants: grants });
+	};
 }
 
 /**
@@ -1154,14 +1230,22 @@ export interface MCPToolView {
  * kernel-defined `mcp__…` tools): `createAgentSession` drops same-named proxies
  * so those tools win, and every rebind must keep dropping them, or the first
  * reload would replace the child's own tool with the MCP capability.
+ *
+ * The view lives as long as the session: its dispose closes it, so the manager
+ * keeps nothing of a parked subagent, and its grants go to the record its revive reads.
  */
 export function followMCPTools(
 	mcpManager: MCPManagerApi,
 	view: MCPToolView,
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
-	const { scope } = view;
-	mcpManager.openToolScope(scope, view.seed);
+	const { scope, grants, onClose } = view;
+	if (grants) {
+		mcpManager.openToolScope(scope, null);
+		mcpManager.grantToolScope(scope, grants);
+	} else {
+		mcpManager.openToolScope(scope, view.seed);
+	}
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
@@ -1191,10 +1275,17 @@ export function followMCPTools(
 		proxyTools: () => createMCPProxyTools(mcpManager, scope),
 		bind(next) {
 			session = next;
-			next.addDisposer(unsubscribe);
+			next.addDisposer(() => {
+				unsubscribe();
+				const closed = mcpManager.closeToolScope(scope);
+				onClose?.(closed);
+			});
 			if (pending) schedule();
 		},
-		dispose: unsubscribe,
+		dispose() {
+			unsubscribe();
+			mcpManager.closeToolScope(scope);
+		},
 	};
 }
 
@@ -1208,14 +1299,10 @@ function inheritedSubagentServiceTiers(
 	inheritedServiceTier?: ServiceTierByFamily | null,
 ): ServiceTierByFamily {
 	if (inheritedServiceTier === undefined) {
-		return buildServiceTierByFamily(
-			cfgTierOpenai.get(baseSettings),
-			cfgTierAnthropic.get(baseSettings),
-			cfgTierGoogle.get(baseSettings),
-		);
+		return cfgTiers.get(baseSettings);
 	}
 	const tiers: ServiceTierByFamily = {};
-	for (const family of ["openai", "anthropic", "google"] as const) {
+	for (const family of SERVICE_TIER_FAMILIES) {
 		const tier = inheritedServiceTier?.[family];
 		if (isServiceTierForFamily(family, tier)) tiers[family] = tier;
 	}
@@ -1334,6 +1421,7 @@ export function createSubagentSettings(
 			"tier.openai": subagentTiers.openai ?? "none",
 			"tier.anthropic": subagentTiers.anthropic ?? "none",
 			"tier.google": subagentTiers.google ?? "none",
+			"tier.devin": subagentTiers.devin ?? "none",
 			// Async jobs and bash/eval auto-backgrounding are inherited from the parent:
 			// background jobs are owner-routed to the subagent's own session, and
 			// the run driver's quiescence barrier + teardown reap guarantee no
@@ -1802,8 +1890,31 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		return resolveSignalAbortReason();
 	};
 	const PROGRESS_COALESCE_MS = 150;
+	// A snapshot whose only change is the clock still goes out this often, so
+	// displays that draw elapsed time straight from `durationMs` keep advancing.
+	const PROGRESS_HEARTBEAT_MS = 5_000;
 	let lastProgressEmitMs = 0;
+	// When a snapshot was last built, emitted or dropped: coalescing counts from here, so a dropped
+	// clock-only snapshot still holds the next one back a full window instead of re-running every event.
+	let lastProgressCheckMs = 0;
 	let progressTimeoutId: NodeJS.Timeout | null = null;
+	// An unchanged activity gist is re-reported this often, so the registry's `lastActivity` (whose
+	// readers show whole seconds) stays current. From a worker each report is a cross-thread notify.
+	const ACTIVITY_REFRESH_MS = 1_000;
+	let reportedGist: string | undefined;
+	let reportedSession: AgentSession | undefined;
+	let reportedAtMs = 0;
+	/** Tell the registry what `session` is working on, unless it heard exactly that within the refresh window. */
+	const reportActivity = (gist: string, session: AgentSession, now: number) => {
+		if (gist === reportedGist && session === reportedSession && now - reportedAtMs < ACTIVITY_REFRESH_MS) return;
+		reportedGist = gist;
+		reportedSession = session;
+		reportedAtMs = now;
+		AgentRegistry.global().setActivity(id, gist, session);
+	};
+	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
+	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
+	let lastEmittedProgress: AgentProgress | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -1820,12 +1931,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				? recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES)
 				: recentOutputTail;
 		const filtered = tail.split("\n").filter(line => line.trim());
-		progress.recentOutput = filtered.slice(-8).reverse();
+		const next = filtered.slice(-8).reverse();
+		// Keep the current array when the lines are unchanged, so its identity marks a change.
+		if (!sameLines(progress.recentOutput, next)) progress.recentOutput = next;
 	};
 
 	/**
-	 * The tool call the model is writing, by its newest stream snapshot. Its preview is taken at the
-	 * emit boundary, as recentOutput is: a large edit's patch parses at most once per emit, not per delta.
+	 * The tool call the model is writing, by its newest stream snapshot. Its preview is taken at the emit
+	 * boundary, as recentOutput is: a large edit's patch parses at most once per coalescing window, not per delta.
 	 */
 	let streamingCall: ToolCall | undefined;
 	let streamingCallDirty = false;
@@ -1834,13 +1947,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		streamingCallDirty = false;
 		const { intent, strippedArgs } = extractIntent(isRecord(streamingCall.arguments) ? streamingCall.arguments : {});
 		const preview = previewToolArgs(streamingCall.name, strippedArgs);
-		progress.streaming = {
+		const next: AgentStreaming = {
 			kind: "call",
 			tool: streamingCall.name,
 			args: preview?.value,
 			argsKey: preview?.key,
 			intent,
 		};
+		// Keep the current preview when it is unchanged, so its identity marks a change.
+		if (!progress.streaming || !sameFields(progress.streaming, next)) progress.streaming = next;
 	};
 	/** What the model now produces, other than a call it is writing; undefined once nothing streams. */
 	const setStreaming = (state: AgentStreaming | undefined) => {
@@ -1858,14 +1973,38 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		return extractToolArgsPreview(args, toolName, editMode);
 	};
 
-	const emitProgressNow = () => {
+	/**
+	 * Whether progress differs from the last emitted snapshot in anything but `durationMs`.
+	 * Fields compare by identity: every update replaces a field's value, and the emit-time
+	 * rebuilds of `recentOutput` and `streaming` keep the current value when it is unchanged.
+	 */
+	const progressChangedSinceEmit = (): boolean => {
+		const last = lastEmittedProgress;
+		if (!last) return true;
+		let keys = 0;
+		for (const key in progress) {
+			keys++;
+			if (key !== "durationMs" && progress[key as keyof AgentProgress] !== last[key as keyof AgentProgress])
+				return true;
+		}
+		return keys !== Object.keys(last).length;
+	};
+
+	/** Publishes progress; unless forced, skips a snapshot whose only change is the clock until the heartbeat is due. */
+	const emitProgressNow = (force = false) => {
 		refreshRecentOutput();
 		refreshStreamingCall();
-		progress.durationMs = Date.now() - startTime;
-		onProgress?.({ ...progress });
+		const now = Date.now();
+		lastProgressCheckMs = now;
+		// The registry's liveness follows the agent's work, not the published cadence: a reasoning
+		// agent whose snapshots are dropped is still active now.
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activityGist && activeSession) AgentRegistry.global().setActivity(id, activityGist, activeSession);
+		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
+		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		progress.durationMs = now - startTime;
+		lastEmittedProgress = { ...progress };
+		onProgress?.({ ...progress });
 		const progressPayload = {
 			index,
 			agent: agent.name,
@@ -1879,6 +2018,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
 		lastProgressEmitMs = Date.now();
+		lastProgressCheckMs = lastProgressEmitMs;
 	};
 
 	const scheduleProgress = (flush = false) => {
@@ -1887,12 +2027,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				clearTimeout(progressTimeoutId);
 				progressTimeoutId = null;
 			}
-			emitProgressNow();
+			emitProgressNow(true);
 			return;
 		}
 		const now = Date.now();
-		const elapsed = now - lastProgressEmitMs;
-		if (lastProgressEmitMs === 0 || elapsed >= PROGRESS_COALESCE_MS) {
+		const elapsed = now - lastProgressCheckMs;
+		if (lastProgressCheckMs === 0 || elapsed >= PROGRESS_COALESCE_MS) {
 			if (progressTimeoutId) {
 				clearTimeout(progressTimeoutId);
 				progressTimeoutId = null;
@@ -1986,7 +2126,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const resetRecentOutput = () => {
 		recentOutputTail = "";
 		recentOutputDirty = false;
-		progress.recentOutput = [];
+		if (progress.recentOutput.length > 0) progress.recentOutput = [];
 	};
 
 	const emitSubagentEvent = (event: AgentSessionEvent) => {
@@ -1995,10 +2135,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const recordExtractedToolData = (toolName: string, data: unknown): void => {
-		progress.extractedToolData = progress.extractedToolData || {};
-		const existing = progress.extractedToolData[toolName] || [];
-		existing.push(data);
-		progress.extractedToolData[toolName] = existing;
+		const extracted = progress.extractedToolData;
+		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
 			const incremental = Array.isArray(item?.type) && item.type.length > 0;
@@ -2157,7 +2295,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				activeTools.delete(event.toolCallId);
 				if (finished) {
 					const changed = !event.isError && isEditTool(event.toolName) ? editResultStats(event.result) : undefined;
-					progress.recentTools.unshift({
+					const entry = {
 						tool: finished.tool,
 						args: finished.args ?? "",
 						argsKey: finished.argsKey,
@@ -2165,11 +2303,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						isError: event.isError,
 						...changed,
 						endMs: now,
-					});
+					};
 					// Keep only last 5
-					if (progress.recentTools.length > 5) {
-						progress.recentTools.pop();
-					}
+					progress.recentTools = [entry, ...progress.recentTools].slice(0, 5);
 				}
 				if (args.onToolResult) {
 					const content: unknown = isRecord(event.result) ? event.result.content : undefined;
@@ -4303,14 +4439,20 @@ async function driveFollowUpTurn(
 					attemptUnsubscribe();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
 					await session.setWorkPoolYieldItems([]);
-					if (signal) {
-						await untilAborted(signal, () => session.waitForIdle());
-					} else {
+					// The wake reports its turn (settling this same id) only after the session idles.
+					await untilAborted(signal, async () => {
 						await session.waitForIdle();
-					}
+						await session.waitForTurnObservations();
+					});
 					resetYieldTurnState(session.getToolByName("yield"));
 					await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
 					attemptUnsubscribe = monitor.attach(session);
+					// The wake that won the race has settled this same id by now; republish this
+					// turn's start so observers do not treat its progress as a straggler.
+					// A fresh object: observers dedupe frames by identity across both buses.
+					emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+						...startedPayload,
+					});
 				},
 			});
 			if (resultDelivered(outcome, monitor, structured)) {
@@ -4645,9 +4787,18 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		}
 		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, capture.sessionFile);
 		const mcpManager = capture.spec.options.mcpManager;
-		// The revived session reopens its own view, keeping the tools its earlier requests rendered.
+		// The revived session reopens its own view from the grants its record kept, so it renders
+		// the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
-			? followMCPTools(mcpManager, { scope: reopened.getSessionId() }, explicitSubagentToolNames(capture.spec))
+			? followMCPTools(
+					mcpManager,
+					{
+						scope: reopened.getSessionId(),
+						grants: expectedAgentRef.history?.mcpToolGrants,
+						onClose: recordMCPToolGrants(id),
+					},
+					explicitSubagentToolNames(capture.spec),
+				)
 			: undefined;
 		let revived: AgentSession;
 		// Account pools are owner policy: take the live exact-name entry, as
@@ -5154,8 +5305,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const spawnEffortCeiling =
 				options.effort !== undefined || options.perCallModelGrants ? cfgTaskMaxEffort.get(settings) : undefined;
 			if (model && spawnEffortCeiling) assertModelSupportsEffortCeiling(model, spawnEffortCeiling);
+			// A per-call `model`'s explicit `:level` comes from the same caller as
+			// `effort` and is the more precise of the two, so it wins; `:auto`
+			// names no level and leaves the hint in charge.
+			const perCallLevel =
+				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
 			const effortLevel =
-				options.effort !== undefined
+				options.effort !== undefined && !perCallLevel
 					? resolveTaskEffortLevel(model, options.effort, spawnEffortCeiling)
 					: undefined;
 			const explicitLevel =
@@ -5171,9 +5327,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
 						: progress.resolvedModelIdentity;
 			}
-			// Precedence: caller `effort` > explicit `:level` suffix on the resolved
-			// model pattern > agent-definition default (e.g. task's `auto`) >
-			// pattern-derived level.
+			// Precedence: per-call `:level` > caller `effort` > explicit `:level`
+			// suffix on the resolved model pattern > agent-definition default
+			// (e.g. task's `auto`) > pattern-derived level.
 			const effectiveThinkingLevel =
 				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
 			resolvedAt = performance.now();
@@ -5415,7 +5571,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const mcpFollower = mcpManager
 				? followMCPTools(
 						mcpManager,
-						{ scope: sessionManager.getSessionId(), seed: options.mcpToolScope },
+						{
+							scope: sessionManager.getSessionId(),
+							seed: options.mcpToolScope,
+							onClose: recordMCPToolGrants(id),
+						},
 						explicitSubagentToolNames(sessionSpec),
 					)
 				: undefined;

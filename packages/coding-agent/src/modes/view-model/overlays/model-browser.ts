@@ -3,8 +3,9 @@
  * order, search ranking, and the price/mark facts every model list shows
  * (the alt+p picker, the /models hub, setup, RPC `get_model_picker`).
  */
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { providerConnectedName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	getEffectiveTokenCost,
 	getFactoryDroidCreditRate,
@@ -12,6 +13,7 @@ import {
 	modelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
@@ -442,11 +444,18 @@ function versionNumber(id: string): number {
 	return single ? Number.parseFloat(single[1]!) : 0;
 }
 
-/** The first built-in role each assigned model holds (lower = earlier), keyed by {@link modelIdentityKey}. */
+/**
+ * Roles whose model the session itself runs (startup, ctrl+p cycling, plan mode).
+ * Only these pin a row above recent use; background roles (tiny, memory, commit,
+ * vision, …) sort by recency like any other model.
+ */
+const SESSION_ROLE_IDS: readonly ModelRole[] = ["default", "smol", "slow", "plan"];
+
+/** The first session role each assigned model holds (lower = earlier), keyed by {@link modelIdentityKey}. */
 function roleRanks(roles: RoleAssignments): Map<string, number> {
 	const ranks = new Map<string, number>();
-	for (let i = MODEL_ROLE_IDS.length - 1; i >= 0; i--) {
-		const assigned = roles[MODEL_ROLE_IDS[i]!];
+	for (let i = SESSION_ROLE_IDS.length - 1; i >= 0; i--) {
+		const assigned = roles[SESSION_ROLE_IDS[i]!];
 		if (assigned) ranks.set(modelIdentityKey(assigned.model), i);
 	}
 	return ranks;
@@ -460,7 +469,7 @@ export interface SortModelItemsOptions {
 	skipRoleRank?: boolean;
 }
 
-/** Order models for display: role-assigned first, then most recently used, then per provider by priority, version and recency. */
+/** Order models for display: session-role models first, then most recently used, then per provider by priority, version and recency. */
 export function sortModelItems(items: ModelBrowserItem[], options: SortModelItemsOptions = {}): void {
 	const compare = modelItemComparator(items, options);
 	items.sort(compare);
@@ -500,7 +509,7 @@ function modelItemComparator(
 	const keys = new Map<ModelBrowserItem, OrderKeys>();
 	for (const item of items) {
 		keys.set(item, {
-			roleRank: ranks?.get(modelIdentityKey(item.model)) ?? MODEL_ROLE_IDS.length,
+			roleRank: ranks?.get(modelIdentityKey(item.model)) ?? SESSION_ROLE_IDS.length,
 			mru: mru.get(item.selector) ?? Number.MAX_SAFE_INTEGER,
 			provider: providerRank.get(item.provider)!,
 			priority: item.model.priority ?? Number.MAX_SAFE_INTEGER,
@@ -560,17 +569,13 @@ interface SessionModelScopeInputs {
 	error: string | undefined;
 }
 
-function errorText(cause: unknown): string {
-	return cause instanceof Error ? cause.message : String(cause);
-}
-
 function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyArray<Model>): SessionModelScopeInputs {
 	if (scopedModels.length > 0) {
 		try {
 			const pool = scopedRolePool(scopedModels, registry);
 			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
 		} catch (cause) {
-			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorText(cause) };
+			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
 		}
 	}
 	const loadError = registry.getError();
@@ -582,7 +587,7 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 	try {
 		roleModels = registry.getAvailable("all");
 	} catch (cause) {
-		error = errorText(cause);
+		error = errorMessage(cause);
 		roleModels = [];
 	}
 	return { scoped: undefined, allModels, roleModels, error };
@@ -766,9 +771,11 @@ function searchTier(query: string, id: string, selector: string): number {
 	return 2;
 }
 
-/** The fuzzy haystack of a model row: `provider/id`, plus `free` for zero-cost models (the cost column's word). */
+/** Search by selector, connected provider name, or the `free` price label. */
 export function modelSearchText(item: ModelBrowserItem): string {
-	return `${item.provider}/${modelIdSearchText(item)}`;
+	const selector = `${item.provider}/${modelIdSearchText(item)}`;
+	const name = providerConnectedName(item.provider);
+	return name ? `${name} ${selector}` : selector;
 }
 
 /** {@link modelSearchText} without the provider: what the model part of a `provider/model` query searches. */
@@ -957,43 +964,6 @@ export function rankModelItems(
 	options: ModelRankOptions,
 ): ModelBrowserItem[] {
 	return new ModelItemRanker(items, options).rank(query);
-}
-
-/**
- * Hit ranges of `query` in `label`: each whitespace token marks its first
- * case-insensitive substring, else its characters as a greedy in-order
- * subsequence. Undefined when nothing matches.
- */
-export function fuzzyHits(label: string, query: string): [number, number][] | undefined {
-	const tokens = query
-		.toLowerCase()
-		.split(/\s+/)
-		.filter(token => token.length > 0);
-	if (tokens.length === 0) return undefined;
-	const lower = label.toLowerCase();
-	const marked = new Uint8Array(lower.length);
-	for (const token of tokens) {
-		const at = lower.indexOf(token);
-		if (at >= 0) {
-			marked.fill(1, at, at + token.length);
-			continue;
-		}
-		let from = 0;
-		for (const ch of token) {
-			const index = lower.indexOf(ch, from);
-			if (index < 0) break;
-			marked[index] = 1;
-			from = index + ch.length;
-		}
-	}
-	const ranges: [number, number][] = [];
-	for (let i = 0; i < marked.length; i++) {
-		if (!marked[i]) continue;
-		const start = i;
-		while (i < marked.length && marked[i]) i++;
-		ranges.push([start, i]);
-	}
-	return ranges.length > 0 ? ranges : undefined;
 }
 
 // ─── Facts ──────────────────────────────────────────────────────────────────

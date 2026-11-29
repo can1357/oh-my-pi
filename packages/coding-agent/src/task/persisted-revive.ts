@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
+import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelSupportsEffortCeiling } from "../thinking/levels";
@@ -28,6 +29,7 @@ import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
+import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import {
 	extractSessionInit,
@@ -41,6 +43,7 @@ import {
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
+	recordMCPToolGrants,
 	replayRevivedAgentStart,
 	softRequestBudgetFor,
 	subagentLspWritethroughSettings,
@@ -98,6 +101,11 @@ export interface PersistedReviveSpec {
 	readonly root: AgentSessionHandle;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
+	/**
+	 * {@link root}'s live extension-root policy, which revived agents inherit: a main-thread
+	 * function a worker calls synchronously, and the mirror of a worker-homed revival evaluates on main.
+	 */
+	readonly extensionRoots: () => EffectiveExtensionRoots;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -178,7 +186,7 @@ export function createPersistedSubagentReviverFactory(
 		// probe below, so gate on the stamped contract instead — otherwise a
 		// restart + peer message revives the agent outside isolation, in the
 		// parent cwd, contradicting the delivery notice.
-		if (peek.init.isolated) return undefined;
+		if (peek.init.isolated) return { refused: "it ran isolated, and isolated runs are not resumable by design" };
 		try {
 			await fs.stat(peek.cwd);
 		} catch {
@@ -197,14 +205,16 @@ export function createPersistedSubagentReviverFactory(
 		}
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
+			const root = ctx.session;
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
 				taskDepth,
-				root: ctx.session,
+				root,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
+				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -401,8 +411,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const restrictToolNames = init.restrictToolNames === true;
 	const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
-	// The revived session reopens its own view, keeping the tools its earlier requests rendered.
-	const mcpFollower = mcpManager ? followMCPTools(mcpManager, { scope: reopened.getSessionId() }) : undefined;
+	// The revived session reopens its own view from the grants its record kept. A record restored from
+	// its transcript has none, so that view opens from the owner's, as in a new process.
+	const mcpFollower = mcpManager
+		? followMCPTools(mcpManager, {
+				scope: reopened.getSessionId(),
+				grants: expectedRef.history?.mcpToolGrants,
+				onClose: recordMCPToolGrants(ref.id),
+			})
+		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 
 	let session: AgentSession;
@@ -454,7 +471,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			requireYieldTool: usesYield(init.outputSchema),
 			systemPrompt: () => [...init.systemPrompt],
 			// Inherit current owner policy, never extension authority from a transcript.
-			extensionRoots: () => spec.root.effectiveExtensionRoots,
+			extensionRoots: spec.extensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,
 			// Old files predate persisted spawns: deny re-spawning rather than let
 			// createAgentSession default to wildcard ("*").

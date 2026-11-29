@@ -21,39 +21,44 @@ impl Interp<'_> {
 		Ok(())
 	}
 
-	pub(super) fn ref_target(&mut self, e: &Expr) -> PResult<RefTarget> {
+	pub(super) async fn ref_target(&mut self, e: &Expr) -> PResult<RefTarget> {
 		let e = ungroup(e);
 		if let ExprKind::Declare(kind, _, variable, _) = &e.kind {
-			self.declare_targets(*kind, variable, e as *const Expr as usize)?;
+			self.declare_targets(*kind, variable, e as *const Expr as usize).await?;
 			if let ExprKind::Variable(sigil, name) = &ungroup(variable).kind {
-				return self.ref_variable(*sigil, name, *kind != DeclKind::Local);
+				return self.ref_variable(ungroup(variable), *sigil, name, *kind != DeclKind::Local);
 			}
-			return self.ref_target(variable);
+			return Box::pin(self.ref_target(variable)).await;
 		}
-		if let ExprKind::Variable(sigil, name) = &e.kind { return self.ref_variable(*sigil, name, false); }
+		if let ExprKind::Variable(sigil, name) = &e.kind { return self.ref_variable(e, *sigil, name, false); }
 		if let ExprKind::Call(Call { target: CallTarget::Named(name, true), args: None, .. }) = &e.kind {
-			return self.ref_variable(Sigil::Code, name, false);
+			return self.ref_variable(e, Sigil::Code, name, false);
 		}
 		if let ExprKind::Conditional(cond, yes, no) = &e.kind {
-			let value = self.eval_scalar(cond)?;
+			let value = self.eval_scalar_async(cond).await?;
 			let branch = if self.truthy(&value)? { yes } else { no };
-			return self.ref_target(branch);
+			return Box::pin(self.ref_target(branch)).await;
 		}
-		self.ref_element_target(e)
+		Box::pin(self.ref_element_target(e)).await
 	}
 
-	fn ref_variable(&mut self, sigil: Sigil, name: &str, pending: bool) -> PResult<RefTarget> {
+	fn ref_variable(&mut self, e: &Expr, sigil: Sigil, name: &str, pending: bool) -> PResult<RefTarget> {
 		if !matches!(sigil, Sigil::Scalar | Sigil::Array | Sigil::Hash | Sigil::Code) {
 			return Err(self.die_msg("Can't modify reference constructor in assignment"));
 		}
 		let binding = if !pending {
-			self.pad_position(sigil, name).map(|(scope, offset)| {
-				let our = match &self.scopes[scope].pad[offset].2 { Slot::Our(name) => Some(name.clone()), _ => None };
+			self.pad_position_at(e, sigil, name).map(|(scope, offset)| {
+				let our = match &self.scopes[scope].pad[offset].1 { Slot::Our(name) => Some(name.clone()), _ => None };
 				(scope, offset, false, our)
 			})
-		} else { self.scopes.iter().enumerate().rev().find_map(|(scope_ix, scope)| {
+		} else { self.scopes.iter().enumerate().skip(self.scope_base).rev().find_map(|(scope_ix, scope)| {
 			[(true, &scope.declarations), (false, &scope.pad)].into_iter().find_map(|(is_pending, pad)| {
-				let (index, (_, _, slot)) = pad.iter().enumerate().rfind(|(_, (s, n, _))| *s == sigil && n.as_ref() == name)?;
+				let cached = e.cache.lexical.get();
+				let (index, (_, slot)) = pad.iter().enumerate().rfind(|(_, (id, _))| {
+					if cached != 0 { return *id == (cached - 1) as usize; }
+					let (s, n) = self.lexicals.spelling(*id);
+					*s == sigil && n.as_ref() == name
+				})?;
 				let our = if let Slot::Our(name) = slot { Some(name.clone()) } else { None };
 				Some((scope_ix, index, is_pending, our))
 			})
@@ -70,9 +75,9 @@ impl Interp<'_> {
 		Ok(RefTarget { place: RefPlace::Glob(self.glob(name), sigil), sigil })
 	}
 
-	pub(super) fn pending_ref_target(&mut self, e: &Expr) -> PResult<RefTarget> {
-		if let ExprKind::Variable(sigil, name) = &ungroup(e).kind { self.ref_variable(*sigil, name, true) }
-		else { self.ref_target(e) }
+	pub(super) async fn pending_ref_target(&mut self, e: &Expr) -> PResult<RefTarget> {
+		if let ExprKind::Variable(sigil, name) = &ungroup(e).kind { self.ref_variable(ungroup(e), *sigil, name, true) }
+		else { Box::pin(self.ref_target(e)).await }
 	}
 
 	pub(super) fn element_ref_target(place: RefPlace) -> RefTarget { RefTarget { place, sigil: Sigil::Scalar } }
@@ -99,7 +104,7 @@ impl Interp<'_> {
 			(RefPlace::Pad { scope, index, pending }, slot) => {
 				if let Some(scope) = self.scopes.get_mut(scope) {
 					let pad = if pending { &mut scope.declarations } else { &mut scope.pad };
-					if let Some((_, _, alias)) = pad.get_mut(index) { *alias = slot; }
+					if let Some((_, alias)) = pad.get_mut(index) { *alias = slot; }
 				}
 			}
 			(RefPlace::Glob(glob, Sigil::Scalar), Slot::Scalar(sv)) => { glob.scalar.replace(sv); }

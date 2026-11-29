@@ -626,6 +626,29 @@ export const cfgFindEnabled = register({
 	},
 });
 
+export const cfgActEnabled = register({
+	id: "act.enabled",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Act (judge-picked clicks)",
+		description:
+			"Enable tab.act/tab.expect in browser use and win.act/win.expect in computer use: the judge model role picks the element an intent names, or checks the screen. Auto enables them when the first usable judge is native",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Enable when the first usable judge is native",
+			},
+			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
+			{ value: "off", label: "Off", description: "Disable the act helpers" },
+		],
+	},
+});
+
 /**
  * Verified-passage probability at or above which `find` reports a file as a hit, and the floor for the
  * line ranges it lists. Unset keeps the cascade's built-in threshold (0.2), which suits TypeSafe Jev; other
@@ -641,6 +664,43 @@ export const cfgFindHitThreshold = register({
 		if (typeof raw !== "number" || !(raw > 0 && raw <= 1)) {
 			throw new Error(`Invalid find.hitThreshold: expected a number above 0, up to 1, got ${Bun.inspect(raw)}.`);
 		}
+	},
+});
+
+/** Bounds for {@link cfgFindTimeoutMs}, in milliseconds. */
+const FIND_TIMEOUT_MIN_MS = 1_000;
+const FIND_TIMEOUT_MAX_MS = 600_000;
+
+/**
+ * Wall-clock budget for one `find` tool call; a stalled judge ends it with the hits verified so far instead
+ * of blocking the turn. A slow or serial judge (one request at a time) needs a longer one. `omp find` is unbounded.
+ */
+export const cfgFindTimeoutMs = register({
+	id: "find.timeoutMs",
+	type: "number",
+	default: 20_000,
+	// The registry reads a non-number config value as the default, so quoted text must fail here.
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < FIND_TIMEOUT_MIN_MS || raw > FIND_TIMEOUT_MAX_MS) {
+			throw new Error(
+				`Invalid find.timeoutMs: expected an integer from ${FIND_TIMEOUT_MIN_MS} to ${FIND_TIMEOUT_MAX_MS} milliseconds, got ${Bun.inspect(raw)}.`,
+			);
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Find",
+		label: "Find Timeout",
+		description:
+			"Wall-clock budget for one find tool call, in milliseconds (1000 to 600000). Raise it for a slow or serial judge; on expiry find returns the hits verified so far",
+		options: [
+			{ value: "20000", label: "20 seconds" },
+			{ value: "60000", label: "1 minute" },
+			{ value: "120000", label: "2 minutes" },
+			{ value: "300000", label: "5 minutes" },
+			{ value: "600000", label: "10 minutes" },
+		],
 	},
 });
 
@@ -851,6 +911,32 @@ export const cfgImagesQuestionTimeoutMs = register({
 	},
 });
 
+export const cfgImagesQuestionRouting = register({
+	id: "images.questionRouting",
+	type: "enum",
+	values: ["auto", "active"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Image Question Routing",
+		description:
+			"Which model answers read's ?q= image questions. Auto tries the vision role, the default role and the active model, then any available vision model, possibly on another provider. Active only uses the active model and fails if it cannot read images.",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Vision role, default role, active model, then any vision model.",
+			},
+			{
+				value: "active",
+				label: "Active Model Only",
+				description: "Never send images to another model or provider.",
+			},
+		],
+	},
+});
+
 export const cfgCheckpointEnabled = register({
 	id: "checkpoint.enabled",
 	type: "boolean",
@@ -902,6 +988,19 @@ export const cfgGithubEnabled = register({
 	},
 });
 
+export const cfgGitlabEnabled = register({
+	id: "gitlab.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "GitLab CLI",
+		description:
+			"Enable the gitlab tool (op-based dispatch for project, file, issue, merge request, discussion, search, checkout, push, and CI pipeline workflows)",
+	},
+});
+
 export const cfgGithubCacheEnabled = register({
 	id: "github.cache.enabled",
 	type: "boolean",
@@ -910,7 +1009,7 @@ export const cfgGithubCacheEnabled = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub View Cache",
-		description: "Cache rendered issue/PR view output in ~/.omp/cache/github-cache.db so repeated reads are free",
+		description: "Cache forge overviews and diffs in ~/.omp/cache/github-cache.db",
 	},
 });
 
@@ -922,7 +1021,8 @@ export const cfgGithubCacheSoftTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Soft TTL",
-		description: "Within this window, cached issue/PR view rows are returned directly (seconds; default 5 minutes)",
+		description:
+			"Revalidate cached forge overviews after this many seconds; diffs check revisions on every live read",
 	},
 });
 
@@ -934,8 +1034,7 @@ export const cfgGithubCacheHardTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Hard TTL",
-		description:
-			"Past the soft TTL the cached row is returned and refreshed in the background; past the hard TTL it is dropped (seconds; default 7 days)",
+		description: "Maximum age of cached forge rows and retained diff snapshots (seconds; default 7 days)",
 	},
 });
 
@@ -1017,37 +1116,6 @@ export const cfgToolsAbortOnFabricatedResult = register({
 	},
 });
 
-export const cfgToolsSpeculativeExecutionEnabled = register({
-	id: "tools.speculativeExecution.enabled",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Experimental Speculative Execution",
-		description:
-			"Enable the discard-safe first slice: validated local reads through direct read calls and nested eval. Network requests, provider completions, and live filesystem writes are not part of this baseline.",
-	},
-});
-
-export const cfgToolsSpeculativeExecutionMaxInFlight = register({
-	id: "tools.speculativeExecution.maxInFlight",
-	type: "number",
-	default: 2,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Speculative Execution Concurrency",
-		description: "Maximum number of validated local reads allowed to run before normal dispatch.",
-		options: [
-			{ value: "1", label: "1 operation" },
-			{ value: "2", label: "2 operations" },
-			{ value: "3", label: "3 operations" },
-			{ value: "4", label: "4 operations" },
-		],
-	},
-});
-
 export const cfgToolsMaxTimeout = register({
 	id: "tools.maxTimeout",
 	type: "number",
@@ -1090,19 +1158,20 @@ export const cfgAsyncMaxJobs = register({
 	default: 100,
 });
 
-// Print mode is single-shot by default: it disposes after the last prompt, cancelling the
-// run's background jobs. Opting in keeps `-p` alive so each job's async-result wakes the same
-// session, as the TUI does, before exiting (issue #10363).
+// Print mode waits for the run's background jobs by default: each job's async-result wakes the
+// same session, as the TUI does, and `-p` exits once nothing can resume the run. Turning it off
+// makes `-p` single-shot again: it disposes after the last prompt, cancelling running jobs
+// (issues #10363, #20971).
 export const cfgAsyncPrintWake = register({
 	id: "async.printWake",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "tools",
 		group: "Execution",
 		label: "Wake Print Mode on Job Results",
 		description:
-			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs are active, and start another turn in the same session with each job's result; exits once no job or result is pending. Off: print mode exits after its prompts and cancels running jobs",
+			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs are active, and start another turn in the same session with each job's result; exits once no job or result is pending. Off: print mode exits after its prompts and cancels running jobs, and slow bash/eval calls are not auto-backgrounded",
 	},
 });
 
@@ -1118,6 +1187,58 @@ export const cfgAsyncWidgets = register({
 			"Draw a live widget for each running background job (charts, bars, status grids derived from its output) in the wait card, the jobs pill and the jobs sheet, and caption long shell commands with one line on what they do. The `widget` model role (default: `smol`) writes one spec and at most one caption per job; updates need no further model calls",
 	},
 });
+
+/**
+ * `wait.idleTimeout`: how long a wait on the caller's own background jobs or services blocks with
+ * nothing new before it returns a still-running snapshot. `ladder` uses the wait tool's built-in
+ * windows, a duration one fixed window (milliseconds), `none` no window at all.
+ */
+export type WaitIdleTimeout = "ladder" | "none" | number;
+
+const WAIT_IDLE_DURATION = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/;
+const WAIT_IDLE_TIMEOUT_USAGE = "wait.idleTimeout takes ladder, none, or a duration such as 90s, 30m or 1h30m";
+
+/** `ladder`, `none`, or a positive duration such as `90s`, `30m`, `1h30m` (in milliseconds); `undefined` for anything else. */
+function parseWaitIdleTimeout(text: string): WaitIdleTimeout | undefined {
+	const value = text.trim().toLowerCase();
+	if (value === "ladder" || value === "none") return value;
+	const match = WAIT_IDLE_DURATION.exec(value);
+	if (!match) return undefined;
+	const [, hours = "0", minutes = "0", seconds = "0"] = match;
+	const ms = (Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * 1000;
+	return ms > 0 && Number.isSafeInteger(ms) ? ms : undefined;
+}
+
+export const cfgWaitIdleTimeout = register({
+	id: "wait.idleTimeout",
+	type: "string",
+	default: "ladder",
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "string" || parseWaitIdleTimeout(raw) === undefined) {
+			throw new Error(`${WAIT_IDLE_TIMEOUT_USAGE}, got ${Bun.inspect(raw)}`);
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Wait Idle Timeout",
+		description:
+			"How long `wait` blocks on the agent's own background jobs and services with nothing new before it returns a still-running snapshot. Ladder: 5s, then 4m for back-to-back waits. A duration: that one window every time. None: only a finished job or service, a message, steering, or an interrupt ends it. Waits for a reply keep the ladder",
+		options: [
+			{ value: "ladder", label: "Ladder", description: "Default; 5s, then 4m back-to-back" },
+			{ value: "1m", label: "1 minute" },
+			{ value: "5m", label: "5 minutes" },
+			{ value: "15m", label: "15 minutes" },
+			{ value: "30m", label: "30 minutes" },
+			{ value: "1h", label: "1 hour" },
+			{ value: "none", label: "None", description: "Block until a job or service finishes, or a message arrives" },
+		],
+	},
+});
+
+/** {@link cfgWaitIdleTimeout} parsed; `validate` rejects malformed values before they reach it. */
+export const waitIdleTimeout = cfgWaitIdleTimeout.map(value => parseWaitIdleTimeout(value) ?? "ladder");
 
 export const cfgToolsCommands = register({
 	id: "tools.commands",
@@ -1171,7 +1292,7 @@ export const cfgToolsCommandInline = register({
 export const cfgToolsCommandNotices = register({
 	id: "tools.commandNotices",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
@@ -1250,6 +1371,7 @@ export const cfgBuiltinToolGates = combine({
 	evalPy: cfgEvalPy,
 	find: cfgFindEnabled,
 	github: cfgGithubEnabled,
+	gitlab: cfgGitlabEnabled,
 	glob: cfgGlobEnabled,
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,

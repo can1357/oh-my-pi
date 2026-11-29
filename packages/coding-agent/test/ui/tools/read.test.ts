@@ -1,10 +1,4 @@
 import { readPresenter } from "../../../src/ui/tools/read";
-import { type ToolScreen, toolScreenSuite } from "./screens";
+import { toolScreenSuite } from "./screens";
 
-export const readScreen: ToolScreen = {
-	dir: "tools/read",
-	name: "read",
-	presenter: readPresenter,
-};
-
-toolScreenSuite(readScreen);
+toolScreenSuite({ dir: "tools/read", name: "read", presenter: readPresenter });

@@ -2,6 +2,8 @@ use std::io::{self, Read};
 
 use memchr::memchr;
 
+use crate::perl::value::count_utf8_starts;
+
 const CHUNK: usize = 8192;
 
 /// Bytes read ahead but not yet consumed. They remain in their on-disk
@@ -150,7 +152,7 @@ impl Input {
 	/// Read up to `count` characters, grouping UTF-8 sequences when requested.
 	pub(super) fn read_count(&mut self, src: &mut impl Read, count: usize, crlf: bool, unicode: bool) -> io::Result<Vec<u8>> {
 		let mut out = std::mem::take(&mut self.partial);
-		let done = if unicode { out.iter().filter(|&&b| b & 0xc0 != 0x80).count() } else { out.len() };
+		let done = if unicode { count_utf8_starts(&out) } else { out.len() };
 		out.reserve(count.saturating_sub(done).min(CHUNK));
 		match self.read_count_into(src, count.saturating_sub(done), crlf, unicode, &mut out) {
 			Ok(()) => Ok(out),
@@ -199,6 +201,25 @@ impl Input {
 		Ok(())
 	}
 
+	/// The usual short raw record fits in lookahead. Move whole buffers when possible;
+	/// otherwise copy just the returned record into its recycled, independently owned SV.
+	#[inline]
+	pub(super) fn buffered_record(&mut self, delim: u8, spare: &mut Vec<u8>) -> Option<Vec<u8>> {
+		if self.direct || !self.partial.is_empty() { return None; }
+		let len = memchr(delim, &self.buf[self.start..self.end])? + 1;
+		if self.start == 0 && len == self.end && spare.capacity() >= self.buf.len() {
+			std::mem::swap(&mut self.buf, spare);
+			spare.truncate(len);
+			self.start = 0;
+			self.end = 0;
+			self.offset = self.offset.saturating_add(len as u64);
+		} else {
+			spare.extend_from_slice(&self.buf[self.start..self.start + len]);
+			self.consume(len, false);
+		}
+		Some(std::mem::take(spare))
+	}
+
 	/// Seed the next record allocation without discarding an interrupted record.
 	pub(super) fn reuse(&mut self, spare: &mut Vec<u8>) {
 		if self.partial.capacity() == 0 {
@@ -232,8 +253,19 @@ impl Input {
 					if logical == byte { return Ok(()); }
 				} else {
 					let len = found.map_or(bytes.len(), |at| at + 1);
-					out.extend_from_slice(&bytes[..len]);
-					self.consume(len, false);
+					if len >= CHUNK / 2 && len == bytes.len() && self.start == 0 && out.is_empty() {
+						// A whole refill belongs to this record. Transfer it rather
+						// than copying it into another allocation (including when
+						// this is the first fragment of a multi-buffer line).
+						std::mem::swap(out, &mut self.buf);
+						out.truncate(len);
+						self.start = 0;
+						self.end = 0;
+						self.offset = self.offset.saturating_add(len as u64);
+					} else {
+						out.extend_from_slice(&self.buf[self.start..self.start + len]);
+						self.consume(len, false);
+					}
 					if found.is_some() { return Ok(()); }
 				}
 			}

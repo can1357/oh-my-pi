@@ -39,12 +39,14 @@ export const LineMatcher = nativeBindings.LineMatcher ?? missingNativeClass("Lin
 export const LiveWebRtcPeer = nativeBindings.LiveWebRtcPeer ?? missingNativeClass("LiveWebRtcPeer");
 export const MacAppearanceObserver = nativeBindings.MacAppearanceObserver ?? missingNativeClass("MacAppearanceObserver");
 export const MacOSFrontApp = nativeBindings.MacOSFrontApp ?? missingNativeClass("MacOSFrontApp");
+export const MessageCounter = nativeBindings.MessageCounter ?? missingNativeClass("MessageCounter");
 export const NativeOAuthCallback = nativeBindings.NativeOAuthCallback ?? missingNativeClass("NativeOAuthCallback");
 export const PhononTts = nativeBindings.PhononTts ?? missingNativeClass("PhononTts");
 export const PipeStreams = nativeBindings.PipeStreams ?? missingNativeClass("PipeStreams");
 export const PowerAssertion = nativeBindings.PowerAssertion ?? missingNativeClass("PowerAssertion");
 export const Process = nativeBindings.Process ?? missingNativeClass("Process");
 export const PtySession = nativeBindings.PtySession ?? missingNativeClass("PtySession");
+export const Reader = nativeBindings.Reader ?? missingNativeClass("Reader");
 export const RunTrace = nativeBindings.RunTrace ?? missingNativeClass("RunTrace");
 export const Shell = nativeBindings.Shell ?? missingNativeClass("Shell");
 export const ShellVisualization = nativeBindings.ShellVisualization ?? missingNativeClass("ShellVisualization");
@@ -58,6 +60,7 @@ export const VcsRepo = nativeBindings.VcsRepo ?? missingNativeClass("VcsRepo");
 export const __ompInstallTokioRuntime = nativeBindings.__ompInstallTokioRuntime ?? missingNativeExport("__ompInstallTokioRuntime");
 export const __ompSetGrammarDir = nativeBindings.__ompSetGrammarDir ?? missingNativeExport("__ompSetGrammarDir");
 export const __piNativesBuildVersion = nativeBindings.__piNativesBuildVersion;
+export const analyzeBashApproval = nativeBindings.analyzeBashApproval ?? missingNativeExport("analyzeBashApproval");
 export const appleFmAvailability = nativeBindings.appleFmAvailability ?? missingNativeExport("appleFmAvailability");
 export const appleFmCancel = nativeBindings.appleFmCancel ?? missingNativeExport("appleFmCancel");
 export const appleFmGenerate = nativeBindings.appleFmGenerate ?? missingNativeExport("appleFmGenerate");
@@ -111,7 +114,6 @@ export const hashlineStripPrefixes = nativeBindings.hashlineStripPrefixes ?? mis
 export const hasMatch = nativeBindings.hasMatch ?? missingNativeExport("hasMatch");
 export const heldFileKind = nativeBindings.heldFileKind ?? missingNativeExport("heldFileKind");
 export const highlightCode = nativeBindings.highlightCode ?? missingNativeExport("highlightCode");
-export const htmlToMarkdown = nativeBindings.htmlToMarkdown ?? missingNativeExport("htmlToMarkdown");
 export const installSqliteLockShim = nativeBindings.installSqliteLockShim ?? missingNativeExport("installSqliteLockShim");
 export const ipcEndpoint = nativeBindings.ipcEndpoint ?? missingNativeExport("ipcEndpoint");
 export const isoBackend = nativeBindings.isoBackend ?? missingNativeExport("isoBackend");
@@ -123,7 +125,7 @@ export const isoResolve = nativeBindings.isoResolve ?? missingNativeExport("isoR
 export const isoStart = nativeBindings.isoStart ?? missingNativeExport("isoStart");
 export const isoStop = nativeBindings.isoStop ?? missingNativeExport("isoStop");
 export const killProcessFamily = nativeBindings.killProcessFamily ?? missingNativeExport("killProcessFamily");
-export const listProcessesWithEnv = nativeBindings.listProcessesWithEnv ?? missingNativeExport("listProcessesWithEnv");
+export const listProcessesWithEnvPrefix = nativeBindings.listProcessesWithEnvPrefix ?? missingNativeExport("listProcessesWithEnvPrefix");
 export const listWorkspace = nativeBindings.listWorkspace ?? missingNativeExport("listWorkspace");
 export const macOSAutocorrectWord = nativeBindings.macOSAutocorrectWord ?? missingNativeExport("macOSAutocorrectWord");
 export const macOSCheckSpelling = nativeBindings.macOSCheckSpelling ?? missingNativeExport("macOSCheckSpelling");
@@ -147,9 +149,11 @@ export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
+export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderSnapcompactPng = nativeBindings.renderSnapcompactPng ?? missingNativeExport("renderSnapcompactPng");
 export const repairHeredocContinuations = nativeBindings.repairHeredocContinuations ?? missingNativeExport("repairHeredocContinuations");
+export const resolveSnapcompactFont = nativeBindings.resolveSnapcompactFont ?? missingNativeExport("resolveSnapcompactFont");
 export const restoreConsoleInputMode = nativeBindings.restoreConsoleInputMode ?? missingNativeExport("restoreConsoleInputMode");
 export const runShellMain = nativeBindings.runShellMain ?? missingNativeExport("runShellMain");
 export const search = nativeBindings.search ?? missingNativeExport("search");
@@ -157,7 +161,7 @@ export const setHangulCompatJamoWidthOverride = nativeBindings.setHangulCompatJa
 export const shellBuiltins = nativeBindings.shellBuiltins ?? missingNativeExport("shellBuiltins");
 export const shellReservedCommandNames = nativeBindings.shellReservedCommandNames ?? missingNativeExport("shellReservedCommandNames");
 export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExport("sliceWithWidth");
-export const snapcompactSupportedChars = nativeBindings.snapcompactSupportedChars ?? missingNativeExport("snapcompactSupportedChars");
+export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");
@@ -334,6 +338,13 @@ export const ShellSpeechOp = {
 	Voices: "voices",
 	Speak: "speak",
 	Cancel: "cancel",
+};
+export const ThinkingReplay = {
+	Native: 0,
+	Text: 1,
+	Dropped: 2,
+	Demoted: 3,
+	SignatureGated: 4,
 };
 export const TranscriptRecordKind = {
 	User: "user",

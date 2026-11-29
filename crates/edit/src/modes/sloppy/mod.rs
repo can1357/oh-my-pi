@@ -12,7 +12,7 @@ mod update_patch;
 pub use types::{InlineSloppyRegion, SloppySection};
 
 use self::{
-	apply::{Applied, ApplyContext, apply_sloppy, join_failures, remessage},
+	apply::{Applied, ApplyContext, ApplyPass, apply_sloppy, join_failures, remessage},
 	parse::split_sloppy_sections,
 	types::PARTIAL_NOTICE,
 };
@@ -46,7 +46,7 @@ fn preview_update(read: &FileRead, after: &str, streaming: bool) -> PreviewFile 
 
 fn staged_file(read: &FileRead, op: FileOp) -> StagedFile {
 	let mut file =
-		StagedFile::new(read.resolved.display.clone(), read.resolved.absolute.clone(), op);
+		StagedFile::new(read.resolved.display.clone(), read.resolved.location.clone(), op);
 	file.before_raw = Some(read.raw.clone());
 	file.before.clone_from(&read.text);
 	file
@@ -161,7 +161,11 @@ impl ModeEngine for SloppyEngine {
 					notes: &mut notes,
 					store,
 					canonical: &read.canonical,
-					streaming,
+					pass: if streaming {
+						ApplyPass::Streaming
+					} else {
+						ApplyPass::Preview
+					},
 				}) {
 					Ok(Applied::Changed { text: after, .. }) => {
 						Some(preview_update(&read, &after, streaming))
@@ -215,7 +219,7 @@ impl ModeEngine for SloppyEngine {
 				notes: &mut notes,
 				store,
 				canonical: &read.canonical,
-				streaming: false,
+				pass: ApplyPass::Stage,
 			})
 			.map_err(|error| {
 				if multi_file {
@@ -224,7 +228,7 @@ impl ModeEngine for SloppyEngine {
 					error
 				}
 			})?;
-			let file = match applied {
+			let mut file = match applied {
 				Applied::Changed { text, rejected } => {
 					let mut file = stage_update(&read, text)?;
 					file.after_preview = notes;
@@ -247,6 +251,7 @@ impl ModeEngine for SloppyEngine {
 					file
 				},
 			};
+			file.warnings = section.warnings;
 			staged.push(file);
 		}
 		let changed = staged.iter().any(|file| file.op != FileOp::Noop);

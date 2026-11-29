@@ -289,6 +289,25 @@ export function liveVerb(snapshot: Pick<PanelSnapshot, "activeTools" | "stream" 
 	return "Thinking";
 }
 
+/**
+ * The working row's label: none while the newest step group is running, whose shimmering step already names the
+ * work, else {@link liveVerb}. A pending question always names itself.
+ */
+export function workingLabel(
+	items: readonly TimelineItem[],
+	snapshot: Pick<PanelSnapshot, "activeTools" | "stream" | "streamDone" | "uiRequest">,
+): string | null {
+	if (snapshot.uiRequest === null) {
+		for (let i = items.length - 1; i >= 0; i--) {
+			const item = items[i];
+			if (item.kind !== "steps") continue;
+			if (item.running) return null;
+			break;
+		}
+	}
+	return liveVerb(snapshot);
+}
+
 /** What the user last typed in this conversation (without the tab context block), from any participant. */
 export function lastUserPrompt(entries: readonly SessionEntry[]): string | null {
 	for (let i = entries.length - 1; i >= 0; i--) {

@@ -4,7 +4,7 @@ use super::{refalias::{RefPlace, RefTarget}, *};
 
 #[derive(Clone)]
 pub(super) enum Slot { Scalar(Sv), Array(Av), Hash(Hv), Code(Cv), Glob(Gv), Our(Rc<str>) }
-pub(super) type Pad = Vec<(Sigil, Rc<str>, Slot)>;
+pub(super) type Pad = Vec<(usize, Slot)>;
 
 /// Compiled name operands address a dense register of visible pad locations. The register
 /// contains indices, never strong cell references: rebinding and scope-exit destruction
@@ -15,12 +15,24 @@ struct PadLocation { frame: usize, scope: usize, offset: usize }
 
 #[derive(Default)]
 pub(super) struct Lexicals {
-	ids: FxHashMap<(u8, Rc<str>), usize>,
+	// The insertion index is the register ID; retain the spelling once for string eval.
+	names: indexmap::IndexSet<(Sigil, Rc<str>), rustc_hash::FxBuildHasher>,
+	// A declaration's compile-time cell is consumed on its first execution. Distinguish
+	// shadowing declaration sites by identity, not by the spelling they share.
+	prepared: Vec<Vec<(Rc<str>, Slot)>>,
 	// Holding the AST name keeps the address key valid even for parser callbacks before validation.
 	sites: FxHashMap<(usize, u8), (Rc<str>, usize)>,
 	visible: Vec<PadLocation>,
 	undo: Vec<(usize, PadLocation)>,
 	frame: usize,
+}
+
+fn bind_scalars(scope: &mut Scope, items: &[Expr], mut values: impl Iterator<Item = Value>) {
+	for item in items {
+		let id = (ungroup(item).cache.lexical.get() - 1) as usize;
+		let sv = scope.scalar(values.next().unwrap_or(Value::Undef));
+		scope.declarations.push((id, Slot::Scalar(sv)));
+	}
 }
 
 impl Lexicals {
@@ -32,18 +44,33 @@ impl Lexicals {
 	}
 
 	pub(super) fn resolve(&mut self, sigil: Sigil, name: &Rc<str>) -> usize {
-		self.resolve_name(slot_sigil(sigil) as u8, name)
+		let sigil = slot_sigil(sigil);
+		let site = (name.as_ptr() as usize, sigil as u8);
+		if let Some((_, id)) = self.sites.get(&site) { return *id; }
+		let (id, new) = self.names.insert_full((sigil, name.clone()));
+		if new { self.visible.push(PadLocation { frame: usize::MAX, ..PadLocation::default() }); }
+		self.sites.insert(site, (name.clone(), id));
+		id
 	}
 
-	pub(super) fn resolve_name(&mut self, sigil: u8, name: &Rc<str>) -> usize {
-		if let Some((_, id)) = self.sites.get(&(name.as_ptr() as usize, sigil)) { return *id; }
-		let id = *self.ids.entry((sigil, name.clone())).or_insert_with(|| {
-			let id = self.visible.len();
-			self.visible.push(PadLocation { frame: usize::MAX, ..PadLocation::default() });
-			id
-		});
-		self.sites.insert((name.as_ptr() as usize, sigil), (name.clone(), id));
+	pub(super) fn spelling(&self, id: usize) -> &(Sigil, Rc<str>) {
+		self.names.get_index(id).expect("installed lexical register")
+	}
+
+	#[inline]
+	fn declaration_id(&mut self, e: &Expr, sigil: Sigil, name: &Rc<str>) -> usize {
+		let cached = e.cache.lexical.get();
+		if cached != 0 { return (cached - 1) as usize; }
+		let id = self.resolve(sigil, name);
+		e.cache.lexical.set(u32::try_from(id + 1).unwrap_or(0));
 		id
+	}
+
+	#[inline]
+	fn take_prepared(&mut self, id: usize, name: &Rc<str>) -> Option<Slot> {
+		let cells = self.prepared.get_mut(id)?;
+		let i = cells.iter().position(|(site, _)| Rc::ptr_eq(site, name))?;
+		Some(cells.swap_remove(i).1)
 	}
 
 	#[inline]
@@ -69,6 +96,17 @@ pub(super) struct NameMemo {
 	qualified: Rc<str>,
 	/// The glob, valid while `Interp::symbol_generation` is unchanged.
 	glob: Option<(u64, Gv)>,
+}
+
+/// A compiled package operand. Never retain the slot itself: `local`, `*glob = ...`,
+/// foreach aliases and sub arguments can all replace it without mutating the stash.
+pub(super) struct GlobalSite {
+	name: Rc<str>,
+	package: Rc<str>,
+	generation: u64,
+	glob: std::rc::Weak<value::GlobBody>,
+	sigil: Option<Sigil>, // None: a non-vivifying named-call lookup
+	topic_or_args: bool,
 }
 
 /// Bound on `Interp::names` (dynamically built names would otherwise accumulate).
@@ -102,35 +140,23 @@ enum Element { Array(Av, i64), Hash(Hv, HKey) }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellAccess { Read, Write, Match }
 
-/// Format an IV/UV exactly as Perl's decimal scalar string, without allocating a temporary key.
-fn decimal_key(mut n: u64, negative: bool, buf: &mut [u8; 20]) -> &[u8] {
-	let mut i = buf.len();
-	loop {
-		i -= 1;
-		buf[i] = b'0' + (n % 10) as u8;
-		n /= 10;
-		if n == 0 { break; }
-	}
-	if negative { i -= 1; buf[i] = b'-'; }
-	&buf[i..]
+/// Only the offset/capture spellings can yield a transient match aggregate. Most variable
+/// names (including `$c` and `$F`) need just the last-byte rejection.
+#[inline]
+fn possible_match_aggregate(name: &str) -> bool {
+	matches!(name.as_bytes().last(), Some(b'+' | b'-' | b'E' | b'L' | b'}'))
+		&& matches!(name.rsplit("::").next(), Some("+" | "-" | "^CAPTURE" | "^CAPTURE_ALL" | "{+}" | "{-}" | "{^CAPTURE}" | "{^CAPTURE_ALL}"))
 }
 
 /// Lookup in a plain, unrestricted hash. The map takes ownership of the key bytes only on insertion.
+#[inline]
 fn byte_hash_cell(h: &Hv, bytes: &[u8], utf8: bool, create: bool) -> Option<Option<Sv>> {
-	use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
-	use std::hash::BuildHasher;
-
 	let key = value::HKeyRef::new(bytes, utf8)?;
-	if !create { return Some(h.entries().get(&key).cloned()); }
-	let mut entries = h.entries_mut();
-	let hash = entries.hasher().hash_one(&key);
-	Some(Some(match entries.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key) {
-		RawEntryMut::Occupied(entry) => entry.get().clone(),
-		RawEntryMut::Vacant(entry) => {
-			let owned = HKey::from_pstr(PStr::new(bytes.to_vec(), utf8));
-			entry.insert_hashed_nocheck(hash, owned, new_sv(Value::Undef)).1.clone()
-		}
-	}))
+	if let Some(cell) = h.entries().get(&key) { return Some(Some(cell.clone())); }
+	if !create { return Some(None); }
+	let cell = new_sv(Value::Undef);
+	h.entries_mut().insert(HKey::from_pstr(PStr::new(bytes.to_vec(), false)), cell.clone());
+	Some(Some(cell))
 }
 
 
@@ -149,6 +175,10 @@ fn last_separator(name: &str) -> Option<usize> {
 const SPECIAL_NAMES: &[&str] = &["main::_", "main::/", "main::.", "main::|", "main::,", "main::\\", "main::\"", "main::;",
 	"main::ARGV", "main::0", "main::@", "main::!", "main::^W", "main::?", "main::^T"];
 pub(super) const SPECIAL_GLOBS: usize = SPECIAL_NAMES.len();
+
+/// Fixed runtime operands; discriminants index SPECIAL_NAMES.
+#[derive(Clone, Copy)]
+pub(in crate::perl) enum SpecialGlob { Topic = 0, InputSeparator = 1, LineNumber = 2, Argv = 8 }
 
 #[derive(Default)]
 pub(super) struct SpecialMemo {
@@ -250,6 +280,22 @@ impl Interp<'_> {
 		f(gv)
 	}
 
+	#[inline]
+	pub(in crate::perl) fn with_special_glob<T>(&self, key: SpecialGlob, f: impl FnOnce(Option<&Gv>) -> T) -> T {
+		if matches!(key, SpecialGlob::Argv) {
+			let specials = self.special_globs.borrow();
+			if let Some((generation, gv)) = &specials[key as usize].glob && *generation == self.symbol_generation {
+				return f(gv.as_ref());
+			}
+			drop(specials);
+			if self.exposed_stashes.contains("main") {
+				let gv = self.lookup_glob(SPECIAL_NAMES[key as usize]);
+				return f(gv.as_ref());
+			}
+		}
+		self.with_existing_special(key as usize, f)
+	}
+
 	/// Read an interpreter-maintained special without cloning its glob or scalar handle. The callback
 	/// must not re-enter symbol lookup while the cache or scalar slot is borrowed.
 	#[inline]
@@ -271,6 +317,7 @@ impl Interp<'_> {
 	pub(super) fn existing_glob(&self, qualified: &str) -> Option<Gv> {
 		if let Some(i) = special_index(qualified) { return self.with_existing_special(i, |gv| gv.cloned()); }
 		if let Some(gv) = self.memo_glob(qualified) { return Some(gv); }
+		self.materialize_host_symbol(qualified);
 		let gv = self.symbols.get(qualified)?.clone();
 		let full = self.qualify(qualified);
 		if *full == *qualified { self.remember_glob(qualified, &full, &gv); }
@@ -297,7 +344,7 @@ impl Interp<'_> {
 	}
 
 	/// Invalidate memoized globs after a symbol-table change.
-	fn symbols_changed(&mut self) { self.symbol_generation = self.symbol_generation.wrapping_add(1); }
+	pub(in crate::perl) fn symbols_changed(&mut self) { self.symbol_generation = self.symbol_generation.wrapping_add(1); }
 
 	fn qualify_uncached(&self, name: &str) -> Rc<str> {
 		if let Some(tail) = name.strip_prefix("::") {
@@ -376,6 +423,7 @@ impl Interp<'_> {
 	}
 
 	pub(super) fn lookup_glob(&self, qualified: &str) -> Option<Gv> {
+		self.materialize_host_symbol(qualified);
 		let (pkg, name) = split_glob(qualified);
 		if !self.exposed_stashes.contains(pkg) { return self.symbols.get(qualified).cloned(); }
 		self.stashes.get(pkg)?.entries().get(&hash_key(name)).and_then(|sv| {
@@ -459,9 +507,19 @@ impl Interp<'_> {
 
 	/// Package glob snapshot for operations such as `reset`.
 	pub fn package_globs(&self, pkg: &str) -> Vec<Gv> {
+		self.expose_boot_stash(pkg);
 		self.stashes.get(pkg).map_or_else(Vec::new, |stash| stash.entries().values().filter_map(|sv| {
 			match &sv.get() { Value::Glob(g) | Value::Ref(Ref::Glob(g)) => Some(g.clone()), _ => None }
 		}).collect())
+	}
+
+	/// Implicit `$_` outside a topic alias. Never retain the scalar across `local`.
+	#[inline]
+	pub(super) fn global_topic(&mut self) -> Sv {
+		let i = SpecialGlob::Topic as usize;
+		if let Some((generation, Some(gv))) = &self.special_globs.borrow()[i].glob
+			&& *generation == self.symbol_generation { return gv.scalar.borrow().clone(); }
+		self.glob(SPECIAL_NAMES[i]).scalar.borrow().clone()
 	}
 
 	/// Fetch the scalar slot of the given package symbol.
@@ -496,13 +554,14 @@ impl Interp<'_> {
 		if let Some(pkg) = name.strip_suffix("::") {
 			let pkg = if pkg.is_empty() { "main" } else { pkg };
 			if self.exposed_stashes.insert(Rc::from(pkg)) { self.symbols_changed(); }
+			self.expose_boot_stash(pkg);
 			return self.stash(pkg);
 		}
 		self.glob(&name).hash.borrow().clone()
 	}
 
 	pub(super) fn pad_snapshot(&self) -> Pad {
-		self.scopes.iter().flat_map(|s| s.pad.iter().cloned()).collect()
+		self.scopes[self.scope_base..].iter().flat_map(|s| s.pad.iter().cloned()).collect()
 	}
 
 	pub(super) fn compile_overlay(&self) -> Pad {
@@ -522,13 +581,16 @@ impl Interp<'_> {
 	}
 
 	fn predeclare(&mut self, kind: DeclKind, e: &Expr, package: &str) {
-		match &ungroup(e).kind {
+		let e = ungroup(e);
+		match &e.kind {
 			ExprKind::List(items) => for e in items { self.predeclare(kind, e, package); },
 			ExprKind::Unary(Unary::Reference, e) => self.predeclare(kind, e, package),
 			ExprKind::Variable(sigil, name) => {
 				let slot = self.fresh_binding(kind, *sigil, name, package);
-				self.declared_slots.insert(Rc::as_ptr(name) as *const () as usize, (name.clone(), slot.clone()));
-				if let Some(pad) = self.compile_pads.last_mut() { pad.push((slot_sigil(*sigil), name.clone(), slot)); }
+				let id = self.lexicals.declaration_id(e, *sigil, name);
+				if self.lexicals.prepared.len() <= id { self.lexicals.prepared.resize_with(id + 1, Vec::new); }
+				self.lexicals.prepared[id].push((name.clone(), slot.clone()));
+				if let Some(pad) = self.compile_pads.last_mut() { pad.push((id, slot)); }
 			}
 			_ => {}
 		}
@@ -561,54 +623,70 @@ impl Interp<'_> {
 		}).collect();
 		locations.sort_unstable_by(|a, b| b.cmp(a));
 		locations.into_iter().map(|(scope, offset)| {
-			let (sigil, name, slot) = &self.scopes[scope].pad[offset];
+			let (id, slot) = &self.scopes[scope].pad[offset];
 			let slot = match slot {
-				Slot::Scalar(sv) if sv.registered() && self.readonly_literals.contains_key(&(Rc::as_ptr(sv) as usize)) => Slot::Scalar(new_sv(sv.get())),
+				Slot::Scalar(sv) if sv.literal_readonly() => Slot::Scalar(new_sv(sv.get())),
 				other => other.clone(),
 			};
-			(*sigil, name.clone(), slot)
+			(*id, slot)
 		}).collect()
 	}
 
-	/// Switch to a sub's own scope stack, starting from its captured pad; returns the caller's stack for
-	/// `leave_pad`. Stacks and scopes are recycled across calls.
-	pub(super) fn enter_pad(&mut self, pad: &Pad) -> Vec<Scope> {
-		let stack = self.scope_stacks.pop().unwrap_or_default();
-		let outer = std::mem::replace(&mut self.scopes, stack);
+	/// A new register frame hides the caller's lexicals. Keep its scope records
+	/// on the same contiguous stack, with a boundary for dynamic name lookup.
+	pub(super) fn enter_pad(&mut self, pad: &Pad) -> usize {
+		let outer = std::mem::replace(&mut self.scope_base, self.scopes.len());
 		self.lexicals.frame += 1;
-		self.push_scope();
-		for (sigil, name, slot) in pad { self.put_pad(*sigil, name.clone(), slot.clone()); }
+		if !pad.is_empty() {
+			self.push_scope();
+			for (id, slot) in pad { self.put_resolved_pad(*id, slot.clone()); }
+		}
 		outer
 	}
 
-	/// Restore the caller's scope stack after `enter_pad`, discarding the sub's remaining scopes.
-	pub(super) fn leave_pad(&mut self, outer: Vec<Scope>) {
-		let mut inner = std::mem::replace(&mut self.scopes, outer);
-		if let Some(base) = inner.first() { self.lexicals.unwind(base.lexical_mark); }
+	/// Discard only this frame's remaining scope records and restore the caller's boundary.
+	pub(super) fn leave_pad(&mut self, outer: usize) {
+		let first = std::mem::replace(&mut self.scope_base, outer);
+		if let Some(base) = self.scopes.get(first) { self.lexicals.unwind(base.lexical_mark); }
 		self.lexicals.frame -= 1;
-		for mut scope in inner.drain(..) {
-			scope.pad.clear();
-			scope.declarations.clear();
+		for scope in &mut self.scopes[first..] {
+			scope.clear_bindings();
 			scope.undo.clear();
-			if self.scope_pool.len() < 64 { self.scope_pool.push(scope); }
 		}
-		if self.scope_stacks.len() < 64 { self.scope_stacks.push(inner); }
+		self.scopes.depth = first;
 	}
 
 	pub(super) fn push_scope(&mut self) {
-		let mut scope = self.scope_pool.pop().unwrap_or_default();
-		scope.lexical_mark = self.lexicals.undo.len();
-		self.scopes.push(scope);
+		let depth = self.scopes.depth;
+		if depth == self.scopes.slots.len() { self.scopes.slots.push(Scope::default()); }
+		self.scopes.slots[depth].lexical_mark = self.lexicals.undo.len();
+		self.scopes.depth += 1;
 	}
 
-	pub(super) fn pop_scope(&mut self) {
-		let Some(mut scope) = self.scopes.pop() else { return };
+	pub(super) async fn pop_scope(&mut self) {
+		if self.scopes.len() == self.scope_base { return; }
+		self.scopes.depth -= 1;
+		let index = self.scopes.depth;
+		let scope = &mut self.scopes.slots[index];
 		self.lexicals.unwind(scope.lexical_mark);
-		while let Some(restore) = scope.undo.pop() { self.apply_restore(restore); }
-		scope.pad.clear();
-		scope.declarations.clear();
-		// Keep the emptied vectors for the next block (loop bodies enter a scope per iteration).
-		if self.scope_pool.len() < 64 { self.scope_pool.push(scope); }
+		// Clear the ordinary scope in place; no Vec headers move. An undo or
+		// cleanup callback may enter this same depth, so detach its record first.
+		if scope.undo.is_empty() && self.objects.is_empty() && self.pending.is_none() && self.tied_handles.is_empty() {
+			scope.clear_bindings();
+			return;
+		}
+		let scope = std::mem::take(scope);
+		// An empty capture pad normally needs no scope record. Materialize it
+		// before cleanup can call Perl, so a restore/destructor cannot publish
+		// bindings into the suspended caller's last scope.
+		if self.scopes.len() == self.scope_base && self.lexicals.frame != 0 {
+			self.push_scope();
+		}
+		if !scope.undo.is_empty() { Box::pin(self.restore_scope(scope)).await; }
+	}
+
+	async fn restore_scope(&mut self, mut scope: Scope) {
+		while let Some(restore) = scope.undo.pop() { self.apply_restore(restore).await; }
 	}
 
 	/// Number of `local` restores pending in the innermost scope (a mark for `unwind_locals`).
@@ -616,14 +694,14 @@ impl Interp<'_> {
 
 	/// Undo the innermost scope's `local`s made since `mark`, keeping its lexicals (a loop body's locals end
 	/// before its `continue` block, which still sees the body's `my` variables).
-	pub(super) fn unwind_locals(&mut self, mark: usize) {
+	pub(super) async fn unwind_locals(&mut self, mark: usize) {
 		let Some(scope) = self.scopes.last_mut() else { return };
 		if scope.undo.len() <= mark { return; }
 		let restores = scope.undo.split_off(mark);
-		for restore in restores.into_iter().rev() { self.apply_restore(restore); }
+		for restore in restores.into_iter().rev() { self.apply_restore(restore).await; }
 	}
 
-	fn apply_restore(&mut self, restore: Restore) {
+	async fn apply_restore(&mut self, restore: Restore) {
 			match restore {
 				Restore::Scalar(g, old) => { g.scalar.replace(old); }
 				Restore::Array(g, old) => { g.array.replace(old); }
@@ -679,15 +757,18 @@ impl Interp<'_> {
 		if let Some(scope) = self.scopes.last_mut() { scope.undo.push(restore); }
 	}
 
-	#[inline]
+	#[inline(always)]
 	pub(super) fn commit_declarations(&mut self) {
+		if self.scopes.last().is_some_and(|s| !s.declarations.is_empty()) { self.publish_declarations(); }
+	}
+
+	#[inline(never)]
+	fn publish_declarations(&mut self) {
 		let depth = self.scopes.len();
-		let Some(scope) = self.scopes.last_mut() else { return };
-		if scope.declarations.is_empty() { return; }
+		let scope = &mut self.scopes[depth - 1];
 		let offset = scope.pad.len();
-		for (i, (sigil, name, _)) in scope.declarations.iter().enumerate() {
-			let id = self.lexicals.resolve(*sigil, name);
-			self.lexicals.install(id, depth - 1, offset + i);
+		for (i, (id, _)) in scope.declarations.iter().enumerate() {
+			self.lexicals.install(*id, depth - 1, offset + i);
 		}
 		scope.pad.append(&mut scope.declarations);
 	}
@@ -698,30 +779,30 @@ impl Interp<'_> {
 	}
 
 	pub(super) fn extend_pad(&mut self, bindings: Pad) {
-		for (sigil, name, slot) in bindings { self.put_pad(sigil, name, slot); }
+		for (id, slot) in bindings { self.put_resolved_pad(id, slot); }
 	}
 
 	pub(super) fn put_pad(&mut self, sigil: Sigil, name: Rc<str>, slot: Slot) {
 		let id = self.lexicals.resolve(sigil, &name);
-		self.put_resolved_pad(id, sigil, name, slot);
+		self.put_resolved_pad(id, slot);
 	}
 
 	#[inline]
-	pub(super) fn put_resolved_pad(&mut self, id: usize, sigil: Sigil, name: Rc<str>, slot: Slot) {
+	pub(super) fn put_resolved_pad(&mut self, id: usize, slot: Slot) {
 		let depth = self.scopes.len();
 		if let Some(scope) = self.scopes.last_mut() {
 			self.lexicals.install(id, depth - 1, scope.pad.len());
-			scope.pad.push((slot_sigil(sigil), name, slot));
+			scope.pad.push((id, slot));
 		}
 	}
 
 	/// Temporarily publish a foreach lexical in the loop scope for a no-callback numeric
 	/// statement. A failed probe performs no write and the normal iteration starts afresh.
-	pub(super) fn try_numeric_iteration(&mut self, id: usize, name: &Rc<str>, alias: &Sv, e: &Expr) -> bool {
+	pub(super) fn try_numeric_iteration(&mut self, id: usize, alias: &Sv, e: &Expr) -> bool {
 		let depth = self.scopes.len();
 		let Some(scope) = self.scopes.last_mut() else { return false; };
 		let offset = scope.pad.len();
-		scope.pad.push((Sigil::Scalar, name.clone(), Slot::Scalar(alias.clone())));
+		scope.pad.push((id, Slot::Scalar(alias.clone())));
 		let old = std::mem::replace(&mut self.lexicals.visible[id], PadLocation { frame: self.lexicals.frame, scope: depth - 1, offset });
 		let ran = self.try_plain_binary(e, Cx::Void).is_some();
 		self.lexicals.visible[id] = old;
@@ -735,19 +816,41 @@ impl Interp<'_> {
 	#[inline]
 	pub(super) fn pad_slot(&self, sigil: Sigil, name: &str) -> Option<&Slot> {
 		let (scope, offset) = self.pad_position(sigil, name)?;
-		Some(&self.scopes[scope].pad[offset].2)
+		Some(&self.scopes[scope].pad[offset].1)
+	}
+
+	/// `e` is the variable (or named call) node, addressed with its compiled sigil.
+	#[inline(always)]
+	pub(super) fn pad_slot_at(&self, e: &Expr, sigil: Sigil, name: &str) -> Option<&Slot> {
+		let (scope, offset) = self.pad_position_at(e, sigil, name)?;
+		Some(&self.scopes[scope].pad[offset].1)
+	}
+
+	#[inline(always)]
+	pub(super) fn pad_position_at(&self, e: &Expr, sigil: Sigil, name: &str) -> Option<(usize, usize)> {
+		let cached = e.cache.lexical.get();
+		if cached == 0 { return self.pad_position(sigil, name); }
+		self.register_position((cached - 1) as usize)
+	}
+
+	#[inline(always)]
+	fn register_position(&self, id: usize) -> Option<(usize, usize)> {
+		let loc = self.lexicals.visible[id];
+		(loc.frame == self.lexicals.frame).then_some((loc.scope, loc.offset))
 	}
 
 	/// Physical location of a visible binding, for replacing a pad cell by refalias.
 	#[inline]
 	pub(super) fn pad_position(&self, sigil: Sigil, name: &str) -> Option<(usize, usize)> {
 		if let Some(id) = self.lexicals.operand(sigil, name) {
-			let loc = self.lexicals.visible[id];
-			return (loc.frame == self.lexicals.frame).then_some((loc.scope, loc.offset));
+			return self.register_position(id);
 		}
 		let sigil = slot_sigil(sigil);
-		self.scopes.iter().enumerate().rev().find_map(|(scope, s)| {
-			s.pad.iter().rposition(|(s, n, _)| *s == sigil && n.as_ref() == name).map(|offset| (scope, offset))
+		self.scopes.iter().enumerate().skip(self.scope_base).rev().find_map(|(scope, s)| {
+			s.pad.iter().rposition(|(id, _)| {
+				let (s, n) = self.lexicals.spelling(*id);
+				*s == sigil && n.as_ref() == name
+			}).map(|offset| (scope, offset))
 		})
 	}
 
@@ -766,8 +869,8 @@ impl Interp<'_> {
 
 	/// `&$name` in the strict-refs-exempt positions (`\&$name`, `defined &$name`, `exists &$name`, `goto &$name`):
 	/// the code slot named by a string, a glob's code slot, or a code reference. `vivify` creates a stub (`\&$name`).
-	pub(super) fn exempt_code(&mut self, source: &Expr, vivify: bool) -> PResult<Option<Cv>> {
-		let v = self.eval_scalar(source)?;
+	pub(super) async fn exempt_code(&mut self, source: &Expr, vivify: bool) -> PResult<Option<Cv>> {
+		let v = self.eval_scalar_async(source).await?;
 		self.exempt_code_value(v, vivify)
 	}
 
@@ -787,6 +890,118 @@ impl Interp<'_> {
 		})
 	}
 
+	#[inline]
+	fn global_site(&self, e: &Expr, sigil: Option<Sigil>, name: &str) -> Option<&GlobalSite> {
+		let i = e.cache.global.get().checked_sub(1)?;
+		let site = self.global_sites.get(i as usize)?;
+		(site.generation == self.symbol_generation && site.sigil == sigil
+			&& std::ptr::eq(site.name.as_ref(), name) && Rc::ptr_eq(&site.package, &self.package)).then_some(site)
+	}
+
+	fn remember_site(&mut self, e: &Expr, sigil: Option<Sigil>, name: &Rc<str>, full: &str, gv: &Gv, topic_or_args: bool) {
+		if self.exposed_stashes.contains(split_glob(full).0) { return; }
+		let site = GlobalSite { name: name.clone(), package: self.package.clone(), generation: self.symbol_generation,
+			glob: Rc::downgrade(gv), sigil, topic_or_args };
+		let i = e.cache.global.get().wrapping_sub(1) as usize;
+		if let Some(old) = self.global_sites.get_mut(i) { *old = site; return; }
+		// Bound memory for repeated string evals; displaced sites miss by name identity.
+		let i = if self.global_sites.len() < NAME_MEMO_LIMIT {
+			self.global_sites.push(site);
+			self.global_sites.len() - 1
+		} else {
+			let i = (e as *const Expr as usize / std::mem::align_of::<Expr>()) % NAME_MEMO_LIMIT;
+			self.global_sites[i] = site;
+			i
+		};
+		e.cache.global.set(i as u32 + 1);
+	}
+
+	/// Non-vivifying package lookup for a named sub. No negative entries: a stash upgrade or
+	/// AUTOLOAD must still see the original absence.
+	pub(super) fn cached_glob_at(&mut self, e: &Expr, name: &str) -> Option<Gv> {
+		if let Some(site) = self.global_site(e, None, name) && let Some(gv) = site.glob.upgrade() { return Some(gv); }
+		let gv = self.find_glob(name)?;
+		let origin = match &e.kind {
+			ExprKind::Variable(_, n) | ExprKind::Call(Call { target: CallTarget::Named(n, _), .. }) => n,
+			_ => return Some(gv),
+		};
+		if std::ptr::eq(origin.as_ref(), name) {
+			let full = self.qualify(name);
+			self.remember_site(e, None, origin, &full, &gv, false);
+		}
+		Some(gv)
+	}
+
+	#[inline]
+	pub(super) fn cached_package_slot(&self, e: &Expr, sigil: Sigil, name: &str) -> Option<Slot> {
+		let site = self.global_site(e, Some(sigil), name)?;
+		if site.topic_or_args {
+			if sigil == Sigil::Scalar && let Some(topic) = self.topics.last() { return Some(Slot::Scalar(topic.clone())); }
+			if sigil == Sigil::Array && let Some((_, av, _)) = self.active_subs.last() { return Some(Slot::Array(av.clone())); }
+		}
+		let gv = site.glob.upgrade()?;
+		Some(match sigil {
+			Sigil::Scalar => Slot::Scalar(gv.scalar.borrow().clone()),
+			Sigil::Array => Slot::Array(gv.array.borrow().clone()),
+			Sigil::Hash => Slot::Hash(gv.hash.borrow().clone()),
+			Sigil::Glob => Slot::Glob(gv),
+			Sigil::Code => Slot::Code(gv.code.borrow().as_ref()?.clone()),
+			Sigil::LastIndex => return None,
+		})
+	}
+
+	/// A resolved lexical register or an indexed package operand. Only the latter needs
+	/// generation and package validation; on both paths the returned cell is the current slot.
+	#[inline]
+	pub(super) fn variable_slot_at(&mut self, e: &Expr, sigil: Sigil, name: &str) -> PResult<Slot> {
+		let sigil = slot_sigil(sigil);
+		let our = match self.pad_slot_at(e, sigil, name) {
+			Some(Slot::Our(q)) => Some(q),
+			Some(slot) => return Ok(slot.clone()),
+			None => None,
+		};
+		let lookup = our.map_or(name, |q| q.as_ref());
+		if let Some(slot) = self.cached_package_slot(e, sigil, lookup) { return Ok(slot); }
+		let our = our.cloned();
+		Ok(self.resolve_package_site(e, sigil, name, our))
+	}
+
+	fn resolve_package_site(&mut self, e: &Expr, sigil: Sigil, raw: &str, our: Option<Rc<str>>) -> Slot {
+		let normalized;
+		let name: &str = if let Some(q) = &our { q.as_ref() }
+			else if raw.starts_with("::") || raw.starts_with("main::") { normalized = self.qualify(raw); &normalized }
+			else { raw };
+		let topic_or_args = matches!(name, "_" | "main::_");
+		if topic_or_args {
+			if sigil == Sigil::Scalar && let Some(sv) = self.topics.last() { return Slot::Scalar(sv.clone()); }
+			if sigil == Sigil::Array && let Some((_, av, _)) = self.active_subs.last() { return Slot::Array(av.clone()); }
+		}
+		let full = self.qualify(name);
+		// Package stashes and noncanonical package spellings need the normal resolution rules.
+		if sigil == Sigil::Hash && full.ends_with("::") || name.is_empty() || full.starts_with("::")
+			|| full.strip_prefix("main::").is_some_and(has_separator) {
+			return self.package_slot(sigil, name);
+		}
+		// English import bumps symbol_generation. Cache the actual target glob, not
+		// its scalar, so that localization through either spelling remains visible.
+		let alias = if sigil == Sigil::Scalar { modules::english_alias(self, &full) } else { None };
+		let gv = self.glob(alias.unwrap_or(name));
+		let origin = our.as_ref().or_else(|| match &e.kind {
+			ExprKind::Variable(_, n) if std::ptr::eq(n.as_ref(), raw) => Some(n),
+			_ => None,
+		});
+		if let Some(origin) = origin && alias.is_none_or(|q| !self.exposed_stashes.contains(split_glob(q).0)) {
+			self.remember_site(e, Some(sigil), origin, &full, &gv, topic_or_args);
+		}
+		match sigil {
+			Sigil::Scalar => Slot::Scalar(gv.scalar.borrow().clone()),
+			Sigil::Array | Sigil::LastIndex => Slot::Array(gv.array.borrow().clone()),
+			Sigil::Hash => Slot::Hash(gv.hash.borrow().clone()),
+			Sigil::Glob => Slot::Glob(gv),
+			Sigil::Code => Slot::Code(self.code_slot(&gv)),
+		}
+	}
+
 	fn package_slot(&mut self, sigil: Sigil, name: &str) -> Slot {
 		match slot_sigil(sigil) {
 			Sigil::Scalar if matches!(name, "_" | "main::_") => Slot::Scalar(self.topic()),
@@ -803,7 +1018,8 @@ impl Interp<'_> {
 	}
 
 	/// Current topic; a foreach, map, grep or given can temporarily alias it.
-	pub fn topic(&mut self) -> Sv { self.topics.last().cloned().unwrap_or_else(|| self.sv("main::_")) }
+	#[inline]
+	pub fn topic(&mut self) -> Sv { self.topics.last().cloned().unwrap_or_else(|| self.global_topic()) }
 
 	/// Run with a dynamically scoped topic alias.
 	pub fn with_topic<T>(&mut self, sv: Sv, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
@@ -813,13 +1029,21 @@ impl Interp<'_> {
 		result
 	}
 
+	/// Run with a dynamically scoped topic alias, awaiting a recursive body.
+	pub async fn with_topic_async<T>(&mut self, sv: Sv, f: impl AsyncFnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+		self.topics.push(sv);
+		let result = f(self).await;
+		self.topics.pop();
+		result
+	}
+
 	/// The implicit argument array for shift/pop.
 	pub fn default_array(&mut self) -> Av {
 		self.active_subs.last().map(|(_, av, _)| av.clone()).unwrap_or_else(|| self.av("main::ARGV"))
 	}
 
-	pub(super) fn foreach_alias<T>(&mut self, variable: Option<&Expr>, alias: Sv, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
-		let Some(variable) = variable else { return self.with_topic(alias, f); };
+	pub(super) async fn foreach_alias<T>(&mut self, variable: Option<&Expr>, alias: Sv, f: impl AsyncFnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+		let Some(variable) = variable else { return self.with_topic_async(alias, f).await; };
 		// `for my \$x (...)` (declared_refs): a fresh lexical bound to each referent.
 		if let ExprKind::Declare(DeclKind::My | DeclKind::State, _, inner, _) = &ungroup(variable).kind
 			&& let ExprKind::Unary(Unary::Reference, dst) = &ungroup(inner).kind
@@ -827,7 +1051,7 @@ impl Interp<'_> {
 			let value = self.read_sv(&alias)?;
 			let slot = self.ref_value(*sigil, value)?;
 			self.put_pad(*sigil, name.clone(), slot);
-			return f(self);
+			return f(self).await;
 		}
 		if let ExprKind::Unary(Unary::Reference, target) = &ungroup(variable).kind {
 			let value = self.read_sv(&alias)?;
@@ -837,7 +1061,7 @@ impl Interp<'_> {
 				let slot = self.ref_value(*sigil, value)?;
 				self.put_pad(*sigil, name.clone(), slot);
 				let _ = kind;
-				return f(self);
+				return f(self).await;
 			}
 			if let ExprKind::Variable(sigil, name) = &target.kind {
 				let bound = self.ref_value(*sigil, value)?;
@@ -847,7 +1071,7 @@ impl Interp<'_> {
 					let qualified = if let Some(Slot::Our(q)) = self.lookup_pad(*sigil, name) { q } else { self.qualify(name) };
 					let gv = self.glob(&qualified);
 					match bound {
-						Slot::Scalar(sv) if name.as_ref() == "_" => return self.with_topic(sv, f),
+						Slot::Scalar(sv) if name.as_ref() == "_" => return self.with_topic_async(sv, f).await,
 						Slot::Scalar(sv) => { let old = gv.scalar.replace(sv); self.add_restore(Restore::Scalar(gv, old)); }
 						Slot::Array(av) => { let old = gv.array.replace(av); self.add_restore(Restore::Array(gv, old)); }
 						Slot::Hash(hv) => { let old = gv.hash.replace(hv); self.add_restore(Restore::Hash(gv, old)); }
@@ -855,7 +1079,7 @@ impl Interp<'_> {
 						_ => return Err(self.die_msg("Can't modify reference constructor in foreach loop")),
 					}
 				}
-				return f(self);
+				return f(self).await;
 			}
 			return Err(self.die_msg("Can't modify reference constructor in foreach loop"));
 		}
@@ -863,7 +1087,7 @@ impl Interp<'_> {
 			if matches!(kind, DeclKind::My | DeclKind::State) {
 				if let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(target).kind {
 					self.put_pad(Sigil::Scalar, name.clone(), Slot::Scalar(alias));
-					return f(self);
+					return f(self).await;
 				}
 			} else if *kind == DeclKind::Our {
 				if let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(target).kind { self.put_pad(Sigil::Scalar, name.clone(), Slot::Our(self.qualify(name))); }
@@ -871,7 +1095,7 @@ impl Interp<'_> {
 			target
 		} else { variable };
 		if let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(target).kind {
-			if name.as_ref() == "_" || name.as_ref() == "main::_" { return self.with_topic(alias, f); }
+			if name.as_ref() == "_" || name.as_ref() == "main::_" { return self.with_topic_async(alias, f).await; }
 			match self.lookup_pad(Sigil::Scalar, name) {
 				Some(Slot::Scalar(_)) => self.put_pad(Sigil::Scalar, name.clone(), Slot::Scalar(alias)),
 				slot => {
@@ -883,12 +1107,12 @@ impl Interp<'_> {
 					self.add_restore(Restore::Scalar(gv, old));
 				}
 			}
-			return f(self);
+			return f(self).await;
 		}
-		let sv = self.eval_lvalue(target)?;
+		let sv = self.eval_lvalue_async(target).await?;
 		let value = self.read_sv(&alias)?;
 		self.write_sv(&sv, value)?;
-		let out = f(self);
+		let out = f(self).await;
 		if out.is_ok() {
 			let value = self.read_sv(&sv)?;
 			self.write_sv(&alias, value)?;
@@ -907,7 +1131,7 @@ impl Interp<'_> {
 		match name {
 			"^GLOBAL_PHASE" => Some(Value::str(self.phase)),
 			"^S" if self.compile_depth != 0 => Some(Value::Undef),
-			"^S" => Some(Value::Int(i64::from(self.frames.iter().any(|f| f.info.sub.as_deref() == Some("(eval)"))))),
+			"^S" => Some(Value::Int(i64::from(self.frames.iter().any(|f| f.name() == "(eval)")))),
 			"^LAST_FH" => Some(self.last_read().map_or(Value::Undef, |io| Value::Ref(Ref::Io(io)))),
 			"^OPEN" => self.active_hints.open_layers.as_ref().map(|(read, write)| {
 				let mut s = read.clone(); s.push_bytes(b"\0"); s.push(write); Value::Str(s)
@@ -934,15 +1158,11 @@ impl Interp<'_> {
 	}
 
 	/// Whether a scalar slot is protected against ordinary Perl assignment.
-	pub fn is_readonly_sv(&self, sv: &Sv) -> bool {
-		// Both read-only registries hold a weak reference for the lifetime of their mark.
-		Rc::weak_count(sv) != 0 && (sv.registered() && self.readonly_literals.contains_key(&(Rc::as_ptr(sv) as usize)) || modules::readonly_sv(self, sv))
-	}
+	#[inline]
+	pub fn is_readonly_sv(&self, sv: &Sv) -> bool { sv.readonly() }
 
-	fn store_sv(&mut self, sv: &Sv, value: Value) -> PResult<Option<Value>> {
-		// Read-only marks and writable special registrations both retain a Weak. All other
-		// scalar writes need only track a potential cycle, replace the value and clear pos.
-		if Rc::weak_count(sv) == 0 && !sv.has_read_magic() {
+	pub(super) fn store_sv(&mut self, sv: &Sv, value: Value) -> PResult<Option<Value>> {
+		if !sv.registered() && !sv.has_read_magic() {
 			value::track_cell(sv, &value);
 			sv.set(value);
 			sv.set_pos(None);
@@ -1018,16 +1238,16 @@ impl Interp<'_> {
 		Ok(self.package_slot(sigil, &self.qualify(&name)))
 	}
 
-	fn deref(&mut self, sigil: Sigil, source: &Expr, vivify: bool) -> PResult<Slot> {
+	async fn deref(&mut self, sigil: Sigil, source: &Expr, vivify: bool) -> PResult<Slot> {
 		let sigil = slot_sigil(sigil);
 		let source = ungroup(source);
 		let mut target = None;
 		let v = if vivify && vivifiable(source) {
-			let sv = self.eval_lvalue(source)?;
+			let sv = self.eval_lvalue_async(source).await?;
 			let v = self.read_sv(&sv)?;
 			target = Some(sv);
 			v
-		} else { self.eval_scalar(source)? };
+		} else { self.eval_scalar_async(source).await? };
 		let v = self.overload_deref(sigil, v)?;
 		let slot = match (sigil, &v) {
 			(Sigil::Scalar, Value::Ref(Ref::Scalar(s))) => Slot::Scalar(s.clone()),
@@ -1090,41 +1310,41 @@ impl Interp<'_> {
 		Ok(Some(i))
 	}
 
-	fn hash_index(&mut self, key: &Expr) -> PResult<HKey> {
+	async fn hash_index(&mut self, key: &Expr) -> PResult<HKey> {
 		let mut s = PStr::default();
 		if let ExprKind::List(_) = &ungroup(key).kind {
 			let sep = self.subscript_sep();
-			for (i, value) in self.eval_list(key)?.into_iter().enumerate() {
+			for (i, value) in self.eval_list_async(key).await?.into_iter().enumerate() {
 				if i != 0 { s.push(&sep); }
 				s.push(&self.stringify(&value)?);
 			}
 		} else {
-			let value = self.eval_scalar(key)?;
+			let value = self.eval_scalar_async(key).await?;
 			s = self.stringify_owned(value)?;
 		}
 		Ok(HKey::from_pstr(s))
 	}
 
-	fn select_aggregate(&mut self, base: &Expr, sigil: Sigil, arrow: bool, vivify: bool) -> PResult<Option<Slot>> {
+	async fn select_aggregate(&mut self, base: &Expr, sigil: Sigil, arrow: bool, vivify: bool) -> PResult<Option<Slot>> {
 		if !arrow {
-			if let ExprKind::Variable(_, name) = &ungroup(base).kind {
-				// No identifier is a capture aggregate. Resolve its AST name directly, once.
-				if name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') && !has_separator(name) {
-					return self.variable_slot(sigil, name).map(Some);
+			let base = ungroup(base);
+			if let ExprKind::Variable(_, name) = &base.kind {
+				if !possible_match_aggregate(name) {
+					return self.variable_slot_at(base, sigil, name).map(Some);
 				}
 				// A lexical aggregate is never one of the match-variable arrays/hashes.
-				if let Some(slot @ (Slot::Array(_) | Slot::Hash(_))) = self.pad_slot(sigil, name) { return Ok(Some(slot.clone())); }
+				if let Some(slot @ (Slot::Array(_) | Slot::Hash(_))) = self.pad_slot_at(base, sigil, name) { return Ok(Some(slot.clone())); }
 				let qual = self.qualify(name);
 				if let Some(name) = qual.strip_prefix("main::") {
 					if sigil == Sigil::Array && let Some(v) = rx::match_array(self, name) { return Ok(Some(Slot::Array(new_av(v)))); }
 					if sigil == Sigil::Hash && let Some(h) = rx::match_hv(self, name) { return Ok(Some(Slot::Hash(h))); }
 				}
-				return self.variable_slot(sigil, name).map(Some);
+				return self.variable_slot_at(base, sigil, name).map(Some);
 			}
-			if let ExprKind::Deref(_, source) = &ungroup(base).kind { return self.deref(sigil, source, vivify).map(Some); }
+			if let ExprKind::Deref(_, source) = &ungroup(base).kind { return self.deref(sigil, source, vivify).await.map(Some); }
 		}
 		if !vivify {
-			let value = self.eval_scalar(base)?;
+			let value = self.eval_scalar_async(base).await?;
 			if value.is_undef() { return Ok(None); }
 			let value = self.overload_deref(sigil, value)?;
 			return match (sigil, value) {
@@ -1134,23 +1354,25 @@ impl Interp<'_> {
 				(_, value) => self.symbolic(sigil, &value).map(Some),
 			};
 		}
-		self.deref(sigil, base, vivify).map(Some)
+		self.deref(sigil, base, vivify).await.map(Some)
 	}
 
 	/// Plain storage for a scalar or a named array's constant element used as a key (`$h{$F[0]}`).
 	/// Only peek at expressions that cannot run code or warn; all magic goes through ordinary evaluation.
 	fn subscript_source(&mut self, key: &Expr) -> PResult<Option<Sv>> {
 		match &key.kind {
-			ExprKind::Variable(Sigil::Scalar, name) => Ok(match self.pad_slot(Sigil::Scalar, name) {
+			ExprKind::Variable(Sigil::Scalar, name) => Ok(match self.pad_slot_at(key, Sigil::Scalar, name) {
 				Some(Slot::Scalar(s)) => Some(s.clone()),
-				None if name.as_ref() == "_" => Some(self.topic()),
+				None if name.as_ref() == "_" || plain_lower_name(name) => match self.variable_slot_at(key, Sigil::Scalar, name)? {
+					Slot::Scalar(sv) => Some(sv), _ => None,
+				},
 				_ => None,
 			}),
 			ExprKind::Select(base, Select::ArrayElement(false), index)
 				if let ExprKind::Int(i) = &index.kind && (self.in_constant || self.active_hints.constant_overloads.is_empty())
 					&& let ExprKind::Variable(_, name) = &base.kind
-					&& name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && !has_separator(name) => {
-				let Slot::Array(a) = self.variable_slot(Sigil::Array, name)? else { return Ok(None); };
+					&& !possible_match_aggregate(name) => {
+				let Slot::Array(a) = self.variable_slot_at(base, Sigil::Array, name)? else { return Ok(None); };
 				if self.tied_array(&a).is_some() { return Ok(None); }
 				let elems = a.elems();
 				let i = if *i < 0 { (elems.len() as i64).saturating_add(*i) } else { *i };
@@ -1160,7 +1382,7 @@ impl Interp<'_> {
 		}
 	}
 
-	fn hash_subscript_cell(&mut self, h: &Hv, key: &Expr, create: bool) -> PResult<Option<Sv>> {
+	async fn hash_subscript_cell(&mut self, h: &Hv, key: &Expr, create: bool) -> PResult<Option<Sv>> {
 		// Hash::Util retains a Weak for every hash with access restrictions. Neither it nor a tie may be bypassed.
 		if Rc::weak_count(h) == 0 && self.tied_hash(h).is_none() && self.pending.is_none() && self.depth < 8190 {
 			if let ExprKind::String(s) = &key.kind && (self.in_constant || self.active_hints.constant_overloads.is_empty())
@@ -1169,60 +1391,62 @@ impl Interp<'_> {
 				&& let Some(s) = v.as_pstr() && let Some(cell) = byte_hash_cell(h, &s.bytes, s.utf8, create) { return Ok(cell); }
 		}
 		if matches!(&ungroup(key).kind, ExprKind::List(_)) {
-			let key = self.hash_index(key)?;
+			let key = self.hash_index(key).await?;
 			return self.hash_cell(h, key, create);
 		}
-		let v = self.eval_scalar(key)?;
+		let v = self.eval_scalar_async(key).await?;
 		// Evaluating the key can change the hash (including tying or restricting it).
 		if let Value::Int(_) | Value::UInt(_) = v && Rc::weak_count(h) == 0 && self.tied_hash(h).is_none() {
-			let mut buf = [0; 20];
-			let bytes = match &v {
-				Value::Int(i) => decimal_key(i.unsigned_abs(), *i < 0, &mut buf),
-				Value::UInt(u) => decimal_key(*u, false, &mut buf),
-				_ => &[],
-			};
-			if let Some(cell) = byte_hash_cell(h, bytes, false, create) { return Ok(cell); }
+			match v {
+				Value::UInt(u) => return Ok(h.unsigned_cell(u, create)),
+				Value::Int(i) if i >= 0 => return Ok(h.unsigned_cell(i as u64, create)),
+				Value::Int(i) => {
+					let mut buf = [0; 20];
+					if let Some(cell) = byte_hash_cell(h, value::decimal_key(i.unsigned_abs(), true, &mut buf), false, create) { return Ok(cell); }
+				}
+				_ => {}
+			}
 		}
 		let s = self.stringify_owned(v)?;
 		self.hash_cell(h, HKey::from_pstr(s), create)
 	}
 
 	/// Resolve both halves of a subscript together when the caller needs a cell, not a persistent element address.
-	fn selection_cell(&mut self, base: &Expr, select: Select, key: &Expr, access: CellAccess) -> PResult<Option<Sv>> {
+	async fn selection_cell(&mut self, base: &Expr, select: Select, key: &Expr, access: CellAccess) -> PResult<Option<Sv>> {
 		let vivify = access != CellAccess::Match;
 		let create = access == CellAccess::Write;
 		if let Select::HashElement(arrow) = select {
-			if let Some(Slot::Hash(h)) = self.select_aggregate(base, Sigil::Hash, arrow, vivify)? {
-				return self.hash_subscript_cell(&h, key, create);
+			if let Some(Slot::Hash(h)) = self.select_aggregate(base, Sigil::Hash, arrow, vivify).await? {
+				return self.hash_subscript_cell(&h, key, create).await;
 			}
-			self.hash_index(key)?;
+			self.hash_index(key).await?;
 			return Ok(None);
 		}
-		match self.element(base, select, key, vivify)? {
+		match self.element(base, select, key, vivify).await? {
 			Some(el) => self.element_cell(el, create),
 			None => Ok(None),
 		}
 	}
 
-	fn element(&mut self, base: &Expr, select: Select, key: &Expr, vivify: bool) -> PResult<Option<Element>> {
+	async fn element(&mut self, base: &Expr, select: Select, key: &Expr, vivify: bool) -> PResult<Option<Element>> {
 		match select {
 			Select::ArrayElement(arrow) => {
-				let a = self.select_aggregate(base, Sigil::Array, arrow, vivify)?;
-				let index = self.eval_scalar(key)?.to_i64();
+				let a = self.select_aggregate(base, Sigil::Array, arrow, vivify).await?;
+				let index = self.eval_scalar_async(key).await?.to_i64();
 				Ok(if let Some(Slot::Array(a)) = a { Some(Element::Array(a, index)) } else { None })
 			}
 			Select::HashElement(arrow) => {
-				let h = self.select_aggregate(base, Sigil::Hash, arrow, vivify)?;
-				let key = self.hash_index(key)?;
+				let h = self.select_aggregate(base, Sigil::Hash, arrow, vivify).await?;
+				let key = self.hash_index(key).await?;
 				Ok(if let Some(Slot::Hash(h)) = h { Some(Element::Hash(h, key)) } else { None })
 			}
 			_ => Ok(None),
 		}
 	}
 
-	pub(super) fn ref_element_target(&mut self, e: &Expr) -> PResult<RefTarget> {
+	pub(super) async fn ref_element_target(&mut self, e: &Expr) -> PResult<RefTarget> {
 		if let ExprKind::Select(base, select, key) = &e.kind
-			&& let Some(element) = self.element(base, *select, key, true)? {
+			&& let Some(element) = self.element(base, *select, key, true).await? {
 			return self.element_ref_place(element);
 		}
 		Err(self.die_msg("Can't modify reference constructor in assignment"))
@@ -1282,14 +1506,14 @@ impl Interp<'_> {
 		} else { Ok(Value::Undef) }
 	}
 
-	fn slice(&mut self, base: &Expr, select: Select, key: &Expr, vivify: bool) -> PResult<Vec<(Value, Option<Element>)>> {
+	async fn slice(&mut self, base: &Expr, select: Select, key: &Expr, vivify: bool) -> PResult<Vec<(Value, Option<Element>)>> {
 		let (sigil, arrow) = match select {
 			Select::ArraySlice(arrow) | Select::ArrayPairs(arrow) => (Sigil::Array, arrow),
 			Select::HashSlice(arrow) | Select::HashPairs(arrow) => (Sigil::Hash, arrow),
 			_ => return Ok(Vec::new()),
 		};
-		let aggregate = self.select_aggregate(base, sigil, arrow, vivify)?;
-		let values = self.eval_list(key)?;
+		let aggregate = self.select_aggregate(base, sigil, arrow, vivify).await?;
+		let values = self.eval_list_async(key).await?;
 		let mut selected = Vec::with_capacity(values.len());
 		for value in values {
 			let element = match &aggregate {
@@ -1302,7 +1526,7 @@ impl Interp<'_> {
 		Ok(selected)
 	}
 
-	pub(super) fn read_selection(&mut self, base: &Expr, select: Select, key: &Expr, cx: Cx) -> PResult<Ret> {
+	pub(super) async fn read_selection(&mut self, base: &Expr, select: Select, key: &Expr, cx: Cx) -> PResult<Ret> {
 		// op.c: a key/value slice of a named variable in scalar context suggests the element form.
 		if cx == Cx::Scalar && matches!(select, Select::ArrayPairs(false) | Select::HashPairs(false))
 			&& let ExprKind::Variable(_, name) = &ungroup(base).kind {
@@ -1318,14 +1542,14 @@ impl Interp<'_> {
 		}
 		match select {
 			Select::ArrayElement(_) | Select::HashElement(_) => {
-				match self.selection_cell(base, select, key, CellAccess::Read)? {
+				match self.selection_cell(base, select, key, CellAccess::Read).await? {
 					Some(cell) => self.read_sv(&cell).map(Ret::One),
 					None => Ok(Ret::One(Value::Undef)),
 				}
 			}
 			Select::ListSlice => {
-				let list = self.eval_list(base)?;
-				let keys = self.eval_list(key)?;
+				let list = self.eval_list_async(base).await?;
+				let keys = self.eval_list_async(key).await?;
 				let get = |key: Value| {
 					let n = key.to_i64();
 					let i = if n < 0 { n.saturating_add(list.len() as i64) } else { n };
@@ -1338,12 +1562,12 @@ impl Interp<'_> {
 			Select::GlobSlot => {
 				let g = match &ungroup(base).kind {
 					ExprKind::Variable(Sigil::Glob, name) => self.glob(name),
-					_ => match self.eval_scalar(base)? {
+					_ => match self.eval_scalar_async(base).await? {
 						Value::Glob(g) | Value::Ref(Ref::Glob(g)) => g,
 						_ => return Ok(Ret::One(Value::Undef)),
 					},
 				};
-				let key = self.eval_scalar(key)?;
+				let key = self.eval_scalar_async(key).await?;
 				let key = self.stringify(&key)?;
 				let value = match key.bytes.as_slice() {
 					b"SCALAR" => Value::Ref(Ref::Scalar(g.scalar.borrow().clone())),
@@ -1360,7 +1584,7 @@ impl Interp<'_> {
 			}
 			_ => {
 				let pairs = matches!(select, Select::ArrayPairs(_) | Select::HashPairs(_));
-				let selected = self.slice(base, select, key, true)?;
+				let selected = self.slice(base, select, key, true).await?;
 				if cx != Cx::List {
 					let last = selected.into_iter().last().and_then(|(_, e)| e);
 					return self.read_element(last).map(Ret::One);
@@ -1376,94 +1600,127 @@ impl Interp<'_> {
 	}
 
 	/// Obtain the existing cell of a match target without creating a missing element.
-	pub fn eval_match_cell(&mut self, e: &Expr) -> PResult<Option<Sv>> {
+	pub async fn eval_match_cell_async(&mut self, e: &Expr) -> PResult<Option<Sv>> {
 		let e = ungroup(e);
 		match &e.kind {
 			ExprKind::Select(base, select @ (Select::ArrayElement(_) | Select::HashElement(_)), key) => {
-				self.selection_cell(base, *select, key, CellAccess::Match)
+				self.selection_cell(base, *select, key, CellAccess::Match).await
 			}
-			ExprKind::Variable(Sigil::Scalar, name) if self.readonly_scalar(name) => self.eval_scalar(e).map(|v| Some(new_sv(v))),
-			_ => self.eval_lvalue(e).map(Some),
+			ExprKind::Variable(Sigil::Scalar, name) if name.as_ref() != "_" && self.readonly_scalar(name) => self.eval_scalar_async(e).await.map(|v| Some(new_sv(v))),
+			_ => self.eval_lvalue_async(e).await.map(Some),
 		}
+	}
+
+	/// Sync entry for native callbacks and coercion paths: drives the async evaluator on the blocking worker.
+	pub fn eval_match_cell(&mut self, e: &Expr) -> PResult<Option<Sv>> {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.eval_match_cell_async(e)) }
 	}
 
 	/// Evaluate an addressable scalar, autovivifying intermediate references as needed.
-	pub fn eval_lvalue(&mut self, e: &Expr) -> PResult<Sv> {
+	pub async fn eval_lvalue_async(&mut self, e: &Expr) -> PResult<Sv> {
 		let e = ungroup(e);
 		// The location and recursion guard only affect observable results on the slow path.
-		if self.depth < 8192 && let ExprKind::Variable(Sigil::Scalar, name) = &e.kind
-			&& let Some(Slot::Scalar(cell)) = self.pad_slot(Sigil::Scalar, name) {
-			return Ok(cell.clone());
+		if self.depth < 8192 && let ExprKind::Variable(Sigil::Scalar, name) = &e.kind {
+			match self.pad_slot_at(e, Sigil::Scalar, name) {
+				Some(Slot::Scalar(cell)) => return Ok(cell.clone()),
+				None if name.as_ref() == "_" || plain_lower_name(name) => {
+					if let Some(Slot::Scalar(cell)) = self.cached_package_slot(e, Sigil::Scalar, name) { return Ok(cell); }
+					if let Slot::Scalar(cell) = self.resolve_package_site(e, Sigil::Scalar, name, None) { return Ok(cell); }
+				}
+				_ => {}
+			}
 		}
-		self.at_location(&e.location, |this| this.nested(|this| this.lvalue_inner(e)))
+		// Unsigned numeric subscripts into plain named hashes cannot warn or run Perl.
+		// Probe only already-resolved storage: a miss must leave the regular vivifying,
+		// tied/restricted, depth- and location-aware path untouched.
+		if self.depth < 8188 && self.pending.is_none()
+			&& let ExprKind::Select(base, Select::HashElement(false), key) = &e.kind
+			&& let ExprKind::Variable(_, name) = &base.kind && !possible_match_aggregate(name)
+			&& let Some(h) = (match self.pad_slot_at(base, Sigil::Hash, name) {
+				Some(Slot::Hash(h)) => Some(h.clone()),
+				None => match self.cached_package_slot(base, Sigil::Hash, name) { Some(Slot::Hash(h)) => Some(h), _ => None },
+				_ => None,
+			})
+			&& Rc::weak_count(&h) == 0 && self.tied_hash(&h).is_none()
+			&& let Some(n) = self.plain_numeric_expr(key)
+			&& let Some(n) = (match n { Num::Int(i) => u64::try_from(i).ok(), Num::UInt(u) => Some(u), _ => None })
+			&& let Some(sv) = h.unsigned_cell(n, true) { return Ok(sv); }
+		let at = self.depth;
+		self.at_location(&e.location, async move |this| {  descend(at, Box::pin(this.lvalue_inner(e))).await  }).await
 	}
 
-	fn lvalue_inner(&mut self, e: &Expr) -> PResult<Sv> {
+	/// Sync entry for native callbacks and coercion paths: drives the async evaluator on the blocking worker.
+	pub fn eval_lvalue(&mut self, e: &Expr) -> PResult<Sv> {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.eval_lvalue_async(e)) }
+	}
+
+	async fn lvalue_inner(&mut self, e: &Expr) -> PResult<Sv> {
 		match &e.kind {
 			// A block's value as an lvalue (`${ ...; $x }`): its last statement's container.
 			ExprKind::Block(block, false) if matches!(block.stmts.last(), Some(Stmt { kind: StmtKind::Expr(_), .. })) => {
-				return self.scoped(|this| {
+				return self.scoped_async(async move |this| { 
 					let Some((last, before)) = block.stmts.split_last() else { return Err(this.die_msg("Can't modify do block")); };
-					for stmt in before { this.run_statement(stmt, Cx::Void)?; }
+					for stmt in before { this.run_statement(stmt, Cx::Void).await?; }
 					let StmtKind::Expr(e) = &last.kind else { return Err(this.die_msg("Can't modify do block")); };
-					this.eval_lvalue(e)
-				});
+					this.eval_lvalue_async(e).await
+				 }).await;
 			}
 			// The comma operator propagates lvalue context only to its last operand.
 			ExprKind::List(items) if !items.is_empty() => {
 				let (last, earlier) = items.split_last().ok_or_else(|| self.die_msg("Can't modify empty list"))?;
-				for item in earlier { self.eval(item, Cx::Void)?; }
-				return self.eval_lvalue(last);
+				for item in earlier { self.eval_async(item, Cx::Void).await?; }
+				return self.eval_lvalue_async(last).await;
 			}
 			ExprKind::Variable(Sigil::Scalar, name) if plain_lower_name(name) => {
-				if let Slot::Scalar(cell) = self.variable_slot(Sigil::Scalar, name)? { return Ok(cell); }
+				if let Slot::Scalar(cell) = self.variable_slot_at(e, Sigil::Scalar, name)? { return Ok(cell); }
 			}
 			ExprKind::Variable(Sigil::Scalar, name) => {
 				// Lexicals never carry special-variable magic: skip the global checks.
-				match self.pad_slot(Sigil::Scalar, name) {
+				match self.pad_slot_at(e, Sigil::Scalar, name) {
 					Some(Slot::Scalar(s)) => return Ok(s.clone()),
-					// The global topic `$_` is never read-only or magical by name.
-					None if name.as_ref() == "_" => return Ok(self.topic()),
+					None if name.as_ref() == "_" => if let Slot::Scalar(s) = self.variable_slot_at(e, Sigil::Scalar, name)? { return Ok(s); },
 					_ => {}
 				}
 				self.check_scalar_write(name)?;
 				if let Some(v) = self.magic_scalar(name) { self.sv(&self.qualify(name)).replace(v); }
-				if let Slot::Scalar(s) = self.variable_slot(Sigil::Scalar, name)? { return Ok(s); }
+				if let Slot::Scalar(s) = self.variable_slot_at(e, Sigil::Scalar, name)? { return Ok(s); }
 			}
-			ExprKind::Deref(Sigil::Scalar, from) => if let Slot::Scalar(s) = self.deref(Sigil::Scalar, from, true)? { return Ok(s); },
+			ExprKind::Deref(Sigil::Scalar, from) => if let Slot::Scalar(s) = self.deref(Sigil::Scalar, from, true).await? { return Ok(s); },
 			ExprKind::Select(base, select @ (Select::ArrayElement(_) | Select::HashElement(_)), key) => {
-				if let Some(s) = self.selection_cell(base, *select, key, CellAccess::Write)? { return Ok(s); }
+				if let Some(s) = self.selection_cell(base, *select, key, CellAccess::Write).await? { return Ok(s); }
 			}
 			ExprKind::Declare(kind, _, target, _) => {
-				let targets = self.declare_targets(*kind, target, e as *const Expr as usize)?;
+				let targets = self.declare_targets(*kind, target, e as *const Expr as usize).await?;
 				if let Some(Target::Scalar(s)) = targets.into_iter().next() { return Ok(s); }
 			}
 			ExprKind::Conditional(cond, yes, no) => {
-				let v = self.eval_scalar(cond)?;
+				let v = self.eval_scalar_async(cond).await?;
 				let branch = if self.truthy(&v)? { yes } else { no };
-				return self.eval_lvalue(branch);
+				return self.eval_lvalue_async(branch).await;
 			}
 			ExprKind::Binary(Binary::Assign, target, value) => {
-				let v = self.eval_scalar(value)?;
-				let sv = self.eval_lvalue(target)?;
+				let v = self.eval_scalar_async(value).await?;
+				let sv = self.eval_lvalue_async(target).await?;
 				self.write_sv(&sv, v)?;
 				return Ok(sv);
 			}
 			ExprKind::Binary(Binary::AssignOp(op), target, value) => {
-				let sv = self.eval_lvalue(target)?;
-				self.compound_cell(*op, &sv, value)?;
+				let sv = self.eval_lvalue_async(target).await?;
+				self.compound_cell(*op, &sv, value).await?;
 				return Ok(sv);
 			}
 			ExprKind::Variable(Sigil::LastIndex, name) => {
-				if let Slot::Array(av) = self.variable_slot(Sigil::Array, name)? { return Ok(new_lvalue(Lvalue::LastIndex(av))); }
+				if let Slot::Array(av) = self.variable_slot_at(e, Sigil::Array, name)? { return Ok(new_lvalue(Lvalue::LastIndex(av))); }
 			}
 			ExprKind::Deref(Sigil::LastIndex, source) => {
-				if let Slot::Array(av) = self.deref(Sigil::Array, source, true)? { return Ok(new_lvalue(Lvalue::LastIndex(av))); }
+				if let Slot::Array(av) = self.deref(Sigil::Array, source, true).await? { return Ok(new_lvalue(Lvalue::LastIndex(av))); }
 			}
 			ExprKind::Call(call) => {
 				if let CallTarget::Builtin(b, origin) = call.target && self.builtin_uses_core(b, origin)
 					&& let Some(result) = func::lvalue(self, b, call) { return result; }
-				if let Some(sv) = self.call_lvalue(call)? { return Ok(sv); }
+				if let Some(sv) = self.call_lvalue(call).await? { return Ok(sv); }
 			}
 			_ => {}
 		}
@@ -1471,48 +1728,59 @@ impl Interp<'_> {
 	}
 
 	/// Evaluate an array slot, without converting its elements to scalar values.
-	pub fn eval_array(&mut self, e: &Expr) -> PResult<Av> {
+	pub async fn eval_array_async(&mut self, e: &Expr) -> PResult<Av> {
 		let e = ungroup(e);
 		let slot = match &e.kind {
 			ExprKind::Variable(Sigil::Array, name) => {
-				let name_qualified = self.qualify(name);
-				if let Some(name) = name_qualified.strip_prefix("main::") && let Some(v) = rx::match_array(self, name) { return Ok(new_av(v)); }
-				self.variable_slot(Sigil::Array, name)?
+				if possible_match_aggregate(name) && let Some(name) = self.qualify(name).strip_prefix("main::")
+					&& let Some(v) = rx::match_array(self, name) { return Ok(new_av(v)); }
+				self.variable_slot_at(e, Sigil::Array, name)?
 			}
-			ExprKind::Deref(Sigil::Array, source) => self.deref(Sigil::Array, source, true)?,
+			ExprKind::Deref(Sigil::Array, source) => self.deref(Sigil::Array, source, true).await?,
 			ExprKind::Declare(kind, _, target, _) => {
-				let targets = self.declare_targets(*kind, target, e as *const Expr as usize)?;
+				let targets = self.declare_targets(*kind, target, e as *const Expr as usize).await?;
 				return match targets.into_iter().next() { Some(Target::Array(a)) => Ok(a), _ => Err(self.die_msg("Not an ARRAY reference")) };
 			}
-			_ => return match self.eval_scalar(e)? { Value::Ref(Ref::Array(a)) => Ok(a), _ => Err(self.die_msg("Not an ARRAY reference")) },
+			_ => return match self.eval_scalar_async(e).await? { Value::Ref(Ref::Array(a)) => Ok(a), _ => Err(self.die_msg("Not an ARRAY reference")) },
 		};
 		if let Slot::Array(a) = slot { Ok(a) } else { Err(self.die_msg("Not an ARRAY reference")) }
 	}
 
+	/// Sync entry for native callbacks and coercion paths: drives the async evaluator on the blocking worker.
+	pub fn eval_array(&mut self, e: &Expr) -> PResult<Av> {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.eval_array_async(e)) }
+	}
+
 	/// Evaluate a hash slot, without flattening its keys and values.
-	pub fn eval_hash(&mut self, e: &Expr) -> PResult<Hv> {
+	pub async fn eval_hash_async(&mut self, e: &Expr) -> PResult<Hv> {
 		let e = ungroup(e);
 		let slot = match &e.kind {
 			ExprKind::Variable(Sigil::Hash, name) => {
-				let qual = self.qualify(name);
-				// %+ / %- are one container per match, so `each` iterates them (rx::match_hv).
-				if let Some(name) = qual.strip_prefix("main::") && let Some(h) = rx::match_hv(self, name) { return Ok(h); }
-				self.variable_slot(Sigil::Hash, name)?
+				if possible_match_aggregate(name) && let Some(name) = self.qualify(name).strip_prefix("main::")
+					&& let Some(h) = rx::match_hv(self, name) { return Ok(h); }
+				self.variable_slot_at(e, Sigil::Hash, name)?
 			}
-			ExprKind::Deref(Sigil::Hash, source) => self.deref(Sigil::Hash, source, true)?,
+			ExprKind::Deref(Sigil::Hash, source) => self.deref(Sigil::Hash, source, true).await?,
 			ExprKind::Declare(kind, _, target, _) => {
-				let targets = self.declare_targets(*kind, target, e as *const Expr as usize)?;
+				let targets = self.declare_targets(*kind, target, e as *const Expr as usize).await?;
 				return match targets.into_iter().next() { Some(Target::Hash(h)) => Ok(h), _ => Err(self.die_msg("Not a HASH reference")) };
 			}
-			_ => return match self.eval_scalar(e)? { Value::Ref(Ref::Hash(h)) => Ok(h), _ => Err(self.die_msg("Not a HASH reference")) },
+			_ => return match self.eval_scalar_async(e).await? { Value::Ref(Ref::Hash(h)) => Ok(h), _ => Err(self.die_msg("Not a HASH reference")) },
 		};
 		if let Slot::Hash(h) = slot { Ok(h) } else { Err(self.die_msg("Not a HASH reference")) }
 	}
 
+	/// Sync entry for native callbacks and coercion paths: drives the async evaluator on the blocking worker.
+	pub fn eval_hash(&mut self, e: &Expr) -> PResult<Hv> {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.eval_hash_async(e)) }
+	}
+
 	/// Resolve a bare, glob-valued or reference-valued filehandle expression.
-	pub fn eval_handle(&mut self, e: &Expr) -> PResult<Option<Io>> {
+	pub async fn eval_handle_async(&mut self, e: &Expr) -> PResult<Option<Io>> {
 		if let ExprKind::Bareword(name) = &ungroup(e).kind { return Ok(self.handle(name, false)); }
-		let value = self.eval_scalar(e)?;
+		let value = self.eval_scalar_async(e).await?;
 		Ok(match value {
 			Value::Ref(Ref::Io(io)) => Some(io),
 			Value::Glob(g) | Value::Ref(Ref::Glob(g)) => g.io.borrow().clone(),
@@ -1521,8 +1789,14 @@ impl Interp<'_> {
 		})
 	}
 
-	pub(super) fn defined_glob_deref(&mut self, source: &Expr) -> PResult<bool> {
-		let value = self.eval_scalar(source)?;
+	/// Sync entry for native callbacks and coercion paths: drives the async evaluator on the blocking worker.
+	pub fn eval_handle(&mut self, e: &Expr) -> PResult<Option<Io>> {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.eval_handle_async(e)) }
+	}
+
+	pub(super) async fn defined_glob_deref(&mut self, source: &Expr) -> PResult<bool> {
+		let value = self.eval_scalar_async(source).await?;
 		let value = self.overload_deref(Sigil::Glob, value)?;
 		match value {
 			Value::Undef => Ok(false),
@@ -1532,19 +1806,26 @@ impl Interp<'_> {
 		}
 	}
 
-	pub(super) fn eval_var(&mut self, sigil: Sigil, name: &str, cx: Cx) -> PResult<Ret> {
-		let our = match self.lookup_pad(sigil, name) {
+	pub(super) async fn eval_var(&mut self, e: &Expr, sigil: Sigil, name: &str, cx: Cx) -> PResult<Ret> {
+		let our = match self.pad_slot_at(e, sigil, name).cloned() {
 			Some(Slot::Our(qualified)) => Some(qualified),
-			Some(slot) => return self.slot_value(slot, sigil, cx),
+			Some(slot) => return self.slot_value(slot, sigil, cx).await,
 			None if matches!(sigil, Sigil::Array | Sigil::LastIndex) && name == "_" => {
 				let slot = self.package_slot(sigil, name);
-				return self.slot_value(slot, sigil, cx);
+				return self.slot_value(slot, sigil, cx).await;
 			}
 			None => {
 				if sigil == Sigil::Scalar && let Some(value) = self.magic_scalar(name) { return Ok(Ret::One(value)); }
 				None
 			}
 		};
+		// Only aggregate names with punctuation can denote match captures. Scalar
+		// read magic was handled above; ordinary package cells may now use the node cache.
+		if !matches!(sigil, Sigil::Array | Sigil::LastIndex | Sigil::Hash)
+			|| name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') && !has_separator(name) {
+			let slot = self.variable_slot_at(e, sigil, name)?;
+			return self.slot_value(slot, sigil, cx).await;
+		}
 		let qual = self.qualify(name);
 		if let Some(name) = qual.strip_prefix("main::") {
 			if matches!(sigil, Sigil::Array | Sigil::LastIndex) && let Some(v) = rx::match_array(self, name) {
@@ -1556,17 +1837,17 @@ impl Interp<'_> {
 			}
 		}
 		let slot = self.package_slot(sigil, our.as_deref().unwrap_or(&qual));
-		self.slot_value(slot, sigil, cx)
+		self.slot_value(slot, sigil, cx).await
 	}
 
-	pub(super) fn eval_deref(&mut self, sigil: Sigil, source: &Expr, cx: Cx) -> PResult<Ret> {
+	pub(super) async fn eval_deref(&mut self, sigil: Sigil, source: &Expr, cx: Cx) -> PResult<Ret> {
 		// Rvalue `$$r`, `@$r`, `%$r` do not autovivify `$r` (perlref); `$#$r`, globs and code still do.
 		let vivify = !matches!(sigil, Sigil::Scalar | Sigil::Array | Sigil::Hash);
-		let slot = self.deref(sigil, source, vivify)?;
-		self.slot_value(slot, sigil, cx)
+		let slot = self.deref(sigil, source, vivify).await?;
+		self.slot_value(slot, sigil, cx).await
 	}
 
-	fn slot_value(&mut self, slot: Slot, sigil: Sigil, cx: Cx) -> PResult<Ret> {
+	async fn slot_value(&mut self, slot: Slot, sigil: Sigil, cx: Cx) -> PResult<Ret> {
 		Ok(match slot {
 			Slot::Scalar(s) => Ret::One(self.read_sv(&s)?),
 			Slot::Array(a) if sigil == Sigil::LastIndex => Ret::One(Value::Int(self.array_len(&a)? as i64 - 1)),
@@ -1576,7 +1857,7 @@ impl Interp<'_> {
 						let elems = a.elems();
 						if elems.iter().all(|sv| !sv.has_read_magic()) { return Ok(Ret::Many(elems.iter().map(|sv| sv.get()).collect())); }
 					}
-					let cells = self.eval_array_aliases(&a, false)?;
+					let cells = self.eval_array_aliases(&a, false).await?;
 					Ret::Many(self.read_alias_values(cells)?)
 				} else { Ret::One(Value::Int(self.array_len(&a)? as i64)) }
 			}
@@ -1600,7 +1881,7 @@ impl Interp<'_> {
 		cells.into_iter().map(|sv| self.read_sv(&sv)).collect()
 	}
 
-	pub(super) fn eval_array_aliases(&mut self, a: &Av, materialize: bool) -> PResult<Vec<Sv>> {
+	pub(super) async fn eval_array_aliases(&mut self, a: &Av, materialize: bool) -> PResult<Vec<Sv>> {
 		if self.tied_array(a).is_none() {
 			return Ok(if materialize { self.array_aliases(a) } else { a.elems().clone() });
 		}
@@ -1619,35 +1900,35 @@ impl Interp<'_> {
 		}).collect())
 	}
 
-	pub(super) fn reference(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
+	pub(super) async fn reference(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
 		let grouped = matches!(&e.kind, ExprKind::Group(_) | ExprKind::List(_));
 		let base = ungroup(e);
 		if !grouped {
 			match &base.kind {
-				ExprKind::Variable(Sigil::Array, _) | ExprKind::Deref(Sigil::Array, _) => return Ok(Ret::One(Value::Ref(Ref::Array(self.eval_array(base)?)))),
-				ExprKind::Variable(Sigil::Hash, _) | ExprKind::Deref(Sigil::Hash, _) => return Ok(Ret::One(Value::Ref(Ref::Hash(self.eval_hash(base)?)))),
+				ExprKind::Variable(Sigil::Array, _) | ExprKind::Deref(Sigil::Array, _) => return Ok(Ret::One(Value::Ref(Ref::Array(self.eval_array_async(base).await?)))),
+				ExprKind::Variable(Sigil::Hash, _) | ExprKind::Deref(Sigil::Hash, _) => return Ok(Ret::One(Value::Ref(Ref::Hash(self.eval_hash_async(base).await?)))),
 				ExprKind::Declare(_, _, target, _) => match &target.kind {
-					ExprKind::Variable(Sigil::Array, _) => return Ok(Ret::One(Value::Ref(Ref::Array(self.eval_array(base)?)))),
-					ExprKind::Variable(Sigil::Hash, _) => return Ok(Ret::One(Value::Ref(Ref::Hash(self.eval_hash(base)?)))),
+					ExprKind::Variable(Sigil::Array, _) => return Ok(Ret::One(Value::Ref(Ref::Array(self.eval_array_async(base).await?)))),
+					ExprKind::Variable(Sigil::Hash, _) => return Ok(Ret::One(Value::Ref(Ref::Hash(self.eval_hash_async(base).await?)))),
 					_ => {}
 				},
-				ExprKind::Variable(Sigil::Code, name) => if let Slot::Code(c) = self.variable_slot(Sigil::Code, name)? { return Ok(Ret::One(Value::Ref(Ref::Code(c)))); },
+				ExprKind::Variable(Sigil::Code, name) => if let Slot::Code(c) = self.variable_slot_at(base, Sigil::Code, name)? { return Ok(Ret::One(Value::Ref(Ref::Code(c)))); },
 				ExprKind::Call(Call { target: CallTarget::Named(name, true), args: None, .. }) => if let Slot::Code(c) = self.variable_slot(Sigil::Code, name)? { return Ok(Ret::One(Value::Ref(Ref::Code(c)))); },
 				ExprKind::Variable(Sigil::Glob, name) => return Ok(Ret::One(Value::Ref(Ref::Glob(self.glob(name))))),
 				ExprKind::Deref(Sigil::Code, source) | ExprKind::Call(Call { target: CallTarget::Code(source, true), args: None, .. }) => {
-					if let Some(c) = self.exempt_code(source, true)? { return Ok(Ret::One(Value::Ref(Ref::Code(c)))); }
+					if let Some(c) = self.exempt_code(source, true).await? { return Ok(Ret::One(Value::Ref(Ref::Code(c)))); }
 				}
 				ExprKind::Deref(Sigil::Glob, _) => {
-					let v = self.eval_scalar(base)?;
+					let v = self.eval_scalar_async(base).await?;
 					return Ok(Ret::One(if let Value::Glob(g) = v { Value::Ref(Ref::Glob(g)) } else { v }));
 				}
 				ExprKind::Variable(Sigil::Scalar, name) if self.readonly_scalar(name) => {
-					let v = self.eval_scalar(base)?;
+					let v = self.eval_scalar_async(base).await?;
 					return Ok(Ret::One(Value::Ref(Ref::Scalar(new_sv(v)))));
 				}
 				// `\$h{k}` / `\$a[i]` create the element (unlike a deferred sub argument).
 				ExprKind::Select(_, Select::ArrayElement(_) | Select::HashElement(_), _) =>
-					return Ok(Ret::One(Value::Ref(Ref::Scalar(self.eval_lvalue(base)?)))),
+					return Ok(Ret::One(Value::Ref(Ref::Scalar(self.eval_lvalue_async(base).await?)))),
 				_ => {}
 			}
 		}
@@ -1656,26 +1937,26 @@ impl Interp<'_> {
 		let mut references = Vec::new();
 		for part in parts {
 			if let ExprKind::Variable(Sigil::Code, name) = &ungroup(part).kind {
-				if let Slot::Code(c) = self.variable_slot(Sigil::Code, name)? { references.push(Value::Ref(Ref::Code(c))); }
+				if let Slot::Code(c) = self.variable_slot_at(ungroup(part), Sigil::Code, name)? { references.push(Value::Ref(Ref::Code(c))); }
 				continue;
 			}
-			references.extend(self.eval_aliases(part)?.into_iter().map(|s| Value::Ref(Ref::Scalar(s))));
+			references.extend(self.eval_aliases_async(part).await?.into_iter().map(|s| Value::Ref(Ref::Scalar(s))));
 		}
 		if cx == Cx::List { Ok(Ret::Many(references)) }
 		else { Ok(Ret::One(references.pop().unwrap_or(Value::Undef))) }
 	}
 
-	fn declare_one(&mut self, kind: DeclKind, target: &Expr) -> PResult<(Target<'static>, Option<(Sigil, Rc<str>, Slot)>)> {
+	async fn declare_one(&mut self, kind: DeclKind, target: &Expr) -> PResult<(Target<'static>, Option<(usize, Slot)>)> {
 		if matches!(&target.kind, ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Undef, _), args: None, .. })) {
 			return Ok((Target::Skip, None));
 		}
-		if kind == DeclKind::Local { return self.local_target(target).map(|t| (t, None)); }
+		if kind == DeclKind::Local { return self.local_target(target).await.map(|t| (t, None)); }
 		let ExprKind::Variable(sigil, name) = &target.kind else { return Err(self.die_msg("Can't declare this expression")); };
-		let id = Rc::as_ptr(name) as *const () as usize;
-		let slot = self.declared_slots.remove(&id).map_or_else(
-			|| self.fresh_binding(kind, *sigil, name, &self.package), |(_, slot)| slot);
+		let id = self.lexicals.declaration_id(target, *sigil, name);
+		let prepared = self.lexicals.take_prepared(id, name);
+		let slot = prepared.unwrap_or_else(|| self.fresh_binding(kind, *sigil, name, &self.package));
 		let place = match &slot { Slot::Our(q) => self.package_slot(*sigil, q), _ => slot.clone() };
-		Ok((Self::slot_target(place, *sigil), Some((*sigil, name.clone(), slot))))
+		Ok((Self::slot_target(place, *sigil), Some((id, slot))))
 	}
 
 	fn slot_target(slot: Slot, sigil: Sigil) -> Target<'static> {
@@ -1689,20 +1970,20 @@ impl Interp<'_> {
 		}
 	}
 
-	fn declare_targets_into(&mut self, kind: DeclKind, target: &Expr, targets: &mut Vec<Target<'static>>, pad: &mut Pad) -> PResult<()> {
+	async fn declare_targets_into(&mut self, kind: DeclKind, target: &Expr, targets: &mut Vec<Target<'static>>, pad: &mut Pad) -> PResult<()> {
 		match &ungroup(target).kind {
-			ExprKind::List(items) => for item in items { self.declare_targets_into(kind, item, targets, pad)?; },
+			ExprKind::List(items) => for item in items { Box::pin(self.declare_targets_into(kind, item, targets, pad)).await?; },
 			ExprKind::Declare(DeclKind::Our, _, inner, _) if kind == DeclKind::Local => {
-				self.declare_targets(DeclKind::Our, inner, target as *const Expr as usize)?;
-				self.declare_targets_into(DeclKind::Local, inner, targets, pad)?;
+				Box::pin(self.declare_targets(DeclKind::Our, inner, target as *const Expr as usize)).await?;
+				Box::pin(self.declare_targets_into(DeclKind::Local, inner, targets, pad)).await?;
 			}
 			ExprKind::Select(base, sel @ (Select::ArraySlice(_) | Select::HashSlice(_) | Select::ArrayPairs(_) | Select::HashPairs(_)), key) if kind == DeclKind::Local => {
-				for (_, el) in self.slice(base, *sel, key, true)? {
-					if let Some(el) = el { targets.push(Target::Scalar(self.local_elem(el, false)?)); }
+				for (_, el) in self.slice(base, *sel, key, true).await? {
+					if let Some(el) = el { targets.push(Target::Scalar(Box::pin(self.local_elem(el, false)).await?)); }
 				}
 			}
 			_ => {
-				let (target, binding) = self.declare_one(kind, ungroup(target))?;
+				let (target, binding) = self.declare_one(kind, ungroup(target)).await?;
 				targets.push(target);
 				if let Some(binding) = binding { pad.push(binding); }
 			}
@@ -1710,32 +1991,42 @@ impl Interp<'_> {
 		Ok(())
 	}
 
-	pub(super) fn declare_targets(&mut self, kind: DeclKind, target: &Expr, site: usize) -> PResult<Vec<Target<'static>>> {
+	pub(super) async fn declare_targets(&mut self, kind: DeclKind, target: &Expr, site: usize) -> PResult<Vec<Target<'static>>> {
 		if kind == DeclKind::State {
 			let pad = self.persistent.borrow().vars.get(&site).cloned();
 			if let Some(pad) = pad {
-				let targets = pad.iter().map(|(sigil, _, slot)| Self::slot_target(slot.clone(), *sigil)).collect();
+				// The register for `$#a` is `@a`'s. Recover the *target* sigil from
+				// the declaration, not the canonical register (also handles `undef` holes).
+				fn state_targets(e: &Expr, slots: &mut std::slice::Iter<'_, (usize, Slot)>, out: &mut Vec<Target<'static>>) {
+					match &ungroup(e).kind {
+						ExprKind::List(items) => for item in items { state_targets(item, slots, out); },
+						ExprKind::Variable(sigil, _) => if let Some((_, slot)) = slots.next() { out.push(Interp::slot_target(slot.clone(), *sigil)); },
+						_ => {}
+					}
+				}
+				let mut targets = Vec::with_capacity(pad.len());
+				state_targets(target, &mut pad.iter(), &mut targets);
 				self.introduce_declarations(kind, pad);
 				return Ok(targets);
 			}
 		}
 		let mut targets = Vec::new();
 		let mut pad = Pad::new();
-		self.declare_targets_into(kind, target, &mut targets, &mut pad)?;
+		Box::pin(self.declare_targets_into(kind, target, &mut targets, &mut pad)).await?;
 		if kind == DeclKind::State { self.persistent.borrow_mut().vars.insert(site, pad.clone()); }
 		self.introduce_declarations(kind, pad);
 		Ok(targets)
 	}
 
-	fn local_target(&mut self, e: &Expr) -> PResult<Target<'static>> {
+	async fn local_target(&mut self, e: &Expr) -> PResult<Target<'static>> {
 		match &e.kind {
 			ExprKind::Select(_, Select::HashPairs(_), _) => return Err(self.die_msg("Can't modify key/value hash slice in local")),
 			ExprKind::Select(_, Select::ArrayPairs(_), _) => return Err(self.die_msg("Can't modify index/value array slice in local")),
 			_ => {}
 		}
 		if let ExprKind::Declare(DeclKind::Our, _, target, _) = &e.kind {
-			self.declare_targets(DeclKind::Our, target, e as *const Expr as usize)?;
-			return self.local_target(ungroup(target));
+			Box::pin(self.declare_targets(DeclKind::Our, target, e as *const Expr as usize)).await?;
+			return Box::pin(self.local_target(ungroup(target))).await;
 		}
 		if let ExprKind::Variable(sigil, name) = &e.kind {
 			let qualified = match self.lookup_pad(*sigil, name) {
@@ -1822,23 +2113,23 @@ impl Interp<'_> {
 				_ => {}
 			}
 		}
-		if let ExprKind::Select(base, select, key) = &e.kind && let Some(el) = self.element(base, *select, key, true)? {
-			return self.local_elem(el, false).map(Target::Scalar);
+		if let ExprKind::Select(base, select, key) = &e.kind && let Some(el) = self.element(base, *select, key, true).await? {
+			return Box::pin(self.local_elem(el, false)).await.map(Target::Scalar);
 		}
 		if let ExprKind::Deref(sigil, source) = &e.kind {
-			let value = self.eval_scalar(source)?;
+			let value = self.eval_scalar_async(source).await?;
 			if !matches!(value, Value::Ref(_) | Value::Undef) {
 				let name = value.to_pstr();
 				let qualified = self.qualify(&name.to_string_lossy());
 				self.symbolic(*sigil, &value)?;
-				let target = Expr { location: e.location.clone(), kind: ExprKind::Variable(*sigil, qualified) };
-				return self.local_target(&target);
+				let target = Expr { location: e.location.clone(), cache: NodeCache::default(), kind: ExprKind::Variable(*sigil, qualified) };
+				return Box::pin(self.local_target(&target)).await;
 			}
 		}
 		Err(self.die_msg("Can't localize through a reference"))
 	}
 
-	fn local_elem(&mut self, el: Element, delete: bool) -> PResult<Sv> {
+	async fn local_elem(&mut self, el: Element, delete: bool) -> PResult<Sv> {
 		if let Some((object, key)) = self.tied_element(&el)? {
 			let exists = if let Value::Ref(r) = &object && let Some(class) = r.blessed() && self.find_method(&class, "EXISTS").is_some() {
 				let value = self.call_method(object.clone(), "EXISTS", vec![key.clone()], Cx::Scalar)?.scalar();
@@ -1893,53 +2184,53 @@ impl Interp<'_> {
 		}
 	}
 
-	fn collect_ref_targets(&mut self, e: &Expr, targets: &mut Vec<Target<'_>>) -> PResult<()> {
+	async fn collect_ref_targets(&mut self, e: &Expr, targets: &mut Vec<Target<'_>>) -> PResult<()> {
 		match &ungroup(e).kind {
-			ExprKind::List(es) => for e in es { self.collect_ref_targets(e, targets)?; },
+			ExprKind::List(es) => for e in es { Box::pin(self.collect_ref_targets(e, targets)).await?; },
 			ExprKind::Select(base, select @ (Select::ArraySlice(_) | Select::HashSlice(_)), key) => {
-				for (_, element) in self.slice(base, *select, key, true)? {
+				for (_, element) in self.slice(base, *select, key, true).await? {
 					if let Some(el) = element { targets.push(Target::Alias(self.element_ref_place(el)?)); }
 				}
 			}
 			// `\local @a[...] = ...`: localize each element, then alias it.
 			ExprKind::Declare(DeclKind::Local, _, inner, _)
 				if let ExprKind::Select(base, select @ (Select::ArraySlice(_) | Select::HashSlice(_)), key) = &ungroup(inner).kind => {
-				for (_, element) in self.slice(base, *select, key, true)? {
+				for (_, element) in self.slice(base, *select, key, true).await? {
 					if let Some(el) = element {
-						self.local_elem(el.clone(), false)?;
+						Box::pin(self.local_elem(el.clone(), false)).await?;
 						targets.push(Target::Alias(self.element_ref_place(el)?));
 					}
 				}
 			}
-			_ => targets.push(Target::Alias(self.ref_target(e)?)),
+			_ => targets.push(Target::Alias(self.ref_target(e).await?)),
 		}
 		Ok(())
 	}
 
-	fn collect_targets<'e>(&mut self, e: &'e Expr, targets: &mut Vec<Target<'e>>) -> PResult<()> {
+	async fn collect_targets<'e>(&mut self, e: &'e Expr, targets: &mut Vec<Target<'e>>) -> PResult<()> {
 		let e = ungroup(e);
 		match &e.kind {
-			ExprKind::List(items) => for item in items { self.collect_targets(item, targets)?; },
+			ExprKind::List(items) => for item in items { Box::pin(self.collect_targets(item, targets)).await?; },
 			ExprKind::Unary(Unary::Reference, inner) => {
 				self.aliasing_enabled()?;
-				self.collect_ref_targets(inner, targets)?;
+				Box::pin(self.collect_ref_targets(inner, targets)).await?;
 			}
 			ExprKind::Declare(kind, class, target, attrs) => {
 				if let ExprKind::Unary(Unary::Reference, inner) = &ungroup(target).kind {
-					let declarations = self.declare_targets(*kind, inner, e as *const Expr as usize)?;
+					let declarations = self.declare_targets(*kind, inner, e as *const Expr as usize).await?;
 					drop(declarations);
-					targets.push(Target::Alias(self.pending_ref_target(inner)?));
+					targets.push(Target::Alias(self.pending_ref_target(inner).await?));
 				} else {
-					let declared = self.declare_targets(*kind, target, e as *const Expr as usize)?;
+					let declared = self.declare_targets(*kind, target, e as *const Expr as usize).await?;
 					// `my $x : Attr = ...` applies the attributes before the assignment.
-					if *kind != DeclKind::Local { self.apply_declared_attributes(class.as_ref(), attrs, &declared)?; }
+					if *kind != DeclKind::Local { self.apply_declared_attributes(class.as_ref(), attrs, &declared).await?; }
 					targets.extend(declared);
 				}
 			}
 			ExprKind::Variable(Sigil::Array | Sigil::Hash | Sigil::Glob | Sigil::LastIndex, _) | ExprKind::Deref(Sigil::Array | Sigil::Hash | Sigil::Glob | Sigil::LastIndex, _) => {
 				let (sigil, slot) = match &e.kind {
-					ExprKind::Variable(sigil, name) => (*sigil, self.variable_slot(*sigil, name)?),
-					ExprKind::Deref(sigil, source) => (*sigil, self.deref(*sigil, source, true)?),
+					ExprKind::Variable(sigil, name) => (*sigil, self.variable_slot_at(e, *sigil, name)?),
+					ExprKind::Deref(sigil, source) => (*sigil, self.deref(*sigil, source, true).await?),
 					_ => return Err(self.die_msg("Can't modify this expression")),
 				};
 				targets.push(Self::slot_target(slot, sigil));
@@ -1947,33 +2238,33 @@ impl Interp<'_> {
 			ExprKind::Select(_, Select::ArrayPairs(_), _) => return Err(self.die_msg("Can't modify index/value array slice in list assignment")),
 			ExprKind::Select(_, Select::HashPairs(_), _) => return Err(self.die_msg("Can't modify key/value hash slice in list assignment")),
 			ExprKind::Select(base, select @ (Select::ArraySlice(_) | Select::HashSlice(_)), key) => {
-				for (_, el) in self.slice(base, *select, key, true)? {
+				for (_, el) in self.slice(base, *select, key, true).await? {
 					if let Some(el) = el && let Some(sv) = self.element_cell(el, true)? { targets.push(Target::Scalar(sv)); }
 				}
 			}
 			ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Undef, _), args: None, .. }) => targets.push(Target::Skip),
 			ExprKind::Call(call @ Call { target: CallTarget::Builtin(b @ (Builtin::Substr | Builtin::Vec | Builtin::Pos | Builtin::Keys), _), .. }) => targets.push(Target::Builtin(*b, call)),
 			ExprKind::Conditional(cond, yes, no) => {
-				let v = self.eval_scalar(cond)?;
+				let v = self.eval_scalar_async(cond).await?;
 				let branch = if self.truthy(&v)? { yes } else { no };
-				self.collect_targets(branch, targets)?;
+				Box::pin(self.collect_targets(branch, targets)).await?;
 			}
 			// `(@a = LIST) = ...`: a list assignment as an lvalue is the containers it assigned to.
 			ExprKind::Binary(Binary::Assign, target, rhs) if Self::list_target(target) => {
-				let (_, cells) = self.assign_list(target, rhs, true)?;
+				let (_, cells) = Box::pin(self.assign_list(target, rhs, true)).await?;
 				targets.extend(cells.into_iter().map(Target::Scalar));
 			}
 			// `((undef) x N) = LIST` skips N values.
 			ExprKind::Binary(Binary::Repeat, list, count) if matches!(&list.kind, ExprKind::Group(_)) => {
 				let mut inner = Vec::new();
-				self.collect_targets(list, &mut inner)?;
+				Box::pin(self.collect_targets(list, &mut inner)).await?;
 				if !inner.iter().all(|t| matches!(t, Target::Skip)) { return Err(self.die_msg("Can't modify repeat (x) in list assignment")); }
-				let count = self.eval_scalar(count)?;
+				let count = self.eval_scalar_async(count).await?;
 				let n = usize::try_from(self.numify(&count)?.wrapping_iv()).unwrap_or(0).saturating_mul(inner.len());
 				targets.extend((0..n).map(|_| Target::Skip));
 			}
 			ExprKind::Call(call @ Call { target: CallTarget::Named(name, _), .. }) if self.named_lvalue(name) => {
-				for item in self.call_lvalue_list(call)? {
+				for item in self.call_lvalue_list(call).await? {
 					targets.push(match item {
 						Value::Ref(Ref::Scalar(sv)) => Target::Scalar(sv),
 						Value::Ref(Ref::Array(av)) => Target::Array(av),
@@ -1982,7 +2273,7 @@ impl Interp<'_> {
 					});
 				}
 			}
-			_ => targets.push(Target::Scalar(self.eval_lvalue(e)?)),
+			_ => targets.push(Target::Scalar(self.eval_lvalue_async(e).await?)),
 		}
 		Ok(())
 	}
@@ -2057,7 +2348,7 @@ impl Interp<'_> {
 		Ok(())
 	}
 
-	pub(super) fn fill_hash(&mut self, h: &Hv, values: impl IntoIterator<Item = Value>) -> PResult<()> {
+	pub(super) async fn fill_hash_async(&mut self, h: &Hv, values: impl IntoIterator<Item = Value>) -> PResult<()> {
 		let mut values = values.into_iter();
 		if let Some(obj) = self.tied_hash(h) {
 			self.call_method(obj.clone(), "CLEAR", Vec::new(), Cx::Void)?;
@@ -2092,7 +2383,7 @@ impl Interp<'_> {
 		})
 	}
 
-	fn assign_array(&mut self, array: &Av, values: impl IntoIterator<Item = Value>) -> PResult<()> {
+	async fn assign_array(&mut self, array: &Av, values: impl IntoIterator<Item = Value>) -> PResult<()> {
 		if Rc::weak_count(array) != 0 {
 			// Both readonly marks and `each` cursors hold a Weak.
 			if modules::readonly_array(self, array) { return Err(self.die_msg("Modification of a read-only value attempted")); }
@@ -2115,7 +2406,7 @@ impl Interp<'_> {
 			let mut used = 0;
 			for sv in &mut elems {
 				let Some(v) = values.next() else { break; };
-				if Rc::strong_count(sv) == 1 && Rc::weak_count(sv) == 0 && !sv.is_magical() && !sv.is_blessed() {
+				if Rc::strong_count(sv) == 1 && Rc::weak_count(sv) == 0 && !sv.is_magical() && !sv.registered() && !sv.is_blessed() {
 					value::track_cell(sv, &v);
 					sv.set(v);
 					sv.set_pos(None);
@@ -2129,59 +2420,83 @@ impl Interp<'_> {
 		self.array_changed(array)
 	}
 
-	fn inplace_reverse(&mut self, lhs: &Expr, rhs: &Expr, cx: Cx) -> PResult<Option<Ret>> {
+	async fn inplace_reverse(&mut self, lhs: &Expr, rhs: &Expr, cx: Cx) -> PResult<Option<Ret>> {
 		let ExprKind::Variable(Sigil::Array, left) = &ungroup(lhs).kind else { return Ok(None); };
 		let ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Reverse, origin), args: Some(arg), .. }) = &ungroup(rhs).kind else { return Ok(None); };
 		let ExprKind::Variable(Sigil::Array, right) = &ungroup(arg).kind else { return Ok(None); };
 		if left.as_ref() != right.as_ref() || !self.builtin_uses_core(Builtin::Reverse, *origin) { return Ok(None); }
-		let array = self.eval_array(lhs)?;
+		let array = self.eval_array_async(lhs).await?;
 		self.data.reset_array(&array);
 		func::data::reverse_in_place(self, &array, cx).map(Some)
 	}
 
 	fn assign_my_scalar(&mut self, item: &Expr, value: Value) -> PResult<()> {
-		let (target, binding) = self.declare_one(DeclKind::My, item)?;
-		if let Some(binding) = binding && let Some(scope) = self.scopes.last_mut() { scope.declarations.push(binding); }
-		if let Target::Scalar(sv) = target { self.write_sv(&sv, value)?; }
+		let ExprKind::Variable(Sigil::Scalar, name) = &item.kind else { return Err(self.die_msg("Can't declare this expression")); };
+		let id = self.lexicals.declaration_id(item, Sigil::Scalar, name);
+		if let Some(slot) = self.lexicals.take_prepared(id, name) {
+			// BEGIN/code compiled against the initial pad may already have observed this cell.
+			let target = match &slot { Slot::Scalar(sv) => Some(sv.clone()), _ => None };
+			if let Some(scope) = self.scopes.last_mut() { scope.declarations.push((id, slot)); }
+			if let Some(sv) = target { self.write_sv(&sv, value)?; }
+		} else if let Some(scope) = self.scopes.last_mut() {
+			let sv = scope.scalar(value);
+			scope.declarations.push((id, Slot::Scalar(sv)));
+		}
 		Ok(())
 	}
 
-	fn assign_list(&mut self, lhs: &Expr, rhs: &Expr, capture: bool) -> PResult<(usize, Vec<Sv>)> {
-		// Common sub prologue: snapshot the single argument before declaring the scalar,
-		// exactly as list evaluation would, without either a value or a target vector.
-		if !capture && self.pending.is_none() && self.depth < 8192
-			&& let ExprKind::Variable(Sigil::Array, args) = &rhs.kind && args.as_ref() == "_"
-			&& let ExprKind::Declare(DeclKind::My, _, inner, attrs) = &ungroup(lhs).kind && attrs.is_empty()
-			&& self.pad_slot(Sigil::Array, args).is_none() && let Some((_, av, _)) = self.active_subs.last()
-			&& self.tied_array(av).is_none() {
-			let item = match &ungroup(inner).kind {
-				ExprKind::List(items) if items.len() == 1 => ungroup(&items[0]),
-				_ => ungroup(inner),
-			};
-			if matches!(&item.kind, ExprKind::Variable(Sigil::Scalar, _)) {
-				let arg = {
-					let elems = av.elems();
-					match elems.as_slice() {
-						[] => Some((0, Value::Undef)),
-						[sv] if !sv.has_read_magic() => Some((1, sv.get())),
-						_ => None,
-					}
-				};
-				if let Some((count, value)) = arg {
-					self.assign_my_scalar(item, value)?;
-					return Ok((count, Vec::new()));
+	async fn assign_list(&mut self, lhs: &Expr, rhs: &Expr, capture: bool) -> PResult<(usize, Vec<Sv>)> {
+		let lhs = ungroup(lhs);
+		if !capture && self.pending.is_none() && self.depth < 8184
+			&& let ExprKind::Declare(DeclKind::My, None, target, attrs) = &lhs.kind && attrs.is_empty()
+			&& let Some(n) = self.fresh_array_declarations(target, rhs) {
+			return Ok((n, Vec::new()));
+		}
+		// Only split directly into an already-live destination. Resolving a missing LHS
+		// before evaluating the RHS could vivify a glob, changing observable evaluation order.
+		if let ExprKind::Variable(Sigil::Array, name) = &lhs.kind
+			&& let ExprKind::Call(call @ Call { target: CallTarget::Builtin(Builtin::Split, origin), .. }) = &rhs.kind
+			&& self.depth < 8188 && self.pending.is_none() && self.active_hints.autodie.is_empty()
+			&& self.builtin_uses_core(Builtin::Split, *origin) {
+			let array = match self.pad_slot_at(lhs, Sigil::Array, name) {
+				Some(Slot::Array(av)) => Some(av.clone()),
+				slot => {
+					let name = match slot { Some(Slot::Our(q)) => q.as_ref(), _ => name.as_ref() };
+					match self.cached_package_slot(lhs, Sigil::Array, name) { Some(Slot::Array(av)) => Some(av), _ => None }
 				}
+			};
+			if let Some(array) = array && Rc::weak_count(&array) == 0 && self.tied_array(&array).is_none()
+				&& let Some(count) = rx::split_into_array(self, call, &array)? {
+				self.array_changed(&array)?;
+				return Ok((count, if capture { array.elems().clone() } else { Vec::new() }));
 			}
 		}
-		let mut values = self.eval_list(rhs)?;
+		let bare_array = matches!(&lhs.kind, ExprKind::Variable(Sigil::Array, _));
+		let my_array = matches!(&lhs.kind, ExprKind::Declare(DeclKind::My, None, target, attrs) if attrs.is_empty()
+			&& matches!(&ungroup(target).kind, ExprKind::Variable(Sigil::Array, _)));
+		if (bare_array || my_array) && let Some(cells) = self.transform_array_rhs(rhs)? {
+			let count = cells.len();
+			let mut targets = Vec::new();
+			self.collect_targets(lhs, &mut targets).await?;
+			let Some(Target::Array(array)) = targets.pop() else { return Err(self.die_msg("Not an ARRAY reference")); };
+			if self.tied_array(&array).is_some() || modules::readonly_array(self, &array) {
+				self.assign_array(&array, cells.into_iter().map(|sv| sv.get())).await?;
+			} else {
+				if Rc::weak_count(&array) != 0 { self.data.reset_array(&array); }
+				array.replace_elems(cells);
+				self.array_changed(&array)?;
+			}
+			return Ok((count, if capture { self.eval_array_aliases(&array, false).await? } else { Vec::new() }));
+		}
+		let mut values = self.eval_list_async(rhs).await?;
 		let count = values.len();
-		if let ExprKind::Variable(Sigil::Array, name) = &ungroup(lhs).kind
-			&& let Slot::Array(a) = self.variable_slot(Sigil::Array, name)? {
-			self.assign_array(&a, values.drain(..))?;
+		if let ExprKind::Variable(Sigil::Array, name) = &lhs.kind
+			&& let Slot::Array(a) = self.variable_slot_at(lhs, Sigil::Array, name)? {
+			self.assign_array(&a, values.drain(..)).await?;
 			if matches!(&ungroup(rhs).kind, ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Split, _), .. })) {
 				rx::recycle_list(self, values);
 			}
-			let cells = if capture { self.eval_array_aliases(&a, false)? } else { Vec::new() };
+			let cells = if capture { self.eval_array_aliases(&a, false).await? } else { Vec::new() };
 			return Ok((count, cells));
 		}
 		let mut values = values.into_iter();
@@ -2196,16 +2511,16 @@ impl Interp<'_> {
 			}
 		}
 		let mut targets = Vec::new();
-		self.collect_targets(lhs, &mut targets)?;
+		self.collect_targets(lhs, &mut targets).await?;
 		let mut result = Vec::new();
 		for target in targets {
 			match target {
 				Target::Array(a) => {
-					self.assign_array(&a, values.by_ref())?;
-					if capture { result.extend(self.eval_array_aliases(&a, false)?); }
+					self.assign_array(&a, values.by_ref()).await?;
+					if capture { result.extend(self.eval_array_aliases(&a, false).await?); }
 				}
 				Target::Hash(h) => {
-					self.fill_hash(&h, values.by_ref())?;
+					self.fill_hash_async(&h, values.by_ref()).await?;
 					if capture { result.extend(self.eval_hash_aliases(&h)?); }
 				}
 				Target::Scalar(sv) => {
@@ -2223,25 +2538,25 @@ impl Interp<'_> {
 		Ok((count, result))
 	}
 
-	pub(super) fn assign(&mut self, lhs: &Expr, rhs: &Expr, cx: Cx) -> PResult<Ret> {
+	pub(super) async fn assign(&mut self, lhs: &Expr, rhs: &Expr, cx: Cx) -> PResult<Ret> {
 		let site = ungroup(lhs) as *const Expr as usize;
 		if let ExprKind::Declare(DeclKind::State, _, target, _) = &ungroup(lhs).kind && self.persistent.borrow().vars.contains_key(&site) {
-			return self.read_declaration(DeclKind::State, None, target, &[], site, cx);
+			return self.read_declaration(DeclKind::State, None, target, &[], site, cx).await;
 		}
 		if Self::list_target(lhs) {
-			if let Some(result) = self.inplace_reverse(lhs, rhs, cx)? { return Ok(result); }
-			let (count, result) = self.assign_list(lhs, rhs, cx == Cx::List)?;
+			if let Some(result) = self.inplace_reverse(lhs, rhs, cx).await? { return Ok(result); }
+			let (count, result) = self.assign_list(lhs, rhs, cx == Cx::List).await?;
 			if cx == Cx::List { self.read_alias_values(result).map(Ret::Many) }
 			else { Ok(Ret::One(Value::Int(count as i64))) }
 		} else {
-			let value = self.eval_scalar(rhs)?;
+			let value = self.eval_scalar_async(rhs).await?;
 			// A single scalar container (what `collect_targets` reduces these to), without the target list.
 			let target = ungroup(lhs);
 			if matches!(&target.kind, ExprKind::Variable(Sigil::Scalar, _) | ExprKind::Deref(Sigil::Scalar, _)
 				| ExprKind::Select(_, Select::ArrayElement(_) | Select::HashElement(_), _)) {
 				let sv = match &target.kind {
-					ExprKind::Variable(Sigil::Scalar, name) if let Some(Slot::Scalar(sv)) = self.pad_slot(Sigil::Scalar, name) => sv.clone(),
-					_ => self.eval_lvalue(target)?,
+					ExprKind::Variable(Sigil::Scalar, name) if let Some(Slot::Scalar(sv)) = self.pad_slot_at(target, Sigil::Scalar, name) => sv.clone(),
+					_ => self.eval_lvalue_async(target).await?,
 				};
 				if cx == Cx::Void { self.store_sv(&sv, value)?; return Ok(Ret::One(Value::Undef)); }
 				let tied = self.scalar_tie(&sv).is_some();
@@ -2252,7 +2567,7 @@ impl Interp<'_> {
 			// `my $x = EXPR`: the declaration's fresh scalar, without the target and pad lists.
 			if let ExprKind::Declare(DeclKind::My, _, inner, attrs) = &target.kind && attrs.is_empty()
 				&& let ExprKind::Variable(Sigil::Scalar, _) = &ungroup(inner).kind {
-				let (decl, binding) = self.declare_one(DeclKind::My, ungroup(inner))?;
+				let (decl, binding) = self.declare_one(DeclKind::My, ungroup(inner)).await?;
 				if let Some(binding) = binding && let Some(scope) = self.scopes.last_mut() { scope.declarations.push(binding); }
 				if let Target::Scalar(sv) = decl {
 					if cx == Cx::Void { self.store_sv(&sv, value)?; return Ok(Ret::One(Value::Undef)); }
@@ -2263,8 +2578,8 @@ impl Interp<'_> {
 			}
 			let mut targets = Vec::new();
 			if matches!(&ungroup(lhs).kind, ExprKind::Call(Call { target: CallTarget::Named(..) | CallTarget::Code(..), .. })) {
-				targets.push(Target::Scalar(self.eval_lvalue(lhs)?));
-			} else { self.collect_targets(lhs, &mut targets)?; }
+				targets.push(Target::Scalar(self.eval_lvalue_async(lhs).await?));
+			} else { self.collect_targets(lhs, &mut targets).await?; }
 			let assigned = if let Some(target) = targets.into_iter().next() {
 				// The assignment's value is its target: a tied target is FETCHed again when that value is used.
 				let tied = match &target { Target::Scalar(sv) if cx != Cx::Void && self.scalar_tie(sv).is_some() => Some(sv.clone()), _ => None };
@@ -2279,7 +2594,7 @@ impl Interp<'_> {
 
 	/// Variable attributes go through `use attributes PKG, \$var, ATTRS` (MODIFY_SCALAR_ATTRIBUTES etc.); PKG is the
 	/// declared class (`my Class $x : Attr`) or the current package.
-	pub(super) fn apply_declared_attributes(&mut self, class: Option<&Rc<str>>, attrs: &[Attribute], targets: &[Target<'_>]) -> PResult<()> {
+	pub(super) async fn apply_declared_attributes(&mut self, class: Option<&Rc<str>>, attrs: &[Attribute], targets: &[Target<'_>]) -> PResult<()> {
 		if attrs.is_empty() { return Ok(()); }
 		let names: Vec<Value> = attrs.iter().map(|attr| {
 			let mut text = PStr::from_str(&attr.name);
@@ -2302,15 +2617,15 @@ impl Interp<'_> {
 		Ok(())
 	}
 
-	pub(super) fn read_declaration(&mut self, kind: DeclKind, class: Option<&Rc<str>>, target: &Expr, attrs: &[Attribute], site: usize, cx: Cx) -> PResult<Ret> {
-		let ts = self.declare_targets(kind, target, site)?;
-		if kind != DeclKind::Local { self.apply_declared_attributes(class, attrs, &ts)?; }
+	pub(super) async fn read_declaration(&mut self, kind: DeclKind, class: Option<&Rc<str>>, target: &Expr, attrs: &[Attribute], site: usize, cx: Cx) -> PResult<Ret> {
+		let ts = self.declare_targets(kind, target, site).await?;
+		if kind != DeclKind::Local { self.apply_declared_attributes(class, attrs, &ts).await?; }
 		let mut values = Vec::new();
 		for t in ts {
 			match t {
 				Target::Scalar(s) => values.push(self.read_sv(&s)?),
-				Target::Array(a) => values.extend(self.slot_value(Slot::Array(a), Sigil::Array, cx)?.list()),
-				Target::Hash(h) => values.extend(self.slot_value(Slot::Hash(h), Sigil::Hash, cx)?.list()),
+				Target::Array(a) => values.extend(self.slot_value(Slot::Array(a), Sigil::Array, cx).await?.list()),
+				Target::Hash(h) => values.extend(self.slot_value(Slot::Hash(h), Sigil::Hash, cx).await?.list()),
 				Target::Glob(g) => values.push(Value::Glob(g)),
 				Target::LastIndex(a) => values.push(Value::Int(self.array_len(&a)? as i64 - 1)),
 				_ => {}
@@ -2319,7 +2634,7 @@ impl Interp<'_> {
 		Ok(Ret::Many(values).in_context(cx))
 	}
 
-	pub(super) fn undef_target(&mut self, e: &Expr) -> PResult<()> {
+	pub(super) async fn undef_target(&mut self, e: &Expr) -> PResult<()> {
 		match &ungroup(e).kind {
 			ExprKind::Variable(Sigil::Code, name) | ExprKind::Call(Call { target: CallTarget::Named(name, true), args: None, .. }) => {
 				if let Some(cv) = self.named_code(name) { cv.body.replace(CodeImpl::Undefined); }
@@ -2328,10 +2643,10 @@ impl Interp<'_> {
 			_ => {}
 		}
 		let mut targets = Vec::new();
-		self.collect_targets(e, &mut targets)?;
+		self.collect_targets(e, &mut targets).await?;
 		for target in targets {
 			match target {
-				Target::Array(a) => self.assign_array(&a, std::iter::empty())?,
+				Target::Array(a) => self.assign_array(&a, std::iter::empty()).await?,
 				Target::Hash(h) => {
 					// hv_undef frees entries one at a time, so a DESTROY triggered by one sees the rest (and may add more).
 					let holds_objects = || h.entries().values().any(|sv| matches!(sv.get(), Value::Ref(r) if r.blessed().is_some()));
@@ -2345,7 +2660,7 @@ impl Interp<'_> {
 							self.drain_destructors(false)?;
 						}
 					}
-					self.fill_hash(&h, std::iter::empty())?;
+					self.fill_hash_async(&h, std::iter::empty()).await?;
 					// `undef %h` frees the bucket array as well (unlike `%h = ()`).
 					h.entries_mut().shrink_to_fit();
 					if let Some((name, _)) = self.stashes.iter().find(|(_, stash)| Rc::ptr_eq(stash, &h)) {
@@ -2361,9 +2676,9 @@ impl Interp<'_> {
 		Ok(())
 	}
 
-	pub(super) fn exists(&mut self, e: &Expr) -> PResult<bool> {
+	pub(super) async fn exists(&mut self, e: &Expr) -> PResult<bool> {
 		match &ungroup(e).kind {
-			ExprKind::Select(base, select, key) => match self.element(base, *select, key, true)? {
+			ExprKind::Select(base, select, key) => match self.element(base, *select, key, true).await? {
 				Some(Element::Hash(h, key)) => {
 					if let Some(obj) = self.tied_hash(&h) {
 						let exists = self.call_method(obj, "EXISTS", vec![Value::Str(key.to_pstr())], Cx::Scalar)?.scalar();
@@ -2381,13 +2696,13 @@ impl Interp<'_> {
 			},
 			ExprKind::Variable(Sigil::Code, name) | ExprKind::Call(Call { target: CallTarget::Named(name, _), .. }) => Ok(self.named_code(name).is_some()),
 			ExprKind::Deref(Sigil::Code, source) | ExprKind::Call(Call { target: CallTarget::Code(source, true), args: None, .. }) =>
-				Ok(self.exempt_code(source, false)?.is_some()),
+				Ok(self.exempt_code(source, false).await?.is_some()),
 			_ => Err(self.die_msg("exists argument is not a HASH or ARRAY element or a subroutine")),
 		}
 	}
 
-	pub(super) fn delete(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
-		let (cells, single) = self.delete_cells(e)?;
+	pub(super) async fn delete(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
+		let (cells, single) = self.delete_cells(e).await?;
 		let mut values = Vec::with_capacity(cells.len());
 		for sv in &cells { values.push(self.read_sv(sv)?); }
 		if single { Ok(Ret::One(values.pop().unwrap_or(Value::Undef))) } else { Ok(Ret::Many(values).in_context(cx)) }
@@ -2395,20 +2710,20 @@ impl Interp<'_> {
 
 	/// Remove the elements named by `delete`'s operand, returning the removed containers (`\delete $h{k}` is the old
 	/// `\$h{k}`) and whether the operand was a single element.
-	pub(super) fn delete_cells(&mut self, e: &Expr) -> PResult<(Vec<Sv>, bool)> {
+	pub(super) async fn delete_cells(&mut self, e: &Expr) -> PResult<(Vec<Sv>, bool)> {
 		let (e, local) = if let ExprKind::Declare(DeclKind::Local, _, e, _) = &ungroup(e).kind { (ungroup(e), true) } else { (ungroup(e), false) };
 		let ExprKind::Select(base, select, key) = &e.kind else { return Err(self.die_msg("delete argument is not a HASH or ARRAY element or slice")); };
 		match select {
 			Select::ArrayElement(_) | Select::HashElement(_) => {
-				let sv = match self.element(base, *select, key, true)? { Some(el) => self.delete_elem(el, local)?, None => new_sv(Value::Undef) };
+				let sv = match self.element(base, *select, key, true).await? { Some(el) => self.delete_elem(el, local).await?, None => new_sv(Value::Undef) };
 				Ok((vec![sv], true))
 			}
 			Select::ArraySlice(_) | Select::ArrayPairs(_) | Select::HashSlice(_) | Select::HashPairs(_) => {
 				let pairs = matches!(select, Select::ArrayPairs(_) | Select::HashPairs(_));
 				let mut result = Vec::new();
-				for (value, el) in self.slice(base, *select, key, true)? {
+				for (value, el) in self.slice(base, *select, key, true).await? {
 					if pairs { result.push(new_sv(value)); }
-					result.push(match el { Some(el) => self.delete_elem(el, local)?, None => new_sv(Value::Undef) });
+					result.push(match el { Some(el) => self.delete_elem(el, local).await?, None => new_sv(Value::Undef) });
 				}
 				Ok((result, false))
 			}
@@ -2426,8 +2741,8 @@ impl Interp<'_> {
 		})
 	}
 
-	fn delete_elem(&mut self, el: Element, local: bool) -> PResult<Sv> {
-		if local { return self.local_elem(el, true); }
+	async fn delete_elem(&mut self, el: Element, local: bool) -> PResult<Sv> {
+		if local { return Box::pin(self.local_elem(el, true)).await; }
 		if let Some((object, key)) = self.tied_element(&el)? { return self.call_method(object, "DELETE", vec![key], Cx::Scalar).map(|r| new_sv(r.scalar())); }
 		Ok(match el {
 			Element::Hash(h, k) => {
@@ -2461,57 +2776,141 @@ impl Interp<'_> {
 	}
 
 	/// Alias leaves for which neither evaluation nor lvalue resolution can call Perl.
-	fn plain_alias(&mut self, e: &Expr) -> Option<Sv> {
+	pub(super) fn plain_alias(&mut self, e: &Expr) -> Option<Sv> {
 		if self.pending.is_some() || self.depth >= 8190 { return None; }
 		match &e.kind {
 			ExprKind::Variable(Sigil::Scalar, name) if plain_lower_name(name) => {
-				match self.pad_slot(Sigil::Scalar, name) { Some(Slot::Scalar(sv)) => Some(sv.clone()), _ => None }
+				match self.pad_slot_at(e, Sigil::Scalar, name) { Some(Slot::Scalar(sv)) => Some(sv.clone()), _ => None }
+			}
+			ExprKind::Variable(Sigil::Scalar, name) if name.as_ref() == "_" => {
+				match self.pad_slot_at(e, Sigil::Scalar, name) {
+					Some(Slot::Scalar(sv)) => Some(sv.clone()),
+					None => self.topics.last().cloned(),
+					_ => None,
+				}
 			}
 			ExprKind::Int(n) if self.in_constant || self.active_hints.constant_overloads.is_empty() => Some(self.readonly_alias(Value::Int(*n))),
 			_ => None,
 		}
 	}
 
+	/// Only fresh, unobserved pad scalars can be initialized without STORE.
+	/// Check the whole destination before evaluating a possibly mutating RHS.
+	pub(super) fn immediate_declaration(&mut self, lhs: &Expr, rhs: &Expr, cx: Cx) -> Option<Value> {
+		let ExprKind::Declare(DeclKind::My, None, target, attrs) = &lhs.kind else { return None; };
+		if !attrs.is_empty() || self.pending.is_some() || self.depth >= 8184 || self.scopes.is_empty() { return None; }
+		if Self::list_target(target) {
+			if cx == Cx::List { return None; }
+			return self.fresh_array_declarations(target, rhs).map(|n| Value::Int(n as i64));
+		}
+		let id = self.fresh_scalar_id(target)?;
+		let value = self.eval_immediate(rhs, Cx::Scalar)?;
+		let scope = self.scopes.last_mut().unwrap();
+		let (sv, result) = if cx == Cx::Void { (scope.scalar(value), Value::Undef) } else { (scope.scalar(value.clone()), value) };
+		scope.declarations.push((id, Slot::Scalar(sv)));
+		Some(result)
+	}
+
+	fn fresh_array_declarations(&mut self, target: &Expr, rhs: &Expr) -> Option<usize> {
+		let ExprKind::Variable(Sigil::Array, name) = &rhs.kind else { return None; };
+		let items = match &ungroup(target).kind {
+			ExprKind::List(items) => items.as_slice(),
+			_ => std::slice::from_ref(ungroup(target)),
+		};
+		// Only new scalars: no STORE can run Perl or change a later source.
+		if !items.iter().all(|item| self.fresh_scalar_id(ungroup(item)).is_some()) { return None; }
+		let av = match self.pad_slot_at(rhs, Sigil::Array, name) {
+			Some(Slot::Array(av)) => av.clone(),
+			None if name.as_ref() == "_" => {
+				if let Some(arg) = &self.prefix_arg {
+					let count = usize::from(!matches!(arg, calls::PrefixArg::Empty));
+					let v = arg.value()?;
+					bind_scalars(self.scopes.last_mut()?, items, std::iter::once(v));
+					return Some(count);
+				}
+				self.active_subs.last()?.1.clone()
+			}
+			_ => return None,
+		};
+		if av.tie().is_some() { return None; }
+		let elems = av.elems();
+		if elems.iter().any(|sv| sv.has_read_magic()) { return None; }
+		bind_scalars(self.scopes.last_mut()?, items, elems.iter().map(|sv| sv.get()));
+		Some(elems.len())
+	}
+
+	fn fresh_scalar_id(&self, target: &Expr) -> Option<usize> {
+		let ExprKind::Variable(Sigil::Scalar, name) = &target.kind else { return None; };
+		let id = target.cache.lexical.get().checked_sub(1)? as usize;
+		(!self.lexicals.prepared.get(id).is_some_and(|p| p.iter().any(|(n, _)| Rc::ptr_eq(n, name)))).then_some(id)
+	}
+
 	/// Evaluate a list in aliasing context (foreach, map, grep and `@_`).
-	pub fn eval_aliases(&mut self, e: &Expr) -> PResult<Vec<Sv>> {
+	pub async fn eval_aliases_async(&mut self, e: &Expr) -> PResult<Vec<Sv>> {
 		let e = ungroup(e);
 		if let Some(sv) = self.plain_alias(e) { return Ok(vec![sv]); }
-		self.at_location(&e.location, |this| this.nested(|this| this.aliases_inner(e)))
+		if let ExprKind::List(items) = &e.kind {
+			return self.at_location(&e.location, async |this| this.aliases_list(items).await).await;
+		}
+		let at = self.depth;
+		self.at_location(&e.location, async move |this| {  descend(at, Box::pin(this.aliases_inner(e))).await  }).await
+	}
+
+	/// Sync entry for native callbacks and coercion paths: drives the async evaluator on the blocking worker.
+	pub fn eval_aliases(&mut self, e: &Expr) -> PResult<Vec<Sv>> {
+		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+		unsafe { crate::deep::run(self.eval_aliases_async(e)) }
 	}
 
 	pub(super) fn readonly_alias(&mut self, value: Value) -> Sv {
-		if self.readonly_literals.len() >= self.readonly_sweep {
-			self.readonly_literals.retain(|_, sv| sv.strong_count() != 0);
-			self.readonly_sweep = self.readonly_literals.len().saturating_mul(2).max(256);
-		}
 		let sv = new_sv(value);
-		sv.register();
-		self.readonly_literals.insert(Rc::as_ptr(&sv) as usize, Rc::downgrade(&sv));
+		sv.mark_literal();
 		sv
 	}
 
-	fn aliases_inner(&mut self, e: &Expr) -> PResult<Vec<Sv>> {
+	async fn aliases_list(&mut self, items: &[Expr]) -> PResult<Vec<Sv>> {
+		let mut list = Vec::with_capacity(items.len());
+		let consumed = self.ready_aliases(items, &mut list);
+		if consumed != items.len() { self.deferred_aliases(&items[consumed..], &mut list).await?; }
+		Ok(list)
+	}
+
+	pub(super) fn ready_aliases(&mut self, items: &[Expr], list: &mut Vec<Sv>) -> usize {
+		for (i, item) in items.iter().enumerate() {
+			let e = ungroup(item);
+			if let Some(sv) = self.plain_alias(e) { list.push(sv); }
+			else if let Some(n) = self.plain_numeric_expr(e) { list.push(new_sv(n.into_value())); }
+			else { return i; }
+		}
+		items.len()
+	}
+
+	pub(super) async fn deferred_aliases(&mut self, mut remaining: &[Expr], list: &mut Vec<Sv>) -> PResult<()> {
+		while let Some((item, rest)) = remaining.split_first() {
+			let e = ungroup(item);
+			let at = self.depth;
+			list.extend(self.at_location(&e.location, async move |this|
+				descend(at, Box::pin(this.nested(async move |this| this.aliases_inner(e).await))).await).await?);
+			let consumed = self.ready_aliases(rest, list);
+			remaining = &rest[consumed..];
+		}
+		Ok(())
+	}
+
+	async fn aliases_inner(&mut self, e: &Expr) -> PResult<Vec<Sv>> {
 		match &e.kind {
 			ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::String(_) | ExprKind::Version(_)
 			| ExprKind::Special(Special::File | Special::Line | Special::Package(_)) => {
-				let value = self.eval_scalar(e)?;
+				let value = self.eval_scalar_async(e).await?;
 				Ok(vec![self.readonly_alias(value)])
 			}
-			ExprKind::List(items) => {
-				let mut list = Vec::with_capacity(items.len());
-				for item in items {
-					let e = ungroup(item);
-					if let Some(sv) = self.plain_alias(e) { list.push(sv); }
-					else { list.extend(self.at_location(&e.location, |this| this.nested(|this| this.aliases_inner(e)))?); }
-				}
-				Ok(list)
-			}
+			ExprKind::List(items) => self.aliases_list(items).await,
 			ExprKind::Declare(kind, _, target, _) => {
 				let mut out = Vec::new();
-				for target in self.declare_targets(*kind, target, e as *const Expr as usize)? {
+				for target in self.declare_targets(*kind, target, e as *const Expr as usize).await? {
 					match target {
 						Target::Scalar(s) => out.push(s),
-						Target::Array(a) => out.extend(self.eval_array_aliases(&a, true)?),
+						Target::Array(a) => out.extend(self.eval_array_aliases(&a, true).await?),
 						Target::Hash(h) => out.extend(self.eval_hash_aliases(&h)?),
 						_ => {}
 					}
@@ -2519,14 +2918,14 @@ impl Interp<'_> {
 				Ok(out)
 			}
 			ExprKind::Variable(Sigil::Scalar, name) if self.readonly_scalar(name) => {
-				let value = self.eval_scalar(e)?;
+				let value = self.eval_scalar_async(e).await?;
 				Ok(vec![self.readonly_alias(value)])
 			}
-			ExprKind::Variable(Sigil::Scalar, name) if self.magic_scalar(name).is_some() => self.eval_lvalue(e).map(|s| vec![s]),
+			ExprKind::Variable(Sigil::Scalar, name) if self.magic_scalar(name).is_some() => self.eval_lvalue_async(e).await.map(|s| vec![s]),
 			// Aliasing an existing hash element is a read, and a negative index before the array's start only fails
 			// when the alias is assigned (defelem: perl only stores when the alias is written).
 			ExprKind::Select(base, select @ (Select::HashElement(_) | Select::ArrayElement(_)), key) => {
-				let cell = match self.element(base, *select, key, true)? {
+				let cell = match self.element(base, *select, key, true).await? {
 					Some(Element::Hash(h, k)) if self.tied_hash(&h).is_none() => {
 						let existing = h.entries().get(&k).cloned();
 						if existing.is_some() {
@@ -2547,17 +2946,17 @@ impl Interp<'_> {
 				};
 				cell.map(|s| vec![s]).ok_or_else(|| self.die_msg("Modification of a read-only value attempted"))
 			}
-			ExprKind::Variable(Sigil::Scalar, _) | ExprKind::Deref(Sigil::Scalar, _) => self.eval_lvalue(e).map(|s| vec![s]),
+			ExprKind::Variable(Sigil::Scalar, _) | ExprKind::Deref(Sigil::Scalar, _) => self.eval_lvalue_async(e).await.map(|s| vec![s]),
 			ExprKind::Variable(Sigil::Array, _) | ExprKind::Deref(Sigil::Array, _) => {
-				let a = self.eval_array(e)?;
-				self.eval_array_aliases(&a, true)
+				let a = self.eval_array_async(e).await?;
+				self.eval_array_aliases(&a, true).await
 			}
 			ExprKind::Variable(Sigil::Hash, _) | ExprKind::Deref(Sigil::Hash, _) => {
-				let h = self.eval_hash(e)?;
+				let h = self.eval_hash_async(e).await?;
 				self.eval_hash_aliases(&h)
 			}
 			ExprKind::Select(base, sel @ (Select::ArraySlice(_) | Select::HashSlice(_) | Select::ArrayPairs(_) | Select::HashPairs(_)), key) => {
-				let selected = self.slice(base, *sel, key, true)?;
+				let selected = self.slice(base, *sel, key, true).await?;
 				let mut result = Vec::with_capacity(selected.len());
 				for (key, el) in selected {
 					if matches!(sel, Select::ArrayPairs(_) | Select::HashPairs(_)) { result.push(new_sv(key)); }
@@ -2566,35 +2965,35 @@ impl Interp<'_> {
 				Ok(result)
 			}
 			ExprKind::Conditional(cond, yes, no) => {
-				let v = self.eval_scalar(cond)?;
+				let v = self.eval_scalar_async(cond).await?;
 				let branch = if self.truthy(&v)? { yes } else { no };
-				self.eval_aliases(branch)
+				self.eval_aliases_async(branch).await
 			}
 			// `for (A || B)`: the chosen operand is aliased (lvalue-ish context reaches both sides), but a subscript
 			// on the left is only read, never autovivified.
 			ExprKind::Binary(op @ (Binary::Or | Binary::DefinedOr | Binary::And), first, second) => {
 				let lhs = if matches!(&ungroup(first).kind, ExprKind::Variable(Sigil::Scalar, _) | ExprKind::Deref(Sigil::Scalar, _)
 					| ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Pos | Builtin::Substr | Builtin::Vec, _), .. })) {
-					self.eval_aliases(first)?.pop().unwrap_or_else(|| new_sv(Value::Undef))
-				} else { new_sv(self.eval_scalar(first)?) };
+					self.eval_aliases_async(first).await?.pop().unwrap_or_else(|| new_sv(Value::Undef))
+				} else { new_sv(self.eval_scalar_async(first).await?) };
 				let value = self.read_sv(&lhs)?;
 				let keep = match op {
 					Binary::Or => self.truthy(&value)?,
 					Binary::DefinedOr => !value.is_undef(),
 					_ => !self.truthy(&value)?,
 				};
-				if keep { Ok(vec![lhs]) } else { self.eval_aliases(second) }
+				if keep { Ok(vec![lhs]) } else { self.eval_aliases_async(second).await }
 			}
 			// `shift`/`pop` hand back the removed element itself (`${\shift}` in an lvalue sub aliases the argument).
 			ExprKind::Call(Call { target: CallTarget::Builtin(b @ (Builtin::Shift | Builtin::Pop), origin), args, .. })
 				if self.builtin_uses_core(*b, *origin) => {
 				let operand = args.as_deref().filter(|e| !matches!(&ungroup(e).kind, ExprKind::List(items) if items.is_empty()));
 				let av = match operand {
-					Some(operand) if matches!(&ungroup(operand).kind, ExprKind::Variable(Sigil::Array, _) | ExprKind::Deref(Sigil::Array, _)) => self.eval_array(operand)?,
-					Some(_) => return Ok(aliases(self.eval_list(e)?)),
+					Some(operand) if matches!(&ungroup(operand).kind, ExprKind::Variable(Sigil::Array, _) | ExprKind::Deref(Sigil::Array, _)) => self.eval_array_async(operand).await?,
+					Some(_) => return Ok(aliases(self.eval_list_async(e).await?)),
 					None => self.default_array(),
 				};
-				if self.tied_array(&av).is_some() || modules::readonly_array(self, &av) { return Ok(aliases(self.eval_list(e)?)); }
+				if self.tied_array(&av).is_some() || modules::readonly_array(self, &av) { return Ok(aliases(self.eval_list_async(e).await?)); }
 				self.data.reset_array(&av);
 				let removed = if *b == Builtin::Shift {
 					let mut elems = av.elems_mut();
@@ -2606,26 +3005,26 @@ impl Interp<'_> {
 			// A constant sub's values are read-only, like the literals perl inlines for them.
 			ExprKind::Call(Call { target: CallTarget::Named(name, false), .. })
 				if self.named_code(name).is_some_and(|cv| matches!(*cv.body.borrow(), CodeImpl::Constant(_))) => {
-				let values = self.eval_list(e)?;
+				let values = self.eval_list_async(e).await?;
 				Ok(values.into_iter().map(|v| self.readonly_alias(v)).collect())
 			}
 			// `lock $x` returns `$x` itself.
 			ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Lock, origin), args: Some(operand), .. })
 				if self.builtin_uses_core(Builtin::Lock, *origin) && matches!(&ungroup(operand).kind,
 					ExprKind::Variable(Sigil::Scalar, _) | ExprKind::Deref(Sigil::Scalar, _) | ExprKind::Select(_, Select::ArrayElement(_) | Select::HashElement(_), _)) =>
-				self.eval_aliases(operand),
+				self.eval_aliases_async(operand).await,
 			// `scalar(EXPR)` passes on the scalar EXPR yields, so `f(scalar substr(...))` aliases the substring.
 			ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Scalar, origin), args: Some(operand), .. })
 				if self.builtin_uses_core(Builtin::Scalar, *origin) && matches!(&ungroup(operand).kind,
 					ExprKind::Variable(Sigil::Scalar, _) | ExprKind::Deref(Sigil::Scalar, _)
 					| ExprKind::Select(_, Select::ArrayElement(_) | Select::HashElement(_), _)
-					| ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Substr | Builtin::Vec | Builtin::Pos, _), .. })) => self.eval_aliases(operand),
+					| ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Substr | Builtin::Vec | Builtin::Pos, _), .. })) => self.eval_aliases_async(operand).await,
 			ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Delete, origin), args: Some(operand), .. })
-				if self.builtin_uses_core(Builtin::Delete, *origin) => self.delete_cells(operand).map(|(cells, _)| cells),
+				if self.builtin_uses_core(Builtin::Delete, *origin) => self.delete_cells(operand).await.map(|(cells, _)| cells),
 			ExprKind::Call(call @ Call { target: CallTarget::Builtin(b @ (Builtin::Substr | Builtin::Vec | Builtin::Pos), origin), .. })
 				if self.builtin_uses_core(*b, *origin) => {
 					if let Some(result) = func::lvalue(self, *b, call) { Ok(vec![result?]) }
-					else { Ok(aliases(self.eval_list(e)?)) }
+					else { Ok(aliases(self.eval_list_async(e).await?)) }
 				}
 			ExprKind::Call(call @ Call { target: CallTarget::Builtin(b, origin), .. })
 				if matches!(b, Builtin::Values | Builtin::Grep | Builtin::Sort)
@@ -2639,10 +3038,10 @@ impl Interp<'_> {
 				}
 			ExprKind::Call(call @ Call { target: CallTarget::Named(name, _), .. }) if self.named_lvalue(name) => {
 				let mut out = Vec::new();
-				for item in self.call_lvalue_list(call)? {
+				for item in self.call_lvalue_list(call).await? {
 					match item {
 						Value::Ref(Ref::Scalar(sv)) => out.push(sv),
-						Value::Ref(Ref::Array(av)) => out.extend(self.eval_array_aliases(&av, true)?),
+						Value::Ref(Ref::Array(av)) => out.extend(self.eval_array_aliases(&av, true).await?),
 						Value::Ref(Ref::Hash(hv)) => out.extend(self.eval_hash_aliases(&hv)?),
 						other => out.push(new_sv(other)),
 					}
@@ -2651,10 +3050,10 @@ impl Interp<'_> {
 			}
 			ExprKind::Binary(Binary::Assign, target, rhs) => {
 				if Self::list_target(target) {
-					self.assign_list(target, rhs, true).map(|(_, cells)| cells)
-				} else { self.eval_lvalue(e).map(|s| vec![s]) }
+					Box::pin(self.assign_list(target, rhs, true)).await.map(|(_, cells)| cells)
+				} else { self.eval_lvalue_async(e).await.map(|s| vec![s]) }
 			}
-			_ => Ok(match self.eval(e, Cx::List)? {
+			_ => Ok(match self.eval_async(e, Cx::List).await? {
 				Ret::One(v) => vec![new_sv(v)],
 				Ret::Many(values) => aliases(values),
 			}),

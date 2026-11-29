@@ -4,7 +4,22 @@
 
 ### Added
 
-- Added the TSP `annotate` image action and its `change` event carrying the annotated picture (`TspPicture`).
+- Added the TSP `actions.swipe` prop: the pointer drags the node and, released past the threshold toward a side with an action, throws it off that way and sends that action.
+- Added the TSP picker’s `flow: "up"` for a `bar` search, which lists the entries upward from the bar with the first item as the bottom row, and `completion`, the text accepting the selected item adds after the query, which the bar shows dimmed after it.
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- Added the TSP `meter` style `wave`, which uses animated bars to show live voice or audio levels.
+- Added the TSP picker’s `bar` search mode, which shows a search field beside the list and renders `scopes` as buttons that emit a `scope` action with the selected value. The picker’s caret `anchor` now accepts a `query` range (`[from, to]`) so users can see and edit the anchored query in the search bar instead of the editor.
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added the TSP `annotate` image action, including its `change` event for delivering the annotated picture.
+- Added shared collab link support for generating, formatting, parsing, and normalizing relay-based collaboration links.
 
 ## [19.2.0] - 2026-11-25
 

@@ -242,8 +242,8 @@ export declare class EditStore {
   recordSnapshot(absolutePath: string, text: string, seenLines?: Array<number> | undefined | null): string
   /**
    * Read `absolutePath` from disk and record it; null when the file is
-   * unreadable or larger than 64 MiB. Past 4 MiB only the tag is returned:
-   * no snapshot is retained.
+   * unreadable or larger than 64 MiB, or the store is closed. Past 4 MiB
+   * only the tag is returned: no snapshot is retained.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
@@ -267,6 +267,8 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /** Empty the store and drop every later write: its owner released it. */
+  close(): void
 }
 
 /** Async reader/writer over a raw fd (pipe end). */
@@ -545,6 +547,34 @@ export declare class MacOSFrontApp {
 }
 export type MacosFrontApp = MacOSFrontApp
 
+/**
+ * Prices agent messages as the requests that carry them, one message per
+ * `count` call.
+ */
+export declare class MessageCounter {
+  constructor(options: MessageCounterOptions)
+  /**
+   * Tokens a request carrying `message` is charged for it.
+   *
+   * - `user`, `developer`, `custom`, `hookMessage`, `toolResult`: string
+   *   content, or each non-empty text block plus each image block.
+   * - `assistant`: text, tool-call names and JSON arguments, and thinking,
+   *   signatures, redacted payloads and server-tool blocks as `plan` says
+   *   they replay. Required for this role.
+   * - `branchSummary`, `compactionSummary`: the summary, plus a compaction's
+   *   text blocks and frames (or its legacy images, as frames).
+   * - `bashExecution`, `pythonExecution` (`!`/`$`): command or code, output
+   *   and a bash run's images; 0 when excluded from context (`!!`/`$$`). The
+   *   rendering's framing is not counted.
+   * - `fileMention` (`@file`): each file's path, content and image.
+   * - any other role, or content of the wrong shape: 0.
+   *
+   * Errors: a missing `plan` on an assistant message, or a throwing getter
+   * or hook.
+   */
+  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null): number
+}
+
 /** A transactional, process-owned native OAuth callback receiver. */
 export declare class NativeOAuthCallback {
   /** Create a receiver without touching the filesystem or OS registration. */
@@ -645,6 +675,19 @@ export declare class Process {
   /** Launch arguments for this process. */
   args(): Array<string>
   /**
+   * Basename of the running process's OS executable image, not `argv[0]`.
+   * Returns null when the image is unreadable or the process has exited.
+   */
+  executableName(): string | null
+  /**
+   * Send `signal` to an owned POSIX process group, even after its leader
+   * exits. Defaults to hard-kill. Returns false if no signal was delivered
+   * or the platform does not support process groups.
+   */
+  static killGroup(pgid: number, signal?: number | undefined | null): boolean
+  /** Signal only this process through its pinned identity. */
+  signal(signal: number): boolean
+  /**
    * Send `signal` to this process and its descendants, children first.
    *
    * On Linux and macOS the signal is forwarded as-is. On Windows there is no
@@ -740,6 +783,19 @@ export declare class PtySession {
   pauseOutput(): Promise<void>
   /** Restart reading output after `pauseOutput()`. No-op when not paused. */
   resumeOutput(): void
+}
+
+/**
+ * Reads a URL one step at a time; the host performs all network and browser
+ * I/O.
+ */
+export declare class Reader {
+  /** Create a reader. Resolve each requested step before opening another URL. */
+  constructor(options?: ReaderOptions | undefined | null)
+  /** Start reading a URL and return the first step. */
+  open(url: string): ReaderStep
+  /** Process a fetch or browser response on a worker thread. */
+  resolve(response: ReaderResponse): Promise<ReaderStep>
 }
 
 /**
@@ -1209,6 +1265,9 @@ export declare function __ompSetGrammarDir(dir: string): void
  */
 export declare function __piNativesBuildVersion(): string | null
 
+/** Parses and classifies a bash or zsh command for `bash` tool approval. */
+export declare function analyzeBashApproval(command: string, dialect?: 'bash' | 'zsh'): BashApprovalAnalysis
+
 /**
  * Reports whether the on-device model can generate, as an `availability`
  * event JSON: `{available, reason?, contextSize?, variant?, vision?,
@@ -1269,6 +1328,24 @@ export interface ApplicationQuery {
  * failure, a damaged or unsupported patch, or a patch made for other old data.
  */
 export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string): Promise<number>
+
+export interface ApprovalAndClause {
+  text: string
+  simple?: ApprovalSimpleCommand
+  syntacticallyStateful: boolean
+  stageCommands: Array<Array<string>>
+  restrictionSegments: Array<string>
+}
+
+export interface ApprovalSimpleCommand {
+  text: string
+  withoutAssignsText: string
+  assignNames: Array<string>
+  argv: Array<string>
+  globWordIndices: Array<number>
+  expansionFree: boolean
+  strictlyLiteral: boolean
+}
 
 /**
  * Apply ast-grep rewrite rules to matching files; honors `dryRun` and returns
@@ -1598,6 +1675,16 @@ export interface AxTextSelection {
    * act on the focused element.
    */
   focused: boolean
+}
+
+export interface BashApprovalAnalysis {
+  valid: boolean
+  hasControlChars: boolean
+  hasComment: boolean
+  single?: ApprovalSimpleCommand
+  andChain?: Array<ApprovalAndClause>
+  restrictionSegments: Array<string>
+  restrictionIncomplete: boolean
 }
 
 export interface BlockParseOptions {
@@ -2937,28 +3024,6 @@ export interface HoldOptions {
   refuseMenu?: boolean
 }
 
-/**
- * Convert HTML source to Markdown with optional preprocessing.
- *
- * # Errors
- * Returns an error if the conversion fails or the worker task aborts.
- */
-export declare function htmlToMarkdown(html: string, options?: HtmlToMarkdownOptions | undefined | null): Promise<string>
-
-/** Options for HTML to Markdown conversion. */
-export interface HtmlToMarkdownOptions {
-  /** Remove navigation elements, forms, headers, footers. */
-  cleanContent?: boolean
-  /** Skip images during conversion. */
-  skipImages?: boolean
-  /**
-   * Hidden content to keep: "drop" (default) omits it, "reachable" keeps
-   * content the page can reveal (collapsed sections, inactive tab panels),
-   * "all" also keeps `<template>` and `<noscript>` content.
-   */
-  hiddenContent?: string
-}
-
 /** One stray sloppy payload region inside prose (UTF-16 offsets). */
 export interface InlineSloppyRegion {
   start: number
@@ -3142,11 +3207,13 @@ export declare enum KeyEventType {
 }
 
 /**
- * SIGKILL every process of the family of `pids`: one process-table
- * snapshot, the ppid walk plus every group/session a member leads, then
- * SIGCONT the stopped ones. With `spareHangupIgnoring`, members ignoring
- * SIGHUP and everything descended (ppid chain) from them are left alone.
- * Returns the number signalled. Windows kills each pid's tree.
+ * SIGKILL every process of the family of `pids`; returns the number
+ * signalled.
+ *
+ * One process-table snapshot, the ppid walk plus every group/session a
+ * member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
+ * members ignoring SIGHUP and everything descended (ppid chain) from them
+ * are left alone. Windows kills each pid's tree.
  */
 export declare function killProcessFamily(pids: Array<number>, options?: KillProcessFamilyOptions | undefined | null): number
 
@@ -3186,14 +3253,16 @@ export interface LineRange {
 }
 
 /**
- * Live processes (never the caller) whose environment contains exactly
- * `name=value`. Reads the environment each process was exec'd with: only
+ * Live processes (never the caller) whose environment sets `name` to a
+ * value starting with `prefix`, each with that value.
+ *
+ * Reads the environment each process was exec'd with: only
  * the caller's user's processes are readable, others are skipped. macOS
  * also withholds the environment of Apple platform binaries (`/bin/sh`,
  * `/bin/sleep`, …) even from the same user, so those never match there.
  * Empty on platforms without a readable process environment (Windows).
  */
-export declare function listProcessesWithEnv(name: string, value: string): Array<TaggedProcess>
+export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
 
 /**
  * Walk the workspace once and return tree entries plus AGENTS.md candidates.
@@ -3372,6 +3441,37 @@ export interface MermaidTheme {
   bg?: string
   corner?: string
   junction?: string
+}
+
+/** Construction options for `MessageCounter`. */
+export interface MessageCounterOptions {
+  /**
+   * Tokenizer family every string is counted in; `o200k_base` when
+   * omitted.
+   */
+  encoding?: Encoding
+  /** Price each string at `ceil(utf8Bytes / 4)` instead of tokenizing it. */
+  estimate?: boolean
+  /**
+   * Tokens for a value a message holds as an image (a content block typed
+   * `image`, a bash run's image, an `@file` image); 0 for one no request
+   * carries.
+   */
+  image: (image: unknown) => number
+  /** Tokens for one snapcompact frame, from its base64 data. */
+  frame: (data: string) => number
+  /**
+   * The visible text a `Demoted` thinking block is sent as; `undefined`
+   * when the request drops it.
+   */
+  demote: (thinking: string) => string | undefined
+  /** Whether a `SignatureGated` thinking block replays, by its signature. */
+  keepsThinking: (signature: string | undefined) => boolean
+  /**
+   * `JSON.stringify` text of a value the native writer leaves to JS (a
+   * `toJSON` method, a class instance, a bigint, a cycle).
+   */
+  json: (value: unknown) => string
 }
 
 /** N-API opt-in handle for the minimizer. */
@@ -3888,6 +3988,150 @@ export interface RawExit {
   signal: number | null
 }
 
+/** An HTTP header. Repeated header names are preserved in the header array. */
+export interface ReaderHeader {
+  /** Header name. */
+  name: string
+  /** Header value. */
+  value: string
+}
+
+/** Reader output and fallback options. */
+export interface ReaderOptions {
+  /** Return the decoded source instead of rendering a document. */
+  raw?: boolean
+  /** Output syntax; defaults to Markdown. */
+  format?: "markdown" | "text"
+  /** Use reader selection (the default) or keep all visible content. */
+  mode?: "auto" | "full"
+  /** Which hidden content to include; defaults to dropping it. */
+  hidden?: "drop" | "reachable" | "all"
+  /** Include images in Markdown output; defaults to true. */
+  images?: boolean
+  /** Text rendering width in columns; defaults to 250. */
+  width?: number
+  /** Permit a browser-rendered fallback if HTTP and embedded data fail. */
+  browser?: boolean
+  /** User-agent candidates for HTTP requests. */
+  userAgents?: Array<string>
+  /** Enable site-specific readers; defaults to true. */
+  sites?: boolean
+  /** Credentials for site-specific API requests. */
+  siteCredentials?: Array<ReaderSiteCredential>
+  /** Settings for site-specific readers (for example, `x.model`). */
+  siteSettings?: Array<ReaderSiteSetting>
+  /**
+   * Wall clock in ms since the Unix epoch (`Date.now()`); defaults to the
+   * system clock.
+   */
+  nowMs?: number
+  /**
+   * User-agent for site API requests that do not specify one; defaults to
+   * "omp".
+   */
+  apiUserAgent?: string
+  /** Remote readers in priority order. */
+  remote?: Array<ReaderRemoteBackend>
+  /** Try remote reading before rendering HTML locally. */
+  preferRemote?: boolean
+}
+
+/** Final result of reading a URL. */
+export interface ReaderOutput {
+  /** Whether the reader produced a page, detected a blob, or failed. */
+  kind: "page" | "blob" | "failed"
+  /** Final URL. */
+  url: string
+  /** Rendered or decoded page content. */
+  content?: string
+  /** Page output format. */
+  format?: string
+  /** Source content type for a page result. */
+  contentType?: string
+  /** Page title when available. */
+  title?: string
+  /** Strategy used to produce the page. */
+  strategy?: string
+  /** Reader verdict for a page or failed result. */
+  verdict?: string
+  /** Bot protection that answered instead of the page. */
+  wall?: string
+  /** Diagnostics from the read. */
+  notes: Array<string>
+  /** Whether a page was based on a truncated response. */
+  truncated?: boolean
+  /** Blob MIME type. */
+  mime?: string
+  /** Suggested blob file extension. */
+  extension?: string
+  /** HTTP status of the failed response or the one a page came from. */
+  status?: number
+}
+
+/** Configuration for one remote reader. */
+export interface ReaderRemoteBackend {
+  /** Remote reader service. */
+  kind: "jina" | "firecrawl" | "parallel"
+  /** API key for the service. */
+  apiKey?: string
+  /** Override the service's default base URL. */
+  baseUrl?: string
+}
+
+/** Result of the requested fetch or browser load. */
+export interface ReaderResponse {
+  /** HTTP status, or zero on a transport error. */
+  status: number
+  /** Final URL after redirects. */
+  url: string
+  /** Response headers. */
+  headers: Array<ReaderHeader>
+  /** Response bytes or UTF-8 encoded DOM from a browser load. */
+  body?: Buffer
+  /** Whether the body was cut off at the requested byte limit. */
+  truncated?: boolean
+  /** Transport failure, if any. */
+  error?: string
+}
+
+/** A credential for a site-specific reader. */
+export interface ReaderSiteCredential {
+  /** Site identifier (for example, "github"). */
+  site: string
+  /** API token for the site. */
+  token: string
+}
+
+/** A setting for site-specific readers. */
+export interface ReaderSiteSetting {
+  /** Setting key (for example, "x.model"). */
+  key: string
+  /** Setting value. */
+  value: string
+}
+
+/** The next action for the host, or the reader's final output. */
+export interface ReaderStep {
+  /** Whether to issue an HTTP request, browse, or return a final output. */
+  kind: "fetch" | "browse" | "done"
+  /** URL to fetch or browse. */
+  url?: string
+  /** HTTP method for a fetch step. */
+  method?: string
+  /** HTTP headers for a fetch step. */
+  headers?: Array<ReaderHeader>
+  /** Optional HTTP request body. */
+  body?: Buffer
+  /** Maximum number of response bytes to read. */
+  maxBytes?: number
+  /** Why this fetch is needed. */
+  purpose?: string
+  /** Which responses to retry once before resolving the fetch. */
+  retry?: "none" | "rate-limit" | "transient"
+  /** Result of a completed read. */
+  output?: ReaderOutput
+}
+
 /**
  * Read an image from the system clipboard.
  *
@@ -3912,6 +4156,25 @@ export declare function readTextFromClipboard(): Promise<string | undefined | nu
 /** waitpid for a direct child (also one inherited across execReplace). */
 export declare function reapChild(pid: number): Promise<RawExit>
 
+/** Render HTML as Markdown or plain text on a worker thread. */
+export declare function renderHtml(html: string, options?: RenderHtmlOptions | undefined | null): Promise<string>
+
+/** Options for rendering HTML already held by the caller. */
+export interface RenderHtmlOptions {
+  /** Output syntax; defaults to Markdown. */
+  format?: "markdown" | "text"
+  /** Use reader selection (the default) or keep all visible content. */
+  mode?: "auto" | "full"
+  /** Which hidden content to include; defaults to dropping it. */
+  hidden?: "drop" | "reachable" | "all"
+  /** Include images in Markdown output; defaults to true. */
+  images?: boolean
+  /** Text rendering width in columns; defaults to 250. */
+  width?: number
+  /** Absolute URL used to resolve relative links. */
+  baseUrl?: string
+}
+
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or
  * xychart) to ASCII/Unicode art. Synchronous: callers render inside the
@@ -3923,25 +4186,8 @@ export declare function reapChild(pid: number): Promise<RawExit>
 export declare function renderMermaidAscii(text: string, options?: MermaidRenderOptions | undefined | null): string
 
 /**
- * Render one snapcompact frame on a libuv worker: print pre-normalized text
- * onto a `size`-wide bitmap and encode it as PNG.
- *
- * The bitmap height hugs the rows the text occupies
- * (`usedRows * lineRepeat * cellHeight`), with a 64px floor for vision
- * processors that reject smaller dimensions. The glyph grid holds
- * `floor(size/cellWidth) * floor(size/cellHeight/lineRepeat)` characters;
- * input beyond that is ignored.
- * Native-cell bitmap-font shapes encode as indexed PNG; stretched bitmap-font
- * shapes (target cell != font cell) encode as RGB. TrueType shapes encode RGB
- * directly from grayscale coverage.
- * `stretch: false` pins bitmap fonts to the indexed path, printing
- * natural-size glyphs on the requested cell box; `columns: 2` flows
- * pre-wrapped newline-separated lines down two newspaper columns.
- * `U+000E`/`U+000F` in `text` toggle dim-gray ink spans without occupying a
- * cell.
- * Returns a promise for the PNG encoded as base64, created as a one-byte
- * (Latin-1) JS string straight from native code — no `Uint8Array` hop or
- * JS-side re-encode.
+ * Render pre-normalized text on a worker and return its indexed PNG as base64.
+ * Height hugs used rows with a 64px floor. Overlong input clips to the grid.
  */
 export declare function renderSnapcompactPng(text: string, options: SnapcompactRenderOptions): Promise<string>
 
@@ -3954,6 +4200,32 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  * through it.
  */
 export declare function repairHeredocContinuations(script: string): string | null
+
+/** How one assistant turn reaches the reader, decided by pi-ai's replay rules. */
+export interface ReplayPlan {
+  thinking: ThinkingReplay
+  /** Charge a natively replayed thinking block's signature. */
+  signatures: boolean
+  /** Charge `redactedThinking` payloads. */
+  redacted: boolean
+  /** Charge native server-tool blocks as their JSON. */
+  serverTools: boolean
+  /** Replayed reasoning tokens, added as they are. */
+  reasoningTokens: number
+  /** When the turn carries signed reasoning, its count is at least this. */
+  outputFloor?: number
+  /**
+   * The turn keeps the signatures of tool calls it abandoned (the latest
+   * turn on the Claude API); otherwise they do not make it signed.
+   */
+  keepsAbandonedSignatures: boolean
+}
+
+/**
+ * Select one installed face covering every supplied printable character. The
+ * caller supplies distinct scalars, without synthetic markers or controls.
+ */
+export declare function resolveSnapcompactFont(chars: string): number | null
 
 /**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
@@ -4638,56 +4910,48 @@ export declare function sliceWithWidth(line: string, startCol: number, length: n
 /** Shape options for one snapcompact frame. */
 export interface SnapcompactRenderOptions {
   /**
-   * Frame width in pixels; also bounds the grid rows
-   * (`floor(size/cellHeight/lineRepeat)`). Output height hugs the used rows
-   * with a 64px floor, rather than padding every frame to a square.
+   * Frame width in pixels; also bounds grid rows before the 64px height
+   * floor.
    */
   size: number
+  /** Process-local face returned by `resolveSnapcompactFont`. */
+  fontId: number
+  /** Fixed cell advance and pitch in pixels. */
+  cellWidth: number
+  cellHeight: number
+  /** Use two cells for East Asian wide glyphs (default true). */
+  wideCells?: boolean
   /**
-   * Bundled font: `"5x8"`, `"6x12"`, `"8x13"` (X.org BDF), `"8x8"`
-   * (unscii-8), or `"silver"` (embedded TrueType). Default `"5x8"`.
-   */
-  font?: string
-  /**
-   * Target cell advance in pixels. Differing from the font's natural cell
-   * triggers the Lanczos stretch path. Default: font natural width.
-   */
-  cellWidth?: number
-  /** Target cell pitch in pixels. Default: font natural height. */
-  cellHeight?: number
-  /**
-   * Ink variant: `"sent"` (six-hue sentence cycling) or `"bw"` (black).
-   * Default `"sent"`.
+   * Ink variant: `"sent"` (default, six-hue sentence cycling) or `"bw"`
+   * (black).
    */
   variant?: string
   /**
-   * Print each text line this many times; copies after the first sit on a
-   * pale highlight band. Default 1.
+   * Copies of each line; copies after the first have a highlight band
+   * (default 1).
    */
   lineRepeat?: number
-  /**
-   * Stretch behavior. Unset: auto — Lanczos-stretch whenever the target
-   * cell differs from the font's natural cell. `false`: never stretch —
-   * render indexed with glyphs at natural size on the requested cell box
-   * (e.g. 8x13 glyphs on an 8x16 pitch, the "8on16" shapes). `true`: force
-   * the stretch path (identical to auto; natural cells render indexed).
-   */
-  stretch?: boolean
-  /**
-   * Layout columns: `1` (default) row-major grid; `2` two newspaper "doc"
-   * columns of pre-wrapped newline-separated lines.
-   */
+  /** `1` (default) row-major grid, `2` two columns of pre-wrapped lines. */
   columns?: number
 }
 
 /**
- * Return the subset of `chars` that the named snapcompact font can render.
+ * Start a detached Windows process outside this process's job objects.
  *
- * The TypeScript normalizer uses this to keep Unicode text intact only when
- * the selected native font has a glyph for it; renderer control codes are
- * considered renderable because they are interpreted outside font lookup.
+ * Like Bun's `detached` spawn, the child gets no console (`DETACHED_PROCESS`),
+ * its own process group, and null stdio. Unlike it, the child also leaves
+ * every job this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a
+ * terminal host that terminates its job on close does not take the child
+ * down. A job that forbids breakaway makes `CreateProcessW` fail with
+ * `ERROR_ACCESS_DENIED`; the child is then started inside the job.
+ *
+ * Returns the child's pid.
+ *
+ * # Errors
+ * The spawn error, as a JS error whose `code` is errno-style; `ENOSYS` off
+ * Windows.
  */
-export declare function snapcompactSupportedChars(font: string, chars: string): string
+export declare function spawnBreakaway(options: SpawnRawOptions): number
 
 /**
  * Spawn in its own process group with three pipes; parent-side fds are
@@ -4695,7 +4959,7 @@ export declare function snapcompactSupportedChars(font: string, chars: string): 
  */
 export declare function spawnRaw(options: SpawnRawOptions): RawChild
 
-/** Options for `spawnRaw`. */
+/** Options for `spawnRaw` and `spawnBreakaway`. */
 export interface SpawnRawOptions {
   /** Executable name or path (resolved against `env.PATH`). */
   application: string
@@ -4800,10 +5064,15 @@ export interface SvgCell {
   heightPx: number
 }
 
-/** A live process whose environment carries a given `NAME=value` entry. */
+/** A live process, as an environment scan or a pid lookup found it. */
 export interface TaggedProcess {
   pid: number
   ppid: number
+  /**
+   * Session id; equal to `pid` for a session leader, `-1` when the kernel
+   * does not say.
+   */
+  sid: number
   /** ms since the epoch */
   startedAt: number
   /** full command line, args joined by spaces */
@@ -4811,6 +5080,11 @@ export interface TaggedProcess {
   /** SIGHUP is ignored (nohup) */
   ignoresHangup: boolean
   stopped: boolean
+  /**
+   * The scanned variable's value ([`list_processes_with_env_prefix`]);
+   * unset for a pid lookup.
+   */
+  envValue?: string
 }
 
 /** Options for [`TextPredictor::new`]. */
@@ -4823,6 +5097,26 @@ export interface TextPredictorOptions {
   modelDir?: string
   /** Show threshold override; omit for the engine's tuned default. */
   showThreshold?: number
+}
+
+/** What a reader receives of one assistant turn's thinking blocks. */
+export declare enum ThinkingReplay {
+  /**
+   * Replayed natively: the text, its signature when the plan charges
+   * signatures, and a signature marks the turn's reasoning as signed.
+   */
+  Native = 0,
+  /** Only the text, carried by a reasoning item the encoder rebuilds. */
+  Text = 1,
+  /** Nothing. */
+  Dropped = 2,
+  /** The visible text the `demote` hook renders. */
+  Demoted = 3,
+  /**
+   * `Native` for blocks whose signature passes `keepsThinking`, `Dropped`
+   * for the rest.
+   */
+  SignatureGated = 4,
 }
 
 /** A tool call with its result and the reasoning before it. */
@@ -5147,6 +5441,13 @@ export interface VcsCommitDetails {
   message: string
 }
 
+/** The session environment shared with shell tool calls. */
+export interface VcsCommitHookSession {
+  PI_SESSION_ID: string
+  PI_SESSION_FILE: string
+  PI_TOOL_CALL_ID: string
+}
+
 /** Commit creation options. */
 export interface VcsCommitOptions {
   author?: VcsCommitAuthor
@@ -5159,6 +5460,8 @@ export interface VcsCommitOptions {
   expectedHead?: string
   /** Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`). */
   noVerify?: boolean
+  /** Session identity exported only to the commit hooks. */
+  hookSession?: VcsCommitHookSession
 }
 
 /** Detach copied Git metadata. */

@@ -15,6 +15,7 @@
  *
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { For, type JSXNode, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -23,6 +24,15 @@ import { cardExpansion } from "../expansion";
 import { chipMarks, chipText, termChips } from "./chips";
 import { ImageNode, type ImagePart } from "./image";
 import { turnHoldEntries } from "./turn-actions";
+
+/** A sent prompt as its bubble's controls act on it (Copy copies its images too). */
+export interface SentPrompt {
+	readonly text: string;
+	/** Its attachments, positional against its `[Image #N]` markers. */
+	readonly images: readonly ImageContent[];
+	/** When it was sent (ms). */
+	readonly timestamp: number;
+}
 
 /** What a user bubble shows. */
 export interface UserMessageModel {
@@ -49,8 +59,10 @@ export interface UserMessageModel {
 	readonly reaction?: Reactive<string | undefined>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
 	readonly actions?: Reactive<boolean>;
-	/** Mark the bubble as a shell prompt zone (OSC 133) in the terminal. */
+	/** Whether the terminal may mark this prompt (OSC 133) when it enters scrollback. */
 	readonly promptZones?: Reactive<boolean>;
+	/** The message identity, shared by new views of the same prompt after a transcript rebuild. */
+	readonly promptZoneKey?: object;
 	/** Copy (`copy-message`), Edit & resend (`edit-turn`) and turn hold-menu actions. */
 	readonly onAction?: (act: string) => void;
 }
@@ -203,6 +215,7 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 			}
 			term={() => ({
 				zones: read(model.promptZones) !== false,
+				zoneKey: model.promptZoneKey,
 				steered: model.liveSteered === true,
 				reaction: read(model.reaction),
 			})}

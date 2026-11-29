@@ -21,10 +21,14 @@ import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { batch, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
+import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
+import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import {
 	buildSessionModelScope,
+	CHAT_MODEL_ROLE_IDS,
 	ModelSearchIndex,
 	type ModelBrowserItem,
 	type ModelRoleLookup,
@@ -201,10 +205,6 @@ function printable(key: KeyEvent): string | undefined {
 	return text !== undefined && text !== "" && !/[\x00-\x1f\x7f]/.test(text) ? text : undefined;
 }
 
-function errorText(cause: unknown): string {
-	return cause instanceof Error ? cause.message : String(cause);
-}
-
 /** The hub state. */
 export class ModelHubState {
 	readonly source: ModelHubSource;
@@ -300,7 +300,7 @@ export class ModelHubState {
 					if (changed) return this.#afterRegistryRefresh();
 				})
 				.catch(error => {
-					this.#configError = errorText(error);
+					this.#configError = errorMessage(error);
 				})
 				.finally(() => {
 					this.#catalogRefreshing = false;
@@ -589,6 +589,24 @@ export class ModelHubState {
 		}
 	}
 
+	/**
+	 * Whether `providerId` is signed in with its access off: every stored login
+	 * lacks the provider's `required-scope` (declined, or turned off at the host).
+	 */
+	accessOff(providerId: string): boolean {
+		if (providerRequiredScope(providerId) === undefined) return false;
+		const scopes = this.registry.authStorage.credentials
+			.list(providerId)
+			.flatMap(({ credential }) => (credential.type === "oauth" ? [credential.scope] : []));
+		return scopes.length > 0 && scopes.every(scope => providerAccessOff(providerId, scope));
+	}
+
+	/** The signed-in provider pane's `manage-url`, where the user turns its access on or off at the host. */
+	manageUrl(entry: SidebarEntry = this.activeEntry()): string | undefined {
+		if (entry.kind !== "provider" || entry.locked || !entry.providerId) return undefined;
+		return providerManageUrl(entry.providerId);
+	}
+
 	/** How a signed-out provider signs in. */
 	lockedMessage(entry: SidebarEntry): string {
 		const envVars = entry.providerId ? (providerEntry(entry.providerId)?.envVars ?? []) : [];
@@ -721,7 +739,10 @@ export class ModelHubState {
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
 			id: `provider:${providerId}`,
 			kind: "provider",
-			label: providerId,
+			// A locked provider has no linked account yet, so only unlocked ones take the connected name.
+			label: isLocked
+				? providerId
+				: `${connectedProviderName(providerId)}${this.accessOff(providerId) ? " (off)" : ""}`,
 			providerId,
 			locked: isLocked,
 			...(isLocked ? {} : { annotation: String(available.get(providerId) ?? 0) }),
@@ -830,16 +851,32 @@ export class ModelHubState {
 		}
 	}
 
-	/** The scope's rows; while assigning a role (or a role's fallback) only models the role accepts. */
+	/**
+	 * The scope's rows; while assigning a role (or a role's fallback) only models the role accepts.
+	 * Model-keyed chains (`provider/model-id`, `provider/*`) and brand-new chain keys have no single
+	 * role predicate. They are consumed by chat-section roles (including `tiny`/`memory`, whose
+	 * `accepts` is `acceptsTinyOrChat`), so a model is eligible when any chat-section role accepts
+	 * it — not only `default`. Kind-section models (image, judge, …) stay out. Regression: #20897.
+	 */
 	#setCandidateItems(items: ReadonlyArray<ModelBrowserItem>): void {
 		const assigning = this.#assigning;
 		const role =
 			assigning?.kind === "role" || (assigning?.kind === "fallback" && !assigning.role.includes("/"))
 				? assigning.role
 				: undefined;
+		const chatFallback = assigning?.kind === "fallback" || assigning?.kind === "fallbackKey";
 		this.#candidateItems =
-			role !== undefined ? items.filter(item => this.source.getRoleInfo(role).accepts(item.model)) : [...items];
+			role !== undefined
+				? items.filter(item => this.source.getRoleInfo(role).accepts(item.model))
+				: chatFallback
+					? items.filter(item => this.#acceptedByChatSectionRole(item.model))
+					: [...items];
 		this.#applyModelKind();
+	}
+
+	/** True when any chat-section role accepts `model` (chat or tiny kinds today). */
+	#acceptedByChatSectionRole(model: Model): boolean {
+		return CHAT_MODEL_ROLE_IDS.some(role => this.source.getRoleInfo(role).accepts(model));
 	}
 
 	#applyModelKind(): void {
@@ -1003,7 +1040,7 @@ export class ModelHubState {
 			else await this.registry.refreshProvider(providerId, "online");
 			await this.#afterRegistryRefresh(providerId);
 		} catch (error) {
-			this.#configError = errorText(error);
+			this.#configError = errorMessage(error);
 		} finally {
 			this.#setProviderRefreshing(providerId, false);
 			if (!this.#disposed && this.#pendingCredentialRefreshes.delete(providerId)) {
@@ -1147,11 +1184,18 @@ export class ModelHubState {
 				});
 			}
 		}
-		chips.push(
-			{ label: `fallbacks:${item.model.id}`, action: "fallbackModel" },
-			{ label: `fallbacks:${item.model.provider}/*`, action: "fallbackProvider" },
-		);
-		// `retry-fallback` appends to the default chain: chat-capable models only.
+		// Fallback chains are consumed by chat-section roles, so `fallbacks:*`
+		// (keyed by a model or its whole provider) is only offered when any
+		// chat-section role accepts the model. A kind-section model (image,
+		// judge, …) must never become a chat-section fallback or a chain key.
+		// Regression: #20897.
+		if (this.#acceptedByChatSectionRole(item.model)) {
+			chips.push(
+				{ label: `fallbacks:${item.model.id}`, action: "fallbackModel" },
+				{ label: `fallbacks:${item.model.provider}/*`, action: "fallbackProvider" },
+			);
+		}
+		// `retry-fallback` appends to the default chain: only models `default` accepts.
 		if (this.source.getRoleInfo("default").accepts(item.model)) chips.push({ label: "fallback", action: "fallback" });
 		this.#strip = { kind: "role", item, chips, index: 0, returnToRoles: false };
 	}
@@ -1506,6 +1550,10 @@ export class ModelHubState {
 				this.#scheduleProviderRefresh(entry.providerId ?? "", { force: true });
 			return;
 		}
+		if (id === "f6") {
+			this.#manageAccess();
+			return;
+		}
 		if (rolesView && (id === "ctrl+left" || id === "ctrl+right")) {
 			this.#switchPreset(id === "ctrl+left" ? -1 : 1);
 			return;
@@ -1824,6 +1872,11 @@ export class ModelHubState {
 		}
 	}
 
+	#manageAccess(): void {
+		const url = this.manageUrl();
+		if (url) this.callbacks.onManageAccess?.(url);
+	}
+
 	#requestLogin(entry: SidebarEntry): void {
 		if (entry.providerId && entry.oauth) this.callbacks.onLoginRequest?.(entry.providerId);
 	}
@@ -2031,6 +2084,9 @@ export class ModelHubState {
 				return;
 			case "login":
 				if (this.lockedView()) this.#requestLogin(entry);
+				return;
+			case "manage":
+				this.#manageAccess();
 				return;
 		}
 	}

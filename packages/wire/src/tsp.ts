@@ -176,6 +176,13 @@ export interface TspCommonProps {
 		hold?: readonly TspMenuEntry[];
 		/** Runs on every press starting outside the node (and outside the dock's composer). */
 		outside?: TspAction;
+		/**
+		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
+		 * with the drag. Released past the threshold toward a side with an action, it flies off that way and the
+		 * action runs (an `action` event from this node, as a click's); short of it, it springs back. Sides
+		 * without an action do not throw.
+		 */
+		swipe?: { left?: TspAction; right?: TspAction; up?: TspAction; down?: TspAction };
 	};
 	title?: string;
 	/** Accessible name for icon-only or visual-only nodes. */
@@ -293,6 +300,10 @@ export interface TspCardProps {
 	inset?: boolean;
 	/** `bare`: no ring, fill or insets — a plain head row over the body, for grouped/compact presentations inside another frame. */
 	variant?: "bare";
+	/** An attachment chip (`omp.composer.chip`): what it attaches. */
+	kind?: "image" | "video" | "paste";
+	/** A pasted-text chip (`omp.composer.chip`): the full pasted text. */
+	expansion?: string;
 }
 export interface TspSectionProps {
 	head?: TspText;
@@ -310,6 +321,11 @@ export interface TspSpacerProps {
 export interface TspTextProps {
 	text?: string;
 	spans?: readonly TspSpan[];
+	/**
+	 * What a cost text bills, by plan: dollars paid and subscription use. A host short of room (a
+	 * phone) shows one total from these in place of the text.
+	 */
+	spend?: { readonly paid: number; readonly subscription: number };
 	wrap?: TspWrap;
 	truncate?: TspTruncate;
 	lines?: number;
@@ -859,19 +875,44 @@ export interface TspPickerProps {
 	noun?: string;
 	size?: "md" | "lg" | "screen";
 	/**
-	 * Where the sheet sits: absent, its size's place in the layer; `"composer"`, rising from the program's composer
-	 * (its `composerPart: "composer"` column), left edges aligned — a drop-up for a picker acting on the draft, such as
-	 * the model switcher. Placed as if absent while no composer is drawn, and on a phone.
+	 * False for a modeless inline palette (no backdrop dim, editor retains keyboard focus, hides when pane/window
+	 * blurs). Default: true.
 	 */
-	anchor?: "composer";
+	modal?: boolean;
 	/**
-	 * Where the search sits: the head (default), or `"list"`: no head row, the query leading the column heads' row
-	 * (count and esc gone), head actions atop a `rail`. Ignored on a phone.
+	 * Where the sheet sits: absent, its size's place in the layer; `"composer"`, rising from the program's composer
+	 * (its `composerPart: "composer"` column), left edges aligned; `{ caret }`, rising from the composer aligned near
+	 * that editor's caret clamped to the composer bounds. Placed as if absent while no composer is drawn, and on a phone.
+	 * `query`: `[from, to]`, UTF-16 offsets into that editor's `text`: the part of the draft the picker's `query` is
+	 * typed as. While the search shows as a `"bar"`, that range and the editor's caret are left out of the editor's
+	 * drawing (the bar shows the query and the caret); ignored with any other `search` and on a phone.
 	 */
-	search?: "head" | "list";
+	anchor?: "composer" | { caret: string; query?: [number, number] };
+	/**
+	 * Where the search sits: the head (default), `"list"` (inline in the list head), `"none"` (no search box;
+	 * query lives in the composer), or `"bar"`: a pill beside the list with the `scopes` as round buttons after
+	 * it; a click on one sends `action {act:"scope", value}` with the scope's id. The bar's pill completes the
+	 * `query` with the `selected` item (its `completion`, else its label) and shows that item's icon in place of the
+	 * search glyph (an active scope's stays) and its last text fact in place of the scope's count. Ignored on a phone.
+	 */
+	search?: "head" | "list" | "none" | "bar";
+	/**
+	 * Which way the list reads from a `"bar"` search: `"down"` (default), or `"up"`: the first item is the bottom row,
+	 * by the bar, the entries going up from it, groups and their items last first, and the sheet always rises from its
+	 * anchor. The program's up key then walks away from the bar, down back toward it.
+	 */
+	flow?: "down" | "up";
+	/** What accepting the `selected` item adds after `query` as typed (`crat` → `es/`): a `"bar"` search draws it dim after the query. */
+	completion?: string;
 	/** How tall rows run: regular (default), or `"snug"`: 30px rows and 26px group headers, the chrome tightened to match. Ignored on a phone. */
 	density?: "regular" | "snug";
-	layout?: "rows" | "cards" | "timeline" | "tree";
+	/**
+	 * How items are laid out. `"tiles"`: one left-to-right strip of `icon` + `label` tiles, the other
+	 * facts dim after the label; the first column's fact is the tile's short name, standing in for the
+	 * label when the strip is too narrow, and it leads a description line under the strip that shows
+	 * the lit (`selected`) or hovered tile's `detail`.
+	 */
+	layout?: "rows" | "cards" | "timeline" | "tree" | "tiles";
 	/** The program's search text (keys stay the program's); `null` hides the field. */
 	query?: string | null;
 	/** Caret as a UTF-16 offset into `query`; absent puts it at the end. */
@@ -879,7 +920,7 @@ export interface TspPickerProps {
 	placeholder?: string;
 	scopes?: readonly TspPickerScope[];
 	scope?: string;
-	/** How `scopes` draw: a labeled column (default), or `"rail"`: icons only, label and count as the tooltip, kept on narrow sheets. A `group` change draws a separator. */
+	/** How `scopes` draw: a labeled column (default) or `"rail"` (icons only). A `group` change draws a separator. */
 	scopeStyle?: "column" | "rail";
 	tabs?: readonly { id: string; label: TspText; count?: number }[];
 	tab?: string;
@@ -986,8 +1027,6 @@ export interface TspPrefsProps {
 	lead?: string;
 	/** The program's search text; non-empty switches the page to search results. */
 	query?: string;
-	/** Caret as a UTF-16 offset into `query` while the program's search field has it; absent: no caret. */
-	cursor?: number;
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
@@ -1124,11 +1163,12 @@ export interface TspMeterMark {
 	icon?: string;
 }
 
-/** A value drawn as a bar, ring or block grid (§8.2): context %, usage windows, agent context. */
+/** A value drawn as a bar, ring, block grid or wave (§8.2): context %, usage windows, agent context, a call's voice. */
 export interface TspMeterProps {
 	/** 0–1, or null for unknown. */
 	value: number | null;
-	style?: "bar" | "ring" | "blocks";
+	/** `wave`: bars that swing with the value, animated by the host (a live voice or audio level); terminals and older hosts draw a bar. */
+	style?: "bar" | "ring" | "blocks" | "wave";
 	/** `blocks` only: exactly this many cells in one row, `round(value × steps)` of them filled (e.g. the effort chip's fallback meter). */
 	steps?: number;
 	/** Stacked parts instead of one fill (context breakdown); values sum to ≤ 1. */
@@ -1398,7 +1438,7 @@ export type TspEvent =
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
-	/** A click action; a `menu` check or radio row adds its new `checked` state. */
+	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
 	| {
 			ev: "action";
 			sf: string;
