@@ -920,6 +920,15 @@ describe("selective commit flow", () => {
 		expect(() => draft.take({ path: "a.txt" })).toThrow(
 			/a\.txt: take\(\) without units would add lines that are not yours: .*Other/,
 		);
+		expect(() => draft.take({ path: "a.txt", grep: "main session" })).not.toThrow();
+		expect(draft.selection()).toEqual([
+			{
+				kind: "text",
+				path: "a.txt",
+				before: { text: original, mode: "100644" },
+				after: { text: original.replace("line 10\n", "main session\n"), mode: "100644" },
+			},
+		]);
 	});
 
 	it("attributes edits journaled through a symlinked directory", async () => {
