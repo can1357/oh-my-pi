@@ -33,6 +33,7 @@ import {
 	type BenchRuntime,
 	type BenchTarget,
 	createDefaultBenchRuntime,
+	drainBenchStream,
 	resolveBenchOutput,
 	resolveBenchTargets,
 	type StreamSimpleFn,
@@ -667,7 +668,6 @@ async function runBenchRequest(
 	now: () => number,
 ): Promise<BenchRunResult> {
 	const startedAt = now();
-	let firstTokenAt: number | undefined;
 	let transport: "http" | "websocket" | undefined;
 	const providerSessionState = new Map<string, ProviderSessionState>();
 	try {
@@ -716,22 +716,9 @@ async function runBenchRequest(
 			// measures a fresh generation.
 			headers: model.provider === "openrouter" ? { "X-OpenRouter-Cache": "false" } : undefined,
 		});
-		let message: AssistantMessage | undefined;
-		for await (const event of stream) {
-			if (firstTokenAt === undefined && isFirstTokenEvent(event)) {
-				firstTokenAt = now();
-			}
-			if (event.type === "error") {
-				return { ok: false, error: event.error.errorMessage ?? "request failed" };
-			}
-			if (event.type === "done") {
-				message = event.message;
-			}
-		}
-		message ??= await stream.result();
-		if (message.stopReason === "error" || message.errorMessage) {
-			return { ok: false, error: message.errorMessage ?? "request failed" };
-		}
+		const drained = await drainBenchStream(stream, now, isFirstTokenEvent);
+		if (!drained.ok) return drained;
+		const { message, firstTokenAt } = drained;
 		if (options.serviceTier === "priority" && message.disabledFeatures?.includes("priority")) {
 			return { ok: false, error: "Provider rejected priority service; request fell back to standard speed" };
 		}
