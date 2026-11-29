@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed a 402 whose body says `A positive credit balance is required` being treated as a rejection: it now rotates to a sibling account or fallback model ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Context-overflow errors whose provider error code names the context window now compact and retry even when the message wording is not one the overflow patterns recognize ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.3.0] - 2026-11-28
 
