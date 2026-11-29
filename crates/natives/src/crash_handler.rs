@@ -643,8 +643,43 @@ fn default_agent_dir(home: &Path, config_dir_override: Option<&OsStr>) -> PathBu
 }
 
 fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
+	let path = Path::new(config_dir);
+	// Qualified absolute override (JS `isFullyQualifiedPath` gate: POSIX
+	// absolute, or drive-qualified/UNC on Windows): used as-is.
+	if is_qualified_root(path) {
+		return normalize_absolute(path);
+	}
+	// `~` and `~/...`: current user's home (JS `expandTilde`).
+	if let Ok(rest) = path.strip_prefix("~") {
+		return home.join(rest);
+	}
+	// `~user/...`: sibling of home (JS `expandTilde` rule).
+	if let Some(sibling) = tilde_user_dir(home, config_dir) {
+		return sibling;
+	}
+	// Everything else (bare names, `~name` literals, drive-relative Windows
+	// paths): resolve against home, exactly as before.
 	let mut base = PathBuf::from(home);
-	for component in Path::new(config_dir).components() {
+	push_normalized(&mut base, path);
+	base
+}
+
+/// Mirrors the JS `isFullyQualifiedPath` gate.
+fn is_qualified_root(path: &Path) -> bool {
+	#[cfg(windows)]
+	{
+		matches!(path.components().next(), Some(std::path::Component::Prefix(_)))
+	}
+	#[cfg(not(windows))]
+	{
+		path.is_absolute()
+	}
+}
+
+/// Push components with home-relative semantics, skipping roots and
+/// prefixes and resolving `.`/`..` lexically.
+fn push_normalized(base: &mut PathBuf, path: &Path) {
+	for component in path.components() {
 		match component {
 			std::path::Component::Prefix(_) | std::path::Component::RootDir => {},
 			std::path::Component::CurDir => {},
@@ -654,7 +689,39 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 			std::path::Component::Normal(part) => base.push(part),
 		}
 	}
+}
+
+/// Rebuild an absolute path component-wise so `..` resolves lexically.
+fn normalize_absolute(path: &Path) -> PathBuf {
+	let mut base = PathBuf::new();
+	for component in path.components() {
+		match component {
+			std::path::Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+			std::path::Component::RootDir => base.push(std::path::MAIN_SEPARATOR_STR),
+			std::path::Component::CurDir => {},
+			std::path::Component::ParentDir => {
+				base.pop();
+			},
+			std::path::Component::Normal(part) => base.push(part),
+		}
+	}
 	base
+}
+
+/// `~user/...` resolves under a sibling of home, mirroring JS `expandTilde`.
+fn tilde_user_dir(home: &Path, config_dir: &OsStr) -> Option<PathBuf> {
+	let after_tilde = config_dir.to_str()?.strip_prefix('~')?;
+	let (user, rest) = after_tilde.split_once('/')?;
+	if user.is_empty() {
+		return None;
+	}
+	let mut base = home
+		.parent()
+		.map(PathBuf::from)
+		.unwrap_or_else(|| PathBuf::from("/"));
+	base.push(user);
+	base.push(rest.trim_start_matches('/'));
+	Some(base)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -797,17 +864,15 @@ mod tests {
 	}
 
 	#[test]
-	fn resolve_logs_dir_reroots_absolute_pi_config_dir_under_home() {
-		// JS resolves the config root via `path.join(os.homedir(),
-		// getConfigDirName())`, which never honors an absolute PI_CONFIG_DIR — it
-		// is always re-rooted under `$HOME` (and `..` components are normalized
-		// away).
+	fn resolve_logs_dir_honors_absolute_pi_config_dir() {
+		// Mirrors the JS `getBaseConfigRoot`: a qualified absolute PI_CONFIG_DIR
+		// is used as-is.
 		let dir = resolve_logs_dir(
 			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/var/tmp/pi-natives-state")),
 			None,
 		);
-		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/var/tmp/pi-natives-state/logs"));
+		assert_eq!(dir, PathBuf::from("/var/tmp/pi-natives-state/logs"));
 	}
 
 	#[test]
@@ -818,6 +883,26 @@ mod tests {
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/.omp-dev/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_expands_tilde_pi_config_dir() {
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~/state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_expands_tilde_user_pi_config_dir() {
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~other/state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]

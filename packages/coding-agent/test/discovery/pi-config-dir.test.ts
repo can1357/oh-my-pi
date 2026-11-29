@@ -31,6 +31,13 @@ describe("PI_CONFIG_DIR", () => {
 		expect(result[0]).toEqual({ path: expected, level: "user" });
 	});
 
+	test("getConfigDirs uses an absolute PI_CONFIG_DIR as-is", () => {
+		const abs = path.join(os.tmpdir(), "omp-config-abs");
+		startWith({ PI_CONFIG_DIR: abs });
+		const result = getConfigDirs("commands", { project: false });
+		expect(result[0]).toEqual({ path: path.join(abs, "agent", "commands"), level: "user" });
+	});
+
 	// #18684: `omp agents unpack` writes to $PI_CODING_AGENT_DIR/agents; user agent
 	// discovery and the agents hub must read and save under the same dir.
 	test("getConfigDirs places the native user base at PI_CODING_AGENT_DIR", () => {

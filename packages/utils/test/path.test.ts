@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import {
 	expandTilde,
+	expandTildeSlash,
 	isFullyQualifiedPath,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
@@ -56,8 +57,7 @@ describe("isFullyQualifiedPath", () => {
 });
 
 describe("expandTilde", () => {
-	// Explicit home keeps the contract hermetic; every tilde call site
-	// delegates to this helper, so one block covers the unification.
+	// Explicit home keeps the contract hermetic.
 	const home = "/home/tester";
 
 	it("expands a bare ~ to home", () => {
@@ -71,12 +71,35 @@ describe("expandTilde", () => {
 	it("passes absolute and relative paths through", () => {
 		expect(expandTilde("/abs/path", home)).toBe("/abs/path");
 		expect(expandTilde("rel/path", home)).toBe("rel/path");
-		expect(expandTilde("", home)).toBe("");
 	});
 
-	it("resolves a ~name prefix under home", () => {
-		// Documents current behavior (no real ~otheruser lookup): PR #21001
-		// normalized every call site onto this branch.
-		expect(expandTilde("~name/dir", home)).toBe(path.join(home, "name/dir"));
+	it("expands ~user/ against that user's home", () => {
+		expect(expandTilde("~bob/foo", home)).toBe(path.join(path.dirname(home), "bob", "foo"));
+	});
+
+	it("leaves a bare ~name literal", () => {
+		expect(expandTilde("~foo.txt", home)).toBe("~foo.txt");
+	});
+});
+
+describe("expandTildeSlash", () => {
+	const home = "/home/tester";
+
+	it("expands ~/ and normalizes ..", () => {
+		expect(expandTildeSlash("~/a/b", home)).toBe(path.join(home, "a", "b"));
+		expect(expandTildeSlash("~/missing/../docs", home)).toBe(path.join(home, "docs"));
+	});
+
+	it("expands a lone ~ only when bare is set", () => {
+		expect(expandTildeSlash("~", home)).toBe("~");
+		expect(expandTildeSlash("~", home, { bare: true })).toBe(home);
+	});
+
+	it("leaves ~name, ~user/, backslashes, and plain paths literal", () => {
+		expect(expandTildeSlash("~foo.txt", home, { bare: true })).toBe("~foo.txt");
+		expect(expandTildeSlash("~bob/foo", home, { bare: true })).toBe("~bob/foo");
+		expect(expandTildeSlash("~\\scratch", home, { bare: true })).toBe("~\\scratch");
+		expect(expandTildeSlash("/abs", home, { bare: true })).toBe("/abs");
+		expect(expandTildeSlash("rel", home, { bare: true })).toBe("rel");
 	});
 });
