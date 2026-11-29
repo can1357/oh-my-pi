@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AgySessionStore } from "../src/session/agy-session-store";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
 import { persistForeignSession } from "../src/session/foreign-session-import";
@@ -384,6 +385,257 @@ describe("CodexSessionStore", () => {
 		const resultIds = messages.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : []));
 		expect(callIds.toSorted()).toEqual(["call-codex", "call-web"]);
 		expect(resultIds.toSorted()).toEqual(["call-codex", "call-web"]);
+	});
+});
+
+describe("AgySessionStore", () => {
+	const id = "55555555-5555-4555-8555-555555555555";
+
+	async function createAgyFixture(): Promise<{ root: string; cwd: string }> {
+		const root = path.join(tempRoot, "antigravity-cli");
+		const cwd = path.join(tempRoot, "agy-project");
+		const logs = path.join(root, "brain", id, ".system_generated", "logs");
+		const image = path.join(logs, "media", "step_4_media_0.png");
+		await fs.mkdir(path.dirname(image), { recursive: true });
+		await Bun.write(image, new Uint8Array([137, 80, 78, 71]));
+		const database = new Database(path.join(root, "conversation_summaries.db"));
+		try {
+			database.run(
+				"CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time DATETIME, workspace_uris TEXT, nesting_depth INTEGER)",
+			);
+			const insert = database.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)");
+			const workspace = JSON.stringify([`file://${cwd}`]);
+			insert.run(id, "Agy Title", "Agy preview", 9, "2026-01-02 03:04:05.123456+00:00", workspace, 0);
+			insert.run(
+				"66666666-6666-4666-8666-666666666666",
+				"Subagent",
+				"",
+				1,
+				"2026-01-03 00:00:00+00:00",
+				workspace,
+				1,
+			);
+			insert.run(
+				"77777777-7777-4777-8777-777777777777",
+				"No transcript",
+				"",
+				1,
+				"2026-01-04 00:00:00+00:00",
+				workspace,
+				0,
+			);
+		} finally {
+			database.close();
+		}
+		await writeJsonl(path.join(logs, "transcript_full.jsonl"), [
+			{
+				step_index: 0,
+				type: "USER_INPUT",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:00Z",
+				content:
+					"<USER_REQUEST>\nInspect the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-02T08:30:00+05:30.\n</ADDITIONAL_METADATA>",
+			},
+			{
+				step_index: 1,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:01Z",
+				model: "gemini-4-neon-high",
+				input_tokens: 100,
+				cache_read_tokens: 40,
+				output_tokens: 7,
+				thinking: "Check the files",
+				tool_calls: [
+					{ name: "run_command", args: { CommandLine: "ls", toolSummary: "List files" } },
+					{ name: "view_file", args: { AbsolutePath: "/missing" } },
+				],
+			},
+			{
+				step_index: 3,
+				type: "GENERIC",
+				status: "ERROR",
+				created_at: "2026-01-02T03:00:03Z",
+				content: "Encountered error in step execution: file does not exist",
+				error: "file does not exist",
+			},
+			{
+				step_index: 2,
+				type: "GENERIC",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:02Z",
+				content: "Command output:\nfile.ts",
+			},
+			{
+				step_index: 4,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:04Z",
+				model: "gemini-4-neon-high",
+				tool_calls: [{ name: "browser_screenshot", args: {} }],
+			},
+			{
+				step_index: 5,
+				type: "GENERIC",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:05Z",
+				content: "Captured",
+				media: [{ mime_type: "image/png", uri: `file://${image}` }],
+			},
+			{
+				step_index: 6,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:06Z",
+				model: "gemini-4-neon-high",
+				tool_calls: [{ name: "run_command", args: { CommandLine: "sleep 99" } }],
+			},
+			{
+				step_index: 8,
+				type: "SYSTEM_MESSAGE",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:08Z",
+				content: "Task task-6 finished",
+			},
+			{
+				step_index: 9,
+				type: "CHECKPOINT",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:09Z",
+				input_tokens: 10,
+				cache_read_tokens: 90,
+				content: "# Resuming from a compaction\nSummary",
+			},
+			{
+				step_index: 10,
+				type: "USER_INPUT",
+				status: "DONE",
+				created_at: "2026-01-02T03:00:10Z",
+				content: "<USER_REQUEST>\ncontinue\n</USER_REQUEST>",
+			},
+			{
+				step_index: 11,
+				type: "PLANNER_RESPONSE",
+				status: "ERROR",
+				created_at: "2026-01-02T03:00:11Z",
+				model: "claude-opus-5-5-low",
+				error: "stream reading error",
+			},
+		]);
+		return { root, cwd };
+	}
+
+	it("lists top-level conversations that have a transcript", async () => {
+		const { root, cwd } = await createAgyFixture();
+
+		const sessions = await new AgySessionStore(root).list();
+
+		expect(sessions).toHaveLength(1);
+		expect(sessions[0]).toMatchObject({
+			source: "agy",
+			id,
+			cwd,
+			title: "Agy Title",
+			firstMessage: "Agy preview",
+			messageCount: 9,
+		});
+		expect(sessions[0]?.modified.toISOString()).toBe("2026-01-02T03:04:05.123Z");
+	});
+
+	it("pairs tool results with calls in step order, keeps agy tool names, and splits effort from model ids", async () => {
+		const { root } = await createAgyFixture();
+		const store = new AgySessionStore(root);
+		const info = (await store.list())[0];
+		if (!info) throw new Error("agy fixture was not listed");
+
+		const manager = await store.load(info);
+		const entries = manager.getEntries();
+
+		expect(manager.getSessionName()).toBe("Agy Title");
+		expect(
+			entries
+				.filter(entry => entry.type === "model_change")
+				.map(entry => entry.type === "model_change" && entry.model),
+		).toEqual(["antigravity-cli/gemini-4-neon", "antigravity-cli/claude-opus-5-5"]);
+		expect(
+			entries
+				.filter(entry => entry.type === "thinking_level_change")
+				.map(entry => entry.type === "thinking_level_change" && entry.thinkingLevel),
+		).toEqual(["high", "low"]);
+		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		expect(messages[0]).toMatchObject({ role: "user", content: [{ type: "text", text: "Inspect the build" }] });
+		expect(messages[1]).toMatchObject({
+			role: "assistant",
+			provider: "antigravity-cli",
+			api: "antigravity-acp",
+			model: "gemini-4-neon",
+			stopReason: "toolUse",
+			usage: { input: 100, cacheRead: 40, output: 7, totalTokens: 147 },
+			content: [
+				{ type: "thinking", thinking: "Check the files" },
+				{
+					type: "toolCall",
+					id: "agy-1-0",
+					name: "run_command",
+					arguments: { CommandLine: "ls", toolSummary: "List files" },
+				},
+				{ type: "toolCall", id: "agy-1-1", name: "view_file", arguments: { AbsolutePath: "/missing" } },
+			],
+		});
+		expect(messages[2]).toMatchObject({
+			role: "toolResult",
+			toolCallId: "agy-1-0",
+			toolName: "run_command",
+			isError: false,
+			content: [{ type: "text", text: "Command output:\nfile.ts" }],
+		});
+		expect(messages[3]).toMatchObject({
+			role: "toolResult",
+			toolCallId: "agy-1-1",
+			toolName: "view_file",
+			isError: true,
+		});
+		expect(messages[5]).toMatchObject({
+			role: "toolResult",
+			toolCallId: "agy-4-0",
+			content: [
+				{ type: "text", text: "Captured" },
+				{ type: "image", mimeType: "image/png", data: Buffer.from([137, 80, 78, 71]).toString("base64") },
+			],
+		});
+		expect(messages[7]).toMatchObject({
+			role: "user",
+			synthetic: true,
+			content: [{ type: "text", text: "Task task-6 finished" }],
+		});
+		expect(messages.at(-1)).toMatchObject({
+			role: "assistant",
+			model: "claude-opus-5-5",
+			stopReason: "error",
+			errorMessage: "stream reading error",
+		});
+
+		const compaction = entries.find(entry => entry.type === "compaction");
+		if (compaction?.type !== "compaction") throw new Error("Missing imported agy compaction");
+		expect(compaction).toMatchObject({ firstKeptEntryId: compaction.id, tokensBefore: 100 });
+		// The failed final turn has no content, so only the transcript view keeps it.
+		const active = buildSessionContext(entries);
+		expect(active.messages.map(message => message.role)).toEqual(["compactionSummary", "user"]);
+		// The interrupted `sleep 99` call has no result step; history keeps it unpaired like other importers.
+		const transcript = buildSessionContext(entries, undefined, undefined, { transcript: true });
+		expect(transcript.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"toolResult",
+			"assistant",
+			"toolResult",
+			"assistant",
+			"user",
+			"compactionSummary",
+			"user",
+			"assistant",
+		]);
 	});
 });
 
