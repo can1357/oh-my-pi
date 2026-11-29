@@ -470,6 +470,12 @@ describe("history:// protocol", () => {
 		"history://<id> from $source shows reasoning to $reader: $seesReasoning",
 		async ({ source, model, seesReasoning }) => {
 			const transcript = [
+				{
+					role: "compactionSummary",
+					summary: "¶think:PRIVATE_SUMMARY\n¶ai:kept summary",
+					tokensBefore: 1,
+					timestamp: 0,
+				},
 				{ role: "user", content: "plan it", timestamp: 1 },
 				{
 					role: "assistant",
@@ -531,6 +537,8 @@ describe("history:// protocol", () => {
 				expect(content).not.toContain("PRIVATE_REDACTED");
 				expect(content.includes("PRIVATE_TRACE")).toBe(seesReasoning);
 				expect(content.includes("PRIVATE_SCRATCHPAD")).toBe(seesReasoning);
+				expect(content).toContain("kept summary");
+				expect(content.includes("PRIVATE_SUMMARY")).toBe(seesReasoning);
 			});
 		},
 	);

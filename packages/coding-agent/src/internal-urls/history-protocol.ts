@@ -230,6 +230,9 @@ function readerCallArguments(block: ToolCall, includeThinking: boolean): ToolCal
 }
 
 function withoutReasoning(message: AgentMessage): AgentMessage {
+	if (message.role === "compactionSummary" || message.role === "branchSummary") {
+		return { ...message, summary: textWithoutThinking(message.summary) };
+	}
 	if (message.role !== "assistant") return message;
 	const content = message.content
 		.filter(block => block.type !== "thinking" && block.type !== "redactedThinking")
