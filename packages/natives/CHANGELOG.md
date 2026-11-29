@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
-### Fixed
+## [19.3.0] - 2026-11-28
 
-- Fixed open PTY sessions and `reapChild()` waits each holding a native blocking-pool thread, which stalled new PTY starts and other native blocking work once 8 terminals were open on Windows (512 elsewhere) ([#20283](https://github.com/can1357/oh-my-pi/pull/20283) by [@iliaal](https://github.com/iliaal))
-- Fixed the shell's `open` command on Linux starting a private D-Bus thread pool, one thread per CPU, the first time it reached the session bus ([#20278](https://github.com/can1357/oh-my-pi/pull/20278) by [@iliaal](https://github.com/iliaal))
-- Fixed Windows captures and accessibility trees of a fully covered Chromium or Electron window passing as current when the cover is a popup, tool or click-through window, under which a paused page can stay paused; they now report `covered` there too ([#19849](https://github.com/can1357/oh-my-pi/pull/19849) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed standalone binaries failing to start when the natives directory is read-only (or owned by another user) even though it already holds this build's extracted addon ([#20266](https://github.com/can1357/oh-my-pi/issues/20266))
+### Breaking Changes
+
+- The embedded `cp`, `mv`, and `rm` no longer accept `-g` or `--progress`.
+- Snapcompact now uses one installed font per transcript and no longer bundles the bitmap or Silver fonts.
+- Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline HTML conversion or `Reader` for URLs. Interactive terminal browsing is no longer available.
+- Outside `--posix`, the built-in `sed` now follows GNU sed replacement rules: `\u` and `\U` change case instead of introducing Unicode escapes. For example, `s/a/\u0041x/` now produces `0041x` rather than `Ax`. Other replacement escapes also follow GNU sed behavior ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Added
 
 - Commit creation accepts `hookSession` to set the three OMP session variables for Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
@@ -15,11 +18,75 @@
 - Added `repairHeredocContinuations(script)`: drops the `\` after `<<EOF &&` (or `||`, `|`, `|&`) so the here-document body starts on the next line, or returns `null`
 - Added `commitReconciled()` to publish private-index commits without leaving staged reversals when the shared index is locked ([#20252](https://github.com/can1357/oh-my-pi/issues/20252)).
 - Added `transcriptCalls()`, `transcriptGrep()`, `transcriptStats()`, and `transcriptMessages()`: parallel scans of session transcript files for tool calls with their results and reasoning, regex matches over message text, thinking, arguments, and results, call counts, and one transcript's records.
+- Added `renderHtml` for offline HTML conversion to Markdown or plain text, and `Reader` for step-by-step URL reading using HTTP and browser access supplied by the host. Both select the main content by default, offer `mode: "full"` to retain all visible content, and let callers control how hidden content is handled. Reader mode preserves useful content such as tables, code indentation, and sign-in instructions while filtering unrelated page elements.
+- Added `analyzeBashApproval(command, dialect?)` to synchronously analyze Bash 5.3 or Zsh 5.9 syntax for command approval.
+- Added `spawnBreakaway(options)` to launch a detached Windows process outside the caller’s job objects when those jobs permit breakaway ([#20722](https://github.com/can1357/oh-my-pi/issues/20722)).
+- Native crash reports now include module base addresses and module-relative frame offsets (`raw_frames`) so stack traces can be resolved even for builds that ship without symbols ([#20948](https://github.com/can1357/oh-my-pi/pull/20948) by [@pedropaulovc](https://github.com/pedropaulovc)).
 
 ### Changed
 
-- A persistent `Shell` session no longer carries `set -e` into later commands: errexit stops only the command that turned it on, while other options (`set -u`, `pipefail`, `shopt`) still persist
-- `ShellRunResult` now reports `movedCwd` (the command ended in another directory than it started in) and `errexit` (it ended with `set -e` on)
+- Standalone releases no longer extract a native addon into the user’s cache.
+- The embedded `ls` now uses spaces between columns regardless of `--tabsize`. When `LS_COLORS` is unset, it colors entries by file type rather than filename extension.
+- Cherry-picks, stash applies, and three-way patch applies now report conflicts when both sides edit adjacent lines, matching `git merge-file`.
+- Snapcompact produces smaller PNG frames without sacrificing smooth text rendering.
+
+### Fixed
+
+- `Process.terminate()` now reliably stops descendants that start their own sessions, and `Shell.abort()` now cancels runs queued behind another command on the same shell ([#17105](https://github.com/can1357/oh-my-pi/issues/17105)).
+- The Linux GNU native addon no longer requires `libm.so.6` to provide Perl’s `POSIX` `acosh` and `asinh` builtins.
+- Fixed Wayland capture crashes on unreadable portal frames while retaining support for readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647)).
+- Fixed the built-in `rsync --timeout` ending healthy transfers prematurely while waiting for a quiet peer on a busy system ([#20763](https://github.com/can1357/oh-my-pi/pull/20763) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Mermaid flowchart edges entering top-rank nodes so they route around other nodes and display arrowheads ([#20781](https://github.com/can1357/oh-my-pi/pull/20781) by [@loishi](https://github.com/loishi)).
+- The built-in `grep` now matches GNU grep when `-s` suppresses directory errors and when `-m 0` skips matching, including with `-L` ([#20901](https://github.com/can1357/oh-my-pi/pull/20901) by [@sjawhar](https://github.com/sjawhar), [#20960](https://github.com/can1357/oh-my-pi/pull/20960) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed native memory growth when repeatedly running shell commands, searches, or other native operations with new `AbortSignal` objects ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `sed` now matches GNU sed more closely when listing escaped bytes and newlines with `l`, disabling wrapping with `l 0`, continuing after `n`, editing files separately with `-i`, and applying `c` to negated or stepped addresses ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar), [#20929](https://github.com/can1357/oh-my-pi/pull/20929) by [@sjawhar](https://github.com/sjawhar)).
+- Improved GNU sed compatibility for labels, script whitespace, missing final newlines, and output from `e` and `s///e`. Separate `R` commands now share a read position only when their filenames are spelled identically ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar), [#20936](https://github.com/can1357/oh-my-pi/pull/20936) by [@sjawhar](https://github.com/sjawhar), [#20940](https://github.com/can1357/oh-my-pi/pull/20940) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `sed` crashing on very large or deeply nested scripts.
+- The built-in `grep` now searches non-UTF-8 input byte by byte in the C locale. Locale-aware builtins recognize codeset-only locale names such as `LC_CTYPE=UTF-8` where supported, and case-insensitive `grep` and `sed` better match GNU behavior for bracket ranges and dotless `ı` ([#20935](https://github.com/can1357/oh-my-pi/pull/20935) by [@sjawhar](https://github.com/sjawhar), [#20959](https://github.com/can1357/oh-my-pi/pull/20959) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a crash on macOS 14 when the `computer` tool brought a background app to the foreground ([#20951](https://github.com/can1357/oh-my-pi/issues/20951)).
+- Fixed the Bash tool crashing on Windows when low system memory prevented a large executable from starting ([#20947](https://github.com/can1357/oh-my-pi/pull/20947) by [@pedropaulovc](https://github.com/pedropaulovc)).
+- The built-in `bash` and `sh` now keep an inherited `$PWD` only if it points to their actual working directory ([#20931](https://github.com/can1357/oh-my-pi/pull/20931) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added `Shell.heldProcesses()` to inspect all live external processes held by a shell session, including background and `nohup` jobs, with their `nohup` status.
+- Added process utilities for finding processes by inherited environment variables, inspecting process details and output files, and terminating process families while preserving `nohup` processes when requested.
+- Added an in-process Perl 5.34 shell builtin with core language and regex support, common command-line options and modules, and shell-integrated file and command I/O, including support for `scheme://` paths and other shell builtins.
+
+### Fixed
+
+- Fixed timed-out, cancelled, or terminated shell and PTY commands leaving descendant processes running, including descendants in separate process groups or sessions.
+- Fixed cancelled filesystem searches continuing in the background and consuming CPU or blocking subsequent filesystem operations when multiple searches ran concurrently.
+
+## [19.2.0] - 2026-11-25
+
+### Breaking Changes
+
+- Removed the `watch` and `HEAD_WATCH_INTERVAL_MS` exports from `@oh-my-pi/pi-natives/vcs`; reread repository state when needed instead.
+
+### Added
+
+- Added `@oh-my-pi/pi-natives/file-poll` with `pollFile(file, onChange, intervalMs)` for detecting file metadata changes, including atomic saves and symlink retargets.
+- Added `truncateToTokens(input, maxTokens)` for safely truncating text to a token budget without splitting UTF-16 surrogate pairs.
+- Added `repairHeredocContinuations(script)` to repair supported shell here-document continuations.
+- Added `commitReconciled()` for publishing private-index commits safely when the shared index is locked.
+- Added transcript analysis APIs—`transcriptCalls()`, `transcriptGrep()`, `transcriptStats()`, and `transcriptMessages()`—for inspecting tool calls, reasoning, message content, matches, and call statistics across session transcripts.
+
+### Changed
+
+- OAuth callback handling now polls for callbacks at regular intervals instead of relying on directory watching.
+- Improved `tail -f` reliability for moved files, symlinks, network drives, and file-watcher failures by combining event-driven updates with polling fallback.
+- Persistent shell sessions no longer carry `set -e` into subsequent commands; other shell options continue to persist.
+- `ShellRunResult` now reports whether a command changed the working directory (`movedCwd`) or left errexit enabled (`errexit`).
+
+### Fixed
+
+- Fixed PTY sessions and child-process cleanup consuming native blocking-pool threads, which could prevent new terminals and other blocking operations from starting after enough terminals were open.
+- Fixed the Linux shell `open` command creating an excessive D-Bus thread pool on first use.
+- Fixed Windows Chromium and Electron captures and accessibility trees incorrectly reporting fully covered windows as current when covered by popup, tool, or click-through windows.
+- Fixed standalone binaries failing to start when the natives directory was read-only or owned by another user despite already containing the extracted addon.
 
 ## [19.1.1] - 2026-11-23
 

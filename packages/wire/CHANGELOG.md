@@ -2,10 +2,27 @@
 
 ## [Unreleased]
 
+## [19.3.0] - 2026-11-28
+
 ### Added
 
-- Added `waiting` on agent tray cards: the agent runs, but its current call only waits on its own agents or jobs.
-- TSP `toggle` also accepts the `open` state Tern sends for menus and selectable controls, including the item id when supplied.
+- Added the TSP `meter` style `wave`, which uses animated bars to show live voice or audio levels.
+- Added the TSP picker’s `bar` search mode, which shows a search field beside the list and renders `scopes` as buttons that emit a `scope` action with the selected value. The picker’s caret `anchor` now accepts a `query` range (`[from, to]`) so users can see and edit the anchored query in the search bar instead of the editor.
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added the TSP `annotate` image action, including its `change` event for delivering the annotated picture.
+- Added shared collab link support for generating, formatting, parsing, and normalizing relay-based collaboration links.
+
+## [19.2.0] - 2026-11-25
+
+### Added
+
+- Added a TSP checkout event to indicate when a pane displays its checkout view.
+- Added a waiting state for agent tray cards when an agent is running but waiting on its own agents or jobs.
+- Extended the TSP toggle event to support the open state used by menus and selectable controls, including the selected item ID when available.
 
 ## [19.1.0] - 2026-11-21
 
