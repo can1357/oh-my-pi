@@ -2656,7 +2656,7 @@ type BashResult struct {
 	MovedCwd *bool `json:"movedCwd,omitempty"`
 	// The command ended with `set -e` on; the next command starts with it off.
 	Errexit *bool `json:"errexit,omitempty"`
-	// `exit` or `set -e` ended the command before its end; the commands after the aborting one never ran.
+	// The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.
 	Exited *bool          `json:"exited,omitempty"`
 	Images []ImageContent `json:"images,omitempty"`
 	// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
