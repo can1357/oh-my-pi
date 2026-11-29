@@ -3,6 +3,19 @@ import { ArchiveError } from "./error";
 /** Shared UTF-8 decoder for archive member names and text payloads. */
 export const UTF8_DECODER = new TextDecoder();
 
+/** Throws `Invalid <format> archive: truncated <what>` unless `[start, end)` is a safe-integer range inside `bytes`. */
+export function assertByteRange(bytes: Uint8Array, start: number, end: number, what: string, format: string): void {
+	if (
+		!Number.isSafeInteger(start) ||
+		!Number.isSafeInteger(end) ||
+		start < 0 ||
+		end < start ||
+		end > bytes.byteLength
+	) {
+		throw new ArchiveError(`Invalid ${format} archive: truncated ${what}`);
+	}
+}
+
 export function readUInt16LE(bytes: Uint8Array, offset: number): number {
 	return bytes[offset]! | (bytes[offset + 1]! << 8);
 }
