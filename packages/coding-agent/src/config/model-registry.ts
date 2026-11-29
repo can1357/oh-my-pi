@@ -114,20 +114,19 @@ import {
 	resolveConfigValue,
 } from "./resolve-config-value";
 import {
+	buildLlamaCppModel,
 	DISCOVERY_DEFAULT_MAX_TOKENS,
 	type DiscoveryContext,
 	type DiscoveryProviderConfig,
 	discoverLlamaCppModelRuntimeMetadata,
 	discoverLmStudioModelRuntimeMetadata,
 	discoverModelsByProviderType,
-	ensureLlamaCppV1BaseUrl,
 	getImplicitOllamaBaseUrl,
 	getOllamaContextLengthOverride,
 	isDiscoveryAuthRejection,
 	LLAMA_CPP_DEFAULT_BASE_URLS,
 	normalizeBareDiscoveryBaseUrl,
 	normalizeLiteLLMDiscoveryBaseUrl,
-	normalizeLlamaCppBaseUrl,
 } from "./model-discovery";
 import {
 	AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS,
@@ -3986,8 +3985,8 @@ export class ModelRegistry {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		let failure: string | undefined;
 		try {
-			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
-				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots),
+			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
+				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
 			);
 			const models = result.models.map(model =>
 				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
@@ -4075,8 +4074,8 @@ export class ModelRegistry {
 		});
 	}
 
-	// Reapply catalog policy after cache/config merges; native discovery URLs
-	// are not request roots, while custom transports own their URL suffixes.
+	// Reapply backend policy after cache/config merges so discovery roots do not
+	// overwrite the URLs required by each transport.
 	#applyDiscoveryPolicies(models: Model<Api>[]): Model<Api>[] {
 		const providers = new Map(this.#discoverableProviders.map(config => [config.provider, config.discovery.type]));
 		return models.map(model => {
@@ -4085,11 +4084,7 @@ export class ModelRegistry {
 				return buildDiscoveredModel(toModelSpec(model), providerType);
 			}
 			if (providerType !== "llama.cpp") return model;
-			const spec = toModelSpec(model);
-			if (!model.transport) {
-				spec.baseUrl = ensureLlamaCppV1BaseUrl(normalizeLlamaCppBaseUrl(model.baseUrl));
-			}
-			return buildDiscoveredModel(spec, providerType);
+			return buildLlamaCppModel(toModelSpec(model));
 		});
 	}
 

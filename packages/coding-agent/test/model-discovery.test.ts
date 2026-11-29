@@ -1606,6 +1606,58 @@ describe("ModelRegistry runtime discovery", () => {
 		const apiKey = await registry.getApiKey(llamaModels[0]);
 		expect(apiKey).toBe(kNoAuth);
 	});
+
+	test.each(["implicit", "configured with /v1"])("llama.cpp discovery serves native judges (%s)", async mode => {
+		const root = mode === "implicit" ? "http://127.0.0.1:8080" : "http://127.0.0.1:8080/local";
+		if (mode !== "implicit") {
+			writeRawModelsJson({
+				"llama.cpp": {
+					baseUrl: `${root}/v1`,
+					api: "openai-responses",
+					auth: "none",
+					discovery: { type: "llama.cpp" },
+				},
+			});
+		}
+		const judgeId = "qwen3-8b"; // Router aliases need not describe the model behind them.
+		const chatId = "llama-3.1-8b";
+		const modelsUrl = mode === "implicit" ? `${root}/models` : `${root}/v1/models`;
+		const fetchMock: FetchImpl = async (input, init) => {
+			switch (String(input)) {
+				case modelsUrl:
+					return Response.json({
+						data: [
+							{ id: judgeId, architecture: { input_modalities: ["text"], output_modalities: ["decisions"] } },
+							{ id: chatId, architecture: { output_modalities: ["text"] } },
+						],
+					});
+				case `${root}/props`:
+					return Response.json({ default_generation_settings: { n_ctx: 8192 } });
+				case `${root}/v1/systemone`:
+					expect(init?.method).toBe("POST");
+					expect(JSON.parse(String(init?.body))).toMatchObject({ model: judgeId });
+					return Response.json({ answers: { urgent: { type: "noul", noul: 0.9 } } });
+				default:
+					throw new Error(`Unexpected URL: ${String(input)}`);
+			}
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, cacheDbPath });
+		await registry.refreshProvider("llama.cpp", "online");
+
+		const decision = registry.find("llama.cpp", judgeId);
+		if (!decision) throw new Error("Decision model missing from discovery");
+		const judge = createNativeJudge(decision, { apiKey: "test-key", fetch: fetchMock });
+		const { answers } = await judge.judge({
+			state: "I was charged twice.",
+			questions: { urgent: { type: "noul", instructions: "Does this need attention today?" } },
+		});
+		expect(answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+		expect(decision).toMatchObject({ kind: "judge", contextWindow: 8192 });
+		expect(getModelsForProvider(registry, "llama.cpp").map(model => [model.id, model.api, model.baseUrl])).toEqual([
+			[chatId, "openai-responses", `${root}/v1`],
+		]);
+	});
+
 	test("does not send llama.cpp-local placeholder as discovery bearer", async () => {
 		writeRawModelsJson({
 			"llama.cpp": {
