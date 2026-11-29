@@ -16,6 +16,7 @@ import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
+import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
 	AgentTranscriptEntry,
 	AgentTranscriptSource,
@@ -44,7 +45,7 @@ export interface ViewerAgentRef {
  */
 export interface ViewerTranscriptActions {
 	/** A prompt bubble's control or hold-menu entry (`copy-message`, `edit-turn`, `rewind-turn`, …). */
-	prompt(act: string, text: string, timestamp: number): void;
+	prompt(act: string, prompt: SentPrompt): void;
 	/** A reply's control or hold-menu entry (`copy-answer`, `retry-turn`, …). */
 	reply(act: string, message: AssistantMessage, copyText?: string): void;
 }

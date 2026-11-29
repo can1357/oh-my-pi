@@ -94,6 +94,7 @@ import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
 import { WriteTool } from "./write";
+import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
 import { isMountableAsToolCommand, resolveToolCommand, type ToolCommandState } from "./tool-commands";
 import { YieldTool } from "./yield";
@@ -199,6 +200,8 @@ export interface ToolSession {
 	canPromptUser?: boolean;
 	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
 	advertiseHeadlessAsk?: boolean;
+	/** Register the `vibe_*` tools in a `/tan` clone of a vibe-mode parent; every call fails. */
+	advertiseVibeTools?: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
 	settingsApproval?: boolean;
 	/**
@@ -948,6 +951,18 @@ export async function createTools(
 	session.toolRegistry = toolRegistry;
 	const builtInNames = new Set(tools.map(tool => tool.name));
 	for (const tool of tools) toolRegistry.set(tool.name, tool);
+	// Same schemas as the parent's runtime-installed vibe tools, so the clone's
+	// request keeps the parent's cached tool prefix.
+	if (session.advertiseVibeTools) {
+		// Lazy, like the vibe-mode activation in sdk.ts: only vibe sessions and their clones need it.
+		const { createVibeTools } = require("./vibe") as typeof VibeTools;
+		for (const tool of createVibeTools(session)) {
+			const wrapped = wrapToolWithMetaNotice(tool);
+			tools.push(wrapped);
+			toolRegistry.set(wrapped.name, wrapped);
+			builtInNames.add(wrapped.name);
+		}
+	}
 
 	// Tool commands run inside the `bash` tool. Structured children must expose
 	// only their host-provided names, so they never allocate command state that

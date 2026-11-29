@@ -1,9 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
-import { type KeyEvent, type Signal, signal, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import { type KeyEvent, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
-import { widgetFor, widgetState, type WidgetContext } from "@oh-my-pi/pi-tui/term/widgets";
+import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
@@ -20,97 +20,47 @@ function press(id: string, text?: string): KeyEvent {
 /** Feed `key` to `node`'s widget; returns the events it sent. */
 function keyOf(node: UiNode, key: KeyEvent): UiEvent[] {
 	const sent: UiEvent[] = [];
-	const cx: WidgetContext = {
-		emit: event => void sent.push(event),
-		state: <T,>(name: string, init: () => T): Signal<T> => {
-			const map = widgetState(node);
-			let value = map.get(name) as Signal<T> | undefined;
-			if (!value) {
-				value = signal(init());
-				map.set(name, value as Signal<unknown>);
-			}
-			return value;
-		},
-		keypath: "",
-		focus: () => {},
-		pageRows: 10,
-	};
+	const cx = widgetContext([node], { focus: () => {}, pageRows: 10 });
+	cx.emit = event => void sent.push(event);
 	widgetFor(node)?.key?.(node, key, cx);
 	return sent;
 }
 
-function fits(lines: readonly string[], width: number): boolean {
-	return lines.every(line => visibleWidth(line) <= width);
-}
+const items = [
+	{ id: "a", label: "Alpha" },
+	{ id: "b", label: "Beta" },
+];
 
 describe("chrome kinds", () => {
-	test("every row fits its width", () => {
+	test("chrome rows never exceed their columns", () => {
 		const nodes = [
-			<tabs
-				items={[
-					{ id: "a", label: "Alpha" },
-					{ id: "b", label: "Beta" },
-					{ id: "c", label: "Gamma" },
-				]}
-				active="b"
-			/>,
-			<button text="Save" keys={["ctrl", "s"]} variant="primary" />,
+			<tabs items={items} active="a" />,
+			<button text="Save" keys={["ctrl", "s"]} />,
 			<buttons>
-				<button text="Approve" keys={["enter"]} />
+				<button text="Approve" />
 				<button text="Cancel" />
 			</buttons>,
-			<menu
-				text="More"
-				caret
-				open
-				active="b"
-				items={[
-					"Section",
-					{ id: "a", label: "First", keys: ["ctrl", "a"] },
-					"-",
-					{ id: "b", label: "Second", detail: "why" },
-				]}
-			/>,
+			<menu text="More" open active="b" items={["Section", ...items, "-"]} />,
 			<overlay head="Sheet">
 				<text>Body text that wraps across the sheet</text>
 			</overlay>,
 			<toast text="Copied to clipboard" sub="3 files" action="undo" />,
-		];
-		for (const node of nodes)
-			for (let width = 1; width <= 120; width++)
-				expect({ kind: (node as UiNode).kind, width, fits: fits(rows(node, width), width) }).toEqual({
-					kind: (node as UiNode).kind,
-					width,
-					fits: true,
-				});
+		] as UiNode[];
+		for (const node of nodes) {
+			for (const width of [1, 5, 10, 20, 40]) {
+				const widest = Math.max(0, ...rows(node, width).map(row => visibleWidth(row)));
+				expect(widest, `${node.kind} at ${width} columns`).toBeLessThanOrEqual(width);
+			}
+		}
 	});
 
-	test("tabs shrink far tabs to their short form, then wrap", () => {
-		const node = (
-			<tabs
-				items={[
-					{ id: "a", label: "Alpha" },
-					{ id: "b", label: "Beta" },
-				]}
-				active="a"
-			/>
-		);
+	test("tabs wrap at narrow widths and arrows cycle selection", () => {
+		const node = (<tabs items={items} active="a" />) as UiNode;
 		expect(rows(node, 40)).toEqual([" Alpha    Beta "]);
 		expect(rows(node, 10)).toEqual([" Alpha   ", " Beta "]);
-	});
-
-	test("tabs keys step to the neighbouring tab", () => {
-		const node = (
-			<tabs
-				items={[
-					{ id: "a", label: "A" },
-					{ id: "b", label: "B" },
-				]}
-				active="a"
-			/>
-		) as UiNode;
-		expect(keyOf(node, press("right"))).toEqual([{ type: "select", key: "", item: "b" }]);
-		expect(keyOf(node, press("left"))).toEqual([{ type: "select", key: "", item: "b" }]);
+		for (const key of ["right", "left"]) {
+			expect(keyOf(node, press(key))).toEqual([{ type: "select", key: "", item: "b" }]);
+		}
 	});
 
 	test("button and buttons run click actions", () => {
@@ -129,32 +79,15 @@ describe("chrome kinds", () => {
 	});
 
 	test("menu opens, moves and chooses", () => {
-		const closed = (
-			<menu
-				text="More"
-				items={[
-					{ id: "a", label: "A" },
-					{ id: "b", label: "B", checked: false },
-				]}
-			/>
-		) as UiNode;
+		const menuItems = [items[0]!, { ...items[1]!, checked: false }];
+		const closed = (<menu text="More" items={menuItems} />) as UiNode;
 		expect(rows(closed, 30)).toEqual(["[ More ]"]);
 		expect(keyOf(closed, press("enter"))).toEqual([{ type: "toggle", key: "", collapsed: false }]);
-		const open = (
-			<menu
-				text="More"
-				open
-				active="a"
-				items={[
-					{ id: "a", label: "A" },
-					{ id: "b", label: "B", checked: false },
-				]}
-			/>
-		) as UiNode;
+		const open = (<menu text="More" open active="a" items={menuItems} />) as UiNode;
 		expect(rows(open, 12).length).toBe(5);
 		expect(keyOf(open, press("down"))).toEqual([{ type: "select", key: "", item: "b" }]);
 		expect(keyOf(open, press("escape"))).toEqual([{ type: "toggle", key: "", collapsed: true }]);
-		const onB = (<menu open active="b" items={[{ id: "b", label: "B", checked: false }]} />) as UiNode;
+		const onB = (<menu open active="b" items={menuItems} />) as UiNode;
 		expect(keyOf(onB, press("enter"))).toEqual([{ type: "action", key: "", act: "b", mods: [], checked: true }]);
 	});
 

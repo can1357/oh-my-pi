@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -6,108 +6,54 @@ import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { discoverById, listFetch, restoreEnvAfterEach } from "./helpers/ucatalog2";
 
-const COREWEAVE_ENV_KEYS = ["COREWEAVE_PROJECT", "WANDB_INFERENCE_PROJECT", "WANDB_ENTITY", "WANDB_PROJECT"] as const;
-const ORIGINAL_ENV = new Map(COREWEAVE_ENV_KEYS.map(key => [key, Bun.env[key]]));
+restoreEnvAfterEach("COREWEAVE_PROJECT", "WANDB_INFERENCE_PROJECT", "WANDB_ENTITY", "WANDB_PROJECT");
 
-function restoreCoreWeaveEnv(): void {
-	for (const key of COREWEAVE_ENV_KEYS) {
-		const value = ORIGINAL_ENV.get(key);
-		if (value === undefined) {
-			delete Bun.env[key];
-		} else {
-			Bun.env[key] = value;
-		}
-	}
-}
-
-afterEach(() => {
-	restoreCoreWeaveEnv();
-	vi.restoreAllMocks();
-});
+const COREWEAVE_ROW = {
+	name: "GPT OSS 120B",
+	api: "openai-completions",
+	provider: "coreweave",
+	baseUrl: "https://api.inference.wandb.ai/v1",
+};
 
 describe("CoreWeave Serverless Inference provider support", () => {
 	test("discovers dynamic models with the CoreWeave project header", async () => {
 		Bun.env.COREWEAVE_PROJECT = "team/project";
-		delete Bun.env.WANDB_INFERENCE_PROJECT;
-		delete Bun.env.WANDB_ENTITY;
-		delete Bun.env.WANDB_PROJECT;
-
-		const calls: Array<{ url: string; authorization: string | null; project: string | null }> = [];
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const headers = new Headers(init?.headers);
-			calls.push({
-				url: input.toString(),
-				authorization: headers.get("authorization"),
-				project: headers.get("openai-project"),
-			});
-			return new Response(
-				JSON.stringify({
-					data: [{ id: "openai/gpt-oss-120b", name: "GPT OSS 120B" }, { id: "meta-llama/Llama-3.1-8B-Instruct" }],
-				}),
-				{
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				},
-			);
-		}) as unknown as FetchImpl;
-
-		const options = coreWeaveModelManagerOptions({ apiKey: "coreweave-test-key", fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
+		for (const key of ["WANDB_INFERENCE_PROJECT", "WANDB_ENTITY", "WANDB_PROJECT"]) delete Bun.env[key];
+		const { fetch, calls } = listFetch([{ id: "openai/gpt-oss-120b", name: "GPT OSS 120B" }, { id: "meta-llama/x" }]);
+		const options = coreWeaveModelManagerOptions({ apiKey: "coreweave-test-key", fetch });
+		const models = await discoverById(options);
 
 		expect(options.providerId).toBe("coreweave");
-		expect(calls).toEqual([
-			{
-				url: "https://api.inference.wandb.ai/v1/models",
-				authorization: "Bearer coreweave-test-key",
-				project: "team/project",
-			},
+		expect(calls).toMatchObject([
+			{ url: "https://api.inference.wandb.ai/v1/models", authorization: "Bearer coreweave-test-key" },
 		]);
-		expect(models?.find(model => model.id === "openai/gpt-oss-120b")).toMatchObject({
-			id: "openai/gpt-oss-120b",
-			name: "GPT OSS 120B",
-			api: "openai-completions",
-			provider: "coreweave",
-			baseUrl: "https://api.inference.wandb.ai/v1",
-		});
+		expect(new Headers(calls[0]?.init?.headers).get("openai-project")).toBe("team/project");
+		expect(models.get("openai/gpt-oss-120b")).toMatchObject(COREWEAVE_ROW);
 	});
 
-	test("maps stencil.so wandb metadata into OpenAI chat completions models", () => {
+	test("maps stencil.so wandb metadata; the effort ladder comes from the gpt-oss class rules", () => {
+		const model = {
+			name: "GPT OSS 120B",
+			tool_call: true,
+			reasoning: false,
+			limit: { context: 131072, output: 32768 },
+			cost: { input: 0.15, output: 0.6 },
+		};
 		const mapped = mapModelsDevToModels(
-			{
-				wandb: {
-					models: {
-						"openai/gpt-oss-120b": {
-							id: "openai/gpt-oss-120b",
-							name: "GPT OSS 120B",
-							tool_call: true,
-							reasoning: false,
-							modalities: { input: ["text"] },
-							limit: { context: 131072, output: 32768 },
-							cost: { input: 0.15, output: 0.6 },
-						},
-					},
-				},
-			},
+			{ wandb: { models: { "openai/gpt-oss-120b": model } } },
 			MODELS_DEV_PROVIDER_DESCRIPTORS,
 		);
-
-		const spec = mapped.find(model => model.provider === "coreweave");
+		const spec = mapped.find(row => row.provider === "coreweave")!;
 		expect(spec).toMatchObject({
+			...COREWEAVE_ROW,
 			id: "openai/gpt-oss-120b",
-			name: "GPT OSS 120B",
-			api: "openai-completions",
-			provider: "coreweave",
-			baseUrl: "https://api.inference.wandb.ai/v1",
 			reasoning: true,
 			contextWindow: 131072,
 			maxTokens: 32768,
 			cost: { input: 0.15, output: 0.6, cacheRead: 0, cacheWrite: 0 },
 		});
-		// The effort ladder is rule-owned (classes/gpt-oss.kdl), not authored by
-		// the discovery mapper; buildModel derives it from the flagged spec.
-		if (!spec) throw new Error("coreweave row missing");
 		expect(buildModel(spec).thinking).toEqual({ mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] });
 	});
 });

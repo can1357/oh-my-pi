@@ -112,10 +112,13 @@ describe("MCP through the in-process host", () => {
 	}
 
 	it(
-		"two managers on one modern stdio config share a single server process",
+		"two managers on one modern stdio config share a single server process, the second connecting from the catalog store",
 		async () => {
 			const first = await connected({ [MODERN]: modernConfig() });
+			const listed = (await requestLog()).filter(line => line.method === "tools/list");
+			expect(listed).toHaveLength(1);
 			const second = await connected({ [MODERN]: modernConfig() });
+			expect((await requestLog()).filter(line => line.method === "tools/list")).toEqual(listed);
 
 			for (const manager of [first, second]) {
 				expect(manager.getTools().map(tool => tool.mcpToolName)).toContain("whoami");
@@ -127,8 +130,9 @@ describe("MCP through the in-process host", () => {
 				() => first.getServerRuntime(MODERN)?.links === 2 && second.getServerRuntime(MODERN)?.links === 2,
 				"both links counted",
 			);
-			expect(first.getServerRuntime(MODERN)).toMatchObject({ state: "running", pid: firstPid, links: 2 });
-			expect(second.getServerRuntime(MODERN)).toMatchObject({ state: "running", pid: firstPid, links: 2 });
+			for (const manager of [first, second]) {
+				expect(manager.getServerRuntime(MODERN)).toMatchObject({ state: "running", pid: firstPid, links: 2 });
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -156,21 +160,6 @@ describe("MCP through the in-process host", () => {
 			expect(isAlive(secondPid)).toBe(true);
 			expect(first.getServerRuntime(LEGACY)).toMatchObject({ state: "running", pid: firstPid });
 			expect(lister.getServerRuntime(LEGACY)?.state).toBe("idle");
-		},
-		TEST_TIMEOUT_MS,
-	);
-
-	it(
-		"a second manager's connect is served from the catalog store without another tools/list",
-		async () => {
-			await connected({ [MODERN]: modernConfig() });
-			const before = (await requestLog()).filter(line => line.method === "tools/list");
-			expect(before).toHaveLength(1);
-
-			const second = await connected({ [MODERN]: modernConfig() });
-
-			expect(second.getTools().map(tool => tool.mcpToolName)).toContain("whoami");
-			expect((await requestLog()).filter(line => line.method === "tools/list")).toEqual(before);
 		},
 		TEST_TIMEOUT_MS,
 	);

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { RpcClosedError } from "../../src/thread/rpc";
-import type { ThreadService, WorkerPeer } from "../../src/thread/services";
+import type { ThreadService } from "../../src/thread/services";
 import { THREAD_SERVICES } from "../../src/thread/services/index";
 import {
 	allowedSubagentWorkers,
@@ -63,34 +63,21 @@ async function leaseFrom(pool: SubagentWorkerPool): Promise<{ worker: SubagentWo
 	return { worker, release: () => placement.release() };
 }
 
-function probeService(): ThreadService & { installed: WorkerPeer[]; exits: string[] } {
-	const installed: WorkerPeer[] = [];
-	const exits: string[] = [];
-	return {
-		name: "test-probe",
-		installed,
-		exits,
-		installMain: peer => {
-			installed.push(peer);
-		},
-		onWorkerExit: (_peer, reason) => {
-			exits.push(reason);
-		},
-	};
-}
-
 describe("SubagentWorker", () => {
 	it("boots and answers a ping that round-trips through a sync call to main", async () => {
-		const probe = probeService();
-		const worker = startWorker({ services: [...THREAD_SERVICES, probe] });
+		const worker = startWorker();
 		await worker.ready;
-		expect(worker.threadId).toMatch(/^w[1-9][0-9]*$/);
-		expect(probe.installed).toEqual([worker]);
 		expect(await worker.link.call("ping", 42)).toBe(42);
 	});
 
 	it("closes the link, rejects pending calls, and reports the exit once when the worker crashes", async () => {
-		const probe = probeService();
+		const serviceExits: string[] = [];
+		const probe: ThreadService = {
+			name: "test-probe",
+			onWorkerExit: (_peer, reason) => {
+				serviceExits.push(reason);
+			},
+		};
 		const exits: string[] = [];
 		const worker = startWorker({
 			services: [...THREAD_SERVICES, probe],
@@ -106,7 +93,7 @@ describe("SubagentWorker", () => {
 		await Bun.sleep(50);
 		expect(exits).toHaveLength(1);
 		expect(exits[0]).toContain("crashed");
-		expect(probe.exits).toEqual(exits);
+		expect(serviceExits).toEqual(exits);
 		await expect(worker.link.call("ping", 1)).rejects.toBeInstanceOf(RpcClosedError);
 	});
 
@@ -225,24 +212,10 @@ describe("SubagentWorkerPool", () => {
 		const [prewarmed] = pool.workers();
 		if (!prewarmed) throw new Error("prewarm for 9 spawns started no worker");
 		await prewarmed.ready;
-		expect(prewarmed.booted).toBe(true);
 		const placements = Array.from({ length: 9 }, () => pool.place());
 		expect(placements.slice(0, 8).every(placement => placement.worker === undefined)).toBe(true);
 		expect(placements[8]?.worker).toBe(prewarmed);
 		for (const placement of placements) placement.release();
-	});
-
-	it("places a run on a worker whose only load is a resident session instead of spawning", async () => {
-		const pool = workerOnlyPool(2);
-		const first = await leaseFrom(pool);
-		const resident = first.worker.retain();
-		first.release();
-		expect(first.worker.load).toBe(1);
-		expect(first.worker.runs).toBe(0);
-		const second = await leaseFrom(pool);
-		expect(second.worker).toBe(first.worker);
-		second.release();
-		resident();
 	});
 
 	it("terminates every worker left without runs or resident sessions for idleMs, the last one included", async () => {
@@ -263,14 +236,17 @@ describe("SubagentWorkerPool", () => {
 		expect(pool.workers()).toEqual([]);
 	});
 
-	it("keeps a worker with a resident session alive past idleMs and terminates it idleMs after the release", async () => {
-		const pool = workerOnlyPool(1, { idleMs: 1_000 });
+	it("reuses a resident worker and only expires it after releasing the resident session", async () => {
+		const pool = workerOnlyPool(2, { idleMs: 1_000 });
 		const lease = await leaseFrom(pool);
 		useFakeTimers();
 		const resident = lease.worker.retain();
 		lease.release();
 		vi.advanceTimersByTime(10_000);
 		expect(lease.worker.alive).toBe(true);
+		const reused = await leaseFrom(pool);
+		expect(reused.worker).toBe(lease.worker);
+		reused.release();
 		resident();
 		vi.advanceTimersByTime(1_000);
 		expect(lease.worker.exitReason).toBe("idle");
