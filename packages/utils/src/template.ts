@@ -91,7 +91,7 @@ export interface Rendered {
 	readonly marks: readonly TemplateMark[];
 }
 
-type BinaryOp = "or" | "and" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "~" | "+" | "-";
+type BinaryOp = "??" | "or" | "and" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "~" | "+" | "-";
 
 type Expr = { at: number } & (
 	| { t: "literal"; value: unknown }
@@ -114,7 +114,18 @@ type Node =
 	/** `indent` is set when the tag stands alone on its line: the value is laid out as a block. */
 	| { t: "output"; expr: Expr; code: string; at: number; indent?: string }
 	| { t: "if"; branches: { test: Expr; body: Node[] }[]; otherwise: Node[] }
-	| { t: "for"; targets: string[]; iterable: Expr; filter?: Expr; body: Node[]; otherwise: Node[]; at: number }
+	| {
+			t: "for";
+			targets: string[];
+			iterable: Expr;
+			filter?: Expr;
+			separator?: Expr;
+			body: Node[];
+			otherwise: Node[];
+			at: number;
+			openingEdge?: boolean;
+			closingEdge?: boolean;
+	  }
 	| { t: "set"; name: string; expr?: Expr; body: Node[] }
 	| { t: "filter"; name: string; args: Expr[]; body: Node[]; at: number }
 	| { t: "block"; name: string; body: Node[] };
@@ -123,7 +134,7 @@ type Token =
 	| { kind: "text"; value: string }
 	| { kind: "comment" }
 	| { kind: "output"; code: string; at: number; open: number; end: number }
-	| { kind: "statement"; code: string; at: number };
+	| { kind: "statement"; code: string; at: number; open: number; end: number };
 
 const NON_BLANK = /\S/;
 const RAW_END = /\{%-?\s*endraw\s*-?%\}/g;
@@ -189,7 +200,7 @@ function lex(source: string): Token[] {
 			cursor = end.index + end[0].length;
 			trimNext = end[0].endsWith("-%}");
 			tokens.push({ kind: "comment" });
-		} else tokens.push({ kind: "statement", code, at });
+		} else tokens.push({ kind: "statement", code, at, open, end: cursor });
 	}
 	return tokens;
 }
@@ -197,7 +208,7 @@ function lex(source: string): Token[] {
 type ExprToken = { type: "number" | "name" | "string" | "op"; value: string; at: number };
 
 const EXPR_TOKEN =
-	/\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(==|!=|<=|>=|[()[\]{},:.|~+\-<>=]))/y;
+	/\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\?\?|==|!=|<=|>=|[()[\]{},:.|~+\-<>=]))/y;
 const COMPARISONS: Record<string, true> = { "==": true, "!=": true, "<": true, "<=": true, ">": true, ">=": true };
 const KEYWORDS: Record<string, true> = { and: true, or: true, not: true, in: true, is: true, if: true, else: true };
 const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r" };
@@ -279,14 +290,19 @@ class TagParser {
 	}
 
 	expression(): Expr {
-		const value = this.or();
+		const value = this.coalesce();
 		if (!this.eatName("if")) return value;
-		const test = this.or();
+		const test = this.coalesce();
 		const alternate = this.eatName("else") ? this.expression() : undefined;
 		return { t: "conditional", test, consequent: value, alternate, at: value.at };
 	}
 
 	/** Expression without a trailing `x if c else y`, as a `for` iterable needs. */
+	coalesce(): Expr {
+		const left = this.or();
+		return this.eatOp("??") ? { t: "binary", op: "??", left, right: this.coalesce(), at: left.at } : left;
+	}
+
 	or(): Expr {
 		let left = this.#and();
 		while (this.eatName("or")) left = { t: "binary", op: "or", left, right: this.#and(), at: left.at };
@@ -429,6 +445,22 @@ function standaloneIndent(source: string, open: number, end: number): string | u
 	return /^[ \t]*/.exec(before)![0];
 }
 
+/** Remove only the source lines occupied by the boundary tags, never rendered values. */
+function trimLoopStart(node: Node & { t: "for" }): void {
+	if (!node.openingEdge) return;
+	const first = node.body.find(part => part.t !== "comment");
+	if (first?.t === "text") first.value = first.value.replace(/^[ \t]*\r?\n/, "");
+}
+
+function trimLoopEnd(node: Node & { t: "for" }, source: string, open: number, end: number): void {
+	if (standaloneIndent(source, open, end) === undefined) return;
+	const last = node.body.findLast(part => part.t !== "comment");
+	if (last?.t !== "text") return;
+	const trimmed = last.value.replace(/\r?\n[ \t]*$/, "");
+	node.closingEdge = trimmed.length !== last.value.length;
+	last.value = trimmed;
+}
+
 type OpenTag = { tag: "if" | "for" | "set" | "filter" | "block"; node: Node; parent: Node[]; at: number };
 
 function parse(source: string): Node[] {
@@ -471,15 +503,19 @@ function parse(source: string): Node[] {
 				if ((top?.t !== "if" && top?.t !== "for") || target === top.otherwise) {
 					parser.fail("`else` outside `if` or `for`", at);
 				}
+				if (top.t === "for" && top.separator) trimLoopEnd(top, source, token.open, token.end);
 				target = top.otherwise;
 			} else if (parser.eatName("for")) {
 				const targets = [parser.name()];
 				if (parser.eatOp(",")) targets.push(parser.name());
 				if (!parser.eatName("in")) parser.fail("Expected `in`");
-				const iterable = parser.or();
+				const iterable = parser.coalesce();
 				const filter = parser.eatName("if") ? parser.expression() : undefined;
+				const separator = parser.eatName("sep") ? parser.expression() : undefined;
 				const body: Node[] = [];
-				open("for", { t: "for", targets, iterable, filter, body, otherwise: [], at }, body);
+				const openingEdge =
+					separator !== undefined && standaloneIndent(source, token.open, token.end) !== undefined;
+				open("for", { t: "for", targets, iterable, filter, separator, body, otherwise: [], at, openingEdge }, body);
 			} else if (parser.eatName("set")) {
 				const name = parser.name();
 				if (parser.eatOp("=")) target.push({ t: "set", name, expr: parser.expression(), body: [] });
@@ -493,9 +529,16 @@ function parse(source: string): Node[] {
 			} else if (parser.eatName("block")) {
 				const body: Node[] = [];
 				open("block", { t: "block", name: parser.name(), body }, body);
+			} else if (parser.eatName("slot")) {
+				target.push({ t: "block", name: parser.name(), body: [] });
 			} else if (parser.eatName("endif")) close("if", at);
-			else if (parser.eatName("endfor")) close("for", at);
-			else if (parser.eatName("endset")) close("set", at);
+			else if (parser.eatName("endfor")) {
+				if (top?.t === "for" && top.separator) {
+					if (target === top.body) trimLoopEnd(top, source, token.open, token.end);
+					trimLoopStart(top);
+				}
+				close("for", at);
+			} else if (parser.eatName("endset")) close("set", at);
 			else if (parser.eatName("endfilter")) close("filter", at);
 			else if (parser.eatName("endblock")) {
 				close("block", at);
@@ -549,6 +592,7 @@ class Writer {
 	#output = false;
 	#pendingBlank = false;
 	#fence?: string;
+	#placed = false;
 
 	/** Whether the next text starts a line. */
 	get atLineStart(): boolean {
@@ -566,6 +610,7 @@ class Writer {
 	}
 
 	#append(text: string, literal: boolean): void {
+		this.#placed = false;
 		this.#valueEndsLine = false;
 		if (!this.#text && NON_BLANK.test(text)) {
 			this.#text = true;
@@ -638,6 +683,8 @@ class Writer {
 
 	/** Append template text. */
 	text(text: string): void {
+		if (!text) return;
+		this.#placed = false;
 		let start = 0;
 		for (;;) {
 			const newline = text.indexOf("\n", start);
@@ -653,6 +700,7 @@ class Writer {
 
 	/** Append an interpolated value inline. */
 	value(value: string): void {
+		this.#placed = false;
 		let start = 0;
 		for (;;) {
 			const newline = value.indexOf("\n", start);
@@ -664,6 +712,27 @@ class Writer {
 			this.#endValueLine();
 			start = newline + 1;
 		}
+	}
+
+	/** A placed block already ended its last line; its first separator newline joins the next line. */
+	separator(value: string): void {
+		if (this.#placed) {
+			this.#placed = false;
+			this.#pendingBlank = false;
+			if (value.startsWith("\n")) value = value.slice(1);
+			else if (value && this.lines.length) {
+				const newline = value.indexOf("\n");
+				const prefix = newline < 0 ? value : value.slice(0, newline);
+				this.lines[this.lines.length - 1] += prefix;
+				value = newline < 0 ? "" : value.slice(newline + 1);
+			}
+		} else if (value.startsWith("\n") && (this.#text || this.#valueEnd > 0)) {
+			// The separator closes this authored line; still recognize a heading or fence.
+			this.#endLine();
+			this.#valueEndsLine = true;
+			value = value.slice(1);
+		}
+		this.value(value);
 	}
 
 	/**
@@ -726,6 +795,7 @@ class Writer {
 		}
 		this.#pendingBlank = true;
 		this.#valueEndsLine = false;
+		this.#placed = true;
 	}
 
 	/** Insert uninterpreted text as a block; it cannot change heading or fence state. */
@@ -737,6 +807,7 @@ class Writer {
 		for (const line of text.split("\n")) this.lines.push(line);
 		this.#pendingBlank = true;
 		this.#valueEndsLine = false;
+		this.#placed = true;
 	}
 
 	/** Flush the final line and rebase layout metadata when a section disappears. */
@@ -980,6 +1051,7 @@ function binary(expr: Expr & { t: "binary" }, scope: Scope, context: RenderConte
 	const left = evaluate(expr.left, scope, context);
 	if (expr.op === "and") return isTruthy(left) ? evaluate(expr.right, scope, context) : left;
 	if (expr.op === "or") return isTruthy(left) ? left : evaluate(expr.right, scope, context);
+	if (expr.op === "??") return left == null ? evaluate(expr.right, scope, context) : left;
 	const right = evaluate(expr.right, scope, context);
 	switch (expr.op) {
 		case "==":
@@ -1120,9 +1192,34 @@ function renderNodes(nodes: Node[], scope: Scope, writer: Writer, context: Rende
 					});
 				}
 				if (items.length === 0) renderNodes(node.otherwise, scope, writer, context);
+				let separator: string | undefined;
+				let separatorTail = "";
+				let rendered = false;
+				let pendingItem: unknown;
+				let pendingStart = -1;
 				for (let index = 0; index < items.length; index++) {
 					if (!(index in items)) continue;
 					const item = items[index];
+					if (rendered && node.separator) {
+						if (separator === undefined) {
+							const value = evaluate(node.separator, scope, context);
+							if (typeof value !== "string")
+								throw new TemplateError(
+									`Loop separator must be a string, got ${describe(value)}`,
+									context.source,
+									node.separator.at,
+								);
+							separator = value;
+							if (value.startsWith("\n")) separatorTail = value.slice(1);
+						}
+						if (pendingStart >= 0 && separator.startsWith("\n")) {
+							writer.separator("\n");
+							context.marks.push({ item: pendingItem, start: pendingStart, end: writer.lines.length });
+							writer.value(separatorTail);
+						} else writer.separator(separator);
+						pendingStart = -1;
+					}
+					rendered = true;
 					const vars: Record<string, unknown> = {
 						loop: {
 							index: index + 1,
@@ -1138,7 +1235,14 @@ function renderNodes(nodes: Node[], scope: Scope, writer: Writer, context: Rende
 					renderNodes(node.body, new Scope(vars, scope), writer, context);
 					writer.statement();
 					if (start >= 0 && writer.atLineStart) context.marks.push({ item, start, end: writer.lines.length });
+					else if (start >= 0 && node.separator) {
+						pendingItem = item;
+						pendingStart = start;
+					}
 				}
+				if (rendered && node.closingEdge) writer.text("\n");
+				if (pendingStart >= 0 && writer.atLineStart)
+					context.marks.push({ item: pendingItem, start: pendingStart, end: writer.lines.length });
 				writer.statement();
 				break;
 			}
@@ -1213,7 +1317,7 @@ function signature(nodes: readonly Node[]): Signature {
 				if (expr.alternate) visit(expr.alternate, locals, guarded, required);
 				break;
 			case "binary":
-				if (expr.op === "or") {
+				if (expr.op === "or" || expr.op === "??") {
 					visit(expr.left, locals, guarded, false);
 					visit(expr.right, locals, guarded, required);
 				} else if (expr.op === "and") {
@@ -1256,6 +1360,7 @@ function signature(nodes: readonly Node[]): Signature {
 				}
 				case "for": {
 					visit(node.iterable, locals, guarded, required);
+					if (node.separator) visit(node.separator, locals, guarded, false);
 					const loop = new Set(locals);
 					for (const name of node.targets) loop.add(name);
 					if (node.filter) visit(node.filter, loop, guarded, false);

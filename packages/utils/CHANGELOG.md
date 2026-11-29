@@ -9,6 +9,7 @@
 ### Added
 
 - Added `prompt.fragment`, `prompt.doc` and named `{% block %}` anchors for composing prompts from fragments, plus `prompt.filter` for custom template filters.
+- Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
 

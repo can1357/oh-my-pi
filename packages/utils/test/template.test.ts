@@ -21,6 +21,20 @@ describe("language", () => {
 		expect(render(source, { tools: [tools[0]] })).toBe("none");
 	});
 
+	it("puts a separator between filtered iterations, not around them or the else arm", () => {
+		const source =
+			'[{% for delimiter in items if delimiter != "skip" sep delimiter %}{{ delimiter }}{% else %}none{% endfor %}]';
+		const delimiter = "/";
+		expect(render(source, { items: ["skip", "a", "skip", "b", "skip"], delimiter })).toBe("[a/b]");
+		expect(render(source, { items: ["skip", "a"] })).toBe("[a]");
+		expect(render(source, { items: ["skip"] })).toBe("[none]");
+	});
+
+	it("reports an invalid separator at its source line", () => {
+		const source = "Heading\n{% for item in items sep false %}{{ item }}{% endfor %}";
+		expect(() => render(source, { items: ["a", "b"] })).toThrow(/separator.*string.*line 2/is);
+	});
+
 	it("iterates object entries with two loop names", () => {
 		expect(render("{% for key, value in env %}{{ key }}={{ value }};{% endfor %}", { env: { a: 1, b: 2 } })).toBe(
 			"a=1;b=2;",
@@ -55,6 +69,14 @@ describe("language", () => {
 		expect(render(source, { xs: ["a", "b"], s: "x", empty: "", obj: { a: [1] } })).toBe(
 			'a / b|a, b|1 item|3 items|(x)|{"a":[1]}|fallback',
 		);
+	});
+
+	it("coalesces only nullish values without evaluating unused fallbacks", () => {
+		const source =
+			'{{ zero ?? (bad + 1) }}|{{ disabled ?? "yes" }}|{{ empty ?? "text" }}|{{ missing ?? nil ?? "fallback" }}';
+		expect(render(source, { zero: 0, disabled: false, empty: "", nil: null })).toBe("0|false||fallback");
+		expect(render('{{ 0 ?? false or "fallback" if enabled else "off" }}', { enabled: true })).toBe("0");
+		expect(render('{{ 0 ?? false or "fallback" if enabled else "off" }}')).toBe("off");
 	});
 
 	it("captures text with set without writing to the caller's params", () => {
@@ -137,6 +159,13 @@ describe("layout", () => {
 		const source = "{% for x in xs %}\n# {{ x }}\nbody\n\n{% endfor %}\nend";
 		expect(render(source, { xs: ["a", "b"] })).toBe("# a\nbody\n\n# b\nbody\n\nend");
 		expect(render("{% for x in xs %}\n# {{ x }}\n\n{% endfor %}", { xs: ["a", "b"] })).toBe("# a\n\n# b");
+	});
+
+	it("joins a standalone loop body without the tag line breaks", () => {
+		const source = '[\n{% for item in items sep "/" %}\n`{{ item }}`\n{% endfor %}\n]';
+		expect(render(source, { items: ["a", "b"] })).toBe("[\n`a`/`b`\n]");
+		const withComments = '[\n{% for item in items sep "/" %}{# open #}\n`{{ item }}`\n{# close #}{% endfor %}\n]';
+		expect(render(withComments, { items: ["a", "b"] })).toBe("[\n`a`/`b`\n]");
 	});
 
 	it("keeps the lines inside a value verbatim", () => {

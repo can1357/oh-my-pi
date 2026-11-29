@@ -31,20 +31,21 @@ Before changes in these directories, MUST read:
 Context files above auto-loaded. NEVER `grep`/`glob` for `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or similar agent/context files: relevant files already in context; others noise.
 {% endif %}
 
-{% if includeWorkspaceTree %}
-{% if workspaceTree.rendered %}
+{% if includeWorkspaceTree and workspaceTree.rendered %}
 <workspace-tree>
 Working-directory layout: newest mtime first; depth ≤ 3.
 {{workspaceTree.rendered}}
-{% if workspaceTree.truncated %}
-{% if "glob" in tools %}{% if "read" in tools %}Some entries elided to shorten tree — use `{{toolRefs.glob}}`/`{{toolRefs.read}}` to drill in.{% endif %}{% endif %}
+{% if workspaceTree.truncated and "glob" in tools and "read" in tools %}
+Some entries elided to shorten tree — use `{{toolRefs.glob}}`/`{{toolRefs.read}}` to drill in.
 {% endif %}
 </workspace-tree>
 {% endif %}
-{% endif %}
 {% if additionalWorkspaceRoots %}
 <workspace-roots>
-Additional workspace directories. This CURRENT workspace state supersedes workspace changes mentioned earlier in the conversation. {% if "read" in tools or "grep" in tools or "glob" in tools or "edit" in tools %}Use absolute paths under these roots to {% if "read" in tools %}`{{toolRefs.read}}`{% endif %}{% if "grep" in tools %}{% if "read" in tools %}/{% endif %}`{{toolRefs.grep}}`{% endif %}{% if "glob" in tools %}{% if "read" in tools or "grep" in tools %}/{% endif %}`{{toolRefs.glob}}`{% endif %}{% if "edit" in tools %}{% if "read" in tools or "grep" in tools or "glob" in tools %}/{% endif %}`{{toolRefs.edit}}`{% endif %}.{% endif %} Manage with `/add-dir` and `/remove-dir`; `/dirs` lists them.
+{% set pathTools %}
+{% for name in ["read", "grep", "glob", "edit"] if name in tools sep "/" %}`{{ toolRefs[name] }}`{% endfor %}
+{% endset %}
+Additional workspace directories. This CURRENT workspace state supersedes workspace changes mentioned earlier in the conversation. {% if pathTools %}Use absolute paths under these roots to {{ pathTools }}. {% endif %}Manage with `/add-dir` and `/remove-dir`; `/dirs` lists them.
 {% for workspace_root in additionalWorkspaceRoots %}
 - {{ workspace_root }}
 {% endfor %}
@@ -66,4 +67,4 @@ Additional workspace directories. This CURRENT workspace state supersedes worksp
 {% endif %}
 </critical>
 
-{% block append %}{% endblock %}
+{% slot append %}
