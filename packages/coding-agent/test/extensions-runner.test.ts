@@ -448,6 +448,19 @@ describe("ExtensionRunner", () => {
 			await runner.emitContext([]);
 			expect(errors).toMatchObject([{ event: "context", error: expect.stringContaining("Handler error!") }]);
 		});
+
+		it("drops and reports messages a handler returns without valid content (#20910)", async () => {
+			const { runner, errors } = await setup({
+				"malformed.ts": ext(
+					`pi.on("context", event => ({ messages: [...event.messages, { role: "user", text: "no content", timestamp: 2 }] }));`,
+				),
+			});
+			const kept = { role: "user" as const, content: "kept", timestamp: 1 };
+			expect(await runner.emitContext([kept])).toEqual([kept]);
+			expect(errors).toMatchObject([
+				{ event: "context", error: expect.stringContaining("1 message(s) without valid content") },
+			]);
+		});
 	});
 
 	describe("assistant text renderers and links", () => {
