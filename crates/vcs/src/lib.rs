@@ -349,7 +349,6 @@ mod tests {
 	fn run_git(root: &Path, args: &[&str]) -> String {
 		let output = Command::new("git")
 			.current_dir(root)
-			.env("GIT_CONFIG_GLOBAL", "/dev/null")
 			.args(args)
 			.output()
 			.unwrap();
