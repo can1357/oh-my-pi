@@ -69,7 +69,10 @@ describe("session listing scan cache", () => {
 			writeSession(storage, older, "still resumable");
 			clock.mockReturnValue(2);
 			for (let i = 0; i < 64; i++) {
-				storage.writeTextSync(`${SESSION_DIR}/${i}.jsonl`, `${JSON.stringify({ type: "session", id: `stub-${i}` })}\n`);
+				storage.writeTextSync(
+					`${SESSION_DIR}/${i}.jsonl`,
+					`${JSON.stringify({ type: "session", id: `stub-${i}` })}\n`,
+				);
 			}
 		} finally {
 			clock.mockRestore();
