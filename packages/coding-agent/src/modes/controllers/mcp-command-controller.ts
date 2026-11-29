@@ -104,6 +104,12 @@ const fg = (color: string, text: string): string => currentTheme().fg(color, tex
 const sym = (key: string): string => currentTheme().symbols.symbol(key);
 const dimSuffix = (text: string | undefined): string => (text ? ` ${fg("dim", text)}` : "");
 
+function appendReportSection(lines: string[], header: string, rows: string[]): void {
+	lines.push(header);
+	for (const row of rows) lines.push(row);
+	lines.push("");
+}
+
 /** Connection state label colored success / muted / `disconnectedTone`. */
 function stateLabel(state: ConnectionState, labels: Record<ConnectionState, string>, disconnectedTone = "warning") {
 	return fg(state === "connected" ? "success" : state === "connecting" ? "muted" : disconnectedTone, labels[state]);
@@ -701,7 +707,7 @@ export class MCPCommandController {
 
 		const lines: string[] = [];
 		const section = (title: string, detail: string, rows: string[]): void => {
-			if (rows.length > 0) lines.push(fg("accent", title) + fg("muted", detail), ...rows, "");
+			if (rows.length > 0) appendReportSection(lines, fg("accent", title) + fg("muted", detail), rows);
 		};
 		const runtimeOf = (name: string): string => {
 			const text = describeServerRuntime(manager?.getServerRuntime(name));
@@ -1103,7 +1109,7 @@ export class MCPCommandController {
 			const rows = render(name);
 			if (!rows) continue;
 			hasAny = true;
-			lines.push(`${fg("accent", name)}:`, ...rows, "");
+			appendReportSection(lines, `${fg("accent", name)}:`, rows);
 		}
 		if (!hasAny) lines.push(fg("muted", empty));
 		this.#showReport(title, lines.join("\n"));

@@ -94,7 +94,9 @@ function guestAskHelpText(enterAction: string, extra = ""): string {
 const ASK_OTHER_OPTION = "Other (type your own)";
 const ASK_CHAT_OPTION = "Chat about this";
 const ASK_NEXT_OPTION = "Next →";
-const ASK_TOGGLE_HELP = guestAskHelpText("toggle", `${ASK_NEXT_OPTION} continue  `);
+function guestToggleHelpText(): string {
+	return guestAskHelpText("toggle", `${ASK_NEXT_OPTION} continue  `);
+}
 /** The guest's row leaving a `<booldeck>` card unanswered. */
 const ASK_SKIP_CARD_OPTION = "Skip";
 /** What an inline ask warns while sending the composer's draft would skip it. */
@@ -674,7 +676,7 @@ export class ExtensionUiController {
 		const normalized = normalizeDialogQuestions(questions);
 		return this.#raceGuest(
 			dialogOptions?.signal,
-			signal => this.#showLocalAskDialog(normalized, { ...dialogOptions, signal }),
+			signal => this.#showLocalAskDialog(normalized, signal, dialogOptions),
 			(host, signal) => this.#runGuestAskDialog(host, normalized, signal),
 		);
 	}
@@ -692,12 +694,10 @@ export class ExtensionUiController {
 		const form = parseHtmlForm(html);
 		return this.#raceGuest(
 			dialogOptions?.signal,
-			signal => {
-				const options = { ...dialogOptions, signal };
-				return form.cards.length > 0
-					? this.#showLocalSwipeDeck(form, options)
-					: this.#showLocalFormDialog(form, options);
-			},
+			signal =>
+				form.cards.length > 0
+					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
+					: this.#showLocalFormDialog(form, signal, dialogOptions),
 			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
 	}
@@ -840,14 +840,15 @@ export class ExtensionUiController {
 
 	#showLocalFormDialog(
 		form: HtmlForm,
-		dialogOptions: ExtensionUIDialogOptions,
+		signal: AbortSignal | undefined,
+		dialogOptions: ExtensionUIDialogOptions = {},
 	): Promise<ExtensionFormDialogResult | undefined> {
 		const first = form.fields.find(field => field.name);
 		const prompt = {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, dialogOptions.signal, settle => {
+		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
 			const model = new HtmlFormModel(
 				form,
 				{
@@ -912,7 +913,7 @@ export class ExtensionUiController {
 			return () => {
 				stopNotePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
-				if (dialogOptions.signal?.aborted) {
+				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.data(), model.notes());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
@@ -924,13 +925,14 @@ export class ExtensionUiController {
 	/** A `<booldeck>` deck in the composer's place ({@link SwipeDeckDialog}). */
 	#showLocalSwipeDeck(
 		form: HtmlForm,
-		dialogOptions: ExtensionUIDialogOptions,
+		signal: AbortSignal | undefined,
+		dialogOptions: ExtensionUIDialogOptions = {},
 	): Promise<ExtensionFormDialogResult | undefined> {
 		const prompt = {
 			kind: "question",
 			msg: cardQuestion(form.cards[0]!),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, dialogOptions.signal, settle => {
+		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
 			const model = new SwipeDeckModel(
 				form,
 				{
@@ -962,7 +964,7 @@ export class ExtensionUiController {
 			);
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
-				if (dialogOptions.signal?.aborted) {
+				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.data(), []);
 					if (given) dialogOptions.onAbandon?.(given);
 				}
@@ -1065,7 +1067,7 @@ export class ExtensionUiController {
 						selectionMarker: "checkbox",
 						checkedIndices,
 						markableCount: rows.length,
-						helpText: ASK_TOGGLE_HELP,
+						helpText: guestToggleHelpText(),
 					}
 				: {
 						kind: "select",
@@ -1143,11 +1145,12 @@ export class ExtensionUiController {
 
 	#showLocalAskDialog(
 		questions: ExtensionAskDialogQuestion[],
-		dialogOptions: ExtensionUIDialogOptions,
+		signal: AbortSignal | undefined,
+		dialogOptions: ExtensionUIDialogOptions = {},
 	): Promise<ExtensionAskDialogResult | undefined> {
 		type PromptAnswer = AskDialogPromptValue | AskDialogPromptDraft | undefined;
 		const prompt = { kind: "question", msg: questions[0]?.question } as const;
-		return this.#presentDialog<ExtensionAskDialogResult>(prompt, dialogOptions.signal, settle => {
+		return this.#presentDialog<ExtensionAskDialogResult>(prompt, signal, settle => {
 			let promptEditor: OverlayHandle | undefined;
 			let promptResolve: ((value: PromptAnswer) => void) | undefined;
 			let closed = false;
@@ -1320,7 +1323,7 @@ export class ExtensionUiController {
 							selected.has(option.label) ? [index] : [],
 						),
 						markableCount,
-						helpText: ASK_TOGGLE_HELP,
+						helpText: guestToggleHelpText(),
 					}
 				: {
 						kind: "select",
@@ -1404,7 +1407,7 @@ export class ExtensionUiController {
 			const thenCancel = (handler: (() => void) | undefined) =>
 				handler &&
 				(() => {
-					handler();
+					handler.call(dialogOptions);
 					settle(undefined);
 				});
 			this.ctx.hookSelector = this.#showEditorAreaDialog(
