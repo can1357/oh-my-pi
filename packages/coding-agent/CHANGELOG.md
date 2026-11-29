@@ -4,7 +4,6 @@
 
 ### Breaking Changes
 
-- Removed the unused `@oh-my-pi/pi-coding-agent/extensibility/plugins/installer` (`installPlugin`, `uninstallPlugin`, `listPlugins`, `linkPlugin`; use `PluginManager`), `ssh/sshfs-mount` (`mountRemote`, `unmountRemote`, `isMounted`, `hasSshfs`) and `security/remediation` (`prepareSecurityRemediationWorkspace`, `assertSecurityRemediationBaselineClean`) modules.
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
 
 ### Added
