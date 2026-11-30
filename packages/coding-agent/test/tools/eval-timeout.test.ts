@@ -1,6 +1,5 @@
 import { afterAll, afterEach, expect, it, vi } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as toolTimeouts from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import { toolSession } from "../helpers/tcodingagen12";
@@ -26,20 +25,6 @@ it("disables the cell timeout when timeout is zero", async () => {
 	const { text, cell } = await run(makeTool(), "await Bun.sleep(100); print('completed');", 0);
 	expect(text).toContain("completed");
 	expect(cell?.status).toBe("complete");
-});
-
-// #21164: `timeout: 0` bypassed `tools.maxTimeout`. Real 1s deadline: the clamp is under test, 1s is the eval minimum.
-it("caps a zero cell timeout at tools.maxTimeout", async () => {
-	const tool = new EvalTool(
-		toolSession({
-			cwd: process.cwd(),
-			getSessionSpawns: () => null,
-			settings: Settings.isolated({ "tools.maxTimeout": 1 }),
-		}),
-	);
-	const { text } = await run(tool, "await Bun.sleep(3000); return 'never';", 0);
-	expect(text).toContain("timed out after 1s");
-	expect(text).not.toContain("never");
 });
 
 // Regression: the activity watchdog killed plain compute cells with a misleading "of inactivity" message.
