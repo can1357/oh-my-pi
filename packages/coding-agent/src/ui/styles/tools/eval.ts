@@ -16,7 +16,8 @@ import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
-import { type EvalStatusEvent, splitEvalOutput } from "../../../tools/details/eval";
+import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
+import type { EvalStatusEvent } from "../../../tools/details/eval";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, shortenPath } from "../../../utils/render-utils";
 import { expandKeyLabel } from "../../keys/hints";
@@ -270,7 +271,7 @@ function cellOutputRows(
 	const inner = frameInner(width);
 	const style = (line: string): string =>
 		theme.fg(cell.status === "error" ? "error" : "toolOutput", replaceTabs(line));
-	const parts = splitEvalOutput(
+	const parts = splitAroundViews(
 		output,
 		cell.views?.filter(entry => entry.view.kind !== "table"),
 	);

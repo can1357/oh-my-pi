@@ -64,6 +64,8 @@ export interface ChromiumLocations {
 	home?: string;
 	/** Linux `$XDG_CONFIG_HOME`. */
 	configHome?: string;
+	/** Windows `%LOCALAPPDATA%`. */
+	localAppData?: string;
 }
 
 /** A browser's user data directory: profiles, `Local State`, and on macOS and Linux `NativeMessagingHosts`. */
@@ -81,7 +83,8 @@ function userDataDirs(options: ChromiumLocations): { definition: BrowserDefiniti
 	if (platform === "darwin") base = path.join(home, "Library", "Application Support");
 	else if (platform === "linux")
 		base = options.configHome ?? (fromEnv("XDG_CONFIG_HOME") || path.join(home, ".config"));
-	else if (platform === "win32") base = fromEnv("LOCALAPPDATA") || path.join(home, "AppData", "Local");
+	else if (platform === "win32")
+		base = options.localAppData ?? (fromEnv("LOCALAPPDATA") || path.join(home, "AppData", "Local"));
 	else return [];
 	return BROWSERS.map(definition => {
 		const relative = platform === "win32" ? `${definition.win}/User Data` : definition[platform];
