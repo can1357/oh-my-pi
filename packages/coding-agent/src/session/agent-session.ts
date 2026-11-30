@@ -230,6 +230,7 @@ import anthropicUsageWrapUpPrompt from "../prompts/system/anthropic-usage-wrap-u
 import autoContinuePrompt from "../prompts/system/auto-continue.md" with { type: "text" };
 import checkpointActiveNoticeTemplate from "../prompts/system/checkpoint-active-notice.md" with { type: "text" };
 import interruptedThinkingTemplate from "../prompts/system/interrupted-thinking.md" with { type: "text" };
+import restoredSubagentsTemplate from "../prompts/system/restored-subagents.md" with { type: "text" };
 import manualContinuePrompt from "../prompts/system/manual-continue.md" with { type: "text" };
 import planModeActivePrompt from "../prompts/system/plan-mode-active.md" with { type: "text" };
 import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" with { type: "text" };
@@ -425,6 +426,8 @@ import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	type ContinuingSubagents,
+	continuingFromLastBatch,
 	recordSessionActivation,
 	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -457,6 +460,7 @@ import {
 	type HookMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
+	RESTORED_SUBAGENTS_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
@@ -2825,6 +2829,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let hasDelivery = false;
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
+			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
+			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
 				if (message) hasDelivery = true;
@@ -3157,6 +3163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
 			waitForIdle: () => this.waitForIdle(),
@@ -10316,7 +10323,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Pending tool-roster and tool command deltas accompany the next user-authored
-			// prompt, never an agent-initiated continuation. Reserve their pre-user
+			// prompt (or the run's next step boundary, see `takeStepNotices`), never an
+			// agent-initiated continuation. Reserve their pre-user
 			// position now. Non-consuming previews count toward pre-prompt context
 			// maintenance, while the live deltas are consumed only after maintenance:
 			// promotion/summary can rebuild the base prompt and clear a roster delta
@@ -10434,15 +10442,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#tools.takePendingToolRosterNotice({ baseDelivered: baseToolCommandCatalogDelivered })
 				: undefined;
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
+			const mcpInstructionsNotice = isUserQueuedMessage(message)
+				? this.#tools.takeMcpInstructionsNotice()
+				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
-			if (toolCommandMountNotice || toolRosterNotice || evalPreludeNotice || sessionAgentNotice || skillNotice) {
+			if (
+				toolCommandMountNotice ||
+				toolRosterNotice ||
+				evalPreludeNotice ||
+				mcpInstructionsNotice ||
+				sessionAgentNotice ||
+				skillNotice
+			) {
 				messages.splice(
 					toolCommandMountNoticeIndex,
 					0,
 					...(toolCommandMountNotice ? [toolCommandMountNotice] : []),
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
+					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
 					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 				);
@@ -14366,8 +14385,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Retry the last failed assistant turn when the session is idle. */
-	async retry(): Promise<boolean> {
-		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure);
+	retry(): Promise<boolean> {
+		return this.#retry();
+	}
+
+	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
 		if (didRetry) this.#advisors.autoResumeSuppressed = false;
@@ -14382,13 +14405,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * its unfinished tool calls get "outcome unknown" results and an interrupted-turn
 	 * abort ends it. That turn is then retried as `/retry` does: a batch whose every
 	 * call was cut off runs again, otherwise the model answers from where the
-	 * transcript stops. A turn that finished, failed, or the user interrupted stays
-	 * as it is.
+	 * transcript stops. A batch holding a call whose subagents go on as background
+	 * jobs (`continuing`) never runs again; a hidden notice names those subagents
+	 * instead. A turn that finished, failed, or the user interrupted stays as it is.
 	 *
 	 * @returns whether a continuation was scheduled; false while a turn runs, without
 	 * a model, or with nothing left unfinished.
 	 */
-	async restoreInterruptedTurn(): Promise<boolean> {
+	async restoreInterruptedTurn(continuing: ContinuingSubagents = {}): Promise<boolean> {
 		const branch = this.sessionManager.getBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
@@ -14403,7 +14427,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.sessionManager.appendMessage(abort);
 			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
 		}
-		const restored = await this.retry();
+		const ids = continuingFromLastBatch(branch, continuing);
+		if (ids.length > 0) {
+			this.#appendCustomMessage({
+				role: "custom",
+				customType: RESTORED_SUBAGENTS_MESSAGE_TYPE,
+				content: prompt.render(restoredSubagentsTemplate, { ids }),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+		}
+		const restored = await this.#retry({ replayTools: ids.length === 0 });
 		if (restored && this.#asyncJobManager) {
 			restoreTerminatedBashJobs(branch, this.#asyncJobManager, this.getAgentId());
 		}
@@ -16317,6 +16352,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
 		return this.#stats.getContextUsage(options);
+	}
+
+	/** Whether `model` reads history behind a native compaction that its window cannot hold. */
+	switchOverrunsNativeCompaction(model: Model): boolean {
+		return this.#maintenance.overrunsNativeCompaction(model);
 	}
 
 	/**
