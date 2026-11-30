@@ -285,7 +285,10 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promise<MCPNamespaceValue> {
 	const request = parseMCPNamespaceCall(args);
 	const tool = resolveSessionTool(options, request.tool, request.args);
-	if (!isEvalNamespaceTool(tool)) throw new ToolError(`${request.label} is not an MCP namespace method`);
+	if (!isEvalNamespaceTool(tool)) {
+		recordRefusedCall(options, request.tool, request.args);
+		throw new ToolError(`${request.label} is not an MCP namespace method`);
+	}
 	const { result } = await runSessionTool(tool, request.args, options);
 	try {
 		const value = await mcpNamespaceValue(request.label, result, options.session.localProtocolOptions ?? {});
@@ -315,11 +318,19 @@ export function recordCellToolCall(
 	);
 }
 
-/** The arguments as the model's JSON would carry them: a BigInt becomes its decimal string. */
+/**
+ * The arguments as the model's JSON would carry them: a BigInt becomes its decimal string. A value JSON cannot carry
+ * (a cycle) is recorded as its string form instead: recording runs after the call succeeded and must not turn that
+ * success into an error.
+ */
 function wireArguments(args: unknown): ToolCall["arguments"] {
-	return JSON.parse(
-		JSON.stringify(args ?? null, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
-	);
+	try {
+		return JSON.parse(
+			JSON.stringify(args ?? null, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
+		);
+	} catch {
+		return { value: String(args) };
+	}
 }
 
 /** Records a call that never reached its tool: the name resolved to nothing, or the tool refused the bridge. */
@@ -385,6 +396,7 @@ async function runSessionTool(
 			? validatedArgs.content
 			: undefined;
 	if (reply !== undefined && !options.onReply) {
+		recordRefusedCall(options, name, validatedArgs);
 		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
 		throw new ToolError(NO_REPLY_SINK);
 	}

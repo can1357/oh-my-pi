@@ -218,9 +218,17 @@ export class LoopGuards {
 		this.#host = host;
 	}
 
-	/** Marks a model turn as running. */
+	/** Marks a model turn as running; a repetition left queued by an earlier turn that never recorded is dropped. */
 	startTurn(): void {
 		this.#turnActive = true;
+		this.#cellCallDetection = undefined;
+	}
+
+	/**
+	 * Marks the turn as over. Called on `turn_end`, which an aborted or errored turn reaches without `recordTurn`.
+	 */
+	endTurn(): void {
+		this.#turnActive = false;
 	}
 
 	/** Records a completed turn and injects a redirect when calls repeat. */
@@ -246,8 +254,13 @@ export class LoopGuards {
 			result && { toolCallId: call.id, content: result.content, useless: result.useless },
 		);
 		if (!detection) return;
-		if (this.#turnActive) this.#cellCallDetection ??= detection;
-		else this.#host.agent.appendMessage(this.#toolCallLoopRedirectMessage(detection));
+		if (this.#turnActive) {
+			this.#cellCallDetection ??= detection;
+			return;
+		}
+		// Reset so the streak must build to the threshold again: one redirect per streak, not one per call past it.
+		this.#cellCallLoopGuard.reset();
+		this.#host.agent.appendMessage(this.#toolCallLoopRedirectMessage(detection));
 	}
 
 	/** Feeds a streamed assistant event to the Gemini header-runaway detector. */

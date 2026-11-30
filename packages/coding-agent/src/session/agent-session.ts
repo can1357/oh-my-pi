@@ -5179,6 +5179,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		if (event.type === "turn_end") this.#loopGuards.endTurn();
 		if (event.type === "turn_start") {
 			this.#loopGuards.startTurn();
 			this.#advisors.onPrimaryTurnStart();

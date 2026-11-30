@@ -326,7 +326,7 @@ describe("AgentSession tool-call loop guard", () => {
 			execute: async () => {
 				background = (async () => {
 					await gate;
-					for (let index = 0; index < 3; index++) {
+					for (let index = 0; index < 5; index++) {
 						await callSessionTool(
 							"lookup",
 							{ op: "done", task: "no such task" },
@@ -361,11 +361,68 @@ describe("AgentSession tool-call loop guard", () => {
 		release();
 		await background;
 
+		// Five repeats after the turn ended, threshold 3: one redirect for the streak, not one per call past the threshold.
 		expect(
 			session.agent.state.messages.filter(
 				message => message.role === "custom" && message.customType === "tool-call-loop-redirect",
 			),
 		).toHaveLength(1);
+	});
+
+	it("reports a cyclic cell argument as the tool's refusal and still counts the repeats", async () => {
+		let current: AgentSession | undefined;
+		const errors: string[] = [];
+		const echo: AgentTool = {
+			name: "echo",
+			label: "Echo",
+			description: "Mock echo tool that accepts any value",
+			parameters: type({ "value?": "unknown" }),
+			execute: async () => ({ content: [{ type: "text" as const, text: "echoed" }] }),
+		};
+		const cellSession = cellSessionFor(() => current!, [echo]);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that passes a cyclic object to echo",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				const cyclic: Record<string, unknown> = {};
+				cyclic.self = cyclic;
+				for (let index = 0; index < 3; index++) {
+					try {
+						await callSessionTool("echo", { value: cyclic }, { session: cellSession });
+					} catch (error) {
+						errors.push(error instanceof Error ? error.message : String(error));
+					}
+				}
+				return { content: [{ type: "text" as const, text: "3 attempts" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Done."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+
+		// The bridge's own refusal reaches the cell; the recording failure must not replace it.
+		expect(errors).toHaveLength(3);
+		expect(errors.every(message => !message.includes("cyclic"))).toBe(true);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
 	});
 
 	it("runs a cell call whose arguments are not JSON once, without failing it", async () => {
