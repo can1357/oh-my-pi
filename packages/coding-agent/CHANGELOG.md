@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent revived from its stored session after a restart now starts on the model, thinking level, settings, tools, prompt and wake limits of its spawn, as one revived in memory does.
+- A revived subagent whose stored model is gone, has no credential or cannot run under `task.maxEffort` now resumes on the live parent's model with a warning that names the cause and both models (at that model's lowest effort, with a visible notice, where it cannot run under `task.maxEffort` either), a per-call worker too when its grants and `task.maxEffort` allow that model.
+- An effort set on a live subagent with `agent://<id>/effort` now survives its revive.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

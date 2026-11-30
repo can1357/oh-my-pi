@@ -53,7 +53,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { createSessionDefaults } from "../helpers/session-defaults";
@@ -200,7 +200,7 @@ interface ReviveOwnerOptions {
 	settings?: Settings;
 	sessionAgents?: readonly AgentDefinition[];
 	eventBus?: EventBus;
-	/** Root session model; it grants per-call models only to the root's direct children. */
+	/** Root session model: grants per-call models to direct children, and serves as fallback when a stored model is gone. */
 	model?: Model;
 }
 
@@ -218,7 +218,16 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
 		authStorage: owner.authStorage ?? ({} as never),
-		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
+		// A registry that holds no model and whose discovery finds none: a revive resolves a spawn spec's model there.
+		modelRegistry:
+			owner.modelRegistry ??
+			({
+				authStorage: {},
+				getAll: () => [],
+				refreshInBackground: () => {},
+				awaitBackgroundRefresh: async () => {},
+				hasConfiguredAuth: () => true,
+			} as unknown as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
 		enableLsp: true,
 		eventBus: owner.eventBus,
@@ -537,11 +546,13 @@ describe("persisted subagent revival", () => {
 		expect(created.options?.oauthAccountPools).toEqual(pools.scout);
 	});
 
-	/** A warm registry stub holding exactly `models`. */
+	/** A warm registry stub holding exactly `models`, each with a credential, whose discovery finds no other. */
 	const stubRegistry = (models: Model[]) =>
 		({
 			authStorage: {},
+			refreshInBackground: () => {},
 			awaitBackgroundRefresh: async () => {},
+			hasConfiguredAuth: () => true,
 			getAvailable: () => models,
 			getAll: () => models,
 		}) as unknown as ModelRegistry;
@@ -617,6 +628,34 @@ describe("persisted subagent revival", () => {
 	it.each([
 		{ identity: "mock/coding-router:low", level: Effort.High, available: "coding-router" },
 		{ identity: "mock/coding-router", level: Effort.Low, available: "coding-router:low" },
+	])(
+		"revives $identity on its live parent's model when it is gone, never on its level-shaped sibling",
+		async ({ identity, level, available }) => {
+			const sibling = mockModel(available);
+			const parentModel = mockModel("parent-model");
+			const warn = vi.spyOn(logger, "warn");
+			const created = stubCreate(options => ({ model: options?.model }));
+			const revive = (model: Model | undefined) =>
+				revivePersisted(perCall(identity, level, { resolvedModel: "mock/coding-router:low" }), {
+					modelRegistry: stubRegistry([sibling, parentModel]),
+					model,
+				});
+
+			// The saved model is gone: the worker resumes on its parent's model, which its grants approve, and says so.
+			expect((await revive(parentModel)).model).toBe(parentModel);
+			expect(created.options?.model).toBe(parentModel);
+			expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Model "${identity}" not found`), {
+				subagent: "persisted-restricted",
+				model: "mock/parent-model",
+			});
+			// With no parent model to take, the worker is refused rather than revived on the sibling.
+			created.spy.mockClear();
+			await expect(revive(undefined)).rejects.toBeInstanceOf(PerCallModelError);
+			expect(created.spy).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
 		{ identity: undefined, level: Effort.Low, available: "coding-router" },
 		{ identity: "mock/coding-router", level: undefined, available: "coding-router" },
 		{ identity: undefined, level: undefined, available: "coding-router" },
@@ -684,6 +723,8 @@ describe("persisted subagent revival", () => {
 				modelRegistry: {
 					authStorage: {},
 					awaitBackgroundRefresh,
+					refreshInBackground: () => {},
+					hasConfiguredAuth: () => true,
 					getDiscoverableProviders: () => [],
 					getAvailable: () => (warm ? [model] : []),
 					getAll: () => (warm ? [model] : []),
