@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { type BashArgs, bashPresenter, shellPresenter } from "../../../src/ui/tools/bash";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { plainToolRows, toolScreenSuite } from "./screens";
 
 /** The corpus drove a shell renderer titled "Shell" whose command is `args.cmd`. */
@@ -49,6 +50,21 @@ test.each(["local://7.log", "local://7.log:raw"])("moves a persisted %s spill no
 	expect(rows.findLast(Boolean)).toContain("local://7.log");
 });
 
+/** The `cwd` the card's `shell` node hands a native host (Tern), which draws the prefix itself. */
+function shellNodeCwd(call: ToolCall): unknown {
+	const find = (node: UiNode): UiNode | undefined =>
+		node.kind === "shell" ? node : node.children().reduce<UiNode | undefined>((hit, c) => hit ?? find(c), undefined);
+	return createRoot(dispose => {
+		try {
+			const block = ToolBlock({ call });
+			if (!isUiNode(block)) throw new Error("Expected a transcript tool node");
+			return (find(block)?.props() as { cwd?: unknown } | undefined)?.cwd;
+		} finally {
+			dispose();
+		}
+	});
+}
+
 test.each([
 	// The prefix leads on its own row above the traced script, not the raw command line.
 	[";", /\$ cd \S*hoisted-target;(?! *echo)/],
@@ -69,8 +85,14 @@ test.each([
 	// Before the first trace the card presents the raw command, which still carries the cd: no second one.
 	call.updateResult({ content: [{ type: "text", text: "" }], details: hoisted }, true);
 	expect(plainToolRows(call, env).join("\n")).not.toMatch(/\$ cd /);
-	call.updateResult({ content: [{ type: "text", text: "built" }], details: { ...hoisted, trace: run.trace } }, false);
+	expect(shellNodeCwd(call)).toBeUndefined();
+	call.updateResult({ content: [{ type: "text", text: "built" }], details: { ...hoisted, trace: run.trace } }, true);
 	expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
+	expect(shellNodeCwd(call)).toContain("hoisted-target");
+	// An aborted run's error result carries no details; the card keeps the trace and where it ran.
+	call.updateResult({ content: [{ type: "text", text: "Command aborted" }], isError: true }, false);
+	expect(plainToolRows(call, env).join("\n")).toMatch(prefix);
+	expect(shellNodeCwd(call)).toContain("hoisted-target");
 });
 
 export type { BashArgs };
