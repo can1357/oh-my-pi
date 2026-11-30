@@ -321,7 +321,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "kill") ctx.showStatus(jobsKillReply(rest, ctx.session));
 			else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
-			else await ctx.handleJobsCommand({ full: verb === "full" });
+			// A tray host shows the jobs in its glance: the keys go there.
+			else if (verb || !ctx.focusFleet()) await ctx.handleJobsCommand({ full: verb === "full" });
 		}),
 	},
 	{
@@ -483,7 +484,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		aliases: ["subagents"],
 		icon: "agents",
 		description: "Open the live Agent Hub (subagents, including finished ones)",
-		handleTui: thenClear(ctx => ctx.showAgentHub({ initialSection: "activity" })),
+		// A tray host shows the fleet over time on its Tape in place of the hub.
+		handleTui: thenClear(ctx => {
+			if (!ctx.openFleetTape()) ctx.showAgentHub({ initialSection: "activity" });
+		}),
 	},
 	{
 		name: "branch",

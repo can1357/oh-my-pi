@@ -8,7 +8,7 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "text" };
-import { enforceInlineByteCap } from "./streaming-output";
+import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
 import { assertActEnabled, describeActDecision, describeExpectVerdict, isActEnabled } from "./act/decide";
 import { actInWindow, type ComputerCaller, expectInWindow, type WindowActOptions } from "./computer/act";
 import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } from "./computer/call";
@@ -406,7 +406,7 @@ async function runComputer(
 		.map(content => content.text)
 		.join("\n");
 	const cappedText = await enforceInlineByteCap(text, {
-		saveArtifact: full => saveComputerOutputArtifact(session, full),
+		saveArtifact: full => saveOutputArtifact(session, full),
 	});
 	const content: AgentToolResult<ComputerPreludeDetails>["content"] = [];
 	for (const text of [screenStateNotice(capabilities), secureInputNotice(capabilities), cappedText]) {
@@ -425,17 +425,5 @@ function stringifyReturnValue(value: unknown): string {
 		return JSON.stringify(value, null, 2) ?? String(value);
 	} catch {
 		return String(value);
-	}
-}
-
-/** Persist over-cap computer run output as a session artifact; mirrors the browser run save path. */
-async function saveComputerOutputArtifact(session: ToolSession, fullText: string): Promise<string | undefined> {
-	try {
-		const alloc = await session.allocateOutputArtifact?.();
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, fullText);
-		return alloc.id;
-	} catch {
-		return undefined;
 	}
 }
