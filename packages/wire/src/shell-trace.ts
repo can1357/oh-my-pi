@@ -147,6 +147,8 @@ export interface ShellTraceOutputContributor {
 	vpid?: number;
 	u?: number;
 	n?: number;
+	/** Stream the writer used before capture merged it into the entry's `fd`; absent when they are the same. */
+	origin_fd?: number;
 }
 
 /** Bounded replay journal entry. Missing u/n explicitly means unknown attribution. */
@@ -207,6 +209,8 @@ export interface ShellTraceHistoryEvent {
 	contributors?: ShellTraceOutputContributor[];
 	/** Final visible capture descriptor; merged stderr uses stdout's descriptor. */
 	fd?: number;
+	/** Stream the writer used before capture merged it into `fd`; absent when they are the same. */
+	origin_fd?: number;
 	pid?: number;
 }
 
@@ -378,7 +382,8 @@ function outputContributor(value: unknown): value is ShellTraceOutputContributor
 		optional(value, "u", finite) &&
 		optional(value, "n", finite) &&
 		optional(value, "vpid", finite) &&
-		optional(value, "command", commandTag)
+		optional(value, "command", commandTag) &&
+		optional(value, "origin_fd", finite)
 	);
 }
 
@@ -441,6 +446,7 @@ function historyEntry(value: unknown): value is ShellTraceHistoryEvent {
 		optional(value, "logicalEnd", boolean) &&
 		optional(value, "command", commandTag) &&
 		optional(value, "contributors", items => Array.isArray(items) && items.every(outputContributor)) &&
+		optional(value, "origin_fd", finite) &&
 		(value.kind !== "Output" || (string(value.text) && finite(value.fd))) &&
 		(value.kind !== "Assign" ||
 			(bytes(value.name) && bytes(value.value) && finite(value.full_len) && string(value.scope)))
