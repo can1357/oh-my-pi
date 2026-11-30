@@ -45,6 +45,7 @@
 - The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
 - A JS eval cell whose raw backtick ends a template literal early now names the escaping rule and the backtick's line and column in its syntax error, instead of only the parser's position ([#14275](https://github.com/can1357/oh-my-pi/issues/14275), [#21106](https://github.com/can1357/oh-my-pi/pull/21106) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed IME text in `ask` forms composing at the terminal's bottom-left corner instead of in the field, and long answers in one-line fields and "Other" boxes scrolling sideways out of view instead of wrapping ([#21129](https://github.com/can1357/oh-my-pi/pull/21129) by [@loishi](https://github.com/loishi)).
+- In Tern, a config warning that arrives after startup (such as a failed `OLLAMA_HOST` model discovery) or an extension error now shows as a warning or error line under the empty chat's composer instead of opening the chat
 
 ## [19.4.0] - 2026-11-30
 

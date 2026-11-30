@@ -460,6 +460,7 @@ import {
 } from "../ui/shell";
 import { AnsiText } from "../ui/transcript/ansi-text";
 import type { ExecRun } from "../ui/transcript/exec-run";
+import { NoticeLine } from "../ui/transcript/messages/notices";
 import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
@@ -6697,13 +6698,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showWarning(`LSP startup failed for ${names}${detail}. It will retry lazily on write.`);
 	}
 
-	/** Redraw the header under the welcome card: config warnings (#10048), then the startup changelog. */
+	/**
+	 * Redraw the header under the welcome card: config warnings (#10048) as warning notices, then the
+	 * startup changelog. Natively a notice keeps an empty chat's floating composer (it shows under it).
+	 */
 	#syncHeaderExtras(): void {
 		const transcript = this.shell.transcript;
 		for (const block of this.#headerBlocks) transcript.remove(block);
 		this.#headerBlocks = [];
 		const factories: (() => JSXNode)[] = this.session.configWarnings.map(
-			warning => () => jsx(AnsiText, { text: `${currentTheme().fg("warning", `Warning: ${warning}`)}\n`, padX: 1 }),
+			warning => () => jsx(NoticeLine, { tone: "warning", message: warning }),
 		);
 		if (this.#headerAfter) factories.push(this.#headerAfter);
 		if (factories.length === 0) return;
