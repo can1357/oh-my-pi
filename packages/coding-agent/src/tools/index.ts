@@ -41,6 +41,7 @@ export * from "./report-tool-issue";
 export * from "./resolve";
 export type { FindingPriority, FindingDetails, SubmitReviewDetails } from "../task/task-details";
 export * from "./security-scan";
+export * from "./session";
 export * from "./think";
 export * from "./todo";
 export * from "./tool-state";

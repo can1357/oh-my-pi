@@ -144,15 +144,18 @@ export async function runSessionWorktreeHook(
  * auto and ovnfs is found, else a linked git worktree. Throws with a
  * user-facing message when `cwd` is not a git checkout, `branch` already
  * exists, the checkout name is taken, or git or ovnfs refuses. An ovnfs
- * checkout records `options.session`, the session moving into it.
+ * checkout records `options.session`, the session moving into it. `options.keepChanges` carries the
+ * checkout's uncommitted changes along (the default, as `/wt` does); `false` gives a clean checkout of
+ * `HEAD`, as the `session` tool does by default. Aborting `options.signal` cancels the creation.
  */
 export async function createSessionWorktree(
 	cwd: string,
 	settings: Settings,
 	branch: string,
-	options: { keepChanges?: boolean; session?: string } = {},
+	options: { keepChanges?: boolean; session?: string; signal?: AbortSignal } = {},
 ): Promise<SessionWorktree> {
 	const keepChanges = options.keepChanges ?? true;
+	const signal = options.signal;
 	try {
 		await settings.flush();
 	} catch (err) {
@@ -173,6 +176,7 @@ export async function createSessionWorktree(
 	if (!baseCommit) {
 		throw new Error(`Cannot create a worktree: ${cwd} has no commits.`);
 	}
+	signal?.throwIfAborted();
 	return creationBackend(settings).create({
 		repository,
 		settings,
@@ -181,6 +185,7 @@ export async function createSessionWorktree(
 		baseCommit,
 		keptChanges: keepChanges,
 		session: options.session,
+		signal,
 	});
 }
 

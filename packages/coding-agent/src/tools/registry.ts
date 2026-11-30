@@ -63,6 +63,7 @@ import { EvalTool } from "./eval";
 import { resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
+import { type SessionControl, SessionTool } from "./session";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { isIrcEnabled } from "../irc/messaging";
@@ -95,6 +96,7 @@ import {
 	cfgFindEnabled,
 	cfgGithubEnabled,
 	cfgGitlabEnabled,
+	cfgSessionToolEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
 	cfgLaunchEnabled,
@@ -324,6 +326,11 @@ export interface ToolSession {
 	tanFork?: boolean;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
 	getEvalSessionId?: () => string | null;
+	/**
+	 * Session mutations behind the `session` tool. Set for top-level sessions
+	 * only, so subagents and advisors never see the tool.
+	 */
+	sessionControl?: SessionControl;
 	/** Get session file */
 	getSessionFile: () => string | null;
 	/**
@@ -601,6 +608,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	eval: s => new EvalTool(s),
 	github: GithubTool.createIf,
 	gitlab: GitlabTool.createIf,
+	session: SessionTool.createIf,
 	glob: s => new GlobTool(s, { rootPathAlias: true }),
 	grep: s => new GrepTool(s),
 	find: s => new FindTool(s),
@@ -816,6 +824,7 @@ async function buildBuiltinToolPlan(
 		if (name === "find") return isFindEnabled(session);
 		if (name === "github") return cfgGithubEnabled.get(session.settings);
 		if (name === "gitlab") return cfgGitlabEnabled.get(session.settings);
+		if (name === "session") return cfgSessionToolEnabled.get(session.settings);
 		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
 		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
 		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);

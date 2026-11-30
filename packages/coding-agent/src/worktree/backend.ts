@@ -30,6 +30,8 @@ export interface WorktreeStart {
 	keptChanges: boolean;
 	/** The session moving into the worktree; an ovnfs checkout records it (`ovnfs ls` SESSION). */
 	session?: string;
+	/** Cancels creation; the git backend then removes the branch and checkout it began. */
+	signal?: AbortSignal;
 }
 
 /** Repository handles needed to inspect a worktree and its branch. */

@@ -256,7 +256,7 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
  * returns a result only when the move did not complete. The memory warning is reported once the
  * move or its rollback settled, so a failed delivery cannot roll back a committed move.
  */
-async function relocateHeadlessSession(
+export async function relocateHeadlessSession(
 	runtime: SlashCommandRuntime,
 	resolvedPath: string,
 ): Promise<SlashCommandResult | undefined> {
