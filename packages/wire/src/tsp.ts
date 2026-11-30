@@ -778,14 +778,16 @@ export interface TspPickerItem {
 }
 
 /**
- * A picker avatar: the `icon` when the terminal has it (`provider:<id>` names a
- * model provider's logo by its id), else up to two initials of `text` on a
- * gradient picked by `seed` (default `text`).
+ * A picker avatar: the `blob` picture when set, else the `icon` when the terminal
+ * has it (`provider:<id>` names a model provider's logo by its id), else up to two
+ * initials of `text` on a gradient picked by `seed` (default `text`).
  */
 export interface TspPickerMark {
 	text: string;
 	seed?: string;
 	icon?: string;
+	/** Content address (sha256 hex) of a square picture sent with verb `b`, drawn in place of `icon` and initials. */
+	blob?: string;
 }
 
 /** A right-aligned fact column in a picker. */

@@ -40,6 +40,8 @@ export interface ProviderValidationConfig {
 	guardrailIdentifier?: string;
 	requestMetadata?: Record<string, string>;
 	modelOverrides?: Record<string, { api?: Api; kind?: ModelKind }>;
+	/** The provider's picker mark (`providers.<id>.icon`): an entry holding only this is valid. */
+	icon?: string;
 	models: ProviderValidationModel[];
 }
 
@@ -141,10 +143,11 @@ export function validateProviderConfiguration(
 				!config.requestMetadata &&
 				!config.remoteCompaction &&
 				!hasModelOverrides &&
-				!config.discovery
+				!config.discovery &&
+				!config.icon
 			) {
 				throw new Error(
-					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "remoteCompaction", "modelOverrides", "discovery", or "models"`,
+					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "remoteCompaction", "modelOverrides", "discovery", "icon", or "models"`,
 				);
 			}
 		}
@@ -296,6 +299,7 @@ export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", {
 					guardrailIdentifier: providerConfig.guardrailIdentifier,
 					requestMetadata: providerConfig.requestMetadata,
 					modelOverrides: providerConfig.modelOverrides,
+					icon: providerConfig.icon,
 					models: (providerConfig.models ?? []) as ProviderValidationModel[],
 				},
 				"models-config",

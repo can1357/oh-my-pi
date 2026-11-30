@@ -458,12 +458,20 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * comes from the gateway's `GET /v1/pi/models`.
 		 */
 		"transport?": '"pi-native"',
+		/**
+		 * The provider's mark in Tern's pickers: an icon name (`cpu`, `provider:openai`
+		 * for another provider's logo) or a path to a picture (`.png`, `.jpg`, `.ico`, …).
+		 */
+		"icon?": "string",
 	}).narrow((value, ctx) => {
 		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
 			return ctx.mustBe("baseUrl a non-empty string");
 		}
 		if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
 			return ctx.mustBe("apiKey a non-empty string");
+		}
+		if (value.icon !== undefined && value.icon.trim().length === 0) {
+			return ctx.mustBe("icon a non-empty string");
 		}
 		return true;
 	});

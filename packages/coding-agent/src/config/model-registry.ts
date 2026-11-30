@@ -177,6 +177,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
+import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -2871,6 +2872,7 @@ export class ModelRegistry {
 				found: true,
 			};
 		} else if (status === "not-found") {
+			setConfiguredProviderIcons({}, path.dirname(this.#modelsConfigFile.path()));
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2894,8 +2896,12 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
-		const providerEntries = Object.entries(value.providers ?? {});
-		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
+		setConfiguredProviderIcons(value.providers ?? {}, path.dirname(this.#modelsConfigFile.path()));
+		// An entry holding only a picker icon configures nothing: implicit discovery of that provider stays on.
+		const providerEntries = Object.entries(value.providers ?? {}).filter(([, providerConfig]) =>
+			Object.keys(providerConfig).some(key => key !== "icon"),
+		);
+		const configuredProviders = new Set(providerEntries.map(([providerName]) => providerName));
 		for (const [providerName, providerConfig] of providerEntries) {
 			const commandConfigs = new Set<string>();
 			this.#collectCommandConfigValues(commandConfigs, providerConfig.apiKey, providerConfig.headers);
@@ -4607,6 +4613,11 @@ export class ModelRegistry {
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
 		return this.#models;
+	}
+
+	/** The models.yml this registry reads (its YAML fallback when only that exists). */
+	modelsConfigPath(): string {
+		return this.#modelsConfigFile.path();
 	}
 
 	/**
