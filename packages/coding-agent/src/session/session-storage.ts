@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
-import { getSessionOwnersDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
+import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
 	type FileLockHandle,
@@ -240,7 +240,11 @@ export interface SessionStorage {
 	 * Optional because only backends with a process-owned lock can tell that
 	 * another process writes a session.
 	 */
-	claimSession?(sessionId: string, sessionPath: string): (() => void) | null;
+	claimSession?(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the
@@ -572,7 +576,7 @@ function publishLockPid(content: string): number | undefined {
  * session and only ever contend with other processes. The OS reclaims a lease
  * when its process exits, so a crashed owner never blocks a later claim.
  */
-const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number }>();
+const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; draftMarker?: string }>();
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
@@ -676,6 +680,45 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 		else if (held) report.held.push(id);
 	}
 	return report;
+}
+
+/** Serialize draft registration against project moves in this profile. */
+export function tryAcquireProjectMoveLock(): FileLockHandle | null {
+	const sessions = getSessionsDir();
+	fs.mkdirSync(sessions, { recursive: true });
+	return tryAcquireFileLock(path.join(sessions, ".project-move"));
+}
+
+/** Check draft ownership while the caller holds the project-move lock. */
+export function findActiveSessionDraft(affected: (cwd: string) => boolean): string | undefined {
+	const dir = sessionOwnersDir();
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	for (const name of names) {
+		if (!name.endsWith(".draft.json")) continue;
+		const file = path.join(dir, name);
+		try {
+			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
+				fs.readFileSync(file, "utf-8"),
+			);
+			if (
+				typeof draft.id === "string" &&
+				((typeof draft.cwd === "string" && affected(draft.cwd)) ||
+					(Array.isArray(draft.directories) &&
+						draft.directories.some(dir => typeof dir === "string" && affected(dir)))) &&
+				isSessionLeaseHeld(draft.id) !== false
+			)
+				return draft.id;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+	return undefined;
 }
 
 /** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
@@ -1350,20 +1393,46 @@ export class FileSessionStorage implements SessionStorage {
 	 * Never throws: a lock that cannot be taken for another reason counts as
 	 * owned, so it never moves a session off its file.
 	 */
-	claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+	claimSession(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		let held = sessionLeases.get(sessionId);
+		let draftMarker: string | undefined;
 		if (!held) {
 			let lease: FileLockHandle | null;
+			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
+			const moveLock = draftCwd === undefined ? undefined : tryAcquireProjectMoveLock();
+			if (moveLock === null) throw new Error("Cannot start an OMP session during a project move; retry shortly");
 			try {
 				lease = tryAcquireSessionLease(sessionId);
+				if (lease && draftCwd !== undefined) {
+					const marker = `${sessionLeasePath(sessionId, true)}.draft.json`;
+					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+					try {
+						fs.writeFileSync(
+							marker,
+							JSON.stringify({ id: sessionId, cwd: draftCwd, directories: options?.draftDirectories }),
+							{ mode: 0o600 },
+						);
+					} catch (error) {
+						lease.release();
+						throw error;
+					}
+					draftMarker = marker;
+				}
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
+				if (draftCwd !== undefined) throw err;
 				return () => {};
+			} finally {
+				moveLock?.release();
 			}
 			if (!lease) return null;
-			held = { lease, holders: 0 };
+			held = { lease, holders: 0, draftMarker };
 			sessionLeases.set(sessionId, held);
 		}
 		const claim = held;
@@ -1374,7 +1443,13 @@ export class FileSessionStorage implements SessionStorage {
 			released = true;
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
-			claim.lease.release();
+			try {
+				if (claim.draftMarker) fs.rmSync(claim.draftMarker, { force: true });
+			} catch (error) {
+				logger.debug("Could not remove session draft marker", { sessionId, error: toError(error).message });
+			} finally {
+				claim.lease.release();
+			}
 		};
 	}
 

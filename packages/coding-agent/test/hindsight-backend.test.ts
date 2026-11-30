@@ -1,12 +1,7 @@
 /**
- * Backend behavioural contract tests.
- *
- * These exercise hindsightBackend.start / preCompactionContext / clear without
- * a real AgentSession by passing a fake session that exposes a `subscribe`
- * method we can drive manually. The HindsightApi is spied via
- * `vi.spyOn(HindsightApi.prototype, ...)` per AGENTS.md.
+ * Backend behavioural contract tests, driven through a fake session whose
+ * `subscribe` we dispatch manually; HindsightApi is spied on its prototype.
  */
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,11 +11,7 @@ import {
 	reloadMentalModelsForSession,
 } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
-
+import type { HindsightScoping } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import {
 	cfgHindsightBankId,
 	cfgHindsightBankIdPrefix,
@@ -29,12 +20,19 @@ import {
 	cfgHindsightRetainMission,
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
+import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
 interface FakeSessionDeps {
-	sessionId: string | null;
+	sessionId: string;
 	cwd?: string;
 	entries?: Array<{ role: "user" | "assistant"; text: string }>;
 	settings?: Settings;
+}
+interface HasState {
+	getHindsightSessionState(): HindsightSessionState | undefined;
 }
 
 // Primary states resolve their retain outbox under the agent dir.
@@ -44,51 +42,52 @@ beforeEach(() => {
 	originalAgentDir = getAgentDir();
 	agentDir = TempDir.createSync("@hindsight-backend-");
 	setAgentDir(agentDir.path());
+	resetSettingsForTest();
+	vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	setAgentDir(originalAgentDir);
 	await agentDir.remove();
 });
+
+const hsSettings = (overrides: Record<string, unknown> = {}) =>
+	Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888", ...overrides });
 
 function makeFakeSession(deps: FakeSessionDeps) {
 	const listeners = new Set<AgentSessionEventListener>();
 	const entries = deps.entries ?? [];
 	let hindsightState: HindsightSessionState | undefined;
-	const session = {
+	const getEntries = () =>
+		entries.map((e, i) => ({
+			id: `e${i}`,
+			parentId: i === 0 ? null : `e${i - 1}`,
+			timestamp: new Date(0).toISOString(),
+			type: "message" as const,
+			message:
+				e.role === "user"
+					? { role: "user" as const, content: e.text, timestamp: 0 }
+					: {
+							role: "assistant" as const,
+							content: [{ type: "text" as const, text: e.text }],
+							model: "x",
+							provider: "x",
+							api: "x",
+							stopReason: "end_turn" as const,
+							timestamp: 0,
+						},
+		}));
+	return {
 		sessionId: deps.sessionId,
 		memoryEnabled: true,
 		settings: deps.settings ?? Settings.isolated(),
 		sessionManager: {
-			getEntries: () =>
-				entries.map((e, i) => ({
-					id: `e${i}`,
-					parentId: i === 0 ? null : `e${i - 1}`,
-					timestamp: new Date(0).toISOString(),
-					type: "message" as const,
-					message:
-						e.role === "user"
-							? {
-									role: "user" as const,
-									content: e.text,
-									timestamp: 0,
-								}
-							: {
-									role: "assistant" as const,
-									content: [{ type: "text" as const, text: e.text }],
-									model: "x",
-									provider: "x",
-									api: "x",
-									stopReason: "end_turn" as const,
-									timestamp: 0,
-								},
-				})),
-			getBranch() {
-				return this.getEntries();
-			},
+			getEntries,
+			getBranch: getEntries,
 			appendCustomEntry: () => "",
 			getCwd: () => deps.cwd ?? "/tmp",
 			getSessionFile: () => null,
-			getSessionId: () => deps.sessionId ?? "",
+			getSessionId: () => deps.sessionId,
 		},
 		subscribe(listener: AgentSessionEventListener) {
 			listeners.add(listener);
@@ -109,285 +108,161 @@ function makeFakeSession(deps: FakeSessionDeps) {
 		},
 		listenerCount: () => listeners.size,
 	};
+}
+
+/** Starts the backend for a fresh fake session; `taskDepth > 0` aliases `parent`. */
+async function startSession(settings: Settings, deps: Omit<FakeSessionDeps, "settings">, parent?: HasState) {
+	// Keep `deps` live: tests mutate `cwd` to simulate a move.
+	const session = makeFakeSession(Object.assign(deps, { settings }));
+	await hindsightBackend.start({
+		session: session as never,
+		settings,
+		modelRegistry: {} as never,
+		agentDir: "/tmp",
+		taskDepth: parent ? 1 : 0,
+		parentHindsightSessionState: parent?.getHindsightSessionState(),
+	});
 	return session;
 }
 
+const state = (session: HasState) => session.getHindsightSessionState()!;
+const userMessages = (content: string): AgentMessage[] => [{ role: "user", content, timestamp: 0 } as never];
+const stubRecall = (...texts: string[]) =>
+	vi
+		.spyOn(HindsightApi.prototype, "recall")
+		.mockResolvedValue({ results: texts.map((text, i) => ({ id: String(i), text })) } as never);
+const stubRetainBatch = () => vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
+
+async function retainAndFlush(session: HasState, content: string): Promise<void> {
+	await state(session).enqueueRetain(`call-${content}`, [{ content }]);
+	await state(session).flushRetainQueue();
+}
+
+const applyBankId = (session: HasState, settings: Settings, bankId: string) => {
+	cfgHindsightBankId.set(settings, bankId);
+	return hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
+};
+
 describe("hindsightBackend.start", () => {
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
+	it("does nothing without apiUrl, or for a subagent with no primary state", async () => {
+		const noUrl = await startSession(hsSettings({ "hindsight.apiUrl": "" }), { sessionId: "s1" });
+		expect(noUrl.getHindsightSessionState()).toBeUndefined();
 
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("does nothing when memory.backend is hindsight but apiUrl is empty", async () => {
-		const settings = Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "" });
-		const session = makeFakeSession({ sessionId: "s1" });
-
+		const orphan = makeFakeSession({ sessionId: "orphan-sub" });
 		await hindsightBackend.start({
-			session: session as never,
-			settings,
+			session: orphan as never,
+			settings: hsSettings(),
 			modelRegistry: {} as never,
 			agentDir: "/tmp",
-			taskDepth: 0,
+			taskDepth: 1,
 		});
-
-		expect(session.getHindsightSessionState()).toBeUndefined();
+		expect(orphan.getHindsightSessionState()).toBeUndefined();
 	});
 
 	it("retains every Nth user turn on agent_end and skips intermediate turns", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.retainEveryNTurns": 2,
-		});
 		const retainSpy = vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-
-		const entries: Array<{ role: "user" | "assistant"; text: string }> = [];
-		const session = makeFakeSession({ sessionId: "s3", entries });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
+		const entries: NonNullable<FakeSessionDeps["entries"]> = [];
+		const session = await startSession(hsSettings({ "hindsight.retainEveryNTurns": 2 }), {
+			sessionId: "s3",
+			entries,
 		});
 
-		// Turn 1: not enough turns yet
-		entries.push({ role: "user", text: "first user message that is long enough" });
-		entries.push({ role: "assistant", text: "first assistant reply that is long enough" });
-		session.emit({ type: "agent_end", messages: [] });
-		await Bun.sleep(0);
-		expect(retainSpy).toHaveBeenCalledTimes(0);
-
-		// Turn 2: hits the threshold
-		entries.push({ role: "user", text: "second user message that is long enough" });
-		entries.push({ role: "assistant", text: "second reply that is long enough" });
-		session.emit({ type: "agent_end", messages: [] });
-		await Bun.sleep(0);
-		expect(retainSpy).toHaveBeenCalledTimes(1);
+		for (const [turn, calls] of [
+			["first", 0],
+			["second", 1],
+		] as const) {
+			entries.push({ role: "user", text: `${turn} user message that is long enough` });
+			entries.push({ role: "assistant", text: `${turn} assistant reply that is long enough` });
+			session.emit({ type: "agent_end", messages: [] });
+			await Bun.sleep(0);
+			expect(retainSpy).toHaveBeenCalledTimes(calls);
+		}
 		expect(retainSpy.mock.calls[0]?.[2]?.timestamp).toBeInstanceOf(Date);
 	});
 
-	it("aliases parent state on subagent runs (taskDepth > 0) so tools share the parent bank", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
+	it("aliases parent state on subagent runs, whose mental-model reloads no-op", async () => {
+		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
+		const settings = hsSettings({ "hindsight.mentalModelsEnabled": true });
+		const parent = await startSession(settings, { sessionId: "parent" });
+		const sub = await startSession(settings, { sessionId: "sub" }, parent);
+		const parentState = state(parent);
+		const subState = state(sub);
 
-		// Register a primary (top-level) state first.
-		const parentSession = makeFakeSession({ sessionId: "parent" });
-		await hindsightBackend.start({
-			session: parentSession as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		const parentState = parentSession.getHindsightSessionState();
-
-		// Subagent runs with taskDepth > 0 should alias the parent.
-		const subSession = makeFakeSession({ sessionId: "sub" });
-		await hindsightBackend.start({
-			session: subSession as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 1,
-			parentHindsightSessionState: parentState,
-		});
-		const subState = subSession.getHindsightSessionState();
-		expect(subState?.aliasOf).toBe(parentState);
-		expect(subState?.bankId).toBe(parentState?.bankId);
-		expect(subState?.client).toBe(parentState?.client);
-		expect(subState?.banksSet).toBe(parentState?.banksSet);
-		// Aliases must not subscribe to session events — the parent owns auto-recall/auto-retain.
-		expect(subState?.unsubscribe).toBeUndefined();
-		// hasRecalledForFirstTurn=true suppresses beforeAgentStartPrompt auto-recall on the sub.
-		expect(subState?.hasRecalledForFirstTurn).toBe(true);
-	});
-
-	it("returns silently for subagent runs when no primary state has been registered", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		const session = makeFakeSession({ sessionId: "orphan-sub" });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 1,
-		});
-
-		expect(session.getHindsightSessionState()).toBeUndefined();
+		expect(subState.aliasOf).toBe(parentState);
+		expect(subState.bankId).toBe(parentState.bankId);
+		expect(subState.client).toBe(parentState.client);
+		expect(subState.banksSet).toBe(parentState.banksSet);
+		// The parent owns auto-recall/auto-retain: no event subscription, first-turn recall suppressed.
+		expect(subState.unsubscribe).toBeUndefined();
+		expect(subState.hasRecalledForFirstTurn).toBe(true);
+		expect(await reloadMentalModelsForSession(sub as never)).toBe(false);
 	});
 });
 
 describe("hindsightBackend.preCompactionContext", () => {
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("returns undefined when no apiUrl is configured", async () => {
-		const settings = Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "" });
-		const messages: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 } as never];
-		const ctx = await hindsightBackend.preCompactionContext?.(messages, settings);
-		expect(ctx).toBeUndefined();
+		const settings = hsSettings({ "hindsight.apiUrl": "" });
+		expect(await hindsightBackend.preCompactionContext?.(userMessages("hi"), settings)).toBeUndefined();
 	});
 
-	it("returns a <memories> block when recall yields results", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		const session = makeFakeSession({ sessionId: "s5" });
-		await hindsightBackend.start({
-			session: session as never,
+	it.each([
+		{ results: ["remembered fact"], expected: "remembered fact" },
+		{ results: [], expected: undefined },
+	])("wraps recall results $results in a <memories> block", async ({ results, expected }) => {
+		const settings = hsSettings();
+		const session = await startSession(settings, { sessionId: "s5" });
+		stubRecall(...results);
+
+		const ctx = await hindsightBackend.preCompactionContext?.(
+			userMessages("What did we decide?"),
 			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({
-			results: [{ id: "1", text: "remembered fact" }],
-		} as never);
-
-		const messages: AgentMessage[] = [{ role: "user", content: "What did we decide?", timestamp: 0 } as never];
-		const ctx = await hindsightBackend.preCompactionContext?.(messages, settings, session as never);
-		expect(ctx).toContain("<memories>");
-		expect(ctx).toContain("remembered fact");
-	});
-
-	it("returns undefined when recall finds nothing", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		const session = makeFakeSession({ sessionId: "s6" });
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
-		const messages: AgentMessage[] = [{ role: "user", content: "anything", timestamp: 0 } as never];
-		const ctx = await hindsightBackend.preCompactionContext?.(messages, settings, session as never);
-		expect(ctx).toBeUndefined();
+			session as never,
+		);
+		if (expected === undefined) expect(ctx).toBeUndefined();
+		else expect(ctx).toMatch(new RegExp(`<memories>[\\s\\S]*${expected}`));
 	});
 });
 
 describe("hindsightBackend first-turn injection", () => {
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("returns a tagged block for the current first turn before agent_start", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		const session = makeFakeSession({
+	it("returns a tagged block for the current first turn that marks recall only on commit", async () => {
+		const session = await startSession(hsSettings(), {
 			sessionId: "s8",
 			entries: [{ role: "assistant", text: "previous assistant context" }],
 		});
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({
-			results: [{ id: "1", text: "Can prefers concise communication" }],
-		} as never);
+		stubRecall("Can prefers concise communication");
 
 		const block = await hindsightBackend.beforeAgentStartPrompt?.(
 			session as never,
 			"What do I know about this user?",
 		);
-		expect(block?.context).toContain("<memories>");
-		expect(block?.context).toContain("Can prefers concise communication");
-		expect(session.getHindsightSessionState()?.hasRecalledForFirstTurn).toBe(false);
+		expect(block?.context).toMatch(/<memories>[\s\S]*Can prefers concise communication/);
+		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 		block?.commit();
-		expect(session.getHindsightSessionState()?.hasRecalledForFirstTurn).toBe(true);
-		expect(session.getHindsightSessionState()?.lastRecallSnippet).toBe(block?.context);
+		expect(state(session).hasRecalledForFirstTurn).toBe(true);
+		expect(state(session).lastRecallSnippet).toBe(block?.context);
 	});
 
-	it("does not let agent_start preempt first-turn recall injection", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		const session = makeFakeSession({
+	it("does not let agent_start preempt first-turn recall injection (#7568)", async () => {
+		const session = await startSession(hsSettings(), {
 			sessionId: "s-race",
 			entries: [{ role: "user", text: "What is the canary phrase?" }],
 		});
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
+		stubRecall("The canary phrase is PURPLE-OTTER-9931.");
 
-		vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({
-			results: [{ id: "1", text: "The canary phrase is PURPLE-OTTER-9931." }],
-		} as never);
-
-		// The agent loop fires agent_start once the turn begins. This must NOT run
-		// its own recall: doing so consumed the shared first-turn flag and left
-		// injection to a racing background prompt rebuild that a fast turn outran,
-		// dropping recalled memory from the model's prompt (#7568).
 		session.emit({ type: "agent_start" });
 		for (let i = 0; i < 50; i++) await Promise.resolve();
-
-		expect(session.getHindsightSessionState()?.hasRecalledForFirstTurn).toBe(false);
+		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 
 		// beforeAgentStartPrompt is the sole, awaited injection path.
 		const block = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "What is the canary phrase?");
 		expect(block?.context).toContain("PURPLE-OTTER-9931");
-		block?.commit();
-		expect(session.getHindsightSessionState()?.hasRecalledForFirstTurn).toBe(true);
 	});
 
 	it("forwards the turn's abort signal to recall and unwinds when aborted (#12668)", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": false,
+		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": false }), {
+			sessionId: "s-abort",
 		});
-		const session = makeFakeSession({ sessionId: "s-abort" });
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		// A slow recall server: the request never resolves on its own and only
-		// settles when the forwarded signal aborts, mirroring a fetch honouring
-		// AbortSignal. Pre-fix the signal was dropped, so this pended for the full
-		// recall timeout and Esc could not cancel it.
+		// A recall that only settles when the forwarded signal aborts, like fetch.
 		let received: AbortSignal | undefined;
 		vi.spyOn(HindsightApi.prototype, "recall").mockImplementation(((
 			_bankId: string,
@@ -396,557 +271,247 @@ describe("hindsightBackend first-turn injection", () => {
 		) => {
 			received = options?.signal;
 			const { promise, reject } = Promise.withResolvers<never>();
-			if (options?.signal?.aborted) reject(new DOMException("Aborted", "AbortError"));
-			else {
-				options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
-					once: true,
-				});
-			}
+			options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+				once: true,
+			});
 			return promise;
 		}) as never);
 
 		const controller = new AbortController();
-		const pending = hindsightBackend.beforeAgentStartPrompt?.(
-			session as never,
-			"What do I know about this user?",
-			controller.signal,
-		);
+		const pending = hindsightBackend.beforeAgentStartPrompt?.(session as never, "anything?", controller.signal);
 		await Promise.resolve();
 		expect(received).toBe(controller.signal);
 
 		controller.abort();
-		const block = await pending;
-		expect(block).toBeUndefined();
-		expect(session.getHindsightSessionState()?.hasRecalledForFirstTurn).toBe(false);
+		expect(await pending).toBeUndefined();
+		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 	});
 
 	it("places the <mental_models> block above the <memories> recall block in developer instructions", async () => {
-		// Stable, curated semantic memory must come first so the LLM's prior is
-		// anchored on it; the volatile per-turn recall block follows. Ordering
-		// is part of the integration's behavioural contract.
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": true,
-		});
-		const session = makeFakeSession({ sessionId: "s-order" });
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		const state = session.getHindsightSessionState();
-		state!.mentalModelsSnippet = "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>";
-		state!.lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
+		const settings = hsSettings({ "hindsight.mentalModelsEnabled": true });
+		const session = await startSession(settings, { sessionId: "s-order" });
+		state(session).mentalModelsSnippet = "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>";
+		state(session).lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
 
 		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
-		// `<memories>` and `<mental_models>` are mentioned in the static memory instructions
-		// bullets too. Match the actual injected block opener (tag + newline)
-		// to disambiguate documentation prose from the injected payloads.
+		// The static instructions mention the tags too; match the injected block opener (tag + newline).
 		const mmIdx = prompt!.indexOf("<mental_models>\n");
-		const memIdx = prompt!.indexOf("<memories>\n");
 		expect(mmIdx).toBeGreaterThanOrEqual(0);
-		expect(memIdx).toBeGreaterThanOrEqual(0);
-		expect(mmIdx).toBeLessThan(memIdx);
+		expect(mmIdx).toBeLessThan(prompt!.indexOf("<memories>\n"));
 	});
 
 	it("reloadMentalModelsForSession refreshes the cached snippet and base prompt", async () => {
-		// Defends the TTL/manual reload contract: a fresh `listMentalModels`
-		// must update both `mentalModelsSnippet` and `mentalModelsLoadedAt`,
-		// and call `refreshBaseSystemPrompt` so the next turn picks up the
-		// new content.
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": true,
-		});
-		const session = makeFakeSession({ sessionId: "s-ttl" });
-		// Initial start may issue its own listMentalModels (read-only by default);
-		// stub it to return nothing so the initial snippet is undefined.
 		const listSpy = vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		// Wait for the kicked-off load to settle.
-		await session.getHindsightSessionState()?.mentalModelsLoadPromise;
-		const state = session.getHindsightSessionState();
-		expect(state!.mentalModelsSnippet).toBeUndefined();
-		expect(state!.mentalModelsLoadedAt).toBeDefined();
-		const initialLoadedAt = state!.mentalModelsLoadedAt!;
-		const refreshSpy = session.refreshBaseSystemPrompt;
-		const callsBefore = refreshSpy.mock.calls.length;
+		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": true }), { sessionId: "s-ttl" });
+		await state(session).mentalModelsLoadPromise;
+		const st = state(session);
+		expect(st.mentalModelsSnippet).toBeUndefined();
+		const staleLoadedAt = st.mentalModelsLoadedAt! - 1000;
+		st.mentalModelsLoadedAt = staleLoadedAt;
+		const callsBefore = session.refreshBaseSystemPrompt.mock.calls.length;
 
-		// Now publish content and trigger a reload.
 		listSpy.mockResolvedValue({
 			items: [
-				{
-					id: "user-preferences",
-					bank_id: state!.bankId,
-					name: "User Preferences",
-					content: "prefers concise prose",
-				},
+				{ id: "user-preferences", bank_id: st.bankId, name: "User Preferences", content: "prefers concise prose" },
 			],
 		} as never);
-		// Force the loadedAt timestamp to differ so the next assertion is meaningful.
-		state!.mentalModelsLoadedAt = initialLoadedAt - 1000;
-
-		const ok = await reloadMentalModelsForSession(session as never);
-		expect(ok).toBe(true);
-		expect(state!.mentalModelsSnippet).toContain("# User Preferences");
-		expect(state!.mentalModelsSnippet).toContain("prefers concise prose");
-		expect(state!.mentalModelsLoadedAt).toBeGreaterThan(initialLoadedAt - 1000);
-		expect(refreshSpy.mock.calls.length).toBeGreaterThan(callsBefore);
-	});
-
-	it("reloadMentalModelsForSession returns false on subagent aliases", async () => {
-		// Aliases delegate to the parent; reloads on an alias must no-op so
-		// the parent's cache is the single source of truth.
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": true,
-		});
-		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
-		const parent = makeFakeSession({ sessionId: "alias-parent" });
-		await hindsightBackend.start({
-			session: parent as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		const child = makeFakeSession({ sessionId: "alias-child" });
-		await hindsightBackend.start({
-			session: child as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 1,
-			parentHindsightSessionState: parent.getHindsightSessionState(),
-		});
-		const ok = await reloadMentalModelsForSession(child as never);
-		expect(ok).toBe(false);
+		expect(await reloadMentalModelsForSession(session as never)).toBe(true);
+		expect(st.mentalModelsSnippet).toMatch(/# User Preferences[\s\S]*prefers concise prose/);
+		expect(st.mentalModelsLoadedAt).toBeGreaterThan(staleLoadedAt);
+		expect(session.refreshBaseSystemPrompt.mock.calls.length).toBeGreaterThan(callsBefore);
 	});
 });
 
 describe("hindsightBackend.clear", () => {
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("drops every registered session state", async () => {
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		const session = makeFakeSession({ sessionId: "s7" });
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
+	it("drops every registered session state without deleting server-side mental models", async () => {
+		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
+		const deleteSpy = vi.spyOn(HindsightApi.prototype, "deleteMentalModel").mockResolvedValue(true);
+		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": true }), { sessionId: "s7" });
 		expect(session.getHindsightSessionState()).toBeDefined();
 
 		await hindsightBackend.clear("/tmp", "/tmp", session as never);
 		expect(session.getHindsightSessionState()).toBeUndefined();
-	});
-
-	it("does not delete server-side mental models on /memory clear (server-side state is sacred)", async () => {
-		// `/memory clear` is documented to wipe only the local recall cache.
-		// Mental models persist on the Hindsight server across sessions and
-		// must not be silently deleted by a local clear command — operators
-		// who actually want to drop server-side state use the Hindsight UI or
-		// `/memory mm delete <id>` explicitly.
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": true,
-		});
-		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
-		const deleteSpy = vi.spyOn(HindsightApi.prototype, "deleteMentalModel").mockResolvedValue(true);
-		const session = makeFakeSession({ sessionId: "s-clear-mm" });
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		await hindsightBackend.clear("/tmp", "/tmp", session as never);
 		expect(deleteSpy).not.toHaveBeenCalled();
 	});
 });
 
-describe("hindsightBackend live bank routing", () => {
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
+describe("hindsightBackend live bank routing (#1902)", () => {
+	it.each([
+		{
+			name: "bankId changes",
+			key: "hindsight.bankId",
+			from: "omp",
+			to: "Minigames",
+			before: "omp",
+			after: "Minigames",
+		},
+		{
+			name: "scoping changes",
+			key: "hindsight.scoping",
+			from: "global",
+			to: "per-project",
+			before: "omp",
+			after: "omp-proj",
+		},
+		{
+			name: "bankId is rewritten unchanged",
+			key: "hindsight.bankId",
+			from: "omp",
+			to: "omp",
+			before: "omp",
+			after: undefined,
+		},
+	] as const)(
+		"rebuilds the primary state only when the routing really changes: $name",
+		async ({ key, from, to, before, after }) => {
+			const set = (value: string) =>
+				key === "hindsight.bankId"
+					? cfgHindsightBankId.set(settings, value)
+					: cfgHindsightScoping.set(settings, value as HindsightScoping);
+			// Seed via `set` (not `isolated` overrides): live config writes land in `#global`.
+			const settings = hsSettings();
+			cfgHindsightScoping.set(settings, "global");
+			set(from);
+			const session = await startSession(settings, { sessionId: "s-rebuild", cwd: "/work/proj" });
+			const initial = state(session);
+			expect(initial.bankId).toBe(before);
+			expect(initial.retainTags).toBeUndefined();
 
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+			set(to);
+			await hindsightBackend.applySettings!(session as never, [key]);
 
-	// Regression for issue #1902: changing `hindsight.bankId` during a live
-	// session used to leave the active `HindsightSessionState` pinned to the
-	// bank that was selected when the session started, so subsequent retains
-	// kept landing in the stale bank ("omp") instead of the new one
-	// ("Minigames"). The bank-routing settings must re-resolve on `set`.
-	it("rebuilds the primary state when hindsight.bankId changes mid-session", async () => {
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.scoping": "global",
-		});
-		// Seed bankId via `set` (not `isolated` overrides), otherwise the
-		// follow-up `set` writes to `#global` while `get` keeps returning the
-		// `#overrides` value — exactly the precedence the live settings UI
-		// does NOT have, since real config writes land in `#global`.
-		cfgHindsightBankId.set(settings, "omp");
-		const session = makeFakeSession({ sessionId: "s-rebuild", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		const initial = session.getHindsightSessionState();
-		expect(initial?.bankId).toBe("omp");
-
-		cfgHindsightBankId.set(settings, "Minigames");
-		await hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-
-		const next = session.getHindsightSessionState();
-		expect(next?.bankId).toBe("Minigames");
-		// Must be a brand-new state — the old one was disposed.
-		expect(next).not.toBe(initial);
-	});
-
-	// Same regression, exercising the `hindsight.scoping` axis: switching
-	// scope mode also reshapes the bank id / tag filters and must rebuild.
-	it("rebuilds the primary state when hindsight.scoping changes mid-session", async () => {
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		cfgHindsightScoping.set(settings, "global");
-		const session = makeFakeSession({ sessionId: "s-scoping", cwd: "/work/proj", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		const initial = session.getHindsightSessionState();
-		expect(initial?.bankId).toBe("omp");
-		expect(initial?.retainTags).toBeUndefined();
-
-		cfgHindsightScoping.set(settings, "per-project");
-		await hindsightBackend.applySettings!(session as never, ["hindsight.scoping"]);
-
-		const next = session.getHindsightSessionState();
-		expect(next?.bankId).toBe("omp-proj");
-		expect(next).not.toBe(initial);
-	});
-
-	// Same setting written with the same value MUST NOT rebuild — a rebuild
-	// would reset `lastRetainedTurn` / `hasRecalledForFirstTurn` and force a
-	// fresh mental-model bootstrap for no observable reason.
-	it("does not rebuild when the bank-routing setting is rewritten with the same value", async () => {
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		cfgHindsightBankId.set(settings, "omp");
-		const session = makeFakeSession({ sessionId: "s-noop", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-
-		const initial = session.getHindsightSessionState();
-		cfgHindsightBankId.set(settings, "omp"); // unchanged
-		await hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-
-		expect(session.getHindsightSessionState()).toBe(initial);
-	});
+			if (after === undefined) {
+				expect(state(session)).toBe(initial);
+			} else {
+				expect(state(session).bankId).toBe(after);
+				expect(state(session)).not.toBe(initial);
+			}
+		},
+	);
 
 	it("applies a mid-session recall budget change to the next recall", async () => {
-		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": false,
-		});
+		const recallSpy = stubRecall();
+		const settings = hsSettings({ "hindsight.mentalModelsEnabled": false });
 		cfgHindsightRecallBudget.set(settings, "low");
-		const session = makeFakeSession({ sessionId: "s-budget", settings });
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
+		const session = await startSession(settings, { sessionId: "s-budget" });
 
 		cfgHindsightRecallBudget.set(settings, "high");
 		await hindsightBackend.applySettings!(session as never, ["hindsight.recallBudget"]);
-		await session.getHindsightSessionState()!.recallForCompaction([{ role: "user", content: "deploy policy?" }]);
+		await state(session).recallForCompaction([{ role: "user", content: "deploy policy?" }]);
 
 		expect(recallSpy).toHaveBeenCalledTimes(1);
 		expect(recallSpy.mock.calls[0][2]).toMatchObject({ budget: "high" });
 	});
 
-	// Same regression flipped: resetting `hindsight.bankId` back to blank /
-	// default after a non-empty value MUST also rebuild and route subsequent
-	// retains to the default bank. The Codex-flagged follow-up was that the
-	// fix had to be bidirectional — set→value AND value→reset. We defend the
-	// reset direction end-to-end by enqueuing a retain after the reset and
-	// asserting the batch call hits the recomputed bank, not the previous one.
-	it("rebuilds when hindsight.bankId is reset to blank after a non-empty value", async () => {
-		const retainBatchSpy = vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		cfgHindsightScoping.set(settings, "per-project");
-		cfgHindsightBankId.set(settings, "Minigames");
-		const session = makeFakeSession({ sessionId: "s-reset", cwd: "/work/_NEW_XenGameKit", settings });
+	it.each([
+		{
+			scoping: "per-project",
+			bankId: "Minigames",
+			cwd: "/work/_NEW_XenGameKit",
+			before: "Minigames-_new_xengamekit",
+			after: "omp-_new_xengamekit",
+		},
+		{
+			scoping: "global",
+			bankId: "Minigames-_NEW_XenGameKit",
+			cwd: "/tmp",
+			before: "Minigames-_NEW_XenGameKit",
+			after: "omp",
+		},
+	])(
+		"routes future retains to the default bank when bankId is reset to blank ($scoping)",
+		async ({ scoping, bankId, cwd, before, after }) => {
+			const retainBatchSpy = stubRetainBatch();
+			const settings = hsSettings();
+			cfgHindsightScoping.set(settings, scoping);
+			cfgHindsightBankId.set(settings, bankId);
+			const session = await startSession(settings, { sessionId: "s-reset", cwd });
+			const initial = state(session);
+			expect(initial.bankId).toBe(before);
 
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		const initial = session.getHindsightSessionState();
-		expect(initial?.bankId).toBe("Minigames-_new_xengamekit");
+			// `settings.set(path, "")` is what the TUI does for an emptied text input.
+			await applyBankId(session, settings, "");
+			expect(state(session)).not.toBe(initial);
+			expect(state(session).bankId).toBe(after);
 
-		// Operator clears the bankId via the TUI — `settings.set(path, "")` is
-		// the same call shape `#setSettingValue` uses for an empty text input.
-		cfgHindsightBankId.set(settings, "");
-		await hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-
-		const next = session.getHindsightSessionState();
-		expect(next).not.toBe(initial);
-		// With scoping=per-project the base falls back to the default ("omp"),
-		// so the reset bank id picks up the project suffix from cwd.
-		expect(next?.bankId).toBe("omp-_new_xengamekit");
-
-		await next!.enqueueRetain("call-reset", [{ content: "post-reset fact", context: "reset routing" }]);
-		await next!.flushRetainQueue();
-
-		expect(retainBatchSpy).toHaveBeenCalledTimes(1);
-		expect(retainBatchSpy.mock.calls[0][0]).toBe("omp-_new_xengamekit");
-	});
-
-	// Companion case: when `hindsight.scoping` is `global`, clearing the
-	// non-empty bankId should restore the bare `omp` default — the operator's
-	// stated expectation in the live repro from #1902.
-	it("routes future retains to the bare omp bank when bankId is cleared in global scoping", async () => {
-		const retainBatchSpy = vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		cfgHindsightScoping.set(settings, "global");
-		cfgHindsightBankId.set(settings, "Minigames-_NEW_XenGameKit");
-		const session = makeFakeSession({ sessionId: "s-reset-global", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		expect(session.getHindsightSessionState()?.bankId).toBe("Minigames-_NEW_XenGameKit");
-
-		cfgHindsightBankId.set(settings, "");
-		await hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-
-		const next = session.getHindsightSessionState();
-		expect(next?.bankId).toBe("omp");
-
-		await next!.enqueueRetain("call-reset-global", [{ content: "post-reset global fact" }]);
-		await next!.flushRetainQueue();
-
-		expect(retainBatchSpy).toHaveBeenCalledTimes(1);
-		expect(retainBatchSpy.mock.calls[0][0]).toBe("omp");
-	});
+			await retainAndFlush(session, "post-reset fact");
+			expect(retainBatchSpy).toHaveBeenCalledTimes(1);
+			expect(retainBatchSpy.mock.calls[0][0]).toBe(after);
+		},
+	);
 
 	it("coalesces synchronous routing edits so rebuilt states do not leak agent listeners", async () => {
 		const retainSpy = vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.retainEveryNTurns": 1,
-		});
+		const settings = hsSettings({ "hindsight.retainEveryNTurns": 1 });
 		cfgHindsightBankId.set(settings, "omp");
 		cfgHindsightScoping.set(settings, "global");
-		const entries = [
-			{ role: "user" as const, text: "remember this routing coalesce fact" },
-			{ role: "assistant" as const, text: "acknowledged routing coalesce fact" },
-		];
-		const session = makeFakeSession({ sessionId: "s-coalesce", cwd: "/work/proj", entries, settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
+		const session = await startSession(settings, {
+			sessionId: "s-coalesce",
+			cwd: "/work/proj",
+			entries: [
+				{ role: "user", text: "remember this routing coalesce fact" },
+				{ role: "assistant", text: "acknowledged routing coalesce fact" },
+			],
 		});
 		expect(session.listenerCount()).toBe(1);
 
-		// Several rebuild requests can land before the first async queue flush
-		// continuation resumes (bulk reload plus cwd rebind). They must collapse
-		// into one rebuild.
-		const edits: Promise<void>[] = [];
+		// Rebuild requests landing before the first async flush resumes collapse into one rebuild.
 		cfgHindsightBankIdPrefix.set(settings, "live");
-		edits.push(hindsightBackend.applySettings!(session as never, ["hindsight.bankIdPrefix"]));
-		cfgHindsightBankId.set(settings, "Minigames");
-		edits.push(hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]));
+		const edits = [hindsightBackend.applySettings!(session as never, ["hindsight.bankIdPrefix"])];
+		edits.push(applyBankId(session, settings, "Minigames"));
 		cfgHindsightScoping.set(settings, "per-project");
 		edits.push(hindsightBackend.applySettings!(session as never, ["hindsight.scoping"]));
 		await Promise.all(edits);
 
-		const next = session.getHindsightSessionState();
-		expect(next?.bankId).toBe("live-Minigames-proj");
+		expect(state(session).bankId).toBe("live-Minigames-proj");
 		expect(session.listenerCount()).toBe(1);
 
 		session.emit({ type: "agent_end", messages: [] });
 		await Bun.sleep(0);
-
 		expect(retainSpy).toHaveBeenCalledTimes(1);
 		expect(retainSpy.mock.calls[0][0]).toBe("live-Minigames-proj");
 	});
 
-	// Regression for issue #1902 fix #2: mental-model auto-seed used to POST
-	// `createMentalModel` against a bank the server never saw, because the
-	// old `ensureBankMission` skipped creation entirely when `bankMission`
-	// was blank. The bank MUST be PUT (created) before any mental-model POST.
 	it("creates the bank before mental-model bootstrap even when bankMission is blank", async () => {
 		const callOrder: string[] = [];
-		const createBankSpy = vi.spyOn(HindsightApi.prototype, "createBank").mockImplementation(async () => {
-			callOrder.push("createBank");
-			return {} as never;
-		});
-		const listMentalSpy = vi.spyOn(HindsightApi.prototype, "listMentalModels").mockImplementation(async () => {
-			callOrder.push("listMentalModels");
-			return { items: [] } as never;
-		});
-		const createMentalModelSpy = vi
-			.spyOn(HindsightApi.prototype, "createMentalModel")
-			.mockImplementation(async () => {
-				callOrder.push("createMentalModel");
-				return {} as never;
+		for (const method of ["createBank", "listMentalModels", "createMentalModel"] as const) {
+			vi.spyOn(HindsightApi.prototype, method).mockImplementation(async () => {
+				callOrder.push(method);
+				return (method === "listMentalModels" ? { items: [] } : {}) as never;
 			});
-
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": true,
-			"hindsight.mentalModelAutoSeed": true,
-			"hindsight.bankMission": "",
-		});
-		const session = makeFakeSession({ sessionId: "s-bank-first", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		await session.getHindsightSessionState()?.mentalModelsLoadPromise;
-
-		expect(createBankSpy).toHaveBeenCalled();
-		// First call must be `createBank`. Otherwise the mental-model POST
-		// lands against a never-created bank and the server FK-fails it.
-		expect(callOrder[0]).toBe("createBank");
-		// Mental-model POSTs are allowed but they MUST come after the bank
-		// is on the server.
-		if (createMentalModelSpy.mock.calls.length > 0) {
-			const bankIdx = callOrder.indexOf("createBank");
-			const mmIdx = callOrder.indexOf("createMentalModel");
-			expect(bankIdx).toBeLessThan(mmIdx);
 		}
-		void listMentalSpy;
+		const session = await startSession(
+			hsSettings({
+				"hindsight.mentalModelsEnabled": true,
+				"hindsight.mentalModelAutoSeed": true,
+				"hindsight.bankMission": "",
+			}),
+			{ sessionId: "s-bank-first" },
+		);
+		await state(session).mentalModelsLoadPromise;
+
+		// Otherwise a mental-model POST lands against a never-created bank and FK-fails.
+		expect(callOrder[0]).toBe("createBank");
 	});
 });
 
 describe("hindsightBackend cwd rebind", () => {
-	// Every move here starts from a running Hindsight state.
 	const hindsightRan = { memoryRan: true };
 
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	// No extra yield after rebind: the next retain must already use the destination.
 	it("routes the destination project's bank before the move completes", async () => {
-		const retainBatchSpy = vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
+		const retainBatchSpy = stubRetainBatch();
+		const settings = hsSettings();
 		cfgHindsightScoping.set(settings, "per-project");
-		const deps: FakeSessionDeps = { sessionId: "s-cwd-move", cwd: "/work/source", settings };
-		const session = makeFakeSession(deps);
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		expect(session.getHindsightSessionState()?.bankId).toBe("omp-source");
+		const deps = { sessionId: "s-cwd-move", cwd: "/work/source" };
+		const session = await startSession(settings, deps);
+		expect(state(session).bankId).toBe("omp-source");
 
 		deps.cwd = "/work/destination";
 		await rebindMemoryBackendForCwd(session as never, hindsightRan);
-
-		const next = session.getHindsightSessionState();
-		expect(next?.bankId).toBe("omp-destination");
-
-		await next!.enqueueRetain("call-destination", [{ content: "fact from the destination project" }]);
-		await next!.flushRetainQueue();
-		expect(retainBatchSpy).toHaveBeenCalledTimes(1);
-		expect(retainBatchSpy.mock.calls[0][0]).toBe("omp-destination");
+		// No extra yield after rebind: the next retain must already use the destination.
+		expect(state(session).bankId).toBe("omp-destination");
+		await retainAndFlush(session, "fact from the destination project");
+		expect(retainBatchSpy.mock.calls.map(call => call[0])).toEqual(["omp-destination"]);
 	});
 
 	it.each([
@@ -954,39 +519,27 @@ describe("hindsightBackend cwd rebind", () => {
 		["hindsight.retainMission", cfgHindsightRetainMission],
 	] as const)("updates a confirmed bank when %s changes", async (_missionId, missionSetting) => {
 		const createBank = vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.scoping": "global",
-			"hindsight.bankMission": "original reflect mission",
-			"hindsight.retainMission": "original retain mission",
-			"hindsight.mentalModelsEnabled": false,
-		});
-		const session = makeFakeSession({ sessionId: "mission-move", cwd: "/work/source", settings });
+		stubRetainBatch();
+		const session = await startSession(
+			hsSettings({
+				"hindsight.scoping": "global",
+				"hindsight.bankMission": "original reflect mission",
+				"hindsight.retainMission": "original retain mission",
+				"hindsight.mentalModelsEnabled": false,
+			}),
+			{ sessionId: "mission-move", cwd: "/work/source" },
+		);
 		try {
-			await hindsightBackend.start({
-				session: session as never,
-				settings,
-				modelRegistry: {} as never,
-				agentDir: "/tmp",
-				taskDepth: 0,
-			});
-			const initial = session.getHindsightSessionState();
-			if (!initial) throw new Error("Hindsight fixture did not start");
-			await initial.enqueueRetain("call-source", [{ content: "source fact" }]);
-			await initial.flushRetainQueue();
+			const bankId = state(session).bankId;
+			await retainAndFlush(session, "source fact");
 			expect(createBank).toHaveBeenCalledTimes(1);
 
-			missionSetting.override(settings, "destination mission");
+			missionSetting.override(session.settings as Settings, "destination mission");
 			await rebindMemoryBackendForCwd(session as never, hindsightRan);
-			const rebound = session.getHindsightSessionState();
-			if (!rebound) throw new Error("Hindsight fixture lost its state");
-			await rebound.enqueueRetain("call-rebound", [{ content: "destination fact" }]);
-			await rebound.flushRetainQueue();
+			await retainAndFlush(session, "destination fact");
 
 			expect(createBank).toHaveBeenCalledTimes(2);
-			expect(createBank).toHaveBeenLastCalledWith(initial.bankId, {
+			expect(createBank).toHaveBeenLastCalledWith(bankId, {
 				reflectMission:
 					missionSetting === cfgHindsightBankMission ? "destination mission" : "original reflect mission",
 				retainMission:
@@ -997,155 +550,87 @@ describe("hindsightBackend cwd rebind", () => {
 		}
 	});
 
-	it("honors a rebuild requested while the previous one is still in flight", async () => {
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
+	/** Parks the first outgoing retain-queue flush until `gate` resolves; later flushes pass through. */
+	function parkFirstFlush(failure?: Error) {
 		const parked = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-		});
-		cfgHindsightScoping.set(settings, "global");
-		const deps: FakeSessionDeps = { sessionId: "s-cwd-inflight", cwd: "/work/source", settings };
-		const session = makeFakeSession(deps);
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
 		let flushes = 0;
 		vi.spyOn(HindsightRetainQueue.prototype, "flush").mockImplementation(async () => {
-			flushes++;
-			if (flushes > 1) return;
+			if (++flushes > 1) return;
 			parked.resolve();
 			await gate.promise;
+			if (failure) throw failure;
 		});
+		return { parked: parked.promise, release: gate.resolve };
+	}
 
-		cfgHindsightBankId.set(settings, "first");
-		const firstEdit = hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-		// The first rebuild is now parked inside the outgoing state's flush.
-		await parked.promise;
-		cfgHindsightBankId.set(settings, "second");
-		const secondEdit = hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-		gate.resolve();
+	it("honors a rebuild requested while the previous one is still in flight", async () => {
+		const settings = hsSettings();
+		cfgHindsightScoping.set(settings, "global");
+		const session = await startSession(settings, { sessionId: "s-cwd-inflight", cwd: "/work/source" });
+		const { parked, release } = parkFirstFlush();
 
+		const firstEdit = applyBankId(session, settings, "first");
+		await parked;
+		const secondEdit = applyBankId(session, settings, "second");
+		release();
 		await rebindMemoryBackendForCwd(session as never, hindsightRan);
-
 		await Promise.all([firstEdit, secondEdit]);
-		expect(session.getHindsightSessionState()?.bankId).toBe("second");
+		expect(state(session).bankId).toBe("second");
 
-		const settledState = session.getHindsightSessionState();
+		const settledState = state(session);
 		let thirdEdit: Promise<void> | undefined;
 		vi.spyOn(session, "getHindsightSessionState").mockImplementationOnce(() => {
 			// Three microtasks land after loop retirement but before rebind resolves.
 			queueMicrotask(() =>
 				queueMicrotask(() =>
 					queueMicrotask(() => {
-						cfgHindsightBankId.set(settings, "third");
-						thirdEdit = hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
+						thirdEdit = applyBankId(session, settings, "third");
 					}),
 				),
 			);
 			return settledState;
 		});
 		await rebindMemoryBackendForCwd(session as never, hindsightRan);
-		expect(session.getHindsightSessionState()?.bankId).toBe("third");
+		expect(state(session).bankId).toBe("third");
 		await thirdEdit;
-		session.getHindsightSessionState()?.dispose();
+		state(session).dispose();
 	});
 
 	it("clears a failed attempt once a coalesced retry completes the transition", async () => {
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-		const parked = Promise.withResolvers<void>();
-		const gate = Promise.withResolvers<void>();
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.mentalModelsEnabled": false,
-		});
+		const settings = hsSettings({ "hindsight.mentalModelsEnabled": false });
 		cfgHindsightScoping.set(settings, "global");
-		const session = makeFakeSession({ sessionId: "s-cwd-retry", cwd: "/work/source", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		let flushes = 0;
-		vi.spyOn(HindsightRetainQueue.prototype, "flush").mockImplementation(async () => {
-			flushes++;
-			if (flushes > 1) return;
-			parked.resolve();
-			await gate.promise;
-			// Fails before the outgoing state is replaced, so the destination
-			// route is still unbuilt when the next request runs.
-			throw new Error("outgoing flush failed");
-		});
-
+		const session = await startSession(settings, { sessionId: "s-cwd-retry", cwd: "/work/source" });
+		// Fails before the outgoing state is replaced, so the destination route is still unbuilt.
+		const { parked, release } = parkFirstFlush(new Error("outgoing flush failed"));
 		try {
-			cfgHindsightBankId.set(settings, "destination");
-			const edit = hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
-			await parked.promise;
-			// Requested while the doomed attempt is still in flight, so it
-			// coalesces onto the same task; the retry clears the failure for both.
+			const edit = applyBankId(session, settings, "destination");
+			await parked;
+			// Coalesces onto the doomed attempt; the retry clears the failure for both.
 			const move = rebindMemoryBackendForCwd(session as never, hindsightRan);
-			gate.resolve();
+			release();
 			await Promise.all([edit, move]);
-
-			expect(session.getHindsightSessionState()?.bankId).toBe("destination");
+			expect(state(session).bankId).toBe("destination");
 		} finally {
 			session.getHindsightSessionState()?.dispose();
 		}
 	});
 });
 
-describe("hindsightBackend retain queue flush on session teardown", () => {
-	beforeEach(() => {
-		resetSettingsForTest();
-	});
+it("delivers a queued retain even when the session pointer clears before the flush (#1902)", async () => {
+	const retainBatchSpy = stubRetainBatch();
+	const session = await startSession(hsSettings({ "hindsight.bankId": "omp" }), { sessionId: "s-dispose-flush" });
+	const st = state(session);
+	await st.enqueueRetain("call-durable", [{ content: "durable fact", context: "test context" }]);
 
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+	session.setHindsightSessionState(undefined);
+	await st.flushRetainQueue();
+	st.dispose();
 
-	// The queue persists before acknowledging, so delivery no longer depends on
-	// the session pointer still referencing this state when the flush runs (the
-	// issue #1902 dispose-order hazard of the former in-memory queue).
-	it("delivers a queued retain even when the session pointer clears before the flush", async () => {
-		const retainBatchSpy = vi.spyOn(HindsightApi.prototype, "retainBatch").mockResolvedValue({} as never);
-		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
-
-		const settings = Settings.isolated({
-			"memory.backend": "hindsight",
-			"hindsight.apiUrl": "http://localhost:8888",
-			"hindsight.bankId": "omp",
-		});
-		const session = makeFakeSession({ sessionId: "s-dispose-flush", settings });
-
-		await hindsightBackend.start({
-			session: session as never,
-			settings,
-			modelRegistry: {} as never,
-			agentDir: "/tmp",
-			taskDepth: 0,
-		});
-		const state = session.getHindsightSessionState();
-		await state!.enqueueRetain("call-durable", [{ content: "durable fact", context: "test context" }]);
-
-		session.setHindsightSessionState(undefined);
-		await state!.flushRetainQueue();
-		state!.dispose();
-
-		expect(retainBatchSpy).toHaveBeenCalledTimes(1);
-		const [bankId, items] = retainBatchSpy.mock.calls[0];
-		expect(bankId).toBe("omp");
-		expect(items).toHaveLength(1);
-		expect(items[0].content).toBe("durable fact");
-		expect(items[0].timestamp).toBeInstanceOf(Date);
-	});
+	expect(retainBatchSpy).toHaveBeenCalledTimes(1);
+	const [bankId, items] = retainBatchSpy.mock.calls[0];
+	expect(bankId).toBe("omp");
+	expect(items).toHaveLength(1);
+	expect(items[0].content).toBe("durable fact");
+	expect(items[0].timestamp).toBeInstanceOf(Date);
 });

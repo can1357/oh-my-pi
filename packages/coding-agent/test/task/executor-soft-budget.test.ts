@@ -160,7 +160,10 @@ describe("runSubprocess soft request budget", () => {
 
 	let spawned: CreateAgentSessionOptions | undefined;
 
-	/** Mock the spawn, register `id` as running, and return the run. */
+	/**
+	 * Mock the spawn, whose session creation registers `id` as running (a revive passes the parked ref it reuses), and
+	 * return the run.
+	 */
 	function runScout(
 		id: string,
 		fake: FakeSession,
@@ -169,15 +172,17 @@ describe("runSubprocess soft request budget", () => {
 	) {
 		mockCreateAgentSession(options => {
 			spawned = options;
+			if (options.expectedAgentRef === null) {
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: fake.session,
+					sessionFile,
+					status: "running",
+				});
+			}
 			return fake.session;
-		});
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session: fake.session,
-			sessionFile,
-			status: "running",
 		});
 		return runSubprocess(budgetOptions(id, overrides));
 	}
@@ -384,9 +389,16 @@ describe("runSubprocess soft request budget", () => {
 			});
 			handle.say(assistantText("settling"));
 		});
-		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: fake.session, status: "running" });
 		mockCreateAgentSession(options => {
 			inheritedBus = options.subagentEventBus;
+			// Session creation registers the spawned agent.
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session: fake.session,
+				status: "running",
+			});
 			return fake.session;
 		});
 
