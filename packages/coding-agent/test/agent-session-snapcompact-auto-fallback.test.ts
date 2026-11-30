@@ -8,7 +8,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
-const UNRENDERABLE = "\u{10FFFF}".repeat(100);
+const UNRENDERABLE = "\u{378}".repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
 const AIML_CLAUDE = "claude-sonnet-4-5-20250929";
 

@@ -341,6 +341,21 @@ function normalizeProviderReplayValue(value: unknown): unknown {
 	return value;
 }
 
+/** Provider-replay form of a bash or python execution's output meta. */
+function normalizeExecutionMetaForProviderReplay(
+	meta: BashExecutionMessage["meta"] | PythonExecutionMessage["meta"],
+): unknown {
+	if (!meta) return undefined;
+	return {
+		truncation: normalizeProviderReplayValue(meta.truncation),
+		artifactError: meta.artifactError,
+		limits: normalizeProviderReplayValue(meta.limits),
+		diagnostics: meta.diagnostics
+			? normalizeProviderReplayValue({ summary: meta.diagnostics.summary, messages: meta.diagnostics.messages })
+			: undefined,
+	};
+}
+
 function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknown {
 	switch (message.role) {
 		case "user":
@@ -401,19 +416,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
 				images: message.images ? normalizeProviderReplayValue(message.images) : undefined,
-				meta: message.meta
-					? {
-							truncation: normalizeProviderReplayValue(message.meta.truncation),
-							artifactError: message.meta.artifactError,
-							limits: normalizeProviderReplayValue(message.meta.limits),
-							diagnostics: message.meta.diagnostics
-								? normalizeProviderReplayValue({
-										summary: message.meta.diagnostics.summary,
-										messages: message.meta.diagnostics.messages,
-									})
-								: undefined,
-						}
-					: undefined,
+				meta: normalizeExecutionMetaForProviderReplay(message.meta),
 				excludeFromContext: message.excludeFromContext,
 			};
 		case "pythonExecution":
@@ -423,19 +426,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				output: message.output,
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
-				meta: message.meta
-					? {
-							truncation: normalizeProviderReplayValue(message.meta.truncation),
-							artifactError: message.meta.artifactError,
-							limits: normalizeProviderReplayValue(message.meta.limits),
-							diagnostics: message.meta.diagnostics
-								? normalizeProviderReplayValue({
-										summary: message.meta.diagnostics.summary,
-										messages: message.meta.diagnostics.messages,
-									})
-								: undefined,
-						}
-					: undefined,
+				meta: normalizeExecutionMetaForProviderReplay(message.meta),
 				excludeFromContext: message.excludeFromContext,
 			};
 		case "custom":

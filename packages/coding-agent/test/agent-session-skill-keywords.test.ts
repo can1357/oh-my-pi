@@ -1,9 +1,74 @@
 import { expect, it } from "bun:test";
+import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { buildInitialMessage } from "@oh-my-pi/pi-coding-agent/cli/initial-message";
+import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { renderWorkflowNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
+import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness();
+
+/** A skill on disk whose body is `body`, as a `/skill:<name>` command. */
+async function skillCommand(name: string, body: string, hide = false): Promise<[string, Skill]> {
+	const filePath = h.dir.join(name, "SKILL.md");
+	await Bun.write(filePath, `---\nname: ${name}\ndescription: ${name}\n---\n${body}\n`);
+	return [`skill:${name}`, { name, description: name, filePath, baseDir: h.dir.join(name), source: "test", hide }];
+}
+
+const cliArgs = (messages: string[]): Args => ({
+	messages,
+	fileArgs: [],
+	unknownFlags: new Map(),
+	unrecognizedFlags: [],
+	invalidFlagValues: [],
+});
+
+// #16506: a CLI prompt's `/skill:<name>` reached the model as literal text.
+it("runs a positional CLI /skill:<name> as the skill, even one hidden from the model", async () => {
+	const { session, mock } = h.create({ settings: { "compaction.enabled": false } });
+	const host = { skillCommands: new Map([await skillCommand("implement", "SKILL BODY 16506", true)]), session };
+
+	await submitCliPrompt(host, "/skill:implement fix HWINFCI-10640");
+
+	const request = JSON.stringify(mock.calls[0].context.messages);
+	expect(request).toContain("SKILL BODY 16506");
+	expect(request).toContain("fix HWINFCI-10640");
+	expect(request).not.toContain("/skill:implement");
+	expect(
+		session.sessionManager
+			.getEntries()
+			.some(entry => entry.type === "custom_message" && entry.customType === SKILL_PROMPT_MESSAGE_TYPE),
+	).toBe(true);
+});
+
+it("selects a skill only from positional text, passing stdin and @file text to it as context", async () => {
+	const { session, mock } = h.create({ settings: { "compaction.enabled": false } });
+	const host = {
+		skillCommands: new Map([
+			await skillCommand("implement", "IMPLEMENT BODY"),
+			await skillCommand("review", "REVIEW BODY"),
+		]),
+		session,
+	};
+	const fileText = '<file name="notes.md">\nExample: /skill:implement is documented here.\n</file>\n';
+
+	const attached = buildInitialMessage({ parsed: cliArgs(["summarize this"]), fileText });
+	await submitCliPrompt(host, attached.initialMessage!, { commandStart: attached.commandStart });
+	expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain("IMPLEMENT BODY");
+
+	const explicit = buildInitialMessage({
+		parsed: cliArgs(["/skill:review check this"]),
+		fileText,
+		stdinContent: "Quoted /skill:implement from stdin",
+	});
+	await submitCliPrompt(host, explicit.initialMessage!, { commandStart: explicit.commandStart });
+	const request = JSON.stringify(mock.calls[1].context.messages);
+	expect(request).toContain("REVIEW BODY");
+	expect(request).toContain("Quoted /skill:implement from stdin");
+	expect(request).toContain("check this");
+	expect(request).not.toContain("IMPLEMENT BODY");
+});
 
 it("injects magic keyword notices and turn budgets from user-authored skill args", async () => {
 	const { session, mock } = h.create({

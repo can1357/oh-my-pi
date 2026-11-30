@@ -3,6 +3,7 @@
  *
  * Converts MCP tool definitions to CustomTool format for the agent.
  */
+import * as path from "node:path";
 import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
 import type { MCPProgress } from "../tools/mcp-progress";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -226,9 +227,57 @@ async function prepareOutboundArgs(
 }
 
 /**
- * Convert MCP content to agent content while retaining image payloads.
+ * Write base64 media an MCP tool returned inline (embedded resource blobs, audio) into the session's artifacts
+ * directory so the agent can read or transcribe it; the file path, or `undefined` for a session without one.
  */
-function formatMCPContent(content: MCPContent[]): Array<TextContent | ImageContent> {
+async function saveMediaBlob(
+	data: string,
+	mimeType: string | undefined,
+	uri: string | undefined,
+	sessionManager: CustomToolContext["sessionManager"],
+): Promise<string | undefined> {
+	const dir = sessionManager.getArtifactsDir();
+	if (!dir) return undefined;
+	const named = uri ? path.extname(uri.split(/[?#]/)[0] ?? "") : "";
+	const subtype = mimeType?.split("/")[1]?.split(/[;+]/)[0];
+	const ext = /^\.[a-z0-9]{1,8}$/i.test(named)
+		? named
+		: subtype && /^[a-z0-9]{1,8}$/i.test(subtype)
+			? `.${subtype}`
+			: "";
+	const file = path.join(dir, "mcp", `${Bun.hash(data).toString(36)}${ext}`);
+	try {
+		await Bun.write(file, Buffer.from(data, "base64"));
+	} catch (error) {
+		// The tool call succeeded; a full or read-only artifacts dir only costs the file.
+		logger.warn("Failed to save MCP media to the session artifacts", { file, error: String(error) });
+		return undefined;
+	}
+	return file;
+}
+
+/** Image types providers accept inline; other `image/*` (SVG, TIFF) is saved as a file. */
+const INLINE_IMAGE_TYPES: Record<string, true> = {
+	"image/png": true,
+	"image/jpeg": true,
+	"image/gif": true,
+	"image/webp": true,
+};
+
+/** `[Resource: uri (mime, N bytes) …]` for media that reaches the model as a file, not inline. */
+function mediaNote(label: string, mimeType: string | undefined, data: string, saved: string | undefined): string {
+	const kind = [mimeType, `${Buffer.byteLength(data, "base64")} bytes`].filter(Boolean).join(", ");
+	return `[${label} (${kind}) ${saved ? `saved to ${saved}` : "binary content not available"}]`;
+}
+
+/**
+ * Convert MCP content to agent content: images stay inline; other binary media (embedded resource blobs, audio) is
+ * saved as a file the agent can open (#14598).
+ */
+async function formatMCPContent(
+	content: MCPContent[],
+	sessionManager: CustomToolContext["sessionManager"],
+): Promise<Array<TextContent | ImageContent>> {
 	const blocks: Array<TextContent | ImageContent> = [];
 	let text = "";
 	const flushText = () => {
@@ -249,13 +298,24 @@ function formatMCPContent(content: MCPContent[]): Array<TextContent | ImageConte
 				flushText();
 				blocks.push(item);
 				break;
-			case "resource":
-				appendText(
-					item.resource.text
-						? `[Resource: ${item.resource.uri}]\n${item.resource.text}`
-						: `[Resource: ${item.resource.uri}]`,
-				);
+			case "audio": {
+				const saved = await saveMediaBlob(item.data, item.mimeType, undefined, sessionManager);
+				appendText(mediaNote("Audio", item.mimeType, item.data, saved));
 				break;
+			}
+			case "resource": {
+				const { uri, mimeType, text: resourceText, blob } = item.resource;
+				if (blob === undefined || resourceText) {
+					appendText(resourceText ? `[Resource: ${uri}]\n${resourceText}` : `[Resource: ${uri}]`);
+				} else if (mimeType && Object.hasOwn(INLINE_IMAGE_TYPES, mimeType)) {
+					flushText();
+					blocks.push({ type: "image", data: blob, mimeType });
+				} else {
+					const saved = await saveMediaBlob(blob, mimeType, uri, sessionManager);
+					appendText(mediaNote(`Resource: ${uri}`, mimeType, blob, saved));
+				}
+				break;
+			}
 			case "resource_link":
 				appendText(`[Resource: ${item.uri}]`);
 				break;
@@ -338,14 +398,15 @@ function structuredContentAlreadyInText(structured: unknown, content: MCPContent
 }
 
 /** Build a CustomToolResult from a callTool response. */
-function buildResult(
+async function buildResult(
 	result: MCPToolCallResult,
+	sessionManager: CustomToolContext["sessionManager"],
 	serverName: string,
 	mcpToolName: string,
 	provider?: string,
 	providerName?: string,
-): CustomToolResult<MCPToolDetails> {
-	const content = formatMCPContent(result.content);
+): Promise<CustomToolResult<MCPToolDetails>> {
+	const content = await formatMCPContent(result.content, sessionManager);
 	const details: MCPToolDetails = {
 		serverName,
 		mcpToolName,
@@ -879,11 +940,11 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	async #call(
 		params: unknown,
 		onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
-		_ctx: CustomToolContext,
+		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		throwIfAborted(signal);
-		const args = await prepareOutboundArgs(params, this.tool.inputSchema, _ctx);
+		const args = await prepareOutboundArgs(params, this.tool.inputSchema, ctx);
 		const provider = this.connection._source?.provider;
 		const providerName = this.connection._source?.providerName;
 		const progress = progressUpdater(onUpdate, this.connection.name, this.tool.name, provider, providerName);
@@ -911,8 +972,9 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				);
 			}
 			this.connection = attempt.connection;
-			return buildResult(
+			return await buildResult(
 				attempt.result,
+				ctx.sessionManager,
 				attempt.connection.name,
 				this.tool.name,
 				attempt.connection._source?.provider ?? provider,
@@ -930,7 +992,14 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 					const retryProviderName = newConn._source?.providerName ?? providerName;
 					try {
 						const result = await callTool(newConn, this.tool.name, args, { signal, onProgress });
-						return buildResult(result, newConn.name, this.tool.name, retryProvider, retryProviderName);
+						return await buildResult(
+							result,
+							ctx.sessionManager,
+							newConn.name,
+							this.tool.name,
+							retryProvider,
+							retryProviderName,
+						);
 					} catch (retryError) {
 						rethrowIfAborted(retryError, signal);
 						return buildErrorResult(

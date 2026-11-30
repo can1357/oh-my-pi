@@ -1,5 +1,4 @@
-/** `tools/html-form`: inline emphasis of `parseHtmlForm`, and `<booldeck>` decks of yes/no cards. */
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { cardQuestion, formAnswers } from "../../src/tools/html-form/data";
 import { parseHtmlForm } from "../../src/tools/html-form/parse";
 
@@ -17,39 +16,30 @@ const DECK = `<form>
   <p>Skip what you are unsure about.</p>
 </form>`;
 
-describe("html form booldeck decks", () => {
-	it("parses each card's content and side labels, leaving the text around the deck as context", () => {
-		const form = parseHtmlForm(DECK);
-		expect(form.fields).toEqual([]);
-		expect(form.cards.map(card => [card.name, card.yes, card.no])).toEqual([
-			["n_plus_one", "Fix", "Ignore"],
-			["badge", "Ship it", "Ignore"],
-		]);
-		expect(form.cards[0]!.blocks.map(block => block.kind)).toEqual(["mermaid", "text", "list"]);
-		expect(form.cards[0]!.blocks[0]).toEqual({ kind: "mermaid", source: "graph LR; orders-->q1" });
-		expect(form.sections.flatMap(section => section.blocks.map(block => block.kind))).toEqual(["text", "text"]);
-	});
-
-	it("asks a card by its first text, else its picture's alt", () => {
-		const [fix, badge] = parseHtmlForm(DECK).cards;
-		expect([cardQuestion(fix!), cardQuestion(badge!)]).toEqual(["N+1 queries in /orders", "Badge after logout"]);
-	});
-
-	it("shows verdicts as their side labels and a skipped card as no answer", () => {
-		const form = parseHtmlForm(DECK);
-		expect(formAnswers(form, { n_plus_one: false, badge: true }).map(answer => answer.answer)).toEqual([
-			"Ignore",
-			"Ship it",
-		]);
-		expect(formAnswers(form, { badge: false }).map(answer => answer.answer)).toEqual(["", "Ignore"]);
-	});
+it("parses booldeck cards with side labels, questions, and verdicts, leaving the surrounding text as context", () => {
+	const form = parseHtmlForm(DECK);
+	expect(form.fields).toEqual([]);
+	expect(form.cards.map(card => [card.name, card.yes, card.no])).toEqual([
+		["n_plus_one", "Fix", "Ignore"],
+		["badge", "Ship it", "Ignore"],
+	]);
+	const [fix, badge] = form.cards;
+	expect(fix!.blocks.map(block => block.kind)).toEqual(["mermaid", "text", "list"]);
+	expect(fix!.blocks[0]).toEqual({ kind: "mermaid", source: "graph LR; orders-->q1" });
+	expect(form.sections.flatMap(section => section.blocks.map(block => block.kind))).toEqual(["text", "text"]);
+	// A card is asked by its first text, else its picture's alt.
+	expect([cardQuestion(fix!), cardQuestion(badge!)]).toEqual(["N+1 queries in /orders", "Badge after logout"]);
+	// Verdicts show as their side labels; a skipped card as no answer.
+	expect(formAnswers(form, { n_plus_one: false, badge: true }).map(answer => answer.answer)).toEqual([
+		"Ignore",
+		"Ship it",
+	]);
+	expect(formAnswers(form, { badge: false }).map(answer => answer.answer)).toEqual(["", "Ignore"]);
 });
 
-describe("html form mark spans", () => {
-	it("gives a <mark> inside <strong> its own style", () => {
-		const html = `<form><p>a <strong>b <mark>c</mark></strong> d</p></form>`;
-		expect(parseHtmlForm(html).sections[0]!.blocks[0]).toMatchObject({
-			spans: [{ text: "a " }, { text: "b ", style: "strong" }, { text: "c", style: "mark" }, { text: " d" }],
-		});
+it("gives a <mark> inside <strong> its own style", () => {
+	const html = `<form><p>a <strong>b <mark>c</mark></strong> d</p></form>`;
+	expect(parseHtmlForm(html).sections[0]!.blocks[0]).toMatchObject({
+		spans: [{ text: "a " }, { text: "b ", style: "strong" }, { text: "c", style: "mark" }, { text: " d" }],
 	});
 });

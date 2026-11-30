@@ -9,7 +9,7 @@ import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/ma
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
 import { fuzzyFilter } from "../../../utils/fuzzy";
 import "../../styles/panels/select-card";
-import { editLine, type LineState } from "../settings/line-edit";
+import { editSearchLine, type LineState } from "../settings/line-edit";
 
 export interface SelectCardItem {
 	readonly value: string;
@@ -64,12 +64,7 @@ export function SelectCard(props: SelectCardProps): JSXNode {
 	/** The search field's share of a key: false while the list does not search or the key would only pad an empty query. */
 	const searchKey = (key: KeyEvent): boolean => {
 		if (!searchable) return false;
-		const line = search();
-		if (line.text.length === 0) {
-			if (key.id === "backspace") return false;
-			if (key.text !== undefined && key.text.trim().length === 0) return false;
-		}
-		const next = editLine(line, key);
+		const next = editSearchLine(search(), key);
 		if (!next) return false;
 		setQuery(next);
 		return true;
