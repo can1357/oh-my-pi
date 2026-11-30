@@ -152,6 +152,7 @@ async function spawnAndPark() {
 				},
 				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 				preparedExtensions,
+				getSessionAgents: () => [],
 			} as unknown as AgentSession;
 			const ref = AgentRegistry.global().get(AGENT_ID);
 			if (!ref) throw new Error(`${AGENT_ID} is not registered`);

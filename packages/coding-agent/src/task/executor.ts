@@ -635,7 +635,7 @@ export interface ExecutorOptions {
 	mcpManager?: MCPManagerApi;
 	/** The spawning session's view of {@link mcpManager}; the child's view starts from it. */
 	mcpToolScope?: MCPToolScope;
-	/** User-authorized model agents available to this child and its descendants. */
+	/** Live parent session agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
@@ -4574,6 +4574,15 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
 	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
 }
 
+/** Freeze explicit `m<N>` aliases at spawn while keeping the automatic model pool live. */
+function snapshotInheritedSessionAgents(
+	getAgents: CreateAgentSessionOptions["inheritedSessionAgents"],
+): CreateAgentSessionOptions["inheritedSessionAgents"] {
+	if (!getAgents) return undefined;
+	const mentions = getAgents().filter(agent => !agent.modelAgent);
+	return () => [...mentions, ...getAgents().filter(agent => agent.modelAgent)];
+}
+
 function buildSubagentSessionOptions(
 	spec: SubagentSessionSpec,
 	settings: Settings,
@@ -5454,6 +5463,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 
 			const { normalized: normalizedOutputSchema } = normalizeSchema(outputSchema);
+			// Keep aliases fixed for the whole spawn, including warm revivals.
+			const inheritedSessionAgents = snapshotInheritedSessionAgents(options.inheritedSessionAgents);
 			// Rebuilding an equivalent session from the same JSONL file re-invokes
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
@@ -5467,7 +5478,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
-					inheritedSessionAgents: options.inheritedSessionAgents,
+					inheritedSessionAgents,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:

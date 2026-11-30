@@ -428,6 +428,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// frames ride the same bus the RPC/collab surfaces subscribed to.
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
+			// Restore the owner's live automatic pool, not an unscoped child catalog.
+			inheritedSessionAgents: () => spec.root.getSessionAgents().filter(agent => agent.modelAgent),
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,

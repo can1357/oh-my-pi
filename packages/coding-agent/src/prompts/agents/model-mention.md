@@ -1,1 +1,1 @@
-{{name}} ({{selector}}) — general-purpose agent pinned to this model, tagged by the user.{% if effort %} The user chose its effort: omit `effort` and `model` for it.{% endif %}
+{{ name }} ({{ selector }}): general-purpose agent pinned to this model{% if tagged %}, tagged by the user{% endif %}.{% if effort %} The user chose its effort: omit `effort` and `model` for it.{% endif %}

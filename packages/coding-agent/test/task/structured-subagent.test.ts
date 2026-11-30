@@ -389,7 +389,7 @@ describe("structured subagent dispatch", () => {
 		const dispatched = captureDispatch();
 		await settle({ session: session({ sessionAgents: [inheritedAgent] }), agent: "m1", effort: "hi" });
 
-		expect(dispatched[0]).toMatchObject({ inheritedSessionAgents: [inheritedAgent], thinkingLevel: Effort.High });
+		expect(dispatched[0]).toMatchObject({ inheritedSessionAgents: expect.any(Function), thinkingLevel: Effort.High });
 		expect(dispatched[0]?.effort).toBeUndefined();
 	});
 

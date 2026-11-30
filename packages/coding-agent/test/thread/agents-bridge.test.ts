@@ -69,7 +69,7 @@ async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promi
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
-		inheritedSessionAgents: sessionAgents,
+		inheritedSessionAgents: sessionAgents && (() => sessionAgents),
 		agentId: id,
 	});
 	cleanups.push(async () => {

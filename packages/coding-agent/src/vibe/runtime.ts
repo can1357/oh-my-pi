@@ -42,6 +42,7 @@ import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
 import { type AgentProgress, oneLineLabel, type SingleResult } from "../task/task-details";
+import { liveSessionAgents } from "../task/session-agents";
 import type { ToolSession } from "../tools";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
@@ -1313,7 +1314,7 @@ export class VibeSessionRegistry {
 			modelRegistry: session.modelRegistry,
 			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
-			inheritedSessionAgents: session.getSessionAgents?.(),
+			inheritedSessionAgents: liveSessionAgents(session),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
 			mcpToolScope: session.mcpToolScope,
 			contextFiles: session.contextFiles,

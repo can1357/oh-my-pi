@@ -401,6 +401,25 @@ describe("persisted subagent revival", () => {
 		expect(await Bun.file(ambientMarker).exists()).toBe(false);
 	});
 
+	it("cold-revived children follow the owner's current automatic model pool, not its tagged aliases", async () => {
+		const automatic: AgentDefinition = {
+			name: "anthropic/claude-sonnet-4-5",
+			description: "model",
+			systemPrompt: "test",
+			model: ["anthropic/claude-sonnet-4-5"],
+			source: "bundled",
+			modelAgent: true,
+		};
+		const tagged: AgentDefinition = { ...automatic, name: "m1", modelAgent: undefined };
+		const owner: ReviveOwnerOptions = { sessionAgents: [automatic, tagged] };
+		const captured = stubCreate();
+		await revivePersisted({}, owner);
+
+		expect(captured.options?.inheritedSessionAgents?.().map(agent => agent.name)).toEqual([automatic.name]);
+		owner.sessionAgents = [];
+		expect(captured.options?.inheritedSessionAgents?.()).toEqual([]);
+	});
+
 	it("rebinds owner policy hooks for restricted revival without widening its tools", async () => {
 		const cwd = makeTempDir();
 		const blockedPath = path.join(cwd, "blocked.txt");
@@ -705,12 +724,12 @@ describe("persisted subagent revival", () => {
 	function mentionAgents(cwd: string, models: Model[], modelRegistry: ModelRegistry): AgentDefinition[] {
 		const mentions = new ModelMentionRegistry({
 			sessionManager: SessionManager.inMemory(cwd),
-			modelRegistry,
+			availableModels: () => modelRegistry.getAvailable(),
 			scopedModels: () => models,
 		});
 		mentions.syncFromBranch();
 		mentions.expandMentions("^mock/mentioned");
-		return mentions.sessionAgents();
+		return mentions.sessionAgents().filter(agent => !agent.modelAgent);
 	}
 
 	const liveParent = (model: Model, cwd: string, agents: AgentDefinition[] = [], roots = MERGE_ROOTS) => ({
