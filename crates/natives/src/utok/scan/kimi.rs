@@ -21,8 +21,10 @@
 //! arise. Differential-tested against the fancy-regex splitter (the
 //! reference tiktoken engine) in `tests` below.
 
+use xutf::Unit;
+
 use super::{cls, contraction_end, decode_at, digits_end, punct_end, ws_end};
-use crate::utok::utf::Unit;
+use crate::utok::decode;
 
 /// Class A: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]`.
 #[inline]
@@ -93,7 +95,7 @@ fn core_upper<U: Unit>(units: &[U], pos: usize) -> Option<usize> {
 /// END unit offset of the piece starting at `pos` (`pos < end <= len`).
 /// The alternates cover every Unicode scalar, so a piece always exists.
 pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
-	let (c0, l0) = U::decode(units, pos);
+	let (c0, l0) = decode(units, pos);
 
 	// 1: [\p{Han}]+
 	if cls::is_han(c0) {
@@ -125,7 +127,7 @@ pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
 	}
 
 	// 4: \p{N}{1,3}
-	if let Some(e) = digits_end(units, pos) {
+	if let Some(e) = digits_end(units, pos, 3) {
 		return e;
 	}
 	// 5: ` ?[^\s\p{L}\p{N}]+[\r\n]*` (no o200k `/` tail)
@@ -156,7 +158,7 @@ mod tests {
 			let mut s = String::new();
 			let mut i = pos;
 			while i < end {
-				let (c, l) = U::decode(units, i);
+				let (c, l) = decode(units, i);
 				s.push(c);
 				i += l;
 			}

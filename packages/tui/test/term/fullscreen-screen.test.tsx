@@ -5,9 +5,9 @@
  * nothing reaches history until the shutdown flush.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { For, type Signal, settle, signal } from "@oh-my-pi/pi-tui";
+import { For, type Signal, type SurfaceTemplate, settle, signal } from "@oh-my-pi/pi-tui";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
-import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 
 interface Item {
 	readonly lines: readonly string[];
@@ -24,21 +24,34 @@ afterEach(() => {
 	term = undefined;
 });
 
+/** A fullscreen terminal over `template` with a one-row `> prompt` dock, no scrollbar and no separators. */
+function open(template: SurfaceTemplate, options: TestTerminalOptions = {}): TestTerminal {
+	term = createTestTerminal(() => ({ dock: <rows lines={["> prompt"]} />, ...template }), {
+		columns: 20,
+		rows: 6,
+		separator: () => 0,
+		screen: () => "fullscreen",
+		scrollbar: () => false,
+		wheelLines: () => 3,
+		...options,
+	});
+	return term;
+}
+
 function mount(
 	initial: readonly Item[],
-	options: { rows?: number; screen?: Signal<ScreenMode>; layer?: () => unknown } = {},
-): { term: TestTerminal; items: Signal<readonly Item[]>; screen: Signal<ScreenMode> } {
+	options: TestTerminalOptions & { layer?: SurfaceTemplate["layer"] } = {},
+): { term: TestTerminal; items: Signal<readonly Item[]> } {
 	const items = signal<readonly Item[]>(initial);
-	const screen = options.screen ?? signal<ScreenMode>("fullscreen");
-	term = createTestTerminal(
-		() => ({
-			main: <For each={items}>{item => <rows lines={item.lines} />}</For>,
-			dock: <rows lines={["> prompt"]} />,
-			layer: options.layer?.() as never,
-		}),
-		{ columns: 20, rows: options.rows ?? 6, separator: () => 0, screen, scrollbar: () => false, wheelLines: () => 3 },
-	);
-	return { term, items, screen };
+	const main = <For each={items}>{item => <rows lines={item.lines} />}</For>;
+	return { term: open({ main, layer: options.layer }, options), items };
+}
+
+/** Scrolls to the top, then `rows` down, and renders. */
+function scrollTo(t: TestTerminal, rows: number): void {
+	t.backend.scroll("start");
+	t.backend.scroll(rows);
+	t.render();
 }
 
 const append = (items: Signal<readonly Item[]>, item: Item): void => items.set([...items.peek(), item]);
@@ -47,37 +60,31 @@ const wheel = (t: TestTerminal, button: "wheel-up" | "wheel-down"): void =>
 	t.mouse({ row: 0, col: 0, button, action: "press", mods: [] });
 
 it("uses every row above the composer for transcript text when the scrollbar supplies position", () => {
-	term = createTestTerminal(
-		() => ({
+	const t = open(
+		{
 			main: <rows lines={Array.from({ length: 12 }, (_, i) => `line ${i}`)} />,
 			dock: [<rows lines={["", ""]} />, <rows lines={["", "> draft"]} />],
-		}),
-		{ rows: 5, columns: 20, screen: () => "fullscreen" },
+		},
+		{ rows: 5, scrollbar: undefined },
 	);
-	term.backend.scroll("start");
-	term.render();
+	scrollTo(t, 0);
 	expect(
-		term
+		t
 			.screen()
 			.slice(0, 4)
 			.map(row => row.match(/^line \d+/)?.[0]),
 	).toEqual(["line 0", "line 1", "line 2", "line 3"]);
-	expect(term.screen()[4]).toBe("> draft");
+	expect(t.screen()[4]).toBe("> draft");
 });
 
 describe("fullscreen screen mode", () => {
-	it("pins the dock to the bottom row under a short transcript and writes no history", () => {
-		const { term } = mount([block("a", 2)]);
+	it("pins the dock under a short transcript, writes no history, and follows the tail as blocks arrive", () => {
+		const { term, items } = mount([block("a", 2)]);
 		expect(term.fullscreen()).toBeDefined();
 		expect(term.screen()).toEqual(["a0", "a1", "", "", "", "> prompt"]);
-		expect(term.history()).toEqual([]);
-	});
-
-	it("follows the tail as blocks arrive", () => {
-		const { term, items } = mount([block("a", 4)]);
-		append(items, block("b", 3));
+		append(items, block("b", 4));
 		term.render();
-		expect(term.screen()).toEqual(["a2", "a3", "b0", "b1", "b2", "> prompt"]);
+		expect(term.screen()).toEqual(["a1", "b0", "b1", "b2", "b3", "> prompt"]);
 		expect(term.backend.following).toBe(true);
 		expect(term.history()).toEqual([]);
 	});
@@ -96,22 +103,20 @@ describe("fullscreen screen mode", () => {
 
 	it("clamps at the top and follows again once scrolled back to the end", () => {
 		const { term } = mount([block("a", 10)]);
-		term.backend.scroll("page-up");
-		term.backend.scroll("page-up");
-		term.backend.scroll("page-up");
+		const tail = ["a5", "a6", "a7", "a8", "a9", "> prompt"];
+		for (let i = 0; i < 3; i++) term.backend.scroll("page-up");
 		term.render();
 		expect(term.screen()).toEqual(["a0", "a1", "a2", "a3", "↓ 6 lines below", "> prompt"]);
 		term.backend.scroll("page-down");
 		term.backend.scroll("page-down");
 		term.render();
-		expect(term.screen()).toEqual(["a5", "a6", "a7", "a8", "a9", "> prompt"]);
+		expect(term.screen()).toEqual(tail);
 		expect(term.backend.following).toBe(true);
-		term.backend.scroll("start");
-		term.render();
+		scrollTo(term, 0);
 		expect(term.screen()[0]).toBe("a0");
 		term.backend.scroll("end");
 		term.render();
-		expect(term.screen()).toEqual(["a5", "a6", "a7", "a8", "a9", "> prompt"]);
+		expect(term.screen()).toEqual(tail);
 	});
 
 	it("scrolls by the configured three rows per wheel tick", () => {
@@ -123,14 +128,7 @@ describe("fullscreen screen mode", () => {
 	});
 
 	it("crosses block boundaries and counts separator rows", () => {
-		const items = signal<readonly Item[]>([block("a", 3), block("b", 3), block("c", 3)]);
-		term = createTestTerminal(
-			() => ({
-				main: <For each={items}>{item => <rows lines={item.lines} />}</For>,
-				dock: <rows lines={["> prompt"]} />,
-			}),
-			{ columns: 20, rows: 6, separator: () => 1, screen: () => "fullscreen", scrollbar: () => false },
-		);
+		const { term } = mount([block("a", 3), block("b", 3), block("c", 3)], { separator: () => 1 });
 		// Tail: b2, "", c0..c2.
 		expect(term.screen()).toEqual(["b2", "", "c0", "c1", "c2", "> prompt"]);
 		term.backend.scroll(-5);
@@ -140,9 +138,7 @@ describe("fullscreen screen mode", () => {
 
 	it("keeps the anchored block at the top across a resize", () => {
 		const { term } = mount([block("a", 4), block("b", 4), block("c", 4)]);
-		term.backend.scroll("start");
-		term.backend.scroll(4);
-		term.render();
+		scrollTo(term, 4);
 		expect(term.screen()[0]).toBe("b0");
 		term.resize(30, 8);
 		expect(term.screen()).toEqual(["b0", "b1", "b2", "b3", "c0", "c1", "↓ 2 lines below", "> prompt"]);
@@ -151,37 +147,76 @@ describe("fullscreen screen mode", () => {
 		expect(term.backend.following).toBe(true);
 	});
 
-	it("clamps an anchor row past a block that shrank", () => {
-		const items = signal<readonly Item[]>([]);
-		const first: Signal<readonly string[]> = signal(block("a", 6).lines);
-		term = createTestTerminal(
-			() => ({
-				main: [<rows lines={first} />, <For each={items}>{item => <rows lines={item.lines} />}</For>],
-				dock: <rows lines={["> prompt"]} />,
-			}),
-			{ columns: 20, rows: 4, separator: () => 0, screen: () => "fullscreen", scrollbar: () => false },
+	it("keeps the reading position through width changes until the reader scrolls again", () => {
+		const t = open(
+			{ main: <text text={"...!?+=_[]ABCDEFGHIJklmnopqrstUVWXYZ".repeat(5)} /> },
+			{ columns: 10, rows: 5 },
 		);
-		items.set([block("b", 6)]);
-		term.render();
-		term.backend.scroll("start");
-		term.backend.scroll(5);
-		term.render();
-		expect(term.screen()[0]).toBe("a5");
+		scrollTo(t, 2);
+		const firstRows: string[] = [t.screen()[0]!];
+		for (const columns of [12, 10]) {
+			t.resize(columns, 5);
+			firstRows.push(t.screen()[0]!);
+		}
+		// 12 columns: the row holding the original first character.
+		expect(firstRows).toEqual(["klmnopqrst", "CDEFGHIJklmn", "klmnopqrst"]);
+		t.resize(7, 5);
+		t.backend.scroll(3);
+		t.render();
+		expect(t.screen()[0]).toBe("Z...!?+");
+		t.resize(10, 5);
+		expect(t.screen()[0]).toBe("UVWXYZ...!"); // the new reading point is on this row
+	});
+
+	it("keeps a blank paragraph gap at the top when the preceding text rewraps", () => {
+		const t = open(
+			{ main: <text text={`${"abcdefghij".repeat(4)}\n\nNext paragraph has enough text to keep us detached.`} /> },
+			{ rows: 4 },
+		);
+		scrollTo(t, 2);
+		expect(t.screen().slice(0, 2)).toEqual(["", "Next paragraph has"]);
+		t.resize(10, 4);
+		expect(t.screen().slice(0, 2)).toEqual(["", "Next"]);
+		t.resize(20, 4);
+		expect(t.screen().slice(0, 2)).toEqual(["", "Next paragraph has"]);
+	});
+
+	it("falls back to the last displayed row if a block changes between resizes", () => {
+		const body = "00abcdefgh11abcdefgh22abcdefgh33abcdefgh44abcdefgh55abcdefgh66abcdefgh77abcdefgh88abcdefgh".repeat(
+			3,
+		);
+		const text = signal(body);
+		const t = open({ main: <text text={text} /> }, { columns: 10, rows: 5 });
+		scrollTo(t, 4);
+		expect(t.screen()[0]).toBe(body.slice(40, 50));
+		t.resize(20, 5);
+		expect(t.screen()[0]).toBe(body.slice(40, 60));
+		text.set("!" + body.slice(1));
+		t.render();
+		t.resize(30, 5);
+		expect(t.screen()[0]).toBe(body.slice(60, 90));
+		t.resize(20, 5);
+		expect(t.screen()[0]).toBe(body.slice(60, 80));
+	});
+
+	it("clamps an anchor row past a block that shrank", () => {
+		const first: Signal<readonly string[]> = signal(block("a", 6).lines);
+		const t = open({ main: [<rows lines={first} />, <rows lines={block("b", 6).lines} />] }, { rows: 4 });
+		scrollTo(t, 5);
+		expect(t.screen()[0]).toBe("a5");
 		first.set(["a0", "a1"]);
-		term.render();
-		expect(term.screen()).toEqual(["a1", "b0", "↓ 5 lines below", "> prompt"]);
+		t.render();
+		expect(t.screen()).toEqual(["a1", "b0", "↓ 5 lines below", "> prompt"]);
 	});
 
 	it("draws sheets over the frame and returns to the scroll position after a page", () => {
 		const page = signal(false);
-		const { term } = mount([block("a", 10)], {
-			layer: () => () =>
-				page() ? (
-					<overlay size="full">
-						<rows lines={["page"]} />
-					</overlay>
-				) : undefined,
-		});
+		const sheet = (
+			<overlay size="full">
+				<rows lines={["page"]} />
+			</overlay>
+		);
+		const { term } = mount([block("a", 10)], { layer: () => (page() ? sheet : undefined) });
 		term.backend.scroll("page-up");
 		term.render();
 		const scrolled = term.screen();
@@ -197,8 +232,7 @@ describe("fullscreen screen mode", () => {
 
 	it("writes the whole transcript into history once at the shutdown flush", () => {
 		const { term } = mount([block("a", 4), block("b", 4)]);
-		term.backend.scroll("start");
-		term.render();
+		scrollTo(term, 0);
 		term.backend.flush();
 		expect(term.fullscreen()).toBeUndefined();
 		expect(term.history()).toEqual([...block("a", 4).lines, ...block("b", 4).lines]);
@@ -228,7 +262,7 @@ describe("fullscreen screen mode", () => {
 	});
 
 	it("leaves inline mode untouched: no window, scroll declines", () => {
-		const { term } = mount([block("a", 3)], { screen: signal<ScreenMode>("inline") });
+		const { term } = mount([block("a", 3)], { screen: () => "inline" });
 		expect(term.fullscreen()).toBeUndefined();
 		expect(term.backend.scroll("page-up")).toBe(false);
 		expect(term.screen()).toEqual(["a0", "a1", "a2", "> prompt"]);

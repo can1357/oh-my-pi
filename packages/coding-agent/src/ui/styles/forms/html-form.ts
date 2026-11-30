@@ -16,6 +16,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
+import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import {
@@ -32,12 +33,11 @@ import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { ChoiceField, FormBlock, FormField, FormSpan } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
-import type { MediaState } from "../../forms/html-form/media";
+import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import { rasterLabel } from "../../transcript/figures/svg";
 import { type Active, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
-import { foldPills } from "../../overlays/panels/ask-dialog";
 import type { LineState } from "../../overlays/settings/line-edit";
-import { defineAskCardLook } from "../panels/ask-dialog";
+import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
 import { bindingGlyph, boxRows } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey, formatKeyHint } from "../../keys/hints";
@@ -126,8 +126,11 @@ interface View {
 /** A column of rows, the highlighted row's range, and overlays to draw over it. */
 interface Column {
 	readonly lines: string[];
+	readonly fields: Map<number, { start: number; end: number }>;
 	/** First row of the open group. */
 	groupStart: number;
+	/** Row after the open group's last part. */
+	groupEnd: number;
 	focusStart: number;
 	focusEnd: number;
 	overlay?: { readonly at: number; readonly rows: string[] };
@@ -142,7 +145,8 @@ function clip(row: string, width: number): string {
 	return `${head}${cell.replace(/(^|m)[^\x1b]+/, "$1…")}`;
 }
 
-function styled(theme: Theme, spans: readonly FormSpan[], base: string): string {
+/** Form spans in theme colour `base`, their inline emphasis kept. */
+export function styled(theme: Theme, spans: readonly FormSpan[], base: string): string {
 	return spans
 		.map(span => {
 			if (span.style === "code") return theme.fg("mdCode", span.text);
@@ -231,7 +235,17 @@ function appendWrappedEditorRows(
 
 // ─── Content blocks ─────────────────────────────────────────────────────────
 
-function blockLines(cx: PaintContext, block: FormBlock, width: number, media: MediaState | undefined): string[] {
+/**
+ * The terminal rows of a content block `width` cells wide: text, lists, code, tables, a Mermaid diagram (its
+ * source when it does not draw), and a picture of at most `pictureRows` rows once `media` has it.
+ */
+export function blockLines(
+	cx: PaintContext,
+	block: FormBlock,
+	width: number,
+	media: MediaState | undefined,
+	pictureRows: number,
+): string[] {
 	const theme = cx.theme;
 	switch (block.kind) {
 		case "text":
@@ -245,10 +259,9 @@ function blockLines(cx: PaintContext, block: FormBlock, width: number, media: Me
 				return rows.map((row, i) => `${i === 0 ? theme.fg("accent", bullet) : " ".repeat(bullet.length)}${row}`);
 			});
 		case "pre":
-			return block.text
-				.replaceAll("\t", "   ")
-				.split("\n")
-				.map(line => `  ${truncate(theme.fg("mdCodeBlock", line), Math.max(1, width - 2), "…")}`);
+			return codeLines(theme, block.text, width);
+		case "mermaid":
+			return mermaidRows(block.source, width, theme) ?? codeLines(theme, block.source, width);
 		case "table": {
 			const cols = Math.max(0, ...block.rows.map(row => row.length));
 			const widths = Array.from({ length: cols }, (_, j) =>
@@ -281,6 +294,14 @@ function blockLines(cx: PaintContext, block: FormBlock, width: number, media: Me
 					...paintPicture(media.raster, { ...cx, width }, theme.fg("muted", rasterLabel("svg", media.raster)))
 						.rows,
 				];
+			if (media?.kind === "ready" && block.kind === "image" && media.w && media.h)
+				return [
+					...paintPicture(
+						{ blob: media.blob, w: media.w, h: media.h, max: { h: `${pictureRows}lines` } },
+						{ ...cx, width },
+						theme.fg("muted", `[Image: ${block.alt || media.mime}]`),
+					).rows,
+				];
 			if (media?.kind === "ready" && (block.kind === "image" || media.raster === null))
 				return [
 					theme.fg(
@@ -294,6 +315,14 @@ function blockLines(cx: PaintContext, block: FormBlock, width: number, media: Me
 		default:
 			return [];
 	}
+}
+
+/** Preformatted text indented two cells, each line cut to `width`. */
+function codeLines(theme: Theme, text: string, width: number): string[] {
+	return text
+		.replaceAll("\t", "   ")
+		.split("\n")
+		.map(line => `  ${truncate(theme.fg("mdCodeBlock", line), Math.max(1, width - 2), "…")}`);
 }
 
 // ─── Folded fields ──────────────────────────────────────────────────────────
@@ -317,16 +346,7 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 		lines.push(`  ${truncate(shown, inner, "…")}`);
 	} else {
 		const { pills, note } = model.foldChoice(index);
-		const { shown, hidden } = foldPills(pills);
-		const chips = shown.map(pill =>
-			pill.chosen
-				? theme.bg("toolSuccessBg", theme.fg("success", ` ✓ ${pill.cut} `))
-				: theme.bg("selectedBg", theme.fg("muted", ` ${pill.cut} `)),
-		);
-		if (hidden > 0) chips.push(theme.bg("selectedBg", theme.fg("dim", ` +${hidden} `)));
-		// The note on the answer follows its chips.
-		const noted = note && shown.some(pill => pill.chosen) ? theme.fg("dim", `  ✎ ${truncate(note, 60, "…")}`) : "";
-		lines.push(`  ${truncate(`${chips.join(" ")}${noted}`, inner, "…")}`);
+		lines.push(`  ${truncate(pillChipsLine(theme, pills, note), inner, "…")}`);
 	}
 	if (error) for (const row of wrap(theme.fg("error", error), inner)) lines.push(`  ${row}`);
 	return lines;
@@ -578,7 +598,7 @@ function buildColumn(
 	const theme = cx.theme;
 	const model = look.model;
 	const { intro, groups } = model.layout;
-	const column: Column = { lines: [], groupStart: 0, focusStart: 0, focusEnd: 0 };
+	const column: Column = { lines: [], fields: new Map(), groupStart: 0, groupEnd: 0, focusStart: 0, focusEnd: 0 };
 	const lines = column.lines;
 	const focused = typeof view.active === "number" ? model.field(view.active) : undefined;
 	/** A blank row under the rows before the next ones (none when `tight`). */
@@ -599,7 +619,13 @@ function buildColumn(
 				const block = section.blocks[at]!;
 				if (block.kind !== "field") {
 					if (isFoldCaption(section.blocks, at, focused, field => model.questions.get(field))) continue;
-					const rows = blockLines(cx, block, width, look.media?.get(`c${s}.${at}`));
+					const rows = blockLines(
+						cx,
+						block,
+						width,
+						look.media?.get(`c${s}.${at}`),
+						pictureRowLimit(look.terminalRows),
+					);
 					part(keep === "title");
 					lines.push(...rows);
 					keep = block.kind === "text" && rows.length <= CAPTION_MAX_ROWS ? "caption" : undefined;
@@ -608,8 +634,10 @@ function buildColumn(
 				part(keep !== undefined);
 				keep = undefined;
 				const index = model.form.fields.indexOf(block.field);
+				const start = lines.length;
 				if (block.field === focused) openFieldLines(theme, model, index, view, width, column, layouts);
 				else lines.push(...foldLines(theme, model, index, width));
+				column.fields.set(index, { start, end: lines.length });
 			}
 		}
 	};
@@ -624,6 +652,7 @@ function buildColumn(
 		}
 		const before = lines.length;
 		emitParts(group.parts);
+		column.groupEnd = lines.length;
 		// The first group's head is the intro's too.
 		column.groupStart = group.index === 0 || before === 0 ? 0 : before + 1;
 	}
@@ -641,7 +670,7 @@ function buildColumn(
 			"…",
 		),
 	);
-	if (view.active === "submit") column.focusEnd = lines.length;
+	if (view.active === "submit") column.groupEnd = column.focusEnd = lines.length;
 	// Apply the note at its overlay position before counting rows. The picker itself needs the viewport height.
 	if (column.overlay) {
 		const { at, rows } = column.overlay;
@@ -715,21 +744,10 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	const model = look.model;
 	if (model.hidden()) {
 		const total = model.fields.length;
-		const head = theme.fg("accent", `${title(look)} hidden:`);
 		const active = model.active();
 		const question = active === "submit" ? model.question(0) : model.question(active);
-		const more = total > 1 ? ` (+${total - 1} more)` : "";
-		const show = `${bindingGlyph("app.ask.hide", "alt+h")}/${bindingGlyph("tui.select.confirm", "enter")}`;
-		const hint = theme.fg("dim", ` · ${show} show · ${bindingGlyph("tui.select.cancel", "escape")} composer`);
-		const room = Math.max(1, cx.width - visibleWidth(head) - 1 - visibleWidth(hint));
 		return {
-			rows: [
-				truncate(
-					`${head} ${theme.fg("muted", truncate(`${flattenLine(question)}${more}`, room, "…"))}${hint}`,
-					cx.width,
-					"…",
-				),
-			],
+			rows: [hiddenAskRow(cx, title(look), `${flattenLine(question)}${total > 1 ? ` (+${total - 1} more)` : ""}`)],
 		};
 	}
 	const inner = cx.width - 4;
@@ -737,11 +755,19 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	const skip = look.skipNotice
 		? wrap(theme.fg("warning", `${theme.symbols.symbol("status.warning")} ${flattenLine(look.skipNotice)}`), inner)
 		: [];
-	const limit = Math.max(1, Math.floor(look.terminalRows * HEIGHT_RATIO) - CHROME_ROWS);
+	// At most HEIGHT_RATIO of the terminal, and no taller than the rows the rest of the dock leaves (`cx.height`, set
+	// when the dock would outgrow the screen): rows past the screen's top could never be scrolled to.
+	const limit = Math.max(
+		1,
+		Math.min(Math.floor(look.terminalRows * HEIGHT_RATIO), cx.height ?? Infinity) - CHROME_ROWS,
+	);
 	const layouts: TextareaLayouts = new Map();
 	let column = buildColumn(cx, look, view, inner, layouts);
+	const body = Math.min(tallest(cx, look, inner, view, layouts), limit);
+	// A warning must leave at least one row for the form itself (a narrower column is never shorter).
+	skip.length = Math.min(skip.length, Math.max(0, body - 1));
 	// The notice takes its rows from the body, so measure the column against what it leaves.
-	let rows = Math.min(tallest(cx, look, inner, view, layouts), limit) - skip.length;
+	let rows = body - skip.length;
 	const overflow = column.lines.length > rows;
 	if (overflow) {
 		column = buildColumn(cx, look, view, inner - 1, layouts);
@@ -761,15 +787,35 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		});
 	}
 	const maxOffset = Math.max(0, lines.length - rows);
-	// The open group from its top when it fits with the highlight; else the highlighted row on top
-	// (a note under it: the note on the bottom).
+	// Anchor the open group's top when it fits with the highlight; else the highlight on top
+	// (a note under it: the note on the bottom), then scroll toward the neighbouring fields or group edges.
 	let offset =
 		column.focusEnd - column.groupStart <= rows
 			? column.groupStart
-			: column.focusEnd - column.focusStart <= 1 && model.scrollAnchor() === "top"
+			: column.focusEnd - column.focusStart <= 1
 				? column.focusStart
 				: column.focusEnd - rows;
 	offset = Math.max(0, Math.min(offset, maxOffset));
+	let boundaryUp = column.groupStart;
+	let boundaryDown = column.groupEnd;
+	const active = view.active;
+	if (typeof active === "number") {
+		const group = model.layout.groups.find(g => g.fields.includes(active));
+		const activeAt = group?.fields.indexOf(active) ?? -1;
+		const previous = group?.fields.findLast((index, at) => at < activeAt && model.reachable(index));
+		const next = group?.fields.find((index, at) => at > activeAt && model.reachable(index));
+		if (previous !== undefined) boundaryUp = column.fields.get(previous)?.end ?? boundaryUp;
+		if (next !== undefined) boundaryDown = column.fields.get(next)?.start ?? boundaryDown;
+	}
+	model.painted = {
+		active: view.active,
+		row: view.row,
+		above: Math.max(0, offset - boundaryUp),
+		below: Math.max(0, Math.min(boundaryDown, lines.length) - (offset + rows)),
+		upReveal: offset + rows - column.focusEnd,
+		downReveal: column.focusStart - offset,
+	};
+	offset -= Math.max(-model.painted.below, Math.min(model.scroll(), model.painted.above));
 	const content: string[] = [];
 	const scrolls = lines.length > rows;
 	const thumb = scrolls ? Math.max(1, Math.floor((rows * rows) / lines.length)) : 0;
@@ -786,6 +832,16 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	const omissions = `${view.note?.omittedBefore ? "‹" : ""}${view.note?.omittedAfter ? "›" : ""}`;
 	const head = title(look);
 	return { rows: boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width) };
+}
+
+/** A hidden (alt+h) ask card's one row: `title hidden: summary · ⌥H/⏎ show · ⎋ composer`. */
+export function hiddenAskRow(cx: PaintContext, title: string, summary: string): string {
+	const theme = cx.theme;
+	const head = theme.fg("accent", `${title} hidden:`);
+	const show = `${bindingGlyph("app.ask.hide", "alt+h")}/${bindingGlyph("tui.select.confirm", "enter")}`;
+	const hint = theme.fg("dim", ` · ${show} show · ${bindingGlyph("tui.select.cancel", "escape")} composer`);
+	const room = Math.max(1, cx.width - visibleWidth(head) - 1 - visibleWidth(hint));
+	return truncate(`${head} ${theme.fg("muted", truncate(summary, room, "…"))}${hint}`, cx.width, "…");
 }
 
 defineAskCardLook("omp.html-form", paintHtmlForm);

@@ -33,3 +33,22 @@ export async function writeTokenFile(file: string, token: string): Promise<void>
 export function generateToken(): string {
 	return crypto.randomBytes(32).toString("base64url");
 }
+
+/**
+ * The `token [--regenerate] [--json]` verb both CLIs share: print the token at `file` (`ensure` creates it when
+ * missing), or write and print a fresh one with `regenerate`; `json` prints `{token, path}`.
+ */
+export async function printTokenFile(
+	file: string,
+	ensure: () => Promise<string>,
+	options: { regenerate?: boolean; json?: boolean },
+): Promise<void> {
+	let token: string;
+	if (options.regenerate) {
+		token = generateToken();
+		await writeTokenFile(file, token);
+	} else {
+		token = await ensure();
+	}
+	process.stdout.write(options.json ? `${JSON.stringify({ token, path: file })}\n` : `${token}\n`);
+}

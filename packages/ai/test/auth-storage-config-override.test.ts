@@ -1,10 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
-import { removeWithRetries } from "../../utils/src/temp";
+import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
+import { diskAuthFixture } from "./helpers/uai1";
 
 const SUPPRESS_ANTHROPIC_ENV = {
 	ANTHROPIC_API_KEY: undefined,
@@ -12,29 +8,10 @@ const SUPPRESS_ANTHROPIC_ENV = {
 } as const;
 
 describe("AuthStorage config-override apiKey", () => {
-	let tempDir = "";
-	let store: AuthCredentialStore | null = null;
-	let authStorage: AuthStorage | null = null;
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-config-override-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		authStorage = new AuthStorage(store);
-	});
-
-	afterEach(async () => {
-		store?.close();
-		store = null;
-		authStorage = null;
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-			tempDir = "";
-		}
-	});
+	const fixture = diskAuthFixture();
 
 	async function seedOAuth(provider: string, access: string): Promise<void> {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(provider, [
+		await fixture.auth.credentials.set(provider, [
 			{
 				type: "oauth",
 				access,
@@ -46,57 +23,52 @@ describe("AuthStorage config-override apiKey", () => {
 
 	test("setConfigApiKey beats OAuth access token for getApiKey", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
-			if (!authStorage) throw new Error("test setup failed");
 			await seedOAuth("anthropic", "oauth-from-broker");
-			authStorage.keys.setConfig("anthropic", "gateway-bearer");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
 
-			expect(await authStorage.keys.get("anthropic")).toBe("gateway-bearer");
-			expect(await authStorage.keys.peek("anthropic")).toBe("gateway-bearer");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("gateway-bearer");
+			expect(await fixture.auth.keys.peek("anthropic")).toBe("gateway-bearer");
 		});
 	});
 
 	test("runtime override (--api-key) still beats setConfigApiKey", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
-			if (!authStorage) throw new Error("test setup failed");
 			await seedOAuth("anthropic", "oauth-from-broker");
-			authStorage.keys.setConfig("anthropic", "gateway-bearer");
-			authStorage.keys.setRuntime("anthropic", "cli-flag-bearer");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			fixture.auth.keys.setRuntime("anthropic", "cli-flag-bearer");
 
-			expect(await authStorage.keys.get("anthropic")).toBe("cli-flag-bearer");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("cli-flag-bearer");
 		});
 	});
 
 	test("removeConfigApiKey restores OAuth resolution", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
-			if (!authStorage) throw new Error("test setup failed");
 			await seedOAuth("anthropic", "oauth-from-broker");
-			authStorage.keys.setConfig("anthropic", "gateway-bearer");
-			expect(await authStorage.keys.get("anthropic")).toBe("gateway-bearer");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("gateway-bearer");
 
-			authStorage.keys.removeConfig("anthropic");
-			expect(await authStorage.keys.get("anthropic")).toBe("oauth-from-broker");
+			fixture.auth.keys.removeConfig("anthropic");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("oauth-from-broker");
 		});
 	});
 
 	test("clearConfigApiKeys drops every config override at once", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
-			if (!authStorage) throw new Error("test setup failed");
 			await seedOAuth("anthropic", "oauth-anthropic");
 			await seedOAuth("openai-codex", "oauth-codex");
-			authStorage.keys.setConfig("anthropic", "gateway-bearer-A");
-			authStorage.keys.setConfig("openai-codex", "gateway-bearer-B");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer-A");
+			fixture.auth.keys.setConfig("openai-codex", "gateway-bearer-B");
 
-			authStorage.keys.clearConfig();
+			fixture.auth.keys.clearConfig();
 
-			expect(await authStorage.keys.get("anthropic")).toBe("oauth-anthropic");
-			expect(await authStorage.keys.get("openai-codex")).toBe("oauth-codex");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("oauth-anthropic");
+			expect(await fixture.auth.keys.get("openai-codex")).toBe("oauth-codex");
 		});
 	});
 
 	test("setConfigApiKey suppresses OAuth account_uuid attribution", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
-			if (!authStorage) throw new Error("test setup failed");
-			await authStorage.credentials.set("anthropic", [
+			await fixture.auth.credentials.set("anthropic", [
 				{
 					type: "oauth",
 					access: "oauth-with-account",
@@ -106,21 +78,20 @@ describe("AuthStorage config-override apiKey", () => {
 				},
 			]);
 			// Sanity: without override, accountId is exposed.
-			expect(authStorage.oauth.identity("anthropic")?.accountId).toBe("acc-123");
+			expect(fixture.auth.oauth.identity("anthropic")?.accountId).toBe("acc-123");
 
-			authStorage.keys.setConfig("anthropic", "gateway-bearer");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
 			// With an explicit config bearer in play, OAuth account attribution
 			// must NOT leak — outbound auth is the gateway bearer, not OAuth.
-			expect(authStorage.oauth.identity("anthropic")?.accountId).toBeUndefined();
+			expect(fixture.auth.oauth.identity("anthropic")?.accountId).toBeUndefined();
 		});
 	});
 
 	test("describeCredentialSource reports config override", async () => {
 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
-			if (!authStorage) throw new Error("test setup failed");
 			await seedOAuth("anthropic", "oauth-from-broker");
-			authStorage.keys.setConfig("anthropic", "gateway-bearer");
-			expect(authStorage.keys.describe("anthropic")).toBe("config override (models.yml)");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			expect(fixture.auth.keys.describe("anthropic")).toBe("config override (models.yml)");
 		});
 	});
 });

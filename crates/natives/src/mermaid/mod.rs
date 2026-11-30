@@ -246,6 +246,148 @@ mod tests {
 
 	use super::*;
 
+	/// Render `source` and check that every edge label in it shows whole.
+	fn assert_edge_labels_intact(source: &str) -> String {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(source, &options).unwrap();
+		for label in source.split('|').skip(1).step_by(2) {
+			assert!(art.contains(label), "{label} overwritten\n{art}");
+		}
+		art
+	}
+
+	#[test]
+	fn labels_on_merged_routes_stay_apart() {
+		assert_edge_labels_intact(
+			"flowchart LR\nB -->|labelBH| H\nG --> I\nC --> G\nG -->|labelGH| H",
+		);
+	}
+
+	#[test]
+	fn labels_keep_off_subgraph_titles() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nsubgraph Clients\nUI\nend\nsubgraph Services\nAPI\nend\nAPI -->|reply| \
+			 UI\nUI --> API",
+		);
+		assert!(art.contains("Clients") && art.contains("Services"), "{art}");
+	}
+
+	/// Its own arrowhead, another edge's, or a tee.
+	#[test]
+	fn labels_keep_off_arrowheads_and_tees() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art =
+			render("flowchart LR\nN5 -->|q01| N6\nN5 -->|q03| N6\nN1 -->|q04| N3", &options).unwrap();
+		let heads = art.chars().filter(|c| "►◄▲▼".contains(*c)).count();
+		assert_eq!(heads, 3, "an arrowhead is hidden\n{art}");
+		let art = render("flowchart TD\nN3 -->|q04| N5\nN3 --> N4\nN1 --> N5", &options).unwrap();
+		assert!(art.contains("q04") && art.contains('┤'), "{art}");
+	}
+
+	/// A label holding a space with a combining mark takes the one cell it is
+	/// measured in, not two, so it leaves the arrowhead after it.
+	#[test]
+	fn labels_with_combining_marks_keep_their_width() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render("flowchart LR\nN0 -->|a04 \u{301}b| N1", &options).unwrap();
+		assert!(art.contains("a04 \u{301}b") && art.contains('►'), "{art}");
+	}
+
+	/// A cell holding a space with a combining mark is label text, so a later
+	/// label drawn over it does not replace it.
+	#[test]
+	fn labels_with_combining_marks_keep_their_cells() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art =
+			render("flowchart LR\nA --> B\nC -->|a \u{301}b| D\nB -->|xxx| D", &options).unwrap();
+		assert!(art.contains("a \u{301}b"), "{art}");
+	}
+
+	#[test]
+	fn moved_labels_leave_stuck_labels_intact() {
+		assert_edge_labels_intact(
+			"flowchart LR\nN0 -->|q00| N1\nN0 -->|q01 some longer text| N2\nN2 -->|q02| N3\nN1 --> \
+			 N2\nN1 -->|q06 some longer text| N3",
+		);
+	}
+
+	/// A cell of line stays between a moved label and the next, so they read
+	/// apart.
+	#[test]
+	fn moved_labels_keep_a_gap_to_other_labels() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(
+			"flowchart LR\nB --> E\nA --> B\nC -->|q1 some longer text| D\nB -->|q2| D",
+			&options,
+		)
+		.unwrap();
+		assert!(art.contains("q1 some longer text─q2"), "{art}");
+	}
+
+	/// The earlier edge's label shows, as before labels could move.
+	#[test]
+	fn stuck_labels_overlap_in_edge_order() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art =
+			render("flowchart LR\nN0 --> N2\nN4 -->|q3| N1\nN2 -->|q4long| N1", &options).unwrap();
+		assert!(art.contains("q3"), "q3 overwritten\n{art}");
+	}
+
+	#[test]
+	fn moved_labels_keep_route_crossings_visible() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let source = "flowchart LR\nC --> A\nB --> C\nC --> A\nA --> B\nC -->|q5| A";
+		let art = render(source, &options).unwrap();
+		assert!(art.contains("q5") && art.contains('┼'), "{art}");
+	}
+
+	/// A label on a run another route shares, in the same or another line
+	/// style, stays at its default spot: the run reads as one line.
+	#[test]
+	fn labels_stay_on_runs_routes_share() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		for (arrow, bend) in [("-->", "├───┐"), ("-.->", "└───┐")] {
+			let source = format!("flowchart TD\nC --> A\nB --> A\nB {arrow}|q| C");
+			let art = render(&source, &options).unwrap();
+			let lines: Vec<&str> = art.lines().collect();
+			let q = lines.iter().position(|line| line.trim() == "q").unwrap();
+			assert_eq!(lines[q + 1].trim(), bend, "{art}");
+		}
+	}
+
+	/// A label keeps off another route's straight stroke beside its own line,
+	/// whether that line runs across or down.
+	#[test]
+	fn labels_keep_other_routes_visible() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render("flowchart LR\nD --> D\nD -->|q1<br/>below| B", &options).unwrap();
+		assert!(art.contains("q1") && art.contains("below│"), "{art}");
+		let art =
+			render("flowchart TD\nA -->|hello| B\nB --> A\nB --> A\nB --> A", &options).unwrap();
+		let lines: Vec<&str> = art.lines().collect();
+		let head = lines.iter().position(|line| line.contains('▲')).unwrap();
+		let column = lines[head].chars().position(|c| c == '▲').unwrap();
+		assert!(art.contains("hello"), "{art}");
+		assert_eq!(lines[head + 1].chars().nth(column), Some('│'), "{art}");
+	}
+
+	/// Covering a straight stroke beats covering a crossing.
+	#[test]
+	fn labels_cover_strokes_before_crossings() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(
+			"flowchart TD\nC --> A\nC --> B\nA --> B\nA -->|q<br/>abcdef| C\nB --> A",
+			&options,
+		)
+		.unwrap();
+		assert!(art.contains("abcdef"), "{art}");
+		assert!(
+			art.lines()
+				.any(|line| line.contains('q') && line.contains('┼')),
+			"{art}"
+		);
+	}
+
 	const EDGE_GLYPHS: &str = "─│┌┐└┘├┤┬┴┼▲▼◄►┄┆";
 
 	/// Rendered art as display cells; a wide glyph's second cell is `'\0'`.
@@ -586,6 +728,85 @@ mod tests {
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
 		let art = render("flowchart LR\nA --> B\nA -.-> B", &options).unwrap();
 		assert!(art.lines().next().is_some_and(|line| line.starts_with('┌')), "{art}");
+	}
+
+	/// Stems of repeated edges moved aside off a box's port stop short of its
+	/// corner, whatever the box's border and center sizes; an arrowhead into the
+	/// box may line up with the corner, a cell outside it, where nodes have
+	/// spacing.
+	#[test]
+	fn shifted_stems_stay_off_box_corners() {
+		let render_with = |source: &str, box_border_padding| {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				box_border_padding,
+				..RenderOptions::default()
+			};
+			render(source, &options).unwrap()
+		};
+		let heads = |art: &str| art.matches(['▲', '▼', '◄', '►']).count();
+		let art = render_with("flowchart LR\nN5 --- N4\nN1 --> N5\nN5 --> N1", 1);
+		// N5's head lines up with its corner, outside the helper's columns.
+		assert_eq!(assert_clean_box(&art, "N5", "N5"), 0, "{art}");
+		assert_eq!(assert_clean_box(&art, "N1", "N1"), 1, "{art}");
+		let lines: Vec<&str> = art.lines().collect();
+		let bottom = lines
+			.iter()
+			.position(|line| line.starts_with("└───┬┘"))
+			.expect(&art);
+		assert_eq!(lines[bottom + 1].chars().nth(5), Some('▲'), "{art}");
+		assert_eq!(heads(&art), 2, "{art}");
+		// With no spacing on one axis, moved stems keep node text and heads.
+		let touching = |padding_x, padding_y, source: &str| {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x,
+				padding_y,
+				box_border_padding: 0,
+				..RenderOptions::default()
+			};
+			render(source, &options).unwrap()
+		};
+		let short_stems = "flowchart TD\nN0 -.-> N2\nN2 --> N3\nN1 ==> N3\nN1 <--> N2\nN2 --> \
+		                   N3\nN1 -.-> N2\nN2 -.-> N3";
+		for (padding_x, padding_y) in [(0, 0), (5, 0)] {
+			let art = touching(padding_x, padding_y, short_stems);
+			for name in ["N0", "N1", "N2", "N3"] {
+				assert!(art.contains(name), "{art}");
+			}
+			assert_eq!(heads(&art), 5, "{art}");
+		}
+		// At `padding_x` 0 a moved corner can hit the next point and lose a head.
+		let fan = "flowchart TD\nN0 --> N1\nN0 --> N1\nN0 --> N2\nN0 --> N1\nN0 --> N1\nN0 --> \
+		           N1\nN1 --> N2\nN0 --> N2\nN1 --> N2";
+		let art = touching(0, 5, fan);
+		assert_eq!(heads(&art), 5, "{art}");
+		// A box with an empty label keeps a center cell for its port.
+		let art = render_with("flowchart LR\nA[\"\"] --- B[\"\"]\nC[\"\"] --> A\nA --> C", 0);
+		assert!(art.lines().any(|line| line.starts_with("└┬┘")), "{art}");
+		assert_eq!(heads(&art), 2, "{art}");
+		// Side ports of boxes with a one-row center.
+		let art = render_with("flowchart TD\nA --> B\nA --> B\nA --> B\nA --> B", 0);
+		assert_eq!(assert_clean_box(&art, "A", "A"), 0, "{art}");
+		assert_eq!(assert_clean_box(&art, "B", "B"), 3, "{art}");
+		// Subroutine borders are two cells wide: C's two bottom stems still fit.
+		let art = render_with(
+			"flowchart LR\nB[[B]]\nC[[C]]\nC -.-> B\nC -.-> A\nC <--> B\nB --> C\nC <--> A",
+			0,
+		);
+		assert!(art.contains("╟▲▲╢"), "{art}");
+		assert_eq!(heads(&art), 7, "{art}");
+	}
+
+	/// A long label on a two-column segment into a box fits between the
+	/// corner and the arrowhead instead of running over the box.
+	#[test]
+	fn label_on_short_segment_keeps_box_and_arrowhead() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nN2 --> N3\nN2 -->|q03 some longer text| N3\nN0 --> N3\nN2 -->|q06 some \
+			 longer text| N3",
+		);
+		assert_eq!(assert_clean_box(&art, "N3", "N3"), 3, "{art}");
 	}
 
 	/// One case of `fixtures/mermaid.json`: the exact output (or error

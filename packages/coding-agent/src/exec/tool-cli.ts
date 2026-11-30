@@ -413,17 +413,50 @@ function formatEnum(values: unknown[]): string {
 	return `{${values.map(value => (typeof value === "string" ? value : JSON.stringify(value))).join("|")}}`;
 }
 
+const KIND_USAGE: Record<ScalarKind, string> = {
+	string: "<STRING>",
+	integer: "<INTEGER>",
+	number: "<NUMBER>",
+	boolean: "<BOOLEAN>",
+	object: "<JSON_OBJECT>",
+	fallback: "<JSON>",
+};
+
 function valueUsage(leaf: SchemaLeaf): string {
-	if (leaf.values) return `${formatEnum(leaf.values)}${leaf.repeatable ? "..." : ""}`;
-	const usage: Record<ScalarKind, string> = {
-		string: "<STRING>",
-		integer: "<INTEGER>",
-		number: "<NUMBER>",
-		boolean: "<BOOLEAN>",
-		object: "<JSON_OBJECT>",
-		fallback: "<JSON>",
-	};
-	return `${usage[leaf.kind]}${leaf.repeatable ? "..." : ""}`;
+	const usage = leaf.values ? formatEnum(leaf.values) : KIND_USAGE[leaf.kind];
+	return `${usage}${leaf.repeatable ? "..." : ""}`;
+}
+
+/**
+ * Help lines for the fields of JSON objects a flag takes (array items), which
+ * no derived flag spells out: one `.path <TYPE>` line per field, nested objects
+ * flattened, `[]` marking array fields. `required` is relative to the enclosing
+ * object, so an item field stays required even when its array is optional.
+ */
+function objectFieldsHelp(schema: JsonObject, prefix: string, required: boolean): string {
+	if (!isObject(schema.properties)) return "";
+	const requiredNames = Array.isArray(schema.required) ? schema.required : [];
+	let rendered = "";
+	for (const name in schema.properties) {
+		if (!Object.hasOwn(schema.properties, name)) continue;
+		const field = schema.properties[name];
+		if (!isObject(field)) continue;
+		const fieldPath = `${prefix}.${name}`;
+		const fieldRequired = required && requiredNames.includes(name);
+		if (isObject(field.properties)) {
+			rendered += objectFieldsHelp(field, fieldPath, fieldRequired);
+			continue;
+		}
+		const array = schemaType(field) === "array";
+		const item = array && isObject(field.items) ? field.items : field;
+		rendered += `      ${fieldPath} ${Array.isArray(item.enum) ? formatEnum(item.enum) : KIND_USAGE[scalarKind(item)]}`;
+		if (array) rendered += "[]";
+		if (typeof field.description === "string") rendered += `  ${field.description}`;
+		if (fieldRequired) rendered += "  (required)";
+		rendered += "\n";
+		if (array) rendered += objectFieldsHelp(item, `${fieldPath}[]`, true);
+	}
+	return rendered;
 }
 
 /** Render complete command help directly from the live JSON schema. */
@@ -459,6 +492,7 @@ export function renderToolHelp(definition: ToolCliDefinition): string {
 			if (leaf.required) rendered += "  (required)";
 			if (leaf.repeatable) rendered += "  (repeatable)";
 			rendered += "\n";
+			if (leaf.repeatable && isObject(leaf.schema.items)) rendered += objectFieldsHelp(leaf.schema.items, "", true);
 		}
 	}
 	if (reservedFields.length > 0) {
@@ -696,6 +730,12 @@ export async function parseToolArgs(
 	const output = createJsonObject();
 	const overrides = createJsonObject();
 	let optionsEnded = false;
+	/**
+	 * Repeatable flag whose values are still being filled: after
+	 * `--paths a`, further bare words extend that array until the next
+	 * flag (or `--`), matching the `--paths <STRING>...` usage line.
+	 */
+	let activeArrayLeaf: SchemaLeaf | undefined;
 	for (let index = 0; index < argv.length; index += 1) {
 		const argument = argv[index]!;
 		if (optionsEnded) {
@@ -704,14 +744,17 @@ export async function parseToolArgs(
 		}
 		if (argument === "--") {
 			optionsEnded = true;
+			activeArrayLeaf = undefined;
 			continue;
 		}
 		if (argument === "-" || (argument.startsWith("@") && argument.length > 1)) {
+			activeArrayLeaf = undefined;
 			const source = await readArgumentSource(argument, options);
 			bindSource(leaves, output, overrides, source!.text, source!.origin);
 			continue;
 		}
 		if (argument === "-j" || argument === "--json" || argument.startsWith("--json=")) {
+			activeArrayLeaf = undefined;
 			const raw = argument.startsWith("--json=") ? argument.slice("--json=".length) : argv[++index];
 			if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
 			const source = await readArgumentSource(raw, options);
@@ -729,6 +772,11 @@ export async function parseToolArgs(
 		}
 		if (!argument.startsWith("--")) {
 			if (argument.startsWith("-")) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
+			if (activeArrayLeaf) {
+				// Still filling the preceding array flag's values.
+				insertValue(overrides, activeArrayLeaf.path, coerce(activeArrayLeaf, argument, argument), true);
+				continue;
+			}
 			bindLiteral(leaves, output, overrides, argument, argument);
 			continue;
 		}
@@ -743,6 +791,8 @@ export async function parseToolArgs(
 			leaf = leaves.find(candidate => flagName(candidate.path) === rawFlag);
 		}
 		if (!leaf) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
+		// Every flag ends the previous array flag's value run.
+		activeArrayLeaf = undefined;
 		if (!leaf.repeatable && leaf.kind === "boolean" && !leaf.values) {
 			if (negative && inline !== undefined) {
 				throw new ToolCliUsageError(`invalid value for \`${argument}\`; expected a flag without a value`);
@@ -761,6 +811,7 @@ export async function parseToolArgs(
 			coerce(leaf, source ? stripOneNewline(source.text) : raw, argument),
 			leaf.repeatable,
 		);
+		if (leaf.repeatable && leaf.kind !== "boolean") activeArrayLeaf = leaf;
 	}
 	for (const leaf of leaves) {
 		const value = valueAt(overrides, leaf.path);

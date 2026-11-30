@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
-/// Cargo supplies the binary for the active checkout when running integration tests.
-/// Older nextest releases use their own name for the same runtime path.
+/// Cargo supplies the binary for the active checkout when running integration
+/// tests. Older nextest releases use their own name for the same runtime path.
 pub fn obash_path() -> &'static str {
 	static PATH: LazyLock<String> = LazyLock::new(|| {
 		std::env::var("CARGO_BIN_EXE_obash")

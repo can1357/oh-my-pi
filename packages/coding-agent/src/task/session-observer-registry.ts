@@ -78,6 +78,15 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	aborted: "aborted",
 };
 
+/**
+ * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
+ * payload and nested `task` result of the run) and `currentToolArgs`, which no reader of an ended row shows.
+ */
+function endedProgress(progress: AgentProgress): AgentProgress {
+	const { extractedToolData: _extractedToolData, currentToolArgs: _currentToolArgs, ...kept } = progress;
+	return kept;
+}
+
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
 	#listeners = new Set<(kind: SessionObserverChangeKind) => void>();
@@ -230,6 +239,8 @@ export class SessionObserverRegistry {
 							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
 							// snapshot must not be aged across the idle gap before the new turn's first frame.
 							if (payload.status === "started") existing.progressAt = undefined;
+							// An ended run lets go of its run data.
+							else if (existing.progress) existing.progress = endedProgress(existing.progress);
 						} else {
 							this.#sessions.set(payload.id, {
 								id: payload.id,
@@ -258,6 +269,13 @@ export class SessionObserverRegistry {
 						const progress = payload.progress;
 						const id = progress.id;
 						const existing = this.#sessions.get(id);
+						// Progress never revives a settled agent: a straggler frame (a coalesced flush or
+						// heartbeat racing the terminal lifecycle frame) would otherwise leave a ghost row.
+						// Only a `started` lifecycle frame reopens a finished agent for its next turn; the
+						// settled snapshot itself still lands, since it carries the run's final totals.
+						const status = progress.status;
+						const progressActive = status === "pending" || status === "running";
+						if (existing && existing.status !== "active" && progressActive) return;
 
 						const sortOrder = this.#ensureSortOrder(id);
 						this.#ensureParentSortOrder(payload.parentToolCallId, sortOrder);
@@ -267,24 +285,27 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
-							existing.progress = progress;
+							existing.progress = existing.status === "active" ? progress : endedProgress(progress);
 							existing.progressAt = now;
 							if (progress.description) existing.description = progress.description;
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
 						} else {
+							// An agent first seen through progress (its `started` frame not yet emitted,
+							// or emitted before this observer joined: a collab guest, a session reset)
+							// takes its status from the snapshot, so a settled snapshot never reads as active.
 							this.#sessions.set(id, {
 								id,
 								kind: "subagent",
 								label: progress.description ?? `Subagent #${payload.index}`,
 								agent: payload.agent,
 								description: progress.description,
-								status: "active",
+								status: progressActive ? "active" : status,
 								sessionFile: payload.sessionFile,
 								parentToolCallId: payload.parentToolCallId,
 								detached: payload.detached,
 								index: payload.index,
 								lastUpdate: now,
-								progress,
+								progress: progressActive ? progress : endedProgress(progress),
 								progressAt: now,
 							});
 						}

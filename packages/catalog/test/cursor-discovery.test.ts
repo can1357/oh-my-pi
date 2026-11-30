@@ -5,19 +5,20 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "../src/build";
+import { collapseBuiltVariants, getVariantAliasSources, resolveVariantSelector } from "../src/compat/collapse";
 // Import from source, not the package specifier: the workspace `node_modules`
 // copy resolves to the primary checkout, not this worktree.
 import { fetchCursorUsableModels } from "../src/discovery/cursor";
 import {
-	type AvailableModelsRequest,
 	type AvailableModelsResponse_ModelDetails,
 	AvailableModelsRequestSchema,
 	AvailableModelsResponse_ModelDetailsSchema,
-	AvailableModelsResponse_TooltipDataSchema,
 	AvailableModelsResponse_ModelVariantConfigSchema,
+	AvailableModelsResponse_TooltipDataSchema,
 	AvailableModelsResponseSchema,
 	GetDefaultModelForCliResponseSchema,
 	GetUsableModelsResponseSchema,
+	type ModelDetails,
 	ModelDetailsSchema,
 	ModelParameterDefinition_BooleanParameterDefinition_BooleanParameterValueSchema,
 	ModelParameterDefinition_BooleanParameterDefinitionSchema,
@@ -29,329 +30,281 @@ import {
 	ModelVendorId,
 } from "../src/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "../src/discovery/protobuf";
-import { collapseBuiltVariants, getVariantAliasSources, resolveVariantSelector } from "../src/compat/collapse";
+import { Effort } from "../src/effort";
 import { resolveProviderModels } from "../src/model-manager";
-import { cursorModelManagerOptions } from "../src/provider-models/special";
 import { calculateUncachedInputCost, getModelPricingStatus } from "../src/models";
+import { cursorModelManagerOptions } from "../src/provider-models/special";
 import type { ModelSpec } from "../src/types";
+import { card, modelSpec } from "./helpers/tcatalog2";
 
-const FIXTURE_MODEL_IDS = [
-	// Reference-less ids from families whose native catalogs are multimodal.
-	"claude-opus-4-8-99999999",
-	"gpt-5.5-codex-20991231",
-	"gemini-4-pro-exp",
-	// Cursor-only families verified to accept direct image attachments.
-	"kimi-k3-high",
-	"kimi-k3-low",
-	"kimi-k3-max",
-	"k3",
-	"cursor/k3",
-	"CURSOR/K3",
-	"cursor-grok-4.5",
-	"cursor-grok-4.5-fast",
-	"cursor-grok-4.6",
-	"cursor-grok-4.6-fast",
-	"composer-2.5",
-	"composer-2.5-fast",
-	// Similar but unverified ids must not inherit image routing.
-	"K3",
-	"composer-3",
-	"composer-2.50",
-	"cursor-grok-5",
-	"grok-code-fast-2",
-	"k3-256k",
-	"cursor/k3-256k",
-	"K3-256K",
-	// Versioned Cursor Grok siblings: the id marks them reasoning.
-	"cursor-grok-4.5-high",
-	"cursor-grok-4.6-xhigh",
-	// Bundled-reference ids: the reference stays authoritative.
-	"claude-4.5-opus-high",
-	"claude-4.6-opus-high",
-	"composer-1",
-];
+const USABLE = "/agent.v1.AgentService/GetUsableModels";
+const AVAILABLE = "/aiserver.v1.AiService/AvailableModels";
+const DEFAULT = "/agent.v1.AgentService/GetDefaultModelForCli";
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-let server: http2.Http2Server;
-let baseUrl: string;
+type CursorSpec = ModelSpec<"cursor-agent">;
+type UsableRow = string | Partial<ModelDetails>;
 
-beforeAll(async () => {
-	const response = create(GetUsableModelsResponseSchema, {
-		models: FIXTURE_MODEL_IDS.map(modelId => create(ModelDetailsSchema, { modelId })),
+const usableBody = (rows: UsableRow[]) =>
+	toBinary(
+		GetUsableModelsResponseSchema,
+		create(GetUsableModelsResponseSchema, {
+			models: rows.map(row => create(ModelDetailsSchema, typeof row === "string" ? { modelId: row } : row)),
+		}),
+	);
+
+const availableBody = (models: AvailableModelsResponse_ModelDetails[]) =>
+	toBinary(AvailableModelsResponseSchema, create(AvailableModelsResponseSchema, { models }));
+
+const defaultBody = (modelId: string) =>
+	toBinary(
+		GetDefaultModelForCliResponseSchema,
+		create(GetDefaultModelForCliResponseSchema, { model: create(ModelDetailsSchema, { modelId }) }),
+	);
+
+/** An agent-capable AvailableModels entry. */
+const lane = (fields: Partial<AvailableModelsResponse_ModelDetails>) =>
+	create(AvailableModelsResponse_ModelDetailsSchema, { supportsAgent: true, ...fields });
+
+const booleanParameter = (id: string, tooltip?: string) =>
+	create(ModelParameterDefinitionSchema, {
+		id,
+		name: id,
+		markdownTooltip: tooltip,
+		parameterType: create(ModelParameterDefinition_ModelParameterTypeSchema, {
+			booleanParameter: create(ModelParameterDefinition_BooleanParameterDefinitionSchema, {
+				values: ["false", "true"].map(value =>
+					create(ModelParameterDefinition_BooleanParameterDefinition_BooleanParameterValueSchema, {
+						value,
+						increasesModelCost: value === "true" && tooltip !== undefined,
+					}),
+				),
+			}),
+		}),
 	});
-	const payload = Buffer.from(toBinary(GetUsableModelsResponseSchema, response));
 
-	server = http2.createServer();
-	server.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
-		stream.on("data", () => {});
-		stream.on("end", () => {
-			if (headers[":path"] !== "/agent.v1.AgentService/GetUsableModels") {
-				stream.respond({ ":status": 404 });
-				stream.end();
-				return;
-			}
-			stream.respond({ ":status": 200, "content-type": "application/proto" });
-			stream.end(payload);
-		});
+const enumParameter = (id: string, values: string[], blocked: string[] = []) =>
+	create(ModelParameterDefinitionSchema, {
+		id,
+		name: id,
+		parameterType: create(ModelParameterDefinition_ModelParameterTypeSchema, {
+			enumParameter: create(ModelParameterDefinition_EnumParameterDefinitionSchema, {
+				values: values.map(value =>
+					create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, {
+						value,
+						blockedByAdminAllowlist: blocked.includes(value),
+					}),
+				),
+			}),
+		}),
 	});
-	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-	const address = server.address();
-	if (!address || typeof address === "string") {
-		throw new Error("expected http2 fixture server to bind a tcp port");
-	}
-	baseUrl = `http://127.0.0.1:${address.port}`;
+
+const richVariant = (
+	legacySlug: string,
+	parameters: Record<string, string>,
+	flags: { isDefaultNonMaxConfig?: boolean; isMaxMode?: boolean } = {},
+) =>
+	create(AvailableModelsResponse_ModelVariantConfigSchema, {
+		legacySlug,
+		...flags,
+		parameterValues: Object.entries(parameters).map(([id, value]) =>
+			create(ModelParameterValueSchema, { id, value }),
+		),
+	});
+
+const stops: (() => void)[] = [];
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+	for (const stop of stops.splice(0)) stop();
+	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
-afterAll(() => {
-	server?.close();
-});
+type Route = Uint8Array | number;
 
-async function discover(): Promise<Map<string, ModelSpec<"cursor-agent">>> {
-	const models = await fetchCursorUsableModels({ apiKey: "test-key", baseUrl });
-	expect(models).not.toBeNull();
-	return new Map((models ?? []).map(model => [model.id, model]));
+/** HTTP/1 Cursor stub: each RPC path answers its body (200) or bare status; reads `routes` per request so tests can swap them. */
+function serveRpc(routes: Record<string, Route>) {
+	const requests: { path: string; headers: Headers; body: Uint8Array }[] = [];
+	const server = Bun.serve({
+		port: 0,
+		async fetch(request) {
+			const pathname = new URL(request.url).pathname;
+			requests.push({ path: pathname, headers: request.headers, body: new Uint8Array(await request.arrayBuffer()) });
+			const route = routes[pathname] ?? 404;
+			return typeof route === "number" ? new Response(null, { status: route }) : new Response(Buffer.from(route));
+		},
+	});
+	stops.push(() => server.stop(true));
+	return { baseUrl: server.url.toString(), requests };
 }
 
-describe("cursor discovery input modalities (issue #4726)", () => {
-	it("classifies reference-less multimodal-family models as text+image", async () => {
-		const byId = await discover();
-		expect(byId.get("claude-opus-4-8-99999999")?.input).toEqual(["text", "image"]);
-		expect(byId.get("gpt-5.5-codex-20991231")?.input).toEqual(["text", "image"]);
-		expect(byId.get("gemini-4-pro-exp")?.input).toEqual(["text", "image"]);
+const discover = (routes: Record<string, Route>) =>
+	fetchCursorUsableModels({ apiKey: "account-token", baseUrl: serveRpc(routes).baseUrl, timeoutMs: 1_000 });
+
+/** Discovers only the legacy GetUsableModels roster. */
+const discoverUsable = (rows: UsableRow[]) => discover({ [USABLE]: usableBody(rows) });
+
+/** Discovers only `AvailableModels` (no usable filter), indexed by lane id. */
+async function discoverAvailable(models: AvailableModelsResponse_ModelDetails[]): Promise<Map<string, CursorSpec>> {
+	const specs = await discover({ [AVAILABLE]: availableBody(models) });
+	return new Map((specs ?? []).map(spec => [spec.id, spec]));
+}
+
+async function createTempCachePath(): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-cache-"));
+	tempDirs.push(dir);
+	return path.join(dir, "models.db");
+}
+
+function requireTcpPort(address: string | net.AddressInfo | null): number {
+	if (!address || typeof address === "string") throw new Error("test server did not bind to a TCP address");
+	return address.port;
+}
+
+describe("cursor discovery over the HTTP/2 Connect fallback (issue #4726)", () => {
+	let server: http2.Http2Server;
+	let byId: Map<string, CursorSpec>;
+
+	beforeAll(async () => {
+		const payload = Buffer.from(
+			usableBody([
+				// Reference-less ids from families whose native catalogs are multimodal.
+				"claude-opus-4-8-99999999",
+				"gpt-5.5-codex-20991231",
+				"gemini-4-pro-exp",
+				// Cursor-only families verified to accept direct image attachments.
+				"kimi-k3-high",
+				"kimi-k3-low",
+				"kimi-k3-max",
+				"k3",
+				"cursor/k3",
+				"CURSOR/K3",
+				"cursor-grok-4.5",
+				"cursor-grok-4.5-fast",
+				"cursor-grok-4.6",
+				"cursor-grok-4.6-fast",
+				"composer-2.5",
+				"composer-2.5-fast",
+				// Similar but unverified ids must not inherit image routing.
+				"K3",
+				"composer-3",
+				"composer-2.50",
+				"cursor-grok-5",
+				"grok-code-fast-2",
+				"k3-256k",
+				"cursor/k3-256k",
+				"K3-256K",
+				// Versioned Cursor Grok siblings: the id marks them reasoning.
+				"cursor-grok-4.5-high",
+				"cursor-grok-4.6-xhigh",
+			]),
+		);
+		// h2c only: the HTTP/1 attempt fails at the transport level and discovery retries over HTTP/2.
+		server = http2.createServer();
+		server.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
+			stream.on("data", () => {});
+			stream.on("end", () => {
+				if (headers[":path"] !== USABLE) {
+					stream.respond({ ":status": 404 });
+					stream.end();
+					return;
+				}
+				stream.respond({ ":status": 200, "content-type": "application/proto" });
+				stream.end(payload);
+			});
+		});
+		const listening = Promise.withResolvers<void>();
+		server.listen(0, "127.0.0.1", () => listening.resolve());
+		await listening.promise;
+		const models = await fetchCursorUsableModels({
+			apiKey: "test-key",
+			baseUrl: `http://127.0.0.1:${requireTcpPort(server.address())}`,
+		});
+		byId = new Map((models ?? []).map(model => [model.id, model]));
 	});
 
-	it("keeps unverified Cursor-only families text-only", async () => {
-		const byId = await discover();
-		expect(byId.get("composer-3")?.input).toEqual(["text"]);
-		expect(byId.get("composer-2.50")?.input).toEqual(["text"]);
-		expect(byId.get("cursor-grok-5")?.input).toEqual(["text"]);
-		expect(byId.get("grok-code-fast-2")?.input).toEqual(["text"]);
-		expect(byId.get("k3-256k")?.input).toEqual(["text"]);
+	afterAll(() => {
+		server?.close();
 	});
 
-	it("preserves verified K3 aliases without inflating unverified K3 selector capabilities", async () => {
-		const byId = await discover();
-		for (const id of ["kimi-k3-high", "kimi-k3-low", "kimi-k3-max", "k3", "cursor/k3", "CURSOR/K3"]) {
-			const spec = byId.get(id);
-			expect(spec).toBeDefined();
-			if (spec) {
-				expect(buildModel(spec).input).toEqual(["text", "image"]);
-				expect(buildModel(spec).contextWindow).toBe(1_000_000);
-			}
-		}
-		for (const id of ["K3", "k3-256k", "cursor/k3-256k", "K3-256K"]) {
-			const spec = byId.get(id);
-			expect(spec).toBeDefined();
-			if (spec) {
-				expect(buildModel(spec).input).toEqual(["text"]);
-				expect(buildModel(spec).contextWindow).toBe(200_000);
-			}
-		}
-	});
-
-	it("recognizes reference-less Kimi K3 effort variants as reasoning models", async () => {
-		const byId = await discover();
-		expect(byId.get("kimi-k3-high")?.reasoning).toBe(true);
-		expect(byId.get("kimi-k3-low")?.reasoning).toBe(true);
-		expect(byId.get("kimi-k3-max")?.reasoning).toBe(true);
-	});
-
-	it("routes verified Cursor-only model variants as text+image", async () => {
-		const byId = await discover();
-		const verifiedIds = [
-			"kimi-k3-high",
-			"kimi-k3-low",
-			"kimi-k3-max",
+	it("routes image input only to multimodal families and verified Cursor-only variants", () => {
+		const input = (id: string) => buildModel(byId.get(id)!).input;
+		for (const id of [
+			"claude-opus-4-8-99999999",
+			"gpt-5.5-codex-20991231",
+			"gemini-4-pro-exp",
 			"cursor-grok-4.5",
 			"cursor-grok-4.5-fast",
 			"cursor-grok-4.6",
 			"cursor-grok-4.6-fast",
 			"composer-2.5",
 			"composer-2.5-fast",
-		];
-		for (const id of verifiedIds) {
-			const spec = byId.get(id);
-			expect(spec).toBeDefined();
-			if (spec) expect(buildModel(spec).input).toEqual(["text", "image"]);
+		]) {
+			expect(input(id), id).toEqual(["text", "image"]);
+		}
+		for (const id of ["composer-3", "composer-2.50", "cursor-grok-5", "grok-code-fast-2"]) {
+			expect(input(id), id).toEqual(["text"]);
 		}
 	});
 
-	it("marks versioned Cursor Grok ids as reasoning despite reasoning:false references (issue #8803)", async () => {
-		const byId = await discover();
-		expect(byId.get("cursor-grok-4.5-high")?.reasoning).toBe(true);
-		expect(byId.get("cursor-grok-4.6-xhigh")?.reasoning).toBe(true);
+	it("preserves verified K3 aliases without inflating unverified K3 selector capabilities", () => {
+		for (const id of ["kimi-k3-high", "kimi-k3-low", "kimi-k3-max", "k3", "cursor/k3", "CURSOR/K3"]) {
+			expect(buildModel(byId.get(id)!), id).toMatchObject({ input: ["text", "image"], contextWindow: 1_000_000 });
+		}
+		for (const id of ["K3", "k3-256k", "cursor/k3-256k", "K3-256K"]) {
+			expect(buildModel(byId.get(id)!), id).toMatchObject({ input: ["text"], contextWindow: 200_000 });
+		}
+	});
+
+	it("marks Kimi K3 effort variants and versioned Cursor Grok ids as reasoning (issue #8803)", () => {
+		for (const id of [
+			"kimi-k3-high",
+			"kimi-k3-low",
+			"kimi-k3-max",
+			"cursor-grok-4.5-high",
+			"cursor-grok-4.6-xhigh",
+		]) {
+			expect(byId.get(id)?.reasoning, id).toBe(true);
+		}
 		// grok-code-* coding models lack the version digit and stay non-reasoning.
 		expect(byId.get("grok-code-fast-2")?.reasoning).toBe(false);
 	});
 
-	it("preserves fallback defaults for reference-less models", async () => {
-		const byId = await discover();
-		const spec = byId.get("claude-opus-4-8-99999999");
-		expect(spec?.provider).toBe("cursor");
-		expect(spec?.api).toBe("cursor-agent");
-		expect(spec?.contextWindow).toBe(200_000);
-		expect(spec?.maxTokens).toBe(64_000);
-		expect(spec?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-	});
-});
-
-const servers = new Set<http2.Http2Server>();
-const tempDirs = new Set<string>();
-
-afterEach(async () => {
-	await Promise.all(
-		[...servers].map(srv => {
-			const { promise, resolve, reject } = Promise.withResolvers<void>();
-			srv.close(error => {
-				if (error) {
-					reject(error);
-					return;
-				}
-				resolve();
-			});
-			return promise;
-		}),
-	);
-	await Promise.all([...tempDirs].map(dir => fs.rm(dir, { recursive: true, force: true })));
-	servers.clear();
-	tempDirs.clear();
-});
-
-function requireTcpAddress(address: string | net.AddressInfo | null): net.AddressInfo {
-	if (!address || typeof address === "string") {
-		throw new Error("HTTP/2 test server did not bind to a TCP address");
-	}
-	return address;
-}
-
-function startCursorDiscoveryServer(body: Uint8Array): Promise<string> {
-	const { promise, resolve, reject } = Promise.withResolvers<string>();
-	const srv = http2.createServer();
-	servers.add(srv);
-	srv.once("error", reject);
-	srv.on("stream", (stream: http2.ServerHttp2Stream) => {
-		stream.respond({ ":status": 200, "content-type": "application/proto" });
-		stream.end(Buffer.from(body));
-	});
-	srv.listen(0, "127.0.0.1", () => {
-		resolve(`http://127.0.0.1:${requireTcpAddress(srv.address()).port}`);
-	});
-	return promise;
-}
-
-function startCursorDiscoveryRpcServer(responses: Readonly<Record<string, Uint8Array>>): Promise<string> {
-	const { promise, resolve, reject } = Promise.withResolvers<string>();
-	const srv = http2.createServer();
-	servers.add(srv);
-	srv.once("error", reject);
-	srv.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
-		stream.on("data", () => {});
-		stream.on("end", () => {
-			const body = responses[String(headers[":path"])];
-			if (!body) {
-				stream.respond({ ":status": 404 });
-				stream.end();
-				return;
-			}
-			stream.respond({ ":status": 200, "content-type": "application/proto" });
-			stream.end(Buffer.from(body));
+	it("preserves fallback defaults for reference-less models", () => {
+		expect(byId.get("claude-opus-4-8-99999999")).toMatchObject({
+			provider: "cursor",
+			api: "cursor-agent",
+			contextWindow: 200_000,
+			maxTokens: 64_000,
+			cost: ZERO_COST,
 		});
 	});
-	srv.listen(0, "127.0.0.1", () => {
-		resolve(`http://127.0.0.1:${requireTcpAddress(srv.address()).port}`);
-	});
-	return promise;
-}
-
-async function createTempCachePath(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-cache-"));
-	tempDirs.add(dir);
-	return path.join(dir, "models.db");
-}
-
-function cursorModelSpec(id: string): ModelSpec<"cursor-agent"> {
-	return {
-		id,
-		name: id,
-		api: "cursor-agent",
-		provider: "cursor",
-		baseUrl: "https://api2.cursor.sh",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 64_000,
-	};
-}
+});
 
 describe("fetchCursorUsableModels", () => {
 	it("joins rich model metadata, account defaults, routes, and ZDR eligibility", async () => {
-		const effortValues = [
-			create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, { value: "low" }),
-			create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, { value: "high" }),
-			create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, { value: "medium" }),
-			create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, { value: "max" }),
-			create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, {
-				value: "xhigh",
-				blockedByAdminAllowlist: true,
-			}),
-		];
-		const effortDefinition = create(ModelParameterDefinitionSchema, {
-			id: "thinking_effort",
-			name: "Thinking effort",
-			parameterType: create(ModelParameterDefinition_ModelParameterTypeSchema, {
-				enumParameter: create(ModelParameterDefinition_EnumParameterDefinitionSchema, {
-					values: effortValues,
-				}),
-			}),
-		});
 		const variant = (
-			id: string,
+			slug: string,
 			effort: string,
 			isMaxMode: boolean,
-			isDefaultNonMaxConfig = false,
-			thinking: boolean | undefined = undefined,
-			context = "300k",
+			{
+				isDefaultNonMaxConfig = false,
+				thinking,
+				context = "300k",
+			}: { isDefaultNonMaxConfig?: boolean; thinking?: boolean; context?: string } = {},
 		) =>
-			create(AvailableModelsResponse_ModelVariantConfigSchema, {
-				legacySlug: id,
-				displayName: effort,
-				isMaxMode,
-				isDefaultNonMaxConfig,
-				parameterValues: [
-					create(ModelParameterValueSchema, {
-						id: "thinking_effort",
-						value: effort,
-					}),
-					...(thinking === undefined
-						? []
-						: [
-								create(ModelParameterValueSchema, {
-									id: "thinking",
-									value: String(thinking),
-								}),
-							]),
-					create(ModelParameterValueSchema, {
-						id: "context",
-						value: context,
-					}),
-				],
-			});
-		const usable = create(GetUsableModelsResponseSchema, {
-			models: [
-				"claude-4.6-opus-low",
-				"claude-4.6-opus-high",
-				"claude-4.6-opus-max",
-				"claude-4.6-opus-xhigh",
-				"fable-retention",
-				"legacy-only",
-			].map(modelId => create(ModelDetailsSchema, { modelId })),
-		});
-		const available = create(AvailableModelsResponseSchema, {
-			models: [
-				create(AvailableModelsResponse_ModelDetailsSchema, {
+			richVariant(
+				slug,
+				{ thinking_effort: effort, ...(thinking === undefined ? {} : { thinking: String(thinking) }), context },
+				{ isMaxMode, isDefaultNonMaxConfig },
+			);
+		const opusSlugs = ["claude-4.6-opus-low", "claude-4.6-opus-high", "claude-4.6-opus-max", "claude-4.6-opus-xhigh"];
+		const models = await discover({
+			[USABLE]: usableBody([...opusSlugs, "fable-retention", "legacy-only"]),
+			[AVAILABLE]: availableBody([
+				lane({
 					name: "claude-4.6-opus",
 					defaultOn: true,
-					supportsAgent: true,
 					supportsThinking: true,
 					// Cursor's IDE tooltip markup, as AvailableModels serves it.
 					tooltipData: create(AvailableModelsResponse_TooltipDataSchema, {
@@ -364,43 +317,22 @@ describe("fetchCursorUsableModels", () => {
 					contextTokenLimitForMaxMode: 1_000_000,
 					price: 2.5,
 					requiresDataRetention: false,
-					legacySlugs: [
-						"claude-4.6-opus-low",
-						"claude-4.6-opus-high",
-						"claude-4.6-opus-max",
-						"claude-4.6-opus-xhigh",
+					legacySlugs: opusSlugs,
+					parameterDefinitions: [
+						enumParameter("thinking_effort", ["low", "high", "medium", "max", "xhigh"], ["xhigh"]),
 					],
-					parameterDefinitions: [effortDefinition],
 					variants: [
-						variant("claude-4.6-opus-low", "low", false, true, false),
-						variant("claude-4.6-opus-high", "high", false, false, true),
+						variant("claude-4.6-opus-low", "low", false, { isDefaultNonMaxConfig: true, thinking: false }),
+						variant("claude-4.6-opus-high", "high", false, { thinking: true }),
 						variant("claude-4.6-opus-max", "max", true),
 						variant("claude-4.6-opus-high", "max", true),
 						variant("claude-4.6-opus-xhigh", "xhigh", false),
-						variant("claude-4.6-opus-high", "high", true, false, true, "1m"),
+						variant("claude-4.6-opus-high", "high", true, { thinking: true, context: "1m" }),
 					],
 				}),
-				create(AvailableModelsResponse_ModelDetailsSchema, {
-					name: "fable",
-					supportsAgent: true,
-					requiresDataRetention: true,
-					legacySlugs: ["fable-retention"],
-				}),
-			],
-		});
-		const providerDefault = create(GetDefaultModelForCliResponseSchema, {
-			model: create(ModelDetailsSchema, { modelId: "claude-4.6-opus-low" }),
-		});
-		const richBaseUrl = await startCursorDiscoveryRpcServer({
-			"/agent.v1.AgentService/GetUsableModels": toBinary(GetUsableModelsResponseSchema, usable),
-			"/aiserver.v1.AiService/AvailableModels": toBinary(AvailableModelsResponseSchema, available),
-			"/agent.v1.AgentService/GetDefaultModelForCli": toBinary(GetDefaultModelForCliResponseSchema, providerDefault),
-		});
-
-		const models = await fetchCursorUsableModels({
-			apiKey: "account-token",
-			baseUrl: richBaseUrl,
-			timeoutMs: 1_000,
+				lane({ name: "fable", requiresDataRetention: true, legacySlugs: ["fable-retention"] }),
+			]),
+			[DEFAULT]: defaultBody("claude-4.6-opus-low"),
 		});
 
 		expect(models?.map(model => model.id)).toEqual([
@@ -409,97 +341,64 @@ describe("fetchCursorUsableModels", () => {
 			"claude-4.6-opus-max-mode",
 			"legacy-only",
 		]);
-		const lane = models?.find(model => model.id === "claude-4.6-opus");
-		expect(lane).toEqual(
-			expect.objectContaining({
-				requestModelId: "claude-4.6-opus-low",
-				reasoning: true,
-				input: ["text", "image"],
-				supportsTools: true,
-				contextWindow: 300_000,
-				cursorPrice: 2.5,
-				cursorRequiresDataRetention: false,
-				cursorSupportsSandboxing: true,
-				// The prose sentence only: no HTML, bold title, or context line.
-				description: "Anthropic's earlier flagship model, great for difficult tasks.",
-				thinking: {
-					mode: "effort",
-					efforts: ["high"],
-					effortRouting: {
-						off: "claude-4.6-opus-low",
-						high: "claude-4.6-opus-high",
-					},
-				},
-			}),
-		);
-		expect(lane?.cost).toEqual({ input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 });
-		expect(lane?.cursorModelRoutes).toEqual({
-			"claude-4.6-opus-low": {
-				modelId: "claude-4.6-opus",
-				parameters: [
-					{ id: "thinking_effort", value: "low" },
-					{ id: "thinking", value: "false" },
-					{ id: "context", value: "300k" },
-				],
-				maxMode: false,
-			},
-			"claude-4.6-opus-high": {
-				modelId: "claude-4.6-opus",
-				parameters: [
-					{ id: "thinking_effort", value: "high" },
-					{ id: "thinking", value: "true" },
-					{ id: "context", value: "300k" },
-				],
-				maxMode: false,
-			},
+		const byId = new Map((models ?? []).map(model => [model.id, model]));
+		const opus = byId.get("claude-4.6-opus");
+		expect(opus).toMatchObject({
+			requestModelId: "claude-4.6-opus-low",
+			reasoning: true,
+			input: ["text", "image"],
+			supportsTools: true,
+			contextWindow: 300_000,
+			cursorPrice: 2.5,
+			cursorRequiresDataRetention: false,
+			cursorSupportsSandboxing: true,
+			// The prose sentence only: no HTML, bold title, or context line.
+			description: "Anthropic's earlier flagship model, great for difficult tasks.",
+			cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
 		});
-		const longContextLane = models?.find(model => model.id === "claude-4.6-opus-1m");
-		expect(longContextLane).toEqual(
-			expect.objectContaining({
-				contextWindow: 1_000_000,
-				thinking: expect.objectContaining({
-					efforts: ["high"],
-					requiresEffort: true,
-					effortRouting: { high: "claude-4.6-opus-high" },
-				}),
-			}),
-		);
-		const maxLane = models?.find(model => model.id === "claude-4.6-opus-max-mode");
-		expect(maxLane).toEqual(
-			expect.objectContaining({
-				contextWindow: 300_000,
-				reasoning: true,
-				thinking: expect.objectContaining({
-					efforts: ["max"],
-					requiresEffort: true,
-					effortRouting: { max: "claude-4.6-opus-max" },
-				}),
-			}),
-		);
-		expect(models?.some(model => model.id === "claude-4.6-opus-xhigh")).toBe(false);
-		expect(models?.some(model => model.id === "fable-retention")).toBe(false);
+		expect(opus?.thinking).toEqual({
+			mode: "effort",
+			efforts: [Effort.High],
+			effortRouting: { off: "claude-4.6-opus-low", high: "claude-4.6-opus-high" },
+		});
+		const route = (effort: string, thinking: string) => ({
+			modelId: "claude-4.6-opus",
+			parameters: [
+				{ id: "thinking_effort", value: effort },
+				{ id: "thinking", value: thinking },
+				{ id: "context", value: "300k" },
+			],
+			maxMode: false,
+		});
+		expect(opus?.cursorModelRoutes).toEqual({
+			"claude-4.6-opus-low": route("low", "false"),
+			"claude-4.6-opus-high": route("high", "true"),
+		});
+		expect(byId.get("claude-4.6-opus-1m")).toMatchObject({
+			contextWindow: 1_000_000,
+			thinking: { efforts: ["high"], requiresEffort: true, effortRouting: { high: "claude-4.6-opus-high" } },
+		});
+		expect(byId.get("claude-4.6-opus-max-mode")).toMatchObject({
+			contextWindow: 300_000,
+			reasoning: true,
+			thinking: { efforts: ["max"], requiresEffort: true, effortRouting: { max: "claude-4.6-opus-max" } },
+		});
 
-		const collapsed = collapseBuiltVariants((models ?? []).map(model => buildModel(model)));
-		const rebuiltLane = collapsed.find(model => model.id === "claude-4.6-opus");
-		expect(rebuiltLane?.cursorPrice).toBe(2.5);
-		expect(rebuiltLane?.input).toEqual(["text", "image"]);
-		expect(rebuiltLane?.supportsTools).toBe(true);
-		expect(rebuiltLane?.cursorModelRoutes).toEqual(lane?.cursorModelRoutes);
-		expect(rebuiltLane?.thinking?.effortRouting).toEqual(lane?.thinking?.effortRouting);
+		const rebuilt = collapseBuiltVariants((models ?? []).map(model => buildModel(model))).find(
+			model => model.id === "claude-4.6-opus",
+		);
+		expect(rebuilt).toMatchObject({ cursorPrice: 2.5, input: ["text", "image"], supportsTools: true });
+		expect(rebuilt?.cursorModelRoutes).toEqual(opus?.cursorModelRoutes);
+		expect(rebuilt?.thinking?.effortRouting).toEqual(opus?.thinking?.effortRouting);
 	});
 
-	it("lists AvailableModels models that GetUsableModels omits", async () => {
-		const usable = create(GetUsableModelsResponseSchema, {
-			models: [create(ModelDetailsSchema, { modelId: "composer-2.5" })],
-		});
-		const available = create(AvailableModelsResponseSchema, {
-			models: [
-				create(AvailableModelsResponse_ModelDetailsSchema, {
+	it("lists AvailableModels models GetUsableModels omits, except hidden and Cmd-K-only ones", async () => {
+		const models = await discover({
+			[USABLE]: usableBody(["composer-2.5"]),
+			[AVAILABLE]: availableBody([
+				lane({
 					name: "glm-5p3-flash",
 					clientDisplayName: "GLM 5.3 Flash",
-					supportsAgent: true,
-					supportsImages: true,
-					contextTokenLimit: 1_000_000,
 					legacySlugs: ["glm-5p3-flash", "glm-5p3-flash-low", "glm-5p3-flash-high", "glm-5p3-flash-max"],
 					variants: [
 						richVariant("glm-5p3-flash-low", { reasoning: "low" }),
@@ -507,189 +406,29 @@ describe("fetchCursorUsableModels", () => {
 						richVariant("glm-5p3-flash-max", { reasoning: "max" }),
 					],
 				}),
-			],
+				lane({ name: "hidden-preview", legacySlugs: ["hidden-preview"], isHidden: true }),
+				lane({ name: "cmdk-fast", legacySlugs: ["cmdk-fast"], onlySupportsCmdK: true }),
+			]),
 		});
-		const rpcBaseUrl = await startCursorDiscoveryRpcServer({
-			"/agent.v1.AgentService/GetUsableModels": toBinary(GetUsableModelsResponseSchema, usable),
-			"/aiserver.v1.AiService/AvailableModels": toBinary(AvailableModelsResponseSchema, available),
+		expect(models?.map(model => model.id).sort()).toEqual(["composer-2.5", "glm-5p3-flash"]);
+		const glm = models?.find(model => model.id === "glm-5p3-flash");
+		expect(glm?.requestModelId).toBe("glm-5p3-flash-high");
+		const effortRoute = (effort: string) => ({
+			modelId: "glm-5p3-flash",
+			parameters: [{ id: "reasoning", value: effort }],
 		});
-		const models = await fetchCursorUsableModels({
-			apiKey: "account-token",
-			baseUrl: rpcBaseUrl,
-			timeoutMs: 1_000,
+		expect(glm?.cursorModelRoutes).toEqual({
+			"glm-5p3-flash-low": effortRoute("low"),
+			"glm-5p3-flash-high": effortRoute("high"),
+			"glm-5p3-flash-max": effortRoute("max"),
 		});
-
-		const lane = models?.find(model => model.id === "glm-5p3-flash");
-		expect(lane?.requestModelId).toBe("glm-5p3-flash-high");
-		expect(lane?.cursorModelRoutes).toEqual({
-			"glm-5p3-flash-low": {
-				modelId: "glm-5p3-flash",
-				parameters: [{ id: "reasoning", value: "low" }],
-			},
-			"glm-5p3-flash-high": {
-				modelId: "glm-5p3-flash",
-				parameters: [{ id: "reasoning", value: "high" }],
-			},
-			"glm-5p3-flash-max": {
-				modelId: "glm-5p3-flash",
-				parameters: [{ id: "reasoning", value: "max" }],
-			},
-		});
-		expect(lane?.thinking?.effortRouting).toEqual({
+		expect(glm?.thinking?.effortRouting).toEqual({
 			low: "glm-5p3-flash-low",
 			high: "glm-5p3-flash-high",
 			max: "glm-5p3-flash-max",
 		});
-		expect(models?.some(model => model.id === "composer-2.5")).toBe(true);
 	});
 
-	it("leaves out AvailableModels models Cursor hides or serves only to Cmd-K", async () => {
-		const usable = create(GetUsableModelsResponseSchema, {
-			models: [create(ModelDetailsSchema, { modelId: "composer-2.5" })],
-		});
-		const lane = (name: string, flags: { isHidden?: boolean; onlySupportsCmdK?: boolean }) =>
-			create(AvailableModelsResponse_ModelDetailsSchema, {
-				name,
-				clientDisplayName: name,
-				supportsAgent: true,
-				legacySlugs: [name],
-				...flags,
-			});
-		const available = create(AvailableModelsResponseSchema, {
-			models: [
-				lane("glm-5p3", {}),
-				lane("hidden-preview", { isHidden: true }),
-				lane("cmdk-fast", { onlySupportsCmdK: true }),
-			],
-		});
-		const rpcBaseUrl = await startCursorDiscoveryRpcServer({
-			"/agent.v1.AgentService/GetUsableModels": toBinary(GetUsableModelsResponseSchema, usable),
-			"/aiserver.v1.AiService/AvailableModels": toBinary(AvailableModelsResponseSchema, available),
-		});
-		const models = await fetchCursorUsableModels({ apiKey: "account-token", baseUrl: rpcBaseUrl, timeoutMs: 1_000 });
-
-		const ids = models?.map(model => model.id) ?? [];
-		expect(ids).toContain("glm-5p3");
-		expect(ids).not.toContain("hidden-preview");
-		expect(ids).not.toContain("cmdk-fast");
-	});
-
-	it("prices rich lanes from the KDL rate card and leaves uncovered lanes unpriced", async () => {
-		const fastDefinition = create(ModelParameterDefinitionSchema, {
-			id: "fast",
-			name: "Fast",
-			markdownTooltip: "2x more expensive, but significantly faster.",
-			parameterType: create(ModelParameterDefinition_ModelParameterTypeSchema, {
-				booleanParameter: create(ModelParameterDefinition_BooleanParameterDefinitionSchema, {
-					values: [
-						create(ModelParameterDefinition_BooleanParameterDefinition_BooleanParameterValueSchema, {
-							value: "false",
-						}),
-						create(ModelParameterDefinition_BooleanParameterDefinition_BooleanParameterValueSchema, {
-							value: "true",
-							increasesModelCost: true,
-						}),
-					],
-				}),
-			}),
-		});
-		const fastVariant = (id: string, fast: boolean) =>
-			create(AvailableModelsResponse_ModelVariantConfigSchema, {
-				legacySlug: id,
-				parameterValues: [create(ModelParameterValueSchema, { id: "fast", value: String(fast) })],
-			});
-		const usable = create(GetUsableModelsResponseSchema, {
-			models: [
-				"composer-2.5-fast",
-				"composer-2.5",
-				"claude-opus-4-8-high",
-				"claude-opus-4-8-high-fast",
-				"kimi-k2.5",
-				"gemini-4-argon",
-				"gemini-4-argon-fast",
-			].map(modelId => create(ModelDetailsSchema, { modelId })),
-		});
-		const available = create(AvailableModelsResponseSchema, {
-			models: [
-				create(AvailableModelsResponse_ModelDetailsSchema, {
-					name: "composer-2.5",
-					clientDisplayName: "Composer 2.5",
-					supportsAgent: true,
-					legacySlugs: ["composer-2.5-fast", "composer-2.5"],
-					parameterDefinitions: [fastDefinition],
-					variants: [fastVariant("composer-2.5-fast", true), fastVariant("composer-2.5", false)],
-				}),
-				create(AvailableModelsResponse_ModelDetailsSchema, {
-					name: "claude-opus-4-8",
-					clientDisplayName: "Claude Opus 4.8",
-					supportsAgent: true,
-					legacySlugs: ["claude-opus-4-8-high", "claude-opus-4-8-high-fast"],
-					parameterDefinitions: [fastDefinition],
-					variants: [fastVariant("claude-opus-4-8-high", false), fastVariant("claude-opus-4-8-high-fast", true)],
-				}),
-				create(AvailableModelsResponse_ModelDetailsSchema, {
-					name: "kimi-k2.5",
-					clientDisplayName: "Kimi K2.5",
-					supportsAgent: true,
-				}),
-				create(AvailableModelsResponse_ModelDetailsSchema, {
-					name: "gemini-4-argon",
-					clientDisplayName: "Gemini 4 Argon",
-					supportsAgent: true,
-					legacySlugs: ["gemini-4-argon", "gemini-4-argon-fast"],
-					parameterDefinitions: [fastDefinition],
-					variants: [fastVariant("gemini-4-argon", false), fastVariant("gemini-4-argon-fast", true)],
-				}),
-			],
-		});
-		const pricingBaseUrl = await startCursorDiscoveryRpcServer({
-			"/agent.v1.AgentService/GetUsableModels": toBinary(GetUsableModelsResponseSchema, usable),
-			"/aiserver.v1.AiService/AvailableModels": toBinary(AvailableModelsResponseSchema, available),
-		});
-
-		const models = await fetchCursorUsableModels({
-			apiKey: "account-token",
-			baseUrl: pricingBaseUrl,
-			timeoutMs: 1_000,
-		});
-		const byId = new Map((models ?? []).map(model => [model.id, model]));
-		// Discovery and `buildModel` resolve the same card, so building a lane
-		// never moves its price.
-		const built = (id: string) => {
-			const spec = byId.get(id);
-			if (!spec) throw new Error(`missing lane ${id}`);
-			const model = buildModel(spec);
-			expect(model.cost).toEqual(spec.cost);
-			return model;
-		};
-
-		// The bare id is Standard even though Cursor lists the Fast variant first:
-		// naming lanes by variant order sent `composer-2.5` to the Fast route.
-		expect(byId.get("composer-2.5")?.cursorModelParameters).toEqual([{ id: "fast", value: "false" }]);
-		expect(built("composer-2.5").cost).toEqual({ input: 0.5, output: 2.5, cacheRead: 0.2, cacheWrite: 0 });
-		expect(built("composer-2.5-fast").cost).toEqual({ input: 3, output: 15, cacheRead: 0.5, cacheWrite: 0 });
-		expect(built("claude-opus-4-8").cost).toEqual({ input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 });
-		// An own-class `cost-patch` is final: the reviewed fast card, not the
-		// base card times the declared 2x.
-		expect(built("claude-opus-4-8-fast").cost).toEqual({ input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 });
-		// Not on the card: left unpriced rather than borrowing another
-		// provider's card, so it reads as pricing unknown instead of a guess.
-		const uncovered = built("kimi-k2.5");
-		expect(uncovered.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-		expect(getModelPricingStatus(uncovered)).toBe("unknown");
-		// A lane priced from a sibling slug's card (no rule names its own id)
-		// keeps that card's dated schedule, scaled by the declared multiplier,
-		// so it changes price on the date even on a row built before it.
-		const argonSwitch = Date.parse("2026-12-01T08:00:00Z");
-		for (const [id, multiplier] of [
-			["gemini-4-argon", 1],
-			["gemini-4-argon-fast", 2],
-		] as const) {
-			const argon = built(id);
-			expect(calculateUncachedInputCost(argon.cost, 1_000_000, argonSwitch - 1)).toBeCloseTo(2 * multiplier, 10);
-			expect(calculateUncachedInputCost(argon.cost, 1_000_000, argonSwitch)).toBeCloseTo(4 * multiplier, 10);
-		}
-	});
 	it("decodes Cursor's length-delimited vendor metadata", () => {
 		const encoded = Uint8Array.from(Buffer.from("0a0766697874757265d202020801", "hex"));
 		const details = fromBinary(AvailableModelsResponse_ModelDetailsSchema, encoded);
@@ -698,285 +437,96 @@ describe("fetchCursorUsableModels", () => {
 	});
 
 	it("uses Cursor's HTTP/1 unary RPC shape for rich discovery", async () => {
-		const usable = create(GetUsableModelsResponseSchema, {
-			models: [create(ModelDetailsSchema, { modelId: "default" })],
+		const { baseUrl, requests } = serveRpc({
+			[USABLE]: usableBody(["default"]),
+			[AVAILABLE]: availableBody([lane({ name: "default", supportsImages: true, contextTokenLimit: 123_456 })]),
+			[DEFAULT]: defaultBody("default"),
 		});
-		const available = create(AvailableModelsResponseSchema, {
-			models: [
-				create(AvailableModelsResponse_ModelDetailsSchema, {
-					name: "default",
-					supportsAgent: true,
-					supportsImages: true,
-					contextTokenLimit: 123_456,
-				}),
-			],
-		});
-		const providerDefault = create(GetDefaultModelForCliResponseSchema, {
-			model: create(ModelDetailsSchema, { modelId: "default" }),
-		});
-		const requests: {
-			path: string;
-			connectVersion: string | null;
-			clientType: string | null;
-			requestId: string | null;
-		}[] = [];
-		let decodedAvailableRequest: AvailableModelsRequest | undefined;
-		const httpServer = Bun.serve({
-			port: 0,
-			async fetch(request) {
-				const url = new URL(request.url);
-				requests.push({
-					path: url.pathname,
-					connectVersion: request.headers.get("connect-protocol-version"),
-					clientType: request.headers.get("x-cursor-client-type"),
-					requestId: request.headers.get("x-request-id"),
-				});
-				const body = new Uint8Array(await request.arrayBuffer());
-				if (url.pathname === "/agent.v1.AgentService/GetUsableModels") {
-					return new Response(toBinary(GetUsableModelsResponseSchema, usable));
-				}
-				if (url.pathname === "/aiserver.v1.AiService/AvailableModels") {
-					decodedAvailableRequest = fromBinary(AvailableModelsRequestSchema, body);
-					return new Response(toBinary(AvailableModelsResponseSchema, available));
-				}
-				if (url.pathname === "/agent.v1.AgentService/GetDefaultModelForCli") {
-					return new Response(toBinary(GetDefaultModelForCliResponseSchema, providerDefault));
-				}
-				return new Response(null, { status: 404 });
-			},
-		});
-
-		try {
-			const models = await fetchCursorUsableModels({
-				apiKey: "account-token",
-				baseUrl: httpServer.url.toString(),
-				timeoutMs: 1_000,
-			});
-			expect(requests.map(request => request.path).sort()).toEqual(
-				[
-					"/agent.v1.AgentService/GetDefaultModelForCli",
-					"/agent.v1.AgentService/GetUsableModels",
-					"/aiserver.v1.AiService/AvailableModels",
-				].sort(),
-			);
-			expect(requests.every(request => request.connectVersion === "1")).toBe(true);
-			expect(requests.every(request => request.clientType === "cli")).toBe(true);
-			expect(requests.every(request => Boolean(request.requestId))).toBe(true);
-			expect(decodedAvailableRequest).toMatchObject({
-				useModelParameters: true,
-				doNotUseMarkdown: true,
-			});
-			expect(models).toEqual([
-				expect.objectContaining({
-					id: "default",
-					contextWindow: 123_456,
-					input: ["text", "image"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				}),
-			]);
-		} finally {
-			httpServer.stop(true);
+		const models = await fetchCursorUsableModels({ apiKey: "account-token", baseUrl, timeoutMs: 1_000 });
+		expect(requests.map(request => request.path).sort()).toEqual([DEFAULT, USABLE, AVAILABLE].sort());
+		for (const { headers } of requests) {
+			expect(headers.get("connect-protocol-version")).toBe("1");
+			expect(headers.get("x-cursor-client-type")).toBe("cli");
+			expect(headers.get("x-request-id")).toBeTruthy();
 		}
-	});
-
-	it("preserves Cursor max-mode metadata from GetUsableModels", async () => {
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, {
-					modelId: "cursor-composer-max",
-					displayName: "Cursor Composer Max",
-					maxMode: true,
-				}),
-			],
+		const availableRequest = requests.find(request => request.path === AVAILABLE)!;
+		expect(fromBinary(AvailableModelsRequestSchema, availableRequest.body)).toMatchObject({
+			useModelParameters: true,
+			doNotUseMarkdown: true,
 		});
-		const maxModeBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: maxModeBaseUrl, timeoutMs: 1_000 });
-
 		expect(models).toEqual([
-			expect.objectContaining({
-				id: "cursor-composer-max",
-				name: "Cursor Composer Max",
-				api: "cursor-agent",
-				provider: "cursor",
-				cursorMaxMode: true,
-			}),
+			expect.objectContaining({ id: "default", contextWindow: 123_456, input: ["text", "image"], cost: ZERO_COST }),
 		]);
 	});
 
-	it("assigns the 1M window from display-name labels across families", async () => {
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, { modelId: "claude-opus-5-high", displayName: "Opus 5 1M" }),
-				create(ModelDetailsSchema, { modelId: "gpt-5.5-high", displayName: "GPT-5.5 1M High" }),
-				create(ModelDetailsSchema, { modelId: "gpt-5.6-sol-medium", displayName: "GPT-5.6 Sol 1M" }),
-			],
-		});
-		const labeledBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: labeledBaseUrl, timeoutMs: 1_000 });
-
-		expect(models).toEqual([
-			expect.objectContaining({ id: "claude-opus-5-high", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "gpt-5.5-high", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "gpt-5.6-sol-medium", contextWindow: 1_000_000 }),
+	it("resolves context windows from labels, native 1M families, max mode, references, and KDL floors", async () => {
+		const models = await discoverUsable([
+			// 1M display-name labels across families, including a bundled 200k reference id.
+			{ modelId: "claude-opus-5-high", displayName: "Opus 5 1M" },
+			{ modelId: "gpt-5.5-high", displayName: "GPT-5.5 1M High" },
+			{ modelId: "gpt-5.6-sol-medium", displayName: "GPT-5.6 Sol 1M" },
+			{ modelId: "claude-4.5-sonnet", displayName: "Sonnet 4.5 1M" },
+			// Natively 1M families served unlabeled.
+			{ modelId: "kimi-k3-max", displayName: "Kimi K3" },
+			{ modelId: "moonshotai/kimi-k3", displayName: "Kimi K3" },
+			{ modelId: "k3", displayName: "K3" },
+			{ modelId: "kimi/k3", displayName: "K3" },
+			{ modelId: "glm-5.2-max", displayName: "GLM 5.2 Max" },
+			{ modelId: "glm-5.10-high", displayName: "GLM 5.10 High" },
+			{ modelId: "glm-6-max", displayName: "GLM 6 Max" },
+			// Below the GLM 5.2 floor or outside the coding variants.
+			{ modelId: "glm-5.1-high", displayName: "GLM 5.1 High" },
+			{ modelId: "glm-5.2-flash", displayName: "GLM 5.2 Flash" },
+			{ modelId: "k3-256k", displayName: "K3-256k" },
+			// Max mode lifts Claude to 1M but not families without a 1M tier.
+			{ modelId: "claude-opus-4-8-high-fast", displayName: "Opus 4.8 Fast", maxMode: true },
+			{ modelId: "cursor-composer-max", displayName: "Cursor Composer Max", maxMode: true },
+			{ modelId: "claude-opus-9-high", displayName: "Opus 9" },
+			// Bundled references supply 256k Grok, 262k Kimi, 272k GPT-5.6; unbundled previews keep the
+			// 200k fallback until `providers/cursor.kdl` context-window-floor applies at build time.
+			"cursor-grok-4.6",
+			"default",
+			"kimi-k2.7-code",
+			"gpt-5.6-sol-fast",
+			"claude-opus-5-preview",
 		]);
-	});
-
-	it("assigns the 1M window to natively 1M families Cursor serves unlabeled", async () => {
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, { modelId: "kimi-k3-max", displayName: "Kimi K3" }),
-				create(ModelDetailsSchema, { modelId: "moonshotai/kimi-k3", displayName: "Kimi K3" }),
-				create(ModelDetailsSchema, { modelId: "k3", displayName: "K3" }),
-				create(ModelDetailsSchema, { modelId: "kimi/k3", displayName: "K3" }),
-				create(ModelDetailsSchema, { modelId: "glm-5.2-max", displayName: "GLM 5.2 Max" }),
-				create(ModelDetailsSchema, { modelId: "glm-5.10-high", displayName: "GLM 5.10 High" }),
-				create(ModelDetailsSchema, { modelId: "glm-6-max", displayName: "GLM 6 Max" }),
-			],
+		const byId = new Map((models ?? []).map(model => [model.id, model]));
+		const windows = (ids: string[], read: (spec: CursorSpec) => number | null) =>
+			Object.fromEntries(ids.map(id => [id, read(byId.get(id)!)]));
+		const at = (window: number, ...ids: string[]) => Object.fromEntries(ids.map(id => [id, window]));
+		const discovered = {
+			...at(1_000_000, "claude-opus-5-high", "gpt-5.5-high", "gpt-5.6-sol-medium", "claude-4.5-sonnet"),
+			...at(1_000_000, "kimi-k3-max", "glm-5.2-max", "glm-5.10-high", "glm-6-max"),
+			...at(1_000_000, "claude-opus-4-8-high-fast"),
+			...at(200_000, "glm-5.1-high", "glm-5.2-flash", "k3-256k", "cursor-composer-max", "claude-opus-9-high"),
+			...at(200_000, "claude-opus-5-preview"),
+			...at(256_000, "cursor-grok-4.6", "default"),
+			...at(262_000, "kimi-k2.7-code"),
+			...at(272_000, "gpt-5.6-sol-fast"),
+		};
+		expect(windows(Object.keys(discovered), spec => spec.contextWindow)).toEqual(discovered);
+		// The bare-`k3` spellings and Claude previews are rule-owned floors reached once the spec is built.
+		const built = {
+			...at(1_000_000, "k3", "kimi/k3", "moonshotai/kimi-k3", "glm-5.2-max"),
+			...at(300_000, "claude-opus-5-preview"),
+			...at(272_000, "gpt-5.6-sol-fast"),
+		};
+		expect(windows(Object.keys(built), spec => buildModel(spec).contextWindow)).toEqual(built);
+		expect(byId.get("cursor-composer-max")).toMatchObject({
+			name: "Cursor Composer Max",
+			api: "cursor-agent",
+			provider: "cursor",
+			cursorMaxMode: true,
 		});
-		const nativeBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: nativeBaseUrl, timeoutMs: 1_000 });
-
-		// The bare-`k3` spellings are rule-owned (`providers/cursor.kdl`
-		// context-window-floor) and reach 1M once the spec is built.
-		const built = models?.map(model => buildModel(model));
-		expect(built).toEqual([
-			expect.objectContaining({ id: "glm-5.10-high", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "glm-5.2-max", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "glm-6-max", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "k3", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "kimi-k3-max", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "kimi/k3", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "moonshotai/kimi-k3", contextWindow: 1_000_000 }),
-		]);
-	});
-
-	it("raises documented Cursor context-window floors at buildModel time", async () => {
-		// Discovered models that match bundled references receive the
-		// reference's contextWindow (256k Grok, 262k Kimi, 272k GPT-5.6).
-		// Unbundled preview ids stay on the 200k discovery fallback, then
-		// `providers/cursor.kdl` context-window-floor applies once the spec
-		// is built. A labeled gpt-5.6 row stays at 1M.
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, { modelId: "cursor-grok-4.6" }),
-				create(ModelDetailsSchema, { modelId: "cursor-grok-4.5" }),
-				create(ModelDetailsSchema, { modelId: "default" }),
-				create(ModelDetailsSchema, { modelId: "kimi-k2.7-code" }),
-				create(ModelDetailsSchema, { modelId: "gpt-5.6-sol-fast" }),
-				create(ModelDetailsSchema, { modelId: "claude-opus-5-preview" }),
-				create(ModelDetailsSchema, { modelId: "claude-fable-5-preview" }),
-				create(ModelDetailsSchema, { modelId: "gpt-5.6-sol-medium", displayName: "GPT-5.6 Sol 1M" }),
-			],
-		});
-		const floorBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: floorBaseUrl, timeoutMs: 1_000 });
-
-		expect(models).toEqual([
-			expect.objectContaining({ id: "claude-fable-5-preview", contextWindow: 200_000 }),
-			expect.objectContaining({ id: "claude-opus-5-preview", contextWindow: 200_000 }),
-			expect.objectContaining({ id: "cursor-grok-4.5", contextWindow: 256_000 }),
-			expect.objectContaining({ id: "cursor-grok-4.6", contextWindow: 256_000 }),
-			expect.objectContaining({ id: "default", contextWindow: 256_000 }),
-			expect.objectContaining({ id: "gpt-5.6-sol-fast", contextWindow: 272_000 }),
-			expect.objectContaining({ id: "gpt-5.6-sol-medium", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "kimi-k2.7-code", contextWindow: 262_000 }),
-		]);
-
-		const built = models?.map(model => buildModel(model));
-		expect(built).toEqual([
-			expect.objectContaining({ id: "claude-fable-5-preview", contextWindow: 300_000 }),
-			expect.objectContaining({ id: "claude-opus-5-preview", contextWindow: 300_000 }),
-			expect.objectContaining({ id: "cursor-grok-4.5", contextWindow: 256_000 }),
-			expect.objectContaining({ id: "cursor-grok-4.6", contextWindow: 256_000 }),
-			expect.objectContaining({ id: "default", contextWindow: 256_000 }),
-			expect.objectContaining({ id: "gpt-5.6-sol-fast", contextWindow: 272_000 }),
-			expect.objectContaining({ id: "gpt-5.6-sol-medium", contextWindow: 1_000_000 }),
-			expect.objectContaining({ id: "kimi-k2.7-code", contextWindow: 262_000 }),
-		]);
-	});
-
-	it("keeps the default window below the GLM 5.2 floor and outside the coding variants", async () => {
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, { modelId: "glm-5.1-high", displayName: "GLM 5.1 High" }),
-				create(ModelDetailsSchema, { modelId: "glm-5.2-flash", displayName: "GLM 5.2 Flash" }),
-				create(ModelDetailsSchema, { modelId: "k3-256k", displayName: "K3-256k" }),
-			],
-		});
-		const nativeBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: nativeBaseUrl, timeoutMs: 1_000 });
-
-		expect(models).toEqual([
-			expect.objectContaining({ id: "glm-5.1-high", contextWindow: 200_000 }),
-			expect.objectContaining({ id: "glm-5.2-flash", contextWindow: 200_000 }),
-			expect.objectContaining({ id: "k3-256k", contextWindow: 200_000 }),
-		]);
-	});
-
-	it("assigns the 1M window to unlabeled max-mode Claude models", async () => {
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, {
-					modelId: "claude-opus-4-8-high-fast",
-					displayName: "Opus 4.8 Fast",
-					maxMode: true,
-				}),
-			],
-		});
-		const maxModeBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: maxModeBaseUrl, timeoutMs: 1_000 });
-
-		expect(models).toEqual([
-			expect.objectContaining({ id: "claude-opus-4-8-high-fast", cursorMaxMode: true, contextWindow: 1_000_000 }),
-		]);
-	});
-
-	it("keeps the default window for unlabeled non-max models and max-mode models outside 1M families", async () => {
-		// Unbundled ids: the contract under test is "no 1M signal → fallback
-		// preserved", so neither id may carry a bundled cursor reference whose
-		// snapshot window would replace the 200k default fallback.
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, { modelId: "cursor-composer-max", maxMode: true }),
-				create(ModelDetailsSchema, { modelId: "claude-opus-9-high", displayName: "Opus 9" }),
-			],
-		});
-		const defaultBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: defaultBaseUrl, timeoutMs: 1_000 });
-
-		expect(models).toEqual([
-			expect.objectContaining({ id: "claude-opus-9-high", cursorMaxMode: false, contextWindow: 200_000 }),
-			expect.objectContaining({ id: "cursor-composer-max", cursorMaxMode: true, contextWindow: 200_000 }),
-		]);
-	});
-
-	it("raises a bundled reference window when the reference id is served with a 1M label", async () => {
-		// `claude-4.5-sonnet` is a bundled cursor reference with a 200k window;
-		// served with a 1M display name it must expose the 1M ceiling.
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [create(ModelDetailsSchema, { modelId: "claude-4.5-sonnet", displayName: "Sonnet 4.5 1M" })],
-		});
-		const referenceBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
-
-		const models = await fetchCursorUsableModels({
-			apiKey: "test-token",
-			baseUrl: referenceBaseUrl,
-			timeoutMs: 1_000,
-		});
-
-		expect(models).toEqual([expect.objectContaining({ id: "claude-4.5-sonnet", contextWindow: 1_000_000 })]);
+		expect(byId.get("claude-opus-9-high")?.cursorMaxMode).toBe(false);
 	});
 
 	it("ignores Cursor cache rows written before 1M context windows were persisted", async () => {
 		const cacheDbPath = await createTempCachePath();
-		const staleSpec = { ...cursorModelSpec("claude-opus-4-8-high-fast"), cursorMaxMode: true };
+		const staleSpec = modelSpec("claude-opus-4-8-high-fast", "cursor-agent", "cursor", {
+			contextWindow: 200_000,
+			cursorMaxMode: true,
+		});
 		await resolveProviderModels(
 			{
 				providerId: "cursor",
@@ -988,205 +538,118 @@ describe("fetchCursorUsableModels", () => {
 			},
 			"online",
 		);
-
-		const response = create(GetUsableModelsResponseSchema, {
-			models: [
-				create(ModelDetailsSchema, {
-					modelId: staleSpec.id,
-					displayName: staleSpec.name,
-					maxMode: true,
-				}),
-			],
+		const { baseUrl } = serveRpc({
+			[USABLE]: usableBody([{ modelId: staleSpec.id, displayName: staleSpec.name, maxMode: true }]),
 		});
-		const staleBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
 		const result = await resolveProviderModels(
 			{
-				...cursorModelManagerOptions({ apiKey: "test-token", baseUrl: staleBaseUrl }),
+				...cursorModelManagerOptions({ apiKey: "test-token", baseUrl }),
 				cacheDbPath,
 				staticModels: [],
 				now: () => 2,
 			},
 			"online-if-uncached",
 		);
-
 		expect(result.models).toEqual([
-			expect.objectContaining({
-				id: staleSpec.id,
-				cursorMaxMode: true,
-				contextWindow: 1_000_000,
-			}),
+			expect.objectContaining({ id: staleSpec.id, cursorMaxMode: true, contextWindow: 1_000_000 }),
 		]);
 	});
 });
 
-/** HTTP/1 Cursor stub answering each RPC path with a fixed status and body. */
-function serveCursorRpcStatuses(routes: Readonly<Record<string, { status: number; body?: Uint8Array }>>) {
-	return Bun.serve({
-		port: 0,
-		fetch(request) {
-			const route = routes[new URL(request.url).pathname];
-			if (!route) return new Response(null, { status: 404 });
-			return new Response(route.body ? Buffer.from(route.body) : null, { status: route.status });
-		},
-	});
-}
-
-const booleanParameter = (id: string, tooltip?: string) =>
-	create(ModelParameterDefinitionSchema, {
-		id,
-		name: id,
-		markdownTooltip: tooltip,
-		parameterType: create(ModelParameterDefinition_ModelParameterTypeSchema, {
-			booleanParameter: create(ModelParameterDefinition_BooleanParameterDefinitionSchema, {
-				values: [
-					create(ModelParameterDefinition_BooleanParameterDefinition_BooleanParameterValueSchema, {
-						value: "false",
-					}),
-					create(ModelParameterDefinition_BooleanParameterDefinition_BooleanParameterValueSchema, {
-						value: "true",
-						increasesModelCost: tooltip !== undefined,
-					}),
-				],
-			}),
-		}),
-	});
-
-const richVariant = (
-	legacySlug: string,
-	parameters: Record<string, string>,
-	flags: { isDefaultNonMaxConfig?: boolean } = {},
-) =>
-	create(AvailableModelsResponse_ModelVariantConfigSchema, {
-		legacySlug,
-		...flags,
-		parameterValues: Object.entries(parameters).map(([id, value]) =>
-			create(ModelParameterValueSchema, { id, value }),
-		),
-	});
-
-/** Discovers only `AvailableModels` (no usable filter). */
-async function discoverAvailable(
-	models: AvailableModelsResponse_ModelDetails[],
-): Promise<Map<string, ModelSpec<"cursor-agent">>> {
-	const available = create(AvailableModelsResponseSchema, { models });
-	const rpcBaseUrl = await startCursorDiscoveryRpcServer({
-		"/aiserver.v1.AiService/AvailableModels": toBinary(AvailableModelsResponseSchema, available),
-	});
-	const specs = await fetchCursorUsableModels({ apiKey: "account-token", baseUrl: rpcBaseUrl, timeoutMs: 1_000 });
-	return new Map((specs ?? []).map(spec => [spec.id, spec]));
-}
-
 describe("cursor rich discovery review regressions", () => {
 	it("returns null when both model-list RPCs fail even though the default RPC succeeds", async () => {
-		const providerDefault = toBinary(
-			GetDefaultModelForCliResponseSchema,
-			create(GetDefaultModelForCliResponseSchema, { model: create(ModelDetailsSchema, { modelId: "default" }) }),
-		);
-		const failing = serveCursorRpcStatuses({
-			"/agent.v1.AgentService/GetUsableModels": { status: 503 },
-			"/aiserver.v1.AiService/AvailableModels": { status: 503 },
-			"/agent.v1.AgentService/GetDefaultModelForCli": { status: 200, body: providerDefault },
-		});
-		// An empty 200 body is a decoded (empty) GetUsableModels message.
-		const empty = serveCursorRpcStatuses({
-			"/agent.v1.AgentService/GetUsableModels": { status: 200, body: new Uint8Array() },
-			"/aiserver.v1.AiService/AvailableModels": { status: 503 },
-			"/agent.v1.AgentService/GetDefaultModelForCli": { status: 200, body: providerDefault },
-		});
-		try {
-			expect(
-				await fetchCursorUsableModels({ apiKey: "t", baseUrl: failing.url.toString(), timeoutMs: 1_000 }),
-			).toBeNull();
-			expect(
-				await fetchCursorUsableModels({ apiKey: "t", baseUrl: empty.url.toString(), timeoutMs: 1_000 }),
-			).toEqual([]);
-		} finally {
-			failing.stop(true);
-			empty.stop(true);
-		}
+		expect(await discover({ [USABLE]: 503, [AVAILABLE]: 503, [DEFAULT]: defaultBody("default") })).toBeNull();
+		// An empty 200 body is a decoded (empty) GetUsableModels message; a 404 AvailableModels is an
+		// endpoint without the RPC, so the legacy roster stands.
+		expect(
+			await discover({ [USABLE]: new Uint8Array(), [AVAILABLE]: 404, [DEFAULT]: defaultBody("default") }),
+		).toEqual([]);
 	});
 
 	it("bounds an unresponsive endpoint by one timeout instead of retrying over HTTP/2", async () => {
 		const sockets = new Set<net.Socket>();
 		const hanging = net.createServer(socket => sockets.add(socket));
-		const { promise, resolve } = Promise.withResolvers<void>();
-		hanging.listen(0, "127.0.0.1", () => resolve());
-		await promise;
+		const listening = Promise.withResolvers<void>();
+		hanging.listen(0, "127.0.0.1", () => listening.resolve());
+		await listening.promise;
 		const timeoutMs = 400;
 		try {
 			const started = performance.now();
 			const models = await fetchCursorUsableModels({
 				apiKey: "t",
-				baseUrl: `http://127.0.0.1:${requireTcpAddress(hanging.address()).port}`,
+				baseUrl: `http://127.0.0.1:${requireTcpPort(hanging.address())}`,
 				timeoutMs,
 			});
-			const elapsed = performance.now() - started;
 			expect(models).toBeNull();
-			expect(elapsed).toBeLessThan(timeoutMs * 1.5);
+			expect(performance.now() - started).toBeLessThan(timeoutMs * 1.5);
 		} finally {
 			for (const socket of sockets) socket.destroy();
 			hanging.close();
 		}
 	});
 
-	it("prices rich lanes from the KDL rate card by member slug and lane id", async () => {
-		const fast = booleanParameter("fast", "2x more expensive, but significantly faster.");
+	it("prices rich lanes from the KDL rate card by member slug and lane id, leaving uncovered lanes unpriced", async () => {
+		const fastLane = (name: string, base: string, { tooltip = "2x more expensive", fastFirst = false } = {}) => {
+			const variants = [richVariant(base, { fast: "false" }), richVariant(`${base}-fast`, { fast: "true" })];
+			return lane({
+				name,
+				parameterDefinitions: [booleanParameter("fast", tooltip)],
+				variants: fastFirst ? variants.reverse() : variants,
+			});
+		};
 		// The card outranks bundled references, so every price here is the card's.
 		const specs = await discoverAvailable([
-			// Own-slug `cost-patch` rows are final, fast ones included: Grok 4.5
-			// Fast bills $4/$18, not the base card doubled.
-			create(AvailableModelsResponse_ModelDetailsSchema, {
-				name: "grok-4.5",
-				supportsAgent: true,
-				parameterDefinitions: [fast],
-				variants: [
-					richVariant("cursor-grok-4.5-high", { fast: "false" }),
-					richVariant("cursor-grok-4.5-high-fast", { fast: "true" }),
-				],
-			}),
+			// The bare id is Standard even though Cursor lists the Fast variant first.
+			fastLane("composer-2.5", "composer-2.5", { fastFirst: true }),
+			// Own-slug `cost-patch` rows are final, fast ones included: not the base card times the declared 2x.
+			fastLane("claude-opus-4-8", "claude-opus-4-8-high"),
+			fastLane("grok-4.5", "cursor-grok-4.5-high"),
 			// A `cost-fallback` row is the base card: the declared multiplier applies.
-			create(AvailableModelsResponse_ModelDetailsSchema, {
-				name: "gpt-5.2",
-				supportsAgent: true,
-				parameterDefinitions: [fast],
-				variants: [
-					richVariant("gpt-5.2-high", { fast: "false" }),
-					richVariant("gpt-5.2-high-fast", { fast: "true" }),
-				],
-			}),
-			// No member slug is on the card, but the `gpt-5.4-fast` lane id carries
-			// a reviewed `cost-patch` ($5/$30) that `buildModel` applies by lane id.
-			// Discovery must price it the same, not as the base card times 3.
-			create(AvailableModelsResponse_ModelDetailsSchema, {
-				name: "gpt-5.4",
-				supportsAgent: true,
-				parameterDefinitions: [booleanParameter("fast", "3x more expensive")],
-				variants: [
-					richVariant("gpt-5.4-high", { fast: "false" }),
-					richVariant("gpt-5.4-high-fast", { fast: "true" }),
-				],
-			}),
+			fastLane("gpt-5.2", "gpt-5.2-high"),
+			// No member slug is on the card, but the `gpt-5.4-fast` lane id carries a reviewed `cost-patch`
+			// that `buildModel` applies by lane id; discovery must price it the same, not base times 3.
+			fastLane("gpt-5.4", "gpt-5.4-high", { tooltip: "3x more expensive" }),
+			// A lane priced from a sibling slug's card keeps that card's dated schedule, scaled by the multiplier.
+			fastLane("gemini-4-argon", "gemini-4-argon"),
+			lane({ name: "kimi-k2.5" }),
 		]);
-		const cost = (id: string) => {
-			const spec = specs.get(id);
-			if (!spec) throw new Error(`missing lane ${id}`);
-			const built = buildModel(spec).cost;
-			expect(built).toEqual(spec.cost);
-			return built;
-		};
-		expect(cost("cursor-grok-4.5")).toEqual({ input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 });
-		expect(cost("cursor-grok-4.5-fast")).toEqual({ input: 4, output: 18, cacheRead: 1, cacheWrite: 0 });
-		expect(cost("gpt-5.2")).toEqual({ input: 1.75, output: 14, cacheRead: 0.175, cacheWrite: 0 });
-		expect(cost("gpt-5.2-fast")).toEqual({ input: 3.5, output: 28, cacheRead: 0.35, cacheWrite: 0 });
-		expect(cost("gpt-5.4")).toEqual({ input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0 });
-		expect(cost("gpt-5.4-fast")).toEqual({ input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 });
+		const costs = Object.fromEntries(
+			[...specs.values()].map(spec => {
+				// Discovery and `buildModel` resolve the same card, so building a lane never moves its price.
+				expect(buildModel(spec).cost).toEqual(spec.cost);
+				return [spec.id, spec.cost];
+			}),
+		);
+		expect(specs.get("composer-2.5")?.cursorModelParameters).toEqual([{ id: "fast", value: "false" }]);
+		expect(costs).toMatchObject({
+			"composer-2.5": card(0.5, 2.5, 0.2),
+			"composer-2.5-fast": card(3, 15, 0.5),
+			"claude-opus-4-8-fast": card(10, 50, 1, 12.5),
+			"cursor-grok-4.5": card(2, 6, 0.5),
+			"cursor-grok-4.5-fast": card(4, 18, 1),
+			"gpt-5.2": card(1.75, 14, 0.175),
+			"gpt-5.2-fast": card(3.5, 28, 0.35),
+			"gpt-5.4": card(2.5, 15, 0.25),
+			"gpt-5.4-fast": card(5, 30, 0.5),
+			// Not on the card: left unpriced rather than borrowing another provider's card.
+			"kimi-k2.5": ZERO_COST,
+		});
+		expect(getModelPricingStatus(buildModel(specs.get("kimi-k2.5")!))).toBe("unknown");
+		const argonSwitch = Date.parse("2026-12-01T08:00:00Z");
+		for (const [id, multiplier] of [
+			["gemini-4-argon", 1],
+			["gemini-4-argon-fast", 2],
+		] as const) {
+			const cost = specs.get(id)!.cost;
+			expect(calculateUncachedInputCost(cost, 1_000_000, argonSwitch - 1)).toBeCloseTo(2 * multiplier, 10);
+			expect(calculateUncachedInputCost(cost, 1_000_000, argonSwitch)).toBeCloseTo(4 * multiplier, 10);
+		}
 	});
 
 	it.each(["2x more expensive", "2× more expensive"])("reads the declared multiplier from %p", async tooltip => {
 		const specs = await discoverAvailable([
-			create(AvailableModelsResponse_ModelDetailsSchema, {
+			lane({
 				name: "claude-opus-5-5",
-				supportsAgent: true,
 				parameterDefinitions: [booleanParameter("fast", tooltip)],
 				variants: [
 					richVariant("claude-opus-5-5-high", { fast: "false" }),
@@ -1198,17 +661,6 @@ describe("cursor rich discovery review regressions", () => {
 	});
 
 	it("names enum lanes after the flagged default variant regardless of variant order", async () => {
-		const context = create(ModelParameterDefinitionSchema, {
-			id: "context",
-			name: "Context",
-			parameterType: create(ModelParameterDefinition_ModelParameterTypeSchema, {
-				enumParameter: create(ModelParameterDefinition_EnumParameterDefinitionSchema, {
-					values: ["300k", "1m"].map(value =>
-						create(ModelParameterDefinition_EnumParameterDefinition_EnumParameterValueSchema, { value }),
-					),
-				}),
-			}),
-		});
 		const long = richVariant("claude-opus-4-8-high", { context: "1m" });
 		const standard = richVariant("claude-opus-4-8-high", { context: "300k" }, { isDefaultNonMaxConfig: true });
 		for (const variants of [
@@ -1216,10 +668,9 @@ describe("cursor rich discovery review regressions", () => {
 			[standard, long],
 		]) {
 			const specs = await discoverAvailable([
-				create(AvailableModelsResponse_ModelDetailsSchema, {
+				lane({
 					name: "claude-opus-4-8",
-					supportsAgent: true,
-					parameterDefinitions: [context],
+					parameterDefinitions: [enumParameter("context", ["300k", "1m"])],
 					variants,
 				}),
 			]);
@@ -1231,9 +682,8 @@ describe("cursor rich discovery review regressions", () => {
 
 	it("routes every supported effort of a thinking on/off toggle to the thinking variant", async () => {
 		const specs = await discoverAvailable([
-			create(AvailableModelsResponse_ModelDetailsSchema, {
+			lane({
 				name: "claude-sonnet-4-5",
-				supportsAgent: true,
 				supportsThinking: true,
 				parameterDefinitions: [booleanParameter("thinking")],
 				variants: [
@@ -1242,9 +692,7 @@ describe("cursor rich discovery review regressions", () => {
 				],
 			}),
 		]);
-		const spec = specs.get("claude-sonnet-4-5");
-		if (!spec) throw new Error("missing claude-sonnet-4-5 lane");
-		const model = buildModel(spec);
+		const model = buildModel(specs.get("claude-sonnet-4-5")!);
 		expect(model.reasoning).toBe(true);
 		expect(model.thinking?.effortRouting?.off).toBe("claude-4.5-sonnet");
 		expect(model.thinking?.efforts.length).toBeGreaterThan(0);
@@ -1256,67 +704,73 @@ describe("cursor rich discovery review regressions", () => {
 	it("keeps Cursor Grok logical ids stable whether or not AvailableModels answers (#14164)", async () => {
 		const efforts = ["low", "medium", "high", "xhigh"];
 		const slugs = efforts.flatMap(effort => [`cursor-grok-4.6-${effort}`, `cursor-grok-4.6-${effort}-fast`]);
-		const usable = toBinary(
-			GetUsableModelsResponseSchema,
-			create(GetUsableModelsResponseSchema, {
-				models: slugs.map(modelId => create(ModelDetailsSchema, { modelId })),
-			}),
-		);
 		// AvailableModels names the model `grok-4.6`; only its slugs carry `cursor-`.
-		const available = toBinary(
-			AvailableModelsResponseSchema,
-			create(AvailableModelsResponseSchema, {
-				models: [
-					create(AvailableModelsResponse_ModelDetailsSchema, {
-						name: "grok-4.6",
-						clientDisplayName: "Grok 4.6",
-						supportsAgent: true,
-						legacySlugs: slugs,
-						parameterDefinitions: [booleanParameter("fast", "2x more expensive")],
-						variants: efforts.flatMap(effort => [
-							richVariant(
-								`cursor-grok-4.6-${effort}`,
-								{ reasoning: effort, fast: "false" },
-								{ isDefaultNonMaxConfig: effort === "medium" },
-							),
-							richVariant(`cursor-grok-4.6-${effort}-fast`, { reasoning: effort, fast: "true" }),
-						]),
-					}),
-				],
+		const available = availableBody([
+			lane({
+				name: "grok-4.6",
+				clientDisplayName: "Grok 4.6",
+				legacySlugs: slugs,
+				parameterDefinitions: [booleanParameter("fast", "2x more expensive")],
+				variants: efforts.flatMap(effort => [
+					richVariant(
+						`cursor-grok-4.6-${effort}`,
+						{ reasoning: effort, fast: "false" },
+						{ isDefaultNonMaxConfig: effort === "medium" },
+					),
+					richVariant(`cursor-grok-4.6-${effort}-fast`, { reasoning: effort, fast: "true" }),
+				]),
 			}),
-		);
-		const discoverIds = async (availableStatus: number): Promise<string[]> => {
-			const server = serveCursorRpcStatuses({
-				"/agent.v1.AgentService/GetUsableModels": { status: 200, body: usable },
-				"/aiserver.v1.AiService/AvailableModels": { status: availableStatus, body: available },
-			});
-			try {
-				const result = await resolveProviderModels(
-					{
-						...cursorModelManagerOptions({ apiKey: "t", baseUrl: server.url.toString() }),
-						cacheDbPath: await createTempCachePath(),
-						staticModels: [],
-					},
-					"online",
-				);
-				return result.models.map(model => model.id).sort();
-			} finally {
-				server.stop(true);
-			}
-		};
+		]);
+		for (const availableRoute of [available, 404]) {
+			const { baseUrl } = serveRpc({ [USABLE]: usableBody(slugs), [AVAILABLE]: availableRoute });
+			const result = await resolveProviderModels(
+				{
+					...cursorModelManagerOptions({ apiKey: "t", baseUrl }),
+					cacheDbPath: await createTempCachePath(),
+					staticModels: [],
+				},
+				"online",
+			);
+			expect(result.models.map(model => model.id).sort()).toEqual(["cursor-grok-4.6", "cursor-grok-4.6-fast"]);
+		}
+	});
 
-		const expected = ["cursor-grok-4.6", "cursor-grok-4.6-fast"];
-		expect(await discoverIds(200)).toEqual(expected);
-		expect(await discoverIds(503)).toEqual(expected);
+	it("keeps cached rich lanes when AvailableModels fails transiently but GetUsableModels answers", async () => {
+		const routes: Record<string, Route> = {
+			[USABLE]: usableBody(["claude-opus-4-8-high"]),
+			[AVAILABLE]: availableBody([
+				lane({
+					name: "claude-opus-4-8",
+					parameterDefinitions: [enumParameter("context", ["300k", "1m"])],
+					variants: [
+						richVariant("claude-opus-4-8-high", { context: "300k" }, { isDefaultNonMaxConfig: true }),
+						richVariant("claude-opus-4-8-high", { context: "1m" }),
+					],
+				}),
+			]),
+		};
+		const cacheDbPath = await createTempCachePath();
+		// One endpoint for every pass: the cache namespace is keyed on the base URL.
+		const { baseUrl } = serveRpc(routes);
+		const resolveIds = async (strategy: "online" | "offline", now: number) => {
+			const result = await resolveProviderModels(
+				{ ...cursorModelManagerOptions({ apiKey: "t", baseUrl }), cacheDbPath, staticModels: [], now: () => now },
+				strategy,
+			);
+			return result.models.map(model => model.id).sort();
+		};
+		const rich = ["claude-opus-4-8", "claude-opus-4-8-1m"];
+		expect(await resolveIds("online", 1)).toEqual(rich);
+		// A failing AvailableModels must not replace the cached catalog with the legacy roster (no `-1m`
+		// lane), neither in this cycle nor in the row the next startup reads offline.
+		routes[AVAILABLE] = 503;
+		expect(await resolveIds("online", 2)).toEqual(rich);
+		expect(await resolveIds("offline", 3)).toEqual(rich);
 	});
 
 	it("migrates selectors and overrides keyed by the retired unprefixed rich Grok lane ids (#14164)", () => {
-		for (const [retired, stable] of [
-			["grok-4.5", "cursor-grok-4.5"],
-			["grok-4.5-fast", "cursor-grok-4.5-fast"],
-			["grok-4.6", "cursor-grok-4.6"],
-			["grok-4.6-fast", "cursor-grok-4.6-fast"],
-		] as const) {
+		for (const retired of ["grok-4.5", "grok-4.5-fast", "grok-4.6", "grok-4.6-fast"]) {
+			const stable = `cursor-${retired}`;
 			expect(resolveVariantSelector("cursor", retired)).toBe(stable);
 			// models.yml `modelOverrides` re-key through the reverse index.
 			expect(getVariantAliasSources("cursor", stable)).toContain(retired);

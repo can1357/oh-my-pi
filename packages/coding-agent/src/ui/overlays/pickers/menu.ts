@@ -1,8 +1,4 @@
-/**
- * Cursor movement over a filtered option list where some rows cannot be
- * selected: a move counts only enabled rows it lands on, and a coerced
- * index settles on the nearest enabled row (ahead first, then behind).
- */
+/** Cursor movement over a filtered option list where some rows are disabled (skipped by moves). */
 
 /** The index `delta` enabled rows from `index` (`wrap`: past an edge to the other end); `index` when nothing moves. */
 export function menuMove(

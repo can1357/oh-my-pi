@@ -177,9 +177,9 @@ impl Extra {
 				.collect();
 			self.running = Some(Running { done, cancel, requests: received, env_names });
 		}
-		// The externals of an ended command are no longer its label's.
+		// The externals of an ended command pass to the utility's tree.
 		for label in self.ended.drain(..) {
-			turn.log.forget(&[label]);
+			turn.log.adopt(&[label], self.child.label);
 			self.spare.push(label);
 		}
 		let running = self.running.as_ref()?;
@@ -517,15 +517,23 @@ impl Lookup {
 			.args()
 			.first()
 			.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+		// An empty name names no file: `execve` refuses it with `ENOENT`, where
+		// the search below would take each directory of `PATH` for it.
+		if name.is_empty() {
+			return Err(io::ErrorKind::NotFound.into());
+		}
 		let cwd = command.dir().unwrap_or(&self.cwd);
 		if has_separator(name) {
-			return match executable(cwd.join(name)) {
+			return match executable(cwd.join(name), cwd) {
 				Some(Candidate::Runs(file)) => Ok(Program::Path(file)),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		if self.builtin(name) {
+		let builtin = self.builtin(name);
+		// What pi adds to the shell's builtins has no program of its name to
+		// match, so `PATH` never refuses it: it runs in-process.
+		if builtin == Some(Builtin::Added) {
 			return Ok(Program::Builtin);
 		}
 		let path = command
@@ -538,9 +546,20 @@ impl Lookup {
 				_ => path,
 			})
 			.unwrap_or(DEFAULT_PATH);
+		if builtin == Some(Builtin::Shell) {
+			// A builtin of the shell stands in for a program of its name, and
+			// runs unless `PATH` holds only files that cannot be executed under
+			// the name (`.` is a directory in each entry): `execvp` refuses it
+			// then.
+			return if only_unexecutable(path, cwd, name) {
+				Err(io::ErrorKind::PermissionDenied.into())
+			} else {
+				Ok(Program::Builtin)
+			};
+		}
 		let mut denied = false;
 		for dir in std::env::split_paths(OsStr::new(path)) {
-			match executable(cwd.join(dir).join(name)) {
+			match executable(cwd.join(dir).join(name), cwd) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
 				Some(Candidate::Denied) => denied = true,
 				None => {},
@@ -554,18 +573,34 @@ impl Lookup {
 		Err(kind.into())
 	}
 
-	/// Whether `name` runs in-process: an engine intrinsic, a tool, an extra
-	/// this shell offers, a shell the engine runs itself (`env bash -c …`,
-	/// `xargs sh -c …`), or a session command of the run in flight
-	/// ([`PiHost::resolve`](crate::host::PiHost)).
-	fn builtin(&self, name: &OsStr) -> bool {
+	/// What runs `name` in-process: an engine intrinsic or a shell the engine
+	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
+	/// them, a tool, an extra this shell offers, or a session command of the
+	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+	fn builtin(&self, name: &OsStr) -> Option<Builtin> {
 		let name = os_bytes(name);
-		IntrinsicId::lookup(&name, ModeId::Bash).is_some()
-			|| self.config.lookup(name.as_bstr()).is_some()
-			|| self.config.native_extra(name.as_bstr()).is_some()
+		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
 			|| crate::sys::shebang::is_self_shell(&name)
-			|| self.config.commands.lookup(name.as_bstr()).is_some()
+		{
+			return Some(Builtin::Shell);
+		}
+		(self.config.lookup(name.as_bstr()).is_some()
+			|| self.config.native_extra(name.as_bstr()).is_some()
+			|| self.config.commands.lookup(name.as_bstr()).is_some())
+		.then_some(Builtin::Added)
 	}
+}
+
+/// What a name that runs in-process is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+	/// A builtin of the shell or a shell the engine runs itself. It stands in
+	/// for the program of its name that `execvp` finds, so `PATH` can refuse
+	/// it ([`only_unexecutable`]).
+	Shell,
+	/// A tool, an extra or a session command. No program has its name, and it
+	/// runs in-process by design, so `PATH` never refuses it.
+	Added,
 }
 
 fn has_separator(name: &OsStr) -> bool {
@@ -582,25 +617,101 @@ enum Candidate {
 	Denied,
 }
 
-/// What `path` names as a command; `None` for nothing (or a directory).
+/// What `path` names as a command, as `execve` would take it: `None` for
+/// nothing; [`Candidate::Denied`] for a directory, a file without an execute
+/// bit, or a path through a directory the user cannot search (`EACCES`). Only
+/// on Linux is a script also refused for its `#!` interpreter
+/// ([`interpreted`]); elsewhere the run reports it.
 #[cfg(unix)]
-fn executable(path: PathBuf) -> Option<Candidate> {
-	use std::os::unix::fs::PermissionsExt as _;
-	let meta = std::fs::metadata(&path)
-		.ok()
-		.filter(std::fs::Metadata::is_file)?;
-	Some(if meta.permissions().mode() & 0o111 != 0 {
-		Candidate::Runs(path)
+fn executable(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
+	let meta = match std::fs::metadata(&path) {
+		Ok(meta) => meta,
+		// A path through a directory the user cannot search: `execve` fails
+		// with `EACCES`.
+		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+			return Some(Candidate::Denied);
+		},
+		Err(_) => return None,
+	};
+	if !runs(&meta) {
+		return Some(Candidate::Denied);
+	}
+	if cfg!(target_os = "linux") {
+		interpreted(path, cwd)
 	} else {
-		Candidate::Denied
-	})
+		Some(Candidate::Runs(path))
+	}
+}
+
+/// Whether `meta` is a file with an execute bit.
+#[cfg(unix)]
+fn runs(meta: &std::fs::Metadata) -> bool {
+	use std::os::unix::fs::PermissionsExt as _;
+	meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+/// Whether `PATH` entries `path` have `name` only as files that cannot be
+/// executed (a directory, a file without an execute bit, or a path through an
+/// entry the user cannot search): `execvp` then refuses it (`EACCES`). `false`
+/// where one entry has an executable file, or none has the name, and on
+/// systems without execute bits.
+#[cfg(unix)]
+fn only_unexecutable(path: &str, cwd: &std::path::Path, name: &OsStr) -> bool {
+	let mut denied = false;
+	for dir in std::env::split_paths(OsStr::new(path)) {
+		match std::fs::metadata(cwd.join(dir).join(name)) {
+			Ok(meta) if runs(&meta) => return false,
+			Ok(_) => denied = true,
+			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => denied = true,
+			Err(_) => {},
+		}
+	}
+	denied
+}
+
+#[cfg(not(unix))]
+const fn only_unexecutable(_path: &str, _cwd: &std::path::Path, _name: &OsStr) -> bool {
+	false
+}
+
+/// The executable file `path` as Linux's `execve` takes its `#!`
+/// interpreter: `None` where the interpreter is missing (`ENOENT`),
+/// [`Candidate::Denied`] where it cannot be executed or is empty (`EACCES`).
+/// The interpreter is read as the kernel reads it
+/// ([`crate::sys::shebang::exec_interpreter`]), and a relative one is looked
+/// up from `cwd`, the directory the command runs in, as the kernel looks it
+/// up. A file the kernel refuses with `ENOEXEC` (`execvp` runs it with
+/// `/bin/sh`), and any other failure, are left to the run.
+#[cfg(unix)]
+fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
+	use std::os::unix::ffi::OsStrExt as _;
+
+	use crate::sys::shebang;
+	let mut head = [0; shebang::HEAD_LEN];
+	let Ok(len) = shebang::read_head(&path, &mut head) else {
+		return Some(Candidate::Runs(path));
+	};
+	let head = &head[..len];
+	let Some(interpreter) = shebang::exec_interpreter(head) else {
+		return Some(Candidate::Runs(path));
+	};
+	if interpreter.is_empty() {
+		return Some(Candidate::Denied);
+	}
+	let interpreter = cwd.join(OsStr::from_bytes(interpreter));
+	match std::fs::metadata(interpreter) {
+		Ok(meta) if runs(&meta) => Some(Candidate::Runs(path)),
+		Ok(_) => Some(Candidate::Denied),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+		Err(_) => Some(Candidate::Runs(path)),
+	}
 }
 
 /// What `path` names as a command: the file itself, else the file with `.exe`
 /// appended (as a shell's `PATHEXT` search does, so `python3.11` finds
 /// `python3.11.exe`, not `python3.exe`); `None` for nothing (or a directory).
 #[cfg(not(unix))]
-fn executable(path: PathBuf) -> Option<Candidate> {
+fn executable(path: PathBuf, _cwd: &std::path::Path) -> Option<Candidate> {
 	if path.is_file() {
 		return Some(Candidate::Runs(path));
 	}
@@ -613,6 +724,33 @@ fn executable(path: PathBuf) -> Option<Candidate> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The default tools and extras, and the session command `notify`.
+	#[cfg(unix)]
+	fn config_with_a_session_command() -> ToolConfig {
+		use crate::commands::{
+			SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
+			SessionCommands,
+		};
+
+		struct Quiet;
+		impl SessionCommandHandler for Quiet {
+			fn call(&self, _request: SessionCommandRequest) -> SessionCommandFuture {
+				Box::pin(async {
+					Ok(SessionCommandResult {
+						stdout:    String::new(),
+						stderr:    String::new(),
+						exit_code: 0,
+					})
+				})
+			}
+		}
+		let config = ToolConfig::default();
+		config
+			.commands
+			.set(Some(SessionCommands::new(["notify".to_owned()], Arc::new(Quiet))));
+		config
+	}
 
 	#[test]
 	fn quoting_survives_single_quotes() {
@@ -630,16 +768,226 @@ mod tests {
 		assert!(!is_name(""));
 	}
 
+	/// The lookup refuses a command as `execve` refuses it, before it runs: a
+	/// directory or a file without an execute bit cannot be executed, and, on
+	/// Linux, a script cannot run when its `#!` interpreter is missing or cannot
+	/// be executed itself.
+	#[cfg(unix)]
+	#[test]
+	fn a_command_lookup_fails_as_execve_fails() {
+		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		std::fs::create_dir(root.join("d")).unwrap();
+		std::fs::write(root.join("noexec"), "#!/bin/sh\necho hi\n").unwrap();
+		for (name, text) in [
+			("runs", "#!/bin/sh\necho hi\n".to_owned()),
+			("badint", "#!/nonexistent/sh\n".to_owned()),
+			("badint2", format!("#!{}\n", root.join("noexec").display())),
+			("dirint", format!("#!{}\n", root.join("d").display())),
+			// An interpreter path longer than the head the kernel reads: the
+			// kernel takes the path as cut short and refuses the file with
+			// `ENOEXEC`, and `execvp` runs it with `/bin/sh`.
+			("long", format!("#!/{}\necho ran \"$@\"\n", "0".repeat(300))),
+			// The kernel splits the `#!` line on blanks only, so a carriage
+			// return that ends it is part of the interpreter's name: `crlf`
+			// names `/bin/sh\r`, which is missing, and `crlfi` names `i\r`,
+			// which runs. After a blank, the carriage return is the argument.
+			("crlf", "#!/bin/sh\r\necho hi\n".to_owned()),
+			("i\r", "#!/bin/sh\necho hi\n".to_owned()),
+			("crlfi", format!("#!{}\r\necho hi\n", root.join("i").display())),
+			("crlfsp", "#!/bin/sh \r\necho hi\n".to_owned()),
+		] {
+			let path = root.join(name);
+			std::fs::write(&path, text).unwrap();
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let lookup = Lookup {
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: ToolConfig::default(),
+		};
+		let mut rows = vec![
+			("./runs", Ok(())),
+			("./d", Err(ErrorKind::PermissionDenied)),
+			("./noexec", Err(ErrorKind::PermissionDenied)),
+			// Searched on `PATH` as `execvp` searches it.
+			("d", Err(ErrorKind::PermissionDenied)),
+		];
+		// Only on Linux does the lookup read a script's `#!` interpreter.
+		if cfg!(target_os = "linux") {
+			rows.extend([
+				("./badint", Err(ErrorKind::NotFound)),
+				("./badint2", Err(ErrorKind::PermissionDenied)),
+				("./dirint", Err(ErrorKind::PermissionDenied)),
+				("./long", Ok(())),
+				("./crlf", Err(ErrorKind::NotFound)),
+				("./crlfi", Ok(())),
+				("./crlfsp", Ok(())),
+				("badint", Err(ErrorKind::NotFound)),
+			]);
+		}
+		for (name, expected) in rows {
+			let outcome = lookup
+				.program(&ShellCommand::new(vec![name.into()]))
+				.map(drop)
+				.map_err(|error| error.kind());
+			assert_eq!(outcome, expected, "{name}");
+		}
+	}
+
+	/// The lookup's answer for `name`: `Ok(())` where a command runs.
+	fn lookup_outcome(lookup: &Lookup, name: &str) -> Result<(), io::ErrorKind> {
+		lookup
+			.program(&ShellCommand::new(vec![name.into()]))
+			.map(drop)
+			.map_err(|error| error.kind())
+	}
+
+	/// An empty name is `ENOENT` for `execve`, not each `PATH` directory.
+	#[test]
+	fn an_empty_command_name_is_not_found() {
+		let dir = tempfile::tempdir().unwrap();
+		let lookup = Lookup {
+			path:   Some(dir.path().display().to_string()),
+			cwd:    dir.path().to_path_buf(),
+			config: ToolConfig::default(),
+		};
+		assert_eq!(lookup_outcome(&lookup, ""), Err(io::ErrorKind::NotFound));
+	}
+
+	/// Linux resolves a relative `#!` interpreter from the working directory,
+	/// refuses an empty one with `EACCES`, and runs a file whose `#!` line
+	/// names nothing before its newline with `/bin/sh` (`ENOEXEC`).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_shebang_interpreter_is_looked_up_as_the_kernel_does() {
+		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		std::fs::write(root.join("plain"), "data").unwrap();
+		for (name, text) in [
+			("quiet", "#!/bin/sh\nexit 0\n"),
+			("rel-missing", "#!nosuch\n"),
+			("rel-denied", "#!./plain\n"),
+			("rel-runs", "#!quiet\n"),
+			("empty", "#!"),
+			("no-name", "#!  \necho hi\n"),
+		] {
+			let path = root.join(name);
+			std::fs::write(&path, text).unwrap();
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let lookup = Lookup {
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: ToolConfig::default(),
+		};
+		for (name, expected) in [
+			("./rel-missing", Err(ErrorKind::NotFound)),
+			("./rel-denied", Err(ErrorKind::PermissionDenied)),
+			("./rel-runs", Ok(())),
+			("./empty", Err(ErrorKind::PermissionDenied)),
+			("./no-name", Ok(())),
+		] {
+			assert_eq!(lookup_outcome(&lookup, name), expected, "{name}");
+		}
+	}
+
+	/// A builtin of the shell stands in for a program of its name, so `execvp`
+	/// refuses it where `PATH` holds that name only as files that cannot run
+	/// (`.` is a directory in every entry). What pi adds (tools, extras,
+	/// session commands) has no program to stand in for and always runs.
+	#[cfg(unix)]
+	#[test]
+	fn path_refuses_a_shell_builtin_but_never_what_pi_adds() {
+		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		for name in ["test", "time", "sort", "notify"] {
+			std::fs::create_dir(root.join(name)).unwrap();
+		}
+		std::fs::write(root.join("printf"), "data").unwrap();
+		std::fs::write(root.join("echo"), "#!/bin/sh\n").unwrap();
+		std::fs::set_permissions(root.join("echo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+		let lookup = Lookup {
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: config_with_a_session_command(),
+		};
+		for (name, expected) in [
+			(".", Err(ErrorKind::PermissionDenied)),
+			("test", Err(ErrorKind::PermissionDenied)),
+			("printf", Err(ErrorKind::PermissionDenied)),
+			("echo", Ok(())),
+			(":", Ok(())),
+			("time", Ok(())),
+			("sort", Ok(())),
+			("notify", Ok(())),
+		] {
+			assert_eq!(lookup_outcome(&lookup, name), expected, "{name}");
+		}
+	}
+
+	/// A `PATH` entry the user cannot search is `EACCES`, which `execvp`
+	/// answers when no entry has an executable file of the name.
+	#[cfg(unix)]
+	#[test]
+	fn a_path_entry_the_user_cannot_search_counts_as_denied() {
+		use std::{io::ErrorKind, os::unix::fs::PermissionsExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let blocked = root.join("blocked");
+		std::fs::create_dir(&blocked).unwrap();
+		std::fs::create_dir(root.join("bin")).unwrap();
+		std::fs::write(root.join("bin/found"), "#!/bin/sh\n").unwrap();
+		std::fs::set_permissions(root.join("bin/found"), std::fs::Permissions::from_mode(0o755))
+			.unwrap();
+		std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+		// A user that can search anyway (root) has nothing to refuse.
+		let refused = std::fs::metadata(blocked.join("x"))
+			.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
+		let both = std::env::join_paths([blocked.as_path(), root.join("bin").as_path()]).unwrap();
+		let mut outcomes = Vec::new();
+		for (path, name, expected) in [
+			(blocked.as_os_str(), "printf", Err(ErrorKind::PermissionDenied)),
+			(blocked.as_os_str(), "time", Ok(())),
+			(both.as_os_str(), "nosuchcmd", Err(ErrorKind::PermissionDenied)),
+			(both.as_os_str(), "found", Ok(())),
+			(blocked.as_os_str(), "./blocked/x", Err(ErrorKind::PermissionDenied)),
+		] {
+			let lookup = Lookup {
+				path:   Some(path.to_str().unwrap().to_owned()),
+				cwd:    root.to_path_buf(),
+				config: ToolConfig::default(),
+			};
+			outcomes.push((name, lookup_outcome(&lookup, name), expected));
+		}
+		std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+		if !refused {
+			eprintln!("skipping: this user can search a directory without permissions");
+			return;
+		}
+		for (name, outcome, expected) in outcomes {
+			assert_eq!(outcome, expected, "{name}");
+		}
+	}
+
 	#[cfg(not(unix))]
 	#[test]
 	fn a_dotted_name_runs_its_own_exe() {
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("python3.11.exe"), b"").unwrap();
 		std::fs::write(dir.path().join("python3.exe"), b"").unwrap();
-		let Some(Candidate::Runs(file)) = executable(dir.path().join("python3.11")) else {
+		let Some(Candidate::Runs(file)) = executable(dir.path().join("python3.11"), dir.path())
+		else {
 			panic!("python3.11 did not resolve");
 		};
 		assert_eq!(file, dir.path().join("python3.11.exe"));
-		assert!(executable(dir.path().join("missing")).is_none());
+		assert!(executable(dir.path().join("missing"), dir.path()).is_none());
 	}
 }

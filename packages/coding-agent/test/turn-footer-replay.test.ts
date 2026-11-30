@@ -1,49 +1,26 @@
-/**
- * A rebuilt transcript (resume, compaction, focus attach) draws each turn's
- * native footer under its answer as the live turn did: the footer is where
- * the answer's Copy lives.
- */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const AT = new Date(2026, 0, 2, 3, 4, 5).getTime();
 
-function user(text: string, at: number): AgentMessage {
-	return {
-		role: "user",
-		content: text,
-		timestamp: at,
-	} as unknown as AgentMessage;
-}
+const user = (content: string, timestamp: number): AgentMessage => ({ role: "user", content, timestamp });
+const call = { type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } } as const;
 
-function assistant(
-	content: unknown[],
-	stopReason: "stop" | "toolUse",
-	tokens: { input: number; output: number },
-	at: number,
-): AgentMessage {
+function assistant(content: string | typeof call, input: number, output: number, timestamp: number): AgentMessage {
+	const message = createAssistantMessage(typeof content === "string" ? content : "");
 	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason,
-		usage: {
-			...tokens,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: tokens.input + tokens.output,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: at,
-		completedAt: at + 1_000,
-	} as unknown as AgentMessage;
+		...message,
+		...(typeof content === "string" ? {} : { content: [content], stopReason: "toolUse" }),
+		usage: { ...message.usage, input, output, totalTokens: input + output },
+		timestamp,
+		completedAt: timestamp + 1_000,
+	};
 }
 
 /** Every node under `node` (itself included) with native role `role`. */
@@ -77,19 +54,7 @@ describe("rebuilt transcript turn footers", () => {
 		helpers.renderSessionContext({
 			messages: [
 				user("list the files", AT),
-				assistant(
-					[
-						{
-							type: "toolCall",
-							id: "call-1",
-							name: "bash",
-							arguments: { command: "ls" },
-						},
-					],
-					"toolUse",
-					{ input: 1_000, output: 10 },
-					AT + 1_000,
-				),
+				assistant(call, 1_000, 10, AT + 1_000),
 				{
 					role: "toolResult",
 					toolCallId: "call-1",
@@ -98,9 +63,9 @@ describe("rebuilt transcript turn footers", () => {
 					isError: false,
 					timestamp: AT + 2_000,
 				} as unknown as AgentMessage,
-				assistant([{ type: "text", text: "One file: a.txt." }], "stop", { input: 2_000, output: 20 }, AT + 3_000),
+				assistant("One file: a.txt.", 2_000, 20, AT + 3_000),
 				user("thanks", AT + 10_000),
-				assistant([{ type: "text", text: "Anytime." }], "stop", { input: 500, output: 5 }, AT + 11_000),
+				assistant("Anytime.", 500, 5, AT + 11_000),
 			],
 		} as unknown as SessionContext);
 
@@ -121,6 +86,5 @@ describe("rebuilt transcript turn footers", () => {
 				answer: expect.stringContaining("Anytime."),
 			},
 		]);
-		expect(renderTranscript(ctx).join("\n")).toContain("Anytime.");
 	});
 });

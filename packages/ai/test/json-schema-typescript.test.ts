@@ -3,19 +3,42 @@ import { type } from "@oh-my-pi/omptype";
 import { jsonSchemaToTypeScript, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 
 describe("jsonSchemaToTypeScript", () => {
-	it("renders objects with optional markers and JSDoc descriptions", () => {
-		const ts = jsonSchemaToTypeScript({
+	it("renders field descriptions, optionality, literals, collections and nullable values", () => {
+		const rendered = jsonSchemaToTypeScript({
 			type: "object",
 			properties: {
 				query: { type: "string", description: "search query" },
 				limit: { type: "number", description: "max results" },
+				recency: { type: "string", enum: ["day", "week", "month"] },
+				kind: { const: "fixed" },
+				tags: { type: "array", items: { type: "string" } },
+				pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }] },
+				meta: { type: "object", additionalProperties: { type: "number" } },
+				rows: {
+					type: "array",
+					items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+				},
+				a: { type: ["string", "null"] },
+				b: { anyOf: [{ type: "number" }, { type: "null" }] },
 			},
-			required: ["query"],
+			required: ["query", "recency", "kind", "tags", "pair", "meta", "rows", "a", "b"],
 		});
-		expect(ts).toContain("/** search query */");
-		expect(ts).toContain("query: string;");
-		expect(ts).toContain("/** max results */");
-		expect(ts).toContain("limit?: number;");
+		for (const line of [
+			"/** search query */",
+			"query: string;",
+			"/** max results */",
+			"limit?: number;",
+			'recency: "day" | "week" | "month";',
+			'kind: "fixed";',
+			"tags: string[];",
+			"pair: [string, number];",
+			"meta: Record<string, number>;",
+			"rows: Array<{",
+			"id: string;",
+			"a: string | null;",
+			"b: number | null;",
+		])
+			expect(rendered).toContain(line);
 	});
 
 	it("renders the harmony style with line comments, comma delimiters, and no indentation", () => {
@@ -35,54 +58,6 @@ describe("jsonSchemaToTypeScript", () => {
 		);
 	});
 
-	it("renders enums and consts as literal unions", () => {
-		const ts = jsonSchemaToTypeScript({
-			type: "object",
-			properties: {
-				recency: { type: "string", enum: ["day", "week", "month"] },
-				kind: { const: "fixed" },
-			},
-			required: ["recency", "kind"],
-		});
-		expect(ts).toContain('recency: "day" | "week" | "month";');
-		expect(ts).toContain('kind: "fixed";');
-	});
-
-	it("renders arrays, tuples, and records", () => {
-		const ts = jsonSchemaToTypeScript({
-			type: "object",
-			properties: {
-				tags: { type: "array", items: { type: "string" } },
-				pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }] },
-				meta: { type: "object", additionalProperties: { type: "number" } },
-				rows: {
-					type: "array",
-					items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-				},
-			},
-			required: ["tags", "pair", "meta", "rows"],
-		});
-		expect(ts).toContain("tags: string[];");
-		expect(ts).toContain("pair: [string, number];");
-		expect(ts).toContain("meta: Record<string, number>;");
-		// Object-valued array elements expand to Array<{ … }> rather than inline `[]`.
-		expect(ts).toContain("rows: Array<{");
-		expect(ts).toContain("id: string;");
-	});
-
-	it("renders nullable unions from both type-arrays and anyOf", () => {
-		const ts = jsonSchemaToTypeScript({
-			type: "object",
-			properties: {
-				a: { type: ["string", "null"] },
-				b: { anyOf: [{ type: "number" }, { type: "null" }] },
-			},
-			required: ["a", "b"],
-		});
-		expect(ts).toContain("a: string | null;");
-		expect(ts).toContain("b: number | null;");
-	});
-
 	it("resolves a local $ref against $defs", () => {
 		const ts = jsonSchemaToTypeScript({
 			type: "object",
@@ -98,7 +73,7 @@ describe("jsonSchemaToTypeScript", () => {
 		expect(jsonSchemaToTypeScript({ type: "object", properties: {}, additionalProperties: false })).toBe("{}");
 	});
 
-	it("converts a Zod schema through the wire pipeline", () => {
+	it("converts an ArkType schema through the wire pipeline", () => {
 		const parameters = type({
 			name: type("string").describe("the name"),
 			count: type("number.integer").optional(),

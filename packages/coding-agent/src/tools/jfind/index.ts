@@ -13,8 +13,8 @@ import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { sessionResolveContext } from "../../internal-urls/context";
 import { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
 import {
-	hasNativeJudge,
 	type JudgeDeps,
+	judgeGateOpen,
 	journalJudgmentUsage,
 	nativeJudgeRejection,
 	resolveJudge,
@@ -57,11 +57,11 @@ const RANGES_SHOWN = 3;
  * Gates tool creation and the `find` hints in sibling tool prompts.
  */
 export function isFindEnabled(session: ToolSession): boolean {
-	const mode = cfgFindEnabled.get(session.settings);
-	if (mode !== "auto") return mode === "on";
-	return (
-		session.modelRegistry !== undefined &&
-		hasNativeJudge(session.settings, session.modelRegistry, session.getActiveModel?.())
+	return judgeGateOpen(
+		cfgFindEnabled.get(session.settings),
+		session.settings,
+		session.modelRegistry,
+		session.getActiveModel?.(),
 	);
 }
 

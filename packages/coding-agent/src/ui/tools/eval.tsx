@@ -12,6 +12,7 @@
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import {
 	type EvalCellResult,
@@ -21,7 +22,6 @@ import {
 	type EvalView,
 	type EvalViewEntry,
 	type StatusEventLog,
-	splitEvalOutput,
 } from "../../tools/details/eval";
 import { splitPathAndSel } from "../../tools/details/read";
 import { formatEvalCodeForDisplay } from "../../tools/eval-format";
@@ -239,7 +239,7 @@ function TableView(props: { readonly view: Extract<EvalView, { kind: "table" }>;
 /** A cell's outputs in print order: text as a following terminal, views in place of their text. */
 function outputNodes(output: string, views: readonly EvalViewEntry[] | undefined, previewLines: number): JSXNode[] {
 	if (output.trim().length === 0) return [];
-	return splitEvalOutput(output, views).map((part, i) => {
+	return splitAroundViews(output, views).map((part, i) => {
 		if (part.kind === "text")
 			return (
 				<RunOutput

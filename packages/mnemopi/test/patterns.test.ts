@@ -1,96 +1,61 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { CompressionStats, MemoryCompressor, PatternDetector } from "@oh-my-pi/pi-mnemopi/core/patterns";
 
-describe("memory compression", () => {
-	it("reports savings and zero-size stats", () => {
-		expect(
-			new CompressionStats({ originalSize: 100, compressedSize: 70, ratio: 0.7, method: "dict" }).savingsPercent,
-		).toBeCloseTo(30);
-		expect(
-			new CompressionStats({ originalSize: 0, compressedSize: 0, ratio: 1, method: "none" }).savingsPercent,
-		).toBe(0);
-	});
-
-	it("round-trips dictionary and RLE compression", () => {
-		const compressor = new MemoryCompressor();
-		const dictText = "api key secret";
-		const [dictCompressed, dictStats] = compressor.compress(dictText, "dict");
-		expect(dictStats.method).toBe("dict");
-		expect(dictCompressed.length).toBeLessThan(dictText.length);
-		expect(compressor.decompress(dictCompressed, "dict")).toBe(dictText);
-
-		const rleText = "aaaaabbbbbccccc";
-		const [rleCompressed, rleStats] = compressor.compress(rleText, "rle");
-		expect(rleStats.method).toBe("rle");
-		expect(compressor.decompress(rleCompressed, "rle")).toBe(rleText);
-	});
-
-	it("uses deterministic semantic truncation and batch metadata", () => {
-		const compressor = new MemoryCompressor();
-		const [longCompressed, stats] = compressor.compress("x".repeat(600), "semantic");
-		expect(stats.method).toBe("semantic");
-		expect(longCompressed.length).toBeLessThan(600);
-		expect(compressor.compress("Short text", "semantic")[0]).toBe("Short text");
-
-		const [batch, batchStats] = compressor.compressBatch(
-			[
-				{ content: "remember that the user said hello" },
-				{ content: "the user asked about mnemopi" },
-				{ content: "conversation about memory systems" },
-			],
-			"dict",
-		);
-		expect(batch).toHaveLength(3);
-		expect(batchStats.memoriesCompressed).toBe(3);
-		expect(batch.every(memory => memory._compressed === true)).toBe(true);
-	});
+it.each([
+	[100, 70, 30],
+	[0, 0, 0],
+])("reports savings for original size %i", (originalSize, compressedSize, savings) => {
+	const stats = new CompressionStats({ originalSize, compressedSize, ratio: 1, method: "dict" });
+	expect(stats.savingsPercent).toBeCloseTo(savings);
 });
 
-describe("pattern detection", () => {
-	it("detects temporal hour and weekday patterns", () => {
-		const detector = new PatternDetector(0.3);
-		const memories = [
-			{ content: "Morning meeting", timestamp: "2026-01-01T09:00:00" },
-			{ content: "Code review", timestamp: "2026-01-01T10:00:00" },
-			{ content: "Standup", timestamp: "2026-01-02T09:00:00" },
-			{ content: "Planning", timestamp: "2026-01-03T09:00:00" },
-		];
-		const patterns = detector.detectTemporal(memories);
-		expect(patterns.some(pattern => pattern.patternType === "temporal")).toBe(true);
-		expect(patterns.some(pattern => pattern.description.includes("09:00"))).toBe(true);
-		expect(detector.detectTemporal([{ content: "Only one", timestamp: "2026-01-01T09:00:00" }])).toEqual([]);
-	});
+it.each([
+	["dict", "api key secret"],
+	["rle", "aaaaaaaabbbbbbbbcccccccc"],
+] as const)("round-trips %s compression", (method, text) => {
+	const compressor = new MemoryCompressor();
+	const [compressed] = compressor.compress(text, method);
+	expect(compressed.length).toBeLessThan(text.length);
+	expect(compressor.decompress(compressed, method)).toBe(text);
+});
 
-	it("detects frequent keywords and co-occurrence", () => {
-		const detector = new PatternDetector(0.1);
-		const patterns = detector.detectContent([
-			{ content: "The user likes Python programming and Rust language" },
-			{ content: "Python programming and Rust language are both great" },
-			{ content: "Comparing Python programming with Rust language" },
-			{ content: "Something unrelated" },
-		]);
-		expect(patterns.some(pattern => pattern.description.toLowerCase().includes("python"))).toBe(true);
-		expect(patterns.some(pattern => pattern.description.toLowerCase().includes("co-occurring"))).toBe(true);
-	});
+it("truncates long semantic input and reports batch compression", () => {
+	const compressor = new MemoryCompressor();
+	const cutoff = "x".repeat(500);
+	expect(compressor.compress(cutoff, "semantic")[0]).toBe(cutoff);
+	expect(compressor.compress(`${cutoff}x`, "semantic")[0].length).toBeLessThan(cutoff.length);
+	const [batch, stats] = compressor.compressBatch(
+		[{ content: "api key secret" }, { content: "api key secret" }],
+		"dict",
+	);
+	expect(stats.memoriesCompressed).toBe(2);
+	expect(batch.map(memory => memory._compressed)).toEqual([true, true]);
+});
 
-	it("detects source sequences and sorts combined output by confidence", () => {
-		const detector = new PatternDetector(0.1);
-		const memories = [
-			{ content: "User asks question", source: "user", timestamp: "2026-01-01T09:00:00" },
-			{ content: "Agent responds", source: "agent", timestamp: "2026-01-01T09:01:00" },
-			{ content: "User asks again", source: "user", timestamp: "2026-01-01T09:05:00" },
-			{ content: "Agent responds again", source: "agent", timestamp: "2026-01-01T09:06:00" },
-		];
-		const sequence = detector.detectSequence(memories);
-		expect(sequence.some(pattern => pattern.description.includes("'user' often followed by 'agent'"))).toBe(true);
-		const all = detector.detectAll(memories);
-		for (let i = 1; i < all.length; i++) {
-			const previous = all[i - 1];
-			const current = all[i];
-			if (previous === undefined || current === undefined) {
-				throw new Error("Pattern sort check encountered a missing element");
-			}
-			expect(previous.confidence).toBeGreaterThanOrEqual(current.confidence);
-		}
-	});
+it("sorts temporal, frequent keyword, co-occurrence and sequence patterns by confidence", () => {
+	const detector = new PatternDetector(0.1);
+	const memories = ["user", "agent", "user", "agent"].map((source, i) => ({
+		content: i === 3 ? "unrelated" : "Python programming",
+		source,
+		timestamp: `2026-01-01T09:0${i}:00`,
+	}));
+	const all = detector.detectAll(memories);
+	expect(all).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ patternType: "temporal", metadata: { hour: 9, count: 4, total: 4 } }),
+			expect.objectContaining({ patternType: "temporal", metadata: { day: "Thu", count: 4, total: 4 } }),
+			expect.objectContaining({ patternType: "content", metadata: { word: "python", count: 3 } }),
+			expect.objectContaining({
+				patternType: "content",
+				metadata: { word1: "programming", word2: "python", count: 3 },
+			}),
+			expect.objectContaining({
+				patternType: "sequence",
+				metadata: { source1: "user", source2: "agent", count: 2 },
+			}),
+		]),
+	);
+	const scores = all.map(pattern => pattern.confidence);
+	expect(scores).toEqual(scores.toSorted((a, b) => b - a));
+	expect(detector.detectTemporal(memories.slice(0, 2))).toEqual([]);
 });

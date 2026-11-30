@@ -24,7 +24,11 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Composer } from "../src/ui/composer/composer";
 
-const QUEUE_LIST = "=>\n1. ITEM ONE\n2. ITEM TWO\n3. ITEM THREE";
+const FOLLOW_UPS = ["ITEM TWO", "ITEM THREE"];
+const queue = (first = "ITEM ONE", later = FOLLOW_UPS) =>
+	[first, ...later].map((item, i) => `${i + 1}. ${item}`).join("\n");
+const QUEUE_LIST = `=>\n${queue()}`;
+const list = (first: string, later = FOLLOW_UPS) => `=>\n${queue(first, later)}`;
 
 function requestedPrompts(mock: MockModel): string[] {
 	return mock.calls.map(call => {
@@ -156,7 +160,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-queue-skill-"));
 		cleanupDirs.push(skillDir);
 		const filePath = path.join(skillDir, `${name}.md`);
-		await fs.writeFile(filePath, `---\nname: ${name}\n---\nSummarize recent changes.\n`);
+		await Bun.write(filePath, `---\nname: ${name}\n---\nSummarize recent changes.\n`);
 		return { name, description: "", filePath, baseDir: skillDir, source: "test" };
 	}
 
@@ -172,82 +176,51 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		return { reached: reached.promise, release: () => release.resolve() };
 	}
 
-	it("sends the first item before the queued follow-ups", async () => {
-		const { mock, dropped, submitList } = await setup();
-
-		await submitList();
-
-		expect(requestedPrompts(mock)).toEqual(["ITEM ONE", "ITEM TWO", "ITEM THREE"]);
+	it.each([false, true])("dispatches the first item before follow-ups (skill=%s)", async hasSkill => {
+		const skills = hasSkill ? new Map([["skill:recap", await writeSkill("recap")]]) : undefined;
+		const { mock, dropped, submitList } = await setup(skills);
+		await submitList(hasSkill ? list("/skill:recap now") : QUEUE_LIST);
+		expect(requestedPrompts(mock)).toEqual([
+			hasSkill ? expect.stringContaining("Summarize recent changes.") : "ITEM ONE",
+			...FOLLOW_UPS,
+		]);
 		expect(dropped).toEqual([]);
 	});
 
-	it("sends a /skill: first item before the queued follow-ups", async () => {
-		const skill = await writeSkill("recap");
-		const { mock, submitList } = await setup(new Map([["skill:recap", skill]]));
-
-		await submitList("=>\n1. /skill:recap now\n2. ITEM TWO\n3. ITEM THREE");
-
-		const prompts = requestedPrompts(mock);
-		expect(prompts[0]).toContain("Summarize recent changes.");
-		expect(prompts.slice(1)).toEqual(["ITEM TWO", "ITEM THREE"]);
-	});
-
-	it("hands the whole list back when the first item's setup fails", async () => {
-		const { session, mock, dropped, showError, submitList, setApiKey } = await setup();
-		setApiKey(async () => undefined);
-
-		await submitList();
-
+	it.each([false, true])("hands back the whole list when first-item setup fails (skill=%s)", async hasSkill => {
+		const skill = hasSkill ? await writeSkill("gone") : undefined;
+		const { session, mock, dropped, showError, submitList, setApiKey } = await setup(
+			skill && new Map([["skill:gone", skill]]),
+		);
+		if (skill) await fs.rm(skill.filePath);
+		else setApiKey(async () => undefined);
+		const first = skill ? "/skill:gone now" : "ITEM ONE";
+		await submitList(list(first));
 		expect(requestedPrompts(mock)).toEqual([]);
 		expect(session.getQueuedMessages().followUp).toEqual([]);
-		expect(dropped).toEqual([{ text: "ITEM ONE", followUps: ["ITEM TWO", "ITEM THREE"] }]);
-		expect(showError).toHaveBeenCalledWith(expect.stringContaining("No API key found"));
+		expect(dropped).toEqual([{ text: first, followUps: FOLLOW_UPS }]);
+		if (!skill) expect(showError).toHaveBeenCalledWith(expect.stringContaining("No API key found"));
 	});
 
-	it("hands the whole list back when a /skill: first item fails before reaching the session", async () => {
-		const skill = await writeSkill("gone");
-		const { session, mock, dropped, submitList } = await setup(new Map([["skill:gone", skill]]));
-		await fs.rm(skill.filePath);
-
-		await submitList("=>\n1. /skill:gone now\n2. ITEM TWO\n3. ITEM THREE");
-
-		expect(requestedPrompts(mock)).toEqual([]);
-		expect(session.getQueuedMessages().followUp).toEqual([]);
-		expect(dropped).toEqual([{ text: "/skill:gone now", followUps: ["ITEM TWO", "ITEM THREE"] }]);
-	});
-
-	it("keeps the list together when Esc lands while the first item is in setup", async () => {
+	it.each([false, true])("an abort during first-item setup restores the list (Esc=%s)", async escape => {
 		const { session, mock, dropped, submitList, setApiKey } = await setup();
-		const setup1 = holdSetup(setApiKey);
-		let restoredFromQueue: string[] | undefined;
-
+		const held = holdSetup(setApiKey);
+		let restored: string[] | undefined;
 		await submitList(QUEUE_LIST, async () => {
-			await setup1.reached;
-			// InputController's Esc: restore the queue to the editor, then abort.
-			restoredFromQueue = session.clearQueue({ forInterrupt: true }).followUp.map(message => message.text);
-			void session.abort({ reason: USER_INTERRUPT_LABEL });
-			setup1.release();
+			await held.reached;
+			if (escape) {
+				restored = session.clearQueue({ forInterrupt: true }).followUp.map(message => message.text);
+				void session.abort({ reason: USER_INTERRUPT_LABEL });
+			} else {
+				// Let the stranded-queue drain run while turn setup is still parked.
+				await session.abort();
+			}
+			held.release();
 		});
-
-		expect(restoredFromQueue).toEqual([]);
+		if (escape) expect(restored).toEqual([]);
 		expect(requestedPrompts(mock)).toEqual([]);
 		expect(session.getQueuedMessages().followUp).toEqual([]);
-		expect(dropped).toEqual([{ text: "ITEM ONE", followUps: ["ITEM TWO", "ITEM THREE"] }]);
-	});
-
-	it("never runs the follow-ups on their own when an abort drops the first item during setup", async () => {
-		const { session, mock, dropped, submitList, setApiKey } = await setup();
-		const setup1 = holdSetup(setApiKey);
-
-		await submitList(QUEUE_LIST, async () => {
-			await setup1.reached;
-			// Let the abort settle (and its stranded-queue drain run) while the setup is still parked.
-			await session.abort();
-			setup1.release();
-		});
-
-		expect(requestedPrompts(mock)).toEqual([]);
-		expect(dropped).toEqual([{ text: "ITEM ONE", followUps: ["ITEM TWO", "ITEM THREE"] }]);
+		expect(dropped).toEqual([{ text: "ITEM ONE", followUps: FOLLOW_UPS }]);
 	});
 
 	it("keeps the follow-ups from a run that starts while the first item is in setup", async () => {
@@ -269,36 +242,24 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		expect(requestedPrompts(mock)).toEqual(["AUTONOMOUS", "ITEM ONE", "ITEM TWO", "ITEM THREE"]);
 	});
 
-	it("queues the follow-ups only once an extension command first item has finished", async () => {
-		let queuedDuringCommand: readonly string[] | undefined;
-		const { mock, submitList } = await setup(undefined, pi => {
-			pi.registerCommand("note", {
-				handler: async () => {
-					queuedDuringCommand = session?.getQueuedMessages().followUp;
-				},
+	it.each([false, true])(
+		"dispatches follow-ups only after the extension command succeeds (throws=%s)",
+		async throws => {
+			let queuedDuringCommand: readonly string[] | undefined;
+			const { mock, dropped, submitList } = await setup(undefined, pi => {
+				pi.registerCommand("note", {
+					handler: async () => {
+						queuedDuringCommand = session?.getQueuedMessages().followUp;
+						if (throws) throw new Error("note failed");
+					},
+				});
 			});
-		});
-
-		await submitList("=>\n1. /note hi\n2. ITEM TWO\n3. ITEM THREE");
-
-		expect(queuedDuringCommand).toEqual([]);
-		expect(requestedPrompts(mock)).toEqual(["ITEM TWO", "ITEM THREE"]);
-	});
-
-	it("hands the list back when an extension command first item fails", async () => {
-		const { mock, dropped, submitList } = await setup(undefined, pi => {
-			pi.registerCommand("note", {
-				handler: async () => {
-					throw new Error("note failed");
-				},
-			});
-		});
-
-		await submitList("=>\n1. /note hi\n2. ITEM TWO\n3. ITEM THREE");
-
-		expect(requestedPrompts(mock)).toEqual([]);
-		expect(dropped).toEqual([{ text: "/note hi", followUps: ["ITEM TWO", "ITEM THREE"] }]);
-	});
+			await submitList(list("/note hi"));
+			expect(queuedDuringCommand).toEqual([]);
+			expect(requestedPrompts(mock)).toEqual(throws ? [] : FOLLOW_UPS);
+			expect(dropped).toEqual(throws ? [{ text: "/note hi", followUps: FOLLOW_UPS }] : []);
+		},
+	);
 
 	it("refuses a list with a later extension command before sending any of it", async () => {
 		const { mock, dropped, showError, submitList } = await setup(undefined, pi => {

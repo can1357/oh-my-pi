@@ -31,28 +31,28 @@ function banner(term: TestTerminal): string {
 }
 
 describe("settings memory page and search", () => {
-	it("reveals condition-gated Hindsight rows the moment memory.backend changes via the submenu", () => {
+	it("reveals and hides condition-gated Hindsight rows the moment memory.backend changes via the submenu", () => {
 		cfgMemoryBackend.set(settings, "off");
 		const comp = createSelector();
 		focusMemoryTab(comp);
+		const hindsightRows = ["Hindsight API URL", "Hindsight API Token", "Hindsight Auto Recall"];
 		const before = settingsScreen(comp);
 		expect(before).toContain("Memory Backend");
-		expect(before).not.toContain("Hindsight API URL");
-		expect(before).not.toContain("Hindsight API Token");
+		for (const row of hindsightRows) expect(before).not.toContain(row);
 
-		// Memory Backend is the only visible row, so it is selected; Enter opens its menu on "off",
-		// two steps down reach "hindsight".
-		comp.press("enter");
-		comp.press("down");
-		comp.press("down");
-		comp.press("enter");
-
+		// Memory Backend is the only visible row, so it is selected; its menu opens on the
+		// current value, two steps from "hindsight".
+		for (const key of ["enter", "down", "down", "enter"]) comp.press(key);
 		expect(cfgMemoryBackend.get(settings)).toBe("hindsight");
 		const after = settingsScreen(comp);
-		expect(after).toContain("Memory Backend");
-		expect(after).toContain("Hindsight API URL");
-		expect(after).toContain("Hindsight API Token");
-		expect(after).toContain("Hindsight Auto Recall");
+		for (const row of ["Memory Backend", ...hindsightRows]) expect(after).toContain(row);
+
+		// Back to "off" without leaving the tab.
+		for (const key of ["enter", "up", "up", "enter"]) comp.press(key);
+		expect(cfgMemoryBackend.get(settings)).toBe("off");
+		const off = settingsScreen(comp);
+		expect(off).toContain("Memory Backend");
+		for (const row of hindsightRows) expect(off).not.toContain(row);
 	});
 
 	it("saves a pasted Hindsight API token from its settings row", () => {
@@ -81,25 +81,6 @@ describe("settings memory page and search", () => {
 		expect(cfgHindsightApiToken.get(settings)).toBe("test-token-123");
 		expect(loadHindsightConfig(settings).hindsightApiToken).toBe("test-token-123");
 		expect(settingsScreen(comp)).not.toContain("test-token-123");
-	});
-
-	it("hides Hindsight rows again when the backend is switched back to off without leaving the tab", () => {
-		cfgMemoryBackend.set(settings, "hindsight");
-		const comp = createSelector();
-		focusMemoryTab(comp);
-		expect(settingsScreen(comp)).toContain("Hindsight API URL");
-
-		// The Memory Backend menu opens on the current value ("hindsight"); two steps up reach "off".
-		comp.press("enter");
-		comp.press("up");
-		comp.press("up");
-		comp.press("enter");
-
-		expect(cfgMemoryBackend.get(settings)).toBe("off");
-		const after = settingsScreen(comp);
-		expect(after).toContain("Memory Backend");
-		expect(after).not.toContain("Hindsight API URL");
-		expect(after).not.toContain("Hindsight Auto Recall");
 	});
 
 	it("clears the global settings search on Escape before closing the selector", () => {

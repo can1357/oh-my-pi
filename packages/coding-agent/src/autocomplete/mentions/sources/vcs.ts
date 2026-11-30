@@ -1,5 +1,6 @@
 /**
- * Unified mention source for Git diffs, branches, commits, and tags.
+ * The repository-refs half of the Git mention category (diffs, branches, commits, tags), one half
+ * of the composite in `sources/git.ts`; the GitHub half is `sources/forge.ts`.
  *
  * Uses a stale-while-revalidate per-repo snapshot backed strictly by
  * `@oh-my-pi/pi-natives/vcs` and {@link listGitTags} (no shell spawning).
@@ -15,9 +16,11 @@ import {
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
+	type MentionPart,
 	type MentionQuery,
-	type MentionSource,
 	type MentionSourceResult,
+	type MentionSubKind,
+	rankedSourceResult,
 } from "../types";
 
 const MAX_VCS_ITEMS = 25;
@@ -234,11 +237,15 @@ interface ScoredVcsItem {
 	readonly score: number;
 }
 
-/** Git/VCS mention source (branches, recent commits, tags) with warm SWR caching. */
-export class VcsMentionSource implements MentionSource {
-	readonly id = "vcs" as const;
-	readonly label = "Git";
+/** Whether the refs half answers `subKind` at all (a GitHub narrow is the GitHub half's). */
+function wantsRefs(subKind: MentionSubKind | undefined): boolean {
+	return (
+		subKind === undefined || subKind === "branch" || subKind === "commit" || subKind === "tag" || subKind === "diff"
+	);
+}
 
+/** The refs half of Git: branches, recent commits, tags, and diffs with warm SWR caching. */
+export class GitRefsMentionPart implements MentionPart {
 	readonly #getCwd: () => string;
 	#snapshot: VcsSnapshot | undefined;
 	#inflight: { cwd: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
@@ -314,6 +321,8 @@ export class VcsMentionSource implements MentionSource {
 		const wantBranches = !q.subKind || q.subKind === "branch";
 		const wantCommits = !q.subKind || q.subKind === "commit";
 		const wantTags = !q.subKind || q.subKind === "tag";
+		// Diffs are the category's default rows, not a `branch:`-style narrow: they show for the
+		// whole Git scope (`@git:`, `@git:abc`) but never beside a narrowed kind.
 		const wantDiffs = !q.subKind || q.subKind === "diff";
 		const diffs = wantDiffs ? diffRows(snap) : [];
 
@@ -461,22 +470,13 @@ export class VcsMentionSource implements MentionSource {
 		}
 
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.kindOrder - b.kindOrder || a.score - b.score);
-		const items = scored.slice(0, MAX_VCS_ITEMS).map(entry => entry.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "vcs",
-			items,
-			bestTier,
-			total: scored.length,
-			loading,
-			available: true,
-		};
+		return rankedSourceResult("vcs", scored, MAX_VCS_ITEMS, { loading, available: true });
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
-		if (!repo) {
+		if (!repo || !wantsRefs(q.subKind)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 		const { key, branch } = headCacheKey(repo);
@@ -508,7 +508,7 @@ export class VcsMentionSource implements MentionSource {
 	): Promise<MentionSourceResult | null> {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
-		if (!repo || signal.aborted) return null;
+		if (!repo || signal.aborted || !wantsRefs(q.subKind)) return null;
 		const { key } = headCacheKey(repo);
 		let snap = this.#snapshot?.cwd === cwd ? this.#snapshot : undefined;
 		if (!this.#isFresh(cwd, key)) {

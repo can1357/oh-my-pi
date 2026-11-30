@@ -54,33 +54,42 @@ function parseGoWorkspaceBuildPatterns(output: string): string[] {
 	return [...patterns];
 }
 
+/** Runs `command` in `cwd` to completion, killed if `signal` aborts, and collects its output. */
+async function runChecker(
+	command: string[],
+	cwd: string,
+	signal: AbortSignal | undefined,
+): Promise<{ stdout: string; stderr: string; exitCode: number; signalCode: NodeJS.Signals | number | null }> {
+	const proc = Bun.spawn(command, {
+		cwd,
+		stdout: "pipe",
+		stderr: "pipe",
+		windowsHide: true,
+	});
+	const abortHandler = () => {
+		proc.kill();
+	};
+	if (signal) {
+		signal.addEventListener("abort", abortHandler, { once: true });
+	}
+	try {
+		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		const exitCode = await proc.exited;
+		return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+	} finally {
+		signal?.removeEventListener("abort", abortHandler);
+	}
+}
+
 /** Resolve the `go build` command for a `go.work` workspace. */
 async function resolveGoWorkspaceDiagnosticsCommand(cwd: string, signal?: AbortSignal): Promise<string[]> {
 	const fallback = ["go", "build", "./..."];
 	try {
-		const proc = Bun.spawn(["go", "work", "edit", "-json"], {
-			cwd,
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: true,
-		});
-		const abortHandler = () => {
-			proc.kill();
-		};
-		if (signal) {
-			signal.addEventListener("abort", abortHandler, { once: true });
-		}
-
-		try {
-			const [stdout] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-			const exitCode = await proc.exited;
-			throwIfAborted(signal);
-			if (exitCode !== 0) return fallback;
-			const patterns = parseGoWorkspaceBuildPatterns(stdout);
-			return patterns.length > 0 ? ["go", "build", ...patterns] : fallback;
-		} finally {
-			signal?.removeEventListener("abort", abortHandler);
-		}
+		const { stdout, exitCode } = await runChecker(["go", "work", "edit", "-json"], cwd, signal);
+		throwIfAborted(signal);
+		if (exitCode !== 0) return fallback;
+		const patterns = parseGoWorkspaceBuildPatterns(stdout);
+		return patterns.length > 0 ? ["go", "build", ...patterns] : fallback;
 	} catch {
 		if (signal?.aborted) {
 			throw new ToolAbortError();
@@ -195,48 +204,27 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 		return "Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)";
 	}
 	try {
-		const proc = Bun.spawn(command, {
-			cwd,
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: true,
-		});
-		const abortHandler = () => {
-			proc.kill();
-		};
-		if (signal) {
-			signal.addEventListener("abort", abortHandler, { once: true });
+		const { stdout, stderr, exitCode, signalCode } = await runChecker(command, cwd, signal);
+		throwIfAborted(signal);
+		const combined = (stdout + stderr).trim();
+		if (!combined) {
+			// A checker that exits non-zero without writing a single byte never
+			// inspected the workspace: it failed to start (missing toolchain),
+			// crashed, or was killed (OOM). Reporting "No issues found" there
+			// tells the agent the workspace is clean when nothing actually
+			// checked it. A non-zero exit *with* output is the normal way
+			// tsc/cargo/pyright report diagnostics and still falls through to
+			// the branch below. Mirrors the exit-status gate
+			// `resolveGoWorkspaceDiagnosticsCommand` already applies above.
+			return interpretEmptyDiagnosticsResult(exitCode, signalCode, command);
 		}
-
-		try {
-			const [stdout, stderr] = await Promise.all([
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-			]);
-			const exitCode = await proc.exited;
-			throwIfAborted(signal);
-			const combined = (stdout + stderr).trim();
-			if (!combined) {
-				// A checker that exits non-zero without writing a single byte never
-				// inspected the workspace: it failed to start (missing toolchain),
-				// crashed, or was killed (OOM). Reporting "No issues found" there
-				// tells the agent the workspace is clean when nothing actually
-				// checked it. A non-zero exit *with* output is the normal way
-				// tsc/cargo/pyright report diagnostics and still falls through to
-				// the branch below. Mirrors the exit-status gate
-				// `resolveGoWorkspaceDiagnosticsCommand` already applies above.
-				return interpretEmptyDiagnosticsResult(exitCode, proc.signalCode, command);
-			}
-			// Limit output length. The cap is per language so a noisy checker
-			// cannot crowd its siblings out of a polyglot report.
-			const lines = combined.split("\n");
-			if (lines.length > 50) {
-				return `${lines.slice(0, 50).join("\n")}\n[…${lines.length - 50}ln elided…]`;
-			}
-			return combined;
-		} finally {
-			signal?.removeEventListener("abort", abortHandler);
+		// Limit output length. The cap is per language so a noisy checker
+		// cannot crowd its siblings out of a polyglot report.
+		const lines = combined.split("\n");
+		if (lines.length > 50) {
+			return `${lines.slice(0, 50).join("\n")}\n[…${lines.length - 50}ln elided…]`;
 		}
+		return combined;
 	} catch (e) {
 		if (signal?.aborted) {
 			throw new ToolAbortError();

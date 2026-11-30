@@ -4,11 +4,11 @@
  * private runtime dir and a fake stdio language server
  * (`test/fixtures/fake-language-server.ts`) that reports what it observed.
  */
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as daemonClientModule from "@oh-my-pi/pi-coding-agent/daemon/client";
-import { daemonClient, isolateDaemonForSmokeTest } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { DaemonClient, DaemonTunnel } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { encodeMessageFrame, MessageFramer } from "@oh-my-pi/pi-coding-agent/jsonrpc/message-framing";
 import { getOrCreateClient, holdSharedLsp, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -18,20 +18,23 @@ import {
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireResult,
 	type LspServerParams,
-	type LspUnitParams,
 	lspInstanceKey,
 	MUX_SERVER_EXITED_METHOD,
 	muxServerKey,
 } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
 import { Process } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+
+setDefaultTimeout(60_000);
 
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-language-server.ts");
-const DAEMON_TEST_TIMEOUT_MS = 60_000;
-const WAIT_MS = 15_000;
+const BASE_ENV: Record<string, string> = { PATH: process.env.PATH ?? "" };
+for (const name of ["HOME", "TMPDIR"]) {
+	const value = process.env[name];
+	if (value) BASE_ENV[name] = value;
+}
 
 interface RpcMessage {
-	jsonrpc: "2.0";
 	id?: string | number;
 	method?: string;
 	params?: unknown;
@@ -49,38 +52,13 @@ interface FakeState {
 	env: { mark: string | null; daemonDir: string | null };
 }
 
-/** Result of the fake server's `fake/echo` and `fake/split` requests. */
-interface EchoResult {
-	value: string;
-}
-
 interface InitializeResult {
 	serverInfo: { name: string; version: string };
 }
 
-/** Teardown never waits on how fast a process exits: whatever is still running is gone after this. */
-function killQuietly(pid: number): void {
-	try {
-		process.kill(pid, "SIGKILL");
-	} catch {
-		// Already exited.
-	}
-}
-
-async function until<T>(
-	what: string,
-	probe: () => T | undefined | Promise<T | undefined>,
-	budgetMs = WAIT_MS,
-): Promise<T> {
-	const deadline = Date.now() + budgetMs;
-	while (true) {
-		const value = await probe();
-		if (value !== undefined) return value;
-		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-		// Polls another process (the daemon); there is no in-process signal to await.
-		await Bun.sleep(20);
-	}
-}
+let harness: IsolatedDaemon;
+let cwd = "";
+const sessions: LspSession[] = [];
 
 /** One client session on an attached `lsp` unit tunnel, speaking framed JSON-RPC. */
 class LspSession {
@@ -119,23 +97,22 @@ class LspSession {
 	}
 
 	response(id: string | number): Promise<RpcMessage> {
-		return until(`response ${id}`, () => this.messages.find(m => m.id === id && m.method === undefined));
+		return waitFor(() => this.messages.find(m => m.id === id && m.method === undefined), `response ${id}`);
 	}
 
 	/** Full handshake; returns the `initialize` result this session saw. */
 	async initialize(initializationOptions: unknown = {}): Promise<InitializeResult> {
-		const result = await this.request<InitializeResult>("initialize", {
-			processId: process.pid,
-			rootUri: null,
-			capabilities: {},
-			initializationOptions,
-		});
+		const params = { processId: process.pid, rootUri: null, capabilities: {}, initializationOptions };
+		const result = await this.request<InitializeResult>("initialize", params);
 		this.notify("initialized", {});
 		return result;
 	}
 
-	state(): Promise<FakeState> {
-		return this.request<FakeState>("fake/state", {});
+	/** The fake server's observations; its pid is killed on teardown. */
+	async state(): Promise<FakeState> {
+		const state = await this.request<FakeState>("fake/state", {});
+		harness.track(state.pid);
+		return state;
 	}
 
 	close(): void {
@@ -143,41 +120,22 @@ class LspSession {
 	}
 }
 
-let restoreDaemon: (() => Promise<void>) | undefined;
-let workspace: TempDir | undefined;
-let cwd = "";
-const sessions: LspSession[] = [];
-const watchedPids = new Set<number>();
-
 beforeEach(async () => {
-	restoreDaemon = await isolateDaemonForSmokeTest();
-	workspace = TempDir.createSync("@omp-lsp-module-");
-	cwd = await fs.realpath(workspace.path());
+	harness = await IsolatedDaemon.create();
+	cwd = await fs.realpath(harness.dir);
 });
 
 afterEach(async () => {
 	await shutdownAll();
 	vi.restoreAllMocks();
 	for (const session of sessions.splice(0)) session.close();
-	await restoreDaemon?.();
-	restoreDaemon = undefined;
-	for (const pid of watchedPids) killQuietly(pid);
-	watchedPids.clear();
-	await workspace?.remove();
-	workspace = undefined;
+	await harness.dispose();
 });
 
 async function daemon(): Promise<DaemonClient> {
 	const client = await daemonClient();
-	watchedPids.add(client.welcome.daemon.pid);
+	harness.track(client.welcome.daemon.pid);
 	return client;
-}
-
-function baseEnv(extra: Record<string, string> = {}): Record<string, string> {
-	const env: Record<string, string> = { PATH: process.env.PATH ?? "" };
-	if (process.env.HOME) env.HOME = process.env.HOME;
-	if (process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
-	return { ...env, ...extra };
 }
 
 function serverParams(overrides: Partial<LspServerParams> = {}): LspServerParams {
@@ -188,245 +146,139 @@ function acquire(client: DaemonClient, server: LspServerParams): Promise<LspAcqu
 	return client.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, server);
 }
 
-/**
- * Acquire instance 0 of `server` once the daemon has noticed the previous
- * session detached; other instances acquired meanwhile are unreserved.
- */
+/** Acquire instance 0 of `server` once the daemon noticed the previous session detached; unreserve others. */
 async function acquireIdle(client: DaemonClient, server: LspServerParams): Promise<LspAcquireResult> {
 	const first = lspInstanceKey(muxServerKey(server), 0);
-	return until(`idle instance of ${first}`, async () => {
+	return waitFor(async () => {
 		const reservation = await acquire(client, server);
 		if (reservation.key === first) return reservation;
 		await client.call(LSP_MODULE_KIND, LSP_UNRESERVE_METHOD, reservation);
 		return undefined;
-	});
+	}, `idle instance of ${first}`);
 }
 
-async function attach(client: DaemonClient, reservation: LspAcquireResult, params: LspUnitParams): Promise<LspSession> {
-	const opened = await client.open({
-		kind: LSP_MODULE_KIND,
-		scope: reservation.scope,
-		key: reservation.key,
-		params,
-	});
-	const session = new LspSession(await client.attach(opened.unit.id, reservation.token));
-	sessions.push(session);
-	return session;
-}
-
-/** Acquire, open and attach a session to `server`; records the server pid for leak checks. */
+/** Acquire (unless given a reservation), open and attach a session to `server`. */
 async function connect(
 	client: DaemonClient,
 	server: LspServerParams,
 	options: { reservation?: LspAcquireResult; spawnEnv?: Record<string, string> } = {},
 ): Promise<LspSession> {
 	const reservation = options.reservation ?? (await acquire(client, server));
-	return attach(client, reservation, { ...server, spawnEnv: options.spawnEnv ?? baseEnv(server.env) });
-}
-
-async function trackedState(session: LspSession): Promise<FakeState> {
-	const state = await session.state();
-	watchedPids.add(state.pid);
-	return state;
+	const spawnEnv = options.spawnEnv ?? { ...BASE_ENV, ...server.env };
+	const { scope, key } = reservation;
+	const opened = await client.open({ kind: LSP_MODULE_KIND, scope, key, params: { ...server, spawnEnv } });
+	const session = new LspSession(await client.attach(opened.unit.id, reservation.token));
+	sessions.push(session);
+	return session;
 }
 
 describe("daemon lsp module", () => {
-	test(
-		"a second sequential session reuses the idle server and gets the cached initialize result without a second initialize reaching it",
-		async () => {
-			const client = await daemon();
-			const server = serverParams();
-			const first = await connect(client, server);
-			const firstInit = await first.initialize();
-			const firstState = await trackedState(first);
-			first.close();
-
-			const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
-			const secondInit = await second.initialize();
-			const secondState = await second.state();
-
-			expect(secondInit).toEqual(firstInit);
-			expect(secondState.pid).toBe(firstState.pid);
-			expect(secondState.initializeCount).toBe(1);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
-
-	test(
-		"two concurrent sessions with the same server identity get two server processes",
-		async () => {
-			const client = await daemon();
-			const server = serverParams();
-			const firstReservation = await acquire(client, server);
-			const secondReservation = await acquire(client, server);
-			expect(secondReservation.key).not.toBe(firstReservation.key);
-
-			const first = await connect(client, server, { reservation: firstReservation });
-			const second = await connect(client, server, { reservation: secondReservation });
-			await Promise.all([first.initialize(), second.initialize()]);
-			const [a, b] = await Promise.all([trackedState(first), trackedState(second)]);
-
-			expect(a.pid).not.toBe(b.pid);
-			expect([a.initializeCount, b.initializeCount]).toEqual([1, 1]);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
-
-	const identityRows: Array<{ name: string; a: Partial<LspServerParams>; b: Partial<LspServerParams> }> = [
-		{ name: "env overlay", a: { env: { FAKE_LS_FLAVOR: "a" } }, b: { env: { FAKE_LS_FLAVOR: "b" } } },
-		{
-			name: "initializationOptions",
-			a: { initializationOptions: { flavor: "a" } },
-			b: { initializationOptions: { flavor: "b" } },
-		},
-	];
-	for (const row of identityRows) {
-		test(
-			`a different ${row.name} never reuses an idle server started with another`,
-			async () => {
-				const client = await daemon();
-				const serverA = serverParams(row.a);
-				const serverB = serverParams(row.b);
-				const first = await connect(client, serverA);
-				await first.initialize(serverA.initializationOptions);
-				const firstState = await trackedState(first);
-				first.close();
-
-				const second = await connect(client, serverB);
-				await second.initialize(serverB.initializationOptions);
-				const secondState = await trackedState(second);
-
-				expect(secondState.pid).not.toBe(firstState.pid);
-				expect(secondState.initializeCount).toBe(1);
-			},
-			DAEMON_TEST_TIMEOUT_MS,
+	test("a sequential session reuses the idle server: cached initialize, departed session's documents and late answers cleaned up", async () => {
+		const client = await daemon();
+		const server = serverParams();
+		const uri = `file://${path.join(cwd, "a.ts")}`;
+		const first = await connect(client, server);
+		const firstInit = await first.initialize();
+		first.notify("textDocument/didOpen", {
+			textDocument: { uri, languageId: "typescript", version: 1, text: "let a = 1;\n" },
+		});
+		first.send(
+			encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "fake/echo", params: { value: "first", hold: true } }),
 		);
-	}
+		const firstState = await first.state();
+		expect(firstState.open).toEqual([uri]);
+		first.close();
 
-	test(
-		"documents a session opened are closed on the server when that session disconnects",
-		async () => {
-			const client = await daemon();
-			const server = serverParams();
-			const uri = `file://${path.join(cwd, "a.ts")}`;
-			const first = await connect(client, server);
-			await first.initialize();
-			first.notify("textDocument/didOpen", {
-				textDocument: { uri, languageId: "typescript", version: 1, text: "let a = 1;\n" },
-			});
-			expect((await trackedState(first)).open).toEqual([uri]);
-			first.close();
+		const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
+		// No second initialize reaches the server.
+		expect(await second.initialize()).toEqual(firstInit);
+		expect(await second.request("fake/echo", { value: "second" }, 50)).toEqual({ value: "second" });
+		// Release the departed session's held request, then wait until the server answered it.
+		second.notify("fake/release", {});
+		await second.request("fake/drain", {});
+		const state = await second.state();
 
-			const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
-			await second.initialize();
-			const state = await second.state();
+		expect(state).toMatchObject({ pid: firstState.pid, initializeCount: 1, open: [], closed: [uri] });
+		const answers = second.messages.filter(m => m.id === 50 && m.method === undefined);
+		expect(answers.map(m => m.result)).toEqual([{ value: "second" }]);
+		expect(new Set(state.requestIds).size).toBe(state.requestIds.length);
+	});
 
-			expect(state.open).toEqual([]);
-			expect(state.closed).toEqual([uri]);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
+	test("two concurrent sessions with the same server identity get two server processes", async () => {
+		const client = await daemon();
+		const server = serverParams();
+		const firstReservation = await acquire(client, server);
+		const secondReservation = await acquire(client, server);
+		expect(secondReservation.key).not.toBe(firstReservation.key);
 
-	test(
-		"a late answer to a departed session's request id never reaches the next session using the same id",
-		async () => {
-			const client = await daemon();
-			const server = serverParams();
-			const first = await connect(client, server);
-			await first.initialize();
-			first.send(
-				encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "fake/echo", params: { value: "first", hold: true } }),
-			);
-			await trackedState(first);
-			first.close();
+		const first = await connect(client, server, { reservation: firstReservation });
+		const second = await connect(client, server, { reservation: secondReservation });
+		await Promise.all([first.initialize(), second.initialize()]);
+		const [a, b] = await Promise.all([first.state(), second.state()]);
+		expect(a.pid).not.toBe(b.pid);
+		expect([a.initializeCount, b.initializeCount]).toEqual([1, 1]);
+	});
 
-			const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
-			await second.initialize();
-			expect(await second.request<EchoResult>("fake/echo", { value: "second" }, 50)).toEqual({ value: "second" });
-			// Release the departed session's held request, then wait until the server answered it.
-			second.notify("fake/release", {});
-			await second.request("fake/drain", {});
-			const state = await second.state();
+	test.each<{ name: string; a: Partial<LspServerParams>; b: Partial<LspServerParams> }>([
+		{ name: "env overlay", a: { env: { FAKE_LS_FLAVOR: "a" } }, b: { env: { FAKE_LS_FLAVOR: "b" } } },
+		{ name: "initializationOptions", a: { initializationOptions: { a: 1 } }, b: { initializationOptions: { b: 1 } } },
+	])("a different $name never reuses an idle server started with another", async ({ a, b }) => {
+		const client = await daemon();
+		const first = await connect(client, serverParams(a));
+		await first.initialize(a.initializationOptions);
+		const firstState = await first.state();
+		first.close();
 
-			const answers = second.messages.filter(m => m.id === 50 && m.method === undefined);
-			expect(answers.map(m => m.result)).toEqual([{ value: "second" }]);
-			expect(new Set(state.requestIds).size).toBe(state.requestIds.length);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
+		const second = await connect(client, serverParams(b));
+		await second.initialize(b.initializationOptions);
+		const secondState = await second.state();
+		expect(secondState.pid).not.toBe(firstState.pid);
+		expect(secondState.initializeCount).toBe(1);
+	});
 
-	test(
-		"a server exit delivers omp/muxServerExited with the exit code and the next acquire starts a fresh server",
-		async () => {
-			const client = await daemon();
-			const server = serverParams();
-			const first = await connect(client, server);
-			await first.initialize();
-			const firstState = await trackedState(first);
-			first.notify("fake/exit", { code: 3 });
+	test("a server exit delivers omp/muxServerExited with the exit code and the next acquire starts a fresh server", async () => {
+		const client = await daemon();
+		const server = serverParams();
+		const first = await connect(client, server);
+		await first.initialize();
+		const firstState = await first.state();
+		first.notify("fake/exit", { code: 3 });
 
-			const exited = await until("exit notification", () =>
-				first.messages.find(m => m.method === MUX_SERVER_EXITED_METHOD),
-			);
-			expect(exited.params).toMatchObject({ code: 3 });
-			await first.closed;
+		const exited = await waitFor(
+			() => first.messages.find(m => m.method === MUX_SERVER_EXITED_METHOD),
+			"exit notification",
+		);
+		expect(exited.params).toMatchObject({ code: 3 });
+		await first.closed;
 
-			const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
-			const secondInit = await second.initialize();
-			const secondState = await trackedState(second);
+		const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
+		const secondInit = await second.initialize();
+		const secondState = await second.state();
+		expect(secondState.pid).not.toBe(firstState.pid);
+		expect(secondInit.serverInfo.version).toBe(String(secondState.pid));
+		expect(secondState.initializeCount).toBe(1);
+	});
 
-			expect(secondState.pid).not.toBe(firstState.pid);
-			expect(secondInit.serverInfo.version).toBe(String(secondState.pid));
-			expect(secondState.initializeCount).toBe(1);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
+	test("the server runs with the client-supplied env and reassembles frames split across chunks both ways", async () => {
+		const client = await daemon();
+		const spawnEnv = { ...BASE_ENV, FAKE_LS_MARK: "from-client" };
+		const session = await connect(client, serverParams(), { spawnEnv });
+		await session.initialize();
+		const state = await session.state();
+		expect(state.ppid).toBe(client.welcome.daemon.pid);
+		expect(state.env).toEqual({ mark: "from-client", daemonDir: null });
 
-	test(
-		"the server is spawned with the client-supplied environment, never the daemon's",
-		async () => {
-			const client = await daemon();
-			const session = await connect(client, serverParams(), {
-				spawnEnv: baseEnv({ FAKE_LS_MARK: "from-client" }),
-			});
-			await session.initialize();
-			const state = await trackedState(session);
-
-			expect(state.ppid).toBe(client.welcome.daemon.pid);
-			expect(state.env).toEqual({ mark: "from-client", daemonDir: null });
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
-
-	test(
-		"Content-Length frames split across chunk boundaries are reassembled in both directions",
-		async () => {
-			const client = await daemon();
-			const session = await connect(client, serverParams());
-			await session.initialize();
-			watchedPids.add((await session.state()).pid);
-
-			const request = encodeMessageFrame({
-				jsonrpc: "2.0",
-				id: 70,
-				method: "fake/echo",
-				params: { value: "joined" },
-			});
-			const cut = request.indexOf("\r\n\r\n") + 7;
-			// Real pauses: the daemon must read each slice as its own socket chunk.
-			session.send(request.subarray(0, 9));
-			await Bun.sleep(30);
-			session.send(request.subarray(9, cut));
-			await Bun.sleep(30);
-			session.send(request.subarray(cut));
-			expect((await session.response(70)).result).toEqual({ value: "joined" });
-
-			expect(await session.request<EchoResult>("fake/split", { value: "server-split" })).toEqual({
-				value: "server-split",
-			});
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
+		const request = encodeMessageFrame({ jsonrpc: "2.0", id: 70, method: "fake/echo", params: { value: "joined" } });
+		const cut = request.indexOf("\r\n\r\n") + 7;
+		// Real pauses: the daemon must read each slice as its own socket chunk.
+		session.send(request.subarray(0, 9));
+		await Bun.sleep(30);
+		session.send(request.subarray(9, cut));
+		await Bun.sleep(30);
+		session.send(request.subarray(cut));
+		expect((await session.response(70)).result).toEqual({ value: "joined" });
+		expect(await session.request("fake/split", { value: "server-split" })).toEqual({ value: "server-split" });
+	});
 });
 
 describe("lsp client shared-server connector", () => {
@@ -442,117 +294,78 @@ describe("lsp client shared-server connector", () => {
 		hold = undefined;
 	});
 
-	test(
-		"with a daemon advertising the lsp module the language server runs under the daemon",
-		async () => {
-			const client = await daemon();
-			const lsp = await getOrCreateClient(fixtureConfig, cwd, 20_000);
-			const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
-			watchedPids.add(state.pid);
-
-			expect(state.ppid).toBe(client.welcome.daemon.pid);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
-
-	for (const shared of [true, false]) {
-		test(
-			`a timed-out ${shared ? "shared" : "private"} LSP startup reaps its launcher and descendant`,
-			async () => {
-				hold?.set(shared);
-				const owner = shared ? (await daemon()).welcome.daemon.pid : process.pid;
-				const marker = path.join(cwd, "launcher.json");
-				const launcher = `
-					const child = Bun.spawn([process.execPath, "-e", "await Bun.sleep(60000)"], {
-						stdin: "ignore", stdout: "inherit", stderr: "inherit"
-					});
-					await Bun.write(${JSON.stringify(marker)}, JSON.stringify({
-						pid: process.pid, ppid: process.ppid, child: child.pid
-					}));
-					await child.exited;
-				`;
-				const config = {
-					...fixtureConfig,
-					command: "broken-launcher",
-					resolvedCommand: process.execPath,
-					args: ["-e", launcher],
-				};
-				// The real launcher and daemon run in other processes; fake clocks cannot drive their exits.
-				const result = (
-					shared
-						? getOrCreateClient(config, cwd, 2_000)
-						: getOrCreateClient(config, cwd, undefined, AbortSignal.timeout(2_000))
-				).catch((error: unknown) => error);
-				const record = await until("launcher PID record", async () => {
-					const text = await Bun.file(marker)
-						.text()
-						.catch((error: unknown) => {
-							if (isEnoent(error)) return "";
-							throw error;
-						});
-					if (!text.endsWith("}")) return undefined;
-					const record: unknown = JSON.parse(text);
-					if (!isRecord(record)) throw new Error("Expected launcher and descendant PIDs");
-					const { pid, ppid, child } = record;
-					if (typeof pid !== "number" || typeof ppid !== "number" || typeof child !== "number") {
-						throw new Error("Expected launcher and descendant PIDs");
-					}
-					return { pid, ppid, child };
-				});
-				watchedPids.add(record.pid);
-				watchedPids.add(record.child);
-				expect(record.ppid).toBe(owner);
-				const error = await result;
-				if (!(error instanceof Error)) throw new Error("Expected the startup to fail");
-				expect(error.message).toContain(process.execPath);
-				expect(error.message).toMatch(/timed out/i);
-
-				await until(
-					"launcher and descendant to exit",
-					() => [record.pid, record.child].every(pid => Process.fromPid(pid)?.status() !== "running") || undefined,
-					3_000,
-				);
-			},
-			DAEMON_TEST_TIMEOUT_MS,
-		);
+	async function fixtureServerParent(): Promise<number> {
+		const lsp = await getOrCreateClient(fixtureConfig, cwd, 20_000);
+		const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
+		harness.track(state.pid);
+		return state.ppid;
 	}
 
-	test(
-		"a daemon without the lsp capability makes the client spawn the server itself instead of acquiring",
-		async () => {
-			const calls: string[] = [];
-			const stub = {
-				welcome: { v: 1, daemon: { pid: 1, build: "stub", startedAt: 0 }, caps: {} },
-				call: async (module: string, method: string) => {
-					calls.push(`${module}.${method}`);
-					throw new Error("stub daemon has no lsp module");
-				},
-			} as unknown as DaemonClient;
-			vi.spyOn(daemonClientModule, "daemonClient").mockResolvedValue(stub);
+	test("with the lsp module the server runs under the daemon; a failed open releases its reservation", async () => {
+		const client = await daemon();
+		expect(await fixtureServerParent()).toBe(client.welcome.daemon.pid);
 
-			const lsp = await getOrCreateClient(fixtureConfig, cwd, 20_000);
-			const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
-			watchedPids.add(state.pid);
+		const missing = path.join(cwd, "no-such-language-server");
+		await expect(getOrCreateClient({ ...fixtureConfig, command: missing, args: [] }, cwd, 20_000)).rejects.toThrow();
+		// The connector keys the server exactly like this: no lspmux env, `{}` initialization options.
+		const server: LspServerParams = { command: missing, args: [], cwd, initializationOptions: {} };
+		expect((await acquireIdle(client, server)).key).toBe(muxServerKey(server));
+	});
 
-			expect(state.ppid).toBe(process.pid);
-			expect(calls).toEqual([]);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
+	test.each([true, false])("a timed-out LSP startup (shared: %p) reaps its launcher and descendant", async shared => {
+		hold?.set(shared);
+		const owner = shared ? (await daemon()).welcome.daemon.pid : process.pid;
+		const marker = path.join(cwd, "launcher.json");
+		const launcher = `
+			const child = Bun.spawn([process.execPath, "-e", "await Bun.sleep(60000)"], {
+				stdin: "ignore", stdout: "inherit", stderr: "inherit"
+			});
+			await Bun.write(${JSON.stringify(marker)}, JSON.stringify({ pid: process.pid, ppid: process.ppid, child: child.pid }));
+			await child.exited;
+		`;
+		const config = {
+			...fixtureConfig,
+			command: "broken-launcher",
+			resolvedCommand: process.execPath,
+			args: ["-e", launcher],
+		};
+		// The real launcher and daemon run in other processes; fake clocks cannot drive their exits.
+		const result = (
+			shared
+				? getOrCreateClient(config, cwd, 2_000)
+				: getOrCreateClient(config, cwd, undefined, AbortSignal.timeout(2_000))
+		).catch((error: unknown) => error);
+		const record = await waitFor(async () => {
+			const file = Bun.file(marker);
+			const text = (await file.exists()) ? await file.text() : "";
+			return text.endsWith("}") ? (JSON.parse(text) as { pid: number; ppid: number; child: number }) : undefined;
+		}, "launcher PID record");
+		harness.track(record.pid, record.child);
+		expect(record.ppid).toBe(owner);
+		const error = await result;
+		if (!(error instanceof Error)) throw new Error("Expected the startup to fail");
+		expect(error.message).toContain(process.execPath);
+		expect(error.message).toMatch(/timed out/i);
 
-	test(
-		"a failed shared open releases its reservation so the next acquire reuses instance 0",
-		async () => {
-			const client = await daemon();
-			const missing = path.join(cwd, "no-such-language-server");
-			const config = { command: missing, args: [], fileTypes: [".ts"], rootMarkers: [] };
-			await expect(getOrCreateClient(config, cwd, 20_000)).rejects.toThrow();
+		await waitFor(
+			() => [record.pid, record.child].every(pid => Process.fromPid(pid)?.status() !== "running"),
+			"launcher and descendant to exit",
+			3_000,
+		);
+	});
 
-			// The connector keys the server exactly like this: no lspmux env, `{}` initialization options.
-			const server: LspServerParams = { command: missing, args: [], cwd, initializationOptions: {} };
-			const reservation = await acquireIdle(client, server);
-			expect(reservation.key).toBe(muxServerKey(server));
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
+	test("a daemon without the lsp capability makes the client spawn the server itself instead of acquiring", async () => {
+		const calls: string[] = [];
+		const stub = {
+			welcome: { v: 1, daemon: { pid: 1, build: "stub", startedAt: 0 }, caps: {} },
+			call: async (module: string, method: string) => {
+				calls.push(`${module}.${method}`);
+				throw new Error("stub daemon has no lsp module");
+			},
+		} as unknown as DaemonClient;
+		vi.spyOn(daemonClientModule, "daemonClient").mockResolvedValue(stub);
+
+		expect(await fixtureServerParent()).toBe(process.pid);
+		expect(calls).toEqual([]);
+	});
 });

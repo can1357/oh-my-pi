@@ -6,8 +6,11 @@
  * cross-agent {@link AgentSessionHandle} surface and the TUI's
  * {@link AgentViewSession} surface, without ever blocking on the worker:
  *
- * - handle state reads come from the mirrored {@link SessionMirrorState} and
- *   message list the publisher keeps current;
+ * - handle state reads come from the mirrored {@link PublishedSessionState} and
+ *   message list the publisher keeps current, plus what main derives from its
+ *   own data: the subagent tree's AI credits in `getSessionStats()` (summed
+ *   live over main's registry, as the worker session itself would) and the
+ *   extension roots of a main-owned provider (evaluated live on main);
  * - view reads come from the {@link SessionViewState} and entry list the
  *   publisher pushes while main watches the session (any `subscribe`
  *   listener, e.g. the focused TUI view; the entry list is kept between
@@ -48,6 +51,8 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -102,10 +107,11 @@ import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../sess
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
-import { TokenRateMeter } from "../utils/token-rate";
+import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
 import {
+	type PublishedSessionState,
 	type SessionAbortOptions,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
@@ -115,7 +121,11 @@ import {
 	type SessionRestorableQueue,
 	type SessionRunState,
 	type SessionViewState,
+	applyWirePatch,
+	meteredDelta,
+	type TokenRateUpdate,
 	toWireData,
+	type WireStreamUpdate,
 } from "./session-mirror";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
@@ -156,6 +166,7 @@ export function emptyMirrorState(): SessionMirrorState {
 			aiuNano: 0,
 			aiuUnknownCalls: 0,
 		},
+		forkBaseline: undefined,
 		sessionStats: {
 			sessionFile: undefined,
 			sessionId: "",
@@ -173,6 +184,12 @@ export function emptyMirrorState(): SessionMirrorState {
 		hindsightActive: false,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 	};
+}
+
+/** Published state of a mirror that never received (or no longer has) data from its home. */
+function emptyPublishedState(): PublishedSessionState {
+	const { sessionStats, effectiveExtensionRoots, ...rest } = emptyMirrorState();
+	return { ...rest, ownSessionStats: sessionStats, extensionRoots: effectiveExtensionRoots };
 }
 
 /** View state of a mirror main has not watched yet. */
@@ -225,7 +242,7 @@ export interface RemoteAgentSessionInit {
 	readonly home: ThreadId;
 	readonly agentId: string | undefined;
 	readonly host: SessionHostClient | undefined;
-	readonly state: SessionMirrorState;
+	readonly state: PublishedSessionState;
 	readonly messages: AgentMessage[];
 	/** Main registry the worker session's registry mirrors. */
 	readonly modelRegistry?: ModelRegistry | null;
@@ -255,11 +272,14 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly agent: AgentViewLoop;
 	readonly state: AgentViewState;
 	readonly sessionManager: AgentViewSessionManager;
-	readonly tokenRate: TokenRateMeter;
+	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
+	readonly tokenRate: TokenRateMirror;
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
-	#state: SessionMirrorState;
+	#state: PublishedSessionState;
+	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
+	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
 	#pendingToolCalls: Set<string>;
 	readonly #messages: AgentMessage[];
 	#view: SessionViewState = emptyViewState();
@@ -275,6 +295,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
+	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
 	/** Custom entries appended here and not yet echoed back by the home worker. */
@@ -298,7 +320,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
-		this.tokenRate = new TokenRateMeter(text => this.#countTokens(text));
+		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
 		const mirror = this;
 		const loopState = {
@@ -340,6 +362,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getSessionFile: () => this.#state.sessionFile,
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
+			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
@@ -362,7 +385,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			home,
 			agentId: undefined,
 			host: undefined,
-			state: emptyMirrorState(),
+			state: emptyPublishedState(),
 			messages: [],
 		});
 		session.#closed = reason;
@@ -411,7 +434,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
-		return this.#state.effectiveExtensionRoots;
+		const roots = this.#state.extensionRoots;
+		return typeof roots === "function" ? roots() : roots;
 	}
 
 	get hindsightActive(): boolean {
@@ -494,8 +518,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.hasInterruptibleInput;
 	}
 
+	/**
+	 * The worker session's statistics, with its AI credits summed here as `AgentSession.getSessionAiu`
+	 * does there: its own recorded calls plus its subagent tree's, read from main's registry.
+	 */
 	getSessionStats(): SessionStats {
-		return this.#state.sessionStats;
+		const stats = this.#state.ownSessionStats;
+		const tree = sumSubagentTreeCost({
+			refs: AgentRegistry.global().list(),
+			rootSessionFile: this.#state.sessionFile,
+			sessionCosts: this.#subagentSpend,
+		});
+		const aiu = sessionTreeAiu(this.#state.usageStatistics, tree);
+		return aiu ? { ...stats, aiu } : stats;
 	}
 
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview {
@@ -854,7 +889,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: merge a state patch from the publisher. */
-	applyPatch(patch: Partial<SessionMirrorState>): void {
+	applyPatch(patch: Partial<PublishedSessionState>): void {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
@@ -871,7 +906,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * Bridge only: a watch started; replace the view state with the publisher's
 	 * snapshot and catch the entry list (kept across watches) up with `entries`.
 	 */
-	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined): void {
+	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
@@ -880,7 +915,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
-		this.#reseedTokenRate();
+		this.tokenRate.apply(tokenRate);
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
@@ -910,9 +945,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(event: AgentSessionEvent): void {
+	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
 		if (this.#closed !== undefined) return;
-		this.#trackEvent(event);
+		const event = this.#rebuildEvent(forwarded);
+		this.#trackEvent(event, tokenRate);
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
@@ -965,32 +1001,47 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#runStateListeners.clear();
 	}
 
+	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
+	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+		if ("patch" in forwarded) {
+			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
+			this.#streamBase = message;
+			return {
+				type: "message_update",
+				message,
+				assistantMessageEvent: { ...forwarded.assistantMessageEvent, partial: message },
+			} as AgentSessionEvent;
+		}
+		switch (forwarded.type) {
+			case "message_start":
+				this.#streamBase = forwarded.message.role === "assistant" ? forwarded.message : undefined;
+				break;
+			case "message_update":
+				this.#streamBase = forwarded.message;
+				break;
+			case "message_end":
+				this.#streamBase = undefined;
+				break;
+		}
+		return forwarded;
+	}
+
 	/** Keep the event-derived mirror (stream message, running tool updates, tok/s meter) current. */
-	#trackEvent(event: AgentSessionEvent): void {
+	#trackEvent(event: AgentSessionEvent, tokenRate: TokenRateUpdate | undefined): void {
+		if (tokenRate === true) this.tokenRate.append(meteredDelta(event) ?? "");
+		else if (typeof tokenRate === "string") this.tokenRate.append(tokenRate);
+		else if (tokenRate) this.tokenRate.apply(tokenRate);
 		switch (event.type) {
 			case "message_start":
 				if (event.message.role !== "assistant") return;
 				this.#state = { ...this.#state, streamMessage: event.message };
-				this.tokenRate.begin(event.message.timestamp);
 				return;
-			case "message_update": {
+			case "message_update":
 				if (event.message.role !== "assistant") return;
 				this.#state = { ...this.#state, streamMessage: event.message };
-				const delta = event.assistantMessageEvent;
-				if (delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta") {
-					this.tokenRate.push(delta.delta, delta.type);
-				}
 				return;
-			}
 			case "message_end":
 				this.#state = { ...this.#state, streamMessage: null };
-				if (event.message.role === "assistant") {
-					const message = event.message;
-					this.tokenRate.end(
-						message.usage.output,
-						message.duration !== undefined ? message.timestamp + message.duration : undefined,
-					);
-				}
 				return;
 			case "tool_execution_update":
 				this.#activeUpdates.set(event.toolCallId, event);

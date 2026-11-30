@@ -2,74 +2,46 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { writeJsonl } from "../helpers/session-dirs-3";
 
 const UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function expectUuidV7SessionId(session: SessionManager): string {
+function uuidV7SessionId(session: SessionManager): string {
 	const sessionId = session.getSessionId();
 	expect(sessionId).toMatch(UUID_V7_RE);
-	const header = session.getHeader();
-	if (!header) throw new Error("Expected session header");
-	expect(header.id).toBe(sessionId);
+	expect(session.getHeader()?.id).toBe(sessionId);
 	return sessionId;
 }
 
 describe("SessionManager session ids", () => {
-	it("generates UUIDv7 ids for new in-memory sessions", () => {
+	it("mints a fresh UUIDv7 header id on create, newSession, and branch", async () => {
 		const session = SessionManager.inMemory();
-
-		expectUuidV7SessionId(session);
-	});
-
-	it("generates a fresh UUIDv7 when starting a new session", async () => {
-		const session = SessionManager.inMemory();
-		const firstId = expectUuidV7SessionId(session);
-
+		const ids = [uuidV7SessionId(session)];
 		await session.newSession();
-
-		const secondId = expectUuidV7SessionId(session);
-		expect(secondId).not.toBe(firstId);
+		ids.push(uuidV7SessionId(session));
+		session.createBranchedSession(session.appendMessage({ role: "user", content: "hello", timestamp: 1 }));
+		ids.push(uuidV7SessionId(session));
+		expect(new Set(ids).size).toBe(3);
 	});
 
-	it("generates a UUIDv7 when branching a session", () => {
-		const session = SessionManager.inMemory();
-		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		const branchPointId = session.appendMessage({ role: "user", content: "follow up", timestamp: 2 });
-		const firstId = expectUuidV7SessionId(session);
-
-		session.createBranchedSession(branchPointId);
-
-		const branchedId = expectUuidV7SessionId(session);
-		expect(branchedId).not.toBe(firstId);
-	});
-
-	it("generates a UUIDv7 when forking a persisted session", async () => {
+	it("mints a UUIDv7 when forking a persisted session, linking the parent", async () => {
 		using tempDir = TempDir.createSync("@pi-session-id-fork-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		await session.flush();
-		const firstId = expectUuidV7SessionId(session);
-
-		const forkResult = await session.fork();
-		if (!forkResult) throw new Error("Expected fork result");
-
-		const forkedId = expectUuidV7SessionId(session);
-		expect(forkedId).not.toBe(firstId);
+		const firstId = uuidV7SessionId(session);
+		expect(await session.fork()).toBeTruthy();
+		expect(uuidV7SessionId(session)).not.toBe(firstId);
 		expect(session.getHeader()?.parentSession).toBe(firstId);
 	});
 
 	it("preserves existing session ids when reopening a saved session", async () => {
 		using tempDir = TempDir.createSync("@pi-session-id-open-");
-		const sessionFile = path.join(tempDir.path(), "existing.jsonl");
-		const existingId = "existing-session-id";
-		await Bun.write(
-			sessionFile,
-			`${JSON.stringify({ type: "session", id: existingId, timestamp: new Date().toISOString(), cwd: tempDir.path() })}\n`,
-		);
-
-		const session = await SessionManager.open(sessionFile, tempDir.path());
-
-		expect(session.getSessionId()).toBe(existingId);
-		expect(session.getHeader()?.id).toBe(existingId);
+		const file = await writeJsonl(path.join(tempDir.path(), "existing.jsonl"), [
+			{ type: "session", id: "existing-session-id", timestamp: new Date().toISOString(), cwd: tempDir.path() },
+		]);
+		const session = await SessionManager.open(file, tempDir.path());
+		expect(session.getSessionId()).toBe("existing-session-id");
+		expect(session.getHeader()?.id).toBe("existing-session-id");
 	});
 });

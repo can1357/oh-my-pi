@@ -894,3 +894,55 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 	}
 }
+
+/** A fresh spawn's id is held by another agent generation, so the spawn may not take it. */
+export class AgentIdOwnedError extends Error {
+	constructor(agentId: string) {
+		super(`Agent "${agentId}" is already owned by another session generation.`);
+	}
+}
+
+/** How long a launch keeps its id reserved past its end for deferred cleanup; a cleanup still running is hung. */
+export const LAUNCH_CLEANUP_DEADLINE_MS = 60_000;
+
+/**
+ * Release the launch reservation `token` of `id` once `pending` (the launch's deferred cleanup) settles, or after
+ * {@link LAUNCH_CLEANUP_DEADLINE_MS}, whichever is first, so a hung cleanup cannot lock the id for the process.
+ * With nothing pending it releases at once.
+ */
+export function releaseLaunchAfter(
+	registry: AgentRegistryApi,
+	id: string,
+	token: string,
+	pending: Promise<unknown> | undefined,
+): void {
+	if (!pending) {
+		registry.releaseLaunch(id, token);
+		return;
+	}
+	const timer = setTimeout(() => {
+		logger.warn("Released an agent id whose launch cleanup has not settled", { id });
+		registry.releaseLaunch(id, token);
+	}, LAUNCH_CLEANUP_DEADLINE_MS);
+	timer.unref?.();
+	const release = () => {
+		clearTimeout(timer);
+		registry.releaseLaunch(id, token);
+	};
+	pending.then(release, release);
+}
+
+/**
+ * Whether a fresh spawn may register `id` in `registry`: no agent holds it, or the one that does is a provably-dead
+ * parked corpse — no live session, no reviver — which this reclaims (#8490). Reclaiming leaves the corpse's transcript
+ * readable at `history://`. The isolation runner and the task executor ask while they hold the id's launch reservation
+ * ({@link AgentRegistryApi.reserveLaunch}), before the workspace and the spawn's transcript open, so no second launch
+ * of the id passes in between; `createAgentSession` asks again before it writes the transcript it was handed. A
+ * refused spawn changes nothing another agent owns.
+ */
+export async function freeAgentIdForSpawn(registry: AgentRegistryApi, id: string): Promise<boolean> {
+	const current = registry.get(id);
+	if (!current) return true;
+	const lifecycle = AgentLifecycleManager.global();
+	return lifecycle.manages(registry) && (await lifecycle.reclaimDeadCorpse(id, current));
+}

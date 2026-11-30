@@ -9,6 +9,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 let session: AgentSession | undefined;
 let authStorage: AuthStorage | undefined;
@@ -34,44 +35,23 @@ afterEach(async () => {
 const FIRST_MESSAGE = "fix the flaky park tests";
 const CARD_REPLY = '<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky park tests</title>';
 
-/** Main-turn billing, distinct from the title's so totals can be told apart. */
-const MAIN_USAGE: ai.Usage = {
-	input: 1000,
-	output: 50,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 1050,
-	cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
-};
-/** What a title request costs; recorded by no transcript entry. */
-const TITLE_USAGE: ai.Usage = {
-	input: 900,
-	output: 12,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 912,
-	cost: { input: 0.0004, output: 0.0006, cacheRead: 0, cacheWrite: 0, total: 0.001 },
-};
+function usage(input: number, output: number, inputCost: number, outputCost: number): ai.Usage {
+	return {
+		input,
+		output,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: input + output,
+		cost: { input: inputCost, output: outputCost, cacheRead: 0, cacheWrite: 0, total: inputCost + outputCost },
+	};
+}
 
-/** Billed by the first, transiently failed attempt of a retried title request. */
-const RETRY_USAGE: ai.Usage = {
-	input: 600,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 600,
-	cost: { input: 0.0002, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0002 },
-};
-/** Billed by a fork stream that ends in a provider error instead of a reply. */
-const FORK_USAGE: ai.Usage = {
-	input: 700,
-	output: 4,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 704,
-	cost: { input: 0.0003, output: 0.0001, cacheRead: 0, cacheWrite: 0, total: 0.0004 },
-};
-
+const MAIN_USAGE = usage(1000, 50, 0.001, 0.002);
+const TITLE_USAGE = usage(900, 12, 0.0004, 0.0006);
+const RETRY_USAGE = usage(600, 0, 0.0002, 0);
+const FORK_USAGE = usage(700, 4, 0.0003, 0.0001);
+const TITLE = "Fix flaky park tests";
+const REPLY = `<title>${TITLE}</title>`;
 /** A session whose main turns answer from `main` and whose side turns (the title fork) from `side`. */
 async function createSession(
 	main: MockModel,
@@ -104,18 +84,14 @@ async function createSession(
 	return session;
 }
 
+function createTinySession() {
+	const unused = createMockModel({ handler: { content: ["unused"] } });
+	return createSession(unused, unused, { "title.generator": "tiny" }, { autoTitle: false });
+}
+
 /** A provider completion shaped like the ones title generation consumes. */
 function titleCompletion(text: string, usage: ai.Usage): ai.AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage,
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
+	return { ...createAssistantMessage(text), model: "claude-sonnet-4-5", usage };
 }
 
 /** A transient provider failure: billed, and shaped so the retry wrapper tries again. */
@@ -159,17 +135,16 @@ describe("title usage accounting", () => {
 		await titled;
 
 		expect(target.sessionName).toBe("🧪 FLAKY: Fix flaky park tests");
-		const entries = titleUsageEntries(target.sessionManager);
-		expect(entries).toHaveLength(1);
-		expect(entries[0]?.usage).toEqual(TITLE_USAGE);
-		// The fork runs on the session's own model, here the side mock.
-		expect(entries[0]?.provider).toBe("mock");
-		expect(entries[0]?.model).toBe("mock-model");
-		// It reads the conversation it branched from, so only its reply is journaled.
-		expect(entries[0]?.purpose).toBe("title-fork");
-		expect(entries[0]?.completion).toEqual({ reply: CARD_REPLY });
-		// The fork is off-transcript: the side reply is not a session message, so its
-		// spend can only come from the usage journal.
+		expect(titleUsageEntries(target.sessionManager)).toMatchObject([
+			{
+				usage: TITLE_USAGE,
+				provider: "mock",
+				model: "mock-model",
+				purpose: "title-fork",
+				completion: { reply: CARD_REPLY },
+			},
+		]);
+		// The fork is off-transcript; its spend comes from the usage journal.
 		expect(
 			target.sessionManager
 				.getEntries()
@@ -182,34 +157,24 @@ describe("title usage accounting", () => {
 	});
 
 	it("journals the tiny-model title's billed usage into session totals", async () => {
-		const main = createMockModel({ responses: [{ content: ["unused"] }] });
-		const side = createMockModel({ handler: { content: ["unused"] } });
-		const target = await createSession(main, side, { "title.generator": "tiny" }, { autoTitle: false });
-		const completeSimple = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue(titleCompletion("<title>Fix flaky park tests</title>", TITLE_USAGE));
+		const target = await createTinySession();
+		const completeSimple = vi.spyOn(ai, "completeSimple").mockResolvedValue(titleCompletion(REPLY, TITLE_USAGE));
 
 		const title = await target.generateTitle(FIRST_MESSAGE);
 
 		expect(title).toBe("Fix flaky park tests");
-		const entries = titleUsageEntries(target.sessionManager);
-		expect(entries).toHaveLength(1);
-		expect(entries[0]?.usage).toEqual(TITLE_USAGE);
-		// Journaled as sent and as replied, under the purpose that names the static title prompt.
 		const sent = completeSimple.mock.calls[0]?.[1].messages[0]?.content;
-		if (typeof sent !== "string") throw new Error("Expected the title request to send a text user turn");
-		expect(sent).toContain(FIRST_MESSAGE);
-		expect(entries[0]?.purpose).toBe("title");
-		expect(entries[0]?.completion).toEqual({ prompt: sent, reply: "<title>Fix flaky park tests</title>" });
+		expect(sent).toEqual(expect.stringContaining(FIRST_MESSAGE));
+		expect(titleUsageEntries(target.sessionManager)).toMatchObject([
+			{ usage: TITLE_USAGE, purpose: "title", completion: { prompt: sent, reply: REPLY } },
+		]);
 		expect(target.sessionManager.getUsageStatistics().totalTokens).toBe(TITLE_USAGE.totalTokens);
 		// The tiny model bypasses the metered session stream, so the title charges the cost gate itself.
 		expect(target.costGate.spent).toBeCloseTo(TITLE_USAGE.cost.total, 10);
 	});
 
 	it("journals a billed title attempt whose message came back without content", async () => {
-		const main = createMockModel({ responses: [{ content: ["unused"] }] });
-		const side = createMockModel({ handler: { content: ["unused"] } });
-		const target = await createSession(main, side, { "title.generator": "tiny" }, { autoTitle: false });
+		const target = await createTinySession();
 		// Proxied providers can drop `content` from the message they hand back; the attempt was still billed.
 		vi.spyOn(ai, "completeSimple").mockResolvedValue({
 			...titleCompletion("", TITLE_USAGE),
@@ -224,9 +189,7 @@ describe("title usage accounting", () => {
 	});
 
 	it("drops a stale session's title usage and charges only the session that started it", async () => {
-		const main = createMockModel({ responses: [{ content: ["unused"] }] });
-		const side = createMockModel({ handler: { content: ["unused"] } });
-		const target = await createSession(main, side, { "title.generator": "tiny" }, { autoTitle: false });
+		const target = await createTinySession();
 		const started = Promise.withResolvers<void>();
 		const response = Promise.withResolvers<ai.AssistantMessage>();
 		vi.spyOn(ai, "completeSimple").mockImplementation(() => {
@@ -240,7 +203,7 @@ describe("title usage accounting", () => {
 		const staleGate = target.costGate;
 		expect(await target.newSession()).toBe(true);
 		expect(target.sessionManager.getSessionId()).not.toBe(staleSessionId);
-		response.resolve(titleCompletion("<title>Fix flaky park tests</title>", TITLE_USAGE));
+		response.resolve(titleCompletion(REPLY, TITLE_USAGE));
 
 		expect(await generation).toBeNull();
 		expect(titleUsageEntries(target.sessionManager)).toHaveLength(0);
@@ -250,12 +213,10 @@ describe("title usage accounting", () => {
 	});
 
 	it("journals every billed attempt of a retried title request exactly once", async () => {
-		const main = createMockModel({ responses: [{ content: ["unused"] }] });
-		const side = createMockModel({ handler: { content: ["unused"] } });
-		const target = await createSession(main, side, { "title.generator": "tiny" }, { autoTitle: false });
+		const target = await createTinySession();
 		vi.spyOn(ai, "completeSimple")
 			.mockResolvedValueOnce(failedCompletion(RETRY_USAGE))
-			.mockResolvedValueOnce(titleCompletion("<title>Fix flaky park tests</title>", TITLE_USAGE));
+			.mockResolvedValueOnce(titleCompletion(REPLY, TITLE_USAGE));
 
 		const title = await target.generateTitle(FIRST_MESSAGE);
 
@@ -279,7 +240,7 @@ describe("title usage accounting", () => {
 			handler: { content: [], stopReason: "error", errorMessage: "overloaded", usage: FORK_USAGE },
 		});
 		const target = await createSession(main, side, { "title.icons": "emoji" });
-		const replies = ["<title>Fix flaky park tests</title>", "<title>🧪 FLAKY</title>"];
+		const replies = [REPLY, "<title>🧪 FLAKY</title>"];
 		vi.spyOn(ai, "completeSimple").mockImplementation(async () =>
 			titleCompletion(replies.shift() ?? "<title/>", TITLE_USAGE),
 		);

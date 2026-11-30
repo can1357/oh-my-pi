@@ -1,10 +1,3 @@
-/**
- * `mr://` protocol handler tests.
- *
- * Every test isolates `OMP_GITHUB_CACHE_DB` to a temp file and resets the
- * cache, router, and default-project singletons. `gitlab.json` / `gitlab.text`
- * are spied per-test and restored in `afterEach`.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -29,6 +22,7 @@ diff --git a/src/two.ts b/src/two.ts
 +dos
 `;
 const secondSection = diffText.slice(diffText.indexOf("diff --git a/src/two.ts"));
+const updatedDiffText = diffText.replaceAll("src/one.ts", "src/current.ts").replace("-one\n+uno", "-old\n+new");
 
 const ENV_KEYS = [
 	"OMP_GITHUB_CACHE_DB",
@@ -74,6 +68,7 @@ afterEach(async () => {
 
 describe("mr:// diff family", () => {
 	it("lists changed files of a nested-group project with per-file mr:// links", async () => {
+		stubMrRevision();
 		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 
 		const resource = await InternalUrlRouter.instance().resolve("mr://gitlab.example.com/acme/platform/api/7/diff");
@@ -86,27 +81,46 @@ describe("mr:// diff family", () => {
 		expect(args.slice(0, 5)).toEqual(["mr", "diff", "7", "-R", "https://gitlab.example.com/acme/platform/api"]);
 	});
 
-	it("slices one file, returns the full diff, and rejects an out-of-range index", async () => {
-		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
-		const router = InternalUrlRouter.instance();
-
-		const slice = await router.resolve("mr://gitlab.com/g/p/7/diff/2");
-		expect(slice.content).toBe(secondSection);
-		const all = await router.resolve("mr://gitlab.com/g/p/7/diff/all");
-		expect(all.content).toBe(diffText);
-		await expect(router.resolve("mr://gitlab.com/g/p/7/diff/3")).rejects.toThrow(/MR has 2 files/);
-	});
-
-	it("serves a repeat read from the cache without re-running glab", async () => {
+	it("serves full and sliced views from a shared patch and rejects out-of-range indices", async () => {
+		stubMrRevision();
 		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 		const router = InternalUrlRouter.instance();
-
-		const first = await router.resolve("mr://gitlab.com/g/p/7/diff/1");
-		const second = await router.resolve("mr://gitlab.com/g/p/7/diff/1");
-
-		expect(first.notes?.[0]).toBe("Fetched live");
-		expect(second.notes?.[0]).toMatch(/^Cached:/);
+		const base = "mr://gitlab.com/g/p/7/diff";
+		const slice = await router.resolve(`${base}/2`);
+		expect(slice.content).toBe(secondSection);
+		expect(slice.notes?.[0]).toBe("Fetched live");
+		const all = await router.resolve(`${base}/all`);
+		expect(all.content).toBe(diffText);
+		expect(all.notes?.[0]).toMatch(/^Cached:/);
+		await expect(router.resolve(`${base}/3`)).rejects.toThrow(/MR has 2 files/);
 		expect(textSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("refreshes the patch when the live refs change", async () => {
+		const project = "gitlab.example.com/acme/api";
+		let metadata = {
+			sha: "head-a",
+			diff_refs: { base_sha: "base-a", head_sha: "head-a", start_sha: "start-a" },
+		};
+		vi.spyOn(gitlab, "json").mockImplementation(async (_cwd, args) => {
+			if (args.join(" ") !== "api --hostname gitlab.example.com projects/acme%2Fapi/merge_requests/7") {
+				throw new Error(`Unexpected glab json call: ${args.join(" ")}`);
+			}
+			return metadata as never;
+		});
+		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValueOnce(diffText).mockResolvedValueOnce(updatedDiffText);
+		const router = InternalUrlRouter.instance();
+		const liveUrl = `mr://${project}/7/diff`;
+		await router.resolve(liveUrl);
+
+		metadata = {
+			sha: "head-b",
+			diff_refs: { base_sha: "base-b", head_sha: "head-b", start_sha: "start-b" },
+		};
+		const updated = await router.resolve(liveUrl);
+
+		expect(updated.content).toContain("src/current.ts");
+		expect(textSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it("resolves the short form against the project glab reports for the session cwd", async () => {
@@ -125,14 +139,19 @@ describe("mr:// diff family", () => {
 		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 		const router = InternalUrlRouter.instance();
 
-		await expect(router.resolve("mr://gitlab.com")).rejects.toThrow(/Invalid mr:\/\/ URL/);
-		await expect(router.resolve("mr://gitlab.com/g/7/diff")).rejects.toThrow(/Invalid mr:\/\/ URL/);
-		await expect(router.resolve("mr://gitlab.com@evil.example/g/p/7/diff")).rejects.toThrow(/Invalid mr:\/\/ URL/);
-		await expect(router.resolve("mr://evil%1B%5D8%3B%3B.example/g/p/7/diff")).rejects.toThrow(/Invalid mr:\/\/ URL/);
+		for (const suffix of [
+			"gitlab.com",
+			"gitlab.com/g/7/diff",
+			"gitlab.com@evil.example/g/p/7/diff",
+			"evil%1B%5D8%3B%3B.example/g/p/7/diff",
+		]) {
+			await expect(router.resolve(`mr://${suffix}`)).rejects.toThrow(/Invalid mr:\/\/ URL/);
+		}
 		expect(textSpy).not.toHaveBeenCalled();
 	});
 
 	it("retries without --raw when the instance has no raw diff endpoint", async () => {
+		stubMrRevision();
 		const textSpy = vi
 			.spyOn(gitlab, "text")
 			.mockRejectedValueOnce(new Error("could not obtain raw diff: 404 Not Found"))
@@ -147,6 +166,7 @@ describe("mr:// diff family", () => {
 	});
 
 	it("fails with an upgrade hint instead of parsing an old glab's header-less diff", async () => {
+		stubMrRevision();
 		const textSpy = vi.spyOn(gitlab, "text").mockRejectedValue(new Error("unknown flag: --raw"));
 
 		await expect(InternalUrlRouter.instance().resolve("mr://gitlab.com/g/p/7/diff")).rejects.toThrow(
@@ -181,6 +201,12 @@ describe("mr:// diff family", () => {
 
 const spyGitlabJson = (handler: (cwd: string, args: string[]) => Promise<unknown>) =>
 	vi.spyOn(gitlab, "json").mockImplementation((cwd, args) => handler(cwd, args) as Promise<never>);
+
+const stubMrRevision = (revision = "head-a") =>
+	vi.spyOn(gitlab, "json").mockResolvedValue({
+		sha: revision,
+		diff_refs: { base_sha: "base-a", head_sha: revision, start_sha: "start-a" },
+	} as never);
 
 describe("mr:// list and single-MR views", () => {
 	const sampleMr = {

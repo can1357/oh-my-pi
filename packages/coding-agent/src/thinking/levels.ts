@@ -6,9 +6,6 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 
-/** Thinking selectors accepted by CLI inputs, in display order. */
-export const CLI_THINKING_LEVELS: readonly ConfiguredThinkingLevel[] = ["off", ...THINKING_EFFORTS, "auto"];
-
 /**
  * Metadata used to render thinking selector values in the coding-agent UI.
  */
@@ -116,6 +113,22 @@ export function toReasoningEffort(level: ThinkingLevel | undefined): Effort | un
  */
 export function shouldDisableReasoning(level: ThinkingLevel | undefined): boolean {
 	return level === ThinkingLevel.Off;
+}
+
+/**
+ * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
+ * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
+ * Only these models honor a request's `minimizeEffort`.
+ */
+export function takesPerMessageEffort(model: Model): boolean {
+	const { compat } = model;
+	if (compat === undefined) return false;
+	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
+	return (
+		"supportsConfigurationUpdate" in compat &&
+		compat.supportsConfigurationUpdate === true &&
+		model.reasoningMode !== "pro"
+	);
 }
 
 /**

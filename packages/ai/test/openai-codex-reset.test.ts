@@ -1,8 +1,6 @@
 /**
- * Wire-contract regressions for OpenAI Codex "saved rate limit reset"
- * redemption. The endpoints and request shape are reverse-engineered from the
- * Codex desktop app; these tests pin them so the redeem path can't silently
- * drift (and so we never need to spend a real credit to verify it):
+ * Wire-contract regressions for OpenAI Codex "saved rate limit reset" redemption, reverse-engineered
+ * from the Codex desktop app (so we never need to spend a real credit to verify it):
  *
  *   GET  /wham/rate-limit-reset-credits
  *   POST /wham/rate-limit-reset-credits/consume  { credit_id, redeem_request_id, account_id? }
@@ -24,46 +22,29 @@ interface Captured {
 
 function recordingFetch(status: number, payload: unknown): { fetch: FetchImpl; calls: Captured[] } {
 	const calls: Captured[] = [];
-	const fetch = (async (url: string, init?: RequestInit) => {
+	const fetch: FetchImpl = async (url, init) => {
 		calls.push({
 			url: String(url),
 			method: init?.method ?? "GET",
 			headers: (init?.headers as Record<string, string>) ?? {},
-			body: init?.body ? JSON.parse(init.body as string) : undefined,
+			body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
 		});
-		return new Response(JSON.stringify(payload), {
-			status,
-			headers: { "content-type": "application/json" },
-		});
-	}) as unknown as FetchImpl;
+		return Response.json(payload, { status });
+	};
 	return { fetch, calls };
 }
 
 describe("listCodexResetCredits", () => {
 	it("lists credits and surfaces available_count from the dedicated route", async () => {
-		const { fetch, calls } = recordingFetch(200, {
-			credits: [
-				{
-					id: "RateLimitResetCredit_abc",
-					reset_type: "codex_rate_limits",
-					status: "available",
-					granted_at: "2026-06-12T02:11:50Z",
-					expires_at: "2026-07-12T02:11:50Z",
-					title: "One free rate limit reset",
-					description: "Thanks for using Codex!",
-				},
-			],
-			available_count: 1,
-		});
+		const credit = { id: "RateLimitResetCredit_abc", status: "available", title: "One free rate limit reset" };
+		const { fetch, calls } = recordingFetch(200, { credits: [credit], available_count: 1 });
 		const list = await listCodexResetCredits({ accessToken: "tok", accountId: "acct-1", fetch });
-		expect(list).not.toBeNull();
-		expect(list?.availableCount).toBe(1);
-		expect(list?.credits[0]?.id).toBe("RateLimitResetCredit_abc");
-		expect(list?.credits[0]?.title).toBe("One free rate limit reset");
-		expect(calls[0]?.method).toBe("GET");
-		expect(calls[0]?.url).toBe("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits");
-		expect(calls[0]?.headers.Authorization).toBe("Bearer tok");
-		expect(calls[0]?.headers["ChatGPT-Account-Id"]).toBe("acct-1");
+		expect(list).toMatchObject({ availableCount: 1, credits: [{ id: credit.id, title: credit.title }] });
+		expect(calls[0]).toMatchObject({
+			method: "GET",
+			url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
+			headers: { Authorization: "Bearer tok", "ChatGPT-Account-Id": "acct-1" },
+		});
 	});
 
 	it("falls back to counting available credits when available_count is absent", async () => {
@@ -73,8 +54,7 @@ describe("listCodexResetCredits", () => {
 				{ id: "c2", status: "redeemed" },
 			],
 		});
-		const list = await listCodexResetCredits({ accessToken: "tok", fetch });
-		expect(list?.availableCount).toBe(1);
+		expect((await listCodexResetCredits({ accessToken: "tok", fetch }))?.availableCount).toBe(1);
 	});
 
 	it("returns null on non-2xx", async () => {
@@ -93,71 +73,52 @@ describe("consumeCodexResetCredit", () => {
 			redeemRequestId: "req-123",
 			fetch,
 		});
-		expect(result.ok).toBe(true);
-		expect(result.code).toBe("reset");
-		expect(calls[0]?.method).toBe("POST");
-		expect(calls[0]?.url).toBe("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume");
-		expect(calls[0]?.body).toEqual({
-			credit_id: "RateLimitResetCredit_abc",
-			redeem_request_id: "req-123",
-			account_id: "acct-1",
+		expect(result).toMatchObject({ ok: true, code: "reset" });
+		expect(calls[0]).toMatchObject({
+			method: "POST",
+			url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume",
+			headers: { "Content-Type": "application/json" },
+			body: { credit_id: "RateLimitResetCredit_abc", redeem_request_id: "req-123", account_id: "acct-1" },
 		});
-		expect(calls[0]?.headers["Content-Type"]).toBe("application/json");
 	});
 
 	it("generates a redeem_request_id when none is supplied", async () => {
 		const { fetch, calls } = recordingFetch(200, { code: "reset" });
 		await consumeCodexResetCredit({ creditId: "c1", accessToken: "tok", fetch });
-		const body = calls[0]?.body as { redeem_request_id?: string };
-		expect(typeof body.redeem_request_id).toBe("string");
-		expect(body.redeem_request_id?.length).toBeGreaterThan(0);
+		expect(calls[0]?.body).toMatchObject({ redeem_request_id: expect.stringMatching(/.+/) });
 	});
 
-	it("reports not-ok for business outcomes like already_redeemed", async () => {
-		const { fetch } = recordingFetch(200, { code: "already_redeemed" });
-		const result = await consumeCodexResetCredit({ creditId: "c1", accessToken: "tok", fetch });
-		expect(result.ok).toBe(false);
-		expect(result.code).toBe("already_redeemed");
-	});
-
-	it("synthesizes an http_<status> code on unexpected failures", async () => {
-		const { fetch } = recordingFetch(500, {});
-		const result = await consumeCodexResetCredit({ creditId: "c1", accessToken: "tok", fetch });
-		expect(result.ok).toBe(false);
-		expect(result.code).toBe("http_500");
+	it.each([
+		["a business outcome like already_redeemed", 200, { code: "already_redeemed" }, "already_redeemed"],
+		["an unexpected failure (synthesized http_<status>)", 500, {}, "http_500"],
+	])("reports not-ok for %s", async (_label, status, payload, code) => {
+		const { fetch } = recordingFetch(status, payload);
+		expect(await consumeCodexResetCredit({ creditId: "c1", accessToken: "tok", fetch })).toMatchObject({
+			ok: false,
+			code,
+		});
 	});
 });
 
 describe("pickSoonestExpiringCredit", () => {
-	it("spends in expiry order: soonest available credit first", () => {
-		const credits = [
-			{ id: "late", status: "available", expiresAt: "2026-08-12T00:00:00Z" },
-			{ id: "soon", status: "available", expiresAt: "2026-07-31T18:00:00Z" },
-			{ id: "mid", status: "available", expiresAt: "2026-08-11T00:00:00Z" },
-		];
-		expect(pickSoonestExpiringCredit(credits)?.id).toBe("soon");
-	});
-
-	it("never picks a non-available credit over an available one", () => {
-		const credits = [
-			{ id: "spent", status: "redeemed", expiresAt: "2026-07-31T18:00:00Z" },
-			{ id: "live", status: "available", expiresAt: "2026-08-12T00:00:00Z" },
-		];
-		expect(pickSoonestExpiringCredit(credits)?.id).toBe("live");
+	const credit = (id: string, status?: string, expiresAt?: string) => ({ id, status, expiresAt });
+	it("spends the soonest available credit first, never a non-available one", () => {
+		const live = (id: string, expiresAt: string) => credit(id, "available", expiresAt);
+		const dated = [live("late", "2026-08-12"), live("soon", "2026-07-31"), live("mid", "2026-08-11")];
+		expect(pickSoonestExpiringCredit(dated)?.id).toBe("soon");
+		const mixed = [credit("spent", "redeemed", "2026-07-31"), live("live", "2026-08-12")];
+		expect(pickSoonestExpiringCredit(mixed)?.id).toBe("live");
 	});
 
 	it("ranks dated credits before undated ones and treats missing status as available", () => {
-		const credits = [{ id: "undated" }, { id: "dated", expiresAt: "2026-08-12T00:00:00Z" }];
-		expect(pickSoonestExpiringCredit(credits)?.id).toBe("dated");
+		expect(pickSoonestExpiringCredit([{ id: "undated" }, { id: "dated", expiresAt: "2026-08-12" }])?.id).toBe(
+			"dated",
+		);
 		expect(pickSoonestExpiringCredit([{ id: "undated" }])?.id).toBe("undated");
 	});
 
 	it("falls back to the first credit when none are available (backend surfaces the outcome)", () => {
-		const credits = [
-			{ id: "first", status: "redeemed" },
-			{ id: "second", status: "redeemed" },
-		];
-		expect(pickSoonestExpiringCredit(credits)?.id).toBe("first");
+		expect(pickSoonestExpiringCredit([credit("first", "redeemed"), credit("second", "redeemed")])?.id).toBe("first");
 		expect(pickSoonestExpiringCredit([])).toBeUndefined();
 	});
 });

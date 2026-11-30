@@ -5,36 +5,17 @@
  * skipped one runs once the run yields), and a cwd change drops the old
  * repository's facts.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
-import type { VcsGitRepo, VcsHeadState, VcsRepo } from "@oh-my-pi/pi-natives";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { VcsRepo } from "@oh-my-pi/pi-natives";
 import * as utils from "@oh-my-pi/pi-utils";
 import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } from "./helpers/session-status-line";
-
-type GitStatus = { staged: number; unstaged: number; untracked: number };
+import { bar, type GitStatus, gitRepo, mockRepos, paint, refHead, useInMemorySettings } from "./helpers/ucodingagen13";
 
 /** The status line's least time between two git/jj reads (`VCS_READ_INTERVAL_MS`). */
 const READ_INTERVAL_MS = 5_000;
+const gitBar = bar(["git"]);
 
-const gitSegment: StatusLineSettings = {
-	preset: "custom",
-	leftSegments: ["git"],
-	rightSegments: [],
-	separator: "powerline-thin",
-	sessionAccent: false,
-	transparent: false,
-};
-
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-});
-
-afterAll(() => {
-	resetSettingsForTest();
-});
+useInMemorySettings();
 
 afterEach(() => {
 	disposeStatusLines();
@@ -42,195 +23,121 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-/** A git repository on `branch` (read at every HEAD read). */
-function fakeRepo(
-	root: string,
-	branch: string | (() => string),
-	statusSummary: () => Promise<GitStatus | null>,
-): VcsRepo {
-	const headSync = (): VcsHeadState => {
-		const name = typeof branch === "string" ? branch : branch();
-		return {
-			kind: "ref",
-			branch: name,
-			refName: `refs/heads/${name}`,
-			commit: undefined,
-		};
-	};
-	const git = { headSync, linkedWorktree: () => null } as unknown as VcsGitRepo;
-	return {
-		kind: () => "git",
-		asGit: () => git,
-		asJj: () => null,
-		root: () => root,
-		statusSummary,
-	} as unknown as VcsRepo;
-}
-
-function mockRepos(byCwd: Record<string, VcsRepo>): void {
-	const lookup = (cwd: string) => byCwd[cwd] ?? null;
-	vi.spyOn(vcs, "repo").mockImplementation(lookup);
-	vi.spyOn(vcs, "repoForDisplay").mockImplementation(lookup);
-}
-
-/** A session whose events the test emits. */
-function emittingSession() {
-	let emit: (event: { type: string }) => void = () => {};
+/** A git line at `cwd` on `branch`; the returned `emit` fires session events. */
+function gitLine(cwd: string, branch: string | (() => string), statusSummary?: () => Promise<GitStatus | null>) {
+	vi.spyOn(utils, "getProjectDir").mockReturnValue(cwd);
+	mockRepos(gitRepo(cwd, () => refHead(typeof branch === "string" ? branch : branch()), statusSummary));
+	let listener: (event: { type: string }) => void = () => {};
 	const session = statusSession({
-		subscribe: (listener: (event: { type: string }) => void) => {
-			emit = listener;
+		subscribe: (next: typeof listener) => {
+			listener = next;
 			return () => {};
 		},
 	});
-	return { session, emit: (type: string) => emit({ type }) };
+	const line = statusLine(session, gitBar);
+	/** Emit `type`, let it settle, then repaint and let the started read land. */
+	const emit = async (type: string) => {
+		listener({ type });
+		await flushStatus();
+		return paint(line);
+	};
+	return { line, emit };
+}
+
+function statuses(...results: GitStatus[]) {
+	const fn = vi.fn<() => Promise<GitStatus | null>>();
+	for (const result of results) fn.mockResolvedValueOnce(result);
+	return fn;
 }
 
 describe("status line VCS refresh", () => {
 	it("shows git facts once the cold paint's background read lands", async () => {
-		vi.spyOn(utils, "getProjectDir").mockReturnValue("/repo/cold");
 		const status = Promise.withResolvers<GitStatus | null>();
-		mockRepos({
-			"/repo/cold": fakeRepo("/repo/cold", "cold-branch", () => status.promise),
-		});
-		const line = statusLine(statusSession(), gitSegment);
-
+		const { line } = gitLine("/repo/cold", "cold-branch", () => status.promise);
 		expect(lineText(line)).not.toContain("cold-branch");
 		status.resolve({ staged: 2, unstaged: 0, untracked: 0 });
 		await flushStatus();
-
 		const text = lineText(line);
 		expect(text).toContain("cold-branch");
 		expect(text).toContain("+2");
 	});
 
 	it("reads nothing while the terminal shows the checkout itself", async () => {
-		vi.spyOn(utils, "getProjectDir").mockReturnValue("/repo/homed");
-		const statusSummary = vi
-			.fn<() => Promise<GitStatus | null>>()
-			.mockResolvedValue({ staged: 1, unstaged: 0, untracked: 0 });
-		mockRepos({ "/repo/homed": fakeRepo("/repo/homed", "homed-branch", statusSummary) });
-		const line = statusLine(statusSession(), gitSegment);
-
+		const statusSummary = statuses({ staged: 1, unstaged: 0, untracked: 0 });
+		const { line } = gitLine("/repo/homed", "homed-branch", statusSummary);
 		line.setCheckoutHomed(true);
-		lineText(line);
-		await flushStatus();
+		expect(await paint(line)).not.toContain("homed-branch");
 		expect(statusSummary).not.toHaveBeenCalled();
-		expect(lineText(line)).not.toContain("homed-branch");
-
 		// Turning it off reads the checkout here again.
 		line.setCheckoutHomed(false);
-		lineText(line);
-		await flushStatus();
+		expect(await paint(line)).toContain("homed-branch");
 		expect(statusSummary).toHaveBeenCalledTimes(1);
-		expect(lineText(line)).toContain("homed-branch");
 	});
 
 	it("re-reads working-tree counts when a run starts and when a turn ends, not on repaints", async () => {
 		vi.useFakeTimers();
-		vi.spyOn(utils, "getProjectDir").mockReturnValue("/repo/turns");
-		const statusSummary = vi
-			.fn<() => Promise<GitStatus | null>>()
-			.mockResolvedValueOnce({ staged: 1, unstaged: 0, untracked: 0 })
-			.mockResolvedValueOnce({ staged: 0, unstaged: 7, untracked: 0 })
-			.mockResolvedValueOnce({ staged: 0, unstaged: 0, untracked: 3 });
-		mockRepos({ "/repo/turns": fakeRepo("/repo/turns", "main", statusSummary) });
-		const { session, emit } = emittingSession();
-		const line = statusLine(session, gitSegment);
-
-		lineText(line);
-		await flushStatus();
-		expect(lineText(line)).toContain("+1");
+		const statusSummary = statuses(
+			{ staged: 1, unstaged: 0, untracked: 0 },
+			{ staged: 0, unstaged: 7, untracked: 0 },
+			{ staged: 0, unstaged: 0, untracked: 3 },
+		);
+		const { line, emit } = gitLine("/repo/turns", "main", statusSummary);
+		expect(await paint(line)).toContain("+1");
 
 		// Repaints and other session events reuse the facts.
 		line.refresh();
-		emit("message_end");
-		await flushStatus();
-		lineText(line);
-		await flushStatus();
+		await emit("message_end");
 		expect(statusSummary).toHaveBeenCalledTimes(1);
 
 		vi.advanceTimersByTime(READ_INTERVAL_MS);
-		emit("turn_end");
-		await flushStatus();
-		lineText(line);
-		await flushStatus();
-		expect(statusSummary).toHaveBeenCalledTimes(2);
-		expect(lineText(line)).toContain("*7");
-
+		expect(await emit("turn_end")).toContain("*7");
 		vi.advanceTimersByTime(READ_INTERVAL_MS);
-		emit("agent_start");
-		await flushStatus();
-		lineText(line);
-		await flushStatus();
+		expect(await emit("agent_start")).toContain("?3");
 		expect(statusSummary).toHaveBeenCalledTimes(3);
-		expect(lineText(line)).toContain("?3");
 	});
 
 	it("reads at most once per interval and runs a skipped read once the run yields", async () => {
 		vi.useFakeTimers();
-		vi.spyOn(utils, "getProjectDir").mockReturnValue("/repo/busy");
-		const statusSummary = vi
-			.fn<() => Promise<GitStatus | null>>()
-			.mockResolvedValueOnce({ staged: 1, unstaged: 0, untracked: 0 })
-			.mockResolvedValueOnce({ staged: 0, unstaged: 4, untracked: 0 });
-		mockRepos({ "/repo/busy": fakeRepo("/repo/busy", "main", statusSummary) });
-		const { session, emit } = emittingSession();
-		const line = statusLine(session, gitSegment);
-		lineText(line);
-		await flushStatus();
+		const statusSummary = statuses(
+			{ staged: 1, unstaged: 0, untracked: 0 },
+			{ staged: 0, unstaged: 4, untracked: 0 },
+		);
+		const { line, emit } = gitLine("/repo/busy", "main", statusSummary);
+		await paint(line);
 
 		// A turn ending right after the last read does not read again.
-		emit("turn_end");
-		await flushStatus();
-		lineText(line);
-		await flushStatus();
+		await emit("turn_end");
 		expect(statusSummary).toHaveBeenCalledTimes(1);
 
 		// The run yields: the skipped read runs once the interval is up.
-		emit("agent_end");
+		await emit("agent_end");
 		vi.advanceTimersByTime(READ_INTERVAL_MS);
-		lineText(line);
-		await flushStatus();
+		expect(await paint(line)).toContain("*4");
 		expect(statusSummary).toHaveBeenCalledTimes(2);
-		expect(lineText(line)).toContain("*4");
 	});
 
 	it("re-reads git facts after a user command", async () => {
 		vi.useFakeTimers();
-		vi.spyOn(utils, "getProjectDir").mockReturnValue("/repo/head");
 		let branch = "before";
-		const repo = fakeRepo(
-			"/repo/head",
-			() => branch,
-			async () => ({ staged: 0, unstaged: 0, untracked: 0 }),
-		);
-		mockRepos({ "/repo/head": repo });
-		const line = statusLine(statusSession(), gitSegment);
-		lineText(line);
-		await flushStatus();
-		expect(lineText(line)).toContain("before");
-
+		const { line } = gitLine("/repo/head", () => branch);
+		expect(await paint(line)).toContain("before");
 		branch = "after";
 		line.refreshVcs();
 		// Right after the last read: the command's read waits out the interval.
 		vi.advanceTimersByTime(READ_INTERVAL_MS);
-		lineText(line);
-		await flushStatus();
-		expect(lineText(line)).toContain("after");
+		expect(await paint(line)).toContain("after");
 	});
 
 	it("drops the old repository's facts when the cwd moves", async () => {
 		let cwd = "/repo/a";
 		vi.spyOn(utils, "getProjectDir").mockImplementation(() => cwd);
-		const clean = async () => ({ staged: 0, unstaged: 0, untracked: 0 });
-		mockRepos({
-			"/repo/a": fakeRepo("/repo/a", "branch-a", clean),
-			"/repo/b": fakeRepo("/repo/b", "branch-b", clean),
-		});
-		const line = statusLine(statusSession(), gitSegment);
-		lineText(line);
-		await flushStatus();
-		expect(lineText(line)).toContain("branch-a");
+		const repos: Record<string, VcsRepo> = {
+			"/repo/a": gitRepo("/repo/a", () => refHead("branch-a")),
+			"/repo/b": gitRepo("/repo/b", () => refHead("branch-b")),
+		};
+		mockRepos(dir => repos[dir] ?? null);
+		const line = statusLine(statusSession(), gitBar);
+		expect(await paint(line)).toContain("branch-a");
 
 		cwd = "/repo/b";
 		line.invalidateVcs();
@@ -241,8 +148,6 @@ describe("status line VCS refresh", () => {
 		// A cwd without a repository shows no git facts.
 		cwd = "/no/repo";
 		line.invalidateVcs();
-		lineText(line);
-		await flushStatus();
-		expect(lineText(line)).not.toContain("branch-");
+		expect(await paint(line)).not.toContain("branch-");
 	});
 });

@@ -6,6 +6,20 @@ import { Overlays, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
 
+/** A transcript attached to a host whose `retired` set marks blocks already in scrollback. */
+function attachedTranscript() {
+	const transcript = new Transcript();
+	const retired = new Set<UiNode>();
+	let replays = 0;
+	transcript.attach({
+		retired: node => retired.has(node),
+		contentInHistory: () => false,
+		replayHistory: () => replays++,
+		redescribe: () => {},
+	});
+	return { transcript, retired, replays: () => replays };
+}
+
 describe("Transcript", () => {
 	it("wraps runs of compact blocks for Tern and packs them in the terminal", () => {
 		const transcript = new Transcript();
@@ -73,38 +87,22 @@ describe("Transcript", () => {
 	});
 
 	it("rebuilds scrollback once when removed blocks had rows there", () => {
-		const transcript = new Transcript();
-		const retired = new Set<UiNode>();
-		let replays = 0;
-		transcript.attach({
-			retired: node => retired.has(node),
-			contentInHistory: () => false,
-			replayHistory: () => replays++,
-			redescribe: () => {},
-		});
+		const { transcript, retired, replays } = attachedTranscript();
 		const blocks = ["a", "b", "c"].map(t => transcript.append(() => <text text={t} />));
 		retired.add(blocks[1]!.node);
 
 		expect(transcript.truncate(blocks[2]!)).toBe(true);
-		expect(replays).toBe(0);
+		expect(replays()).toBe(0);
 		expect(transcript.truncate(blocks[0]!, { replay: false })).toBe(false);
 		expect(transcript.length).toBe(2);
 		expect(transcript.truncate(blocks[0]!)).toBe(true);
-		expect(replays).toBe(1);
+		expect(replays()).toBe(1);
 		expect(transcript.length).toBe(0);
 		expect(blocks[0]!.node.disposed).toBe(true);
 	});
 
 	it("retains the kept blocks in one update of the region and replays scrollback once", () => {
-		const transcript = new Transcript();
-		const retired = new Set<UiNode>();
-		let replays = 0;
-		transcript.attach({
-			retired: node => retired.has(node),
-			contentInHistory: () => false,
-			replayHistory: () => replays++,
-			redescribe: () => {},
-		});
+		const { transcript, retired, replays } = attachedTranscript();
 		const blocks = ["a", "b", "c", "d", "e"].map(t => transcript.append(() => <text text={t} />));
 		retired.add(blocks[0]!.node);
 		retired.add(blocks[2]!.node);
@@ -120,11 +118,11 @@ describe("Transcript", () => {
 			retired.add(blocks[1]!.node);
 			transcript.retain(new Set([blocks[1]!, blocks[4]!]));
 			expect(seen).toEqual([5, 2]);
-			expect(replays).toBe(1);
+			expect(replays()).toBe(1);
 			dispose();
 		});
 		expect(transcript.blocks()).toEqual([blocks[1]!, blocks[4]!]);
-		expect(replays).toBe(1);
+		expect(replays()).toBe(1);
 		expect([0, 2, 3].map(i => blocks[i]!.node.disposed)).toEqual([true, true, true]);
 		expect(blocks[1]!.node.disposed).toBe(false);
 	});

@@ -68,7 +68,9 @@ pi-*.html
 .close_issue.sh
 
 # Generated files
+*.d.md.ts
 packages/coding-agent/export-assets/
+packages/coding-agent/src/export/html/viewer.generated.json
 packages/coding-agent/src/tools/browser/relay/extension.generated.json
 packages/natives/npm/
 /runs/

@@ -28,7 +28,7 @@ export interface TrialConfig {
 	thinking: ConfiguredThinkingLevel | undefined;
 	/** Text appended to the system prompt. */
 	appendSystemPrompt: string | undefined;
-	/** Handlebars text replacing the system prompt template. */
+	/** Template text replacing the system prompt. */
 	systemPromptTemplate: string | undefined;
 	/** Substitutions applied, in order, to every rendered prompt block (template, project block, appended text). */
 	rewrites: readonly PromptRewrite[];

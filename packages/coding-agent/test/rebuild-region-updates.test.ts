@@ -16,37 +16,37 @@ import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
 
-const usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-function assistantWithBash(command: string): AssistantMessage {
+function assistant(content: AssistantMessage["content"]): AssistantMessage {
 	return {
 		role: "assistant",
-		content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command } }],
+		content,
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
 		stopReason: "toolUse",
-		usage,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
 		timestamp: Date.now(),
 	};
 }
 
+const assistantWithBash = (command: string) =>
+	assistant([{ type: "toolCall", id: "call-1", name: "bash", arguments: { command } }]);
+
 /**
  * An in-place rebuild (compaction, `/shake`, a display setting change) replays the whole session
  * into the transcript. The drawn main region must update once for the replay, not once per
- * replayed block: in Tern every update walks the whole transcript, so a per-block update made a
- * rebuild quadratic in its length.
+ * replayed block (each Tern update walks the whole transcript, making rebuilds quadratic).
  *
- * A rebuild in the pre-streaming window after a submission (Ctrl+T or any other rebuild path)
- * must keep the optimistically painted user message: `startPendingSubmission` paints it before
- * `session.prompt(...)` appends it to the session entries, so the replay has no record of it.
+ * A rebuild in the pre-streaming window after a submission must keep the optimistically painted
+ * user message: `startPendingSubmission` paints it before `session.prompt(...)` appends it to the
+ * session entries, so the replay has no record of it.
  */
 describe("in-place transcript rebuild", () => {
 	let authStorage: AuthStorage;
@@ -64,8 +64,7 @@ describe("in-place transcript rebuild", () => {
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -93,6 +92,10 @@ describe("in-place transcript rebuild", () => {
 		resetSettingsForTest();
 	});
 
+	const setStreaming = (streaming: boolean) =>
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+	const blocks = (): readonly TranscriptBlock[] => mode.shell.transcript.blocks();
+
 	it("updates the main region once for the removal and the whole replay", () => {
 		for (let i = 0; i < 20; i++) {
 			session.sessionManager.appendMessage({ role: "user", content: `prompt ${i}`, timestamp: i + 1 });
@@ -117,79 +120,51 @@ describe("in-place transcript rebuild", () => {
 
 	it("keeps the optimistic user message in chat after rebuildChatFromMessages before streaming starts", () => {
 		const addMessageSpy = vi.spyOn(mode, "addMessageToChat");
-
 		mode.startPendingSubmission({ text: "hello world" });
 		expect(mode.optimisticUserMessageSignature).toBe("hello world\u00000");
-		expect(addMessageSpy).toHaveBeenCalledTimes(1);
-		expect(mode.shell.transcript.blocks().length).toBeGreaterThan(0);
-
-		// Pre-streaming rebuild: no streamingComponent yet, message is NOT in
-		// session entries yet, signature is still set.
 		expect(mode.streaming).toBeUndefined();
+
 		mode.rebuildChatFromMessages();
-		// Signature stays set until EventController processes user message_start.
+		// The signature stays set until EventController processes the user message_start,
+		// and the replay re-renders the message once.
 		expect(mode.optimisticUserMessageSignature).toBe("hello world\u00000");
-		// The replay must have re-rendered the user message: total addMessageToChat
-		// calls == initial optimistic add + 1 replay during rebuild.
 		expect(addMessageSpy).toHaveBeenCalledTimes(2);
-		const replayCall = addMessageSpy.mock.calls[1]?.[0];
-		expect(replayCall).toMatchObject({
+		expect(addMessageSpy.mock.calls[1]?.[0]).toMatchObject({
 			role: "user",
 			content: [{ type: "text", text: "hello world" }],
 			attribution: "user",
 		});
-		// Chat container is non-empty (the optimistic user message is back).
-		expect(mode.shell.transcript.blocks().length).toBeGreaterThan(0);
+		expect(blocks().length).toBeGreaterThan(0);
 	});
 
-	it("does not duplicate the user message once message_start has cleared the optimistic signature", () => {
+	it.each([
+		{
+			label: "once message_start has cleared the optimistic signature",
+			settle: () => {
+				// EventController#handleMessageStart confirmed the user message.
+				mode.optimisticUserMessageSignature = undefined;
+			},
+		},
+		// `cancelPendingSubmission` already rebuilds; a later rebuild must not resurrect it.
+		{ label: "after the submission is cancelled", settle: () => mode.cancelPendingSubmission() },
+	])("does not replay the user message $label", ({ settle }) => {
 		const addMessageSpy = vi.spyOn(mode, "addMessageToChat");
-
 		mode.startPendingSubmission({ text: "hello again" });
-		expect(addMessageSpy).toHaveBeenCalledTimes(1);
-
-		// Simulate EventController#handleMessageStart having confirmed the user
-		// message: signature is cleared, real session entry exists in the
-		// transcript path. `#pendingSubmittedInput` may still be alive (we are
-		// streaming) but the replay must NOT trigger.
-		mode.optimisticUserMessageSignature = undefined;
-
+		settle();
+		const calls = addMessageSpy.mock.calls.length;
 		mode.rebuildChatFromMessages();
-
-		// Only the initial optimistic add — no replay duplication.
-		expect(addMessageSpy).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not replay after the submission is cancelled", () => {
-		const addMessageSpy = vi.spyOn(mode, "addMessageToChat");
-
-		mode.startPendingSubmission({ text: "cancel me" });
-		expect(mode.optimisticUserMessageSignature).toBe("cancel me\u00000");
-		mode.cancelPendingSubmission();
-
-		// `cancelPendingSubmission` already rebuilds; after that, an explicit
-		// rebuild must not resurrect the cancelled message.
-		const callsAfterCancel = addMessageSpy.mock.calls.length;
-		mode.rebuildChatFromMessages();
-		expect(addMessageSpy).toHaveBeenCalledTimes(callsAfterCancel);
+		expect(addMessageSpy).toHaveBeenCalledTimes(calls);
 		expect(mode.optimisticUserMessageSignature).toBeUndefined();
 	});
 
 	/**
-	 * A rebuild while the LLM is still streaming (`/shake`, snap-compaction) clears the transcript and
-	 * replays only committed `state.messages`. The in-flight `streamMessage` and its pending tool calls
-	 * live outside `state.messages` until `message_end`, so the rebuild snapshots the live components,
-	 * re-appends them after the replay, and restores `pendingTools` so streaming continues into the
-	 * same on-screen components.
+	 * A rebuild while the LLM is still streaming (`/shake`, snap-compaction) replays only committed
+	 * `state.messages`. The in-flight `streamMessage` and its pending tool calls live outside them
+	 * until `message_end`, so the rebuild re-appends the live components after the replay and
+	 * restores `pendingTools` so streaming continues into the same on-screen components.
 	 */
 	describe("mid-stream rebuild preserves the in-flight assistant turn", () => {
-		/** The transcript's blocks. */
-		const blocks = (): readonly TranscriptBlock[] => mode.shell.transcript.blocks();
-
-		function makeStreamingFixture(streaming = true): {
-			streamingComponent: AssistantView;
-			pendingTool: PendingTool;
-		} {
+		function makeStreamingFixture(streaming = true): { streamingComponent: AssistantView; pendingTool: PendingTool } {
 			const streamingComponent = mode.presentAssistant();
 			const pendingTool = mode.presentToolCall({
 				name: "bash",
@@ -201,21 +176,12 @@ describe("in-place transcript rebuild", () => {
 			mode.streaming = streamingComponent;
 			mode.streamingMessage = assistantWithBash("echo hi");
 			mode.pendingTools.set("call-1", pendingTool);
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+			setStreaming(streaming);
 			return { streamingComponent, pendingTool };
 		}
 
 		async function startRead(toolCallId: string, file: string): Promise<string> {
-			const message: AssistantMessage = {
-				role: "assistant",
-				content: [{ type: "toolCall", id: toolCallId, name: "read", arguments: { path: file } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage,
-				timestamp: Date.now(),
-			};
+			const message = assistant([{ type: "toolCall", id: toolCallId, name: "read", arguments: { path: file } }]);
 			const entryId = session.sessionManager.appendMessage(message);
 			await mode.eventController.handleEvent({ type: "message_start", message });
 			await mode.eventController.syncAssistantMessage(message);
@@ -248,8 +214,10 @@ describe("in-place transcript rebuild", () => {
 			});
 		}
 
+		const occurrences = (pattern: RegExp) => transcriptText(mode.shell).match(pattern)?.length ?? 0;
+
 		it("shows subsequent read-only replies after mid-turn snap-compaction", async () => {
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			setStreaming(true);
 			const firstKeptEntryId = await startRead("before", "before-compaction.ts");
 			await finishRead("before");
 			session.sessionManager.appendCompaction("Earlier history", undefined, firstKeptEntryId, 425_000, {
@@ -263,27 +231,23 @@ describe("in-place transcript rebuild", () => {
 				aborted: false,
 				willRetry: false,
 			});
-
 			await startRead("after", "after-compaction.ts");
 			await finishRead("after");
 
-			const rendered = transcriptText(mode.shell);
-			expect(rendered.match(/before-compaction\.ts/g)).toHaveLength(1);
-			expect(rendered.match(/after-compaction\.ts/g)).toHaveLength(1);
+			expect(occurrences(/before-compaction\.ts/g)).toBe(1);
+			expect(occurrences(/after-compaction\.ts/g)).toBe(1);
 		});
 
 		it("keeps pending and subsequent reads in the same visible group across a rebuild", async () => {
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			setStreaming(true);
 			await startRead("pending", "pending-read.ts");
-
 			mode.rebuildChatFromMessages();
 			await finishRead("pending");
 			await startRead("next", "next-read.ts");
 			await finishRead("next");
 
-			const rendered = transcriptText(mode.shell);
-			expect(rendered.match(/pending-read\.ts/g)).toHaveLength(1);
-			expect(rendered.match(/next-read\.ts/g)).toHaveLength(1);
+			expect(occurrences(/pending-read\.ts/g)).toBe(1);
+			expect(occurrences(/next-read\.ts/g)).toBe(1);
 			const groups = blocks().filter(block => {
 				const entry = mode.transcriptEntry(block);
 				return entry?.kind === "tool" && entry.tool.group !== undefined;
@@ -292,48 +256,32 @@ describe("in-place transcript rebuild", () => {
 			expect(mode.pendingTools.size).toBe(0);
 		});
 
-		it("keeps the streaming assistant component attached after a mid-stream rebuild", () => {
-			const { streamingComponent } = makeStreamingFixture();
-
-			mode.rebuildChatFromMessages();
-
-			expect(blocks()).toContain(streamingComponent.block);
-			expect(mode.streaming).toBe(streamingComponent);
-		});
-
-		it("routes later streamed tool-call deltas into the preserved on-screen component", async () => {
-			const { pendingTool } = makeStreamingFixture();
+		it("re-appends the live components after the replay and routes later deltas into them", async () => {
+			const { streamingComponent, pendingTool } = makeStreamingFixture();
 			const updateArgs = vi.spyOn(pendingTool, "updateArgs");
 
 			mode.rebuildChatFromMessages();
+			expect(mode.streaming).toBe(streamingComponent);
+			const streamingIdx = blocks().indexOf(streamingComponent.block);
+			expect(streamingIdx).toBeGreaterThanOrEqual(0);
+			expect(blocks().indexOf(pendingTool.block)).toBeGreaterThan(streamingIdx);
+
 			await mode.eventController.handleEvent({
 				type: "message_update",
 				message: assistantWithBash("echo after"),
 			} as AgentSessionEvent);
-
 			expect(mode.pendingTools.get("call-1")).toBe(pendingTool);
 			expect(updateArgs).toHaveBeenCalledWith({ command: "echo after" }, "call-1");
 		});
 
-		it("re-appends in-flight components after the historical replay (live tail order)", () => {
-			const { streamingComponent, pendingTool } = makeStreamingFixture();
-
-			mode.rebuildChatFromMessages();
-
-			const children = blocks();
-			const streamingIdx = children.indexOf(streamingComponent.block);
-			const pendingIdx = children.indexOf(pendingTool.block);
-			expect(streamingIdx).toBeGreaterThanOrEqual(0);
-			expect(pendingIdx).toBeGreaterThan(streamingIdx);
-		});
-
 		it("keeps text streamed after a tool call attached across a mid-stream rebuild", async () => {
 			const toolCall = assistantWithBash("echo hi").content[0]!;
-			const reply: AssistantMessage = {
-				...assistantWithBash("echo hi"),
-				content: [{ type: "text", text: "Before the call." }, toolCall, { type: "text", text: "After the call." }],
-			};
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			const reply = assistant([
+				{ type: "text", text: "Before the call." },
+				toolCall,
+				{ type: "text", text: "After the call." },
+			]);
+			setStreaming(true);
 			Object.defineProperty(session.agent.state, "streamMessage", { configurable: true, value: reply });
 			await mode.eventController.handleEvent({ type: "message_start", message: reply } as AgentSessionEvent);
 			await mode.eventController.handleEvent({ type: "message_update", message: reply } as AgentSessionEvent);
@@ -346,14 +294,14 @@ describe("in-place transcript rebuild", () => {
 			if (!segment) throw new Error("expected a block drawing the post-tool text");
 
 			mode.rebuildChatFromMessages();
-
 			expect(blocks()).toContain(segment);
 			expect(blocks().filter(drawsAfter)).toHaveLength(1);
 		});
 
 		it("keeps a backgrounded Bash card above later committed replies after a mid-turn rebuild", async () => {
 			const call = assistantWithBash("run benchmark");
-			const result: ToolResultMessage = {
+			session.sessionManager.appendMessage(call);
+			session.sessionManager.appendMessage({
 				role: "toolResult",
 				toolCallId: "call-1",
 				toolName: "bash",
@@ -361,16 +309,13 @@ describe("in-place transcript rebuild", () => {
 				details: { async: { state: "running", jobId: "bash-1", type: "bash" } },
 				isError: false,
 				timestamp: call.timestamp + 1,
-			};
-			session.sessionManager.appendMessage(call);
-			session.sessionManager.appendMessage(result);
+			});
 			session.sessionManager.appendMessage({
 				...call,
 				content: [{ type: "text", text: "Later committed reply" }],
 				stopReason: "stop",
 				timestamp: call.timestamp + 2,
 			});
-
 			const update = (
 				text: string,
 				state: "running" | "completed",
@@ -386,12 +331,11 @@ describe("in-place transcript rebuild", () => {
 			});
 			vi.spyOn(session, "activeToolExecutionUpdates").mockReturnValue([update("First benchmark sample", "running")]);
 			mode.rebuildChatFromMessages();
-
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			setStreaming(true);
 			mode.rebuildChatFromMessages();
 			const shown = () => transcriptText(mode.shell);
 			expect(shown()).toMatch(/First benchmark sample[\s\S]*Later committed reply/);
-			expect(shown().match(/run benchmark/g)).toHaveLength(1);
+			expect(occurrences(/run benchmark/g)).toBe(1);
 
 			await mode.eventController.handleEvent(update("Final benchmark sample", "completed"));
 			expect(shown()).toMatch(/Final benchmark sample[\s\S]*Later committed reply/);
@@ -411,24 +355,16 @@ describe("in-place transcript rebuild", () => {
 					agent: { state: {} },
 				}),
 			});
-
 			mode.rebuildChatFromMessages();
-
 			expect(blocks()).toContain(streamingComponent.block);
 			expect(blocks()).toContain(pendingTool.block);
 			expect(mode.pendingTools.get("call-1")).toBe(pendingTool);
 		});
 
-		it("does not preserve in-flight tracking when the session is idle (post-stream rebuilds reset cleanly)", () => {
-			const streamingComponent = mode.presentAssistant();
-			mode.streaming = streamingComponent;
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
-
+		it("discards the stale streaming view when the session is idle", () => {
+			// Idle rebuilds (resume, /compact post-flush, theme overlay close) redraw purely from committed messages.
+			const { streamingComponent } = makeStreamingFixture(false);
 			mode.rebuildChatFromMessages();
-
-			// Idle rebuilds (resume, /compact post-flush, theme overlay close) treat
-			// the streaming view as stale UI to discard — the chat must be redrawn
-			// purely from committed messages.
 			expect(blocks()).not.toContain(streamingComponent.block);
 		});
 	});
