@@ -155,7 +155,7 @@ test("only hash tokens and diffstat bars receive paint, not neighboring prose", 
 	}
 });
 
-test("hunk lengths and preview cuts independently bound changed rows", () => {
+test("hunk lengths, output ownership and preview cuts independently bound changed rows", () => {
 	for (const args of [
 		["old", "new"],
 		["-u", "-old", "new"],
@@ -170,7 +170,7 @@ test("hunk lengths and preview cuts independently bound changed rows", () => {
 			for (const context of [0, 1]) {
 				const range = (n: number) => (n === 1 ? "10" : `10,${n}`);
 				const hunk = `@@ -${range(context + removed)} +${range(context + added)} @@ function`;
-				// `paired`: one row replaced by one, so their differing words are marked.
+				// `paired`: both rows of a one-for-one replacement are in the range, so their differing words are marked.
 				const patch = (paired: boolean): TspText[] => {
 					const changed = (mark: string, s: string): TspText =>
 						paired
@@ -200,6 +200,17 @@ test("hunk lengths and preview cuts independently bound changed rows", () => {
 					["git", "diff", "-U1"],
 				]) {
 					checkRows(argv, patch(removed === 1 && added === 1), 2 + context);
+					// A range beginning inside the hunk cannot borrow a preceding writer's headers.
+					checkRows(argv, patch(false).map(raw), 0, 2);
+					// Ending the producer range mid-hunk must leave the rest raw, and its first change unpaired.
+					const cut = 3 + context + 1;
+					checkRows(
+						argv,
+						patch(false).map((row, i) => (i < cut ? row : raw(row))),
+						0,
+						0,
+						cut,
+					);
 				}
 			}
 		}

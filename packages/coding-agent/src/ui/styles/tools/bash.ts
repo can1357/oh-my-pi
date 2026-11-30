@@ -7,7 +7,7 @@
  * service state, exit code. A call still waiting is tinted and accent-ruled;
  * a settled run is ruled by its outcome.
  *
- * Reads the run box (`code#input`, `ansi#output`) and {@link BashTerm}.
+ * Reads the run box (input and output by key) and {@link BashTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -161,9 +161,15 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 		cards.push(...toolCommandRows(child, cx, frameInner(width), expanded));
 	}
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
-	const printed = nodeText(findChild(node, "output"));
-	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
-	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
+	const outputNode = run?.children().find(child => child.key() === "output");
+	const printed = nodeText(outputNode);
+	const drawn = resultPictures(node, cx).length;
+	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, drawn);
+	let outputLines: string[] = [];
+	if (output.trim().length > 0) {
+		const styled = output === printed ? styledBashRows(outputNode, theme) : undefined;
+		outputLines = styled ?? ansiLines(output).map(line => theme.fg("toolOutput", line));
+	}
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
 	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));

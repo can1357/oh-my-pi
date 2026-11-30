@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { bashArgvOutputFormat, bashLineFilter } from "../../../../src/ui/tools/bash-output/classify";
 import type { SelectedLinesOutput } from "../../../../src/ui/tools/bash-output/file";
 import { JSON_OUTPUT } from "../../../../src/ui/tools/bash-output/json";
-import { bashOutputFormat } from "../../../../src/ui/tools/bash-output/source";
+import { bashOutputFormat, isBashReaderCommandSource } from "../../../../src/ui/tools/bash-output/source";
 
 /** Selected source lines: each row is colored without its neighbors. rg's operand may name a directory. */
 const lines = (language: string, operand?: string): SelectedLinesOutput => ({ kind: "lines", language, operand });
@@ -103,6 +103,30 @@ test("classifies already-expanded argv without interpreting shell text", () => {
 	expect(bashArgvOutputFormat(["cat", "main.ts", "2>/dev/null"])).toBeUndefined();
 	expect(bashLineFilter(["head", "-n", "2"])).toEqual({ rows: "keep", limit: true });
 	expect(bashLineFilter(["head", "-n", "2", "file"])).toBeUndefined();
+});
+
+test.each(['rg -n "$pattern" "${files[@]}" 2>/dev/null', "cat src/*.ts", "grep -F '$(literal)' \"$file\""])(
+	"accepts an expansion only with execution evidence: %s",
+	source => {
+		expect(isBashReaderCommandSource(source)).toBe(true);
+		expect(bashOutputFormat(source)).toBeUndefined();
+	},
+);
+
+test.each([
+	'cat "$file" > out',
+	'cat "$file" 2>/dev/null < input',
+	'cat "$file" 2>>/dev/null',
+	'cat "$file" 2>"$null"',
+	'cat "$file" 2>&1',
+	'cat "$file"\\ 2>/dev/null',
+	'FOO=bar cat "$file"',
+	'cat "$(echo "$file")"',
+	"cat <(pwd)",
+	'cat "$file" | head',
+	'cat "$file" && echo done',
+])("rejects an unproven trace stage: %s", source => {
+	expect(isBashReaderCommandSource(source)).toBe(false);
 });
 
 test.each([

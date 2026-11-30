@@ -48,6 +48,25 @@ test("Git global options, blobs and pathspecs don't change how filenames are int
 		expect(format(["git", ...args])).toBeUndefined();
 });
 
+test("each git show writer's rows stay plain when Git listed a tree, and keep the blob's grammar otherwise", () => {
+	const blob = format(["git", "show", "HEAD:src.ts"]);
+	if (typeof blob !== "object" || blob.kind !== "git-blob") throw new Error("expected a blob");
+	const listing = ["tree HEAD:src.ts", "", "a.py", "lib/"];
+	const source = "export const a = 1;";
+	const { rows } = styledBashOutput(
+		[...listing, source].join("\n"),
+		{
+			kind: "traced",
+			ranges: [
+				{ first: 0, end: 4, format: blob },
+				{ first: 4, end: 5, format: blob },
+			],
+		},
+		undefined,
+	);
+	expect(rows).toEqual([...listing, highlightSpans(source, "typescript")[0]!]);
+});
+
 test("single-line date formats retain just the hash style", () => {
 	for (const [args, hash, tail] of [
 		[["log", "--reverse", "--format=%h %ad %s", "--date=short"], "abcd123", " 2026-04-23 message"],
