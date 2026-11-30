@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
@@ -11,12 +15,6 @@
 
 ### Fixed
 
-- Bundled intelligence scores and speeds now match the current catalog: rows that kept scores from an earlier intelligence index (such as OpenRouter's and Vercel AI Gateway's Claude Fable 5.1) take the current ones, and output speeds are filled again.
-
-- Fixed LiteLLM discovery inventing a generic effort ladder: models now offer exactly the levels a deployment declares in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
-- Fixed Bedrock Grok 4.6 and 4.7 requests failing with HTTP 400 on `temperature`, which left session titles untitled ([#13730](https://github.com/can1357/oh-my-pi/issues/13730)) ([#19963](https://github.com/can1357/oh-my-pi/pull/19963) by [@JamieJ5926](https://github.com/JamieJ5926))
-
-- Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 - Fixed LiteLLM models that are missing from LiteLLM's cost map losing native tool calling. With `tools.format: auto`, these models now keep receiving native `tools` ([#21061](https://github.com/can1357/oh-my-pi/issues/21061)).
 - Fixed LiteLLM models offering a generic set of reasoning effort levels. Models now offer only the levels declared in `model_info.reasoning_effort_levels`, and declaring `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
 - Fixed outdated intelligence scores and missing output speeds in the bundled catalog, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway.
