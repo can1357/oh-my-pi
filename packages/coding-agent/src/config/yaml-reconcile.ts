@@ -2,9 +2,12 @@ import {
 	type Document,
 	isAlias,
 	isMap,
+	isPair,
 	isScalar,
+	isSeq,
 	parseDocument,
 	type Pair,
+	Scalar,
 	stringify,
 	visit,
 	type YAMLMap,
@@ -92,8 +95,8 @@ function spliceMap(
 	const lastKey = isScalar(last.key) ? String(last.key.value) : undefined;
 	const anchor = anchorOf(last);
 	if (lastKey === undefined || after[lastKey] === undefined || anchor === undefined) return false;
-	const keyStart = isScalar(last.key) ? (last.key.range?.[0] ?? 0) : 0;
-	if (isScalar(last.value) && /[\r\n]/.test(source.slice(keyStart, anchor))) return false;
+	// A keep-chomped block scalar owns the blank lines after it, which the insertion would land in front of.
+	if (hasBlockScalar(last.value)) return false;
 	const lines: string[] = [];
 	const pad = " ".repeat(column);
 	for (const key of added) {
@@ -205,6 +208,17 @@ function hasAnchorsOrAliases(doc: Document): boolean {
 }
 
 /** Offset where the pair's text ends: its value, or its key when the value is empty. */
+/** Whether a block scalar (| or >) is in the node: its text runs past its last line, so a splice cannot end at it. */
+function hasBlockScalar(node: unknown): boolean {
+	if (isScalar(node)) return node.type === Scalar.BLOCK_LITERAL || node.type === Scalar.BLOCK_FOLDED;
+	if (isMap(node) || isSeq(node)) {
+		return node.items.some(item =>
+			isPair(item) ? hasBlockScalar(item.key) || hasBlockScalar(item.value) : hasBlockScalar(item),
+		);
+	}
+	return false;
+}
+
 function anchorOf(pair: Pair): number | undefined {
 	if (pair.value === null || pair.value === undefined) return isScalar(pair.key) ? pair.key.range?.[1] : undefined;
 	return endOf(pair.value);
