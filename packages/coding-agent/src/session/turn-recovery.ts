@@ -457,6 +457,8 @@ export class TurnRecovery {
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
+	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
+	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
@@ -882,6 +884,24 @@ export class TurnRecovery {
 		return this.#maybeRestoreRetryFallbackPrimary();
 	}
 
+	/**
+	 * When the provider said its usage limit lifts, from the newest usage-limit failure on
+	 * `provider`: the error's retry-after hint (merged with the stored credential block) or the
+	 * usage report's window reset. Undefined once that moment passed or when only a guess exists.
+	 */
+	usageLimitResetAt(provider: string, nowMs = Date.now()): number | undefined {
+		const at = this.#usageLimitResetAt.get(provider);
+		return at !== undefined && at > nowMs ? at : undefined;
+	}
+
+	#noteUsageLimitResetAt(provider: string, parsedRetryAfterMs: number | undefined, outcome: UsageLimitOutcome): void {
+		const at =
+			parsedRetryAfterMs !== undefined
+				? (outcome.blockedUntilMs ?? Date.now() + parsedRetryAfterMs)
+				: outcome.reportResetAtMs;
+		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
+	}
+
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
@@ -932,7 +952,7 @@ export class TurnRecovery {
 							signal: bookkeepingTimeout,
 						},
 					);
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: outcome.switched,
 						retryAfterMs,
 						retryAtMs: outcome.retryAtMs,
@@ -941,9 +961,11 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: false,
 						retryAfterMs,
 						retryAtMs: undefined,
@@ -952,6 +974,8 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				}
 			})();
 			this.#usageLimitOutcomes.set(message, recorded);
