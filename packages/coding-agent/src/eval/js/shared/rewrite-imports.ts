@@ -148,8 +148,10 @@ const FRAME_MAX_LINE_WIDTH = 120;
 
 // Babel reasons for the first error when a template's early close leaves a name in the source.
 const EARLY_CLOSE_REASONS = new Set(["MissingSemicolon", "UnexpectedToken"]);
+// A name Babel may read after the backtick, unicode escapes included; and its plain run, which the cut keeps.
 const IDENTIFIER_NAME =
 	/(?:[\p{ID_Start}$_]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))(?:[\p{ID_Continue}$]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))*/uy;
+const PLAIN_IDENTIFIER = /[\p{ID_Start}$_][\p{ID_Continue}$]*/uy;
 
 /**
  * Babel's first syntax error in `code`, without error recovery: its index and reason code.
@@ -179,11 +181,13 @@ async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const at = code.lastIndexOf("`", first.index - 1);
 	if (at < 0 || at >= first.index) return undefined;
 	IDENTIFIER_NAME.lastIndex = at + 1;
-	const name = IDENTIFIER_NAME.exec(code)?.[0];
-	if (name === undefined) return undefined;
+	if (IDENTIFIER_NAME.exec(code) === null) return undefined;
 	if (first.index === at + 1) return EARLY_CLOSE_REASONS.has(first.reasonCode) ? at : undefined;
-	// The tokenizer choked inside the name, so the cell cut off after that name must fail at the backtick's follower.
-	const cut = await firstSyntaxError(code.slice(0, at + 1 + name.length));
+	// The tokenizer choked inside the name. The cell cut off after its plain run must fail at the follower.
+	PLAIN_IDENTIFIER.lastIndex = at + 1;
+	const plain = PLAIN_IDENTIFIER.exec(code)?.[0];
+	if (plain === undefined) return undefined;
+	const cut = await firstSyntaxError(code.slice(0, at + 1 + plain.length));
 	return cut?.index === at + 1 && EARLY_CLOSE_REASONS.has(cut.reasonCode) ? at : undefined;
 }
 
