@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction summaries now use bounded reconnect-length retries, recovering split history and turn-prefix requests independently instead of repeating a successful sibling summary ([#21137](https://github.com/can1357/oh-my-pi/pull/21137) by [@Maziar123](https://github.com/Maziar123)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed
