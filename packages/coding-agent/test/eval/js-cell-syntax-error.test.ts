@@ -424,6 +424,11 @@ describe("cell syntax error position", () => {
 		expect(message).toContain("The backtick at line 1, column 13 closes the template literal before it");
 	});
 
+	it("keeps the early-close hint when a space precedes an accepted follower's terminator", async () => {
+		const message = (await diagnoseCellSyntaxError("const a = `x`in ;\n`;"))?.message;
+		expect(message).toContain("The backtick at line 1, column 13 closes the template literal before it");
+	});
+
 	it("hints a tagged template whose early close is followed by an escape only a tag accepts", async () => {
 		const message = (await diagnoseCellSyntaxError("const s = String.raw`x`b\\u{110000}`;"))?.message;
 		expect(message).toContain("The backtick at line 1, column 23 closes the template literal before it");
