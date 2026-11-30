@@ -1145,8 +1145,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	#showTapeSheet(open: boolean): void {
 		if (!open) {
 			const handle = this.#tapeSheetHandle;
+			if (!handle) return;
 			this.#tapeSheetHandle = undefined;
-			handle?.close();
+			handle.close();
+			// The keys go back to the composer, as when the sheet closes from outside: what held them when
+			// it opened can be undescribed by now (the list a typed `/hub` showed), and Tern then has no
+			// field to type into.
+			this.#selectorController.focusActiveEditorArea();
 			return;
 		}
 		if (this.#tapeSheetHandle) return;
