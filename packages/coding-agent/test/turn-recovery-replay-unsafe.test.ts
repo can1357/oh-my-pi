@@ -6,6 +6,7 @@ import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -166,6 +167,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		streamingEditAbortTriggered: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
+		sessionGeneration: () => 0,
 		sessionId: () => "test-session",
 		emitSessionEvent: async () => {},
 		scheduleAgentContinue: () => {},
@@ -212,7 +214,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	afterEach(() => mock.restore());
 
 	describe("fallback application races", () => {
-		function fallbackSetup(blockOn: "reconcile" | "event") {
+		function fallbackSetup(blockOn: "reconcile" | "event", fallback: Model = mini) {
 			const state = {
 				active: model,
 				modelChanges: [] as string[],
@@ -234,7 +236,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			host.setThinkingLevel = level => state.thinking.push(level);
 			host.setModelWithProviderSessionReset = async next => {
 				state.active = next;
-				if (blockOn === "reconcile" && next.id === mini.id) await block();
+				if (
+					blockOn === "reconcile" &&
+					next.provider === fallback.provider &&
+					next.id === fallback.id
+				) {
+					await block();
+				}
 			};
 			host.emitSessionEvent = async event => {
 				state.events.push(event.type);
@@ -243,7 +251,12 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			const controller = new AbortController();
 			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
 				"default",
-				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
 				SONNET,
 				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
 			);
@@ -259,15 +272,35 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(state).toMatchObject({ active: model, modelChanges: [], events: [] });
 		});
 
-		it("does not commit a fallback superseded during model reconciliation", async () => {
-			const { state, entered, release, applying } = fallbackSetup("reconcile");
-			const selected = { ...mini, baseUrl: "https://user-selected-route.example" };
-			await entered;
-			state.active = selected;
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
-		});
+		it.each(["endpoint", "API", "wire model", "upstream"] as const)(
+			"does not commit a fallback whose %s changes during model reconciliation",
+			async targetPart => {
+				const fallback =
+					targetPart === "upstream"
+						? modelRegistry.find("openrouter", "z-ai/glm-4.7")
+						: mini;
+				if (!fallback) throw new Error("Expected bundled fallback race model");
+				const selected: Model | undefined =
+					targetPart === "endpoint"
+						? { ...fallback, baseUrl: "https://user-selected-route.example" }
+						: targetPart === "API"
+							? {
+									...fallback,
+									api: fallback.api === "openai-responses" ? "openai-completions" : "openai-responses",
+								}
+							: targetPart === "wire model"
+								? { ...fallback, requestModelId: "user-selected-model" }
+								: parseModelPattern(`${fallback.provider}/${fallback.id}@user-selected-upstream`, [fallback])
+										.model;
+				if (!selected) throw new Error("Expected selected fallback race model");
+				const { state, entered, release, applying } = fallbackSetup("reconcile", fallback);
+				await entered;
+				state.active = selected;
+				release();
+				expect(await applying).toBe(false);
+				expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
+			},
+		);
 
 		it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
 			const { state, entered, release, controller, applying } = fallbackSetup("event");
