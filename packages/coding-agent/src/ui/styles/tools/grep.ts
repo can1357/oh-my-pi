@@ -23,37 +23,39 @@ const EXPANDED_ROWS = 24;
 /** A group's rows: its path, then `*N│` / ` N│` rows. */
 function groupItem(
 	cx: PaintContext,
-	term: GrepTerm,
+	{ links, headerlessFile }: GrepTerm,
 	group: GrepGroup,
 	compact: boolean,
 	marked: boolean,
 ): { readonly rows: string[]; readonly matches: number } {
 	const theme = cx.theme;
-	// A headerless group is the single searched file's.
-	const links = term.links;
-	const owner = group.path ?? links?.scope;
-	const file = group.path ?? term.file ?? owner;
-	const lines = compact && marked ? group.lines.filter(line => line.match) : group.lines;
-	const lang = file ? languageFromPath(file) : undefined;
-	const code =
-		lang && supportsLanguage(lang)
-			? highlightCode(lines.map(line => replaceTabs(line.text)).join("\n"), lang, theme)
-			: undefined;
+	const owner = group.path ?? links?.scope ?? headerlessFile;
+	const lang = languageFromPath(group.path ?? headerlessFile ?? "");
+	const highlight = lang && supportsLanguage(lang);
+	const { lines } = group;
 	const rows: string[] = group.path ? [groupedLink(cx, links, owner, pathText(theme, group.path))] : [];
 	let matches = 0;
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i]!;
-		if (line.match || !marked) matches++;
-		const prefix = theme.fg("muted", line.prefix);
-		rows.push(
-			groupedLink(
-				cx,
-				links,
-				owner,
-				`${prefix}${code ? code[i]! : theme.fg("muted", replaceTabs(line.text))}`,
-				line.line,
-			),
-		);
+	for (let first = 0; first < lines.length;) {
+		let end = first + 1;
+		let code: string[] | undefined;
+		if (highlight) {
+			// Gaps may hide a closing delimiter. Only adjacent source lines share lexer state.
+			let source = lines[first]!.text;
+			while (end < lines.length && lines[end]!.line === lines[end - 1]!.line + 1) {
+				source += `\n${lines[end]!.text}`;
+				end++;
+			}
+			code = highlightCode(source, lang, theme);
+		}
+		for (let i = first; i < end; i++) {
+			const line = lines[i]!;
+			if (line.match || !marked) matches++;
+			else if (compact) continue;
+			const prefix = theme.fg("muted", line.prefix);
+			const text = code ? code[i - first]! : theme.fg("muted", line.text);
+			rows.push(groupedLink(cx, links, owner, prefix + replaceTabs(text), line.line));
+		}
+		first = end;
 	}
 	return { rows, matches };
 }
