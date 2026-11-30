@@ -174,6 +174,7 @@ const STATEMENT_FOLLOWERS = [
 	"\\u0062",
 	"\\u{62}",
 	"b\\u0020",
+	"\\u0062\\u0020",
 ];
 
 // A template followed by a continuation the grammar accepts, by a name after a space, or by a name on the next line. No early close.
