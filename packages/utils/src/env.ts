@@ -4,7 +4,6 @@ import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from
 import { dotenvFileNames, foldEnvName, isSafeEnvValue, parseEnvFile, readLaunchEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
-export { isSafeEnvValue, isValidEnvName, parseEnvFile } from "./launch-env";
 export * from "./test-runtime";
 export * from "./worker-host";
 

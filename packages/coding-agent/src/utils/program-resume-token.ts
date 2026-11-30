@@ -46,11 +46,8 @@ function parseResumePrefix(raw: string): string[] | undefined {
 		return undefined;
 	}
 	if (!Array.isArray(value) || value.length === 0) return undefined;
-	const words: string[] = [];
-	for (const word of value as unknown[]) {
-		if (typeof word !== "string" || hasControlChar(word)) return undefined;
-		words.push(word);
-	}
+	const words: unknown[] = value;
+	if (!words.every((word): word is string => typeof word === "string" && !hasControlChar(word))) return undefined;
 	return isValidProgram(words[0]) ? words : undefined;
 }
 

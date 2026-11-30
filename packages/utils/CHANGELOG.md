@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine: `{% if %}`, `{% for %}`, `{{ value | filter }}`; `prompt.registerHelper`, partials and `{{{ }}}` are gone, a value that is `undefined` throws unless the render is lenient, and interpolated values are no longer reformatted.
+- Moved `parseEnvFile`, `isValidEnvName` and `isSafeEnvValue` to `@oh-my-pi/pi-utils/launch-env`; the package root and `@oh-my-pi/pi-utils/env` no longer export them ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ### Added
 
