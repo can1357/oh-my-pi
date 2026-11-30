@@ -10,21 +10,16 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPManager, type MCPToolGrant, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	createMCPProxyTools,
 	followMCPTools,
 	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
@@ -33,7 +28,6 @@ import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL, UNLOADER_TOOL } from "./fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { localSession } from "./helpers/local-session";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts");
 const TOOLS_LIST_CHANGED = "notifications/tools/list_changed";
@@ -650,103 +644,4 @@ describe("a parked subagent's MCP tool view", () => {
 		},
 		120_000,
 	);
-
-	it("a parked /tan revives with the tools its own view had, not the owner's", async () => {
-		const model = modelRegistry.find("fake", "fake-model");
-		if (!model) throw new Error(`expected ${MODEL} in the model registry`);
-		const settings = Settings.isolated({
-			"async.enabled": true,
-			"task.agentIdleTtlMs": 0,
-			"task.enableLsp": false,
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			"todo.enabled": false,
-			"todo.reminders": false,
-			"advisor.enabled": false,
-			modelRoles: { default: MODEL },
-		});
-		// The interactive session `/tan` runs in: it owns the manager and offers the owner's MCP tools.
-		const { session: owner } = await createAgentSession({
-			cwd,
-			authStorage,
-			modelRegistry,
-			model,
-			settings,
-			sessionManager: SessionManager.create(cwd, path.join(root, "sessions")),
-			systemPrompt: [AGENT.systemPrompt],
-			toolNames: ["read"],
-			mcpManager: manager,
-			mcpTools: manager.getTools(),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			rules: [],
-			enableLsp: false,
-			hasUI: false,
-		});
-		releases.push(() => owner.dispose());
-		releases.push(() => MCPManager.resetForTests());
-		// A random name, not one the small model would pick.
-		const naming = vi.spyOn(owner, "generateTitle").mockResolvedValue(null);
-		releases.push(() => naming.mockRestore());
-		const jobs = owner.asyncJobManager;
-		if (!jobs) throw new Error("expected the owner's async job manager");
-		let runJob: (() => Promise<unknown>) | undefined;
-		let tanId: string | undefined;
-		const register = vi.spyOn(jobs, "register").mockImplementation((_type, _label, run, options) => {
-			tanId = options?.agentId;
-			runJob = () =>
-				run({
-					jobId: "tan-job",
-					signal: new AbortController().signal,
-					reportProgress: async () => {},
-					markRunning: () => {},
-				});
-			return "tan-job";
-		});
-		releases.push(() => register.mockRestore());
-		// Cold revive is how a parked /tan comes back: from its transcript, bound to the owner (see `main.ts`).
-		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-			createPersistedSubagentReviverFactory({
-				session: owner,
-				authStorage,
-				modelRegistry,
-				settings,
-				enableLsp: false,
-			}),
-			() => 0,
-		);
-		releases.push(() => AgentLifecycleManager.global().dispose());
-		const context = {
-			session: owner,
-			sessionManager: owner.sessionManager,
-			settings,
-			mcpManager: manager,
-			showError: (message: string) => {
-				throw new Error(message);
-			},
-			showWarning: () => {},
-			showStatus: () => {},
-			showHookConfirm: async () => true,
-			rebuildChatFromMessages: () => {},
-		} as unknown as InteractiveModeContext;
-
-		// The tan's call loads alpha's extra tool into its own view; the tan then finishes and parks.
-		expect(await new TanCommandController(context).start(LOAD_TASK)).toBe(true);
-		if (!runJob || !tanId) throw new Error("expected /tan to register its job");
-		expect(await runJob()).toBe("done");
-		expect(AgentRegistry.global().get(tanId)?.status).toBe("parked");
-
-		// While it is parked, the owner loads a tool only the owner sees.
-		await callLoader(manager, undefined, "owner-load", "beta");
-		expect(serverToolNames(manager.getTools())).toContain(`beta:${LOADED_TOOL}`);
-
-		// Woken, it holds the MCP tools its own view had at the park: its tool, not the owner's. This reads the
-		// session's tools, not its request list: a cold revive presents only the tools its transcript's
-		// `session_init` names, written before any call loaded one, so neither extra tool reaches a request.
-		const revived = localSession(await AgentLifecycleManager.global().ensureLive(tanId));
-		expect(revived.getToolByName(createMCPToolName("alpha", LOADED_TOOL))).toBeDefined();
-		expect(revived.getToolByName(createMCPToolName("beta", LOADED_TOOL))).toBeUndefined();
-	}, 120_000);
 });

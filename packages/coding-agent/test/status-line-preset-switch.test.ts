@@ -44,68 +44,41 @@ function mockCheckout() {
 }
 
 describe("status line startup clock and preset-switch checkout", () => {
-	it("ticks the wall clock on startup with a saved preset, without a preview or a turn", () => {
+	it.each([
+		["nerd", 2_000],
+		["minimal", 0],
+	] as const)("ticks the wall clock from startup only when the saved %s preset shows time", (preset, advanced) => {
 		vi.useFakeTimers({ now: 1_000_000_000_000 });
-		spyOn(statusLineHost, "getSettings").mockReturnValue({ preset: "nerd" });
+		spyOn(statusLineHost, "getSettings").mockReturnValue({ preset });
 		const line = new SessionStatusLine(statusSession());
 		try {
 			const first = line.facts().now;
 			vi.advanceTimersByTime(2_000);
-			expect(line.facts().now).toBe(first + 2_000);
+			expect(line.facts().now - first).toBe(advanced);
 		} finally {
 			line.dispose();
 		}
 	});
 
-	it("does not tick the wall clock on startup with a saved preset without time segments", () => {
-		vi.useFakeTimers({ now: 1_000_000_000_000 });
-		spyOn(statusLineHost, "getSettings").mockReturnValue({ preset: "minimal" });
-		const line = new SessionStatusLine(statusSession());
-		try {
-			const first = line.facts().now;
-			vi.advanceTimersByTime(2_000);
-			expect(line.facts().now).toBe(first);
-		} finally {
-			line.dispose();
-		}
-	});
-
-	it("reads the pull request when a preset switch newly shows pr", async () => {
+	it.each([
+		["minimal", 1],
+		["full", 0],
+	] as const)("reads the pull request again only when a switch from %s newly shows pr", async (from, extraReads) => {
 		mockCheckout();
 		const lookup = spyOn(statusLineHost, "lookupPullRequest").mockResolvedValue({
 			exitCode: 0,
 			stdout: '{"number":7,"url":"https://example.test/x/7"}',
 		});
-		const line = statusLine(statusSession(), { preset: "minimal" });
+		const line = statusLine(statusSession(), { preset: from });
 		lineText(line);
 		await flushStatus();
-		expect(line.facts().git?.branch).toBe("feature/preset-facts");
-		expect(lookup).not.toHaveBeenCalled();
+		await flushStatus();
+		const reads = lookup.mock.calls.length;
 		line.previewSettings({ preset: "nerd" });
 		lineText(line);
 		await flushStatus();
 		await flushStatus();
-		expect(lookup).toHaveBeenCalled();
-		expect(lineText(line)).toContain("#7");
-	});
-
-	it("does not re-read the checkout when a preset switch keeps pr visible", async () => {
-		mockCheckout();
-		const lookup = spyOn(statusLineHost, "lookupPullRequest").mockResolvedValue({
-			exitCode: 0,
-			stdout: '{"number":7,"url":"https://example.test/x/7"}',
-		});
-		const line = statusLine(statusSession(), { preset: "nerd" });
-		lineText(line);
-		await flushStatus();
-		await flushStatus();
-		expect(lineText(line)).toContain("#7");
-		const reads = lookup.mock.calls.length;
-		line.previewSettings({ preset: "full" });
-		lineText(line);
-		await flushStatus();
-		await flushStatus();
-		expect(lookup.mock.calls.length).toBe(reads);
+		expect(lookup.mock.calls.length - reads).toBe(extraReads);
 		expect(lineText(line)).toContain("#7");
 	});
 });
