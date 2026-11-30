@@ -96,7 +96,7 @@
 
 - Fixed streaming Tern content being unnecessarily redrawn as newly inserted when content above it changes.
 - Fixed keyboard events used to open a page from being delivered to the newly opened page as well.
-- Fixed detection of LaTeX blocks beginning with `\\begin`.
+- Fixed detection of LaTeX blocks beginning with `\begin`.
 - Fixed Cmd+A selection in terminal-forwarded editors and inputs so typing, deletion, and paste replace the selected text.
 - Fixed native overlays losing alignment with their anchored fields when the fields move or share local keys.
 - Fixed native menu and tree interactions being delivered to the wrong control or branch, and prevented clicks behind modal sheets from moving focus outside the modal.
