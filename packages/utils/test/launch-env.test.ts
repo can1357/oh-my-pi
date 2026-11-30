@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { dotenvDefinesKey, dotenvFileNames, readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
+import {
+	deleteEnvName,
+	dotenvDefinesKey,
+	dotenvFileNames,
+	foldEnvName,
+	readLaunchEnv,
+} from "@oh-my-pi/pi-utils/launch-env";
 
 describe("dotenvFileNames", () => {
 	it("lists the project, mode, local and mode-local files, defaulting the mode to development", () => {
@@ -51,5 +57,21 @@ describe("dotenvDefinesKey", () => {
 describe("readLaunchEnv", () => {
 	it("has no launch environment without procfs or a --no-env-file snapshot", () => {
 		expect(readLaunchEnv({ procfs: false, snapshot: false, execArgv: ["--no-env-file"] })).toBeUndefined();
+	});
+});
+
+describe("env name folding", () => {
+	it("folds to upper case on Windows and leaves names exact elsewhere", () => {
+		expect(foldEnvName("omp_Resume", "win32")).toBe("OMP_RESUME");
+		expect(foldEnvName("omp_Resume", "linux")).toBe("omp_Resume");
+	});
+
+	it("deletes a name case-insensitively on Windows only", () => {
+		const win: Record<string, string> = { omp_resume_prefix: "x", OTHER: "y" };
+		deleteEnvName(win, "OMP_RESUME_PREFIX", "win32");
+		expect(win).toEqual({ OTHER: "y" });
+		const posix: Record<string, string> = { omp_resume_prefix: "x", OMP_RESUME_PREFIX: "z" };
+		deleteEnvName(posix, "OMP_RESUME_PREFIX", "linux");
+		expect(posix).toEqual({ omp_resume_prefix: "x" });
 	});
 });

@@ -80,6 +80,26 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
+/**
+ * Environment names compare case-insensitively on Windows, so fold them to upper
+ * case there and leave them exact on POSIX (names are case-sensitive).
+ */
+export function foldEnvName(name: string, platform: NodeJS.Platform = process.platform): string {
+	return platform === "win32" ? name.toUpperCase() : name;
+}
+
+/** Delete `name` from the copied env `env`, matching case-insensitively on Windows. */
+export function deleteEnvName(
+	env: Record<string, string>,
+	name: string,
+	platform: NodeJS.Platform = process.platform,
+): void {
+	const wanted = foldEnvName(name, platform);
+	for (const key of Object.keys(env)) {
+		if (foldEnvName(key, platform) === wanted) delete env[key];
+	}
+}
+
 /** Dotenv file names Bun autoloads from the launch directory, in precedence-ascending order, for `nodeEnv` (default `development`). */
 export function dotenvFileNames(
 	nodeEnv: string | undefined,
@@ -99,12 +119,11 @@ export function dotenvDefinesKey(
 	nodeEnv: string | undefined,
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
-	// Windows environment names are case-insensitive, so `omp_resume_prefix` in a dotenv file sets `OMP_RESUME_PREFIX`.
-	const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
-	const wanted = fold(key);
+	// On Windows `omp_resume_prefix` in a dotenv file sets `OMP_RESUME_PREFIX`.
+	const wanted = foldEnvName(key, platform);
 	const names = new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
 	for (const name of names) {
-		if (Object.keys(parseEnvFile(path.join(cwd, name))).some(k => fold(k) === wanted)) return true;
+		if (Object.keys(parseEnvFile(path.join(cwd, name))).some(k => foldEnvName(k, platform) === wanted)) return true;
 	}
 	return false;
 }

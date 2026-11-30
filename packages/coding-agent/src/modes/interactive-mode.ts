@@ -36,6 +36,7 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { deleteEnvName } from "@oh-my-pi/pi-utils/launch-env";
 
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
@@ -573,7 +574,7 @@ function restartChildEnv(resumeToken: string | undefined, resumePrefix: readonly
 		if (value !== undefined) env[key] = value;
 	}
 	// A dotenv file can put the prefix back into process.env after startup; only the captured value may reach the replacement.
-	delete env[RESUME_PREFIX_ENV];
+	deleteEnvName(env, RESUME_PREFIX_ENV);
 	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	if (resumePrefix) env[RESUME_PREFIX_ENV] = JSON.stringify(resumePrefix);
 	return env;

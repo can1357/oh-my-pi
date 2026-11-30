@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
-import { dotenvFileNames, isSafeEnvValue, parseEnvFile, readLaunchEnv } from "./launch-env";
+import { dotenvFileNames, foldEnvName, isSafeEnvValue, parseEnvFile, readLaunchEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
 export { isSafeEnvValue, isValidEnvName, parseEnvFile } from "./launch-env";
@@ -86,9 +86,9 @@ export function stripGitRepoLocationEnv(
 		}
 		return;
 	}
-	const folded = new Set<string>(GIT_REPO_LOCATION_ENV_NAMES.map(name => name.toLowerCase()));
+	const folded = new Set<string>(GIT_REPO_LOCATION_ENV_NAMES.map(name => foldEnvName(name, platform)));
 	for (const key of Object.keys(env)) {
-		if (folded.has(key.toLowerCase())) {
+		if (folded.has(foldEnvName(key, platform))) {
 			delete env[key];
 		}
 	}
@@ -244,19 +244,9 @@ for (const key of Object.keys(Bun.env)) {
  * inherits them. Read through {@link $otelEnv}; {@link withOmpOtelEnv} exposes
  * them to the OpenTelemetry SDK for the synchronous span of its construction.
  *
- * Keys are folded with {@link foldOtelEnvName}.
+ * Keys are folded with {@link foldEnvName} (upper case on Windows, exact elsewhere).
  */
 const ompOtelEnvFileValues = new Map<string, string>();
-
-/**
- * Environment names compare case-insensitively on Windows, so a file that spells
- * `otel_exporter_otlp_headers` configures the same variable as the upper-case
- * name; match and key them folded there, exactly on POSIX (names are
- * case-sensitive).
- */
-function foldOtelEnvName(name: string, platform: NodeJS.Platform): string {
-	return platform === "win32" ? name.toUpperCase() : name;
-}
 
 /**
  * @internal Loader seam, exported for tests only. Claims an `OTEL_*` entry from one of OMP's own dotenv files: the value is
@@ -274,7 +264,7 @@ export function claimOmpOtelEnvFileEntry(
 	value: string,
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
-	const key = foldOtelEnvName(name, platform);
+	const key = foldEnvName(name, platform);
 	if (!key.startsWith("OTEL_")) return false;
 	if (!Bun.env[name] && !ompOtelEnvFileValues.get(key)) ompOtelEnvFileValues.set(key, value);
 	return true;
@@ -288,7 +278,7 @@ export function claimOmpOtelEnvFileEntry(
 export function $otelEnv(name: string): string | undefined {
 	const live = Bun.env[name];
 	if (live) return live;
-	return ompOtelEnvFileValues.get(foldOtelEnvName(name, process.platform)) ?? live;
+	return ompOtelEnvFileValues.get(foldEnvName(name, process.platform)) ?? live;
 }
 
 /**
