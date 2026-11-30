@@ -1,13 +1,11 @@
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import type { BashOutputFormat } from "./classify";
 import { gitBlobFormat, styleGitRows } from "./git";
 import { styleJsonRows } from "./json";
 import { bashListRow } from "./list";
 import { searchedDirectory, styleSearchRows } from "./search";
-
-/** Output styled row by row; a bare language string is highlighted as one code block instead. */
-type StyledBashFormat = Exclude<BashOutputFormat, string>;
 
 const TERMINAL_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/;
 const LINE_BREAK = /\r?\n/;
@@ -24,9 +22,16 @@ export function earlierLinesLabel(hidden: number): string {
 
 /**
  * `lines` styled under `format` from row `firstStyled` on. Earlier rows stay plain, but a string's
- * lexical state, a patch's hunks and a jq document still take them into account.
+ * lexical state, a patch's hunks and a jq document still take them into account. With `columnCut`,
+ * a row ending in the ellipsis may have lost a closing delimiter or a record's end: it stays plain
+ * and splits the rows around it.
  */
-function styleBashRows(lines: readonly string[], format: StyledBashFormat, firstStyled: number): TspText[] {
+function styleBashRows(
+	lines: readonly string[],
+	format: BashOutputFormat,
+	firstStyled: number,
+	columnCut: boolean,
+): TspText[] {
 	const rows: TspText[] = lines.slice();
 	const style = (first: number, end: number, source: BashOutputFormat) => {
 		const start = Math.max(first, firstStyled);
@@ -40,36 +45,53 @@ function styleBashRows(lines: readonly string[], format: StyledBashFormat, first
 			if (source.operand && searchedDirectory(lines, first, end, source.operand)) return;
 			for (let i = start; i < end; i++) rows[i] = highlightSpans(lines[i]!, source.language)[0]!;
 		} else if (source.kind === "git") {
-			styleGitRows(lines, rows, first, end, start, source);
-		} else if (source.kind === "git-blob") {
-			const blob = gitBlobFormat(source, lines[first]!);
-			if (blob) style(first, end, blob);
+			styleGitRows(lines, rows, first, end, start, source, columnCut);
 		} else if (source.kind === "json-output" || source.kind === "json-lines") {
 			styleJsonRows(lines, rows, first, end, start, source);
 		} else if (source.kind === "numbered") {
 			styleSearchRows(lines, rows, first, end, start, source);
-		} else {
+		} else if (source.kind !== "git-blob") {
 			for (let i = start; i < end; i++) rows[i] = bashListRow(lines[i]!, source);
 		}
 	};
-	style(0, lines.length, format);
+	const styleRange = (first: number, end: number, source: BashOutputFormat) => {
+		// A blob's tree heading is the range's first row, cut or not.
+		if (typeof source === "object" && source.kind === "git-blob") {
+			const blob = gitBlobFormat(source, lines[first]!);
+			if (!blob) return;
+			source = blob;
+		}
+		let start = first;
+		// A patch counts a cut row toward its hunk and handles it there.
+		if (columnCut && !(typeof source === "object" && source.kind === "git" && source.view === "patch")) {
+			for (let i = first; i < end; i++) {
+				if (!lines[i]!.endsWith(COLUMN_ELLIPSIS)) continue;
+				style(start, i, source);
+				start = i + 1;
+			}
+		}
+		style(start, end, source);
+	};
+	styleRange(0, lines.length, format);
 	return rows;
 }
 
 /**
  * Native spans for the folded (`previewLines`) or open view, and the logical rows behind them. While
  * folded, the last `styledLines` rows are styled too (a taller terminal preview); earlier rows stay plain.
+ * `columnCut`: the column cap cut rows, which end in the ellipsis.
  */
 export function styledBashOutput(
 	text: string,
-	format: StyledBashFormat,
+	format: BashOutputFormat,
 	previewLines: number | undefined,
 	styledLines = previewLines,
+	columnCut = false,
 ): { spans: TspSpan[]; rows: TspText[] } {
 	const lines = text.split(LINE_BREAK);
 	const hidden = previewLines === undefined ? 0 : Math.max(0, lines.length - previewLines);
 	const firstStyled = styledLines === undefined ? 0 : Math.min(hidden, Math.max(0, lines.length - styledLines));
-	const rows = styleBashRows(lines, format, firstStyled);
+	const rows = styleBashRows(lines, format, firstStyled, columnCut);
 	const spans: TspSpan[] = hidden ? [{ t: earlierLinesLabel(hidden), s: "dim" }] : [];
 	for (let i = hidden; i < rows.length; i++) {
 		const row = rows[i]!;

@@ -37,7 +37,8 @@ const NL = "\n";
 
 const CR = "\r";
 
-const ELLIPSIS = "…";
+/** Ends a row the column cap cut; the rest of that row is dropped. */
+export const COLUMN_ELLIPSIS = "…";
 
 // =============================================================================
 // Interfaces
@@ -367,7 +368,8 @@ function cappedLinesEnd(output: string, at: number, lines: readonly string[]): n
 		}
 		let eol = output.indexOf(NL, pos);
 		if (eol === -1) eol = output.length;
-		if (eol === pos || output[eol - 1] !== ELLIPSIS || !line.startsWith(output.slice(pos, eol - 1))) return undefined;
+		if (eol === pos || output[eol - 1] !== COLUMN_ELLIPSIS || !line.startsWith(output.slice(pos, eol - 1)))
+			return undefined;
 		if (last) return eol;
 		if (eol === output.length) return undefined;
 		pos = eol + 1;
@@ -1193,7 +1195,7 @@ export class OutputSink {
 							keptBytes = sliced.bytes;
 							parts.push(kept);
 						}
-						parts.push(ELLIPSIS);
+						parts.push(COLUMN_ELLIPSIS);
 						this.#columnDroppedBytes += segBytes - keptBytes;
 						this.#columnTruncatedLines++;
 						if (line > 0) {
