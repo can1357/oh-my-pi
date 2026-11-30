@@ -100,10 +100,7 @@ describe("session selector scope toggle", () => {
 			createSession("local", "Local", "/work/current"),
 			sessionEntry("remote", "Remote", "2024-01-02T00:00:00Z", { model: "openai/gpt-5.2" }),
 		];
-		let resolveListing!: (sessions: SessionSelectorEntry[]) => void;
-		const complete = new Promise<SessionSelectorEntry[]>(resolve => {
-			resolveListing = resolve;
-		});
+		const { promise: complete, resolve: resolveListing } = Promise.withResolvers<SessionSelectorEntry[]>();
 		const picker = mountSessionSelector({
 			sessions: preliminary,
 			loadAllSessions: async () => ({ sessions: preliminary, complete }),
