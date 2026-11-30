@@ -5,7 +5,7 @@ import type { EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
-import { type CdpTarget, describeCdpTargets, listCdpTargets } from "./attach";
+import { type CdpTarget, describeCdpTargets, findRelayForTarget, listCdpTargets } from "./attach";
 import {
 	acquireBrowser,
 	browserKey,
@@ -19,6 +19,7 @@ import { chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
+import { relayEndpointsToSearch } from "./relay/discovery";
 import { isRelayOnly, type RelayKind } from "./relay/kind";
 import { relayExtensionNotice, resolveWslRelay } from "./relay/probe";
 import { getWslNetworkingMode } from "./relay/wsl-networking";
@@ -58,7 +59,14 @@ import { clampTimeout } from "../tool-timeouts";
 import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
-import { chromiumKind, configuredRelayUrl, ownBrowserKind, resolveBrowserKind, selectBrowserKind } from "./select-kind";
+import {
+	chromiumKind,
+	configuredRelayUrl,
+	ownBrowserKind,
+	resolveBrowserKind,
+	selectBrowserKind,
+	URL_SCHEME,
+} from "./select-kind";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
@@ -353,6 +361,19 @@ async function openBrowser(
 		// A tab that fell back to Chromium keeps it, as does one opened while the WebKit host was not installed.
 		const chromium = chromiumKind(params, session);
 		if (browserKey(existing.browser.kind) === browserKey(chromium)) kind = chromium;
+	} else if (existingKind?.kind === "relay" && resolved.kind === "relay" && !appNamesUrl(params)) {
+		// Reopening by name keeps the relay the tab was adopted from: the open would otherwise resolve the newest
+		// relay and refuse the name as bound to another browser. An app that is a relay URL still names one.
+		kind = existingKind;
+	}
+	if (kind.kind === "relay" && params.target) {
+		// With a relay per Chrome profile, the page `target` names may be open in another profile than the one a
+		// new tab goes to: adopt it from the relay that lists it.
+		const relays = await relayEndpointsToSearch(kind.cdpUrl, boundRelayUrl(params, session));
+		if (relays.length > 1) {
+			const listing = await findRelayForTarget(relays, params.target, signal);
+			if (listing && listing !== kind.cdpUrl) kind = { kind: "relay", cdpUrl: listing };
+		}
 	}
 	const startedAt = performance.now();
 	/** Why each browser tried before `kind` could not take the open. */
@@ -702,8 +723,9 @@ async function listTargets(
 			let targets: TernTarget[] | CdpTarget[];
 			let text: string;
 			if (kind.kind === "relay") {
-				targets = await untilAborted(listSignal, () => listCdpTargets(kind.cdpUrl, listSignal));
-				text = describeCdpTargets(targets, "Chrome pages via the relay");
+				({ targets, text } = await untilAborted(listSignal, () =>
+					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session), listSignal),
+				));
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -722,6 +744,59 @@ async function listTargets(
 		if (timeoutSignal.aborted) throw new ToolError(`Listing browser targets timed out after ${timeoutMs}ms`);
 		throw error;
 	}
+}
+
+/** Whether `app` names a browser by URL (a CDP endpoint, or a relay's URL). */
+function appNamesUrl(params: BrowserParams): boolean {
+	return params.app !== undefined && URL_SCHEME.test(params.app);
+}
+
+/**
+ * The one relay an open or a listing is bound to: the configured relay URL (or a side panel's), else the relay
+ * `app` names by URL. Undefined looks in every running relay.
+ */
+function boundRelayUrl(params: BrowserParams, session: ToolSession): string | undefined {
+	const configured = configuredRelayUrl(session, process.env)?.trim();
+	if (configured) return configured;
+	return appNamesUrl(params) ? params.app : undefined;
+}
+
+/**
+ * The pages `target` can adopt from the relays an open looks in. One relay lists its Chrome pages as before; with
+ * several (one per Chrome profile running the omp extension) each is listed under its URL and every page carries
+ * its `relay`, since the default relay alone hides the other profiles' pages.
+ */
+async function listRelayPages(
+	preferred: string,
+	configuredUrl: string | undefined,
+	signal: AbortSignal,
+): Promise<{ targets: CdpTarget[]; text: string }> {
+	const relays = await relayEndpointsToSearch(preferred, configuredUrl);
+	if (relays.length <= 1) {
+		const targets = await listCdpTargets(preferred, signal);
+		return { targets, text: describeCdpTargets(targets, "Chrome pages via the relay") };
+	}
+	const pages = await Promise.all(
+		relays.map(async relay => {
+			try {
+				return { relay, targets: await listCdpTargets(relay, signal), answering: true };
+			} catch (error) {
+				throwIfAborted(signal);
+				if (relay === preferred) throw error;
+				return { relay, targets: [] as CdpTarget[], answering: false };
+			}
+		}),
+	);
+	const targets: CdpTarget[] = [];
+	const lines = [
+		`Chrome pages via the relay. ${relays.length} relays are running, one per Chrome profile with the omp extension: target adopts a page from any of them, and a new tab opens in the first unless app is another relay's URL.`,
+	];
+	for (const { relay, targets: listed, answering } of pages) {
+		for (const page of listed) targets.push({ ...page, relay });
+		const source = `relay ${relay}${relay === preferred ? " (new tabs open here)" : ""}`;
+		lines.push(`- ${answering ? describeCdpTargets(listed, source).replace(/\n/g, "\n  ") : `${source}: not answering.`}`);
+	}
+	return { targets, text: lines.join("\n") };
 }
 
 async function closeBrowser(
