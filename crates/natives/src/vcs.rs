@@ -227,9 +227,13 @@ pub struct VcsCommitOptions {
 	pub index_path:    Option<String>,
 	/// Fail with `HeadMoved` unless HEAD resolves to this revision.
 	pub expected_head: Option<String>,
-	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`).
+	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`);
+	/// with `hookSession`, `prepare-commit-msg` still runs, as under Git.
 	pub no_verify:     Option<bool>,
-	/// Session identity exported only to the commit hooks.
+	/// Session identity exported only to the commit hooks. Also makes the
+	/// commit behave as `git commit -m` for hooks: `prepare-commit-msg` runs,
+	/// hooks get `GIT_EDITOR=:` and the agent markers, the stored message ends
+	/// with a newline, and a message left blank by the hooks is refused.
 	pub hook_session:  Option<VcsCommitHookSession>,
 }
 
