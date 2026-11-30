@@ -289,6 +289,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		if (!options?.live) shell.transcript.settle(block);
 		return block;
 	};
+	let editorAreaDialog: ReturnType<typeof shell.overlays.show> | undefined;
 	const ctx = {
 		shell,
 		composer: frame.composer,
@@ -299,10 +300,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		suspend: <R>(run: () => Promise<R>) => run(),
 		dialogVim: vi.fn(() => undefined),
 		setTerminalProgress: vi.fn(),
-		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) =>
-			shell.overlays.show(factory, options),
-		),
-		editorAreaDialogOpen: vi.fn(() => false),
+		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) => {
+			editorAreaDialog = shell.overlays.show(factory, options);
+			return editorAreaDialog;
+		}),
+		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncExtensionLinks: vi.fn(),
