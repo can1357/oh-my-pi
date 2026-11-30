@@ -29,6 +29,18 @@ describe("cell syntax error position", () => {
 			"const a = `x`;\nconst b = ;",
 			"Unexpected token (line 2, column 11)\n1 | const a = `x`;\n2 | const b = ;\n  | " + " ".repeat(10) + "^",
 		],
+		[
+			"a template literal followed by the in operator",
+			"const a = `x`in {};\nconst b = ;",
+			"Unexpected token (line 2, column 11)\n1 | const a = `x`in {};\n2 | const b = ;\n  | " + " ".repeat(10) + "^",
+		],
+		[
+			"a backtick inside a regular expression",
+			"const pattern = /`a`b/;\nconst b = ;",
+			"Unexpected token (line 2, column 11)\n1 | const pattern = /`a`b/;\n2 | const b = ;\n  | " +
+				" ".repeat(10) +
+				"^",
+		],
 		["an error Babel recovers from", "break;", "Unsyntactic break. (line 1, column 1)\n1 | break;\n  | ^"],
 		// `汉` takes two terminal columns, so the caret pad is "const " (6) + 2 + " = " (3) = 11 spaces.
 		[
