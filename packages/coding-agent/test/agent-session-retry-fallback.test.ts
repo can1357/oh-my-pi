@@ -2149,12 +2149,12 @@ describe("AgentSession retry fallback", () => {
 		});
 
 		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
-			// Databricks serves Claude as `databricks-claude-*`: no catalog identity, same classifier.
+			// A gateway alias for Claude the taxonomy cannot place: no catalog identity, same classifier.
 			const gatewayClaude = buildModel({
-				id: "databricks-claude-opus-5-5",
+				id: "corp-frontier-large",
 				name: "Claude Opus 5.5",
 				api: "anthropic-messages",
-				provider: "databricks",
+				provider: "corp-gateway",
 				baseUrl: "http://localhost:4000",
 				input: ["text"],
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
