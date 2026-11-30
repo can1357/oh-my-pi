@@ -761,7 +761,7 @@ type SamplingOptions = Pick<
  * and an explicit compat override still wins, so this one check covers every
  * provider.
  */
-function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api>, options: T): T {
+export function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api>, options: T): T {
 	if (
 		options.temperature === undefined &&
 		options.topP === undefined &&
