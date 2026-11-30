@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Fixed Google model discovery ignoring the provider's configured `baseUrl` and sending the key in the URL; a built-in provider pointed away from its own endpoint now keeps its discovered roster within its own model families, cached apart from the vendor endpoint's.
+- Fixed Google model discovery ignoring the provider's configured `baseUrl` and sending the key in the URL; a built-in provider pointed away from its own endpoint now keeps its discovered roster within its own model families, cached apart from the vendor endpoint's ([#21054](https://github.com/can1357/oh-my-pi/pull/21054) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.4] - 2026-12-04
 
