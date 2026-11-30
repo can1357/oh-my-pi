@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LSP requests now report server exits, including TypeScript analysis child exits reported by the wrapper, instead of timing out or returning empty results. `lsp reload` restarts TypeScript analysis ([#19238](https://github.com/can1357/oh-my-pi/issues/19238)) ([#20459](https://github.com/can1357/oh-my-pi/pull/20459) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 ### Breaking Changes
 
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
