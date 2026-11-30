@@ -5,22 +5,13 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
-import { webpExclusionForModel } from "../utils/image-input";
 import { pushLine } from "./gh-format";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
-import {
-	BINARY_SNIFF_BYTES,
-	formatBytes,
-	isProbablyBinaryHeader,
-	parseImageMetadata,
-	prompt,
-	untilAborted,
-} from "@oh-my-pi/pi-utils";
-import { cfgImagesAutoResize } from "../modes/settings";
+import { formatBytes, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import gitlabDescription from "../prompts/tools/gitlab.md" with { type: "text" };
 import { gitlab } from "../utils/gitlab";
-import { loadImageAttachmentInput } from "../utils/image-loading";
+import { forgeFileContentResult } from "./forge-file-result";
 import { normalizeOptionalString } from "./gh-common";
 import * as ci from "./gl-ci";
 import {
@@ -36,7 +27,37 @@ import * as search from "./gl-search";
 import { type GitlabInput, gitlabSchema, type GlFileApi, type GlTreeEntryApi } from "./gl-types";
 import { executeIssueView, executeRepoView } from "./gl-view";
 import type { ToolSession } from ".";
-import { toolResult } from "./tool-result";
+
+export {
+	defaultGitlabHost,
+	encodeProjectPath,
+	parseGitlabGroupRef,
+	parseGitlabIssueUrl,
+	parseGitlabJobUrl,
+	parseGitlabMrUrl,
+	parseGitlabPipelineUrl,
+	parseGitlabProjectRef,
+	resolveGitlabMrIid,
+	resolveGitlabProject,
+} from "./gl-common";
+export { stripGitlabTraceAnsi } from "./gl-ci";
+export {
+	fetchMrViewFresh,
+	formatMrView,
+	getOrFetchMr,
+	type GlIssueViewPayload,
+	type GlMrViewPayload,
+	type MrViewLookupOptions,
+} from "./gl-view";
+export {
+	assertGitlabHostTrustedForEnvToken,
+	formatGitlabProjectArg,
+	getOrFetchMrDiff,
+	GITLAB_HOST_PATTERN,
+	GITLAB_PATH_SEGMENT_PATTERN,
+	parseGitlabProjectWebUrl,
+	resolveDefaultGitlabProjectMemoized,
+} from "./glab-mr";
 
 /** Each op's handler (`pipeline_watch` takes the widest signature) and approval tier. */
 const GITLAB_OPS: Record<GitlabInput["op"], [typeof ci.executePipelineWatch, ToolApprovalDecision]> = {
@@ -189,41 +210,10 @@ async function executeFileRead(
 		);
 	}
 
-	const encoded = file.content.replaceAll(/\s/g, "");
-	const bytes = Buffer.from(encoded, "base64");
-	const imageMetadata = parseImageMetadata(bytes);
-	const image =
-		imageMetadata &&
-		(await loadImageAttachmentInput({
-			image: { type: "image", data: encoded, mimeType: imageMetadata.mimeType },
-			label: filePath,
-			uri: sourceUrl,
-			autoResize: cfgImagesAutoResize.get(session.settings),
-			excludeWebP: webpExclusionForModel(session.getActiveModel?.()),
-		}));
-	if (imageMetadata && image) {
-		const dimensions =
-			imageMetadata.width !== undefined && imageMetadata.height !== undefined
-				? `\nDimensions: ${imageMetadata.width}x${imageMetadata.height}`
-				: "";
-		return toolResult<GlToolDetails>({ repo: ref.full, branch: effectiveRef })
-			.content([
-				{
-					type: "text",
-					text: `Image file: ${filePath}\nMIME: ${image.mimeType}\nSize: ${formatBytes(bytes.byteLength)}${dimensions}`,
-				},
-				{ type: "image", data: image.data, mimeType: image.mimeType },
-			])
-			.sourceUrl(sourceUrl)
-			.done();
-	}
-
-	if (!isProbablyBinaryHeader(bytes.subarray(0, BINARY_SNIFF_BYTES))) {
-		try {
-			return textResult(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-		} catch {}
-	}
-	return textResult(
-		`[Cannot read binary file '${filePath}' (${formatBytes(bytes.byteLength)}); not valid UTF-8 text. Open ${sourceUrl} to view it.]`,
+	return forgeFileContentResult(
+		session,
+		{ filePath, base64: file.content, sourceUrl },
+		{ repo: ref.full, branch: effectiveRef },
+		textResult,
 	);
 }

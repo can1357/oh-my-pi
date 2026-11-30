@@ -107,3 +107,15 @@ export function scrollDeltas(label: string, deltaX: unknown, deltaY: unknown): {
 	}
 	return { deltaX: x, deltaY: y };
 }
+
+/** `tab.scroll(dx, dy, opts?)` and `tab.scroll({x, y}, opts?)` as deltas and options; the object form takes its options second. */
+export function scrollArgs(
+	dxArg: unknown,
+	dyArg: unknown,
+	scrollOpts: { selector?: string } | undefined,
+): { dx: number; dy: number; opts: { selector?: string } | undefined } {
+	const objectForm = typeof dxArg === "object" && dxArg !== null;
+	const { deltaX: dx, deltaY: dy } = scrollDeltas("tab.scroll()", dxArg, objectForm ? undefined : dyArg);
+	const opts = objectForm ? (dyArg as { selector?: string } | undefined) : scrollOpts;
+	return { dx, dy, opts };
+}

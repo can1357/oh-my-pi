@@ -8,17 +8,14 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import { GeminiHeaderRunDetector } from "@oh-my-pi/pi-ai/utils/thinking-loop";
-import {
-	type RepeatedToolCallDetection,
-	ToolCallLoopGuard,
-	type ToolCallLoopGuardOptions,
-} from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
+import { SettingsToolCallLoopGuard, toolCallLoopGuardOptions } from "./settings-tool-call-loop-guard";
 import {
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
@@ -26,14 +23,7 @@ import {
 } from "./tool-call-loop-redirect";
 
 import { cfgEditStreamingAbort } from "../edit/settings";
-import { toolCommandCallName } from "../tools/tool-commands";
-import {
-	cfgModelLoopGuardEnabled,
-	cfgModelLoopGuardToolCallReminder,
-	cfgModelToolCallLoopGuardEnabled,
-	cfgModelToolCallLoopGuardExemptTools,
-	cfgModelToolCallLoopGuardThreshold,
-} from "./settings";
+import { cfgModelLoopGuardEnabled, cfgModelLoopGuardToolCallReminder } from "./settings";
 
 const GEMINI_HEADER_INTERRUPT_REASON = "Interrupted: emit a tool call instead of more planning";
 const GEMINI_TOOL_REMINDER_TYPE = "gemini-tool-call-reminder";
@@ -213,8 +203,7 @@ export class LoopGuards {
 	 * model starts a tool call or a new prompt begins.
 	 */
 	#headerReminderSequence: number | undefined;
-	#toolCallLoopGuard: ToolCallLoopGuard | undefined;
-	#toolCallLoopGuardSettingsKey: string | undefined;
+	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
 	/** Repetition among the calls the current turn's cells made, reset when a turn starts and when it ends. */
 	#cellCallGuard: ToolCallLoopGuard | undefined;
 	#cellCallDetection: RepeatedToolCallDetection | undefined;
@@ -235,13 +224,7 @@ export class LoopGuards {
 		this.#cellCallGuard = undefined;
 		this.#cellCallDetection = undefined;
 		if (context?.message.role !== "assistant") return;
-		const detection =
-			this.#activeToolCallLoopGuard()?.recordTurn({
-				message: context.message,
-				toolResults: context.toolResults,
-				injectedContext: (context.additionalMessages?.length ?? 0) > 0,
-				unresolvedToolCallIds: context.unresolvedToolCallIds,
-			}) ?? cellDetection;
+		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context) ?? cellDetection;
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
@@ -250,7 +233,7 @@ export class LoopGuards {
 	 * A repetition it shows is redirected when the turn ends.
 	 */
 	recordCellCall(call: ToolCall, result: AgentToolResult | undefined): void {
-		const options = this.#toolCallLoopGuardOptions();
+		const options = toolCallLoopGuardOptions(this.#host.settings);
 		if (!options) return;
 		this.#cellCallGuard ??= new ToolCallLoopGuard(options);
 		const detection = this.#cellCallGuard.recordCall(
@@ -274,33 +257,6 @@ export class LoopGuards {
 			return;
 		}
 		if (event.type === "text_start" || event.type === "toolcall_start") detector.reset();
-	}
-
-	#toolCallLoopGuardOptions(): ToolCallLoopGuardOptions | undefined {
-		if (cfgModelToolCallLoopGuardEnabled.get(this.#host.settings) !== true) return undefined;
-		const exemptTools = cfgModelToolCallLoopGuardExemptTools
-			.get(this.#host.settings)
-			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		return {
-			threshold: cfgModelToolCallLoopGuardThreshold.get(this.#host.settings),
-			exemptTools,
-			exemptionAlias: toolCommandCallName,
-		};
-	}
-
-	#activeToolCallLoopGuard(): ToolCallLoopGuard | undefined {
-		const options = this.#toolCallLoopGuardOptions();
-		if (!options) {
-			this.#toolCallLoopGuard = undefined;
-			this.#toolCallLoopGuardSettingsKey = undefined;
-			return undefined;
-		}
-		const settingsKey = `${options.threshold}:${JSON.stringify(options.exemptTools)}`;
-		if (!this.#toolCallLoopGuard || this.#toolCallLoopGuardSettingsKey !== settingsKey) {
-			this.#toolCallLoopGuard = new ToolCallLoopGuard(options);
-			this.#toolCallLoopGuardSettingsKey = settingsKey;
-		}
-		return this.#toolCallLoopGuard;
 	}
 
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
