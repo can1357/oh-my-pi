@@ -7,6 +7,7 @@ import { normalizeAppArgs } from "./attach";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
+import { relayEndpointFor } from "./relay/discovery";
 import { ownsTerminal } from "./terminal-owner";
 import { resolveTernKind } from "./tern/kind";
 import { resolveWebKitKind } from "./webkit/kind";
@@ -25,7 +26,7 @@ import {
 const APP_KEYWORDS: readonly string[] = ["relay", "tern", "webkit", "chromium", "own", "auto"];
 
 /** A `scheme://` string names a CDP endpoint to attach to; Windows drive paths (`C:\`) do not match. */
-const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+export const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 export function configuredRelayUrl(session: ToolSession, env: Record<string, string | undefined>): string | undefined {
 	const url = cfgBrowserRelayUrl.get(session.settings);
@@ -133,7 +134,16 @@ export async function resolveBrowserKind(
 	env: Record<string, string | undefined> = process.env,
 ): Promise<BrowserKind> {
 	const kind = selectBrowserKind(params, session, env);
-	return kind.kind === "relay" ? resolveRelayEndpoint(kind) : kind;
+	if (kind.kind === "relay") return resolveRelayEndpoint(kind);
+	// A running relay's URL as `app` drives that relay (one runs per Chrome profile with the
+	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to.
+	if (kind.kind === "connected" && params.app !== undefined && URL_SCHEME.test(params.app)) {
+		// The endpoint as discovery spells it, so `localhost:<port>` names the same browser as `targets()` and `relay`.
+		const endpoint = await relayEndpointFor(kind.cdpUrl, cfgBrowserRelayUrl.get(session.settings));
+		const relay = endpoint && selectRelayKind({ settingEnabled: true, url: endpoint }, env);
+		if (relay) return relay;
+	}
+	return kind;
 }
 
 /**

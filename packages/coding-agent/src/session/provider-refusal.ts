@@ -8,6 +8,7 @@
  * later request.
  */
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { SessionEntry } from "./session-entries";
 
 export const PROVIDER_REFUSAL_CUSTOM_TYPE = "provider_refusal";
 
@@ -57,4 +58,17 @@ export function providerRefusalData(message: AssistantMessage): ProviderRefusalD
 		ttft: message.ttft,
 		content: message.content,
 	};
+}
+
+/**
+ * Whether `entries` record a `reasoning_extraction` refusal of a request that
+ * replayed other models' reasoning as text: the refusal after which a session
+ * leaves that reasoning out, so a resumed session can pick the choice back up.
+ */
+export function refusedDemotedReasoning(entries: readonly SessionEntry[]): boolean {
+	return entries.some(entry => {
+		if (entry.type !== "custom" || entry.customType !== PROVIDER_REFUSAL_CUSTOM_TYPE) return false;
+		const data = entry.data as Partial<ProviderRefusalData> | undefined;
+		return data?.category === "reasoning_extraction" && (data.demotedReasoningBlocks ?? 0) > 0;
+	});
 }

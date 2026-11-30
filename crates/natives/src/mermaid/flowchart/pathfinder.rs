@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{GridCoord, NodeId};
+use crate::utils::Fx;
 
 #[derive(Clone, Copy)]
 struct QueueItem {
@@ -136,6 +137,18 @@ pub fn get_path<S: ::std::hash::BuildHasher>(
 	get_path_avoiding(grid, from, to, &HashSet::new())
 }
 
+/// Search state of one probed cell. `blocked` and `avoided` cache the
+/// `grid` and `avoid` lookups, which a cell would otherwise repeat for each
+/// of its neighbours.
+#[derive(Clone, Copy)]
+struct Cell {
+	cost:    i32,
+	/// Index into [`MOVE_DIRS`] of the step that reached this cell.
+	step:    Option<u8>,
+	blocked: bool,
+	avoided: bool,
+}
+
 /// [`get_path`] that steps onto `avoid` cells (another edge's route) only when
 /// no route around them exists.
 pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHasher>(
@@ -148,10 +161,10 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 	let mut queue = MinHeap::default();
 	queue.push(QueueItem { coord: from, priority: 0 });
 
-	let mut cost_so_far = HashMap::new();
-	cost_so_far.insert(from, 0);
-	let mut came_from = HashMap::new();
-	came_from.insert(from, None);
+	// Fx, not `SipHash`: hashing was most of the search time, and the expansion
+	// budget caps how many cells colliding keys could slow down.
+	let mut cells: HashMap<GridCoord, Cell, Fx> = HashMap::default();
+	cells.insert(from, Cell { cost: 0, step: None, blocked: false, avoided: false });
 	let mut expansions = 0;
 
 	while let Some(item) = queue.pop() {
@@ -162,41 +175,44 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 		let current = item.coord;
 
 		if current == to {
-			let mut path = Vec::new();
-			let mut cursor = Some(current);
-			while let Some(coord) = cursor {
-				path.push(coord);
-				cursor = came_from.get(&coord).copied().flatten();
+			let mut path = vec![current];
+			let mut cursor = current;
+			while let Some(step) = cells[&cursor].step {
+				let direction = MOVE_DIRS[usize::from(step)];
+				cursor = GridCoord::new(cursor.x - direction.x, cursor.y - direction.y);
+				path.push(cursor);
 			}
 			path.reverse();
 			return Some(path);
 		}
 
-		let Some(&current_cost) = cost_so_far.get(&current) else {
-			continue;
-		};
-		for direction in MOVE_DIRS {
+		let current_cost = cells[&current].cost;
+		for (step, direction) in (0..).zip(MOVE_DIRS) {
 			let next = GridCoord::new(
 				current.x.saturating_add(direction.x),
 				current.y.saturating_add(direction.y),
 			);
-			if !inside_bounds(next, bounds) || (grid.contains_key(&next) && next != to) {
+			if !inside_bounds(next, bounds) {
+				continue;
+			}
+			let cell = cells.entry(next).or_insert_with(|| {
+				let blocked = grid.contains_key(&next);
+				Cell {
+					cost: i32::MAX,
+					step: None,
+					blocked,
+					avoided: (!blocked || next == to) && avoid.contains(&next),
+				}
+			});
+			if cell.blocked && next != to {
 				continue;
 			}
 
-			let penalty = if avoid.contains(&next) {
-				AVOID_PENALTY
-			} else {
-				0
-			};
+			let penalty = if cell.avoided { AVOID_PENALTY } else { 0 };
 			let new_cost = current_cost + 1 + penalty;
-			if cost_so_far
-				.get(&next)
-				.is_none_or(|&existing| new_cost < existing)
-			{
-				cost_so_far.insert(next, new_cost);
+			if new_cost < cell.cost {
+				*cell = Cell { cost: new_cost, step: Some(step), ..*cell };
 				queue.push(QueueItem { coord: next, priority: new_cost + heuristic(next, to) });
-				came_from.insert(next, Some(current));
 			}
 		}
 	}
@@ -265,6 +281,14 @@ mod tests {
 			(GridCoord::new(1, 2), 0),
 		]);
 		assert_eq!(get_path(&grid, GridCoord::new(0, 0), GridCoord::new(1, 1)), None);
+	}
+
+	#[test]
+	fn starts_outside_the_bounds_clamped_at_zero() {
+		// Bundling routes from junctions at y = -1, above the clamped bounds.
+		let to = GridCoord::new(1, 0);
+		let grid = HashMap::from([(to, 0)]);
+		assert_eq!(get_path(&grid, GridCoord::new(1, -1), to), Some(vec![GridCoord::new(1, -1), to]));
 	}
 
 	#[test]

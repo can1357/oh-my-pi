@@ -59,7 +59,7 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 	const raw = ["--print", "hello", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
 	const parsed = parseArgs(raw);
 	parsed.sessionDir = dir.path();
-	const restoreWrites = failWrites();
+	let restoreWrites: (() => void) | undefined;
 	const latched: Error[] = [];
 	const codes: number[] = [];
 	let stderr = "";
@@ -75,6 +75,8 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 			discoverAuthStorage: async () => auth,
 			settings,
 			createAgentSession: async () => {
+				// Fail from the session's first write on; startup's draft claim is not under test.
+				restoreWrites = failWrites();
 				await manager.ensureOnDisk().catch(() => undefined);
 				manager.onPersistenceError(error => latched.push(error))();
 				return { session } as unknown as CreateAgentSessionResult;
@@ -83,7 +85,7 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 	} finally {
 		output.mockRestore();
 		quit.mockRestore();
-		restoreWrites();
+		restoreWrites?.();
 		clearOmpExtensionCliRoots();
 		auth.close();
 		await manager.close().catch(() => undefined);

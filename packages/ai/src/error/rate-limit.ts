@@ -624,6 +624,26 @@ export function isAccountScopedCapText(message: string): boolean {
 	return ACCOUNT_SCOPED_403_PATTERN.test(message);
 }
 
+// A limit the provider states for the requested model alone. Devin answers
+// "You have reached the rate limit for this model. Please try again later or
+// switch to a different model. Your limit will reset in 20 hours" while the
+// account's quota is untouched and its other models still serve. Its "Reached
+// free model rate limit. Please switch to a different model." stays
+// account-wide: Devin does not say whether that cap is per model or pooled
+// across every free model on the login, and model-scoping a pooled cap would
+// cost one refused request per free model before rotation settles. Only wording
+// that names "this model" is model-scoped.
+const MODEL_SCOPED_LIMIT_PATTERN = /\blimit for this model\b/i;
+
+/**
+ * Whether a usage-limit refusal names only the requested model, so its block
+ * belongs to that model on the credential rather than to the whole account
+ * (`markReached` checks `MarkUsageLimitOptions.errorMessage`).
+ */
+export function isModelScopedLimitText(message: string): boolean {
+	return MODEL_SCOPED_LIMIT_PATTERN.test(message);
+}
+
 /**
  * A concurrency cap on a non-billing status is shed-and-backoff, not
  * credential-rotatable. This mirrors the exclusion in {@link isUsageLimitOutcome}
