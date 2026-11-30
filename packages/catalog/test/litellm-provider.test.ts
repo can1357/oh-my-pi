@@ -1343,38 +1343,44 @@ describe("LiteLLM provider discovery", () => {
 		});
 	});
 
-	test("uses LiteLLM tool support metadata when rich endpoints succeed", async () => {
-		const fetchMock = vi.fn(async (input: string | URL | Request) => {
-			const url = inputUrl(input);
-			if (url === MODELS_DEV_URL) {
-				return Response.json({});
-			}
-			if (url === "http://primary:4000/v1/models")
-				return Response.json({ data: [{ id: "no-tools" }, { id: "params-tools" }] });
-			if (url === "http://primary:4000/model_group/info") {
-				return Response.json({
-					data: [
-						{
-							model_group: "no-tools",
-							providers: ["openai"],
-							supports_vision: false,
-							supports_function_calling: false,
-						},
-						{ model_group: "params-tools", supports_vision: false, supported_openai_params: ["tools"] },
-					],
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		}) as FetchImpl;
-		const options = litellmModelManagerOptions({
-			baseUrl: "http://primary:4000/v1",
-			fetch: fetchMock,
-		});
+	test("reads LiteLLM tool support, ignoring /model_group/info defaulted false (#21061)", async () => {
+		const groups = [
+			// LiteLLM's ModelGroupInfo coerces unknown capability bools to `false` and params to `[]`.
+			{
+				model_group: "unmapped",
+				providers: ["deepseek"],
+				supports_function_calling: false,
+				supported_openai_params: [],
+			},
+			{ model_group: "provider-tools", supports_function_calling: false, supported_openai_params: ["tools"] },
+			{ model_group: "no-tool-params", supports_function_calling: false, supported_openai_params: ["temperature"] },
+		];
+		const deployments = [{ model_name: "deployment-no-tools", model_info: { supports_function_calling: false } }];
+		const discover = (groupInfo: unknown[] | undefined, deploymentInfo: unknown[]) => {
+			const fetchMock = vi.fn(async (input: string | URL | Request) => {
+				const url = inputUrl(input);
+				if (url === MODELS_DEV_URL) return Response.json({});
+				if (url === "http://primary:4000/v1/models")
+					return Response.json({
+						data: [...groups.map(g => ({ id: g.model_group })), { id: "deployment-no-tools" }],
+					});
+				if (url === "http://primary:4000/model_group/info" && groupInfo) return Response.json({ data: groupInfo });
+				if (url === "http://primary:4000/v2/model/info") return Response.json({ data: deploymentInfo });
+				return new Response("", { status: 404 });
+			}) as FetchImpl;
+			return litellmModelManagerOptions({
+				baseUrl: "http://primary:4000/v1",
+				fetch: fetchMock,
+			}).fetchDynamicModels?.();
+		};
 
-		const models = await options.fetchDynamicModels?.();
-
-		expect(models?.find(model => model.id === "no-tools")?.supportsTools).toBe(false);
-		expect(models?.find(model => model.id === "params-tools")?.supportsTools).toBe(true);
+		const grouped = await discover(groups, []);
+		const supportsTools = (id: string) => grouped?.find(model => model.id === id)?.supportsTools;
+		expect(supportsTools("unmapped")).toBeUndefined();
+		expect(supportsTools("provider-tools")).toBe(true);
+		expect(supportsTools("no-tool-params")).toBe(false);
+		const deployed = await discover(undefined, deployments);
+		expect(deployed?.find(model => model.id === "deployment-no-tools")?.supportsTools).toBe(false);
 	});
 
 	test.each([["all-team-models"], ["all-proxy-models"], ["no-default-models"]])(
