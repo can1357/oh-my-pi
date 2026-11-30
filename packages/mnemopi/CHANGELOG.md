@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed recall previews of long memories showing only their first 500 characters, which hid the passage a memory was recalled for when it lay further in. A preview now shows the part of the memory that matches more of the query, and keeps the head when no later part matches more.
+- Fixed recall previews of long memories showing only their first 500 characters, which hid the passage a memory was recalled for when it lay further in. A preview now shows the part of the memory that matches more of the query, and keeps the head when no later part matches more ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.4.0] - 2026-11-30
 

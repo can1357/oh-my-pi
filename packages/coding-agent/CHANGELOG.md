@@ -17,7 +17,7 @@
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
-- The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not
+- The memories recalled at a session's start now show the part of a long memory that matches the task, not only its first 500 characters, and a resumed session no longer reports such a memory as changed when it is not ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism))
 
 ## [19.4.0] - 2026-11-30
 
