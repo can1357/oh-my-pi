@@ -1692,6 +1692,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				focusAgent: id => {
 					this.focusAgentSession(id).catch((error: unknown) => this.showError(errorMessage(error)));
 				},
+				showAgentHub: () => this.showAgentHub(),
 				showJobsSheet: selected => this.showJobsSheet(selected),
 				steer: id => this.#steerAgent(id),
 				stopTurn: id => this.#stopTrayTurn(id),
