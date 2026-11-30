@@ -53,7 +53,11 @@ function createHost(model: Model, modelRegistry: ModelRegistry, messages: AgentM
 				agentState.messages = next;
 			},
 		} as never,
-		sessionManager: { getLastModelChangeRole: () => undefined, getBranch: () => [], getBranchView: () => [] } as never,
+		sessionManager: {
+			getLastModelChangeRole: () => undefined,
+			getBranch: () => [],
+			getBranchView: () => [],
+		} as never,
 		persistedAssistantEntryId: () => undefined,
 		settings,
 		modelRegistry,
@@ -82,7 +86,7 @@ function createHost(model: Model, modelRegistry: ModelRegistry, messages: AgentM
 		resolveActiveEditMode: () => "hashline",
 		syncAfterModelChange: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
-		maybeAutoRedeemReset: async () => false,
+		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ deferredHandoff: false, continuationScheduled: false }) as never,
 		shakeForRequestBodyReadTimeout: async () => false,
 		withBashBranchTransition: <T>(operation: () => T): T => operation(),
