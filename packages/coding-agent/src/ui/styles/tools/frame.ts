@@ -256,15 +256,25 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
  * rows kept below the hidden line count and the tool expansion hint.
  */
 export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
-	const rows: string[] = [];
-	for (const line of lines) {
-		const wrapped = wrap(line, Math.max(1, width));
-		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
+	limit = Math.max(0, limit);
+	const columns = Math.max(1, width);
+	const first = Math.max(0, lines.length - limit);
+	let hidden = first;
+	for (let i = 0; i < first; i++) {
+		const line = lines[i]!;
+		if (visibleWidth(line) > columns) hidden += wrap(line, columns).length - 1;
 	}
-	if (rows.length <= limit) return rows;
-	const shown = limit <= 0 ? [] : rows.slice(rows.length - limit);
-	const hidden = rows.length - shown.length;
-	const marker = theme.fg("dim", `… (${hidden} earlier lines, showing ${shown.length} of ${rows.length})`);
+	const rows: string[] = [];
+	for (let i = first; i < lines.length; i++) {
+		const wrapped = wrap(lines[i]!, columns);
+		if (wrapped.length) rows.push(...wrapped);
+		else rows.push("");
+	}
+	const omitted = Math.max(0, rows.length - limit);
+	hidden += omitted;
+	if (!hidden) return rows;
+	const shown = omitted ? rows.slice(omitted) : rows;
+	const marker = theme.fg("dim", `… (${hidden} earlier lines, showing ${shown.length} of ${hidden + shown.length})`);
 	return [`${marker} ${expandHint(theme)}`, ...shown];
 }
 
