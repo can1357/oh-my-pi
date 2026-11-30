@@ -426,6 +426,59 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
 	});
 
+	it("keeps cyclic cell arguments with different other keys apart in the loop guard", async () => {
+		const echo: AgentTool = {
+			name: "echo",
+			label: "Echo",
+			description: "Mock echo tool that accepts any value",
+			parameters: type({ "value?": "unknown" }),
+			execute: async () => ({ content: [{ type: "text" as const, text: "echoed" }] }),
+		};
+		const cellSession = cellSessionFor(() => current!, [echo]);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that passes cyclic objects with different ids to echo",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (let index = 0; index < 3; index++) {
+					const cyclic: Record<string, unknown> = Object.create(null);
+					cyclic.self = cyclic;
+					cyclic.id = index;
+					try {
+						await callSessionTool("echo", { value: cyclic }, { session: cellSession, parentToolCallId: "tc-cell" });
+					} catch {
+						// The refusal is the expected outcome; the guard's count is what this test reads.
+					}
+				}
+				return { content: [{ type: "text" as const, text: "3 attempts" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Done."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+
+		// Three different calls are not a repeat: the guard must not redirect a loop the model never made.
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).not.toContain("tool_call_loop_detected");
+	});
+
 	it("redirects a cell whose calls name tools that do not exist as a streak of unresolved calls", async () => {
 		const cellSession = cellSessionFor(() => current!, []);
 		const cellTool: AgentTool = {
