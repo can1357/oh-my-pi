@@ -114,6 +114,7 @@ import {
 } from "../session/agent-session";
 import { type AgentSessionHandle, type AgentViewSession, isAgentViewSession } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { CompactMode } from "../session/compact-modes";
@@ -554,6 +555,8 @@ const cfgLiveUiSettings = combine({
 type LiveUiSettings = SettingValueOf<typeof cfgLiveUiSettings>;
 
 const STILL_CLOSING_DELAY_MS = 3_000;
+/** Status-line row of the `/schedule`d prompts' countdown. */
+const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
 const STARTUP_BACKGROUND_QUIET_MS = 150;
 const STARTUP_BACKGROUND_MAX_DELAY_MS = 1_000;
 const JUDGMENT_BATCH_PROGRESS_RETAIN_MS = 1_000;
@@ -2340,6 +2343,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#jobSettleListener?.unsubscribe();
 			this.#jobSettleListener = undefined;
 		});
+
+		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
 			this.session.subscribe(event => {
@@ -7569,6 +7574,32 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	setHookStatus(key: string, text: string | undefined): void {
 		this.#extensionUiController.setHookStatus(key, text);
+	}
+
+	/**
+	 * Send `/schedule`d prompts when due and keep their countdown on the status line; the
+	 * returned function stops both.
+	 */
+	#runScheduledPrompts(): () => void {
+		const scheduler = this.session.scheduledPrompts;
+		let refresh: NodeJS.Timeout | undefined;
+		const render = (): void => {
+			clearTimeout(refresh);
+			const now = Date.now();
+			this.setHookStatus(SCHEDULED_PROMPTS_STATUS_KEY, formatScheduledStatus(scheduler.prompts, now));
+			const delay = scheduledStatusRefreshMs(scheduler.prompts, now);
+			if (delay === undefined) return;
+			refresh = setTimeout(render, delay);
+			refresh.unref?.();
+		};
+		const unsubscribe = scheduler.subscribe(render);
+		render();
+		scheduler.start();
+		return () => {
+			unsubscribe();
+			clearTimeout(refresh);
+			scheduler.stop();
+		};
 	}
 
 	showHookSelector(
