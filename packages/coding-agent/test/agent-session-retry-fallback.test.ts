@@ -2146,6 +2146,38 @@ describe("AgentSession retry fallback", () => {
 			expect(omits).toEqual([...requests]);
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
 		});
+
+		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
+			const dir = path.join(h.tempDir.path(), "omit-restart");
+			// Keep the transcript registration out of the real custom-session-files registry.
+			setAgentDir(path.join(dir, "agent"));
+			const omits: string[] = [];
+			const first: FallbackRun = h.fallback({
+				chains: [MINI],
+				settings: { "retry.maxRetries": 1 },
+				respond: (model, { attempt }) => {
+					omits.push(`${sel(model)} omit=${first.session.omitsDemotedReasoning(model)}`);
+					return attempt === 0 ? reasoningRefusal(2) : { content: ["Claude answer"] };
+				},
+				session: { sessionManager: SessionManager.create(dir, dir) },
+			});
+			await turn(first.session, "Prompt before restart");
+			await first.sessionManager.flush();
+
+			// A new process: fresh recovery state over the same transcript.
+			const resumed = await SessionManager.open(first.sessionManager.getSessionFile()!, dir);
+			const second: FallbackRun = h.fallback({
+				chains: [MINI],
+				respond: model => {
+					omits.push(`${sel(model)} omit=${second.session.omitsDemotedReasoning(model)}`);
+					return { content: ["Claude answer"] };
+				},
+				session: { sessionManager: resumed },
+			});
+			await turn(second.session, "Prompt after restart");
+
+			expect(omits).toEqual([`${SONNET} omit=false`, `${SONNET} omit=true`, `${SONNET} omit=true`]);
+		});
 	});
 
 	it.each([

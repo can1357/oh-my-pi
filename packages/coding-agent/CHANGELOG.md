@@ -143,6 +143,7 @@
 - A `context` hook or extension that returns a message without valid `content` no longer makes the next request fail with `undefined is not an object`: the message is dropped and the handler's error is reported ([#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
 - Codex auto-reset no longer spends another ChatGPT Team member's saved reset: usage reports are matched to the member's own credential, not just the shared workspace account ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
 - An Anthropic `compaction_content_mismatch` rejection of server-compacted content now ends the turn with its error instead of retrying, rotating credentials, compacting or falling back to another model, none of which can succeed ([#15377](https://github.com/can1357/oh-my-pi/issues/15377)).
+- A resumed session whose Claude request was refused for `reasoning_extraction` keeps leaving other models' reasoning out, instead of resending it once after every restart and paying for the same refusal again ([#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
 ### Fixed
 
 - Resuming a session shows its last composer prediction again, including in sessions that used eval: it is read from the session file, so no model request is sent and an unsent draft is kept ([#20992](https://github.com/can1357/oh-my-pi/pull/20992) by [@shryu1994](https://github.com/shryu1994))
