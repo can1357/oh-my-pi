@@ -23,7 +23,7 @@ import "../../../src/ui/styles/transcript/exec-run";
 import { readPresenter } from "../../../src/ui/tools/read";
 import { ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
 import { followInlineImageLimits, ImageNode } from "../../../src/ui/transcript/messages/image";
-import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall, type ToolCallResult } from "../../../src/ui/transcript/tool-block";
 import { withLargeMetadata } from "../../helpers/jpeg-metadata";
 
 const RED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -42,33 +42,59 @@ const caps: TerminalCapabilities = {
 	textSizing: false,
 	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
 };
 
-let cleanup: (() => void) | undefined;
+const cleanups: Array<() => void> = [];
 let restoreNative: boolean | undefined;
 afterEach(() => {
-	cleanup?.();
-	cleanup = undefined;
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 	if (restoreNative !== undefined) setNativeRenderingForTest(restoreNative);
 	restoreNative = undefined;
 });
 
-function sizingSettings(viewport: () => number): Settings {
+/** Settings bound to the image effects, with inline caps following `viewport`; `caps` overrides the column/row caps. */
+function sizingSettings(viewport: () => number, caps: { columns?: number; rows?: number } = {}): Settings {
 	const settings = Settings.isolated();
 	const release = bindEffects(settings);
 	const unfollow = followInlineImageLimits(viewport);
-	cleanup = () => {
+	cleanups.push(() => {
 		cfgTuiMaxInlineImageColumns.override(settings, cfgTuiMaxInlineImageColumns.default);
 		cfgTuiMaxInlineImageRows.override(settings, cfgTuiMaxInlineImageRows.default);
 		unfollow();
 		release();
-	};
+	});
+	if (caps.columns !== undefined) cfgTuiMaxInlineImageColumns.override(settings, caps.columns);
+	if (caps.rows !== undefined) cfgTuiMaxInlineImageRows.override(settings, caps.rows);
 	return settings;
+}
+
+/** Builds a node inside a reactive root disposed after the test. */
+function mount(build: () => unknown): UiNode {
+	return createRoot(dispose => {
+		cleanups.push(dispose);
+		const node = build();
+		if (!isUiNode(node)) throw new Error("expected a UI node");
+		return node;
+	});
+}
+
+function nativeRenderingOn(): void {
+	restoreNative = nativeRendering();
+	setNativeRenderingForTest(true);
 }
 
 async function largeImage() {
 	const data = await new Bun.Image(Buffer.from(RED_PNG, "base64")).resize(1200, 600).png().toBase64();
 	return { data, mimeType: "image/png" };
+}
+
+function readBlock(path: string, result: ToolCallResult): UiNode {
+	return mount(() => {
+		const call = new ToolCall({ id: "read", name: "read", args: { path }, presenter: readPresenter });
+		call.updateResult(result, false);
+		return ToolBlock({ call });
+	});
 }
 
 function paintRows(node: UiNode): () => readonly string[] {
@@ -83,41 +109,44 @@ function expectPicture(rows: readonly string[], columns: number, height: number)
 	expect(rows.at(-1)).toContain(`File=inline=1;width=${columns};height=${height}:`);
 }
 
+const CAPPED = "File=inline=1;width=40;height=10:";
+
 test("a mounted transcript picture follows both configured caps without remounting", async () => {
 	const image = await largeImage();
 	const settings = sizingSettings(() => 60);
-	createRoot(dispose => {
-		try {
-			const node = ImageNode({ image });
-			if (!isUiNode(node)) throw new Error("expected an image node");
-			const rows = paintRows(node);
-			expectPicture(rows(), 80, 20);
+	const rows = paintRows(mount(() => ImageNode({ image })));
+	expectPicture(rows(), 80, 20);
 
-			cfgTuiMaxInlineImageColumns.override(settings, 40);
-			cfgTuiMaxInlineImageRows.override(settings, 10);
-			expectPicture(rows(), 40, 10);
+	cfgTuiMaxInlineImageColumns.override(settings, 40);
+	cfgTuiMaxInlineImageRows.override(settings, 10);
+	expectPicture(rows(), 40, 10);
+	cfgTuiMaxInlineImageRows.override(settings, 8);
+	expectPicture(rows(), 32, 8);
+	cfgTuiMaxInlineImageRows.override(settings, 20);
+	expectPicture(rows(), 40, 10);
+	cfgTuiMaxInlineImageColumns.override(settings, 0);
+	expectPicture(rows(), 80, 20);
+});
 
-			cfgTuiMaxInlineImageRows.override(settings, 8);
-			expectPicture(rows(), 32, 8);
-			cfgTuiMaxInlineImageRows.override(settings, 20);
-			expectPicture(rows(), 40, 10);
-			cfgTuiMaxInlineImageColumns.override(settings, 0);
-			expectPicture(rows(), 80, 20);
-		} finally {
-			dispose();
-		}
-	});
+test("a row cap of zero follows sixty percent of the viewport", async () => {
+	const image = await largeImage();
+	const viewport = signal(21);
+	const settings = sizingSettings(viewport, { rows: 0 });
+	const rows = paintRows(mount(() => ImageNode({ image })));
+	expectPicture(rows(), 48, 12);
+	viewport.set(34);
+	expectPicture(rows(), 80, 20);
+	cfgTuiMaxInlineImageRows.override(settings, 30);
+	expectPicture(rows(), 80, 20);
 });
 
 test("a read picture draws once beneath the details card and only while images are on", async () => {
 	const image = await largeImage();
-	const settings = sizingSettings(() => 50);
-	cfgTuiMaxInlineImageColumns.override(settings, 40);
-	cfgTuiMaxInlineImageRows.override(settings, 10);
-	createRoot(dispose => {
-		try {
-			const path = "/tmp/read.png";
-			const call = new ToolCall({ id: "read", name: "read", args: { path }, presenter: readPresenter });
+	sizingSettings(() => 50, { columns: 40, rows: 10 });
+	let call: ToolCall | undefined;
+	const rows = paintRows(
+		mount(() => {
+			call = new ToolCall({ id: "read", name: "read", args: { path: "/tmp/read.png" }, presenter: readPresenter });
 			call.updateResult(
 				{
 					content: [
@@ -127,23 +156,19 @@ test("a read picture draws once beneath the details card and only while images a
 				},
 				false,
 			);
-			const node = ToolBlock({ call });
-			if (!isUiNode(node)) throw new Error("expected a tool node");
-			const rows = paintRows(node);
-			const drawn = rows();
-			const graphics = drawn.findIndex(row => row.includes("File=inline=1;width=40;height=10:"));
-			expect(graphics).toBeGreaterThan(0);
-			expect(drawn.slice(0, graphics).join("\n")).toContain("Picture detail");
-			expect(drawn.filter(row => row.includes("File=inline=1;"))).toHaveLength(1);
+			return ToolBlock({ call });
+		}),
+	);
+	const drawn = rows();
+	const graphics = drawn.findIndex(row => row.includes(CAPPED));
+	expect(graphics).toBeGreaterThan(0);
+	expect(drawn.slice(0, graphics).join("\n")).toContain("Picture detail");
+	expect(drawn.filter(row => row.includes("File=inline=1;"))).toHaveLength(1);
 
-			call.setShowImages(false);
-			const hidden = rows().join("\n");
-			expect(hidden).toContain("Picture detail");
-			expect(hidden).not.toContain("File=inline=1;");
-		} finally {
-			dispose();
-		}
-	});
+	call?.setShowImages(false);
+	const hidden = rows().join("\n");
+	expect(hidden).toContain("Picture detail");
+	expect(hidden).not.toContain("File=inline=1;");
 });
 
 test.each([
@@ -159,146 +184,75 @@ test.each([
 				? await source.jpeg().toBase64()
 				: withLargeMetadata(Buffer.from(await source.jpeg().bytes())).toString("base64");
 	const mimeType = format === "webp" ? "image/webp" : "image/jpeg";
-	const settings = sizingSettings(() => 50);
-	cfgTuiMaxInlineImageColumns.override(settings, 40);
-	cfgTuiMaxInlineImageRows.override(settings, 10);
-	createRoot(dispose => {
-		try {
-			const call = new ToolCall({ id: "shot", name: "eval", args: {} });
-			call.updateResult({ content: [{ type: "image", data, mimeType }] }, false);
-			const node = ToolBlock({ call });
-			if (!isUiNode(node)) throw new Error("expected a tool node");
-			const drawn = paintRows(node)().join("\n");
-			expect(drawn).toContain("File=inline=1;width=40;height=10:");
-			expect(drawn).not.toContain("[Image:");
-		} finally {
-			dispose();
-		}
+	sizingSettings(() => 50, { columns: 40, rows: 10 });
+	const node = mount(() => {
+		const call = new ToolCall({ id: "shot", name: "eval", args: {} });
+		call.updateResult({ content: [{ type: "image", data, mimeType }] }, false);
+		return ToolBlock({ call });
 	});
+	const drawn = paintRows(node)().join("\n");
+	expect(drawn).toContain(CAPPED);
+	expect(drawn).not.toContain("[Image:");
 });
 
 test("a bash run paints a capped picture or its placeholder according to the terminal and display setting", async () => {
 	const image = await largeImage();
-	const settings = sizingSettings(() => 50);
-	cfgTuiMaxInlineImageColumns.override(settings, 40);
-	cfgTuiMaxInlineImageRows.override(settings, 10);
-	createRoot(dispose => {
-		try {
-			const run = new ExecRun({ kind: "bash", source: "print-picture" });
-			run.setComplete(0, false, { images: [image] });
-			const node = ExecRunBlock({ run });
-			if (!isUiNode(node)) throw new Error("expected a bash run node");
-			const rows = paintRows(node);
-			const drawn = rows().join("\n");
-			expect(drawn).toContain("File=inline=1;width=40;height=10:");
-			expect(drawn).not.toContain("[Image:");
+	sizingSettings(() => 50, { columns: 40, rows: 10 });
+	const run = new ExecRun({ kind: "bash", source: "print-picture" });
+	run.setComplete(0, false, { images: [image] });
+	const node = mount(() => ExecRunBlock({ run }));
+	const rows = paintRows(node);
+	const drawn = rows().join("\n");
+	expect(drawn).toContain(CAPPED);
+	expect(drawn).not.toContain("[Image:");
 
-			const plain = paintNode(staticEnvironment(currentTheme()), node, 160).rows.join("\n");
-			expect(plain).toContain("[Image: [image/png] 1200x600]");
-			expect(plain).not.toContain("File=inline=1;");
+	const plain = paintNode(staticEnvironment(currentTheme()), node, 160).rows.join("\n");
+	expect(plain).toContain("[Image: [image/png] 1200x600]");
+	expect(plain).not.toContain("File=inline=1;");
 
-			run.setComplete(0, false, { images: [image], showImages: false });
-			const hidden = rows().join("\n");
-			expect(hidden).toContain("[Image: [image/png] 1200x600]");
-			expect(hidden).not.toContain("File=inline=1;");
-		} finally {
-			dispose();
-		}
-	});
+	run.setComplete(0, false, { images: [image], showImages: false });
+	const hidden = rows().join("\n");
+	expect(hidden).toContain("[Image: [image/png] 1200x600]");
+	expect(hidden).not.toContain("File=inline=1;");
 });
 
 test("a native file preview has a height limit but its fallback blob has no max box", () => {
-	const settings = sizingSettings(() => 50);
-	cfgTuiMaxInlineImageColumns.override(settings, 40);
-	cfgTuiMaxInlineImageRows.override(settings, 10);
-	restoreNative = nativeRendering();
-	setNativeRenderingForTest(true);
-	createRoot(dispose => {
-		try {
-			const path = "/tmp/read.png";
-			const call = new ToolCall({ id: "read", name: "read", args: { path }, presenter: readPresenter });
-			call.updateResult(
-				{ content: [{ type: "image", mimeType: "image/png", data: RED_PNG }], details: { mediaPath: path } },
-				false,
-			);
-			const node = ToolBlock({ call });
-			if (!isUiNode(node)) throw new Error("expected a tool node");
-			const env = staticEnvironment(currentTheme());
+	const settings = sizingSettings(() => 50, { columns: 40, rows: 10 });
+	nativeRenderingOn();
+	const path = "/tmp/read.png";
+	const node = readBlock(path, {
+		content: [{ type: "image", mimeType: "image/png", data: RED_PNG }],
+		details: { mediaPath: path },
+	});
+	const env = staticEnvironment(currentTheme());
+	const media = (h: string) => ({ c: [expect.objectContaining({ k: "media", p: { max: { h }, path } })] });
+	expect(describeTree(node, env)).toMatchObject(media("10lines"));
+	cfgTuiMaxInlineImageRows.override(settings, 0);
+	expect(describeTree(node, env)).toMatchObject(media("30lines"));
 
-			expect(describeTree(node, env)).toMatchObject({
-				c: [expect.objectContaining({ k: "media", p: { max: { h: "10lines" }, path } })],
-			});
-			cfgTuiMaxInlineImageRows.override(settings, 0);
-			expect(describeTree(node, env)).toMatchObject({
-				c: [expect.objectContaining({ k: "media", p: { max: { h: "30lines" }, path } })],
-			});
-
-			setNativeRenderingForTest(false);
-			const [image] = node.children();
-			if (!image) throw new Error("expected a fallback image");
-			expect(describeTree(image, env)).toEqual({
-				k: "image",
-				p: { role: "omp.tool.read.image", alt: expect.any(String), blob: expect.any(String), w: 1, h: 1 },
-			});
-		} finally {
-			dispose();
-		}
+	setNativeRenderingForTest(false);
+	const [image] = node.children();
+	if (!image) throw new Error("expected a fallback image");
+	expect(describeTree(image, env)).toEqual({
+		k: "image",
+		p: { role: "omp.tool.read.image", alt: expect.any(String), blob: expect.any(String), w: 1, h: 1 },
 	});
 });
 
 test("a native read puts the capped non-image file preview before its content and footer", () => {
-	const settings = sizingSettings(() => 50);
-	cfgTuiMaxInlineImageRows.override(settings, 12);
-	restoreNative = nativeRendering();
-	setNativeRenderingForTest(true);
-	createRoot(dispose => {
-		try {
-			const path = "/tmp/report.pdf";
-			const call = new ToolCall({ id: "pdf", name: "read", args: { path }, presenter: readPresenter });
-			call.updateResult(
-				{
-					content: [{ type: "text", text: "Extracted page" }],
-					details: { mediaPath: path, resolvedPath: path },
-				},
-				false,
-			);
-			const node = ToolBlock({ call });
-			if (!isUiNode(node)) throw new Error("expected a tool node");
-			const env = staticEnvironment(currentTheme());
-
-			expect(node.children().map(child => child.kind)).toEqual(["media", "code", "text"]);
-			expect(describeTree(node.children()[0]!, env)).toEqual({
-				k: "media",
-				key: "media",
-				p: { path, max: { h: "12lines" } },
-			});
-
-			setNativeRenderingForTest(false);
-			expect(node.children().map(child => child.kind)).toEqual(["code", "text"]);
-		} finally {
-			dispose();
-		}
+	sizingSettings(() => 50, { rows: 12 });
+	nativeRenderingOn();
+	const path = "/tmp/report.pdf";
+	const node = readBlock(path, {
+		content: [{ type: "text", text: "Extracted page" }],
+		details: { mediaPath: path, resolvedPath: path },
 	});
-});
-
-test("a row cap of zero follows sixty percent of the viewport", async () => {
-	const image = await largeImage();
-	const viewport = signal(21);
-	const settings = sizingSettings(viewport);
-	cfgTuiMaxInlineImageRows.override(settings, 0);
-	createRoot(dispose => {
-		try {
-			const node = ImageNode({ image });
-			if (!isUiNode(node)) throw new Error("expected an image node");
-			const rows = paintRows(node);
-			expectPicture(rows(), 48, 12);
-
-			viewport.set(34);
-			expectPicture(rows(), 80, 20);
-			cfgTuiMaxInlineImageRows.override(settings, 30);
-			expectPicture(rows(), 80, 20);
-		} finally {
-			dispose();
-		}
+	expect(node.children().map(child => child.kind)).toEqual(["media", "code", "text"]);
+	expect(describeTree(node.children()[0]!, staticEnvironment(currentTheme()))).toEqual({
+		k: "media",
+		key: "media",
+		p: { path, max: { h: "12lines" } },
 	});
+	setNativeRenderingForTest(false);
+	expect(node.children().map(child => child.kind)).toEqual(["code", "text"]);
 });

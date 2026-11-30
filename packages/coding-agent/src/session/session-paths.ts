@@ -261,6 +261,20 @@ export function sessionDirForCwd(cwd: string, sessionsRoot: string = getSessions
 	return path.join(sessionsRoot, getDefaultSessionDirName(cwd).encodedDirName);
 }
 
+/** Current and legacy bucket names a project may already have on disk. */
+export function sessionDirNamesForCwd(cwd: string): Set<string> {
+	const names = getDefaultSessionDirName(cwd);
+	const legacy = new Set([
+		names.encodedDirName,
+		encodeLegacyAbsoluteSessionDirName(names.resolvedCwd),
+		encodeLegacyAbsoluteSessionDirName(resolveEquivalentPath(cwd)),
+		names.hashedDirName,
+	]);
+	if (names.shadowedHomeDirName) legacy.add(names.shadowedHomeDirName);
+	if (names.shadowedHomeHashedDirName) legacy.add(names.shadowedHomeHashedDirName);
+	return legacy;
+}
+
 /** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
 export async function worktreeSessionDirs(
 	cwd: string,
@@ -359,7 +373,13 @@ export async function computeDefaultSessionDirAsync(
 }
 
 function* prepareProjectSessionDir(
-	{ encodedDirName, hashedDirName, shadowedHomeDirName, shadowedHomeHashedDirName, resolvedCwd }: DefaultSessionDirNames,
+	{
+		encodedDirName,
+		hashedDirName,
+		shadowedHomeDirName,
+		shadowedHomeHashedDirName,
+		resolvedCwd,
+	}: DefaultSessionDirNames,
 	storage: SessionStorage,
 	sessionsRoot: string,
 	requestedRoot: string,

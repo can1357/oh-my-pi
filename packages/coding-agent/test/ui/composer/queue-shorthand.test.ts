@@ -2,38 +2,20 @@
  * The yield-queue shorthand in the composer: the terminal's `Queueing` header
  * line, the list markers' accent, and Tern's inline prefix.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { createRoot, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
-import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { afterEach, describe, expect, test } from "bun:test";
+import { setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { Composer } from "../../../src/ui/composer";
 import { attachQueueShorthand } from "../../../src/ui/composer/queue-shorthand";
-import { initTheme } from "../../../src/ui/theme/service";
+import { inTerminal, useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 
-const restoreTheme = currentTheme();
+useTruecolorTheme();
+afterEach(() => setNativeRenderingForTest(false));
 
-beforeAll(() => {
-	initTheme({ capabilities: { truecolor: true, colors: 16_777_216, dark: true, emoji: CONSERVATIVE_EMOJI } });
-});
-
-afterAll(() => {
-	setCurrentTheme(restoreTheme);
-});
-
-afterEach(() => {
-	setNativeRenderingForTest(false);
-});
-
-function mount(text?: string): { composer: Composer; term: TestTerminal } {
+function shorthand(text?: string): Composer {
 	const composer = new Composer({ text });
 	attachQueueShorthand(composer, () => "➤");
-	const term = createTestTerminal(() => ({ main: [composer.node] }), { columns: 60, rows: 8, theme: currentTheme() });
-	term.focus(composer.field);
-	return { composer, term };
+	return composer;
 }
-
-const screen = (term: TestTerminal): string => term.screen().join("\n");
 
 /** The decorations the field describes to a Tern terminal. */
 function nativeDecor(composer: Composer): unknown {
@@ -42,39 +24,36 @@ function nativeDecor(composer: Composer): unknown {
 }
 
 describe("queue shorthand in the terminal", () => {
-	test("a completed prefix opens the body beneath a Queueing header a backspace cannot remove", () => {
-		for (const prefix of ["->", "=>"]) {
-			createRoot(dispose => {
-				const { composer, term } = mount();
+	test.each(["->", "=>"])(
+		"a completed %s opens the body beneath a Queueing header a backspace cannot remove",
+		prefix =>
+			inTerminal(mount => {
+				const composer = shorthand();
+				const term = mount(composer);
 				term.type(prefix);
 				expect(composer.text()).toBe(`${prefix}\n`);
 				expect(composer.cursor()).toBe(3);
 				term.press("backspace");
 				expect(composer.text()).toBe(`${prefix}\n`);
 				term.type("ship it");
-				expect(screen(term)).toContain("Queueing ➤");
-				expect(screen(term)).not.toContain(prefix);
-				term.dispose();
-				dispose();
-			});
-		}
-	});
+				expect(term.screen().join("\n")).toContain("Queueing ➤");
+				expect(term.screen().join("\n")).not.toContain(prefix);
+			}),
+	);
 
-	test("the prefix shows as typed while the caret is on it", () => {
-		createRoot(dispose => {
-			const { composer, term } = mount("=>\nship it");
+	test("the prefix shows as typed while the caret is on it", () =>
+		inTerminal(mount => {
+			const composer = shorthand("=>\nship it");
+			const term = mount(composer);
 			composer.setCursor(1);
 			term.render();
-			expect(screen(term)).toContain("=>");
-			expect(screen(term)).not.toContain("Queueing");
-			term.dispose();
-			dispose();
-		});
-	});
+			expect(term.screen().join("\n")).toContain("=>");
+			expect(term.screen().join("\n")).not.toContain("Queueing");
+		}));
 
-	test("accents the markers of a sequential list body, not of nested lines", () => {
-		createRoot(dispose => {
-			const { composer, term } = mount("=>\n1. first\n   1. nested\n2. second");
+	test("accents the markers of a sequential list body, not of nested lines", () =>
+		inTerminal(() => {
+			const composer = shorthand("=>\n1. first\n   1. nested\n2. second");
 			expect(nativeDecor(composer)).toEqual([
 				{ from: 0, to: 2, s: "dim" },
 				{ from: 3, to: 5, s: "accent" },
@@ -82,23 +61,16 @@ describe("queue shorthand in the terminal", () => {
 			]);
 			composer.setText("=>\n1. first\n3. third");
 			expect(nativeDecor(composer)).toEqual([{ from: 0, to: 2, s: "dim" }]);
-			term.dispose();
-			dispose();
-		});
-	});
+		}));
 });
 
-describe("queue shorthand in Tern", () => {
-	test("the body continues on the prefix's line, the prefix dimmed", () => {
-		setNativeRenderingForTest(true);
-		createRoot(dispose => {
-			const { composer, term } = mount();
-			term.type("-> add");
-			expect(composer.text()).toBe("-> add");
-			expect(composer.cursor()).toBe(6);
-			expect(nativeDecor(composer)).toEqual([{ from: 0, to: 2, s: "dim" }]);
-			term.dispose();
-			dispose();
-		});
+test("in Tern the body continues on the prefix's line, the prefix dimmed", () => {
+	setNativeRenderingForTest(true);
+	return inTerminal(mount => {
+		const composer = shorthand();
+		mount(composer).type("-> add");
+		expect(composer.text()).toBe("-> add");
+		expect(composer.cursor()).toBe(6);
+		expect(nativeDecor(composer)).toEqual([{ from: 0, to: 2, s: "dim" }]);
 	});
 });

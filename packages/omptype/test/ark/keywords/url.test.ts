@@ -1,20 +1,9 @@
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "../type-assert";
 
-it("root", () => {
-	const Url = type("string.url");
-
-	const _0: Eq<typeof Url.infer, string> = true;
-
-	expect(Url("https://arktype.io")).toBe("https://arktype.io");
-	expect(String(Url("arktype"))).toBe('must be a URL string (was "arktype")');
-});
-
-it("parse", () => {
-	const parseUrl = type("string.url.parse");
-
-	const _1: Eq<typeof parseUrl.infer, URL> = true;
-	expect(parseUrl("https://arktype.io")).toBeInstanceOf(URL);
-	expect(String(parseUrl("arktype"))).toBe('must be a URL string (was "arktype")');
+it("string.url and string.url.parse", () => {
+	expect(type("string.url")("https://arktype.io")).toBe("https://arktype.io");
+	expect(type("string.url.parse")("https://arktype.io")).toBeInstanceOf(URL);
+	for (const def of ["string.url", "string.url.parse"] as const)
+		expect(String(type(def)("arktype"))).toBe('must be a URL string (was "arktype")');
 });

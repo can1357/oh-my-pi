@@ -1591,24 +1591,29 @@ export interface PriorityLane {
 }
 
 /**
- * Exact local content tokenizer family for a model.
- *
- * Absent means no first-party local tokenizer is known and consumers count
- * in o200k_base. The values name tokenizer
- * generations rather than providers: DeepSeek V3 through V4 share
- * `"deepseek-v3"`; Kimi K2 through K3 share `"kimi-k2"`.
+ * Local raw-text counters exclude chat framing and provider-side multimodal
+ * tokens. Google's SDK selects Gemma 3 or 4 for specific Gemini IDs;
+ * gemini4 is reconstructed from billed counts and approximate.
  */
-export type ModelTokenizer =
-	| "claude-v3"
-	| "claude-v47"
-	| "claude-v5"
-	| "claude-v5-sonnet"
-	| "qwen3"
-	| "deepseek-v3"
-	| "kimi-k2"
-	| "glm5"
-	| "cl100k"
-	| "o200k";
+export const MODEL_TOKENIZERS = [
+	"claude-v3",
+	"claude-v47",
+	"claude-v5",
+	"claude-v5-sonnet",
+	"qwen3",
+	"deepseek-v3",
+	"kimi-k2",
+	"glm5",
+	"qwen2",
+	"minimax",
+	"llama4",
+	"cl100k",
+	"o200k",
+	"gemma3",
+	"gemma4",
+	"gemini4",
+] as const;
+export type ModelTokenizer = (typeof MODEL_TOKENIZERS)[number];
 
 /** One account's discovered entitlements on a model; see {@link Model.accountAccess}. */
 export interface ModelAccountAccess {
@@ -1720,7 +1725,7 @@ export interface Model<TApi extends Api = Api> {
 	baseUrl: string;
 	reasoning: boolean;
 	/**
-	 * Exact local tokenizer family resolved from the model identity or supplied
+	 * Local text counter resolved from the model identity or supplied
 	 * explicitly by a catalog/discovery source. Absent leaves local counting to
 	 * the consumer's fallback policy.
 	 */

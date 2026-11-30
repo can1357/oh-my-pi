@@ -8,7 +8,7 @@
 use std::{mem::MaybeUninit, ptr::NonNull};
 
 /// Size of a fresh chunk; longer paths get a chunk of their own.
-const CHUNK: usize = 32 << 10;
+pub(super) const CHUNK: usize = 32 << 10;
 
 /// A byte string stored in an [`Arena`].
 #[derive(Clone, Copy, Debug)]
@@ -162,5 +162,10 @@ pub(crate) mod seam {
 	/// Whether the chunk `id` is still allocated.
 	pub(crate) fn is_live(id: u64) -> bool {
 		LIVE.lock().values().any(|&(_, live)| live == id)
+	}
+
+	/// Chunks `arena` holds.
+	pub(crate) fn chunks(arena: &super::Arena) -> usize {
+		arena.chunks.len()
 	}
 }

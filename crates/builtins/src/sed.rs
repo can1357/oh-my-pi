@@ -31,6 +31,7 @@ use std::path::PathBuf; // For file descriptors and equivalent
 use std::{
 	cell::RefCell,
 	collections::HashMap,
+	ffi::OsString,
 	fmt,
 	io::{BufRead, BufReader},
 	rc::Rc,
@@ -74,6 +75,9 @@ pub struct ProcessingContext {
 	pub paths:            ShellPaths,
 
 	// Other context
+	/// Whether `LC_CTYPE` is a UTF-8 locale, which decides how `I` reads a
+	/// bracket range and the dotless `ı`.
+	pub utf8:                 bool,
 	/// Where GNU locates script errors found at run time: the end of the script.
 	pub script_end:           String,
 	/// Currently processed input file operand, `-` for standard input
@@ -112,8 +116,9 @@ pub struct ProcessingContext {
 	pub substitution_made:    bool,
 	/// Elements to append at the end of each command processing cycle
 	pub append_elements:      Vec<AppendElement>,
-	/// `R` inputs by file name as written, so commands naming the same file share one handle (GNU).
-	pub line_sources:         HashMap<PathBuf, Rc<RefCell<LineSource>>>,
+	/// `R` inputs by file name as written, so commands spelling the same name share one handle;
+	/// another spelling of the file (`d/./o`, `d//o`) reads it again (GNU).
+	pub line_sources:         HashMap<OsString, Rc<RefCell<LineSource>>>,
 }
 
 impl ProcessingContext {
@@ -202,9 +207,134 @@ pub enum Address {
 #[derive(Debug)]
 /// A single part of an RE replacement
 pub enum ReplacementPart {
-	Literal(String), // Normal text
-	WholeMatch,      // &
-	Group(u32),      // \1 to \9
+	Literal(String),      // Normal text
+	WholeMatch,           // &
+	Group(u32),           // \1 to \9
+	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
+	Unconverted(char),    // \ before a non-ASCII character: copied as it is
+}
+
+/// A case conversion of the text that follows it in a replacement
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseConversion {
+	Upper,     // \U: upper case, until \L or \E
+	Lower,     // \L: lower case, until \U or \E
+	End,       // \E: no conversion
+	UpperNext, // \u: upper case the next character
+	LowerNext, // \l: lower case the next character
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+	Upper,
+	Lower,
+}
+
+impl Case {
+	/// Map `ch` as GNU sed's `towupper` and `towlower` do in a UTF-8
+	/// locale: by Unicode's simple mapping, one character to one. Where the
+	/// full mapping is several characters (`ß`, `ﬁ`), the simple one is the
+	/// character itself, apart from the Greek small letters with
+	/// ypogegrammeni, whose upper case is the letter with prosgegrammeni,
+	/// and `İ`, whose lower case is `i`.
+	fn map(self, ch: char) -> char {
+		match self {
+			Self::Upper => {
+				let mut upper = ch.to_uppercase();
+				match (upper.next(), upper.next()) {
+					(Some(one), None) => one,
+					_ => match ch {
+						'\u{1f80}'..='\u{1f87}'
+						| '\u{1f90}'..='\u{1f97}'
+						| '\u{1fa0}'..='\u{1fa7}' => char::from_u32(ch as u32 + 8).unwrap_or(ch),
+						'\u{1fb3}' => '\u{1fbc}',
+						'\u{1fc3}' => '\u{1fcc}',
+						'\u{1ff3}' => '\u{1ffc}',
+						_ => ch,
+					},
+				}
+			},
+			Self::Lower => {
+				let mut lower = ch.to_lowercase();
+				match (lower.next(), lower.next()) {
+					(Some(one), None) => one,
+					_ if ch == '\u{130}' => 'i',
+					_ => ch,
+				}
+			},
+		}
+	}
+}
+
+/// The case conversions in force while a replacement is appended.
+#[derive(Default)]
+struct CaseState {
+	/// `\U` or `\L`, until `\E`
+	run:     Option<Case>,
+	/// `\u` or `\l`, for the next character appended
+	next:    Option<Case>,
+	/// `next` has passed over an empty group, which it does once
+	carried: bool,
+}
+
+impl CaseState {
+	fn set(&mut self, conversion: CaseConversion) {
+		match conversion {
+			CaseConversion::Upper => (self.run, self.next) = (Some(Case::Upper), None),
+			CaseConversion::Lower => (self.run, self.next) = (Some(Case::Lower), None),
+			CaseConversion::End => (self.run, self.next) = (None, None),
+			CaseConversion::UpperNext => (self.next, self.carried) = (Some(Case::Upper), false),
+			CaseConversion::LowerNext => (self.next, self.carried) = (Some(Case::Lower), false),
+		}
+	}
+
+	/// Append one piece of the replacement, converted as GNU sed does: a
+	/// byte that is no character is copied, and drops a `\u` or `\l` not
+	/// yet used, while `\U` and `\L` go on past it; a NUL ends the
+	/// conversion of the piece, whose rest is copied as it is.
+	fn append(&mut self, text: &[u8], result: &mut Vec<u8>) {
+		if self.run.is_none() && self.next.is_none() {
+			// No conversion is pending: copy the piece without reading it.
+			result.extend_from_slice(text);
+			return;
+		}
+		if text.is_empty() {
+			// An empty group passes a `\u` or `\l` on to what follows it.
+			if self.next.is_some() {
+				if self.carried {
+					self.next = None;
+				}
+				self.carried = !self.carried;
+			}
+			return;
+		}
+		let mut next = self.next.take();
+		let mut copied = 0;
+		'chunks: for chunk in text.utf8_chunks() {
+			for ch in chunk.valid().chars() {
+				// Past a `\u` or `\l` alone, the rest is copied as it is.
+				let Some(case) = next.take().or(self.run) else {
+					break 'chunks;
+				};
+				if ch == '\0' {
+					break 'chunks;
+				}
+				result.extend_from_slice(case.map(ch).encode_utf8(&mut [0; 4]).as_bytes());
+				copied += ch.len_utf8();
+			}
+			next = None;
+			result.extend_from_slice(chunk.invalid());
+			copied += chunk.invalid().len();
+		}
+		result.extend_from_slice(&text[copied..]);
+	}
+
+	/// Append an escaped non-ASCII character. GNU sed copies it as it is,
+	/// and drops a `\u` or `\l` not yet used, while `\U` and `\L` go on.
+	fn append_unconverted(&mut self, ch: char, result: &mut Vec<u8>) {
+		self.next = None;
+		result.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+	}
 }
 
 // The maximum value allowed in regex quantifier
@@ -249,26 +379,30 @@ impl ReplacementTemplate {
 	/// Append the replacement for a match, using original bytes from its captures;
 	/// a group the regex lacks expands to nothing, as in GNU.
 	pub fn apply_captures(&self, caps: &Captures, result: &mut Vec<u8>) {
+		let mut case = CaseState::default();
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => result.extend_from_slice(s.as_bytes()),
-				ReplacementPart::WholeMatch => result.extend_from_slice(caps.get(0).unwrap().as_bytes()),
+				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
+				ReplacementPart::WholeMatch => case.append(caps.get(0).unwrap().as_bytes(), result),
 				ReplacementPart::Group(n) => {
-					if let Some(m) = caps.get(*n as usize) {
-						result.extend_from_slice(m.as_bytes());
-					}
+					case.append(caps.get(*n as usize).map_or(&[][..], |m| m.as_bytes()), result);
 				},
+				ReplacementPart::Case(conversion) => case.set(*conversion),
+				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
 			}
 		}
 	}
 
 	/// Apply the template to the given RE single match.
 	pub fn apply_match(&self, m: &Match, result: &mut Vec<u8>) {
+		let mut case = CaseState::default();
 		for part in &self.parts {
 			match part {
-				ReplacementPart::Literal(s) => result.extend_from_slice(s.as_bytes()),
-				ReplacementPart::WholeMatch => result.extend_from_slice(m.as_bytes()),
+				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
+				ReplacementPart::WholeMatch => case.append(m.as_bytes(), result),
 				ReplacementPart::Group(_) => panic!("unexpected Regex group replacement"),
+				ReplacementPart::Case(conversion) => case.set(*conversion),
+				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
 			}
 		}
 	}
@@ -357,6 +491,13 @@ pub struct Command {
 
 impl Default for Command {
 	fn default() -> Self {
+		Command::defined_at(ScriptLocation::default())
+	}
+}
+
+impl Command {
+	/// A command with no code, addresses or data yet, defined at `place`.
+	fn defined_at(place: ScriptLocation) -> Self {
 		Command {
 			code:       '_',
 			addr1:      None,
@@ -365,15 +506,40 @@ impl Default for Command {
 			start_line: None,
 			data:       CommandData::None,
 			next:       None,
-			location:   ScriptLocation::default(),
+			location:   place,
+		}
+	}
+
+	/// Construct with position information from the given providers.
+	pub fn at_position(lines: &ScriptLineProvider, line: &ScriptCharProvider) -> Self {
+		Command::defined_at(ScriptLocation::at_position(lines, line))
+	}
+
+	/// Move the commands this one holds, the next one and its block's, to
+	/// `owned`.
+	fn unlink(&mut self, owned: &mut Vec<Rc<RefCell<Command>>>) {
+		owned.extend(self.next.take());
+		if let CommandData::BranchTarget(target) = &mut self.data {
+			owned.extend(target.take());
 		}
 	}
 }
 
-impl Command {
-	/// Construct with position information from the given providers.
-	pub fn at_position(lines: &ScriptLineProvider, line: &ScriptCharProvider) -> Self {
-		Command { location: ScriptLocation::at_position(lines, line), ..Default::default() }
+/// Dropping a command drops the next one and the commands of its block, each
+/// dropping theirs in turn: a script of 100,000 commands, or of blocks nested
+/// 100,000 deep, which GNU sed runs, would recurse once a command and overflow
+/// the stack. The commands that only this one holds are dropped one by one
+/// with a stack of their own instead.
+impl Drop for Command {
+	fn drop(&mut self) {
+		let mut owned = Vec::new();
+		self.unlink(&mut owned);
+		while let Some(cmd) = owned.pop() {
+			// A command held elsewhere too lives on as it is.
+			if let Ok(cmd) = Rc::try_unwrap(cmd) {
+				cmd.into_inner().unlink(&mut owned);
+			}
+		}
 	}
 }
 
@@ -398,8 +564,9 @@ pub enum CommandData {
 pub struct InputAction {
 	/// Next command to execute (rather than commands from start)
 	pub next_command: Option<Rc<RefCell<Command>>>,
-	/// Data to prepend to the read contents
-	pub prepend:      Vec<u8>,
+	/// Data to prepend to the read contents (`N`), or `None` where the read
+	/// line replaces the pattern space (`n`)
+	pub prepend:      Option<Vec<u8>>,
 	/// Whether the pending pattern space had a trailing separator.
 	pub terminated:   bool,
 }
@@ -637,8 +804,8 @@ use crate::openfile::OpenFile;
 use crate::host::ShellPaths;
 use crate::sed::{
 	command::{
-		Address, Command, CommandData, LineSource, ProcessingContext, RegexMode, ReplacementPart,
-		ReplacementTemplate, Substitution, Transliteration,
+		Address, CaseConversion, Command, CommandData, LineSource, ProcessingContext, RegexMode,
+		ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 	},
 	delimited_parser::{ERR_UNTERMINATED_Y, parse_char_escape, parse_regex, parse_transliteration},
 	error_handling::{
@@ -730,155 +897,145 @@ fn compile_with_provider(
 	Ok(result)
 }
 
-/// For every Command in the top-level `head` chain, look for
-/// `CommandData::BranchTarget(Some(sub_head))` '{' commands.
-/// Recursively patch the sub-chain, then splice its tail back to the
-/// original “next” pointer of the *parent* (falling back to its own
-/// parent_next if its own next was `None`).
+/// Link the last command of each `{` block to the command after the block:
+/// the block's own next, or, for a block that ends the block it is in, the
+/// command that one goes on to.
+/// The blocks are walked with a stack of their own, not by recursion, so a
+/// script of blocks nested 100,000 deep, which GNU sed runs, does not overflow
+/// the stack. A chain's last command is linked on only after the chain has
+/// been walked, so no walk leaves its chain.
 fn patch_block_endings(head: Option<Rc<RefCell<Command>>>) {
-	fn patch_block_endings_to_parent(
-		mut cur: Option<Rc<RefCell<Command>>>,
-		parent_next: Option<Rc<RefCell<Command>>>,
-	) {
+	// Each chain to walk, with the command its last command goes on to.
+	let mut chains = vec![(head, None)];
+	while let Some((mut cur, parent_next)) = chains.pop() {
+		let mut tail = None;
 		while let Some(rc_cmd) = cur {
-			// Borrow mutably just long enough to inspect/rewire this node
-			let cmd = rc_cmd.borrow_mut();
-			// Save this node’s own next pointer
+			let cmd = rc_cmd.borrow();
 			let own_next = cmd.next.clone();
-			// Decide what “splice target” to use:
-			//   - if this node has its own_next, use that
-			//   - otherwise, fall back to parent_next
-			let splice_target = own_next.clone().or(parent_next.clone());
-
-			// If it has a sub-block, recurse and then patch its tail
-			if let CommandData::BranchTarget(Some(ref sub_head)) = cmd.data
+			if let CommandData::BranchTarget(Some(sub_head)) = &cmd.data
 				&& cmd.code == '{'
 			{
-				// 1) recurse into the sub-chain, passing splice_target
-				patch_block_endings_to_parent(Some(sub_head.clone()), splice_target.clone());
-
-				// 2) find the tail of that sub-chain
-				let mut tail = sub_head.clone();
-				loop {
-					let next_in_sub = tail.borrow().next.clone();
-					match next_in_sub {
-						Some(n) => tail = n,
-						None => break,
-					}
-				}
-
-				// 3) splice the tail’s `.next` to splice_target
-				tail.borrow_mut().next.clone_from(&splice_target);
+				let splice_target = own_next.clone().or_else(|| parent_next.clone());
+				chains.push((Some(sub_head.clone()), splice_target));
 			}
-
-			// drop the borrow before moving on
 			drop(cmd);
-
-			// advance to the next sibling in this level
+			tail = Some(rc_cmd);
 			cur = own_next;
 		}
+		// The top-level chain has no parent, so its last command stays last.
+		if let Some(tail) = tail {
+			tail.borrow_mut().next = parent_next;
+		}
 	}
+}
 
-	// top-level has no parent, so pass None
-	patch_block_endings_to_parent(head, None);
+/// The commands of the tree `head` in script order, the commands of a block
+/// before those after it; a block is entered as its command is returned. The
+/// tree is walked with a stack of its own, not by recursion, so a script of
+/// blocks nested 100,000 deep, which GNU sed runs, does not overflow the stack.
+fn commands(head: Option<Rc<RefCell<Command>>>) -> impl Iterator<Item = Rc<RefCell<Command>>> {
+	// The commands after each block entered.
+	let mut after_blocks = Vec::new();
+	let mut cur = head;
+	std::iter::from_fn(move || {
+		let rc_cmd = cur.take().or_else(|| after_blocks.pop())?;
+		let cmd = rc_cmd.borrow();
+		if let CommandData::BranchTarget(Some(body)) = &cmd.data {
+			after_blocks.extend(cmd.next.clone());
+			cur = Some(Rc::clone(body));
+		} else {
+			cur.clone_from(&cmd.next);
+		}
+		drop(cmd);
+		Some(rc_cmd)
+	})
 }
 
 /// Populate the context's label map with references to associated commands.
 /// Like GNU sed, a label defined twice resolves to its last definition.
-fn populate_label_map(mut cur: Option<Rc<RefCell<Command>>>, context: &mut ProcessingContext) {
-	while let Some(rc_cmd) = cur.take() {
-		// Borrow mutably just long enough to inspect/rewire this node
-		let cmd = rc_cmd.borrow_mut();
-
-		// Extract any label to insert after borrow ends
-		let maybe_label = match &cmd.data {
-			CommandData::BranchTarget(Some(sub_head)) => {
-				populate_label_map(Some(sub_head.clone()), context);
-				None
-			},
-			CommandData::Label(Some(label)) => Some(label.clone()),
-			_ => None,
-		};
-
-		if let Some(label) = maybe_label
+fn populate_label_map(head: Option<Rc<RefCell<Command>>>, context: &mut ProcessingContext) {
+	for rc_cmd in commands(head) {
+		let cmd = rc_cmd.borrow();
+		if let CommandData::Label(Some(label)) = &cmd.data
 			&& cmd.code == ':'
 		{
-			context.label_to_command_map.insert(label, rc_cmd.clone());
+			context.label_to_command_map.insert(label.clone(), Rc::clone(&rc_cmd));
 		}
-
-		cur.clone_from(&cmd.next);
 	}
 }
 
 /// Populate the context's address range command list with references to
 /// associated commands.
-fn populate_range_commands(mut cur: Option<Rc<RefCell<Command>>>, context: &mut ProcessingContext) {
-	while let Some(rc_cmd) = cur.take() {
-		// Borrow mutably just long enough to inspect/rewire this node
-		let cmd = rc_cmd.borrow_mut();
-
-		// Recursively process blocks.
-		if let CommandData::BranchTarget(Some(sub_head)) = &cmd.data {
-			populate_range_commands(Some(Rc::clone(sub_head)), context);
-		}
-
-		if cmd.addr2.is_some() {
+fn populate_range_commands(head: Option<Rc<RefCell<Command>>>, context: &mut ProcessingContext) {
+	for rc_cmd in commands(head) {
+		if rc_cmd.borrow().addr2.is_some() {
 			// Save detected range command.
-			context.range_commands.push(Rc::clone(&rc_cmd));
+			context.range_commands.push(rc_cmd);
 		}
-
-		cur.clone_from(&cmd.next);
 	}
 }
 
 /// Replace branch labels with references to the corresponding commands.
 /// Raise an error on undefined labels.
 fn resolve_branch_targets(
-	mut cur: Option<Rc<RefCell<Command>>>,
+	head: Option<Rc<RefCell<Command>>>,
 	context: &mut ProcessingContext,
 ) -> SedResult<()> {
-	while let Some(rc_cmd) = cur.take() {
-		// Borrow mutably just long enough to inspect/rewire this node
+	for rc_cmd in commands(head) {
 		let mut cmd = rc_cmd.borrow_mut();
-
-		// Recurse into blocks
-		if let CommandData::BranchTarget(Some(sub_head)) = &cmd.data {
-			resolve_branch_targets(Some(sub_head.clone()), context)?;
-		}
-
 		// Only for 't' or 'b' commands:
-		if matches!(cmd.code, 't' | 'b') {
-			// Take ownership of the current data
-			let old_data = mem::replace(&mut cmd.data, CommandData::None);
-
-			// Build the replacement
-			let new_data = match old_data {
-				CommandData::Label(Some(label)) => {
-					// GNU reports this without a location and with its panic status, 4.
-					let target = context
-						.label_to_command_map
-						.get(&label)
-						.cloned()
-						.ok_or_else(|| {
-							SedError::new(4, format!("can't find label for jump to `{label}'"))
-						})?;
-					CommandData::BranchTarget(Some(target))
-				},
-				CommandData::Label(None) => CommandData::BranchTarget(None),
-				other => other, // put back anything else unchanged
-			};
-
-			// Store it back
-			cmd.data = new_data;
+		if !matches!(cmd.code, 't' | 'b') {
+			continue;
 		}
-
-		// Advance to the next sibling
-		cur.clone_from(&cmd.next);
+		let target = match &cmd.data {
+			// GNU reports this without a location and with its panic status, 4.
+			CommandData::Label(Some(label)) => Some(
+				context.label_to_command_map.get(label).cloned().ok_or_else(|| {
+					SedError::new(4, format!("can't find label for jump to `{label}'"))
+				})?,
+			),
+			CommandData::Label(None) => None,
+			_ => continue, // anything else stays as it is
+		};
+		cmd.data = CommandData::BranchTarget(target);
 	}
 	Ok(())
 }
 
+/// Close the innermost block open: the commands read since it opened become
+/// its body, and it becomes the tail of the sequence it is in. A block whose
+/// `}` was never read is refused as GNU sed refuses it, where it opened.
+fn close_block(
+	open_blocks: &mut Vec<OpenBlock>,
+	head: &mut Option<Rc<RefCell<Command>>>,
+	context: &ProcessingContext,
+) -> SedResult<Option<Rc<RefCell<Command>>>> {
+	let Some(OpenBlock { outer_head, block, depth }) = open_blocks.pop() else {
+		return Ok(None);
+	};
+	if context.parsed_block_nesting == depth {
+		// GNU reports the innermost unclosed block where it opened, at char 0.
+		let location = ScriptLocation { offset: 0, ..block.borrow().location.clone() };
+		return semantic_error(&location, "unmatched `{'");
+	}
+	block.borrow_mut().data = CommandData::BranchTarget(mem::replace(head, outer_head));
+	Ok(Some(block))
+}
+
+/// A `{` block whose commands are being read.
+struct OpenBlock {
+	/// The head of the sequence the block is in.
+	outer_head: Option<Rc<RefCell<Command>>>,
+	/// The `{` command, that sequence's tail.
+	block:      Rc<RefCell<Command>>,
+	/// The block nesting once it opened.
+	depth:      usize,
+}
+
 /// Compile provided scripts into a sequence of commands.
+/// The commands of a block are compiled with a stack of the blocks open, not
+/// by recursion, so a script of blocks nested 100,000 deep, which GNU sed
+/// runs, does not overflow the stack.
 fn compile_sequence(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -886,9 +1043,10 @@ fn compile_sequence(
 ) -> SedResult<Option<Rc<RefCell<Command>>>> {
 	let mut head: Option<Rc<RefCell<Command>>> = None;
 	let mut tail: Option<Rc<RefCell<Command>>> = None;
+	let mut open_blocks = Vec::new();
 
 	loop {
-		line.eat_spaces();
+		line.eat_ascii_spaces();
 
 		// According to POSIX: "If the first two characters in the script are
 		// "#n", the default output shall be suppressed".
@@ -907,6 +1065,9 @@ fn compile_sequence(
 		if line.eol() || line.current() == '#' {
 			match lines.next_line()? {
 				None => {
+					while !open_blocks.is_empty() {
+						close_block(&mut open_blocks, &mut head, context)?;
+					}
 					return Ok(head);
 				},
 				Some(line_string) => {
@@ -921,7 +1082,7 @@ fn compile_sequence(
 
 		let mut cmd = Rc::new(RefCell::new(Command::at_position(lines, line)));
 		let n_addr = compile_address_range(lines, line, &mut cmd, context)?;
-		line.eat_spaces();
+		line.eat_blanks();
 		let mut cmd_spec = get_verified_cmd_spec(lines, line, n_addr, context.posix)?;
 		// Compile the command according to its specification.
 		let mut cmd_mut = cmd.borrow_mut();
@@ -932,9 +1093,18 @@ fn compile_sequence(
 				cmd_mut.code = line.current();
 				(cmd_spec.handler)(lines, line, &mut cmd_mut, context)?;
 			},
-			CommandHandling::Return => return Ok(head),
+			CommandHandling::Return => {
+				// `}` ends the innermost block open.
+				drop(cmd_mut);
+				match close_block(&mut open_blocks, &mut head, context)? {
+					Some(block) => tail = Some(block),
+					None => return Ok(head),
+				}
+				continue;
+			},
 			CommandHandling::Continue => (),
 		}
+		let opens_block = cmd_mut.code == '{';
 		drop(cmd_mut);
 
 		if let Some(ref t) = tail {
@@ -944,7 +1114,14 @@ fn compile_sequence(
 			// first element: set head
 			head = Some(cmd.clone());
 		}
-		tail = Some(cmd);
+		if opens_block {
+			// The commands up to the matching `}` are the block's.
+			let depth = context.parsed_block_nesting;
+			open_blocks.push(OpenBlock { outer_head: head.take(), block: cmd, depth });
+			tail = None;
+		} else {
+			tail = Some(cmd);
+		}
 	}
 }
 
@@ -966,7 +1143,7 @@ fn compile_address_range(
 
 	let mut is_line0 = false;
 
-	line.eat_spaces();
+	line.eat_blanks();
 	if !line.eol() && is_address_char(line.current()) {
 		let addr1 = compile_address(lines, line, context)?;
 		is_line0 = matches!(addr1, Address::Line(0));
@@ -974,18 +1151,18 @@ fn compile_address_range(
 		n_addr += 1;
 	}
 
-	line.eat_spaces();
+	line.eat_blanks();
 	// ~ steps are a GNU extension; under --posix a `~` is an unknown command.
 	if n_addr == 1 && !line.eol() && (line.current() == ',' || (line.current() == '~' && !context.posix))
 	{
 		let is_step_match = line.current() == '~'; // E.g. 0~2: Pick even-numbered lines
 		line.advance();
-		line.eat_spaces();
+		line.eat_blanks();
 		// E.g. /foo/,~10: Start at foo, include all lines until multiple of 10 is reached.
 		let is_step_end = !is_step_match && !context.posix && !line.eol() && line.current() == '~';
 		if is_step_end {
 			line.advance();
-			line.eat_spaces();
+			line.eat_blanks();
 		}
 
 		if is_step_match || is_step_end {
@@ -1081,7 +1258,7 @@ fn compile_address(
 			// GNU's `I` and `M` address flags, in any order and spacing; --posix has neither.
 			let mut multiline = false;
 			loop {
-				line.eat_spaces();
+				line.eat_blanks();
 				if context.posix || line.eol() {
 					break;
 				}
@@ -1097,7 +1274,7 @@ fn compile_address(
 			if let Some(msg) = re.error {
 				return compilation_error_before(lines, line, msg);
 			}
-			let regex = compile_regex(&re.pattern, context, icase, multiline)
+			let regex = compile_regex(&re.pattern, context, icase, multiline, true)
 				.or_else(|msg| compilation_error_before(lines, line, msg))?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
@@ -1149,8 +1326,9 @@ fn parse_number(
 }
 
 /// Parse the end of a command, failing with an error on extra characters.
+/// As in GNU sed, only blanks may come before the end: `p\v#c` is junk.
 fn parse_command_ending(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> SedResult<()> {
-	line.eat_spaces();
+	line.eat_blanks();
 	// Leave a closing brace for compile_sequence to validate and close the group,
 	// and a comment for it to skip. GNU sed recognizes both at a command boundary
 	// even under --posix.
@@ -1173,23 +1351,35 @@ fn parse_command_ending(lines: &ScriptLineProvider, line: &mut ScriptCharProvide
 
 /// Compile the provided regular expression string into a corresponding engine.
 /// An empty pattern results in None, which means that the last RE employed
-/// at runtime will be used.
+/// at runtime will be used. `address` says the pattern selects lines.
 fn compile_regex(
 	pattern: &str,
 	context: &ProcessingContext,
 	icase: bool,
 	multiline: bool,
+	address: bool,
 ) -> Result<Option<Regex>, String> {
 	if pattern.is_empty() {
 		return Ok(None);
 	}
 
+	// glibc's `REG_ICASE` reads a range by the upper case of its ends. In the
+	// C locale GNU's dfa reads it as written too, and alone on an address
+	// with `M` ([`crate::bre::RangeCase`]).
+	let case = match (icase, context.utf8, address && multiline) {
+		(false, ..) => crate::bre::RangeCase::Exact,
+		(true, true, _) => crate::bre::RangeCase::Folded,
+		(true, false, true) => crate::bre::RangeCase::Written,
+		(true, false, false) => crate::bre::RangeCase::Filtered,
+	};
 	let translated = if context.regex_extended {
-		crate::bre::ere_to_rust(pattern, false)
+		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
 	} else {
-		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused).map(std::borrow::Cow::Owned)
+		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, case, crate::bre::Encoding::Utf8)
+			.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
+	let translated = crate::bre::fold_dotless_i(translated, icase && context.utf8);
 	let multiline_classes;
 	let pattern = if multiline {
 		multiline_classes = exclude_newline_from_negated_classes(translated.as_ref());
@@ -1224,7 +1414,8 @@ fn compile_regex(
 
 /// Adds `\n` to every negated bracket class of a translated pattern: under
 /// `M`, GNU sed's `[^x]` stops at the newlines that separate lines, as `.`
-/// does, while the Rust engine's matches them.
+/// does, while the Rust engine's matches them. The translation writes a
+/// negated list that holds nothing as `[\s\S]`, which becomes `[^\n]`.
 fn exclude_newline_from_negated_classes(pattern: &str) -> String {
 	let mut result = String::with_capacity(pattern.len() + 8);
 	let mut chars = pattern.chars().peekable();
@@ -1234,6 +1425,10 @@ fn exclude_newline_from_negated_classes(pattern: &str) -> String {
 		result.push(c);
 		match c {
 			'\\' => result.extend(chars.next()),
+			'[' if depth == 0 && chars.clone().take(5).eq(r"\s\S]".chars()) => {
+				chars.nth(4);
+				result.push_str(r"^\n]");
+			},
 			'[' => {
 				if depth == 0 && chars.next_if_eq(&'^').is_some() {
 					result.push_str(r"^\n");
@@ -1255,10 +1450,12 @@ fn exclude_newline_from_negated_classes(pattern: &str) -> String {
 	result
 }
 
-/// Compile a regular expression replacement string.
+/// Compile a regular expression replacement string. Outside `posix` mode
+/// `\U`, `\L`, `\E`, `\u` and `\l` convert case, as in GNU sed.
 pub fn compile_replacement(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
+	posix: bool,
 ) -> SedResult<ReplacementTemplate> {
 	let mut parts = Vec::new();
 	let mut literal = String::new();
@@ -1305,9 +1502,12 @@ pub fn compile_replacement(
 						line.advance();
 					},
 
-					// Literal \ and &
+					// Literal \ and &. As in GNU sed, the escape ends a piece
+					// of the replacement, where a case conversion that a NUL
+					// ended starts again.
 					'\\' | '&' => {
 						literal.push(line.current());
+						parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
 						line.advance();
 					},
 
@@ -1317,13 +1517,57 @@ pub fn compile_replacement(
 						line.advance();
 					},
 
-					// other escape sequences
+					// Case conversion
+					c @ ('U' | 'L' | 'E' | 'u' | 'l') if !posix => {
+						if !literal.is_empty() {
+							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+						}
+						parts.push(ReplacementPart::Case(match c {
+							'U' => CaseConversion::Upper,
+							'L' => CaseConversion::Lower,
+							'E' => CaseConversion::End,
+							'u' => CaseConversion::UpperNext,
+							_ => CaseConversion::LowerNext,
+						}));
+						line.advance();
+					},
+
+					// other escape sequences; in a replacement GNU reads `\b` as
+					// an unknown escape, not as a backspace
 					_ => {
-						if let Some(decoded) = parse_char_escape(line) {
-							literal.push(decoded);
+						let numeric = matches!(line.current(), 'd' | 'o' | 'x');
+						let control = line.current() == 'c';
+						let decoded = if line.current() == 'b' {
+							None
 						} else {
-							literal.push('\\');
-							literal.push(line.current());
+							parse_char_escape(line)
+						};
+						if let Some(decoded) = decoded {
+							literal.push(decoded);
+							// GNU reads `\c\\` as one escape, the control character
+							// of `\`, so what follows it is plain text.
+							if control && decoded == '\x1c' && !line.eol() && line.current() == '\\' {
+								line.advance();
+							}
+							// GNU reads a numeric escape that gives `&` or `\` as
+							// `\&` or `\\`, which end a piece.
+							if numeric && matches!(decoded, '&' | '\\') {
+								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							}
+						} else {
+							// GNU drops the backslash of an unknown escape, which
+							// ends a piece of the replacement after its character.
+							// It copies an escaped non-ASCII character as it is.
+							let c = line.current();
+							if c.is_ascii() {
+								literal.push(c);
+								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							} else {
+								if !literal.is_empty() {
+									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								}
+								parts.push(ReplacementPart::Unconverted(c));
+							}
 							line.advance();
 						}
 					},
@@ -1369,7 +1613,7 @@ fn compile_subst_command(
 	let parsed = parse_regex(lines, line, regex_mode, ERR_UNTERMINATED_S)?;
 	let mut subst = Box::new(Substitution::default());
 
-	subst.replacement = compile_replacement(lines, line)?;
+	subst.replacement = compile_replacement(lines, line, context.posix)?;
 	compile_subst_flags(lines, line, &mut subst, context.posix, context.sandbox, &context.paths)?;
 
 	if parsed.pattern.is_empty() && (subst.ignore_case || subst.multiline) {
@@ -1380,7 +1624,7 @@ fn compile_subst_command(
 	if let Some(msg) = parsed.error {
 		return subst_flags_error(lines, line, msg);
 	}
-	subst.regex = compile_regex(&parsed.pattern, context, subst.ignore_case, subst.multiline)
+	subst.regex = compile_regex(&parsed.pattern, context, subst.ignore_case, subst.multiline, false)
 		.or_else(|msg| subst_flags_error(lines, line, msg))?
 		.map(Rc::new);
 
@@ -1452,7 +1696,7 @@ pub fn compile_subst_flags(
 	subst.write_file = None;
 
 	loop {
-		line.eat_spaces();
+		line.eat_blanks();
 		if line.eol() {
 			break;
 		}
@@ -1538,6 +1782,15 @@ pub fn compile_subst_flags(
 
 			';' | '\n' | '}' | '#' => break,
 
+			// As in GNU sed, a CR right before the newline ends the flags (a CRLF
+			// script); followed by anything else, or by no newline, it is junk.
+			'\r' => {
+				line.advance();
+				if !(line.eol() && lines.line_terminated()) {
+					return compilation_error(lines, line, ERR_UNKNOWN_OPTION_TO_S);
+				}
+			},
+
 			_ => {
 				return compilation_error(lines, line, ERR_UNKNOWN_OPTION_TO_S);
 			},
@@ -1577,7 +1830,7 @@ fn compile_negation_command(
 		return compilation_error(lines, line, "multiple `!'s");
 	}
 	line.advance();
-	line.eat_spaces();
+	line.eat_blanks();
 	cmd.non_select = true;
 	Ok(CommandHandling::GetNext)
 }
@@ -1620,12 +1873,12 @@ fn compile_read_line_command(
 		return compilation_error(lines, line, ERR_SANDBOX);
 	}
 	let path = read_file_path(lines, line)?;
-	let source = match context.line_sources.get(&path) {
+	let source = match context.line_sources.get(path.as_os_str()) {
 		Some(source) => Rc::clone(source),
 		None => {
 			let source =
 				Rc::new(RefCell::new(LineSource::new(path.clone(), path.as_os_str() == "/dev/stdin")));
-			context.line_sources.insert(path, Rc::clone(&source));
+			context.line_sources.insert(path.into_os_string(), Rc::clone(&source));
 			source
 		},
 	};
@@ -1663,23 +1916,15 @@ fn compile_write_file_command(
 	Ok(CommandHandling::Continue)
 }
 
-// Handles {
+// Handles {; compile_sequence reads the block's commands.
 fn compile_block_command(
-	lines: &mut ScriptLineProvider,
+	_lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
-	cmd: &mut Command,
+	_cmd: &mut Command,
 	context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // move past '{'
 	context.parsed_block_nesting += 1;
-	let depth = context.parsed_block_nesting;
-	let block_body = compile_sequence(lines, line, context)?;
-	if context.parsed_block_nesting == depth {
-		// GNU reports the innermost unclosed block where it opened, at char 0.
-		let location = ScriptLocation { offset: 0, ..cmd.location.clone() };
-		return semantic_error(&location, "unmatched `{'");
-	}
-	cmd.data = CommandData::BranchTarget(block_body);
 	Ok(CommandHandling::Continue)
 }
 
@@ -1690,19 +1935,23 @@ fn compile_label_command(
 	cmd: &mut Command,
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
-	/// Return true if `c` is in the POSIX portable filename character set.
-	fn is_portable_filename_char(c: char) -> bool {
-		c.is_ascii_alphanumeric()  // A–Z, a–z, 0–9
-        || matches!(c, '.' | '_' | '-')
+	/// Return true if `c` ends a label. As in GNU sed, a label holds any other
+	/// character: `:a+b` names `a+b`, `:a\vb` names `a\vb`, and `:a#c` names `a`.
+	fn ends_label(c: char) -> bool {
+		matches!(c, ' ' | '\t' | ';' | '}' | '#')
 	}
 
 	line.advance(); // Skip the command character
-	line.eat_spaces(); // Skip any leading whitespace
+	line.eat_blanks(); // Skip any leading blanks
 
 	let mut label = String::new();
-	while !line.eol() && is_portable_filename_char(line.current()) {
+	while !line.eol() && !ends_label(line.current()) {
 		label.push(line.current());
 		line.advance();
+	}
+	// GNU sed keeps a label only up to a NUL in it: `b x\0tail` jumps to `x`.
+	if let Some(nul) = label.find('\0') {
+		label.truncate(nul);
 	}
 
 	if label.is_empty() {
@@ -1714,7 +1963,8 @@ fn compile_label_command(
 		cmd.data = CommandData::Label(Some(label));
 	}
 
-	parse_command_ending(lines, line)?;
+	// GNU sed reads the next command right after the label (`tx p`), so
+	// compile_sequence takes what ends it.
 	Ok(CommandHandling::Continue)
 }
 
@@ -1734,7 +1984,7 @@ fn compile_number_command(
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // Skip the command character
-	line.eat_spaces(); // Skip any leading whitespace
+	line.eat_blanks(); // Skip any leading blanks
 
 	match parse_number(lines, line, false)? {
 		Some(n) => {
@@ -2087,7 +2337,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_basic() {
-		let regex = compile_regex("abc", &ctx(), false, false)
+		let regex = compile_regex("abc", &ctx(), false, false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&IOChunk::new_from_str("abc")).unwrap());
@@ -2098,7 +2348,7 @@ mod tests {
 	fn test_compile_re_extended() {
 		let mut ctx = ctx();
 		ctx.regex_extended = true;
-		let regex = compile_regex("cc{0,}", &ctx, false, false)
+		let regex = compile_regex("cc{0,}", &ctx, false, false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2113,7 +2363,7 @@ mod tests {
 		// REGRESSION: `s/^\+/X/` used to substitute at the start of EVERY
 		// line, because `\+` became `+` unconditionally and `^+` compiles as
 		// `(?:^)+`. Real sed changes only lines that begin with a plus.
-		let regex = compile_regex(r"^\+", &ctx(), false, false)
+		let regex = compile_regex(r"^\+", &ctx(), false, false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&IOChunk::new_from_str("+added")).unwrap());
@@ -2127,7 +2377,7 @@ mod tests {
 		// operator would give `{1,3}` or, after an anchor, `^{1,3}` - which
 		// fancy-regex accepts and matches at every line start.
 		for pattern in [r"\{1,3\}", r"^\{1,3\}"] {
-			let err = compile_regex(pattern, &ctx(), false, false)
+			let err = compile_regex(pattern, &ctx(), false, false, false)
 				.expect_err("a brace quantifier with no operand must not compile");
 			assert_eq!(err, "Invalid preceding regular expression", "{pattern}");
 		}
@@ -2136,7 +2386,7 @@ mod tests {
 	#[test]
 	fn test_compile_re_basic_caret_is_an_anchor_inside_a_group() {
 		// `\(^a\)` anchors in a BRE; escaping the caret matched nothing.
-		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false)
+		let regex = compile_regex(r"\(^alpha\)", &ctx(), false, false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&IOChunk::new_from_str("alpha")).unwrap());
@@ -2145,7 +2395,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_case_insensitive() {
-		let regex = compile_regex("abc", &ctx(), true, false)
+		let regex = compile_regex("abc", &ctx(), true, false, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(regex.is_match(&IOChunk::new_from_str("abc")).unwrap());
@@ -2155,13 +2405,13 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_invalid() {
-		let result = compile_regex("a[d", &ctx(), false, false);
+		let result = compile_regex("a[d", &ctx(), false, false, false);
 		assert_eq!(result.unwrap_err(), "Unmatched [, [^, [:, [., or [=");
 	}
 
 	#[test]
 	fn test_compile_re_multiline_start() {
-		let regex = compile_regex("^bar", &ctx(), false, true)
+		let regex = compile_regex("^bar", &ctx(), false, true, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2173,7 +2423,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_re_multiline_end() {
-		let regex = compile_regex("foo$", &ctx(), false, true)
+		let regex = compile_regex("foo$", &ctx(), false, true, false)
 			.unwrap()
 			.expect("regex should be present");
 		assert!(
@@ -2584,7 +2834,7 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_literal() {
 		let (mut lines, mut chars) = make_providers("/hello/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 1);
 		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "hello"));
@@ -2593,7 +2843,7 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_escaped_delimiter() {
 		let (mut lines, mut chars) = make_providers(r"/hell\/o/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 1);
 		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "hell/o"));
@@ -2602,7 +2852,7 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_backrefs_and_literal() {
 		let (mut lines, mut chars) = make_providers("/prefix \\1 and \\2/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 4);
 		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "prefix "));
@@ -2614,7 +2864,7 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_whole_match() {
 		let (mut lines, mut chars) = make_providers("/The match was: &/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 2);
 		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "The match was: "));
@@ -2624,7 +2874,7 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_whole_match_synonym() {
 		let (mut lines, mut chars) = make_providers(r"/The match was: \0/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 2);
 		assert!(matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "The match was: "));
@@ -2634,18 +2884,23 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_ampersand() {
 		let (mut lines, mut chars) = make_providers("/Simon \\& Garfunkel/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
-		assert_eq!(template.parts.len(), 1);
-		assert!(
-			matches!(&template.parts[0], ReplacementPart::Literal(s) if s == "Simon & Garfunkel")
-		);
+		let text: String = template
+			.parts
+			.iter()
+			.map(|part| match part {
+				ReplacementPart::Literal(s) => s.as_str(),
+				other => panic!("unexpected part {other:?}"),
+			})
+			.collect();
+		assert_eq!(text, "Simon & Garfunkel");
 	}
 
 	#[test]
 	fn test_compile_replacement_escape_sequences() {
 		let (mut lines, mut chars) = make_providers("/line\\nnewline\\tend/");
-		let template = compile_replacement(&mut lines, &mut chars).unwrap();
+		let template = compile_replacement(&mut lines, &mut chars, false).unwrap();
 
 		assert_eq!(template.parts.len(), 1);
 		assert!(matches!(
@@ -2664,7 +2919,7 @@ mod tests {
 		let first_line = provider.next_line().unwrap().unwrap();
 		let mut chars = ScriptCharProvider::new(&first_line);
 
-		let template = compile_replacement(&mut provider, &mut chars).unwrap();
+		let template = compile_replacement(&mut provider, &mut chars, false).unwrap();
 		assert_eq!(template.parts.len(), 1);
 		assert!(matches!(
 			 &template.parts[0],
@@ -2899,7 +3154,9 @@ mod tests {
 
 	// Create a command with the specified code.
 	fn command_with_code(code: char) -> Rc<RefCell<Command>> {
-		Rc::new(RefCell::new(Command { code, ..Default::default() }))
+		let cmd = Rc::new(RefCell::new(Command::default()));
+		cmd.borrow_mut().code = code;
+		cmd
 	}
 
 	// Link the vector of passed commands into a list, returning head.
@@ -3097,7 +3354,9 @@ mod tests {
 
 	// populate_label_map
 	fn command_with_data(data: CommandData) -> Rc<RefCell<Command>> {
-		Rc::new(RefCell::new(Command { data, ..Default::default() }))
+		let cmd = Rc::new(RefCell::new(Command::default()));
+		cmd.borrow_mut().data = data;
+		cmd
 	}
 
 	#[test]
@@ -3190,13 +3449,14 @@ mod tests {
 		end: usize,
 		data: CommandData,
 	) -> Rc<RefCell<Command>> {
-		Rc::new(RefCell::new(Command {
-			code,
-			addr1: Some(Address::Line(start)),
-			addr2: Some(Address::Line(end)),
-			data,
-			..Default::default()
-		}))
+		let cmd = command_with_code(code);
+		{
+			let mut c = cmd.borrow_mut();
+			c.addr1 = Some(Address::Line(start));
+			c.addr2 = Some(Address::Line(end));
+			c.data = data;
+		}
+		cmd
 	}
 
 	#[test]
@@ -3225,22 +3485,14 @@ mod tests {
 		let mut context = ProcessingContext::default();
 
 		// Zero-address command
-		let cmd0 = Rc::new(RefCell::new(Command {
-			code: 'p',
-			data: CommandData::None,
-			..Default::default()
-		}));
+		let cmd0 = command_with_code('p');
 
 		populate_range_commands(Some(cmd0), &mut context);
 		assert!(context.range_commands.is_empty());
 
 		// One-address command
-		let cmd1 = Rc::new(RefCell::new(Command {
-			code: 'p',
-			addr1: Some(Address::Line(3)),
-			data: CommandData::None,
-			..Default::default()
-		}));
+		let cmd1 = command_with_code('p');
+		cmd1.borrow_mut().addr1 = Some(Address::Line(3));
 
 		populate_range_commands(Some(cmd1), &mut context);
 		assert!(context.range_commands.is_empty());
@@ -5668,7 +5920,9 @@ impl OutputBuffer {
 
 	/// Copy the file the script calls `name`, opened through `fs` at `path`, to
 	/// the output. A file that can't be opened counts as empty (POSIX); a
-	/// directory or a failed read is GNU's fatal `read error`.
+	/// directory or a failed read is GNU's fatal `read error`. A separator the
+	/// output lacks stays pending: GNU sed writes it before the text that `r`
+	/// queued, but not before `0r`'s file.
 	pub fn copy_file(&mut self, fs: &BlockingFs, path: &Path, name: &Path) -> SedResult<()> {
 		// Flush snapshot writes, if any.
 		#[cfg(unix)]
@@ -5685,7 +5939,6 @@ impl OutputBuffer {
 			Err(_) => return Ok(()),
 		};
 
-		self.flush_pending_separator()?;
 		let mut buf = [0; 8 * 1024];
 		loop {
 			let len = match file.read(&mut buf) {
@@ -5708,6 +5961,19 @@ impl OutputBuffer {
 			return Ok(());
 		}
 		self.flush_pending_separator()?;
+		#[cfg(unix)]
+		self.flush_slice(WriteRange::Complete)?;
+		self.out.write_all(bytes)?;
+		if bytes.contains(&self.separator) || bytes.contains(&b'\n') {
+			self.flush_completed_line()?;
+		}
+		Ok(())
+	}
+
+	/// Write `bytes` as they are, leaving the separator the output lacks
+	/// pending: a `w /dev/stdout` file writes into sed's output stream with a
+	/// missing separator of its own, as GNU sed's does.
+	pub(super) fn write_unpaired(&mut self, bytes: &[u8]) -> io::Result<()> {
 		#[cfg(unix)]
 		self.flush_slice(WriteRange::Complete)?;
 		self.out.write_all(bytes)?;
@@ -7638,7 +7904,7 @@ pub mod named_writer {
 
 use std::{
 	cell::RefCell,
-	io::{BufWriter, Write},
+	io::{self, Write},
 	path::PathBuf,
 	rc::Rc,
 };
@@ -7660,15 +7926,104 @@ thread_local! {
 /// Where a `w` file's lines go.
 #[derive(Debug)]
 enum Target {
-	File(BufWriter<File>),
+	File(BlockWriter),
 	/// `w /dev/stdout`: sed's own output stream, as GNU sed does, so the lines
 	/// interleave with `p` output in order instead of racing it through a
 	/// second open of the same file.
 	Stdout,
 	/// `w /dev/stderr`: sed's own error stream.
 	Stderr,
-	/// A file already flushed and closed by [`flush_all`].
+	/// A file already closed: by [`flush_all`], which writes what it buffered
+	/// first, or by [`discard`], which drops it.
 	Closed,
+}
+
+/// A `w` file's output buffer, filled as GNU sed fills its own, so a name
+/// has already written the same bytes as GNU's when another name of its file
+/// closes: a block of [`block_size`] bytes, filled to the byte and written
+/// when one more byte arrives. A write into an empty buffer sends its whole
+/// blocks straight to the file.
+#[derive(Debug)]
+struct BlockWriter {
+	file:   File,
+	buffer: Vec<u8>,
+	block:  usize,
+}
+
+impl BlockWriter {
+	/// The block of a file that reports no `st_blksize`, or 0.
+	const DEFAULT_BLOCK: usize = 4096;
+	/// The largest block GNU sed buffers a `w` file in.
+	const MAX_BLOCK: usize = 8192;
+
+	fn new(file: File) -> Self {
+		let block = block_size(file.metadata().ok().and_then(|meta| meta.blksize()));
+		Self { file, buffer: Vec::with_capacity(block), block }
+	}
+
+	/// Write the buffered bytes to the file. The bytes the file takes leave
+	/// the buffer even when a later write fails, so no retry writes them
+	/// twice; GNU sed's file then holds the bytes before the failure, each
+	/// once.
+	fn write_buffer(&mut self) -> io::Result<()> {
+		let mut written = 0;
+		let result = loop {
+			if written == self.buffer.len() {
+				break Ok(());
+			}
+			match self.file.write(&self.buffer[written..]) {
+				Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+				Ok(n) => written += n,
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+				Err(e) => break Err(e),
+			}
+		};
+		self.buffer.drain(..written);
+		result
+	}
+
+	/// Write the buffered bytes and close the file, surfacing errors a
+	/// provider defers to close.
+	fn close(mut self) -> io::Result<()> {
+		self.write_buffer()?;
+		self.file.close()
+	}
+}
+
+/// The block for a file whose `st_blksize` is `blksize`: that size, at most
+/// 8 KiB, or [`BlockWriter::DEFAULT_BLOCK`].
+pub(super) fn block_size(blksize: Option<u64>) -> usize {
+	match blksize {
+		None | Some(0) => BlockWriter::DEFAULT_BLOCK,
+		Some(size) => usize::try_from(size).map_or(BlockWriter::MAX_BLOCK, |size| size.min(BlockWriter::MAX_BLOCK)),
+	}
+}
+
+impl Write for BlockWriter {
+	/// Takes bytes into the buffer up to a full block, and writes a full
+	/// buffer only when more bytes arrive, before it takes any of them, so a
+	/// write that fails has taken none of its bytes.
+	fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+		if self.buffer.len() == self.block && !bytes.is_empty() {
+			self.write_buffer()?;
+		}
+		if !self.buffer.is_empty() {
+			let taken = bytes.len().min(self.block - self.buffer.len());
+			self.buffer.extend_from_slice(&bytes[..taken]);
+			return Ok(taken);
+		}
+		let whole = bytes.len() - bytes.len() % self.block;
+		if whole == 0 {
+			self.buffer.extend_from_slice(bytes);
+			return Ok(bytes.len());
+		}
+		self.file.write(&bytes[..whole])
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.write_buffer()?;
+		self.file.flush()
+	}
 }
 
 #[derive(Debug)]
@@ -7706,7 +8061,7 @@ impl NamedWriter {
 					.map_err(|e| {
 						SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(&e)))
 					})?;
-				Target::File(BufWriter::new(file))
+				Target::File(BlockWriter::new(file))
 			},
 		};
 
@@ -7724,9 +8079,6 @@ impl NamedWriter {
 		context: &ProcessingContext,
 		host: &mut Host,
 	) -> SedResult<()> {
-		if matches!(self.target, Target::Stdout) && !context.in_place {
-			return output.write_chunk(pattern).map_err(|e| self.flush_error(&e));
-		}
 		self.write_record(pattern.as_bytes(), pattern.is_terminated(), output, context, host)
 	}
 
@@ -7759,7 +8111,7 @@ impl NamedWriter {
 		let result = match &mut self.target {
 			Target::File(writer) => write_record_to(writer, bytes, terminated, context, pending),
 			Target::Stdout if context.in_place => write_record_to(&mut host.stdout, bytes, terminated, context, pending),
-			Target::Stdout => output.write_owned_content(bytes, terminated),
+			Target::Stdout => write_record_to(&mut SharedStdout(output), bytes, terminated, context, pending),
 			Target::Stderr => write_record_to(&mut host.stderr, bytes, terminated, context, pending),
 			Target::Closed => Err(std::io::Error::other("file already closed")),
 		};
@@ -7783,11 +8135,36 @@ impl NamedWriter {
 				return Ok(());
 			},
 		};
-		writer.into_inner().map_err(|e| e.into_error()).and_then(File::close).map_err(|e| self.flush_error(&e))
+		writer.close().map_err(|e| self.flush_error(&e))
 	}
 }
 
-/// Write to a `w` destination other than sed's current output stream.
+/// A writer that neither [`flush_all`] nor [`discard`] closed, as after a
+/// panic, still writes what it buffered when it is dropped.
+impl Drop for NamedWriter {
+	fn drop(&mut self) {
+		if let Target::File(writer) = &mut self.target {
+			let _ = writer.write_buffer();
+		}
+	}
+}
+
+/// Sed's output stream as a `w /dev/stdout` file writes into it, keeping a
+/// missing separator of its own apart from the one sed's output lacks.
+struct SharedStdout<'a>(&'a mut OutputBuffer);
+
+impl Write for SharedStdout<'_> {
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		self.0.write_unpaired(buf)?;
+		Ok(buf.len())
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.0.flush()
+	}
+}
+
+/// Write to a `w` destination with its own missing separator.
 fn write_record_to(
 	writer: &mut impl Write,
 	bytes: &[u8],
@@ -7810,18 +8187,33 @@ fn write_record_to(
 	Ok(())
 }
 
-/// Flush buffered content to the files and close them, returning
-/// descriptive errors.
+/// Flush buffered content to the files and close them, returning a
+/// descriptive error. GNU sed closes them in the reverse of the order it
+/// opened them, so of two names of one file the first opened writes it last;
+/// it closes every file even when closing one fails, and reports the error
+/// of the file opened last that failed.
 // the registry is drained (not just
 // iterated) so open files do not outlive the invocation on a reused thread.
 pub fn flush_all() -> SedResult<()> {
 	FLUSH_LIST.with(|cell| {
-		for handle in cell.borrow_mut().drain(..) {
-			handle.borrow_mut().close()?;
+		let mut result = Ok(());
+		for handle in cell.borrow_mut().drain(..).rev() {
+			let closed = handle.borrow_mut().close();
+			result = result.and(closed);
 		}
-
-		Ok(())
+		result
 	})
+}
+
+/// Close the files without writing what they buffered, as SIGPIPE kills
+/// GNU sed before it writes them. The registry is drained, so no later drop
+/// writes those bytes either.
+pub fn discard() {
+	FLUSH_LIST.with(|cell| {
+		for handle in cell.borrow_mut().drain(..) {
+			handle.borrow_mut().target = Target::Closed;
+		}
+	});
 }
 
 /// Clear the thread-local writer registry. Called at builtin entry so
@@ -7829,6 +8221,91 @@ pub fn flush_all() -> SedResult<()> {
 /// failed before reaching `flush_all`) cannot leak into this run.
 pub fn reset() {
 	FLUSH_LIST.with(|cell| cell.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A `w` file's block is its `st_blksize`, at most 8 KiB; a file that
+	/// reports no `st_blksize`, or 0, gets the default.
+	#[test]
+	fn block_is_the_files_st_blksize_at_most_8_kib() {
+		for (blksize, block) in [
+			(Some(131_072), 8192),
+			(Some(4096), 4096),
+			(Some(0), BlockWriter::DEFAULT_BLOCK),
+			(None, BlockWriter::DEFAULT_BLOCK),
+		] {
+			assert_eq!(block_size(blksize), block, "{blksize:?}");
+		}
+	}
+
+	/// A provider file that takes at most `short` bytes of its first write,
+	/// fails its second, and takes each later write whole, keeping what it
+	/// takes.
+	#[derive(Debug)]
+	struct ShortThenFailing {
+		taken:  std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+		writes: std::sync::atomic::AtomicUsize,
+		short:  usize,
+	}
+
+	#[async_trait::async_trait]
+	impl omp_vfs::FileHandle for ShortThenFailing {
+		async fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+			Ok(0)
+		}
+
+		async fn write(&self, buf: &[u8]) -> io::Result<usize> {
+			let n = match self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+				0 => buf.len().min(self.short),
+				1 => return Err(io::Error::other("no room")),
+				_ => buf.len(),
+			};
+			self.taken.lock().unwrap().extend_from_slice(&buf[..n]);
+			Ok(n)
+		}
+
+		async fn seek(&self, _pos: io::SeekFrom) -> io::Result<u64> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+
+		async fn metadata(&self) -> io::Result<omp_vfs::Metadata> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	/// When the file takes only part of a block before a write fails, the
+	/// bytes it took leave the buffer, so closing writes none of them again;
+	/// and a `write` that fails has taken none of its own bytes. GNU sed 4.9
+	/// leaves such a file holding the bytes before the failure, each once.
+	#[test]
+	fn a_write_that_fails_part_way_repeats_no_byte() {
+		let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let mut writer = BlockWriter::new(File::from_handle(ShortThenFailing {
+			taken:  std::sync::Arc::clone(&taken),
+			writes: std::sync::atomic::AtomicUsize::new(0),
+			short:  1000,
+		}));
+		assert_eq!(writer.block, BlockWriter::DEFAULT_BLOCK);
+		let bytes: Vec<u8> = (0..4200_u32).map(|n| b'a' + u8::try_from(n % 26).unwrap()).collect();
+		// 4,000 bytes wait in the buffer; the next 200 fill the block, whose
+		// write the file takes 1,000 bytes of before it fails.
+		assert_eq!(writer.write(&bytes[..4000]).unwrap(), 4000);
+		let mut consumed = 4000;
+		loop {
+			match writer.write(&bytes[consumed..]) {
+				Ok(0) => panic!("no write failed"),
+				Ok(n) => consumed += n,
+				Err(_) => break,
+			}
+		}
+		writer.close().unwrap();
+		let taken = taken.lock().unwrap();
+		assert_eq!(taken.len(), consumed);
+		assert!(*taken == bytes[..consumed]);
+	}
 }
 }
 pub mod processor {
@@ -7890,21 +8367,25 @@ fn match_address(
 
 		Address::Line(lineno) => Ok(context.line_number == *lineno),
 
-		// Recognize "$" as the last line of last file. This is consistent
-		// with the original 7th Research Edition implementation:
-		// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
-		// The FreeBSD version checked for subsequent empty files, but this
-		// can lead to destructive reads (e.g. from named pipes),
-		// and is probably an overkill.
-		Address::Last => {
-			let last_line = reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
-			// GNU looks past the following operands here, reading a directory as empty.
-			context.looked_past_input |= last_line;
-			Ok(last_line && (context.last_file || context.separate))
-		},
+		Address::Last => is_last_line(reader, context),
 
 		_ => panic!("invalid address type in match_address"),
 	}
+}
+
+/// Return true if the line read last is the last one: the line `$` matches,
+/// after which `n` has no line to read.
+fn is_last_line(reader: &mut LineReader, context: &mut ProcessingContext) -> SedResult<bool> {
+	// Recognize "$" as the last line of last file. This is consistent
+	// with the original 7th Research Edition implementation:
+	// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
+	// The FreeBSD version checked for subsequent empty files, but this
+	// can lead to destructive reads (e.g. from named pipes),
+	// and is probably an overkill.
+	let last_line = reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
+	// GNU looks past the following operands here, reading a directory as empty.
+	context.looked_past_input |= last_line;
+	Ok(last_line && (context.last_file || context.separate))
 }
 
 #[allow(dead_code)]
@@ -8069,11 +8550,13 @@ fn shell_output(cmd: &[u8], host: &Host) -> SedResult<Vec<u8>> {
 		.map_err(|_| SedError::new(4, "error in subprocess"))
 }
 
-/// Drop one trailing line terminator from shell output that replaces the pattern space.
-fn trim_line_end(output: &mut Vec<u8>) {
-	if output.ends_with(b"\r\n") {
+/// Drop one trailing record separator from shell output that replaces the
+/// pattern space, as GNU sed does: the newline, or NUL under -z; a carriage
+/// return stays. cmd.exe ends its lines with CRLF.
+fn trim_line_end(output: &mut Vec<u8>, separator: u8) {
+	if cfg!(windows) && separator == b'\n' && output.ends_with(b"\r\n") {
 		output.truncate(output.len() - 2);
-	} else if output.ends_with(b"\n") {
+	} else if output.last() == Some(&separator) {
 		output.pop();
 	}
 }
@@ -8156,7 +8639,7 @@ fn substitute(
 
 	if sub.execute {
 		let mut shell_out = shell_output(pattern.as_bytes(), host)?;
-		trim_line_end(&mut shell_out);
+		trim_line_end(&mut shell_out, context.separator());
 		pattern.set_bytes(shell_out, pattern.is_terminated());
 	}
 
@@ -8199,6 +8682,11 @@ fn transliterate(pattern: &mut IOChunk, trans: &Transliteration) {
 
 /// Output any data queued for output at the end of the cycle.
 fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> SedResult<()> {
+	// The separator the output lacks comes first, also for a file `r` cannot
+	// read.
+	if !context.append_elements.is_empty() {
+		output.flush_pending_separator()?;
+	}
 	for elem in &context.append_elements {
 		match elem {
 			AppendElement::Text(text) => {
@@ -8219,55 +8707,40 @@ fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> 
 	Ok(())
 }
 
-/// List the passed pattern space in unambiguous form.
-fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize, null_data: bool) -> SedResult<()> {
+/// List the passed pattern space in unambiguous form. As GNU sed does, in the
+/// C and the C.UTF-8 locale alike, each byte that is not printable ASCII is an
+/// escape: a character of several bytes is the octal escape of each (`é` is
+/// `\303\251`), and a newline of the pattern space is `\n`. Each folded piece
+/// and the final `$` end with the record separator. A `max_width` of 0 folds
+/// nothing.
+fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResult<()> {
 	if line.is_empty() && !line.is_terminated() {
 		return Ok(());
 	}
 
 	let mut buffer = String::new();
 	let mut escape = String::new();
-	let mut push = |unit: Result<char, u8>| -> io::Result<()> {
-		if !null_data && unit == Ok('\n') {
-			buffer.push('$');
-			output.write_owned_content(buffer.as_bytes(), true)?;
-			buffer.clear();
-			return Ok(());
-		}
+	for &byte in line.as_bytes() {
 		escape.clear();
-		match unit {
-			Ok('\x07') => escape.push_str(r"\a"),
-			Ok('\x08') => escape.push_str(r"\b"),
-			Ok('\n') => escape.push_str(r"\n"),
-			Ok('\x0b') => escape.push_str(r"\v"),
-			Ok('\x0c') => escape.push_str(r"\f"),
-			Ok('\\') => escape.push_str(r"\\"),
-			Ok('\r') => escape.push_str(r"\r"),
-			Ok('\t') => escape.push_str(r"\t"),
-			Ok(ch) if ch.is_ascii_control() => write!(escape, "\\{:03o}", ch as u8).unwrap(),
-			Ok(ch) if ch.is_ascii() => escape.push(ch),
-			Ok(ch) if (ch as u32) <= 0xffff => write!(escape, "\\u{:04X}", ch as u32).unwrap(),
-			Ok(ch) => write!(escape, "\\U{:08X}", ch as u32).unwrap(),
-			Err(byte) => write!(escape, "\\{byte:03o}").unwrap(),
+		match byte {
+			b'\x07' => escape.push_str(r"\a"),
+			b'\x08' => escape.push_str(r"\b"),
+			b'\n' => escape.push_str(r"\n"),
+			b'\x0b' => escape.push_str(r"\v"),
+			b'\x0c' => escape.push_str(r"\f"),
+			b'\\' => escape.push_str(r"\\"),
+			b'\r' => escape.push_str(r"\r"),
+			b'\t' => escape.push_str(r"\t"),
+			b' '..=b'~' => escape.push(char::from(byte)),
+			_ => write!(escape, "\\{byte:03o}").unwrap(),
 		}
 
-		if buffer.len() + escape.len() + 1 > max_width {
+		if max_width > 0 && buffer.len() + escape.len() + 1 > max_width {
 			buffer.push('\\');
 			output.write_owned_content(buffer.as_bytes(), true)?;
 			buffer.clear();
 		}
 		buffer.push_str(&escape);
-		Ok(())
-	};
-
-	if let Some(text) = line.as_str() {
-		for ch in text.chars() {
-			push(Ok(ch))?;
-		}
-	} else {
-		for &byte in line.as_bytes() {
-			push(if byte.is_ascii() { Ok(char::from(byte)) } else { Err(byte) })?;
-		}
 	}
 	buffer.push('$');
 	output.write_owned_content(buffer.as_bytes(), true)?;
@@ -8327,12 +8800,12 @@ fn process_file(
 		// Set the script command from which to start.
 		let mut current: Option<Rc<RefCell<Command>>> =
 			if let Some(action) = context.input_action.take() {
-				// Continue processing the `N` command.
-				let mut combined_lines = action.prepend;
-				combined_lines.push(separator);
-				combined_lines.extend_from_slice(pattern.as_bytes());
-
-				pattern.set_bytes(combined_lines, pattern.is_terminated());
+				// Continue processing the `n` or `N` command.
+				if let Some(mut combined_lines) = action.prepend {
+					combined_lines.push(separator);
+					combined_lines.extend_from_slice(pattern.as_bytes());
+					pattern.set_bytes(combined_lines, pattern.is_terminated());
+				}
 				action.next_command
 			} else {
 				// Start from the script top.
@@ -8379,9 +8852,11 @@ fn process_file(
 				},
 				'c' => {
 					// At range end replace pattern space with text and
-					// start the next cycle.
+					// start the next cycle. As in GNU sed, a negated `c` and
+					// a `first~step` one write it on each line they run on.
 					pattern.clear();
-					let range_end = command.addr2.is_none()
+					let range_end = matches!(command.addr2, None | Some(Address::StepMatch(_)))
+						|| command.non_select
 						|| context.last_address
 						|| reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
 					if range_end {
@@ -8400,7 +8875,7 @@ fn process_file(
 					if shell_cmd.is_empty() {
 						// Replace the pattern space with the output of running it.
 						let mut shell_out = shell_output(pattern.as_bytes(), host)?;
-						trim_line_end(&mut shell_out);
+						trim_line_end(&mut shell_out, separator);
 						pattern.set_bytes(shell_out, pattern.is_terminated());
 					} else {
 						// Output the command's output before the end-of-cycle print.
@@ -8455,12 +8930,43 @@ fn process_file(
 				},
 				'l' => {
 					let width = *extract_variant!(command, Number);
-					list(output, &pattern, width, context.null_data)?;
+					list(output, &pattern, width)?;
 				},
 				'n' => {
-					break;
+					// Print the pattern space first: looking for the next line
+					// waits on a pipe, whose writer may wait for this line
+					// (`sed -u n`).
+					if !context.quiet {
+						write_chunk(output, context, &pattern)?;
+					}
+					// With no next line, end the script without printing the
+					// pattern space again.
+					if is_last_line(reader, context)? {
+						pattern.clear();
+						break;
+					}
+					// Go on with the next command once the next line is read in
+					// its place, as for `N`; the queued text comes before it.
+					flush_appends(output, context)?;
+					context.input_action = Some(InputAction {
+						next_command: command.next.clone(),
+						terminated:   pattern.is_terminated(),
+						prepend:      None,
+					});
+					reader.recycle(pattern);
+					continue 'lines;
 				},
 				'N' => {
+					// Like `$`, this looks past the following operands, reading
+					// a directory as empty.
+					let last_line =
+						reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
+					context.looked_past_input |= last_line;
+					// With no next line GNU sed ends the script: the pattern
+					// space is printed as it is, then the text `a` or `r` queued.
+					if last_line && (context.last_file || context.separate) {
+						break;
+					}
 					flush_appends(output, context)?;
 					// Append a separator and the next record.
 					// Rather than reading input here, which would result
@@ -8471,7 +8977,7 @@ fn process_file(
 					context.input_action = Some(InputAction {
 						next_command: command.next.clone(),
 						terminated:   pattern.is_terminated(),
-						prepend:      std::mem::take(pattern.fields_mut().0),
+						prepend:      Some(std::mem::take(pattern.fields_mut().0)),
 					});
 					continue 'lines;
 				},
@@ -8580,6 +9086,8 @@ fn process_file(
 		reader.recycle(pattern);
 
 		if context.stop_processing {
+			// `q` ends the last line written, as GNU sed does.
+			output.flush_pending_separator()?;
 			break;
 		}
 	}
@@ -8587,12 +9095,14 @@ fn process_file(
 	Ok(())
 }
 
-/// Finish a pending `N` when there is no next record.
+/// Finish a pending `N` when there is no next record; `n` printed its pattern
+/// space already.
 fn finish_pending_input(output: &mut OutputBuffer, context: &mut ProcessingContext) -> SedResult<()> {
 	if let Some(action) = context.input_action.take()
+		&& let Some(prepend) = action.prepend
 		&& !context.quiet
 	{
-		output.write_owned_content(&action.prepend, action.terminated)?;
+		output.write_owned_content(&prepend, action.terminated)?;
 	}
 
 	Ok(())
@@ -8687,6 +9197,8 @@ pub fn process_all_files(
 			first = false;
 			context.line_number = 0;
 			reset_latched_address_ranges(&mut context.range_commands);
+			// A range that ended in the file before ended there.
+			context.last_address = false;
 
 			// Reset hold space for separate file processing
 			context.hold.content.clear();
@@ -8740,13 +9252,27 @@ pub mod script_char_provider {
 
 #[derive(Debug)]
 pub struct ScriptCharProvider {
-	line: Vec<char>,
-	pos:  usize,
+	line:         Vec<char>,
+	pos:          usize,
+	/// The byte offset of each character and of the line's end, built once
+	/// for a line that is not ASCII; in an ASCII line a position is its byte
+	/// offset. Every command's location reads it, and a script of 100,000
+	/// blocks on one line would otherwise count its bytes once a command.
+	byte_offsets: Option<Box<[usize]>>,
 }
 
 impl ScriptCharProvider {
 	pub fn new(line_string: &str) -> Self {
-		Self { line: line_string.chars().collect(), pos: 0 }
+		let line: Vec<char> = line_string.chars().collect();
+		let byte_offsets = if line_string.is_ascii() {
+			None
+		} else {
+			let mut offsets = Vec::with_capacity(line.len() + 1);
+			offsets.extend(line_string.char_indices().map(|(i, _)| i));
+			offsets.push(line_string.len());
+			Some(offsets.into_boxed_slice())
+		};
+		Self { line, pos: 0, byte_offsets }
 	}
 
 	/// Advances to the next character, if not at end of line.
@@ -8783,6 +9309,23 @@ impl ScriptCharProvider {
 		}
 	}
 
+	/// Advances the position past any blanks: spaces and tabs, the only
+	/// characters GNU sed skips inside a command (`p #c`, `s/a/b/ g`, `b
+	/// label`).
+	pub fn eat_blanks(&mut self) {
+		while self.pos < self.line.len() && matches!(self.line[self.pos], ' ' | '\t') {
+			self.pos += 1;
+		}
+	}
+
+	/// Advances past ASCII whitespace, which GNU sed skips between commands;
+	/// it reads any other character, such as a no-break space, as a command.
+	pub fn eat_ascii_spaces(&mut self) {
+		while self.pos < self.line.len() && matches!(self.line[self.pos], ' ' | '\t' | '\x0b' | '\x0c' | '\r') {
+			self.pos += 1;
+		}
+	}
+
 	/// Return current position
 	pub fn get_pos(&self) -> usize {
 		self.pos
@@ -8790,10 +9333,11 @@ impl ScriptCharProvider {
 
 	/// Returns the UTF-8 byte offset of the current position; GNU counts script bytes.
 	pub fn byte_pos(&self) -> usize {
-		self.line[..self.pos.min(self.line.len())]
-			.iter()
-			.map(|c| c.len_utf8())
-			.sum()
+		let pos = self.pos.min(self.line.len());
+		match &self.byte_offsets {
+			Some(offsets) => offsets[pos],
+			None => pos,
+		}
 	}
 }
 
@@ -8971,6 +9515,11 @@ impl ScriptLineProvider {
 	/// Returns the GNU-style origin of the current script line.
 	pub fn origin(&self) -> &ScriptOrigin {
 		&self.origin
+	}
+
+	/// Returns whether the current line ended with a newline.
+	pub fn line_terminated(&self) -> bool {
+		self.line_terminated
 	}
 
 	/// Returns GNU's `char` count at `line`: expression bytes read, counting the
@@ -9287,6 +9836,7 @@ const USAGE: &str = "sed [OPTION]... [script] [file]...";
 fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
 	let mut context = build_context(matches, host.paths());
+	context.utf8 = crate::locale::ctype_is_utf8(host);
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -9500,13 +10050,15 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		length:           matches.get_one::<u32>("length").map_or(70, |v| *v as usize),
 		quiet:            matches.get_flag("quiet"),
 		posix:            matches.get_flag("posix"),
-		separate:         matches.get_flag("separate"),
+		// As in GNU sed, `-i` implies `-s`: each file is edited on its own.
+		separate:         matches.get_flag("separate") || matches.contains_id("in-place"),
 		sandbox:          matches.get_flag("sandbox"),
 		unbuffered:       matches.get_flag("unbuffered"),
 		null_data:        matches.get_flag("null-data"),
 		paths:            paths.clone(),
 
 		// Other context
+		utf8:                 false,
 		script_end:           String::new(),
 		input_name:           PathBuf::from("-"),
 		line_number:          0,
@@ -9552,6 +10104,13 @@ impl Utility for Sed {
 		match sed_main(&self.matches, host) {
 			Ok(()) => host.exit_code(),
 			Err(error) => {
+				// GNU writes its `w` files when it exits on an error too, but a
+				// closed reader kills it with SIGPIPE before it writes them.
+				if host.sigpipe_hit() {
+					named_writer::discard();
+				} else {
+					let _ = named_writer::flush_all();
+				}
 				let code = error.code();
 				host.error(error, if code == 0 { 1 } else { code });
 				host.exit_code()
@@ -9781,6 +10340,10 @@ mod tests {
 			(&["s/a/X/"], &input[..], &b"Xb\xffcd\n"[..]),
 			(&["s/[bc]/X/g"], &input[..], &b"aX\xffXd\n"[..]),
 			(&[r"s/\(.\)c/\1X/"], &input[..], &b"ab\xffXd\n"[..]),
+			// A byte that is no UTF-8 character is copied as it is: `\U` goes
+			// on past it, and a `\u` before it changes nothing.
+			(&[r"s/\(.\)c/\U\1x/"], &input[..], &b"ab\xffXd\n"[..]),
+			(&[r"s/\(.\)c/\u\1x/"], &input[..], &b"ab\xffxd\n"[..]),
 			(&[r"s/\(.\)\1/X/g"], &b"a\xff\xffb\n"[..], &b"aXb\n"[..]),
 			(&["-n", "/c/p"], &input[..], &input[..]),
 			(&["-n", "/.cd/p"], &input[..], &input[..]),
@@ -9980,6 +10543,45 @@ mod tests {
 	}
 
 	#[test]
+	fn blocks_nested_a_hundred_thousand_deep_run_as_gnu() {
+		// GNU sed 4.9 runs a script of blocks nested 100,000 deep at once,
+		// also on a script line that is not ASCII, as it runs a script of
+		// 100,000 commands one per line. Compiling, linking, running and
+		// dropping it must not overflow the stack, nor take time that grows
+		// with the square of the script's length.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("flat"), "p\n".repeat(100_000)).unwrap();
+		let (open, close) = ("{".repeat(100_000), "}".repeat(100_000));
+		let ascii = format!("{open}p{close}");
+		let not_ascii = format!("{open}s/é/x/{close}");
+		let flat_out = "a\n".repeat(100_000);
+		for (script, args, stdin, expected) in [
+			("nested", &["-n", ascii.as_str()][..], "a\n", "a\n"),
+			("nested, not ASCII", &["-e", not_ascii.as_str()], "é\n", "x\n"),
+			("flat, from -f", &["-n", "-f", "flat"], "a\n", flat_out.as_str()),
+		] {
+			let started = std::time::Instant::now();
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let out = capture.out();
+			assert_eq!(code, 0, "{script}: {}", capture.err());
+			assert!(out == expected, "{script}: {} bytes out, {} expected", out.len(), expected.len());
+			let took = started.elapsed();
+			assert!(took < std::time::Duration::from_secs(10), "{script}: {took:?}");
+		}
+	}
+
+	#[test]
+	fn unclosed_deep_blocks_are_refused_with_exit_1() {
+		// GNU sed 4.9 refuses them with exit 1, naming the innermost block.
+		let blocks = format!("{}p", "{".repeat(100_000));
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", &blocks], "a\n", "/");
+		assert_eq!(
+			(code, capture.out().as_str(), capture.err().as_str()),
+			(1, "", "sed: -e expression #1, char 0: unmatched `{'\n")
+		);
+	}
+
+	#[test]
 	fn builtin_carries_pattern_and_hold_space_across_cycles() {
 		// `:a;N;$!ba` grows the pattern space by one line per cycle; each `N`
 		// must carry everything accumulated so far, for stdin and for file
@@ -10000,6 +10602,128 @@ mod tests {
 		let (code, capture) = crate::host::run_util::<Sed>(&["1!G;h;$!d"], "a\nb\nc\n", "/");
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(capture.out(), "c\nb\na\n");
+	}
+
+	#[test]
+	fn n_prints_and_reads_the_next_line() {
+		// As in GNU sed 4.9, `n` prints the pattern space, reads the next line
+		// in its place and goes on with the next command. With no next line it
+		// ends the script, and the pattern space is printed as at any end.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("in"), "1\n2\n3\n").unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		for (args, stdin, expected) in [
+			(&["n;d"][..], "a\nb\nc\n", "a\nc\n"),
+			(&["-n", "n;p"], "a\nb\nc\n", "b\n"),
+			(&["n;="], "a\nb\nc\n", "a\n2\nb\nc\n"),
+			(&["n;s/^/X/"], "a\nb", "a\nXb"),
+			// The text of `a` comes before the line `n` reads.
+			(&["-e", "1{a A", "-e", "n;s/^/Y/}", "-e", "s/^/X/"], "a\nb\nc\n", "a\nA\nXYb\nXc\n"),
+			// With no next line, `n` prints the pattern space once, then that text.
+			(&["-e", "a X", "-e", "n;s/^/Y/"], "a\n", "a\nX\n"),
+			// `n` reads on into the next file, but not under `-s`.
+			(&["n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\nX1\n2\n3\n"),
+			(&["-s", "n;n;n;s/^/X/", "in", "in"], "", "1\n2\n3\n1\n2\n3\n"),
+			// Looking for the next line, `n` reads a directory after the last
+			// line as empty, as `$` does.
+			(&["n", "in", "d"], "", "1\n2\n3\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn n_prints_before_it_waits_for_the_next_line() {
+		// As in GNU sed 4.9, `n` prints the pattern space before it reads on, so
+		// under -u a writer that waits for that line before it sends the next
+		// one gets it instead of waiting forever.
+		use std::{
+			io::{BufRead as _, BufReader},
+			sync::mpsc,
+			time::Duration,
+		};
+
+		use crate::openfile::OpenFile;
+
+		let (mut host, capture) = Host::for_test("sed", "", "/");
+		let (stdin, mut input) = std::io::pipe().unwrap();
+		let (output, stdout) = std::io::pipe().unwrap();
+		host.set_test_stdin(OpenFile::from(stdin));
+		host.set_test_stdout(OpenFile::from(stdout));
+		let (line_tx, lines) = mpsc::channel();
+		let reader = std::thread::spawn(move || {
+			for line in BufReader::new(output).lines() {
+				let _ = line_tx.send(line.unwrap());
+			}
+		});
+		let writer = std::thread::spawn(move || {
+			input.write_all(b"a\n").unwrap();
+			let first = lines.recv_timeout(Duration::from_secs(10));
+			input.write_all(b"b\nc\n").unwrap();
+			(first, lines)
+		});
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-u", "n;d"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		drop(host);
+		reader.join().unwrap();
+		let (first, lines) = writer.join().unwrap();
+		let rest: Vec<String> = lines.try_iter().collect();
+		assert_eq!(first, Ok("a".to_string()), "the first line came only after the next one was sent");
+		assert_eq!((code, rest), (0, vec!["c".to_string()]), "{}", capture.err());
+	}
+
+	#[test]
+	fn in_place_edits_each_file_on_its_own() {
+		// As in GNU sed, `-i` implies `-s`: line numbers, `$`, `n` and `N` stop
+		// at the end of each file.
+		for (script, first, second) in [
+			("n;d", "a\n", "b\n"),
+			(r"N;s/\n/+/", "a\n", "b+c\n"),
+			("$s/$/!/", "a!\n", "b\nc!\n"),
+			("1s/^/>/", ">a\n", ">b\nc\n"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+			std::fs::write(dir.path().join("f2"), "b\nc\n").unwrap();
+			let (code, capture) =
+				crate::host::run_util::<Sed>(&["-i", script, "f1", "f2"], "", dir.path());
+			assert_eq!(code, 0, "{script}: {}", capture.err());
+			assert_eq!(std::fs::read_to_string(dir.path().join("f1")).unwrap(), first, "{script}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("f2")).unwrap(), second, "{script}");
+		}
+		// A range to `$` ends in each file, where `c` writes its text once,
+		// under -s as under -i.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f1"), "a\nb\nc\n").unwrap();
+		std::fs::write(dir.path().join("f2"), "p\nq").unwrap();
+		let args = ["-s", "1,$c\\\nCH", "f1", "f2"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+		assert_eq!((code, capture.out().as_str()), (0, "CH\nCH\n"), "{}", capture.err());
+		let args = ["-i", "1,$c\\\nCH", "f1", "f2"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(std::fs::read_to_string(dir.path().join("f1")).unwrap(), "CH\n");
+		assert_eq!(std::fs::read_to_string(dir.path().join("f2")).unwrap(), "CH\n");
+		// A negated `c` writes its text on each line it runs on, and so does a
+		// `first~step` one, in each file.
+		std::fs::write(dir.path().join("f1"), "a\nb\nc\n").unwrap();
+		std::fs::write(dir.path().join("f2"), "x\ny\n").unwrap();
+		std::fs::write(dir.path().join("f3"), "x\ny\nz\nw\n").unwrap();
+		for (args, expected) in [
+			(&["-s", "/a/,/c/!c\\\nCH", "f1", "f2"][..], "a\nb\nc\nCH\nCH\n"),
+			(&["-s", "/a/,/c/d;0~2c\\\nCH", "f1", "f3"], "x\nCH\nz\nCH\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "", dir.path());
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		let args = ["-i", "/a/,/c/!c\\\nCH", "f1", "f2"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "", dir.path());
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(std::fs::read_to_string(dir.path().join("f1")).unwrap(), "a\nb\nc\n");
+		assert_eq!(std::fs::read_to_string(dir.path().join("f2")).unwrap(), "CH\nCH\n");
 	}
 
 	#[test]
@@ -10057,6 +10781,79 @@ mod tests {
 			let (code, capture) = crate::host::run_util::<Sed>(&["-z", script], "a\nA\0b\0tail", "/");
 			assert_eq!(code, 0, "{script}: {}", capture.err());
 			assert_eq!(capture.stdout(), expected.as_bytes(), "{script}");
+		}
+	}
+
+	#[test]
+	fn l_lists_the_bytes_of_a_character_in_octal() {
+		// As in GNU sed 4.9, in the C and the C.UTF-8 locale alike, `l` lists
+		// each byte of a character of several bytes as an octal escape, and a
+		// newline of the pattern space as `\n`. Folding parts the escapes but
+		// splits none, ends each piece with the record separator, and a width
+		// of 0 folds nothing.
+		for (args, stdin, expected) in [
+			(&["-n", "l"][..], "café ok\n", "caf\\303\\251 ok$\n"),
+			(&["-n", "l"], "\u{1f980}\n", "\\360\\237\\246\\200$\n"),
+			(&["-n", "l 5"], "café ok\n", "caf\\\n\\303\\\n\\251\\\n ok$\n"),
+			(&["-n", "l 0"], "café\n", "caf\\303\\251$\n"),
+			(&["-n", "N;l"], "x\ny\n", "x\\ny$\n"),
+			(&["-zn", "l 2"], "abc\0", "a\\\0b\\\0c$\0"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!(
+				(code, capture.stdout().as_slice()),
+				(0, expected.as_bytes()),
+				"{args:?}: {}",
+				capture.err()
+			);
+		}
+	}
+
+	#[test]
+	fn a_last_line_without_a_newline_keeps_lacking_it() {
+		// GNU sed 4.9 writes the newline a line lacks only before more output
+		// to the same stream; a `w /dev/stdout` file keeps a missing newline
+		// of its own. `nb` and `nd` hold `a\nb` and `c\nd`, each without its
+		// last newline, and `f` holds `x\n`.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("nb"), "a\nb").unwrap();
+		std::fs::write(dir.path().join("nd"), "c\nd").unwrap();
+		std::fs::write(dir.path().join("f"), "x\n").unwrap();
+		for (args, stdin, expected) in [
+			(&["p;w /dev/stdout"][..], "a", "aa\na"),
+			(&["w /dev/stdout"], "a\nb", "a\na\nbb"),
+			(&["w /dev/stdout", "nb", "nd"], "", "a\na\nbb\nc\n\nc\ndd"),
+			// `0r` writes its file before line 1 of each file, not after the
+			// newline the last file lacks.
+			(&["-s", "0r f", "nb", "nd"], "", "x\na\nbx\n\nc\nd"),
+			// `r` ends the line before its file, also for a file it cannot read,
+			// and after an `N` that has no next line to read.
+			(&["r nonexistent"], "a", "a\n"),
+			(&["-e", "1r f", "-e", "N"], "a", "a\nx\n"),
+			// `q` ends the last line written.
+			(&["2q"], "a\nb", "a\nb\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn execute_strips_the_record_delimiter() {
+		// GNU sed 4.9 strips one line delimiter, the NUL under -z, from the end
+		// of what the command of `s///e` or of `e` writes, and no carriage
+		// return.
+		for (args, stdin, expected) in [
+			(&["-z", "s/x/echo y/e"][..], "x\0", "y\n\0"),
+			(&["-z", r#"s/x/printf "y\\0"/e"#], "x\0", "y\0"),
+			(&["-z", "e"], "echo hi\0", "hi\n\0"),
+			(&[r#"s/x/printf "y\\r\\n"/e"#], "x\n", "y\r\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{args:?}: {}", capture.err());
 		}
 	}
 
@@ -10124,6 +10921,78 @@ mod tests {
 
 		let (code, capture) = crate::host::run_util::<Sed>(&["b foo"], "x\n", "/");
 		assert_eq!((code, capture.err().as_str()), (4, "sed: can't find label for jump to `foo'\n"));
+	}
+
+	#[test]
+	fn labels_and_blanks_answer_as_gnu() {
+		// GNU sed 4.9 ends a label at a blank (space or tab), `;`, `}` or `#`,
+		// keeps any other character in it, and reads the next command after it.
+		// Only a blank may come before the `#` of a comment after a command, an
+		// `s` flag or a number: a vertical tab there is junk. A CR right before
+		// the newline still ends an `s` command's flags (a CRLF script).
+		for (args, stdin, expected) in [
+			(&["-n", "-e", ":a+b", "-e", "s/a/X/;ta+b;p"][..], "a\nb\n", "X\nb\n"),
+			(&["-n", "bL\x0bR; :L\x0bR; p"], "a\n", "a\n"),
+			(&["-n", "tx p;:x"], "a\n", "a\n"),
+			// After a label, as between any commands, a vertical tab is skipped.
+			(&["ba \x0bp;:a"], "a\n", "a\n"),
+			(&["-n", "p\t#c"], "a\n", "a\n"),
+			(&["s/a/X/g\r\np"], "a\nb\n", "X\nX\nb\nb\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{args:?}: {}", capture.err());
+		}
+		for (script, expected) in [
+			("p\x0b#c", "char 2: extra characters after command"),
+			("s/a/X/p\x0b#c", "char 8: unknown option to `s'"),
+			("l\x0b1", "char 2: extra characters after command"),
+			// Only a blank may come between an address and its command.
+			("1\x0bp", "char 2: unknown command: `\x0b'"),
+			// A CR that no newline follows is junk after the flags.
+			("s/a/X/\r", "char 7: unknown option to `s'"),
+			("s/a/X/\r;p", "char 8: unknown option to `s'"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-n", script], "a\n", "/");
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err()),
+				(1, "", format!("sed: -e expression #1, {expected}\n")),
+				"{script:?}"
+			);
+		}
+		// Between commands GNU skips only ASCII whitespace, and after an address,
+		// after `!` and before the flags of an address only a blank, so a no-break
+		// space or a vertical tab there is an unknown command, also after a label.
+		for script in ["ba \u{a0}p;:a", "ba 1\x0bp;:a", "ba !\x0bp;:a", "ba /x/\x0bIp;:a"] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{script:?}: {}", capture.err());
+		}
+	}
+
+	#[test]
+	fn a_label_ends_at_its_first_nul() {
+		// GNU sed 4.9 reads a label in a script file up to its usual end, but
+		// keeps only what comes before a NUL in it: `b x\0tail` jumps to `:x`,
+		// and `:x\0tail` defines `x`.
+		let dir = tempfile::tempdir().unwrap();
+		let script = dir.path().join("s.sed");
+		for (args, text, expected) in [
+			(&["-f", "s.sed"][..], &b"b x\0tail\n:x\np\n"[..], "a\na\n"),
+			(&["-f", "s.sed"], b"b x\n:x\0tail\np\n", "a\na\n"),
+			// The label still ends at `;`, so `p` is the next command.
+			(&["-n", "-f", "s.sed"], b"t x\0y;p\n:x\np\n", "a\na\n"),
+			// A label that starts with a NUL is empty: `b` jumps to the end.
+			(&["-n", "-f", "s.sed"], b"b \0x\np\n", ""),
+		] {
+			std::fs::write(&script, text).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\n", dir.path());
+			let text = String::from_utf8_lossy(text);
+			assert_eq!((code, capture.out().as_str()), (0, expected), "{text:?}: {}", capture.err());
+		}
+		// So is the label of a `:` that starts with a NUL, which GNU refuses.
+		std::fs::write(&script, b":\0x\np\n").unwrap();
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", "-f", "s.sed"], "a\n", dir.path());
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+		assert!(capture.err().contains("\":\" lacks a label"), "{}", capture.err());
 	}
 
 	#[test]
@@ -10354,7 +11223,8 @@ mod tests {
 	#[test]
 	fn builtin_reports_directory_operands_like_gnu() {
 		// A directory operand was "can't read" and skipped; GNU stops with a read
-		// error, unless a `$` check already read past it, and refuses it for -i.
+		// error, unless a `$` check or an `N` on the last line already read past
+		// it, and refuses it for -i.
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::create_dir(dir.path().join("d")).unwrap();
 		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
@@ -10363,6 +11233,7 @@ mod tests {
 			(&["p", "d"][..], "", read_error, 4),
 			(&["p", "f1", "d"][..], "a\na\n", read_error, 4),
 			(&["-n", "$p", "f1", "d"][..], "a\n", "", 0),
+			(&["N", "f1", "d"][..], "a\n", "", 0),
 			(&["r d"][..], "x\n", read_error, 4),
 			(&["-i", "p", "d"][..], "", "sed: couldn't edit d: not a regular file\n", 4),
 		] {
@@ -10405,5 +11276,264 @@ mod tests {
 		// A regex reused from another `s` expands its missing groups to nothing.
 		let (code, capture) = crate::host::run_util::<Sed>(&[r"s/a/b/;s//\1/"], "aa\n", "/");
 		assert_eq!((code, capture.out().as_str()), (0, "b\n"), "{}", capture.err());
+	}
+
+	#[test]
+	fn case_conversion_maps_one_character_to_one() {
+		// GNU sed 4.9's `\U`, `\L`, `\u` and `\l` map each character to one,
+		// by Unicode's simple case mappings, as `towupper` and `towlower` do
+		// in a UTF-8 locale: `ß` has no one-character upper case and stays.
+		for (script, input, expected) in [
+			(r"s/a./\U&/", "abc\n", "ABc\n"),
+			(r"s/.*/\U&/", "straße\n", "STRAßE\n"),
+			(r"s/.*/\u&/", "ß\n", "ß\n"),
+			(r"s/.*/\L&/", "STRASSE\n", "strasse\n"),
+			(r"s/.*/\L&/", "\u{130}\n", "i\n"),
+			(r"s/.*/\l&/", "\u{130}X\n", "iX\n"),
+			(r"s/.*/\U&/", "\u{1fb3}\n", "\u{1fbc}\n"),
+			(r"s/.*/\u&/", "\u{1fb3}x\n", "\u{1fbc}x\n"),
+			// `\u` and `\l` change the next character alone, past one empty
+			// group; `\U` and `\L` run on until `\E`.
+			(r"s/.*/\L\u&/", "hello world\n", "Hello world\n"),
+			(r"s/a/\Ufoo\lBAR/", "ab\n", "FOObARb\n"),
+			(r"s/a/\Ufoo\Ebar/", "ab\n", "FOObarb\n"),
+			(r"s/\(\)\(H\)/\l\1\2/", "HELLO\n", "hELLO\n"),
+			(r"s/\(\)\(\)\(a\)/\u\1\2\3/", "ab\n", "ab\n"),
+			// An escaped delimiter is the delimiter, and --posix has no case
+			// conversion. `\c\\` is one escape, the control character of `\`,
+			// so the `U` after it is plain text.
+			(r"sUaU\UU", "aU\n", "UU\n"),
+			(r"s/a/\c\\Ux/", "a\n", "\u{1c}Ux\n"),
+			// An unknown escape gives its character, which a conversion
+			// converts. GNU sed copies an escaped non-ASCII character as it
+			// is: it drops a `\u` or `\l` and leaves `\U` and `\L` on.
+			(r"s/a/\qabc/", "a\n", "qabc\n"),
+			(r"s/a/\u\qabc/", "a\n", "Qabc\n"),
+			(r"s/a/\u\éx/", "a\n", "éx\n"),
+			(r"s/a/\U\éx/", "a\n", "éX\n"),
+			// In a replacement GNU sed reads `\b` as such an unknown escape,
+			// not as a backspace.
+			(r"s/a/\bx/", "a\n", "bx\n"),
+			(r"s/a/\u\bx/", "a\n", "Bx\n"),
+			(r"s/a/\U\bx/", "a\n", "BX\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], input, "/");
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, expected), "{script}: {}", capture.err());
+		}
+		let (code, capture) = crate::host::run_util::<Sed>(&["--posix", r"s/a/\Ux/"], "ab\n", "/");
+		assert_eq!((code, capture.out().as_str()), (0, "Uxb\n"), "{}", capture.err());
+		// A NUL ends the conversion of its piece of the replacement, which
+		// ends at the next escape: `\&`, `\\` and an unknown escape start
+		// another, converted, and so does a numeric escape that gives `&` or
+		// `\`, which GNU reads as `\&` or `\\`. Any other character it gives
+		// is plain text.
+		for (script, expected) in [
+			(r"s/a/\Ua\x00bc\&de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\\de/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x26de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x5cde/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\qde/", &b"A\0bcqDE\n"[..]),
+			(r"s/a/\Ua\x00bc\éde/", "A\0bcéDE\n".as_bytes()),
+			(r"s/a/\Ua\x00bc\d038de/", &b"A\0bc&DE\n"[..]),
+			(r"s/a/\Ua\x00bc\o134de/", &b"A\0bc\\DE\n"[..]),
+			(r"s/a/\Ua\x00bc\x41de/", &b"A\0bcAde\n"[..]),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			let stdout = capture.stdout();
+			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
+		}
+	}
+
+	/// GNU sed 4.9 shares one `R` file only between commands that spell its
+	/// name the same way: `R d/o` and `R d/./o` (or `R d//o`) each read `d/o`
+	/// from its start. Input `1 2`, `d/o` holding `a b`; GNU's output.
+	#[test]
+	fn r_files_are_one_for_each_name_as_written() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		std::fs::write(dir.path().join("d/o"), "a\nb\n").unwrap();
+		for (second, expected) in [
+			("R d/./o", "1\na\na\n2\nb\nb\n"),
+			("R d//o", "1\na\na\n2\nb\nb\n"),
+		] {
+			let (code, capture) =
+				crate::host::run_util::<Sed>(&["-e", "R d/o", "-e", second], "1\n2\n", dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(0, expected, ""),
+				"{second}"
+			);
+		}
+	}
+
+	/// GNU sed 4.9's answers, measured in C.UTF-8 and in C. With `I` glibc
+	/// checks a range against the upper case of its ends, in the locale's
+	/// rules, so `[Z-a]` runs backwards. In a UTF-8 locale a character is in
+	/// the range where its upper case is: `[a-Z]` holds `b`, and `[A-z]` and
+	/// `[Z-~]` hold no `_` and no `a`; `ı` is a case of `I`, and on a line that
+	/// is not UTF-8 its two bytes count only together. In the C locale a range
+	/// reads as written, so `[a-~]` holds no `_` and `[A-z]` holds it. A list
+	/// that holds one that runs backwards holds only what it also holds with
+	/// each range read by its upper-cased ends, so `[a-Z]` holds nothing and
+	/// `[@-aa-Z]` no `_`, and a negated one leaves out what either reading
+	/// holds, so `[^a-Z]` leaves out the letters; on an address with `M` the
+	/// first reading alone decides, and `[^a-Z]` leaves out only the newline.
+	/// Such a list that also holds a member outside ASCII is refused here,
+	/// where GNU takes it: `[é@-aa-Z]`. A bracket that holds an equivalence
+	/// class or a collating symbol reads each range by its upper-cased ends,
+	/// so `[[.a.]-Z]` holds `b`.
+	/// Regressed: `[a-Z]` was refused, `[Z-a]` was taken, and `[A-z]` replaced
+	/// `_` in a UTF-8 locale.
+	#[test]
+	fn the_i_flag_reads_ranges_and_the_dotless_i_as_gnu() {
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		let dotless = "\u{131}\n".as_bytes();
+		for (locale, args, stdin, expected) in [
+			("C.UTF-8", &["s/[a-Z]/x/I"][..], &b"b\n"[..], (0, &b"x\n"[..])),
+			("C.UTF-8", &["-E", "s/[a-Z]/x/I"], b"b\n", (0, b"x\n")),
+			("C.UTF-8", &["-n", "/[a-Z]/Ip"], b"b\n", (0, b"b\n")),
+			("C.UTF-8", &["s/[A-z]/x/I"], b"_\n", (0, b"_\n")),
+			("C.UTF-8", &["s/[Z-~]/x/I"], b"a\n", (0, b"a\n")),
+			("C.UTF-8", &["s/[A-C]/x/I"], b"b\n", (0, b"x\n")),
+			("C.UTF-8", &["s/I/x/I"], dotless, (0, b"x\n")),
+			("C.UTF-8", &["s/[Z-a]/x/I"], b"b\n", (1, b"")),
+			("C.UTF-8", &["s/[Z-\u{131}]/x/I"], b"Z\n", (1, b"")),
+			("C.UTF-8", &["s/[a-z]/x/gI"], b"\xc4pfel\n", (0, b"\xc4xxxx\n")),
+			("C.UTF-8", &["s/I/x/I"], b"\xb1\n", (0, b"\xb1\n")),
+			("C.UTF-8", &["s/I/x/Ig"], b"\xc4\xb1\xff\n", (0, b"x\xff\n")),
+			("C", &["s/[a-~]/x/I"], b"_\n", (0, b"_\n")),
+			("C", &["s/[^A-z]/x/I"], b"_\n", (0, b"_\n")),
+			("C", &["-E", "s/[^A-z]/x/I"], b"_\n", (0, b"_\n")),
+			("C", &["s/[^A-z]/x/IM"], b"_\n", (0, b"_\n")),
+			("C", &["s/[^Z-z]/x/I"], b"a\n", (0, b"a\n")),
+			("C", &["-n", "/[^A-z]/Ip"], b"_\n", (0, b"")),
+			("C", &["-n", "/[A-z]/IMp"], b"_\n", (0, b"_\n")),
+			("C", &["s/[^a-Z]/x/I"], b"a\n", (0, b"a\n")),
+			("C", &["s/[^a-Z]/x/I"], b"a1\n", (0, b"ax\n")),
+			("C", &["-n", "/[^a-Z]/Ip"], b"ab\n", (0, b"")),
+			("C", &["-n", "/[^a-Z]/IMp"], b"ab\n", (0, b"ab\n")),
+			("C", &["-n", "N;/a[^a-Z]b/IMp"], b"a\nb\n", (0, b"")),
+			("C", &["s/[a-Z]/x/I"], b"b\n", (0, b"b\n")),
+			("C", &[r"s/[A-z]\|[a-~]/x/I"], b"_\n", (0, b"x\n")),
+			("C", &["s/[A-za-~]/x/I"], b"_\n", (0, b"x\n")),
+			("C", &["-E", "s/[A-za-~]/x/I"], b"_\n", (0, b"x\n")),
+			("C", &["-n", r"/[A-z]\|[a-~]/Ip"], b"_\n", (0, b"_\n")),
+			("C", &["s/[A-z]*[a-~]*/x/I"], b"_`\n", (0, b"x\n")),
+			("C", &["s/[@-aa-Z]/x/I"], b"_\n", (0, b"_\n")),
+			("C", &["s/[^a-~a-Z]/x/I"], b"_\n", (0, b"_\n")),
+			("C", &["s/[[:digit:]a-ZA-z]/x/I"], b"_\n", (0, b"_\n")),
+			("C", &["s/[é@-aa-Z]/x/I"], b"_\n", (1, b"")),
+			("C", &["s/[[.a.]-Z]/x/I"], b"b\n", (0, b"x\n")),
+			("C", &["-n", "/[[=a=]a-Z]/IMp"], b"b\n", (0, b"b\n")),
+			("C", &["s/[a-Z]/x/I"], b"b\xff\n", (0, b"b\xff\n")),
+			("C", &["s/[Z-\u{131}]/x/I"], b"Z\n", (0, b"x\n")),
+			("C", &["s/I/x/I"], dotless, (0, dotless)),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			assert_eq!(
+				(status, capture.stdout().as_slice()),
+				expected,
+				"LC_ALL={locale} sed {args:?}: {}",
+				capture.err()
+			);
+		}
+	}
+
+	/// GNU sed 4.9 closes its `w` files in the reverse of the order it opened
+	/// them, so when two names of one file write it, the first opened writes
+	/// it last. A name that writes more than one block (the file's
+	/// `st_blksize`, at most 8 KiB) has written those blocks before then, and
+	/// the other name's close writes over its start. Input `1 2 3`, or `1 2`
+	/// and `3` as two files under `-s`, or `big` (999 lines `aaaa`, then
+	/// `ZZZZ`: 5,000 bytes); `d/o` after the run.
+	#[test]
+	fn w_files_close_in_reverse_open_order() {
+		let big = format!("{}ZZZZ\n", "aaaa\n".repeat(999));
+		// From a block of 5,000 bytes (a new file's block is 4096 on most
+		// filesystems), `./d/o` has written nothing when `d/o` closes, and then
+		// writes all of `big`.
+		let probe = tempfile::tempfile().unwrap();
+		let block = named_writer::block_size(omp_vfs::Metadata::from_file(&probe).unwrap().blksize());
+		let big_written =
+			if block < big.len() { format!("ZZZZ\n{}ZZZZ\n", "aaaa\n".repeat(998)) } else { big.clone() };
+		for (args, written) in [
+			(&["-n", "-e", "2w ./d/o", "-e", "w d/o"][..], "2\n2\n3\n"),
+			(&["-s", "-n", "-e", "w ./d/o", "-e", "$w d/o", "in1", "in2"], "1\n2\n3\n"),
+			(&["-n", "-e", "w ./d/o", "-e", "$w d/o", "big"], big_written.as_str()),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::create_dir(dir.path().join("d")).unwrap();
+			std::fs::write(dir.path().join("in1"), "1\n2\n").unwrap();
+			std::fs::write(dir.path().join("in2"), "3\n").unwrap();
+			std::fs::write(dir.path().join("big"), &big).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, "1\n2\n3\n", dir.path());
+			assert_eq!((code, capture.err().as_str()), (0, ""), "{args:?}");
+			let file = std::fs::read_to_string(dir.path().join("d/o")).unwrap();
+			assert_eq!(file, written, "{args:?}");
+		}
+	}
+
+	/// GNU sed 4.9 closes every `w` file when closing one fails, so it exits 4
+	/// with `out` holding both lines. The backward branch matters: without it,
+	/// a writer left open is still written when the script is dropped.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn w_files_all_close_when_one_fails() {
+		let dir = tempfile::tempdir().unwrap();
+		let args = ["-n", "-e", ":a", "-e", "w out", "-e", "w /dev/full", "-e", "/x/ba"];
+		let (code, capture) = crate::host::run_util::<Sed>(&args, "1\n2\n", dir.path());
+		assert_eq!(code, 4, "{}", capture.err());
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "1\n2\n");
+	}
+
+	/// GNU sed 4.9 writes its `w` files when it stops on an error: `w out` takes
+	/// the line, then `s//x/` fails with exit 1. `in9` is one 9,000-byte line
+	/// with no newline; `abc` comes on stdin.
+	#[test]
+	fn w_files_are_written_when_sed_stops_on_an_error() {
+		let in9 = format!("{:>9000}", "x");
+		for (args, stdin, written) in [
+			(&["-n", "-e", "w out", "-e", "s//x/", "in9"][..], "", in9.as_str()),
+			(&["-n", "-e", "w out", "-e", "s//x/"], "abc\n", "abc\n"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("in9"), &in9).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			assert_eq!(code, 1, "{args:?}: {}", capture.err());
+			let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
+			assert_eq!(out.len(), written.len(), "{args:?}");
+			assert_eq!(out, written, "{args:?}");
+		}
+	}
+
+	/// A closed reader kills GNU sed 4.9 with SIGPIPE before it writes its `w`
+	/// files: `{ sleep 0.3; seq 2000; } | sed -n -e '1w out' -e p | true`
+	/// leaves `out` empty, and nothing writes it later: here, the next `sed`
+	/// on the same thread.
+	#[cfg(unix)]
+	#[test]
+	fn w_files_stay_unwritten_when_a_closed_reader_stops_sed() {
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		let input: String = (1..=2000).map(|n| format!("{n}\n")).collect();
+		let (mut host, capture) = crate::host::Host::for_test("sed", input, dir.path());
+		let (reader, writer) = std::io::pipe().unwrap();
+		drop(reader);
+		host.set_test_stdout(OpenFile::from(writer));
+		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "1w out", "-e", "p"]).unwrap();
+		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+		assert_eq!((code, capture.err().as_str()), (crate::host::SIGPIPE_EXIT_CODE, ""));
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
+		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 	}
 }

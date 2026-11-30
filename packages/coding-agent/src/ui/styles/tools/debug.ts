@@ -1,9 +1,4 @@
-/**
- * The `debug` look: a pending call is one line (`⏳ Debug: launch ./a.out`);
- * a result is a card (`╭─── 🐞 Debug continue ───╮`) with the session
- * snapshot and the output (three lines collapsed under `… N more lines`,
- * twelve expanded).
- */
+/** The `debug` look: a pending one-liner, or a card with the session snapshot and the capped output. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";

@@ -245,6 +245,43 @@ fn handle_metadata(file: &OpenFile) -> Option<Metadata> {
 	}
 }
 
+/// Whether `file` is the null device: on Unix a character device that is
+/// `/dev/null` itself (the same device and inode), on Windows a character
+/// device that is no console (`NUL`).
+#[cfg(unix)]
+fn is_null_device(file: &OpenFile) -> bool {
+	use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+	let OpenFile::File(file) = file else {
+		return false;
+	};
+	match (file.metadata(), std::fs::metadata("/dev/null")) {
+		(Ok(meta), Ok(null)) => {
+			meta.file_type().is_char_device() && meta.dev() == null.dev() && meta.ino() == null.ino()
+		},
+		_ => false,
+	}
+}
+
+#[cfg(windows)]
+fn is_null_device(file: &OpenFile) -> bool {
+	use std::{io::IsTerminal as _, os::windows::io::AsRawHandle as _};
+
+	use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+
+	let OpenFile::File(file) = file else {
+		return false;
+	};
+	// SAFETY: the handle is owned by `file`, which outlives the call.
+	let char_device = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_CHAR;
+	char_device && !file.is_terminal()
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn is_null_device(_file: &OpenFile) -> bool {
+	false
+}
+
 /// Metadata of the regular file backing a utility's stdout (see
 /// [`Host::stdout_file`]).
 #[derive(Clone, Debug)]
@@ -766,15 +803,31 @@ mod msys {
 	}
 }
 
-/// Read the calling process's file-creation mask without changing it.
+/// The calling process's file-creation mask, probed without changing it and
+/// cached for the life of the process.
 ///
-/// Linux and Android use `/proc/self/status` when available. Other Unix
-/// systems (and an unavailable `/proc`) require a forked probe: the fork has
-/// a cost in a large multithreaded host, but only the child changes its mask.
-/// Returns `None` if the probe cannot be created or read. The result is not
-/// cached, since another host component may change the process mask.
+/// Linux and Android read `/proc/self/status` when available. Other Unix
+/// systems (and an unavailable `/proc`) need a forked probe, which in a large
+/// multithreaded host copies the address space and takes every allocator
+/// lock: hence one successful probe per process (a failed one is retried on
+/// the next call; `None` until one succeeds). The cache relies on nothing in
+/// the process changing its mask once threads run: the shell applies its
+/// `umask` only to the files it creates and to its children (after fork), the
+/// standalone shell host reads and restores its mask while still
+/// single-threaded, and the JavaScript host never sets `process.umask`.
 #[cfg(unix)]
 pub fn read_process_umask() -> Option<u32> {
+	static MASK: OnceLock<u32> = OnceLock::new();
+	if let Some(&mask) = MASK.get() {
+		return Some(mask);
+	}
+	let mask = read_umask_uncached()?;
+	Some(*MASK.get_or_init(|| mask))
+}
+
+/// One uncached read of the process mask (see [`read_process_umask`]).
+#[cfg(unix)]
+fn read_umask_uncached() -> Option<u32> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	if let Some(mask) = std::fs::read_to_string("/proc/self/status")
 		.ok()
@@ -832,6 +885,7 @@ fn probe_process_umask() -> Option<u32> {
 	Some(u32::from_ne_bytes(bytes))
 }
 
+/// The cached process mask ([`read_process_umask`]), `0o022` if unreadable.
 #[cfg(unix)]
 pub(crate) fn process_umask() -> u32 {
 	read_process_umask().unwrap_or(0o022)
@@ -938,6 +992,12 @@ impl Host {
 			return false;
 		};
 		handle_metadata(self.stdin.file()).is_some_and(|stdin| stdout.matches(&stdin))
+	}
+
+	/// Whether stdout is the null device (`>/dev/null`).
+	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
+	pub fn stdout_is_null_device(&self) -> bool {
+		self.stdout_handle.as_ref().is_some_and(is_null_device)
 	}
 
 	/// Looks up an exported shell variable.

@@ -28,13 +28,17 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import {
 	buildResponsesInput,
 	calculateOpenAIUsageAccounting,
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
+import {
+	stripOpenAIResponsesInternalMetadataForReplay,
+	stripOpenAIResponsesOutputOnlyStatusesForReplay,
+} from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -76,6 +80,7 @@ import {
 import {
 	assertRemoteCompactionInputFits,
 	buildOpenAiNativeHistory,
+	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
 	requestOpenAiRemoteCompaction,
@@ -93,12 +98,12 @@ import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
 import {
+	addSummaryFileOps,
 	escapeSummaryBoundaryTags,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	stripReadSelector,
 } from "./utils";
 
 // ============================================================================
@@ -125,13 +130,7 @@ function extractFileOperations(
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
 		if (!prevCompaction.fromExtension && prevCompaction.details) {
-			const details = prevCompaction.details as CompactionDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				for (const f of details.modifiedFiles) fileOps.edited.add(f);
-			}
+			addSummaryFileOps(fileOps, prevCompaction.details as CompactionDetails);
 		}
 	}
 
@@ -1012,6 +1011,8 @@ export async function generateSummary(
 		}
 	}
 	do {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
@@ -1056,6 +1057,68 @@ export async function generateSummary(
 	return carriedSummary ?? "";
 }
 
+/** Summarizes `promptText` through the configured remote compaction endpoint. */
+async function requestRemoteSummary(
+	endpoint: string,
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions,
+): Promise<string> {
+	const remote = await withAuth(
+		apiKey,
+		key =>
+			requestRemoteCompaction(
+				endpoint,
+				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
+				signal,
+				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+			),
+		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+	);
+	return remote.summary;
+}
+
+/** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
+function completeSummaryPrompt(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+	oneshotKind: string,
+): Promise<AssistantMessage> {
+	return instrumentedCompleteSimple(
+		model,
+		{
+			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+		},
+		{
+			maxTokens,
+			signal,
+			apiKey,
+			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
+			initiatorOverride: options?.initiatorOverride,
+			metadata: options?.metadata,
+			fetch: options?.fetch,
+			sessionId: options?.sessionId,
+			promptCacheKey: options?.promptCacheKey,
+			providerSessionState: options?.providerSessionState,
+			codexCompaction: localCodexCompaction(options),
+		},
+		{
+			telemetry: options?.telemetry,
+			oneshotKind,
+			completeImpl: options?.completeImpl,
+			retry: summaryOneshotRetry(options),
+		},
+	);
+}
+
 /** One summarization call over a single conversation window. */
 async function summarizeConversationWindow(
 	conversationText: string,
@@ -1084,54 +1147,25 @@ async function summarizeConversationWindow(
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
 
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
 	if (options?.remoteEndpoint) {
-		const endpoint = options.remoteEndpoint;
-		const remote = await withAuth(
-			apiKey,
-			key =>
-				requestRemoteCompaction(
-					endpoint,
-					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-					signal,
-					{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
-				),
-			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
-		);
-		return remote.summary;
+		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
 
-	const response = await instrumentedCompleteSimple(
+	const response = await completeSummaryPrompt(
+		promptText,
 		model,
-		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
-		{
-			maxTokens,
-			signal,
-			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
-			initiatorOverride: options?.initiatorOverride,
-			metadata: options?.metadata,
-			fetch: options?.fetch,
-			sessionId: options?.sessionId,
-			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
-			codexCompaction: localCodexCompaction(options),
-		},
-		{
-			telemetry: options?.telemetry,
-			oneshotKind: "compaction_summary",
-			completeImpl: options?.completeImpl,
-			retry: summaryOneshotRetry(options),
-		},
+		maxTokens,
+		apiKey,
+		signal,
+		options,
+		"compaction_summary",
 	);
 
+	// Providers report cancellation as a resolved message with partial output.
+	// It is no summary, and the next window would start on the same aborted signal.
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Summarization failed", response);
 	}
@@ -1139,12 +1173,7 @@ async function summarizeConversationWindow(
 		throw new Error(incompleteOutputError("Summarization failed"));
 	}
 
-	const textContent = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-
-	return textContent;
+	return joinTextContent(response.content);
 }
 
 // ============================================================================
@@ -1261,10 +1290,7 @@ export async function generateHandoffFromContext(
 		throw new Error(incompleteOutputError("Handoff generation failed"));
 	}
 
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	return joinTextContent(response.content);
 }
 
 export async function generateHandoff(
@@ -1336,19 +1362,16 @@ async function generateShortSummary(
 	let outcome: ShortSummaryOutcome;
 	try {
 		if (options?.remoteEndpoint) {
-			const endpoint = options.remoteEndpoint;
-			const remote = await withAuth(
+			const text = await requestRemoteSummary(
+				options.remoteEndpoint,
+				promptText,
+				model,
+				maxTokens,
 				apiKey,
-				key =>
-					requestRemoteCompaction(
-						endpoint,
-						{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-						signal,
-						{ fetch: options?.fetch, model, apiKey: key, onPayload: options?.onPayload },
-					),
-				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+				signal,
+				options,
 			);
-			outcome = { kind: "text", text: remote.summary };
+			outcome = { kind: "text", text };
 		} else {
 			const response = await instrumentedCompleteSimple(
 				model,
@@ -1575,8 +1598,10 @@ function prepareCompactionUnlabeled(
 
 	let prevCompactionIndex = findReadableCompactionIndex(pathEntries, settings, activeModel);
 
-	// A newer reset clears the previous summary. An older reset bounds both
-	// the local retained tail and the native snapshot-to-commit interval.
+	// A newer reset clears the previous summary. An older reset bounds the
+	// remote snapshot-to-commit interval. It does not bound a local or Anthropic
+	// compaction's retained tail: the context sends that tail from where the
+	// compaction kept it, before the reset too (`buildSessionContext`).
 	let resetBoundaryIndex = -1;
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		if (pathEntries[i].type === "reset_boundary") {
@@ -1608,7 +1633,7 @@ function prepareCompactionUnlabeled(
 	} else if (previousCompaction) {
 		// Local and Anthropic summaries exclude the retained tail, whose
 		// original entries precede the compaction record.
-		for (let i = resetBoundaryIndex + 1; i < prevCompactionIndex; i++) {
+		for (let i = 0; i < prevCompactionIndex; i++) {
 			if (pathEntries[i].id === previousCompaction.firstKeptEntryId) {
 				boundaryStart = i;
 				break;
@@ -1764,8 +1789,10 @@ function buildOpenAiResponsesCompactionInput(
 		}
 		nativeInput.push(item);
 	}
+	// The previous compaction's replacement history holds output items as the API sent them.
+	const previousInput = previousReplacementHistory?.map(item => stripOpenAIResponsesInternalMetadataForReplay(item));
 	return stripOpenAIResponsesOutputOnlyStatusesForReplay(
-		previousReplacementHistory ? [...previousReplacementHistory, ...nativeInput] : nativeInput,
+		previousInput ? [...previousInput, ...nativeInput] : nativeInput,
 	);
 }
 
@@ -2054,7 +2081,9 @@ export async function compact(
 					}
 					nativeInput.push(item);
 				}
-				remoteHistory = stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput);
+				remoteHistory = degradeUnresolvedBlobHistoryItems(
+					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput),
+				);
 				codexBody.input = remoteHistory;
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
@@ -2065,7 +2094,9 @@ export async function compact(
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
 			} else {
-				remoteHistory = buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory);
+				remoteHistory = degradeUnresolvedBlobHistoryItems(
+					buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory),
+				);
 				for (const message of userMessages) {
 					retainedUserItems.push(...buildOpenAiResponsesCompactionInput([message], model, undefined));
 				}
@@ -2542,36 +2573,14 @@ async function generateTurnPrefixSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
-	const response = await instrumentedCompleteSimple(
+	const response = await completeSummaryPrompt(
+		promptText,
 		model,
-		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
-		{
-			maxTokens,
-			signal,
-			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
-			initiatorOverride: options?.initiatorOverride,
-			metadata: options?.metadata,
-			fetch: options?.fetch,
-			sessionId: options?.sessionId,
-			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
-			codexCompaction: localCodexCompaction(options),
-		},
-		{
-			telemetry: options?.telemetry,
-			oneshotKind: "compaction_turn_prefix",
-			completeImpl: options?.completeImpl,
-			retry: summaryOneshotRetry(options),
-		},
+		maxTokens,
+		apiKey,
+		signal,
+		options,
+		"compaction_turn_prefix",
 	);
 
 	if (response.stopReason === "error") {
@@ -2581,8 +2590,5 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	return joinTextContent(response.content);
 }

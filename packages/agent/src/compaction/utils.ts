@@ -2,9 +2,10 @@
  * Shared utilities for compaction and branch summarization.
  */
 
-import type { Message, ToolCall } from "@oh-my-pi/pi-ai";
+import type { Message, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage } from "../types";
@@ -137,6 +138,25 @@ const TOOL_RESULT_MAX_CHARS = 2000;
 /**
  * Truncate tool results to the same representation used in summarization prompts.
  */
+/** A tool result's text as the summarizer sees it: text blocks joined and truncated; "" when it has none. */
+export function toolResultSummaryText(content: readonly (TextContent | { type: string })[]): string {
+	const text = joinTextContent(content, "");
+	return text ? truncateToolResultForSummary(text) : "";
+}
+
+/** Adds the files a previous pi-generated summary recorded (read and modified) to `fileOps`, for cumulative tracking. */
+export function addSummaryFileOps(
+	fileOps: snapcompact.FileOperations,
+	details: { readFiles: readonly string[]; modifiedFiles: readonly string[] },
+): void {
+	if (Array.isArray(details.readFiles)) {
+		for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
+	}
+	if (Array.isArray(details.modifiedFiles)) {
+		for (const f of details.modifiedFiles) fileOps.edited.add(f);
+	}
+}
+
 export function truncateToolResultForSummary(text: string): string {
 	if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
 	const truncatedChars = text.length - TOOL_RESULT_MAX_CHARS;
@@ -193,15 +213,9 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 			}
 			if (msg.role === "toolResult") {
 				if (uselessCallIds.has(msg.toolCallId)) continue;
-				const text = msg.content
-					.filter((c): c is { type: "text"; text: string } => c.type === "text")
-					.map(c => c.text)
-					.join("");
+				const text = toolResultSummaryText(msg.content);
 				if (!text) continue;
-				processed.push({
-					...msg,
-					content: [{ type: "text", text: truncateToolResultForSummary(text) }],
-				});
+				processed.push({ ...msg, content: [{ type: "text", text }] });
 				continue;
 			}
 			processed.push(msg);
@@ -212,13 +226,7 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 	const parts: string[] = [];
 	for (const msg of messages) {
 		if (msg.role === "user") {
-			const content =
-				typeof msg.content === "string"
-					? msg.content
-					: msg.content
-							.filter((c): c is { type: "text"; text: string } => c.type === "text")
-							.map(c => c.text)
-							.join("");
+			const content = typeof msg.content === "string" ? msg.content : joinTextContent(msg.content, "");
 			if (content) parts.push(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
 			const textParts: string[] = [];
@@ -247,14 +255,8 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 			}
 		} else if (msg.role === "toolResult") {
 			if (uselessCallIds.has(msg.toolCallId)) continue;
-			const content = msg.content
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map(c => c.text)
-				.join("");
-			if (content) {
-				const text = truncateToolResultForSummary(content);
-				parts.push(`[Tool Result]: ${text}`);
-			}
+			const text = toolResultSummaryText(msg.content);
+			if (text) parts.push(`[Tool Result]: ${text}`);
 		}
 	}
 

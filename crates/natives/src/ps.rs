@@ -121,6 +121,12 @@ impl Process {
 		kill_process_group(pgid, signal.unwrap_or(KILL_SIGNAL))
 	}
 
+	/// Signal only this process through its pinned identity.
+	#[napi]
+	pub fn signal(&self, signal: i32) -> bool {
+		self.inner.signal(signal)
+	}
+
 	/// Send `signal` to this process and its descendants, children first.
 	///
 	/// On Linux and macOS the signal is forwarded as-is. On Windows there is no
@@ -228,20 +234,46 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 /// the Unix epoch.
 #[cfg(target_os = "linux")]
 fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
+	// The clock fallback is read once per process: recomputed per scan it drifts
+	// by the gap between its two clock reads, and the reused-pid check compares
+	// start times across scans.
+	static CLOCK_BOOT_SECS: std::sync::LazyLock<Option<f64>> =
+		std::sync::LazyLock::new(boot_secs_from_clock);
 	// SAFETY: sysconf reads a process-global constant.
 	let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
 	if hz <= 0 {
 		return None;
 	}
+	let hz = hz as f64;
+	let boot_secs = boot_secs_from_proc_stat().or_else(|| *CLOCK_BOOT_SECS)?;
+	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+}
+
+/// Kernel boot time in seconds since the epoch, from the `btime` line of
+/// `/proc/stat`.
+#[cfg(target_os = "linux")]
+fn boot_secs_from_proc_stat() -> Option<f64> {
 	let stat = std::fs::read_to_string("/proc/stat").ok()?;
-	let boot_secs: f64 = stat
+	stat
 		.lines()
 		.find_map(|line| line.strip_prefix("btime "))?
 		.trim()
 		.parse()
-		.ok()?;
-	let hz = hz as f64;
-	Some(move |ticks: u64| (boot_secs + ticks as f64 / hz) * 1000.0)
+		.ok()
+}
+
+/// Kernel boot time in seconds since the epoch, as `CLOCK_REALTIME -
+/// CLOCK_BOOTTIME` (boottime counts suspend), for kernels that deny
+/// `/proc/stat` such as Android under `SELinux`.
+#[cfg(target_os = "linux")]
+fn boot_secs_from_clock() -> Option<f64> {
+	let read = |clock| {
+		let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+		// SAFETY: `ts` is a valid, writable timespec.
+		(unsafe { libc::clock_gettime(clock, &mut ts) } == 0)
+			.then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
+	};
+	Some(read(libc::CLOCK_REALTIME)? - read(libc::CLOCK_BOOTTIME)?)
 }
 
 /// Converts a kernel start time (µs since the epoch on macOS, the unit of
@@ -282,6 +314,9 @@ fn start_time_ms(_pid: i32) -> Option<f64> {
 pub struct TaggedProcess {
 	pub pid:            i32,
 	pub ppid:           i32,
+	/// Session id; equal to `pid` for a session leader, `-1` when the kernel
+	/// does not say.
+	pub sid:            i32,
 	/// ms since the epoch
 	pub started_at:     f64,
 	/// full command line, args joined by spaces
@@ -399,6 +434,7 @@ mod scan {
 			.map(|(p, env_value)| TaggedProcess {
 				pid: p.pid,
 				ppid: p.ppid,
+				sid: p.sid,
 				started_at: epoch_ms(p.start),
 				command: command_line(&p),
 				ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),
@@ -789,5 +825,15 @@ wait"#,
 			Some(std::fs::canonicalize(&log).unwrap())
 		);
 		assert_eq!(files.stderr, None, "/dev/null is no regular file");
+	}
+
+	/// The clock fallback used where `/proc/stat` is denied (#20984) names the
+	/// same boot second.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn clock_boot_time_matches_proc_stat_btime() {
+		let btime = super::boot_secs_from_proc_stat().expect("btime readable on the test host");
+		let clock = super::boot_secs_from_clock().expect("clock fallback");
+		assert!((clock - btime).abs() < 2.0, "clock boot time {clock} vs btime {btime}");
 	}
 }

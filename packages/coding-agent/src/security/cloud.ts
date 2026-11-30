@@ -8,6 +8,7 @@ import {
 	createSecurityFindingId,
 	createSecurityOccurrenceId,
 	createSecurityScanId,
+	repositoryRelativePath,
 	type SecurityAccountRef,
 	type SecurityConfidenceLevel,
 	type SecurityDispositionStatus,
@@ -373,16 +374,7 @@ export class CodexSecurityCloudClient {
 }
 
 function normalizePath(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.trim().replaceAll("\\", "/").replace(/^\.\//, "");
-	if (
-		!normalized ||
-		normalized.startsWith("/") ||
-		/^[a-zA-Z]:\//.test(normalized) ||
-		normalized.split("/").includes("..")
-	)
-		return undefined;
-	return normalized;
+	return typeof value === "string" ? repositoryRelativePath(value.trim()) : undefined;
 }
 
 function severity(value: unknown): SecuritySeverityLevel {

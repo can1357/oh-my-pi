@@ -89,7 +89,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
-	resolveReadPathAsync,
+	resolveReadPath,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -357,6 +357,71 @@ function addColumnCut(
 	const last = Math.max(cut.last, lineNumber);
 	if (lineNumber < cut.first) return { maxColumn, first: lineNumber, last, firstBytes: sourceBytes };
 	return { ...cut, maxColumn, last };
+}
+
+/** The column cuts one read's display applied: their merged range and the cut line numbers. */
+interface ColumnCutLog {
+	cut: ColumnCut | undefined;
+	lines: Set<number> | undefined;
+}
+
+function logColumnCut(log: ColumnCutLog, maxColumns: number, lineNumber: number, sourceBytes: number): void {
+	log.cut = addColumnCut(log.cut, maxColumns, lineNumber, sourceBytes);
+	(log.lines ??= new Set()).add(lineNumber);
+}
+
+/**
+ * `lines` (numbered from `startLine`) as displayed within `maxColumns`, logging each cut. Column truncation is
+ * display-only: `lines` must stay byte-for-byte with the source, so a cut clones the array instead of editing it.
+ * `prefixLines` gives a line's source size when only its head was collected.
+ */
+function cutDisplayLines(
+	log: ColumnCutLog,
+	maxColumns: number,
+	lines: string[],
+	startLine: number,
+	prefixLines: Map<number, number> | undefined,
+): string[] {
+	let cloned: string[] | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const { text, wasTruncated } = truncateLine(lines[i], maxColumns);
+		if (!wasTruncated) continue;
+		cloned ??= lines.slice();
+		cloned[i] = text;
+		logColumnCut(log, maxColumns, startLine + i, prefixLines?.get(i) ?? Buffer.byteLength(lines[i], "utf-8"));
+	}
+	return cloned ?? lines;
+}
+
+/**
+ * The `lineText` of bracket-context rendering: a displayed line as already cut, any context line cut within
+ * `maxColumns` (logged) unless the columns are uncapped.
+ */
+function blockContextLineText(
+	log: ColumnCutLog,
+	maxColumns: number,
+	displayLineByNumber: ReadonlyMap<number, string>,
+): (lineNumber: number, sourceText: string) => string {
+	return (lineNumber, sourceText) => {
+		const visibleText = displayLineByNumber.get(lineNumber);
+		if (visibleText !== undefined) return visibleText;
+		if (maxColumns <= 0) return sourceText;
+		const truncated = truncateLine(sourceText, maxColumns);
+		if (truncated.wasTruncated) {
+			logColumnCut(log, maxColumns, lineNumber, Buffer.byteLength(sourceText, "utf-8"));
+		}
+		return truncated.text;
+	};
+}
+
+/** Prefix the suffix-match notice to the first text block of `content` when the path was suffix-resolved. */
+function noteSuffixResolution(
+	content: ReadonlyArray<TextContent | ImageContent>,
+	suffixResolution: ReadToolDetails["suffixResolution"],
+): void {
+	if (!suffixResolution) return;
+	const firstText = content.find((entry): entry is TextContent => entry.type === "text");
+	if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
 }
 
 /**
@@ -1184,7 +1249,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		return prompt.render(readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
 			HAS_LINE_NUMBERS: displayMode.lineNumbers,
-			BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
 		});
 	}
 	/**
@@ -1449,10 +1513,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			questionPath: readPath,
 			signal,
 		});
-		if (suffixResolution) {
-			const firstText = loaded.content.find((entry): entry is TextContent => entry.type === "text");
-			if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
-		}
+		noteSuffixResolution(loaded.content, suffixResolution);
 		const image = loaded.content.find((entry): entry is ImageContent => entry.type === "image");
 		const details: ReadToolDetails = {
 			...loaded.details,
@@ -1612,10 +1673,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					entityLabel: "file",
 					raw: rawSelector,
 				});
-				if (suffixResolution) {
-					const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
-					if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
-				}
+				noteSuffixResolution(bridgeResult.content, suffixResolution);
 				return { outputText: "", columnCut: undefined, bridgeResult };
 			} catch (error) {
 				logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
@@ -1631,8 +1689,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
-		let columnCut: ColumnCut | undefined;
-		let cutLines: Set<number> | undefined;
+		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
 		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
 
 		for (const range of ranges) {
@@ -1685,27 +1742,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				);
 			}
 
-			// Column truncation is display-only; clone before stamping ellipsis so
-			// the original on-disk lines stay intact for display reconstruction.
-			let displayLines: string[] = collectedLines;
-			if (!rawSelector && maxColumns > 0) {
-				let cloned: string[] | undefined;
-				for (let i = 0; i < collectedLines.length; i++) {
-					const { text, wasTruncated } = truncateLine(collectedLines[i], maxColumns);
-					if (wasTruncated) {
-						if (!cloned) cloned = collectedLines.slice();
-						cloned[i] = text;
-						columnCut = addColumnCut(
-							columnCut,
-							maxColumns,
-							range.startLine + i,
-							prefixLines?.get(i) ?? Buffer.byteLength(collectedLines[i], "utf-8"),
-						);
-						(cutLines ??= new Set()).add(range.startLine + i);
-					}
-				}
-				if (cloned) displayLines = cloned;
-			}
+			const displayLines =
+				!rawSelector && maxColumns > 0
+					? cutDisplayLines(cuts, maxColumns, collectedLines, range.startLine, prefixLines)
+					: collectedLines;
 			if (displayLines.length > 0) {
 				const endLine = range.startLine + displayLines.length - 1;
 				visibleSpans.push({ startLine: range.startLine, endLine });
@@ -1728,24 +1768,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				fullLines,
 				visibleSpans,
 				{ path: absolutePath, text: buffered?.normalizedText },
-				{
-					lineText: (lineNumber, sourceText) => {
-						const visibleText = displayLineByNumber.get(lineNumber);
-						if (visibleText !== undefined) return visibleText;
-						if (maxColumns <= 0) return sourceText;
-						const truncated = truncateLine(sourceText, maxColumns);
-						if (truncated.wasTruncated) {
-							columnCut = addColumnCut(
-								columnCut,
-								maxColumns,
-								lineNumber,
-								Buffer.byteLength(sourceText, "utf-8"),
-							);
-							(cutLines ??= new Set()).add(lineNumber);
-						}
-						return truncated.text;
-					},
-				},
+				{ lineText: blockContextLineText(cuts, maxColumns, displayLineByNumber) },
 			);
 			const firstLine = entries.find(entry => entry.kind === "line");
 			displayContent = {
@@ -1763,7 +1786,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
 				: getEditStore(this.session).recordSnapshotFile(absolutePath);
 			if (tag) {
-				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cutLines);
+				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 			}
 		} else if (rawSelector && visibleSpans.length > 0) {
@@ -1782,7 +1805,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			raw: rawSelector || undefined,
 		};
 		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
-		return { outputText, columnCut, details };
+		return { outputText, columnCut: cuts.cut, details };
 	}
 
 	async execute(
@@ -2184,7 +2207,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
 
-		let absolutePath = await resolveReadPathAsync(localReadPath, this.session.cwd);
+		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		let isDirectory = false;
@@ -2396,7 +2419,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let details: ReadToolDetails = {};
 		let sourcePath: string | undefined;
 		let pagedSource = false;
-		let columnCut: ColumnCut | undefined;
+		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
 		let truncationInfo:
 			| {
 					result: TruncationResult;
@@ -2614,7 +2637,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
 					details = multiResult.details ?? {};
-					columnCut = multiResult.columnCut;
+					cuts.cut = multiResult.columnCut;
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(sel);
@@ -2635,10 +2658,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								entityLabel: "file",
 								raw: isRawSelector(sel),
 							});
-							if (suffixResolution) {
-								const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
-								if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
-							}
+							noteSuffixResolution(bridgeResult.content, suffixResolution);
 							return bridgeResult;
 						} catch (error) {
 							logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
@@ -2793,26 +2813,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					// so the snapshot recorded below can be verified against the live
 					// file. Mutating it with ellipsis-truncated text made every long-line
 					// file uneditable on the next edit attempt.
-					let displayLines: string[] = collectedLines;
-					let cutLines: Set<number> | undefined;
-					if (!rawSelector && maxColumns > 0) {
-						let cloned: string[] | undefined;
-						for (let i = 0; i < collectedLines.length; i++) {
-							const { text, wasTruncated } = truncateLine(collectedLines[i], maxColumns);
-							if (wasTruncated) {
-								if (!cloned) cloned = collectedLines.slice();
-								cloned[i] = text;
-								columnCut = addColumnCut(
-									columnCut,
-									maxColumns,
-									startLineDisplay + i,
-									prefixLines?.get(i) ?? Buffer.byteLength(collectedLines[i], "utf-8"),
-								);
-								(cutLines ??= new Set()).add(startLineDisplay + i);
-							}
-						}
-						if (cloned) displayLines = cloned;
-					}
+					const displayLines =
+						!rawSelector && maxColumns > 0
+							? cutDisplayLines(cuts, maxColumns, collectedLines, startLineDisplay, prefixLines)
+							: collectedLines;
 
 					const displayLineByNumber = new Map<number, string>();
 					for (let i = 0; i < displayLines.length; i++) {
@@ -2929,24 +2933,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							bracketContextFullLines,
 							[{ startLine: startLineDisplay, endLine: displayedEndLine }],
 							{ path: absolutePath, text: buffered?.normalizedText },
-							{
-								lineText: (lineNumber, sourceText) => {
-									const visibleText = displayLineByNumber.get(lineNumber);
-									if (visibleText !== undefined) return visibleText;
-									if (maxColumns <= 0) return sourceText;
-									const truncated = truncateLine(sourceText, maxColumns);
-									if (truncated.wasTruncated) {
-										columnCut = addColumnCut(
-											columnCut,
-											maxColumns,
-											lineNumber,
-											Buffer.byteLength(sourceText, "utf-8"),
-										);
-										(cutLines ??= new Set()).add(lineNumber);
-									}
-									return truncated.text;
-								},
-							},
+							{ lineText: blockContextLineText(cuts, maxColumns, displayLineByNumber) },
 						);
 						const firstLine = entries.find(entry => entry.kind === "line");
 						capturedDisplayContent = {
@@ -3065,7 +3052,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 
 					if (hashContext?.tag) {
-						recordFullySeenRows(getEditStore(this.session), absolutePath, hashContext.tag, outputText, cutLines);
+						recordFullySeenRows(
+							getEditStore(this.session),
+							absolutePath,
+							hashContext.tag,
+							outputText,
+							cuts.lines,
+						);
 					}
 					if (rawSelector && !immutable && !firstLineExceedsLimit && collectedLines.length > 0) {
 						// A raw read emits no header, but recording the range it displayed
@@ -3189,6 +3182,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (truncationInfo) {
 			resultBuilder.truncation(truncationInfo.result, truncationInfo.options);
 		}
+		const columnCut = cuts.cut;
 		if (columnCut) {
 			// A `:raw:N-N` read gets the budget of a one-line raw page; a cut line past it comes back byte-capped.
 			const rawLineBudget = located?.spec.unspilledPages

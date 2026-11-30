@@ -3,9 +3,9 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
-import { enforceInlineByteCap } from "../streaming-output";
+import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
-import { type CdpTarget, describeCdpTargets, listCdpTargets } from "./attach";
+import { type CdpTarget, describeCdpTargets, findRelayForTarget, listCdpTargets } from "./attach";
 import {
 	acquireBrowser,
 	browserKey,
@@ -19,6 +19,7 @@ import { chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
+import { relayEndpointsToSearch } from "./relay/discovery";
 import { isRelayOnly, type RelayKind } from "./relay/kind";
 import { relayExtensionNotice, resolveWslRelay } from "./relay/probe";
 import { getWslNetworkingMode } from "./relay/wsl-networking";
@@ -45,7 +46,10 @@ import {
 	type TernTabSession,
 	ternBlocksTaken,
 } from "./tab-supervisor";
+import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
+import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
+import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
@@ -53,15 +57,17 @@ import { ToolError } from "../tool-errors";
 import { toolResult } from "../tool-result";
 import { clampTimeout } from "../tool-timeouts";
 
-import {
-	cfgBrowserHeadless,
-	cfgBrowserIdleCloseSec,
-	cfgBrowserWebKit,
-	cfgBrowserWebKitPath,
-} from "./settings";
+import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
-import { chromiumKind, configuredRelayUrl, ownBrowserKind, resolveBrowserKind, selectBrowserKind } from "./select-kind";
+import {
+	chromiumKind,
+	configuredRelayUrl,
+	ownBrowserKind,
+	resolveBrowserKind,
+	selectBrowserKind,
+	URL_SCHEME,
+} from "./select-kind";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
@@ -72,7 +78,7 @@ const tabCallStepSchema = type({
 });
 
 const browserSchema = type({
-	action: type("'open' | 'close' | 'run' | 'call' | 'tabs' | 'targets'").describe("operation"),
+	action: type("'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets'").describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
@@ -97,6 +103,12 @@ const browserSchema = type({
 	"fn?": type("string").describe("serialized JavaScript function to run in tab"),
 	"args?": type("unknown[]").describe("arguments passed to a serialized function"),
 	"chain?": tabCallStepSchema.array(),
+	"intent?": type("string > 0").describe("act: the element to act on, in words"),
+	"condition?": type("string > 0").describe("expect: what the page should show, in words"),
+	"fill?": type("string").describe("act: fill the element with this text instead of clicking it"),
+	"select?": type("string").describe("act: choose this option of the element instead of clicking it"),
+	"threshold?": type("0 < number <= 1").describe("act/expect: confidence needed"),
+	"dry_run?": type("boolean").describe("act: pick without acting"),
 	"timeout?": type("number").describe("timeout in seconds"),
 	"all?": type("boolean").describe("release every managed tab this agent opened"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
@@ -136,6 +148,13 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			const chain = parsed.chain ?? [];
 			return `${name}.${renderStatusCallChain(chain, (step, index) => browserTextStart(step.method, chain[index - 1]?.method))}`;
 		}
+		case "act": {
+			const value = isRecord(result.details) ? result.details.value : undefined;
+			const ref = isRecord(value) && typeof value.ref === "string" ? ` → ${value.ref}` : "";
+			return `${name}.act(${JSON.stringify(parsed.intent ?? "")})${ref}`;
+		}
+		case "expect":
+			return `${name}.expect(${JSON.stringify(parsed.condition ?? "")})`;
 		case "tabs":
 			return "tabs";
 		case "targets":
@@ -226,6 +245,31 @@ export async function invokeBrowser(
 			case "run":
 			case "call":
 				return await runBrowser(session, name, parsed, details, timeoutMs, context.signal);
+			case "act": {
+				if (parsed.intent === undefined) throw new ToolError("tab.act() needs an intent");
+				assertActEnabled(session, "tab.act");
+				const options: TabActOptions = { dryRun: parsed.dry_run === true };
+				if (parsed.fill !== undefined) options.fill = parsed.fill;
+				if (parsed.select !== undefined) options.select = parsed.select;
+				if (parsed.threshold !== undefined) options.threshold = parsed.threshold;
+				const decision = await actInTab(session, name, parsed.intent, options, timeoutMs, context.signal);
+				details.value = decision;
+				return toolResult(details).text(describeActDecision(parsed.intent, decision)).done();
+			}
+			case "expect": {
+				if (parsed.condition === undefined) throw new ToolError("tab.expect() needs a condition");
+				assertActEnabled(session, "tab.expect");
+				const verdict = await expectInTab(
+					session,
+					name,
+					parsed.condition,
+					parsed.threshold === undefined ? {} : { threshold: parsed.threshold },
+					timeoutMs,
+					context.signal,
+				);
+				details.value = verdict.pass;
+				return toolResult(details).text(describeExpectVerdict(parsed.condition, verdict)).done();
+			}
 		}
 	} catch (error) {
 		if (error instanceof ToolAbortError) throw error;
@@ -318,6 +362,37 @@ async function openBrowser(
 		// A tab that fell back to Chromium keeps it, as does one opened while the WebKit host was not installed.
 		const chromium = chromiumKind(params, session);
 		if (browserKey(existing.browser.kind) === browserKey(chromium)) kind = chromium;
+	}
+	// The relays this open may use, discovered once: one per Chrome profile running the omp extension.
+	const relays =
+		resolved.kind === "relay" &&
+		((existingKind?.kind === "relay" && existingKind.cdpUrl !== resolved.cdpUrl) || params.target)
+			? await relayEndpointsToSearch(resolved.cdpUrl, boundRelayUrl(params, session, resolved))
+			: [];
+	if (
+		kind === resolved &&
+		existingKind?.kind === "relay" &&
+		resolved.kind === "relay" &&
+		existingKind.cdpUrl !== resolved.cdpUrl &&
+		!existingKind.windowsInstance &&
+		!appNamesUrl(params) &&
+		relays.includes(existingKind.cdpUrl)
+	) {
+		// Reopening by name keeps the live local relay (another Chrome profile's) the tab was adopted from: the open
+		// would otherwise resolve the newest relay and refuse the name as bound to another browser. A relay that is
+		// gone, a Windows relay seen from WSL, or an app naming a relay URL still resolves as before.
+		kind = existingKind;
+	}
+	if (kind.kind === "relay" && params.target) {
+		// With a relay per Chrome profile, the page `target` names may be open in another profile than the one a
+		// new tab goes to: adopt it from the relay that lists it.
+		if (relays.length > 1) {
+			// The relay the tab would open in is searched first.
+			const opensIn = kind.cdpUrl;
+			const ordered = [opensIn, ...relays.filter(relay => relay !== opensIn)];
+			const listing = await findRelayForTarget(ordered, params.target, signal);
+			if (listing && listing !== opensIn) kind = { kind: "relay", cdpUrl: listing };
+		}
 	}
 	const startedAt = performance.now();
 	/** Why each browser tried before `kind` could not take the open. */
@@ -601,12 +676,14 @@ async function openOnKind(
 		const tab = result.tab;
 		const url = tab.info.url;
 		const title = tab.info.title ?? "";
-		details.url = url;
+		// Both the open line and the persisted Eval status use this display URL: a relay page is the user's own
+		// browser, whose redirects can carry auth state in the query.
+		details.url = kind.kind === "relay" ? redactUrlForLog(url, "omit") : url;
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
-		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${url}`;
+		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${details.url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
 		const lines = [
 			opened,
@@ -667,8 +744,9 @@ async function listTargets(
 			let targets: TernTarget[] | CdpTarget[];
 			let text: string;
 			if (kind.kind === "relay") {
-				targets = await untilAborted(listSignal, () => listCdpTargets(kind.cdpUrl, listSignal));
-				text = describeCdpTargets(targets, "Chrome pages via the relay");
+				({ targets, text } = await untilAborted(listSignal, () =>
+					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
+				));
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -687,6 +765,61 @@ async function listTargets(
 		if (timeoutSignal.aborted) throw new ToolError(`Listing browser targets timed out after ${timeoutMs}ms`);
 		throw error;
 	}
+}
+
+/** Whether `app` names a browser by URL (a CDP endpoint, or a relay's URL). */
+function appNamesUrl(params: BrowserParams): boolean {
+	return params.app !== undefined && URL_SCHEME.test(params.app);
+}
+
+/**
+ * The one relay an open or a listing is bound to: the configured relay URL (or a side panel's), else the relay
+ * `app` names by URL. Undefined looks in every running relay.
+ */
+function boundRelayUrl(params: BrowserParams, session: ToolSession, relay: RelayKind): string | undefined {
+	const configured = configuredRelayUrl(session, process.env)?.trim();
+	if (configured) return configured;
+	return appNamesUrl(params) ? relay.cdpUrl : undefined;
+}
+
+/**
+ * The pages `target` can adopt from the relays an open looks in. One relay lists its Chrome pages as before; with
+ * several (one per Chrome profile running the omp extension) each is listed under its URL and every page carries
+ * its `relay`, since the default relay alone hides the other profiles' pages.
+ */
+async function listRelayPages(
+	preferred: string,
+	configuredUrl: string | undefined,
+	signal: AbortSignal,
+): Promise<{ targets: CdpTarget[]; text: string }> {
+	const relays = await relayEndpointsToSearch(preferred, configuredUrl);
+	if (relays.length <= 1) {
+		const targets = await listCdpTargets(preferred, signal);
+		return { targets, text: describeCdpTargets(targets, "Chrome pages via the relay") };
+	}
+	const pages = await Promise.all(
+		relays.map(async relay => {
+			try {
+				return { relay, targets: await listCdpTargets(relay, signal), answering: true };
+			} catch (error) {
+				throwIfAborted(signal);
+				if (relay === preferred) throw error;
+				return { relay, targets: [] as CdpTarget[], answering: false };
+			}
+		}),
+	);
+	const targets: CdpTarget[] = [];
+	const lines = [
+		`Chrome pages via the relay. ${relays.length} relays are running, one per Chrome profile with the omp extension: target adopts a page from any of them, and a new tab opens in the first unless app is another relay's URL.`,
+	];
+	for (const { relay, targets: listed, answering } of pages) {
+		for (const page of listed) targets.push({ ...page, relay });
+		const source = `relay ${relay}${relay === preferred ? " (new tabs open here)" : ""}`;
+		lines.push(
+			`- ${answering ? describeCdpTargets(listed, source).replace(/\n/g, "\n  ") : `${source}: not answering.`}`,
+		);
+	}
+	return { targets, text: lines.join("\n") };
 }
 
 async function closeBrowser(
@@ -778,25 +911,13 @@ async function runBrowser(
 	// text inline; the full text stays recoverable via the artifact footer
 	// when allocation succeeds.
 	const cappedText = await enforceInlineByteCap(textOnly, {
-		saveArtifact: full => saveBrowserOutputArtifact(session, full),
+		saveArtifact: full => saveOutputArtifact(session, full),
 	});
 	const nonText = content.filter(part => part.type !== "text");
 	if (cappedText.length === 0) return toolResult(details).content(nonText).done();
 	return toolResult(details)
 		.content([...nonText, { type: "text", text: cappedText }])
 		.done();
-}
-
-/** Persist over-cap browser run output as a session artifact; mirrors the bash minimizer's save path. */
-async function saveBrowserOutputArtifact(session: ToolSession, fullText: string): Promise<string | undefined> {
-	try {
-		const alloc = await session.allocateOutputArtifact?.();
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, fullText);
-		return alloc.id;
-	} catch {
-		return undefined;
-	}
 }
 
 function describeBrowser(tab: TabSession): string {

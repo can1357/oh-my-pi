@@ -15,14 +15,25 @@
  *
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { For, type JSXNode, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type GlowingKeyword, magicKeywordLetters } from "../../composer/magic-keywords";
+import type { FleetView } from "../../fleet/types";
 import { cardExpansion } from "../expansion";
 import { chipMarks, chipText, termChips } from "./chips";
 import { ImageNode, type ImagePart } from "./image";
 import { turnHoldEntries } from "./turn-actions";
+
+/** A sent prompt as its bubble's controls act on it (Copy copies its images too). */
+export interface SentPrompt {
+	readonly text: string;
+	/** Its attachments, positional against its `[Image #N]` markers. */
+	readonly images: readonly ImageContent[];
+	/** When it was sent (ms). */
+	readonly timestamp: number;
+}
 
 /** What a user bubble shows. */
 export interface UserMessageModel {
@@ -55,6 +66,8 @@ export interface UserMessageModel {
 	readonly promptZoneKey?: object;
 	/** Copy (`copy-message`), Edit & resend (`edit-turn`) and turn hold-menu actions. */
 	readonly onAction?: (act: string) => void;
+	/** The session's fleet: agent chips show their state and open their thread. */
+	readonly fleet?: FleetView;
 }
 
 function timeOf(at: number, hour12: boolean | undefined): { short: string; full: string } {
@@ -165,14 +178,15 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 		imageLinks: model.imageLinks,
 		skillPath: model.skillPath,
 	});
-	const chipSpans = synthetic ? [] : chipMarks(display.chips);
+	const fleet = model.fleet;
+	const chipSpans = (): TspSpan[] => (synthetic ? [] : chipMarks(display.chips, fleet && (id => fleet.status(id))));
 	const chips = termChips(display.chips);
 	const keywords = (): readonly GlowingKeyword[] => (synthetic ? [] : (read(model.magicKeywords) ?? []));
 	// Natively a glowing keyword is the accent with the shimmer effect; the terminal sweeps its gradient.
 	const marks = (): TspSpan[] | undefined => {
 		const words = keywords().filter(keyword => magicKeywordLetters(display.text, [keyword]).length > 0);
 		const spans = [
-			...chipSpans,
+			...chipSpans(),
 			...words.map((keyword): TspSpan => ({ t: keyword.word, s: "accent", fx: "shimmer" })),
 		];
 		return spans.length > 0 ? spans : undefined;
@@ -209,7 +223,12 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 				steered: model.liveSteered === true,
 				reaction: read(model.reaction),
 			})}
-			onAction={act => model.onAction?.(act)}
+			onAction={(act, event) => {
+				// An agent chip in the prompt: open its thread.
+				if (act === "fleet.thread") {
+					if (event.value) fleet?.openThread(event.value);
+				} else model.onAction?.(act);
+			}}
 		>
 			<Show when={actions}>
 				<UserTools model={model} />
