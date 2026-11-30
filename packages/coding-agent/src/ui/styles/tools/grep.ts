@@ -11,7 +11,6 @@ import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { type GrepGroup, type GrepTerm, parseGrepOutput } from "../../tools/grep";
-import type { GroupedLinks } from "../../tools/grouped-output";
 import { hangingWrap } from "./frame";
 import { groupedLink } from "./grouped-output";
 import { defineToolLook, toolProps } from "./look";
@@ -24,16 +23,18 @@ const EXPANDED_ROWS = 24;
 /** A group's rows: its path, then `*N│` / ` N│` rows. */
 function groupItem(
 	cx: PaintContext,
-	links: GroupedLinks | undefined,
+	term: GrepTerm,
 	group: GrepGroup,
 	compact: boolean,
 	marked: boolean,
 ): { readonly rows: string[]; readonly matches: number } {
 	const theme = cx.theme;
 	// A headerless group is the single searched file's.
+	const links = term.links;
 	const owner = group.path ?? links?.scope;
+	const file = group.path ?? term.file ?? owner;
 	const lines = compact && marked ? group.lines.filter(line => line.match) : group.lines;
-	const lang = group.path ? languageFromPath(group.path) : undefined;
+	const lang = file ? languageFromPath(file) : undefined;
 	const code =
 		lang && supportsLanguage(lang)
 			? highlightCode(lines.map(line => replaceTabs(line.text)).join("\n"), lang, theme)
@@ -119,7 +120,7 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	let used = 0;
 	let shownMatches = 0;
 	for (let i = 0; i < groups.length; i++) {
-		const item = groupItem(cx, term.links, groups[i]!, !expanded, marked);
+		const item = groupItem(cx, term, groups[i]!, !expanded, marked);
 		const more = i < groups.length - 1 || shownMatches + item.matches < total;
 		if (used + item.rows.length + (more ? 1 : 0) > budget) break;
 		items.push(item.rows);
