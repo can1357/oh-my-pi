@@ -1,6 +1,7 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { findUnpackedInstalls } from "../../src/tools/browser/relay/chromium-profiles";
+import { findUnpackedInstalls, installedChromiumBrowsers } from "../../src/tools/browser/relay/chromium-profiles";
 
 const ID = "abcdefghijklmnopabcdefghijklmnop";
 
@@ -21,10 +22,40 @@ it("reports per profile whether the unpacked extension is loaded, switched on, a
 	// A browser without Local State is not installed.
 	await write("Chromium/Default/Secure Preferences", extension({ location: 4 }));
 
+	await write("net.imput.helium/Local State", { profile: { info_cache: { Default: { name: "Personal" } } } });
+	await write("net.imput.helium/Default/Secure Preferences", {
+		extensions: { settings: { [ID]: { location: 4, disable_reasons: [] } }, ui: { developer_mode: true } },
+	});
+
 	const chrome = { browser: "Google Chrome", loaded: true, enabled: false, developerMode: false };
 	expect(await findUnpackedInstalls(ID, { platform: "darwin", home: home.path() })).toEqual([
 		{ ...chrome, profile: "Work", enabled: true, developerMode: true },
 		{ ...chrome, profile: "Home" },
 		{ ...chrome, profile: "Spare", loaded: false },
+		{ browser: "Helium", profile: "Personal", loaded: true, enabled: true, developerMode: true },
 	]);
+});
+
+it("finds a Linux browser by its executable name, not by its profile directory name", async () => {
+	await using home = await TempDir.create("@omp-chromium-profiles-");
+	await Bun.write(home.join(".config/net.imput.helium/Local State"), "{}");
+	using _which = vi
+		.spyOn(Bun, "which")
+		.mockImplementation(command => (command === "helium" ? "/opt/helium/helium" : null));
+
+	const installed = await installedChromiumBrowsers({ platform: "linux", home: home.path() });
+	expect(installed.map(browser => [browser.name, browser.dir, browser.executable])).toEqual([
+		["Helium", home.join(".config/net.imput.helium"), "/opt/helium/helium"],
+	]);
+});
+
+it("finds a Windows browser that is installed for the current user only", async () => {
+	await using home = await TempDir.create("@omp-chromium-profiles-");
+	const localAppData = home.join("AppData/Local");
+	await Bun.write(path.join(localAppData, "imput", "Helium", "User Data", "Local State"), "{}");
+	const executable = path.join(localAppData, "imput", "Helium", "Application", "chrome.exe");
+	await Bun.write(executable, "");
+
+	const installed = await installedChromiumBrowsers({ platform: "win32", localAppData });
+	expect(installed.map(browser => [browser.name, browser.executable])).toEqual([["Helium", executable]]);
 });

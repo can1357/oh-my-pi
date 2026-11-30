@@ -4,6 +4,7 @@
 
 ### Added
 
+- `omp browser-relay install` now recognizes Helium: it registers the native host in Helium's folder, sees a Helium profile that already loads the extension, and installs into Helium when no other supported browser is present ([#20226](https://github.com/can1357/oh-my-pi/pull/20226) by [@midsorbet](https://github.com/midsorbet))
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
 
@@ -14,6 +15,7 @@
 
 ### Fixed
 
+- Fixed `omp browser-relay install` on Linux registering the extension in a profile that had Developer mode off, where the browser then switched it off at its next start; the install now switches Developer mode on with it, and it finds a browser that is installed for the current user only on Windows ([#20226](https://github.com/can1357/oh-my-pi/pull/20226) by [@midsorbet](https://github.com/midsorbet))
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be

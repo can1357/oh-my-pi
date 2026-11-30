@@ -17,6 +17,8 @@ interface BrowserDefinition {
 	/** macOS bundle name and id. */
 	app: string;
 	bundleId: string;
+	/** Linux executable name, when it differs from the user data directory name. */
+	linuxBin?: string;
 	/** macOS OSCrypt keychain entry. */
 	keychain: string;
 }
@@ -55,6 +57,16 @@ const BROWSERS: readonly BrowserDefinition[] = [
 		app: "Brave Browser.app",
 		bundleId: "com.brave.Browser",
 		keychain: "Brave Safe Storage",
+	},
+	{
+		name: "Helium",
+		darwin: "net.imput.helium",
+		linux: "net.imput.helium",
+		win: "imput/Helium",
+		app: "Helium.app",
+		bundleId: "net.imput.helium",
+		linuxBin: "helium",
+		keychain: "Helium Storage Key",
 	},
 ];
 
@@ -194,8 +206,12 @@ export interface ChromiumBrowser {
 }
 
 /** Resolves the browser executable on this platform, or undefined when it is not installed. */
-async function browserExecutable(browser: BrowserDefinition, platform: NodeJS.Platform): Promise<string | undefined> {
-	if (platform === "linux") return Bun.which(browser.linux) ?? undefined;
+async function browserExecutable(
+	browser: BrowserDefinition,
+	platform: NodeJS.Platform,
+	userDataDir: string,
+): Promise<string | undefined> {
+	if (platform === "linux") return Bun.which(browser.linuxBin ?? browser.linux) ?? undefined;
 	let candidates: string[] = [];
 	if (platform === "darwin") {
 		const relative = path.join(browser.app, "Contents", "MacOS", browser.app.replace(/\.app$/, ""));
@@ -205,6 +221,7 @@ async function browserExecutable(browser: BrowserDefinition, platform: NodeJS.Pl
 		candidates = [
 			path.join(process.env.ProgramFiles ?? "C:\\Program Files", relative),
 			path.join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", relative),
+			path.join(path.dirname(userDataDir), "Application", "chrome.exe"),
 		];
 	}
 	for (const candidate of candidates) {
@@ -218,7 +235,7 @@ export async function installedChromiumBrowsers(options: ChromiumLocations = {})
 	const platform = options.platform ?? process.platform;
 	const installed: ChromiumBrowser[] = [];
 	for (const { definition, dir } of userDataDirs(options)) {
-		const executable = await browserExecutable(definition, platform);
+		const executable = await browserExecutable(definition, platform, dir);
 		if (!executable || !(await Bun.file(path.join(dir, "Local State")).exists())) continue;
 		installed.push({
 			name: definition.name,
