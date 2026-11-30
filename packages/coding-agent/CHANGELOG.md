@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a named service or `pty` command stopped by SIGTERM or SIGHUP leaving behind the programs its command started, including ones that ignore TERM or that a trap started in the background; its shell process now ends them before it exits, waiting at most 3 seconds ([#20189](https://github.com/can1357/oh-my-pi/pull/20189) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
