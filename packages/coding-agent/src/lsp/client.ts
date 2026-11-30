@@ -762,7 +762,10 @@ async function startMessageReader(client: LspClient): Promise<void> {
 								TSSERVER_EXIT_LOG.test(params.message)
 							) {
 								client.status = "error";
-								recordClientExit(client, new Error(`${params.message} Run lsp reload to restart TypeScript analysis.`));
+								recordClientExit(
+									client,
+									new Error(`${params.message} Run lsp reload to restart TypeScript analysis.`),
+								);
 								client.resolveProjectLoaded();
 							}
 						}
