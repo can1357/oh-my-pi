@@ -1,5 +1,6 @@
-import { describe, expect, it } from "bun:test";
-import { Highlighter, highlightCode, highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
+import { describe, expect, it, spyOn } from "bun:test";
+import { HighlightStream } from "@oh-my-pi/pi-natives";
+import { Highlighter, highlightCode, highlightSpans, renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
@@ -62,6 +63,28 @@ describe("highlighting", () => {
 			const fresh = new Highlighter("typescript");
 			const expected = [...fresh.push(code), ...fresh.finish()];
 			expect(highlightSpans(code, "typescript")).toEqual(expected);
+		}
+	});
+
+	it("parses only new lines when alternating previews share a header", () => {
+		const header = 'import { read } from "./parallel";\n';
+		const prefixes = [`${header}/* inside a comment\n`, `${header}const ready = true;\n`];
+		const delta = "const next = 1;\n";
+		const frames = prefixes.map(prefix => `${prefix}${delta}unfinished`);
+		const expected = frames.map(code => {
+			const fresh = new Highlighter("typescript");
+			return [...fresh.push(code), ...fresh.finish()].map(row => renderSpans(row, theme));
+		});
+
+		for (const prefix of prefixes) highlightCode(`${prefix}pending`, "typescript", theme);
+		// This shorter preview's committed header also matches both frames.
+		highlightCode(`${header}pending`, "typescript", theme);
+		const push = spyOn(HighlightStream.prototype, "push");
+		try {
+			expect(frames.map(code => highlightCode(code, "typescript", theme))).toEqual(expected);
+			expect(push.mock.calls.map(([chunk]) => chunk)).toEqual([delta, delta]);
+		} finally {
+			push.mockRestore();
 		}
 	});
 
