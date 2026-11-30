@@ -20,10 +20,15 @@ import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capabili
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { type OverlayLayers, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EvalKernelNotRunningError } from "@oh-my-pi/pi-coding-agent/eval/executor-base";
+import * as jsContextManager from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import type { JsToolRequest } from "@oh-my-pi/pi-coding-agent/eval/js/worker-protocol";
+import type { EvalToolDescriptor, EvalToolInvokeResult } from "@oh-my-pi/pi-coding-agent/eval/types";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { MCPManager, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { AgentLifecycleManager, type AgentReviver } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -63,6 +68,13 @@ export const PROMPT_PROBE = "Default prompt block of the comparison.";
 export const CONTEXT_TEXT = "Context fixture: report each row in one line.";
 /** The task a spawn is given. */
 export const SPAWN_TASK = "Check the fixture rows.";
+/** The one kernel-defined custom tool of the eval spawns. */
+export const LOOKUP_TOOL: EvalToolDescriptor = {
+	name: "lookup_rows",
+	description: "Looks up fixture rows by key.",
+	parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+	language: "js",
+};
 
 /** Settings of the root session in every test, before a test's own. */
 const BASE_SETTINGS: Readonly<Record<string, unknown>> = {
@@ -97,6 +109,8 @@ export interface RecordedRequest {
 	system: string[];
 	/** Name, description and parameters of every tool, as JSON bytes. */
 	tools: string;
+	/** Name of every tool, in the order the request listed them. */
+	toolNames: string[];
 	messages: Message[];
 	/** Thinking effort the request asked for; absent when it asked for none. */
 	reasoning?: Effort;
@@ -148,6 +162,19 @@ export interface RevivedSubagent {
 	readonly wake: IrcWakeTurnMonitorOptions | undefined;
 }
 
+/** An IRC send to a parked subagent and the first request of the turn it woke. */
+export interface IrcSendResult {
+	readonly receipt: IrcDeliveryReceipt;
+	readonly request?: RecordedRequest;
+	readonly session?: AgentSession;
+}
+
+/** One tool call the scripted model makes on a wake turn. */
+export interface WakeToolCall {
+	readonly name: string;
+	readonly arguments: Record<string, unknown>;
+}
+
 /** One subagent spawned, parked, revived warm, parked again, and revived cold from the same stored session. */
 export interface ParityRun {
 	readonly spawned: SpawnedSubagent;
@@ -162,7 +189,8 @@ export interface ParityRun {
 }
 
 function recordRequest(model: string, context: Context, reasoning: Effort | undefined): RecordedRequest {
-	const wire = (context.tools ?? []).map(tool => ({
+	const tools = context.tools ?? [];
+	const wire = tools.map(tool => ({
 		name: tool.name,
 		description: tool.description,
 		parameters: toolWireSchema(tool),
@@ -171,6 +199,7 @@ function recordRequest(model: string, context: Context, reasoning: Effort | unde
 		model,
 		system: [...(context.systemPrompt ?? [])],
 		tools: JSON.stringify(wire),
+		toolNames: tools.map(tool => tool.name),
 		messages: [...context.messages],
 		reasoning,
 	};
@@ -189,13 +218,72 @@ export interface ScriptedModelOptions {
 	provider?: string;
 }
 
-/** A spawn's first request ends its run with a `yield` of `data`; every later request is answered with text. */
-function scriptedResponse(context: Context, data: unknown): MockResponse {
+/** A spawn's first request ends its run with a `yield` of `data`; a wake calls `wakeToolCall` when set, else answers with text. */
+function scriptedResponse(context: Context, data: unknown, wakeToolCall?: WakeToolCall): MockResponse {
 	if (context.messages.at(-1)?.role === "toolResult") return { content: ["done"] };
 	if (!context.messages.some(message => message.role === "assistant")) {
 		return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] };
 	}
+	if (wakeToolCall) {
+		return { content: [{ type: "toolCall", name: wakeToolCall.name, arguments: wakeToolCall.arguments }] };
+	}
 	return { content: ["ack"] };
+}
+
+/** Text of the user and developer messages of a request: what the model reads besides the tool traffic. */
+export function userTexts(request: RecordedRequest): string[] {
+	return request.messages.flatMap(message => {
+		if (message.role !== "user" && message.role !== "developer") return [];
+		if (typeof message.content === "string") return [message.content];
+		return message.content.flatMap(part => (part.type === "text" ? [part.text] : []));
+	});
+}
+
+/** The last result of a tool in a session's conversation. */
+export interface ToolResultText {
+	text: string;
+	isError: boolean;
+}
+
+/** The last result of `toolName` in `session`'s conversation. */
+export function lastToolResult(session: AgentSession, toolName: string): ToolResultText | undefined {
+	const result = session.agent.state.messages.findLast(
+		message => message.role === "toolResult" && message.toolName === toolName,
+	);
+	if (result?.role !== "toolResult") return undefined;
+	const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+	return { text, isError: result.isError };
+}
+
+/** What a kernel answers a tool query with: a call's result, or the descriptors a `describe` found. */
+type KernelReply = EvalToolInvokeResult | { ok: true; tools: EvalToolDescriptor[]; missing: string[] };
+
+/**
+ * The eval kernels of the live parents of a test: which tools each defines, and the calls they answered.
+ * It answers the kernel queries `task/eval-tools.ts` makes (`invokeJsTool`) for each parent tool session a
+ * test registers; a session it does not know has no kernel running, as with no kernel at all.
+ */
+export class FixtureKernels {
+	readonly #tools = new Map<ToolSession, EvalToolDescriptor[]>();
+	readonly calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+
+	/** Make `session`'s kernel define `tools`. */
+	define(session: ToolSession, tools: EvalToolDescriptor[]): void {
+		this.#tools.set(session, tools);
+	}
+
+	/** Answers an `invokeJsTool` query as the kernel of the queried session would. */
+	readonly answer = async (request: JsToolRequest, options: { session: ToolSession }): Promise<KernelReply> => {
+		const tools = this.#tools.get(options.session);
+		if (!tools) throw new EvalKernelNotRunningError("JavaScript");
+		if (request.op === "describe") {
+			const defined = new Set(tools.map(tool => tool.name));
+			const found = request.names.length === 0 ? tools : tools.filter(tool => request.names.includes(tool.name));
+			return { ok: true, tools: found, missing: request.names.filter(name => !defined.has(name)) };
+		}
+		this.calls.push({ tool: request.name, args: request.args });
+		return { ok: true, value: `${request.name} answered ${JSON.stringify(request.args)}` };
+	};
 }
 
 /** The `session_init` records of a transcript, as its lines hold them. */
@@ -340,6 +428,7 @@ export class ReviveEnv {
 	readonly eventBus = new EventBus();
 	readonly subagentEventBus = new EventBus();
 	readonly mcp: FixtureMcpManager;
+	readonly kernels = new FixtureKernels();
 	readonly fixtures: DiscoveryFixtures;
 	readonly spawnModel: MockModel;
 	readonly requests: RecordedRequest[] = [];
@@ -348,6 +437,8 @@ export class ReviveEnv {
 	readonly wakes: IrcWakeTurnMonitorOptions[] = [];
 	/** The `data` of the `yield` that ends a spawn's first run. */
 	yieldData: unknown = "done";
+	/** Tool call the scripted model makes on a wake turn; absent, it answers with plain text. */
+	wakeToolCall: WakeToolCall | undefined;
 	readonly #extraDir: string;
 	readonly #savedEnv: Record<string, string | undefined>;
 	readonly #waiters: Array<(request: RecordedRequest) => void> = [];
@@ -355,8 +446,8 @@ export class ReviveEnv {
 	readonly #models: Model<Api>[] = [];
 	/** Agent definitions the spawn's own discovery finds, by name; {@link taskSpawn} adds the one it spawns. */
 	readonly #agents = new Map<string, AgentDefinition>();
-	readonly #lifecycle: AgentLifecycleManager;
-	readonly #adopt: Mock<AgentLifecycleManager["adopt"]>;
+	#lifecycle: AgentLifecycleManager;
+	#adopt: Mock<AgentLifecycleManager["adopt"]>;
 
 	constructor(parts: ReviveEnvParts) {
 		this.root = parts.root;
@@ -389,6 +480,7 @@ export class ReviveEnv {
 			this.wakes.push(options);
 			attach(session, options);
 		});
+		vi.spyOn(jsContextManager, "invokeJsTool").mockImplementation(this.kernels.answer);
 		this.#lifecycle = localLifecycle();
 		this.#adopt = vi.spyOn(this.#lifecycle, "adopt");
 		// The fixture agents a spawn selects by name, in place of a disk scan of the temporary workspace.
@@ -419,7 +511,7 @@ export class ReviveEnv {
 		const request = recordRequest(model, context, streamOptions?.reasoning);
 		this.requests.push(request);
 		for (const resolve of this.#waiters.splice(0)) resolve(request);
-		return scriptedResponse(context, this.yieldData);
+		return scriptedResponse(context, this.yieldData, this.wakeToolCall);
 	}
 
 	/** A scripted model the registry lists from now on, its requests recorded as `<provider>/<id>`. */
@@ -529,6 +621,14 @@ export class ReviveEnv {
 		this.#lifecycle.setPersistedSubagentReviverFactory(factory, () => 0);
 	}
 
+	/** A new lifecycle manager on the same registry and files, with the cold reviver over `parent`. */
+	restart(parent: LiveParent): void {
+		AgentLifecycleManager.resetGlobalForTests();
+		this.#lifecycle = localLifecycle();
+		this.#adopt = vi.spyOn(this.#lifecycle, "adopt");
+		this.installColdReviver(parent);
+	}
+
 	/**
 	 * The request a task surface sends to spawn `id` under `parent`, with `extra` over it. The agent of `extra` is
 	 * the definition the spawn's own discovery serves under its name, as a project agent would be.
@@ -600,6 +700,17 @@ export class ReviveEnv {
 		const request = await next;
 		await session.agent.waitForIdle();
 		return request;
+	}
+
+	/** Send `id` an IRC message, which revives it when it is parked or killed, and wait for the turn it wakes. */
+	async ircSend(id: string): Promise<IrcSendResult> {
+		const next = this.nextRequest();
+		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
+		if (receipt.outcome === "failed") return { receipt };
+		const request = await next;
+		const session = localSession(AgentRegistry.global().get(id)?.session);
+		await session.agent.waitForIdle();
+		return { receipt, request, session };
 	}
 
 	/**
