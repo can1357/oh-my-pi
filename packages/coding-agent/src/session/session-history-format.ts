@@ -23,6 +23,7 @@ import type {
 } from "./messages";
 import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
 import { truncateMiddle } from "../tools/streaming-output";
+import { CONTEXT_FILE_UPDATE_MESSAGE_TYPE, NESTED_CONTEXT_MESSAGE_TYPE } from "./context-file-tracker";
 
 export interface HistoryFormatOptions {
 	/** Optional H1 prepended to the transcript. */
@@ -438,6 +439,9 @@ function executionLine(
 export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set([
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	"plan-mode-reference",
+	// Project instructions the primary loaded or saw change mid-session: the reviewer judges against them too.
+	NESTED_CONTEXT_MESSAGE_TYPE,
+	CONTEXT_FILE_UPDATE_MESSAGE_TYPE,
 ]);
 
 /**

@@ -73,6 +73,7 @@ import {
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveToolWireName } from "../utils/tool-wire-name";
+import type { ContextFileEntry } from "../tools";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionEntry } from "./session-entries";
@@ -111,6 +112,8 @@ export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** Watch these files for live updates: they are the ones the just-committed base prompt carries. */
+	setAmbientContextFiles(files: readonly ContextFileEntry[]): void;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
@@ -1579,6 +1582,7 @@ export class SessionTools {
 		// Trigger of an implicit (non-forced) rebuild, rechecked at commit.
 		let implicitRebuildSignature: string | undefined;
 		let rebuiltToolCommandCatalogNames: readonly string[] | undefined;
+		let rebuiltContextFiles: readonly ContextFileEntry[] | undefined;
 		let candidateSurface: PromptSurface | undefined;
 		try {
 			if (this.#rebuildSystemPrompt) {
@@ -1628,6 +1632,7 @@ export class SessionTools {
 					if (!forcePromptRefresh) implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
+					rebuiltContextFiles = built.contextFiles;
 					candidateSurface = candidate;
 				}
 			}
@@ -1687,6 +1692,7 @@ export class SessionTools {
 			this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 			this.#promptTemplate = this.#currentPromptTemplate();
 			this.#setBasePromptToolCommandNames(rebuiltToolCommandCatalogNames);
+			if (rebuiltContextFiles) this.#host.setAmbientContextFiles(rebuiltContextFiles);
 			// The rebuilt prompt is a fresh roster snapshot. Keep the complete
 			// pending delta for a turn override that hides it, while separately
 			// tracking any later frozen changes that must follow a delivered base.
@@ -2656,6 +2662,7 @@ export class SessionTools {
 				this.#systemPromptSources = built.sources;
 				this.#promptSurface = candidate;
 				this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
+				if (built.contextFiles) this.#host.setAmbientContextFiles(built.contextFiles);
 				this.#host.clearMemoryPromotionSnapshot();
 				if (!samePromptBlocks(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
 					this.#host.clearInheritedProviderPromptCacheKey();

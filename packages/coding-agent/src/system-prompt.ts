@@ -663,6 +663,11 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
+	/**
+	 * Context files the prompt was built from, including those discovered for additional
+	 * workspace roots. Lets the session watch every file the model was told about.
+	 */
+	contextFiles?: ReadonlyArray<{ path: string; content: string; depth?: number }>;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
@@ -716,7 +721,8 @@ export function composeAppendPrompt(appendParts: readonly string[], appendSystem
 /** Build the system prompt with tools, guidelines, and context */
 export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}): Promise<BuildSystemPromptResult> {
 	if ($env.NULL_PROMPT === "true") {
-		return { systemPrompt: [] };
+		// The empty prompt carries no context files, so none may be watched for live updates either.
+		return { systemPrompt: [], contextFiles: [] };
 	}
 
 	const {
@@ -1207,5 +1213,5 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
+	return { systemPrompt, toolCommandCatalogNames, contextFiles, sources: { blocks: systemPrompt.slice(), sources } };
 }
