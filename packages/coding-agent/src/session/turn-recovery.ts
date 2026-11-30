@@ -87,6 +87,7 @@ import {
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
+import { refusedDemotedReasoning } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -494,6 +495,12 @@ export class TurnRecovery {
 	 */
 	#demotedReasoningOmittedFor: string | undefined;
 	/**
+	 * Session whose branch was last checked for such a refusal, so a resumed
+	 * session restores {@link #demotedReasoningOmittedFor} once instead of
+	 * resending the reasoning and paying for the same refusal again.
+	 */
+	#demotedReasoningRestoredFor: string | undefined;
+	/**
 	 * Whether the current retry saga already resampled a `reasoning_extraction`
 	 * refusal that arrived mid-stream. Cleared in `resolveRetry()`.
 	 */
@@ -640,14 +647,19 @@ export class TurnRecovery {
 
 	/**
 	 * Whether a request to `model` leaves other models' reasoning out of its
-	 * input: this session turned it off after a refusal, and `model`'s
-	 * classifier refuses reasoning replayed as text.
+	 * input: this session turned it off after a refusal (in this process, or
+	 * recorded on the branch it resumed), and `model`'s classifier refuses
+	 * reasoning replayed as text.
 	 */
 	omitsDemotedReasoning(model: Model): boolean {
-		return (
-			this.#demotedReasoningOmittedFor === this.#host.sessionManager.getSessionId() &&
-			resolveCatalogPolicy(model).classifierCotExtraction === true
-		);
+		if (resolveCatalogPolicy(model).classifierCotExtraction !== true) return false;
+		const sessionManager = this.#host.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		if (this.#demotedReasoningRestoredFor !== sessionId) {
+			this.#demotedReasoningRestoredFor = sessionId;
+			if (refusedDemotedReasoning(sessionManager.getBranchView())) this.#demotedReasoningOmittedFor = sessionId;
+		}
+		return this.#demotedReasoningOmittedFor === sessionId;
 	}
 
 	/**
@@ -947,6 +959,7 @@ export class TurnRecovery {
 							// Provider-stated timing only when the error text parsed;
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
+							errorMessage,
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,
@@ -2041,6 +2054,20 @@ export class TurnRecovery {
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/**
+	 * The primary model an active retry fallback stands in for: the model the
+	 * session normally goes back to (on resume, which starts on the role's own
+	 * model unless it is usage-limited, and under the default `cooldown-expiry`
+	 * revert policy for an unpinned fallback), so it must read whatever the
+	 * fallback writes.
+	 */
+	retryFallbackPrimary(): Model | undefined {
+		const active = this.#activeRetryFallback;
+		if (!active) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
