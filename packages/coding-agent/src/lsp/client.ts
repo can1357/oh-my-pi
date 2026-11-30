@@ -11,7 +11,7 @@ import {
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
-import { encodeMessageFrame, MessageFramer } from "../jsonrpc/message-framing";
+import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
@@ -676,118 +676,104 @@ async function startMessageReader(client: LspClient): Promise<void> {
 
 	const reader = (client.proc.stdout as ReadableStream<Uint8Array>).getReader();
 
-	const framer = new MessageFramer(Buffer.alloc(0));
-
 	let readerFailed = false;
 	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
+		for await (const messageText of readFramedMessages(reader, headerText => {
+			// Non-protocol bytes on stdout (e.g. a wrapper script printing).
+			// Drop past the bogus terminator and resync instead of stalling
+			// on the same junk header forever.
+			logger.warn("LSP framing resync: header block without Content-Length", {
+				server: client.name,
+				header: headerText.slice(0, 200),
+			});
+		})) {
+			// A malformed message or a throwing server-request handler must not
+			// kill the reader — later messages are still well-framed.
+			try {
+				const message: LspJsonRpcResponse | LspJsonRpcNotification = JSON.parse(messageText);
 
-			framer.push(value);
-
-			// Drain every complete message currently buffered.
-			for (const messageText of framer.drain(headerText => {
-				// Non-protocol bytes on stdout (e.g. a wrapper script printing).
-				// Drop past the bogus terminator and resync instead of stalling
-				// on the same junk header forever.
-				logger.warn("LSP framing resync: header block without Content-Length", {
-					server: client.name,
-					header: headerText.slice(0, 200),
-				});
-			})) {
-				// A malformed message or a throwing server-request handler must not
-				// kill the reader — later messages are still well-framed.
-				try {
-					const message: LspJsonRpcResponse | LspJsonRpcNotification = JSON.parse(messageText);
-
-					// Route message. A JSON-RPC message carrying a `method` is always
-					// server-originated: a request when it also has an `id`, a
-					// notification otherwise. A message with only an `id` is a response
-					// to one of our requests. Disambiguate on `method` FIRST: a
-					// server's request ids live in its own id space and routinely
-					// collide with our in-flight client request ids (e.g. a
-					// basedpyright `workspace/configuration` pull arriving while a
-					// `documentSymbol` request with the same id is pending). Matching
-					// pending requests first would swallow that pull as a bogus
-					// response -- dropping the config answer the server blocks on and
-					// resolving our request with `undefined`, wedging the lazy
-					// cold-start handshake (#3001).
-					if ("method" in message) {
-						if ("id" in message && message.id !== undefined) {
-							// Server-initiated request: must be answered.
-							await handleServerRequest(client, message as LspJsonRpcRequest);
-						} else {
-							// Server notification
-							if (message.method === "textDocument/publishDiagnostics" && message.params) {
-								const params = message.params as PublishDiagnosticsParams;
-								const record = {
-									diagnostics: params.diagnostics,
-									version: params.version ?? null,
-								};
-								client.publishedDiagnostics.set(params.uri, record);
-								if (supportsDocumentDiagnostics(client)) {
-									const pulled = client.pulledDiagnostics.get(params.uri)?.diagnostics ?? [];
-									const combined = mergeDiagnosticLists(pulled, params.diagnostics);
-									client.diagnostics.set(params.uri, {
-										diagnostics: combined,
-										version: record.version,
-									});
-								} else {
-									client.diagnostics.set(params.uri, record);
-								}
-								client.diagnosticsVersion += 1;
-								if (typeof params.version === "number") client.publishesDocumentVersions = true;
-							} else if (message.method === "$/progress" && message.params) {
-								const params = message.params as { token: string | number; value?: { kind?: string } };
-								if (params.value?.kind === "begin") {
-									progressReportingClients.add(client);
-									client.activeProgressTokens.add(params.token);
-									clearTimeout(projectQuietTimers.get(client));
-									countFolderLoad(client, -1);
-								} else if (params.value?.kind === "end") {
-									client.activeProgressTokens.delete(params.token);
-									if (client.activeProgressTokens.size === 0) settleProjectLoadWhenQuiet(client);
-								}
-							} else if (message.method === "textDocument/clangd.fileStatus" && message.params) {
-								const params = message.params as { uri: string; state?: string };
-								const buildStatus = (client.buildStatus ??= new EquivalentUriMap<DocumentBuildStatus>());
-								const status = buildStatus.get(params.uri) ?? { busySeq: 0, idleSeq: 0 };
-								const seq = (client.buildStatusSeq ?? 0) + 1;
-								client.buildStatusSeq = seq;
-								if (params.state === "idle") status.idleSeq = seq;
-								else status.busySeq = seq;
-								buildStatus.set(params.uri, status);
-							}
-						}
-					} else if ("id" in message && message.id !== undefined) {
-						// Response to one of our requests.
-						const pending = client.pendingRequests.get(message.id);
-						if (pending) {
-							client.pendingRequests.delete(message.id);
-							if ("error" in message && message.error) {
-								// Include the JSON-RPC error code: `isMethodNotFoundError` matches
-								// `-32601` by substring, so method-not-found is recognized even when
-								// the server's message text is nonstandard (e.g. "Unknown request").
-								const { code, data } = message.error;
-								pending.reject(
-									new LspResponseError(
-										typeof code === "number" ? code : undefined,
-										data,
-										message.error.message,
-									),
-								);
+				// Route message. A JSON-RPC message carrying a `method` is always
+				// server-originated: a request when it also has an `id`, a
+				// notification otherwise. A message with only an `id` is a response
+				// to one of our requests. Disambiguate on `method` FIRST: a
+				// server's request ids live in its own id space and routinely
+				// collide with our in-flight client request ids (e.g. a
+				// basedpyright `workspace/configuration` pull arriving while a
+				// `documentSymbol` request with the same id is pending). Matching
+				// pending requests first would swallow that pull as a bogus
+				// response -- dropping the config answer the server blocks on and
+				// resolving our request with `undefined`, wedging the lazy
+				// cold-start handshake (#3001).
+				if ("method" in message) {
+					if ("id" in message && message.id !== undefined) {
+						// Server-initiated request: must be answered.
+						await handleServerRequest(client, message as LspJsonRpcRequest);
+					} else {
+						// Server notification
+						if (message.method === "textDocument/publishDiagnostics" && message.params) {
+							const params = message.params as PublishDiagnosticsParams;
+							const record = {
+								diagnostics: params.diagnostics,
+								version: params.version ?? null,
+							};
+							client.publishedDiagnostics.set(params.uri, record);
+							if (supportsDocumentDiagnostics(client)) {
+								const pulled = client.pulledDiagnostics.get(params.uri)?.diagnostics ?? [];
+								const combined = mergeDiagnosticLists(pulled, params.diagnostics);
+								client.diagnostics.set(params.uri, {
+									diagnostics: combined,
+									version: record.version,
+								});
 							} else {
-								pending.resolve(message.result);
+								client.diagnostics.set(params.uri, record);
 							}
+							client.diagnosticsVersion += 1;
+							if (typeof params.version === "number") client.publishesDocumentVersions = true;
+						} else if (message.method === "$/progress" && message.params) {
+							const params = message.params as { token: string | number; value?: { kind?: string } };
+							if (params.value?.kind === "begin") {
+								progressReportingClients.add(client);
+								client.activeProgressTokens.add(params.token);
+								clearTimeout(projectQuietTimers.get(client));
+								countFolderLoad(client, -1);
+							} else if (params.value?.kind === "end") {
+								client.activeProgressTokens.delete(params.token);
+								if (client.activeProgressTokens.size === 0) settleProjectLoadWhenQuiet(client);
+							}
+						} else if (message.method === "textDocument/clangd.fileStatus" && message.params) {
+							const params = message.params as { uri: string; state?: string };
+							const buildStatus = (client.buildStatus ??= new EquivalentUriMap<DocumentBuildStatus>());
+							const status = buildStatus.get(params.uri) ?? { busySeq: 0, idleSeq: 0 };
+							const seq = (client.buildStatusSeq ?? 0) + 1;
+							client.buildStatusSeq = seq;
+							if (params.state === "idle") status.idleSeq = seq;
+							else status.busySeq = seq;
+							buildStatus.set(params.uri, status);
 						}
 					}
-				} catch (err) {
-					logger.warn("LSP message handling failed", {
-						server: client.name,
-						error: err instanceof Error ? err.message : String(err),
-					});
+				} else if ("id" in message && message.id !== undefined) {
+					// Response to one of our requests.
+					const pending = client.pendingRequests.get(message.id);
+					if (pending) {
+						client.pendingRequests.delete(message.id);
+						if ("error" in message && message.error) {
+							// Include the JSON-RPC error code: `isMethodNotFoundError` matches
+							// `-32601` by substring, so method-not-found is recognized even when
+							// the server's message text is nonstandard (e.g. "Unknown request").
+							const { code, data } = message.error;
+							pending.reject(
+								new LspResponseError(typeof code === "number" ? code : undefined, data, message.error.message),
+							);
+						} else {
+							pending.resolve(message.result);
+						}
+					}
 				}
+			} catch (err) {
+				logger.warn("LSP message handling failed", {
+					server: client.name,
+					error: err instanceof Error ? err.message : String(err),
+				});
 			}
 		}
 	} catch (err) {
@@ -915,15 +901,15 @@ function countFolderLoad(client: LspClient, delta: number): void {
 }
 
 /** `filePath` with symlinks resolved, a missing tail kept; lexical when it cannot be resolved. */
-async function realPathOf(filePath: string): Promise<string> {
+export async function realPathOf(filePath: string): Promise<string> {
 	return (await resolveSyscallTarget(filePath, true)) ?? path.resolve(filePath);
 }
 
 /**
  * The checkout to add to `client`'s workspace before it opens `filePath`: the one holding
- * the file (symlinks resolved), when it is not the checkout holding the client's root. A
- * server rooted at the session cwd never loads another checkout on its own (rust-analyzer
- * finds no references there), nested worktrees and checkouts included. Only servers that
+ * the file (symlinks resolved), when it is not the checkout holding the client's root.
+ * Some servers do not load another checkout on their own (rust-analyzer finds no
+ * references there), nested worktrees and checkouts included. Only servers that
  * accept `workspace/didChangeWorkspaceFolders` get one.
  */
 async function workspaceFolderToAdd(client: LspClient, filePath: string): Promise<string | undefined> {
@@ -934,8 +920,8 @@ async function workspaceFolderToAdd(client: LspClient, filePath: string): Promis
 /**
  * The checkout holding `filePath` when the server cannot be told about it: it is
  * not the checkout of the client's root and the server does not accept
- * `workspace/didChangeWorkspaceFolders`. Its answers for the file then come from
- * the root's checkout index.
+ * `workspace/didChangeWorkspaceFolders`. The server may still discover the
+ * checkout's project when it opens the file.
  */
 export async function unservedCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
 	if (client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
@@ -943,13 +929,23 @@ export async function unservedCheckout(client: LspClient, filePath: string): Pro
 }
 
 /** The checkout holding `filePath` when it differs from the one holding the client's root. */
-async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
-	const checkout = await findRepoRoot(path.dirname(await realPathOf(filePath)));
-	if (!checkout || checkout === (await findRepoRoot(await realPathOf(client.cwd)))) return undefined;
+export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
+	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
+}
+
+async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
+	const checkout = await findRepoRoot(path.dirname(realFilePath));
+	if (!checkout || checkout === (await findRepoRoot(await realPathOf(cwd)))) return undefined;
 	// A repository at or above the home directory (a dotfiles checkout) would have the
 	// server index everything under it.
 	if (isPathInsideWorkspace(await realPathOf(os.homedir()), checkout)) return undefined;
 	return checkout;
+}
+
+/** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
+export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
+	const resolved = await realPathOf(filePath);
+	return resolved !== filePath && (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
 }
 
 /**
@@ -1924,6 +1920,24 @@ function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
 	}
 }
 
+/** Sends `textDocument/didOpen` for `uri` (its version continuing past an idle close) and tracks it as open. */
+async function openTrackedDocument(
+	client: LspClient,
+	uri: string,
+	languageId: string,
+	content: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
+	await sendNotification(
+		client,
+		"textDocument/didOpen",
+		{ textDocument: { uri, languageId, version, text: content } },
+		signal,
+	);
+	trackOpenedFile(client, uri, languageId, version, content);
+}
+
 /**
  * Track a document the server just opened at `version`. A document OMP closed
  * (for idleness, or to reopen it for diagnostics) is marked reopened, so diagnostics
@@ -1989,22 +2003,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 		throwIfAborted(signal);
 
 		closeIdleFiles(client, signal);
-		const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
-		await sendNotification(
-			client,
-			"textDocument/didOpen",
-			{
-				textDocument: {
-					uri,
-					languageId,
-					version,
-					text: content,
-				},
-			},
-			signal,
-		);
-
-		trackOpenedFile(client, uri, languageId, version, content);
+		await openTrackedDocument(client, uri, languageId, content, signal);
 	})();
 
 	fileOperationLocks.set(lockKey, openPromise);
@@ -2237,21 +2236,7 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			await ensureWorkspaceFolder(client, filePath, signal);
 			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
-			await sendNotification(
-				client,
-				"textDocument/didOpen",
-				{
-					textDocument: {
-						uri,
-						languageId,
-						version,
-						text: content,
-					},
-				},
-				signal,
-			);
-			trackOpenedFile(client, uri, languageId, version, content);
+			await openTrackedDocument(client, uri, languageId, content, signal);
 			return;
 		}
 
@@ -2347,15 +2332,18 @@ export async function notifyWorkspaceWatchedFiles(
 	);
 	if (activeClients.length === 0) return;
 
+	// Name a file in another checkout the way its documents are opened.
+	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
-			const served = await Promise.all(changes.map(change => clientServesPath(client, change.filePath)));
+			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
 			const clientChanges = changes
-				.filter((_change, index) => served[index])
-				.map(change => {
-					const uri = fileToUri(change.filePath);
+				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))
+				.filter(entry => entry.served)
+				.map(({ change, filePath }) => {
+					const uri = fileToUri(filePath);
 					// Keep a report echoing the open document's version only while OMP's own
 					// write is in flight: the writethrough synced the overlay before writing, so
 					// the report already answers the new disk text, and a publish that beat this

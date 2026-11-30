@@ -55,6 +55,20 @@ export const cfgGitEnabled = register({
 	},
 });
 
+/** Whether a cwd outside any repository adopts its single direct-child checkout as the active repo. */
+export const cfgGitChildRepoDiscovery = register({
+	id: "git.childRepoDiscovery",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Git",
+		label: "Discover Child Repository",
+		description:
+			"Outside a repository, scan direct child directories and adopt a single child checkout for the status line, git/PR lookup, and prompt context.",
+	},
+});
+
 // ────────────────────────────────────────────────────────────────────────
 // Appearance
 // ────────────────────────────────────────────────────────────────────────
@@ -62,6 +76,7 @@ export const cfgGitEnabled = register({
 // Theme
 export const cfgThemeDark = register({
 	id: "theme.dark",
+	prepaint: true,
 	type: "string",
 	default: "titanium",
 	ui: {
@@ -76,6 +91,7 @@ effect(cfgThemeDark, name => setThemeSlot("dark", name));
 
 export const cfgThemeLight = register({
 	id: "theme.light",
+	prepaint: true,
 	type: "string",
 	default: "light",
 	ui: {
@@ -90,6 +106,7 @@ effect(cfgThemeLight, name => setThemeSlot("light", name));
 
 export const cfgSymbolPreset = register({
 	id: "symbolPreset",
+	prepaint: true,
 	type: "enum",
 	values: ["unicode", "nerd", "ascii"] as const,
 	default: "unicode",
@@ -113,6 +130,7 @@ effect(cfgSymbolPreset, setSymbolPreset);
 
 export const cfgColorBlindMode = register({
 	id: "colorBlindMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -127,6 +145,7 @@ effect(cfgColorBlindMode, setColorBlindMode);
 // Composer
 export const cfgComposerShape = register({
 	id: "composer.shape",
+	prepaint: true,
 	type: "string",
 	default: "band",
 	ui: {
@@ -148,6 +167,19 @@ export const cfgComposerTokenRate = register({
 		label: "Generation Rate",
 		description:
 			"Show a live generation tok/s readout: on the working row next to the session title, or in the native composer bar right after the thinking level, where the last reading stays between turns. Estimated from streamed deltas and corrected by the provider's billed output count as each message completes.",
+	},
+});
+
+export const cfgComposerProviderIcon = register({
+	id: "composer.providerIcon",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Composer",
+		label: "Provider Icon",
+		description:
+			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
 	},
 });
 
@@ -183,7 +215,8 @@ export const cfgStatusLineSeparator = register({
 		tab: "appearance",
 		group: "Status Line",
 		label: "Status Line Separator",
-		description: "Style of separators between segments",
+		description:
+			"Style of separators between segments (built-in box and band layouts, or top-border/top-band attachments)",
 		options: [
 			{ value: "powerline", label: "Powerline", description: "Solid arrows (Nerd Font)" },
 			{ value: "powerline-thin", label: "Thin chevron", description: "Thin arrows (Nerd Font)" },
@@ -363,6 +396,7 @@ export const cfgTuiMaxInlineImages = register({
 
 export const cfgTuiResizeScrollback = register({
 	id: "tui.resizeScrollback",
+	prepaint: true,
 	type: "enum",
 	values: ["append", "rebuild", "preserve"] as const,
 	default: "rebuild",
@@ -388,6 +422,97 @@ export const cfgTuiResizeScrollback = register({
 				description: "Repaint only the viewport and keep history wrapped at its old width",
 			},
 		],
+	},
+});
+
+export const cfgTuiScreen = register({
+	id: "tui.screen",
+	prepaint: true,
+	type: "enum",
+	values: ["inline", "fullscreen"] as const,
+	default: "inline",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Screen",
+		get description() {
+			const shift = formatKeyHint("shift");
+			return `Where the session draws in a plain terminal (Tern draws its own): inline keeps the transcript in terminal scrollback; fullscreen uses the alternate screen with the composer pinned to the bottom and the transcript scrolled in omp (PgUp/PgDn, Ctrl+Home/Ctrl+End, mouse wheel), written to the terminal on exit unless Fullscreen Exit Transcript is off. Drag to select text; double-click selects a word, triple-click a line. ${shift}+drag (Option+drag in iTerm2) bypasses omp selection`;
+		},
+		options: [
+			{
+				value: "inline",
+				label: "Inline",
+				description: "Draw below the shell prompt; settled output goes into terminal scrollback",
+			},
+			{
+				value: "fullscreen",
+				label: "Fullscreen",
+				description: "Alternate screen, composer pinned to the bottom, transcript scrolled in omp",
+			},
+		],
+	},
+});
+
+export const cfgTuiCopyOnSelect = register({
+	id: "tui.copyOnSelect",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Fullscreen Copy on Select",
+		description: "Copy a fullscreen text selection on release (default true).",
+	},
+});
+
+export const cfgTuiWheelLines = register({
+	id: "tui.wheelLines",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Fullscreen Wheel Lines",
+		description: "Fullscreen wheel rows per report; zero follows gesture velocity.",
+	},
+});
+
+export const cfgTuiFullscreenMouse = register({
+	id: "tui.fullscreenMouse",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Fullscreen Mouse",
+		description:
+			"Use the mouse for transcript selection, scrollbar and wheel. Off leaves selection to the terminal; use keyboard scrolling instead.",
+	},
+});
+
+export const cfgTuiExitTranscript = register({
+	id: "tui.exitTranscript",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Fullscreen Exit Transcript",
+		description:
+			"Write the transcript to the normal screen on exit. Off restores the original screen without appending it.",
+	},
+});
+
+export const cfgTuiScrollbar = register({
+	id: "tui.scrollbar",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Fullscreen Scrollbar",
+		description: "Show the fullscreen scrollbar when there is overflow (default true).",
 	},
 });
 
@@ -452,6 +577,19 @@ export const cfgTuiRenderMermaid = register({
 		group: "Display",
 		label: "Render Mermaid Diagrams",
 		description: "Render Mermaid fenced code blocks as ASCII diagrams",
+	},
+});
+
+export const cfgTuiCodeFrame = register({
+	id: "tui.codeFrame",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Frame Code Blocks",
+		description:
+			"Draw code blocks between a dashed hairline carrying the language and a bare one, instead of literal ``` rows (indented blocks included). Selecting the code rows copies the same text; selecting the whole block copies the hairlines, not ``` fences. Plain terminal only; the native view ignores it.",
 	},
 });
 
@@ -556,16 +694,21 @@ export const cfgTuiTitleState = register({
 export const cfgTuiTitleSpinner = register({
 	id: "tui.titleSpinner",
 	type: "enum",
-	values: ["braille", "pulse", "dots", "line"] as const,
-	default: "braille",
+	values: ["braille", "centered", "pulse", "dots", "line"] as const,
+	default: "centered",
 	ui: {
 		tab: "appearance",
 		group: "Display",
 		label: "Terminal Title Spinner",
 		description:
-			"Glyph set for the working-state spinner in the terminal title — braille sweep, filling moon, single-dot cycle, or ASCII-safe line",
+			"Glyph set for the working-state spinner in the terminal title — centered braille sweep, classic braille sweep, filling moon, single-dot cycle, or ASCII-safe line",
 		options: [
-			{ value: "braille", label: "Braille", description: "Classic ⠋⠙⠹ sweep (default)" },
+			{
+				value: "centered",
+				label: "Centered",
+				description: "Three-dot ⠙⠸⢰⣠ snake around the full cell, centered on the title (default)",
+			},
+			{ value: "braille", label: "Braille", description: "Classic ⠋⠙⠹ sweep, sitting high beside the title" },
 			{ value: "pulse", label: "Pulse", description: "Moon filling ○◑● then emptying" },
 			{ value: "dots", label: "Dots", description: "Single braille dots cycling" },
 			{ value: "line", label: "Line", description: "ASCII - \\ | / for fonts without braille coverage" },
@@ -659,7 +802,7 @@ export const cfgTuiMouse = register({
 		label: "Mouse Click-to-Focus",
 		get description() {
 			const shift = formatKeyHint("shift");
-			return `Capture mouse clicks in the main session so live subagent cards and HUD rows focus on click, with a hover highlight on the target, and clicks on extension-owned links reach their extension (the link-hint key picks them without the mouse). Native text selection becomes ${shift}+drag while on, and mouse capture stops wheel scrolling — the terminal reports wheel ticks to omp instead — so scroll with the terminal's keyboard scrollback keys, or turn this off`;
+			return `Capture mouse clicks in the main session so live subagent cards and HUD rows focus on click, with a hover highlight on the target, and clicks on extension-owned links reach their extension (the link-hint key picks them without the mouse). Native text selection becomes ${shift}+drag while on, and in inline mode mouse capture stops native wheel scrolling — the terminal reports wheel ticks to omp instead — so scroll with the terminal's keyboard scrollback keys, or turn this off`;
 		},
 	},
 });
@@ -776,17 +919,34 @@ export const cfgDisplaySmoothStreaming = register({
 	},
 });
 
-export const cfgDisplayHideToolActivity = register({
-	id: "display.hideToolActivity",
-	type: "boolean",
-	default: false,
+/** How the transcript shows model-initiated tool calls, in `app.tools.toggleVisibility` cycle order. */
+export const TOOL_ACTIVITY_MODES = ["detailed", "concise", "hidden"] as const;
+
+export const cfgDisplayToolActivity = register({
+	id: "display.toolActivity",
+	type: "enum",
+	values: TOOL_ACTIVITY_MODES,
+	default: "detailed",
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Hide Tool Activity",
-		description: "Hide model-initiated tool calls and results from the transcript",
+		label: "Tool Activity",
+		description:
+			"How model-initiated tool calls show in the transcript (concise draws one status row per call; the tool-output toggle opens the full card)",
+		options: [
+			{ value: "detailed", label: "Detailed", description: "Full tool cards with arguments and output previews" },
+			{
+				value: "concise",
+				label: "Concise",
+				description: "One row per call: time, status, tool and intent; no arguments or output",
+			},
+			{ value: "hidden", label: "Hidden", description: "Hide tool calls and results from the transcript" },
+		],
 	},
 });
+
+/** {@link cfgDisplayToolActivity}'s value. */
+export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
 export const cfgDisplayShowTokenUsage = register({
 	id: "display.showTokenUsage",
@@ -857,7 +1017,7 @@ export const cfgDisplayAdvisorCollapsedLines = register({
 });
 /** Transcript display preferences the shell applies to its tool, message and image blocks. */
 export const cfgTranscriptDisplay = combine({
-	hideToolActivity: cfgDisplayHideToolActivity,
+	toolActivity: cfgDisplayToolActivity,
 	shellVisualization: cfgDisplayShellVisualization,
 	readToolResultPreview: cfgReadToolResultPreview,
 	showImages: cfgTerminalShowImages,
@@ -894,6 +1054,7 @@ export const cfgShowHardwareCursor = register({
 
 export const cfgTuiImeSafeCursor = register({
 	id: "tui.imeSafeCursor",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -964,6 +1125,7 @@ export const cfgBtwInject = register({
 
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1161,6 +1323,7 @@ export const cfgTreeFilterMode = register({
 
 export const cfgAutocompleteMaxVisible = register({
 	id: "autocompleteMaxVisible",
+	prepaint: true,
 	type: "number",
 	default: 10,
 	ui: {
@@ -1300,6 +1463,7 @@ export const cfgPasteLargeMenuThreshold = register({
 
 export const cfgStartupQuiet = register({
 	id: "startup.quiet",
+	prepaint: true,
 	type: "boolean",
 	default: false,
 	ui: {
@@ -1307,6 +1471,19 @@ export const cfgStartupQuiet = register({
 		group: "Startup & Updates",
 		label: "Quiet Startup",
 		description: "Skip welcome screen and startup status messages",
+	},
+});
+
+export const cfgStartupModelScopeNotice = register({
+	id: "startup.modelScopeNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Model Scope Notice",
+		description:
+			"On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it.",
 	},
 });
 
@@ -1465,7 +1642,7 @@ export const cfgCompletionNotify = register({
 		tab: "interaction",
 		group: "Notifications",
 		label: "Completion Notification",
-		description: "Notify when the agent finishes a turn",
+		description: "Notify when the agent finishes a turn or a plan is ready for approval",
 	},
 });
 

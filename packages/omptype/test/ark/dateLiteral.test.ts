@@ -1,32 +1,21 @@
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
+import { expectAllows } from "../helpers/tomptype1";
 
-it("base", () => {
-	const T = type("d'2000/05/05'");
-	const _type: Eq<typeof T.infer, Date> = true;
-	expect(T.allows(new Date("2000/05/05"))).toEqual(true);
-	expect(T.allows(new Date("2000/06/05"))).toEqual(false);
-	expect(T.allows(new Date("2000-05-05T09:00:00.000Z"))).toEqual(false);
-});
+const now = new Date();
 
-it("with punctuation", () => {
-	const ISO = type("d'2000-05-05T04:00:00.000Z'");
-	const _type: Eq<typeof ISO.infer, Date> = true;
-	expect(ISO.allows(new Date("2000-05-05T04:00:00.000Z"))).toEqual(true);
-	expect(ISO.allows(new Date("2000/07/05"))).toEqual(false);
-});
-
-it("allows spaces", () => {
-	const T = type("d' 2021  /  05  /  01  '");
-	expect(T.allows(new Date("2021/05/01"))).toEqual(true);
-});
-
-it("epoch", () => {
-	const now = new Date();
-	const T = type(`d'${now.valueOf()}'`);
-	expect(T.allows(now)).toEqual(true);
-	expect(T.allows(new Date(now.valueOf() + 1))).toEqual(false);
+it.each([
+	["base", "d'2000/05/05'", [new Date("2000/05/05")], [new Date("2000/06/05"), new Date("2000-05-05T09:00:00.000Z")]],
+	[
+		"with punctuation",
+		"d'2000-05-05T04:00:00.000Z'",
+		[new Date("2000-05-05T04:00:00.000Z")],
+		[new Date("2000/07/05")],
+	],
+	["spaces", "d' 2021  /  05  /  01  '", [new Date("2021/05/01")], [new Date("2021/05/02")]],
+	["epoch", `d'${now.valueOf()}'`, [now], [new Date(now.valueOf() + 1)]],
+] as const)("%s", (_, def, accepted, rejected) => {
+	expectAllows(type(def), [...accepted], [...rejected]);
 });
 
 it("invalid date", () => {

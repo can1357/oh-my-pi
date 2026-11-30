@@ -6,6 +6,7 @@ import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
+import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
@@ -171,7 +172,8 @@ async function readPersistedAgentHistory(
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
-	// Direct cost mirrors lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
+	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
+	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
 		await visitEntriesFromFileStream(
 			transcript.sessionFile,
@@ -199,6 +201,7 @@ async function readPersistedAgentHistory(
 					const usage = recordOf(record.usage);
 					const cost = recordOf(usage?.cost);
 					directCost += finiteNumber(cost?.total);
+					addCallAiu(directAiu, callAiu(record));
 					return;
 				}
 				if (record.type === "model_change" && typeof record.model === "string") {
@@ -215,6 +218,7 @@ async function readPersistedAgentHistory(
 					const assistant = assistantMetrics(message);
 					assistantById.set(id, assistant);
 					directCost += assistant.cost;
+					addCallAiu(directAiu, callAiu(message));
 				}
 			},
 			// Advisor transcripts are the one file that can grow pathologically large
@@ -303,6 +307,7 @@ async function readPersistedAgentHistory(
 	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
 	return {
 		directCost,
+		directAiu,
 		...(metrics.requests > 0 ? { metrics } : {}),
 		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
 		...(modelRole ? { modelRole } : {}),
@@ -453,12 +458,16 @@ export async function scanPersistedSubagents(
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
+	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
+	let rootSessionId: Promise<string | undefined> | undefined;
+	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
 		undefined,
 		vibeOwned,
+		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
@@ -492,6 +501,7 @@ async function registerPersistedSubagentsFromDir(
 	dir: string,
 	parentId: string | undefined,
 	vibeOwned: () => Promise<ReadonlySet<string>>,
+	rootSessionId: () => Promise<string | undefined>,
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
@@ -538,7 +548,7 @@ async function registerPersistedSubagentsFromDir(
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
 			if (existing?.sessionFile !== sessionFile) {
-				const metadata = await readPersistedAgentMetadata(sessionFile);
+				const [metadata, rootId] = await Promise.all([readPersistedAgentMetadata(sessionFile), rootSessionId()]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -552,7 +562,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: { ...metadata.history, readOnly: true },
+					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
 				});
 				owned?.set(advisorId, sessionFile);
@@ -615,6 +625,12 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
+				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
+				const rootId = await rootSessionId();
+				if (!shouldContinue()) return;
+				if (rootId !== undefined && existing.history?.rootSessionId !== rootId) {
+					registry.setHistory(id, { rootSessionId: rootId }, sessionFile);
+				}
 				owned?.set(id, sessionFile);
 				transcripts.push({
 					id,
@@ -625,7 +641,10 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
-			const metadata = await readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries));
+			const [metadata, rootId] = await Promise.all([
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries)),
+				rootSessionId(),
+			]);
 			if (!shouldContinue()) return;
 			// Metadata reads yield. A spawn may claim the id while this scan is
 			// inspecting the file; never replace that live generation with a
@@ -648,7 +667,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: metadata.history,
+					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
@@ -672,6 +691,7 @@ async function registerPersistedSubagentsFromDir(
 				path.join(dir, id),
 				id,
 				vibeOwned,
+				rootSessionId,
 				transcripts,
 				shouldContinue,
 				rootSessionFile,

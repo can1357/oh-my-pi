@@ -8,30 +8,17 @@ const SOURCE = "The timeout parameter defaults to thirty seconds when no value i
 const PACKAGE_ROOT = path.join(import.meta.dir, "..");
 
 describe("compress protocol", () => {
-	test("approve before any draft is rejected", () => {
+	test("requires a reviewed latest draft and invalidates approval when a new draft arrives", () => {
 		const protocol = new CompressProtocol(SOURCE);
-		expect(() => protocol.accept("looks fine")).toThrow(/Call rewrite before approve/);
+		expect(() => protocol.accept("premature")).toThrow(/Call rewrite before approve/);
 		expect(protocol.approved).toBe(false);
-	});
-
-	test("approve is gated on the review turn for the newest draft", () => {
-		const protocol = new CompressProtocol(SOURCE);
 		protocol.submit("Default 30s.", []);
-
 		expect(() => protocol.accept("premature")).toThrow(/has not been reviewed/);
 		expect(protocol.approved).toBe(false);
-
 		protocol.markReviewed(1);
 		expect(protocol.accept("reviewed and correct").round).toBe(1);
 		expect(protocol.approved).toBe(true);
 		expect(protocol.verdict).toBe("reviewed and correct");
-	});
-
-	test("a new draft supersedes an approval and needs its own review", () => {
-		const protocol = new CompressProtocol(SOURCE);
-		protocol.submit("Default 30s.", []);
-		protocol.markReviewed(1);
-		protocol.accept("accepted");
 
 		protocol.submit("timeout: default 30s.", []);
 		expect(protocol.approved).toBe(false);
@@ -79,32 +66,21 @@ describe("compress targets", () => {
 		expect(targets.some(target => target.endsWith("protocol.ts"))).toBe(true);
 	});
 
-	test("a pattern matching nothing fails loudly", async () => {
-		await expect(resolveCompressTargets(["src/compress/*.nope"], PACKAGE_ROOT)).rejects.toThrow(/No files matched/);
-	});
-
-	test("a missing literal path fails instead of being skipped", async () => {
-		await expect(resolveCompressTargets(["definitely-not-here.md"], PACKAGE_ROOT)).rejects.toThrow(/Not a file/);
+	test.each([
+		["src/compress/*.nope", /No files matched/],
+		["definitely-not-here.md", /Not a file/],
+	] as const)("rejects unmatched target %s", async (file, error) => {
+		await expect(resolveCompressTargets([file], PACKAGE_ROOT)).rejects.toThrow(error);
 	});
 });
 
 describe("compress command", () => {
-	test("rejects a non-positive round budget before opening a session", async () => {
-		await expect(runCompressCommand({ files: ["missing.md"], maxRounds: 0 })).rejects.toThrow(
-			/--rounds must be a positive integer/,
-		);
-	});
-
-	test("rejects a non-positive concurrency", async () => {
-		await expect(runCompressCommand({ files: ["missing.md"], concurrency: 0 })).rejects.toThrow(
-			/--agents must be a positive integer/,
-		);
-	});
-
-	test("rejects writing to two destinations at once", async () => {
-		await expect(runCompressCommand({ files: ["missing.md"], inPlace: true, output: "out.md" })).rejects.toThrow(
-			/mutually exclusive/,
-		);
+	test.each([
+		[{ maxRounds: 0 }, /--rounds must be a positive integer/],
+		[{ concurrency: 0 }, /--agents must be a positive integer/],
+		[{ inPlace: true, output: "out.md" }, /mutually exclusive/],
+	] as const)("rejects conflicting or invalid options %j before opening a session", async (options, error) => {
+		await expect(runCompressCommand({ files: ["missing.md"], ...options })).rejects.toThrow(error);
 	});
 
 	test("routes compress as a top-level command", () => {

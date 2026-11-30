@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,11 +15,6 @@ import { loginAwsSso } from "@oh-my-pi/pi-ai/providers/aws-sso-login";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { removeWithRetries } from "../../utils/src/temp";
 import { waitForDelayOrAbort } from "./helpers";
-
-// `credential_process` integration coverage. Drives a real `Bun.spawn`
-// against a fixture script so the JSON envelope contract, exit-code
-// handling, abort propagation, cache behavior, and the platform-specific
-// (POSIX shell / Windows CRT) tokenizers are all exercised end-to-end.
 
 const ENV_KEYS = [
 	"AWS_ACCESS_KEY_ID",
@@ -50,451 +45,209 @@ function quoteForConfig(p: string): string {
 	return `"${p.replace(/(["])/g, "\\$1")}"`;
 }
 
-describe("tokenizeCredentialProcessCommand (POSIX)", () => {
-	const tokenize = (cmd: string) => tokenizeCredentialProcessCommand(cmd, "linux");
-
-	test("splits on whitespace", () => {
-		expect(tokenize("/bin/auth --json")).toEqual(["/bin/auth", "--json"]);
+describe("credential_process tokenization", () => {
+	const quoted = String.raw`"C:\Program Files\auth\tool.exe" --json`;
+	const windowsPath = [String.raw`C:\Program Files\auth\tool.exe`, "--json"];
+	test.each([
+		["linux", "  a\tb \n c", ["a", "b", "c"]],
+		["linux", quoted, windowsPath],
+		["linux", String.raw`"a\"b" "\$x" "\\n"`, ['a"b', "$x", "\\n"]],
+		["linux", String.raw`'C:\path with spaces\bin' --x`, [String.raw`C:\path with spaces\bin`, "--x"]],
+		["linux", String.raw`a\ b c`, ["a b", "c"]],
+		["win32", quoted, windowsPath],
+		[
+			"win32",
+			String.raw`C:\Users\me\bun.exe C:\tmp\auth.js --json`,
+			[String.raw`C:\Users\me\bun.exe`, String.raw`C:\tmp\auth.js`, "--json"],
+		],
+		["win32", String.raw`a\"b "c\\" d\\\"e`, ['a"b', "c\\", 'd\\"e']],
+		["win32", "'a b'", ["'a", "b'"]],
+		["win32", 'tool "" x', ["tool", "", "x"]],
+		["win32", String.raw`C:\dir\ x`, ["C:\\dir\\", "x"]],
+		["linux", " \t ", []],
+		["win32", " \t ", []],
+	] as const)("tokenizes %s command %j", (os, cmd, expected) => {
+		expect(tokenizeCredentialProcessCommand(cmd, os)).toEqual([...expected]);
 	});
 
-	test("collapses runs of whitespace", () => {
-		expect(tokenize("  a\tb \n c")).toEqual(["a", "b", "c"]);
-	});
-
-	test("double quotes preserve Windows backslashes", () => {
-		expect(tokenize(`"C:\\Program Files\\auth\\tool.exe" --json`)).toEqual([
-			"C:\\Program Files\\auth\\tool.exe",
-			"--json",
-		]);
-	});
-
-	test('double quotes still escape $ ` " and \\', () => {
-		expect(tokenize(`"a\\"b" "\\$x" "\\\\n"`)).toEqual([`a"b`, "$x", "\\n"]);
-	});
-
-	test("single quotes are fully literal", () => {
-		expect(tokenize(`'C:\\path with spaces\\bin' --x`)).toEqual(["C:\\path with spaces\\bin", "--x"]);
-	});
-
-	test("backslash outside quotes escapes the next character", () => {
-		expect(tokenize(`a\\ b c`)).toEqual(["a b", "c"]);
-	});
-
-	test("rejects unterminated quotes", () => {
-		expect(() => tokenize(`"unterminated`)).toThrow(/unterminated/);
-		expect(() => tokenize(`'half`)).toThrow(/unterminated/);
-	});
-
-	test("empty input yields no tokens", () => {
-		expect(tokenize("")).toEqual([]);
-		expect(tokenize("   \t  ")).toEqual([]);
+	test.each([
+		["linux", '"half'],
+		["linux", "'half"],
+		["win32", '"half'],
+	] as const)("rejects %s unterminated %s", (os, cmd) => {
+		expect(() => tokenizeCredentialProcessCommand(cmd, os)).toThrow(/unterminated/);
 	});
 });
 
-describe("tokenizeCredentialProcessCommand (Windows)", () => {
-	const tokenize = (cmd: string) => tokenizeCredentialProcessCommand(cmd, "win32");
+let tmp: string;
+const saved = new Map<string, string | undefined>();
+const expiration = "2099-01-01T00:00:00Z";
 
-	test("unquoted Windows paths keep their backslashes", () => {
-		expect(tokenize(`C:\\Users\\me\\bun.exe C:\\tmp\\auth.js --json`)).toEqual([
-			"C:\\Users\\me\\bun.exe",
-			"C:\\tmp\\auth.js",
-			"--json",
-		]);
-	});
-
-	test("double quotes group paths with spaces", () => {
-		expect(tokenize(`"C:\\Program Files\\auth\\tool.exe" --json`)).toEqual([
-			"C:\\Program Files\\auth\\tool.exe",
-			"--json",
-		]);
-	});
-
-	test("backslashes before a quote follow CRT escaping rules", () => {
-		// 1 backslash + quote -> literal quote; 2 -> one backslash, quote toggles;
-		// 3 -> one backslash + literal quote.
-		expect(tokenize(`a\\"b "c\\\\" d\\\\\\"e`)).toEqual([`a"b`, "c\\", `d\\"e`]);
-	});
-
-	test("single quotes are ordinary characters", () => {
-		expect(tokenize(`'a b'`)).toEqual(["'a", "b'"]);
-	});
-
-	test("empty quoted argument is preserved", () => {
-		expect(tokenize(`tool "" x`)).toEqual(["tool", "", "x"]);
-	});
-
-	test("trailing backslashes are kept", () => {
-		expect(tokenize(`C:\\dir\\ x`)).toEqual(["C:\\dir\\", "x"]);
-	});
-
-	test("rejects unterminated quotes", () => {
-		expect(() => tokenize(`"unterminated`)).toThrow(/unterminated/);
-	});
-
-	test("empty input yields no tokens", () => {
-		expect(tokenize("")).toEqual([]);
-		expect(tokenize("   \t  ")).toEqual([]);
-	});
+beforeEach(async () => {
+	for (const key of ENV_KEYS) {
+		saved.set(key, Bun.env[key]);
+		delete Bun.env[key];
+	}
+	tmp = await fs.mkdtemp(path.join(os.tmpdir(), "aws-credentials-"));
+	Bun.env.AWS_EC2_METADATA_DISABLED = "true";
+	Bun.env.AWS_CONFIG_FILE = await writeFixture("config", "");
+	Bun.env.AWS_SHARED_CREDENTIALS_FILE = await writeFixture("credentials", "");
+	clearAwsCredentialCache();
 });
+
+afterEach(async () => {
+	mock.restore();
+	for (const [key, value] of saved) {
+		if (value === undefined) delete Bun.env[key];
+		else Bun.env[key] = value;
+	}
+	saved.clear();
+	await removeWithRetries(tmp);
+	clearAwsCredentialCache();
+});
+
+async function writeFixture(name: string, body: string): Promise<string> {
+	const file = path.join(tmp, name);
+	await Bun.write(file, body);
+	return file;
+}
+
+async function writeRawConfig(body: string) {
+	await Bun.write(path.join(tmp, "config"), body);
+}
+
+function writeConfig(profile: string, line: string) {
+	return writeRawConfig(`[profile ${profile}]\n${line}\n`);
+}
+
+function providerCredentials(id: string, expires = true) {
+	return {
+		AccessKeyId: id,
+		SecretAccessKey: `${id}-secret`,
+		Token: `${id}-token`,
+		Expiration: expires ? expiration : undefined,
+	};
+}
+
+function stsResponse(action: string, id: string, expires = true) {
+	return new Response(
+		`<${action}Response><${action}Result><Credentials>
+		<AccessKeyId>${id}</AccessKeyId><SecretAccessKey>${id}-secret</SecretAccessKey><SessionToken>${id}-token</SessionToken>
+		${expires ? `<Expiration>${expiration}</Expiration>` : ""}</Credentials></${action}Result></${action}Response>`,
+		{ headers: { "content-type": "text/xml" } },
+	);
+}
+
+function expectedCredentials(id: string) {
+	return {
+		accessKeyId: id,
+		secretAccessKey: `${id}-secret`,
+		sessionToken: `${id}-token`,
+		expiresAt: Date.parse(expiration),
+	};
+}
 
 describe("resolveAwsCredentials", () => {
-	let tmp: string;
-	const saved = new Map<string, string | undefined>();
-
-	beforeEach(async () => {
-		for (const k of ENV_KEYS) {
-			saved.set(k, Bun.env[k]);
-			delete Bun.env[k];
-		}
-		Bun.env.AWS_EC2_METADATA_DISABLED = "true";
-		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "aws-credproc-"));
-		clearAwsCredentialCache();
-	});
-
-	afterEach(async () => {
-		for (const [k, v] of saved) {
-			if (v === undefined) delete Bun.env[k];
-			else Bun.env[k] = v;
-		}
-		saved.clear();
-		await removeWithRetries(tmp);
-		clearAwsCredentialCache();
-	});
-
-	async function writeFixture(name: string, body: string): Promise<string> {
-		const p = path.join(tmp, name);
-		await Bun.write(p, body);
-		return p;
-	}
-
-	async function writeConfig(profile: string, line: string): Promise<void> {
-		const cfg = path.join(tmp, "config");
-		await Bun.write(cfg, `[profile ${profile}]\n${line}\n`);
-		Bun.env.AWS_CONFIG_FILE = cfg;
-		// Point shared credentials at a known-empty file so static-creds resolution
-		// definitely misses.
-		const sharedPath = path.join(tmp, "credentials");
-		await Bun.write(sharedPath, "");
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = sharedPath;
-	}
-
-	async function writeRawConfig(body: string): Promise<void> {
-		const cfg = path.join(tmp, "config");
-		await Bun.write(cfg, body);
-		Bun.env.AWS_CONFIG_FILE = cfg;
-		const sharedPath = path.join(tmp, "credentials");
-		await Bun.write(sharedPath, "");
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = sharedPath;
-	}
-
-	/** Mock STS: web-identity + AssumeRole exchanges, capturing each request body. */
 	function stsMock(captured: Array<Record<string, string>>): FetchImpl {
-		const decoder = new TextDecoder();
-		return Object.assign(
-			async (_input: string | URL | Request, init?: RequestInit) => {
-				const raw = typeof init?.body === "string" ? init.body : decoder.decode(init?.body as Uint8Array);
-				const params = Object.fromEntries(new URLSearchParams(raw));
-				captured.push(params);
-				const tag = params.Action === "AssumeRoleWithWebIdentity" ? "AssumeRoleWithWebIdentity" : "AssumeRole";
-				const akid = params.Action === "AssumeRoleWithWebIdentity" ? "AKIABASE" : "AKIAFINAL";
-				return new Response(
-					`<${tag}Response><${tag}Result><Credentials>
-						<AccessKeyId>${akid}</AccessKeyId><SecretAccessKey>${akid}-secret</SecretAccessKey>
-						<SessionToken>${akid}-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>
-					</Credentials></${tag}Result></${tag}Response>`,
-					{ headers: { "content-type": "text/xml" } },
-				);
-			},
-			{ preconnect: fetch.preconnect },
-		);
+		return async (_input, init) => {
+			const raw = typeof init?.body === "string" ? init.body : new TextDecoder().decode(init?.body as Uint8Array);
+			const params = Object.fromEntries(new URLSearchParams(raw));
+			captured.push(params);
+			const web = params.Action === "AssumeRoleWithWebIdentity";
+			return stsResponse(web ? "AssumeRoleWithWebIdentity" : "AssumeRole", web ? "AKIABASE" : "AKIAFINAL");
+		};
 	}
 
-	test("parses a Version 1 envelope and honors Expiration", async () => {
-		const script = await writeFixture(
-			"good.js",
-			`console.log(JSON.stringify({Version:1,AccessKeyId:"AKIATEST",SecretAccessKey:"sek",SessionToken:"tok",Expiration:"2099-01-01T00:00:00Z"}));`,
-		);
-		await writeConfig("good", `credential_process = ${quoteForConfig(process.execPath)} ${quoteForConfig(script)}`);
+	async function installProcess(script: string) {
+		const file = await writeFixture("provider.js", script);
+		await writeConfig("process", `credential_process = ${quoteForConfig(process.execPath)} ${quoteForConfig(file)}`);
+		return { profile: "process" };
+	}
 
-		const creds = await resolveAwsCredentials({ profile: "good", region: "us-east-1" });
-		expect(creds.accessKeyId).toBe("AKIATEST");
-		expect(creds.secretAccessKey).toBe("sek");
-		expect(creds.sessionToken).toBe("tok");
-		expect(creds.expiresAt).toBe(Date.parse("2099-01-01T00:00:00Z"));
+	test("decodes the Version 1 envelope including expiry and caches the result by profile", async () => {
+		const file = path.join(tmp, "calls");
+		const args = await installProcess(`const file = Bun.file(${JSON.stringify(file)});
+			if (await file.exists()) throw new Error("credential process invoked twice");
+			await Bun.write(file, "called");
+			console.log(JSON.stringify({Version:1,AccessKeyId:"AKIA",SecretAccessKey:"AKIA-secret",SessionToken:"AKIA-token",Expiration:${JSON.stringify(expiration)}}));`);
+		for (let i = 0; i < 2; i++) expect(await resolveAwsCredentials(args)).toEqual(expectedCredentials("AKIA"));
 	});
 
-	test("caches by profile so the helper is only invoked once", async () => {
-		const counterPath = path.join(tmp, "calls.txt");
-		const script = await writeFixture(
-			"counted.js",
-			`const fs=require("node:fs");
-			 const prev=fs.existsSync(${JSON.stringify(counterPath)})?Number(fs.readFileSync(${JSON.stringify(counterPath)},"utf8")):0;
-			 fs.writeFileSync(${JSON.stringify(counterPath)},String(prev+1));
-			 console.log(JSON.stringify({Version:1,AccessKeyId:"AKIA",SecretAccessKey:"s",Expiration:"2099-01-01T00:00:00Z"}));`,
-		);
-		await writeConfig(
-			"counted",
-			`credential_process = ${quoteForConfig(process.execPath)} ${quoteForConfig(script)}`,
-		);
-
-		await resolveAwsCredentials({ profile: "counted" });
-		await resolveAwsCredentials({ profile: "counted" });
-		const calls = Number(await Bun.file(counterPath).text());
-		expect(calls).toBe(1);
-	});
-
-	test("rejects unsupported envelope versions", async () => {
-		const script = await writeFixture(
-			"badversion.js",
-			`console.log(JSON.stringify({Version:2,AccessKeyId:"a",SecretAccessKey:"b"}));`,
-		);
-		await writeConfig("badv", `credential_process = ${quoteForConfig(process.execPath)} ${quoteForConfig(script)}`);
-		await expect(resolveAwsCredentials({ profile: "badv" })).rejects.toThrow(/unsupported Version 2/);
-	});
-
-	test("surfaces stderr on non-zero exit", async () => {
-		const script = await writeFixture("fail.js", `process.stderr.write("auth helper broke");process.exit(7);`);
-		await writeConfig(
-			"failing",
-			`credential_process = ${quoteForConfig(process.execPath)} ${quoteForConfig(script)}`,
-		);
-		await expect(resolveAwsCredentials({ profile: "failing" })).rejects.toThrow(/exited 7.*auth helper broke/);
+	test.each([
+		['console.log(JSON.stringify({Version:2,AccessKeyId:"a",SecretAccessKey:"b"}));', /unsupported Version 2/],
+		['process.stderr.write("auth helper broke"); process.exit(7);', /exited 7.*auth helper broke/],
+	] as const)("surfaces credential process failure matching %j %s", async (script, message) => {
+		await expect(resolveAwsCredentials(await installProcess(script))).rejects.toThrow(message);
 	});
 
 	test("aborts a long-running helper when the caller's signal fires", async () => {
-		const script = await writeFixture("hang.js", `setTimeout(()=>{},60_000);`);
-		await writeConfig("hangs", `credential_process = ${quoteForConfig(process.execPath)} ${quoteForConfig(script)}`);
-		const ctrl = new AbortController();
-		const promise = resolveAwsCredentials({ profile: "hangs", signal: ctrl.signal });
-		setTimeout(() => ctrl.abort(new Error("test abort")), 50);
-		await expect(promise).rejects.toBeDefined();
+		const args = await installProcess("setTimeout(() => {}, 60_000);");
+		await expect(resolveAwsCredentials({ ...args, signal: AbortSignal.timeout(50) })).rejects.toBeDefined();
 	});
 
-	test("resolves ECS container credentials with the authorization token", async () => {
-		const credentialsPath = path.join(tmp, "empty-credentials");
-		const configPath = path.join(tmp, "empty-config");
-		await Promise.all([Bun.write(credentialsPath, ""), Bun.write(configPath, "")]);
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = credentialsPath;
-		Bun.env.AWS_CONFIG_FILE = configPath;
+	test.each([true, false])("requires expiration on authenticated ECS credentials (expires=%s)", async expires => {
 		Bun.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI = "/v2/credentials/test";
 		Bun.env.AWS_CONTAINER_AUTHORIZATION_TOKEN = "container-auth";
-		const capture: { url?: string; authorization?: string | null } = {};
-		const fetchImpl: FetchImpl = Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				capture.url = String(input);
-				capture.authorization = new Headers(init?.headers).get("authorization");
-				return Response.json({
-					AccessKeyId: "AKIAECS",
-					SecretAccessKey: "ecs-secret",
-					Token: "ecs-token",
-					Expiration: "2099-01-01T00:00:00Z",
-				});
-			},
-			{ preconnect: fetch.preconnect },
-		);
-
-		const credentials = await resolveAwsCredentials({ fetch: fetchImpl });
-
-		expect(capture.url).toBe("http://169.254.170.2/v2/credentials/test");
-		expect(capture.authorization).toBe("container-auth");
-		expect(credentials).toEqual({
-			accessKeyId: "AKIAECS",
-			secretAccessKey: "ecs-secret",
-			sessionToken: "ecs-token",
-			expiresAt: Date.parse("2099-01-01T00:00:00Z"),
-		});
-	});
-
-	test("rejects dynamic container credentials without expiration", async () => {
-		const credentialsPath = path.join(tmp, "empty-dynamic-credentials");
-		const configPath = path.join(tmp, "empty-dynamic-config");
-		await Promise.all([Bun.write(credentialsPath, ""), Bun.write(configPath, "")]);
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = credentialsPath;
-		Bun.env.AWS_CONFIG_FILE = configPath;
-		Bun.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI = "/v2/credentials/rotating";
-		let calls = 0;
-		const fetchImpl: FetchImpl = Object.assign(
-			async () => {
-				calls++;
-				return Response.json({
-					AccessKeyId: "AKIAECS",
-					SecretAccessKey: "ecs-secret",
-					Token: "ecs-token",
-				});
-			},
-			{ preconnect: fetch.preconnect },
-		);
-
-		await expect(resolveAwsCredentials({ fetch: fetchImpl })).rejects.toThrow(/missing or invalid Expiration/);
-		expect(calls).toBe(1);
+		const calls: Array<[string, string | null]> = [];
+		const fetch: FetchImpl = async (input, init) => {
+			calls.push([String(input), new Headers(init?.headers).get("authorization")]);
+			return Response.json(providerCredentials("AKIAECS", expires));
+		};
+		const pending = resolveAwsCredentials({ fetch });
+		if (expires) await expect(pending).resolves.toEqual(expectedCredentials("AKIAECS"));
+		else await expect(pending).rejects.toThrow(/missing or invalid Expiration/);
+		expect(calls).toEqual([["http://169.254.170.2/v2/credentials/test", "container-auth"]]);
 	});
 
 	test("rejects container relative URIs that can replace the metadata host", async () => {
-		const credentialsPath = path.join(tmp, "empty-relative-credentials");
-		const configPath = path.join(tmp, "empty-relative-config");
-		await Promise.all([Bun.write(credentialsPath, ""), Bun.write(configPath, "")]);
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = credentialsPath;
-		Bun.env.AWS_CONFIG_FILE = configPath;
 		Bun.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI = "//attacker.invalid/credentials";
-
 		await expect(resolveAwsCredentials()).rejects.toThrow(/single-host absolute path/);
 	});
 
-	test("honors AWS_EC2_METADATA_SERVICE_ENDPOINT for instance-role credentials", async () => {
-		const credentialsPath = path.join(tmp, "empty-imds-credentials");
-		const configPath = path.join(tmp, "empty-imds-config");
-		await Promise.all([Bun.write(credentialsPath, ""), Bun.write(configPath, "")]);
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = credentialsPath;
-		Bun.env.AWS_CONFIG_FILE = configPath;
+	test.each([
+		["http://imds.internal:8181", "http://imds.internal:8181/", undefined, 0],
+		["http://[fd00:ec2::254]", undefined, "IPv6", 0],
+		["http://slow-imds.internal", "http://slow-imds.internal", undefined, 450],
+	] as const)("resolves IMDS from %s with a separate budget per hop", async (base, endpoint, mode, delay) => {
 		Bun.env.AWS_EC2_METADATA_DISABLED = "false";
-		Bun.env.AWS_EC2_METADATA_SERVICE_ENDPOINT = "http://imds.internal:8181/";
-		const requestedUrls: string[] = [];
-		const fetchImpl: FetchImpl = Object.assign(
-			async (input: string | URL | Request) => {
-				const url = String(input);
-				requestedUrls.push(url);
-				if (url.endsWith("/latest/api/token")) return new Response("imds-token");
-				if (url.endsWith("/latest/meta-data/iam/security-credentials/")) return new Response("test-role");
-				return Response.json({
-					AccessKeyId: "AKIAIMDS",
-					SecretAccessKey: "imds-secret",
-					Token: "imds-session",
-					Expiration: "2099-01-01T00:00:00Z",
-				});
-			},
-			{ preconnect: fetch.preconnect },
-		);
-
-		const credentials = await resolveAwsCredentials({ fetch: fetchImpl });
-
-		expect(requestedUrls).toEqual([
-			"http://imds.internal:8181/latest/api/token",
-			"http://imds.internal:8181/latest/meta-data/iam/security-credentials/",
-			"http://imds.internal:8181/latest/meta-data/iam/security-credentials/test-role",
+		if (endpoint) Bun.env.AWS_EC2_METADATA_SERVICE_ENDPOINT = endpoint;
+		if (mode) Bun.env.AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE = mode;
+		const urls: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			if (delay) await waitForDelayOrAbort(delay, init?.signal ?? undefined);
+			urls.push(String(input));
+			if (urls.length === 1) return new Response("imds-token");
+			if (urls.length === 2) return new Response("test-role");
+			return Response.json(providerCredentials("AKIAIMDS"));
+		};
+		expect(await resolveAwsCredentials({ fetch })).toEqual(expectedCredentials("AKIAIMDS"));
+		expect(urls).toEqual([
+			`${base}/latest/api/token`,
+			`${base}/latest/meta-data/iam/security-credentials/`,
+			`${base}/latest/meta-data/iam/security-credentials/test-role`,
 		]);
-		expect(credentials.accessKeyId).toBe("AKIAIMDS");
-		expect(credentials.sessionToken).toBe("imds-session");
 	});
 
-	test("uses the IPv6 IMDS endpoint when endpoint mode requests it", async () => {
-		const credentialsPath = path.join(tmp, "empty-ipv6-imds-credentials");
-		const configPath = path.join(tmp, "empty-ipv6-imds-config");
-		await Promise.all([Bun.write(credentialsPath, ""), Bun.write(configPath, "")]);
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = credentialsPath;
-		Bun.env.AWS_CONFIG_FILE = configPath;
-		Bun.env.AWS_EC2_METADATA_DISABLED = "false";
-		Bun.env.AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE = "IPv6";
-		const requestedUrls: string[] = [];
-		const fetchImpl: FetchImpl = Object.assign(
-			async (input: string | URL | Request) => {
-				const url = String(input);
-				requestedUrls.push(url);
-				if (url.endsWith("/latest/api/token")) return new Response("imds-token");
-				if (url.endsWith("/latest/meta-data/iam/security-credentials/")) return new Response("test-role");
-				return Response.json({
-					AccessKeyId: "AKIAIMDS",
-					SecretAccessKey: "imds-secret",
-					Token: "imds-session",
-					Expiration: "2099-01-01T00:00:00Z",
+	test.each([true, false])(
+		"exchanges web identity through regional STS and requires expiration (%s)",
+		async expires => {
+			Bun.env.AWS_WEB_IDENTITY_TOKEN_FILE = await writeFixture("identity", "signed-identity-token\n");
+			Bun.env.AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/test-role";
+			Bun.env.AWS_ROLE_SESSION_NAME = "test-session";
+			await writeConfig("regional", "region = cn-north-1");
+			const fetch: FetchImpl = async (input, init) => {
+				expect(String(input)).toBe("https://sts.cn-north-1.amazonaws.com.cn/");
+				expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toMatchObject({
+					WebIdentityToken: "signed-identity-token",
+					RoleSessionName: "test-session",
 				});
-			},
-			{ preconnect: fetch.preconnect },
-		);
-
-		await resolveAwsCredentials({ fetch: fetchImpl });
-
-		expect(requestedUrls[0]).toBe("http://[fd00:ec2::254]/latest/api/token");
-	});
-
-	test("gives each IMDS request its own timeout budget", async () => {
-		const credentialsPath = path.join(tmp, "empty-slow-imds-credentials");
-		const configPath = path.join(tmp, "empty-slow-imds-config");
-		await Promise.all([Bun.write(credentialsPath, ""), Bun.write(configPath, "")]);
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = credentialsPath;
-		Bun.env.AWS_CONFIG_FILE = configPath;
-		Bun.env.AWS_EC2_METADATA_DISABLED = "false";
-		Bun.env.AWS_EC2_METADATA_SERVICE_ENDPOINT = "http://slow-imds.internal";
-		let calls = 0;
-		const fetchImpl: FetchImpl = Object.assign(
-			async (_input: string | URL | Request, init?: RequestInit) => {
-				await waitForDelayOrAbort(450, init?.signal ?? undefined);
-				calls++;
-				if (calls === 1) return new Response("imds-token");
-				if (calls === 2) return new Response("test-role");
-				return Response.json({
-					AccessKeyId: "AKIASLOWIMDS",
-					SecretAccessKey: "imds-secret",
-					Token: "imds-session",
-					Expiration: "2099-01-01T00:00:00Z",
-				});
-			},
-			{ preconnect: fetch.preconnect },
-		);
-
-		const credentials = await resolveAwsCredentials({ fetch: fetchImpl });
-
-		expect(calls).toBe(3);
-		expect(credentials.accessKeyId).toBe("AKIASLOWIMDS");
-	});
-
-	test("exchanges web identity tokens for STS credentials", async () => {
-		const tokenPath = path.join(tmp, "web-identity-token");
-		await Bun.write(tokenPath, "signed-identity-token\n");
-		Bun.env.AWS_WEB_IDENTITY_TOKEN_FILE = tokenPath;
-		Bun.env.AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/test-role";
-		Bun.env.AWS_ROLE_SESSION_NAME = "test-session";
-		await writeConfig("regional", "region = cn-north-1");
-		let requestedUrl = "";
-		let requestBody = "";
-		const fetchImpl: FetchImpl = Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				requestedUrl = String(input);
-				requestBody = String(init?.body);
-				return new Response(
-					`<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>
-						<AccessKeyId>AKIAWEB</AccessKeyId><SecretAccessKey>web-secret</SecretAccessKey>
-						<SessionToken>web-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>
-					</Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`,
-					{ headers: { "content-type": "text/xml" } },
-				);
-			},
-			{ preconnect: fetch.preconnect },
-		);
-
-		const credentials = await resolveAwsCredentials({ profile: "regional", fetch: fetchImpl });
-
-		expect(requestedUrl).toBe("https://sts.cn-north-1.amazonaws.com.cn/");
-		expect(new URLSearchParams(requestBody).get("WebIdentityToken")).toBe("signed-identity-token");
-		expect(new URLSearchParams(requestBody).get("RoleSessionName")).toBe("test-session");
-		expect(credentials).toEqual({
-			accessKeyId: "AKIAWEB",
-			secretAccessKey: "web-secret",
-			sessionToken: "web-token",
-			expiresAt: Date.parse("2099-01-01T00:00:00Z"),
-		});
-	});
-
-	test("rejects web-identity responses without a valid expiration", async () => {
-		const tokenPath = path.join(tmp, "web-identity-token-without-expiration");
-		await Bun.write(tokenPath, "signed-identity-token\n");
-		Bun.env.AWS_WEB_IDENTITY_TOKEN_FILE = tokenPath;
-		Bun.env.AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/test-role";
-		const fetchImpl: FetchImpl = Object.assign(
-			async () =>
-				new Response(
-					`<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>
-						<AccessKeyId>AKIAWEB</AccessKeyId><SecretAccessKey>web-secret</SecretAccessKey>
-						<SessionToken>web-token</SessionToken>
-					</Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`,
-					{ headers: { "content-type": "text/xml" } },
-				),
-			{ preconnect: fetch.preconnect },
-		);
-
-		await expect(resolveAwsCredentials({ region: "us-east-1", fetch: fetchImpl })).rejects.toThrow(
-			/missing or invalid Expiration/,
-		);
-	});
+				return stsResponse("AssumeRoleWithWebIdentity", "AKIAWEB", expires);
+			};
+			const pending = resolveAwsCredentials({ profile: "regional", fetch });
+			if (expires) await expect(pending).resolves.toEqual(expectedCredentials("AKIAWEB"));
+			else await expect(pending).rejects.toThrow(/missing or invalid Expiration/);
+		},
+	);
 
 	test("chains role_arn + source_profile through web identity then AssumeRole", async () => {
 		const tokenPath = path.join(tmp, "sa-token");
@@ -532,19 +285,10 @@ describe("resolveAwsCredentials", () => {
 				`[profile role]\nrole_arn = arn:aws:iam::111122223333:role/target\nsource_profile = base\n`,
 		);
 		let authorization: string | null = null;
-		const fetchImpl: FetchImpl = Object.assign(
-			async (_input: string | URL | Request, init?: RequestInit) => {
-				authorization = new Headers(init?.headers).get("authorization");
-				return new Response(
-					`<AssumeRoleResponse><AssumeRoleResult><Credentials>
-						<AccessKeyId>AKIAROLE</AccessKeyId><SecretAccessKey>role-secret</SecretAccessKey>
-						<SessionToken>role-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>
-					</Credentials></AssumeRoleResult></AssumeRoleResponse>`,
-					{ headers: { "content-type": "text/xml" } },
-				);
-			},
-			{ preconnect: fetch.preconnect },
-		);
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			authorization = new Headers(init?.headers).get("authorization");
+			return stsResponse("AssumeRole", "AKIAROLE");
+		};
 
 		const creds = await resolveAwsCredentials({ profile: "role", region: "us-east-1", fetch: fetchImpl });
 
@@ -568,71 +312,30 @@ describe("resolveAwsCredentials", () => {
 	});
 });
 
-// SSO token refresh. The cached access token is short-lived (commonly 1 h) but
-// ships with a refresh token whose client registration lasts weeks; these cover
-// the refresh_token grant, cache write-back, and the cases where refresh is not
-// possible and the user really does have to run `aws sso login`.
-
 describe("resolveAwsCredentials SSO token refresh", () => {
-	let tmp: string;
 	let cacheDir: string;
-	let homedirSpy: ReturnType<typeof spyOn<typeof os, "homedir">>;
-	const saved = new Map<string, string | undefined>();
 	const START_URL = "https://example.awsapps.com/start";
 	const SESSION = "my-session";
-
-	/** SSO cache filenames are sha1(sso_session) for the sso-session profile shape. */
-	function cacheFileName(key: string): string {
-		return `${new Bun.CryptoHasher("sha1").update(key).digest("hex")}.json`;
-	}
+	const filename = `${new Bun.CryptoHasher("sha1").update(SESSION).digest("hex")}.json`;
 
 	beforeEach(async () => {
-		for (const k of ENV_KEYS) {
-			saved.set(k, Bun.env[k]);
-			delete Bun.env[k];
-		}
-		Bun.env.AWS_EC2_METADATA_DISABLED = "true";
-		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "aws-sso-"));
-		// The SSO cache path is built from os.homedir(), which Bun resolves from the
-		// passwd entry rather than $HOME, so redirect it the way stream.test.ts does.
-		homedirSpy = spyOn(os, "homedir").mockReturnValue(tmp);
+		spyOn(os, "homedir").mockReturnValue(tmp);
 		cacheDir = path.join(tmp, ".aws", "sso", "cache");
 		await fs.mkdir(cacheDir, { recursive: true });
-		clearAwsCredentialCache();
-	});
+		await writeRawConfig(`[profile sso-test]
+			sso_session = ${SESSION}
+			sso_account_id = 111122223333
+			sso_role_name = TestRole
+			region = us-east-1
 
-	afterEach(async () => {
-		for (const [k, v] of saved) {
-			if (v === undefined) delete Bun.env[k];
-			else Bun.env[k] = v;
-		}
-		saved.clear();
-		homedirSpy.mockRestore();
-		await removeWithRetries(tmp);
-		clearAwsCredentialCache();
+			[sso-session ${SESSION}]
+			sso_start_url = ${START_URL}
+			sso_region = us-east-1
+		`);
 	});
-
-	async function writeSsoConfig(): Promise<void> {
-		const cfg = path.join(tmp, "config");
-		await Bun.write(
-			cfg,
-			`[profile sso-test]\n` +
-				`sso_session = ${SESSION}\n` +
-				`sso_account_id = 111122223333\n` +
-				`sso_role_name = TestRole\n` +
-				`region = us-east-1\n\n` +
-				`[sso-session ${SESSION}]\n` +
-				`sso_start_url = ${START_URL}\n` +
-				`sso_region = us-east-1\n`,
-		);
-		Bun.env.AWS_CONFIG_FILE = cfg;
-		const sharedPath = path.join(tmp, "credentials");
-		await Bun.write(sharedPath, "");
-		Bun.env.AWS_SHARED_CREDENTIALS_FILE = sharedPath;
-	}
 
 	async function writeCachedToken(token: Record<string, unknown>): Promise<string> {
-		const file = path.join(cacheDir, cacheFileName(SESSION));
+		const file = path.join(cacheDir, filename);
 		await Bun.write(file, JSON.stringify(token));
 		return file;
 	}
@@ -651,125 +354,78 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 		};
 	}
 
-	/** Mock the OIDC token endpoint plus the SSO portal GetRoleCredentials call. */
-	function ssoMock(
-		captured: { oidc: Array<Record<string, unknown>>; bearer: string[] },
-		opts: { oidcStatus?: number; rotateRefreshToken?: boolean } = {},
-	): FetchImpl {
-		return Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				const url = String(input);
-				if (url.includes("oidc.")) {
-					captured.oidc.push(JSON.parse(String(init?.body)));
-					if (opts.oidcStatus && opts.oidcStatus !== 200) {
-						return new Response(JSON.stringify({ error: "invalid_grant" }), { status: opts.oidcStatus });
-					}
-					return Response.json({
-						accessToken: "fresh-access-token",
-						expiresIn: 3600,
-						tokenType: "Bearer",
-						...(opts.rotateRefreshToken ? { refreshToken: "refresh-token-2" } : {}),
-					});
-				}
-				const headers = (init?.headers ?? {}) as Record<string, string>;
-				captured.bearer.push(String(headers["x-amz-sso_bearer_token"]));
+	async function ssoFixture(overrides: Record<string, unknown> = {}, oidcStatus = 200) {
+		const file = await writeCachedToken(expiredToken(overrides));
+		const oidc: unknown[] = [];
+		const bearer: Array<string | null> = [];
+		const fetch: FetchImpl = async (input, init) => {
+			if (String(input).includes("oidc.")) {
+				oidc.push(JSON.parse(String(init?.body)));
+				if (oidcStatus !== 200) return Response.json({ error: "invalid_grant" }, { status: oidcStatus });
 				return Response.json({
-					roleCredentials: {
-						accessKeyId: "ASIASSO",
-						secretAccessKey: "sso-secret",
-						sessionToken: "sso-token",
-						expiration: Date.now() + 3_600_000,
-					},
+					accessToken: "fresh-access-token",
+					expiresIn: 3600,
+					tokenType: "Bearer",
+					refreshToken: "refresh-token-2",
 				});
-			},
-			{ preconnect: fetch.preconnect },
-		);
+			}
+			bearer.push(new Headers(init?.headers).get("x-amz-sso_bearer_token"));
+			return Response.json({
+				roleCredentials: {
+					accessKeyId: "ASIASSO",
+					secretAccessKey: "sso-secret",
+					sessionToken: "sso-token",
+					expiration: Date.now() + 3_600_000,
+				},
+			});
+		};
+		return { file, oidc, bearer, fetch, resolve: () => resolveAwsCredentials({ profile: "sso-test", fetch }) };
 	}
 
-	test("refreshes an expired token and uses the fresh one for GetRoleCredentials", async () => {
-		await writeSsoConfig();
-		await writeCachedToken(expiredToken());
-		const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-
-		const creds = await resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) });
-
-		expect(creds.accessKeyId).toBe("ASIASSO");
-		expect(captured.oidc).toHaveLength(1);
-		expect(captured.oidc[0]).toMatchObject({
-			grantType: "refresh_token",
-			refreshToken: "refresh-token-1",
-			clientId: "client-id",
+	test("refreshes an expired token, uses it at the portal, and persists the rotated grant", async () => {
+		const { file, oidc, bearer, resolve } = await ssoFixture();
+		expect(await resolve()).toMatchObject({ accessKeyId: "ASIASSO" });
+		expect(oidc).toMatchObject([
+			{
+				grantType: "refresh_token",
+				refreshToken: "refresh-token-1",
+				clientId: "client-id",
+				clientSecret: "client-secret",
+			},
+		]);
+		expect(bearer).toEqual(["fresh-access-token"]);
+		const persisted = await Bun.file(file).json();
+		expect(persisted).toMatchObject({
+			accessToken: "fresh-access-token",
+			refreshToken: "refresh-token-2",
+			startUrl: START_URL,
 			clientSecret: "client-secret",
 		});
-		// The portal must see the refreshed token, not the stale one.
-		expect(captured.bearer).toEqual(["fresh-access-token"]);
-	});
-
-	test("persists the refreshed token, including a rotated refresh token", async () => {
-		await writeSsoConfig();
-		const file = await writeCachedToken(expiredToken());
-		const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-
-		await resolveAwsCredentials({
-			profile: "sso-test",
-			fetch: ssoMock(captured, { rotateRefreshToken: true }),
-		});
-
-		const persisted = JSON.parse(await Bun.file(file).text());
-		expect(persisted.accessToken).toBe("fresh-access-token");
-		expect(persisted.refreshToken).toBe("refresh-token-2");
 		expect(Date.parse(persisted.expiresAt)).toBeGreaterThan(Date.now());
-		// Fields the resolver does not consume must survive the rewrite.
-		expect(persisted.startUrl).toBe(START_URL);
-		expect(persisted.clientSecret).toBe("client-secret");
-		// No temp files left behind by the atomic rename.
-		expect((await fs.readdir(cacheDir)).filter(f => f.endsWith(".tmp"))).toEqual([]);
+		expect(await fs.readdir(cacheDir)).toEqual([filename]);
 	});
 
 	test("leaves a still-valid token alone", async () => {
-		await writeSsoConfig();
-		await writeCachedToken(
-			expiredToken({ accessToken: "live-token", expiresAt: new Date(Date.now() + 3_600_000).toISOString() }),
-		);
-		const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-
-		await resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) });
-
-		expect(captured.oidc).toHaveLength(0);
-		expect(captured.bearer).toEqual(["live-token"]);
+		const { oidc, bearer, resolve } = await ssoFixture({
+			accessToken: "live-token",
+			expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+		});
+		await resolve();
+		expect(oidc).toEqual([]);
+		expect(bearer).toEqual(["live-token"]);
 	});
 
-	test("still reports expiry when the token carries no refresh grant", async () => {
-		await writeSsoConfig();
-		await writeCachedToken(expiredToken({ refreshToken: undefined, clientId: undefined, clientSecret: undefined }));
-		const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-
-		await expect(resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) })).rejects.toThrow(
+	test.each([
+		["absent grant", { refreshToken: undefined, clientId: undefined, clientSecret: undefined }, 0],
+		["rejected exchange", {}, 1],
+		["expired registration", { registrationExpiresAt: new Date(Date.now() - 86_400_000).toISOString() }, 0],
+	] as const)("requires aws sso login on %s", async (_, overrides, calls) => {
+		const { oidc, bearer, resolve } = await ssoFixture(overrides, 400);
+		await expect(resolve()).rejects.toThrow(
 			/has expired\. Run 'aws sso login --sso-session my-session' to refresh\.$/,
 		);
-		expect(captured.oidc).toHaveLength(0);
-	});
-
-	test("reports expiry when the refresh exchange is rejected", async () => {
-		await writeSsoConfig();
-		await writeCachedToken(expiredToken());
-		const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-
-		await expect(
-			resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured, { oidcStatus: 400 }) }),
-		).rejects.toThrow(/has expired\. Run 'aws sso login --sso-session my-session' to refresh\.$/);
-		expect(captured.oidc).toHaveLength(1);
-	});
-
-	test("does not attempt refresh once the client registration has expired", async () => {
-		await writeSsoConfig();
-		await writeCachedToken(expiredToken({ registrationExpiresAt: new Date(Date.now() - 86_400_000).toISOString() }));
-		const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-
-		await expect(resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) })).rejects.toThrow(
-			/has expired\. Run 'aws sso login --sso-session my-session' to refresh\.$/,
-		);
-		expect(captured.oidc).toHaveLength(0);
+		expect(oidc).toHaveLength(calls);
+		expect(bearer).toEqual([]);
 	});
 
 	describe("host auth refresh handler", () => {
@@ -779,9 +435,7 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 			expiredToken({ accessToken: "renewed-token", expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
 
 		test("renews a session the refresh grant cannot, then retries", async () => {
-			await writeSsoConfig();
-			await writeCachedToken(expiredToken());
-			const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
+			const { bearer, resolve } = await ssoFixture({}, 400);
 			const requests: AwsAuthRefreshRequest[] = [];
 			setAwsAuthRefreshHandler(async request => {
 				requests.push(request);
@@ -789,10 +443,7 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 				return { refreshed: true };
 			});
 
-			const creds = await resolveAwsCredentials({
-				profile: "sso-test",
-				fetch: ssoMock(captured, { oidcStatus: 400 }),
-			});
+			const creds = await resolve();
 
 			expect(creds.accessKeyId).toBe("ASIASSO");
 			expect(requests).toEqual([
@@ -802,33 +453,25 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 					startedAt: expect.any(Number),
 				},
 			]);
-			expect(captured.bearer).toEqual(["renewed-token"]);
+			expect(bearer).toEqual(["renewed-token"]);
 		});
 
 		test("profiles sharing a session sign in once", async () => {
-			const cfg = path.join(tmp, "config");
 			const profile = (name: string) =>
 				`[profile ${name}]\nsso_session = ${SESSION}\nsso_account_id = 111122223333\nsso_role_name = TestRole\n\n`;
-			await Bun.write(
-				cfg,
+			await writeRawConfig(
 				`${profile("a")}${profile("b")}[sso-session ${SESSION}]\nsso_start_url = ${START_URL}\nsso_region = us-east-1\n`,
 			);
-			Bun.env.AWS_CONFIG_FILE = cfg;
-			await writeCachedToken(expiredToken());
-			const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
+			const { oidc, fetch } = await ssoFixture({}, 400);
 			// Hold the renewal until both profiles' refresh exchanges were rejected, so
 			// the second failure overlaps the first renewal (joining it, or retrying
 			// once it completed) instead of starting a second one.
 			const bothRejected = Promise.withResolvers<void>();
-			const mock = ssoMock(captured, { oidcStatus: 400 });
-			const fetchImpl = Object.assign(
-				async (input: string | URL | Request, init?: RequestInit) => {
-					const response = await mock(input, init);
-					if (captured.oidc.length === 2) bothRejected.resolve();
-					return response;
-				},
-				{ preconnect: fetch.preconnect },
-			);
+			const fetchImpl: FetchImpl = async (input, init) => {
+				const response = await fetch(input, init);
+				if (oidc.length === 2) bothRejected.resolve();
+				return response;
+			};
 			let calls = 0;
 			setAwsAuthRefreshHandler(async () => {
 				calls++;
@@ -846,17 +489,15 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 		});
 
 		test("a failed renewal surfaces the SSO error with the failure, without retrying", async () => {
-			await writeSsoConfig();
-			await writeCachedToken(expiredToken({ refreshToken: undefined }));
-			const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
+			const { bearer, resolve } = await ssoFixture({ refreshToken: undefined });
 			setAwsAuthRefreshHandler(async () => {
 				throw new Error("Login cancelled");
 			});
 
-			await expect(resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) })).rejects.toThrow(
+			await expect(resolve()).rejects.toThrow(
 				/has expired\. Run 'aws sso login --sso-session my-session' to refresh\. Automatic sign-in failed: Login cancelled$/,
 			);
-			expect(captured.bearer).toEqual([]);
+			expect(bearer).toEqual([]);
 		});
 
 		test("the renewal aborts only once every waiting request is cancelled", async () => {
@@ -889,18 +530,14 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 		});
 
 		test("an OIDC outage reports a refresh failure instead of starting a sign-in", async () => {
-			await writeSsoConfig();
-			await writeCachedToken(expiredToken());
-			const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
+			const { resolve } = await ssoFixture({}, 503);
 			let calls = 0;
 			setAwsAuthRefreshHandler(async () => {
 				calls++;
 				return { refreshed: true };
 			});
 
-			await expect(
-				resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured, { oidcStatus: 503 }) }),
-			).rejects.toThrow(
+			await expect(resolve()).rejects.toThrow(
 				/refresh for https:\/\/example\.awsapps\.com\/start failed \(HTTP 503\); retry the request\.$/,
 			);
 			expect(calls).toBe(0);
@@ -935,9 +572,7 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 		});
 
 		test("a handler that throws synchronously does not block later renewals", async () => {
-			await writeSsoConfig();
-			await writeCachedToken(expiredToken({ refreshToken: undefined }));
-			const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
+			const { resolve } = await ssoFixture({ refreshToken: undefined });
 			let calls = 0;
 			setAwsAuthRefreshHandler(() => {
 				calls++;
@@ -945,10 +580,8 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 				return writeCachedToken(liveToken()).then(() => ({ refreshed: true }) as const);
 			});
 
-			await expect(resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) })).rejects.toThrow(
-				/Automatic sign-in failed: host not ready$/,
-			);
-			const creds = await resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) });
+			await expect(resolve()).rejects.toThrow(/Automatic sign-in failed: host not ready$/);
+			const creds = await resolve();
 
 			expect(creds.accessKeyId).toBe("ASIASSO");
 			expect(calls).toBe(2);
@@ -1008,7 +641,8 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 		}
 
 		test("a device sign-in writes the token where the AWS CLI and omp's refresh read it", async () => {
-			await writeSsoConfig();
+			// A dead grant omp cannot refresh; the sign-in replaces it.
+			const { bearer, resolve } = await ssoFixture({ refreshToken: undefined });
 			const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
 			const shown: string[] = [];
 
@@ -1026,7 +660,7 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 				path: "/client/register",
 				body: { clientType: "public", clientName: "omp", scopes: ["sso:account:access"] },
 			});
-			expect(await Bun.file(path.join(cacheDir, cacheFileName(SESSION))).json()).toEqual({
+			expect(await Bun.file(path.join(cacheDir, filename)).json()).toEqual({
 				startUrl: START_URL,
 				region: "us-east-1",
 				accessToken: "signed-in-token",
@@ -1036,10 +670,8 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 				registrationExpiresAt: expect.stringMatching(AWS_INSTANT),
 				refreshToken: "new-refresh",
 			});
-			const captured = { oidc: [] as Array<Record<string, unknown>>, bearer: [] as string[] };
-			const creds = await resolveAwsCredentials({ profile: "sso-test", fetch: ssoMock(captured) });
-			expect(creds.accessKeyId).toBe("ASIASSO");
-			expect(captured.bearer).toEqual(["signed-in-token"]);
+			expect(await resolve()).toMatchObject({ accessKeyId: "ASIASSO" });
+			expect(bearer).toEqual(["signed-in-token"]);
 		});
 
 		test("a browser sign-in redeems the code with the verifier its challenge commits to", async () => {
@@ -1085,9 +717,7 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 			});
 			const digest = new Bun.CryptoHasher("sha256").update(String(exchange.codeVerifier)).digest("base64url");
 			expect(digest).toBe(params.code_challenge);
-			expect((await Bun.file(path.join(cacheDir, cacheFileName(SESSION))).json()).accessToken).toBe(
-				"signed-in-token",
-			);
+			expect((await Bun.file(path.join(cacheDir, filename)).json()).accessToken).toBe("signed-in-token");
 		});
 	});
 });

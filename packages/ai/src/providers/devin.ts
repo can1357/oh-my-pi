@@ -70,6 +70,7 @@ import {
 	responsesCallComponent,
 	transformMessages,
 } from "./transform-messages";
+import { failStream, finishStream } from "./assistant-stream";
 
 /** Base host for Codeium/Windsurf's Cascade chat API (Connect protocol over HTTP/1.1). */
 export const DEVIN_API_URL = DEVIN_DEFAULT_BASE_URL;
@@ -262,7 +263,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 							isResponsesFamilyApi(source.api) ? responsesCallComponent(id) : id,
 							DEVIN_TOOL_CALL_ID_MAX_LENGTH,
 						),
-					DEVIN_TOOL_CALL_ID_MAX_LENGTH,
+					{ maxNormalizedToolCallIdLength: DEVIN_TOOL_CALL_ID_MAX_LENGTH },
 				),
 			};
 			// Router models (`adaptive`) are not valid chat model uids: the server
@@ -550,22 +551,11 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			output.stopReason = doneReason;
 
 			calculateUsageCost(cost, output.usage, output.timestamp);
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-
-			stream.push({ type: "done", reason: doneReason, message: output });
-			stream.end();
+			finishStream(stream, output, doneReason, startTime, firstTokenTime);
 		} catch (error) {
 			logger.error("devin: stream failed", { error: String(error) });
 			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: result.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 

@@ -260,7 +260,7 @@ The palette requires nine core semantic colors (`comment`, `keyword`, `function`
 
 - `input` may be a single string or an array of strings.
 - Arrays return one aggregate count; batches of at least 16 use Rayon when the global pool is available, otherwise counting is serial.
-- Default encoding is `O200kBase`. Others are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, and `Jev`.
+- Default encoding is `O200kBase`. Others are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, `Qwen2`, `MiniMax`, `Llama4`, and `Jev`.
 - `tokens.rs` dispatches UTF-16 input to embedded `utok`; vocabularies load on first use and are reused. Counts measure content rather than request/message framing; ordinary BPE encoding does not interpret special tokens.
 
 ## Pure utility vs filesystem-dependent flows
