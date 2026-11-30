@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Added
 
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
@@ -19,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
