@@ -124,13 +124,14 @@ function hashEmbedding(text: string): Vector {
  */
 export async function embedBatch(texts: readonly string[]): Promise<Vector[]> {
 	if (texts.length === 0) return [];
-	let matrix: embeddings.EmbeddingMatrix | null = null;
+	let matrix: embeddings.EmbeddingResult | null = null;
 	try {
 		matrix = await embeddings.embed(texts);
 	} catch (error) {
 		logger.debug("mnemopi shmr embedding failed; using hash fallback", { error: String(error) });
 	}
-	if (matrix !== null && matrix.length === texts.length) return matrix;
+	// A refused input leaves a `null` row; hashing just that one would mix two vector spaces.
+	if (matrix?.length === texts.length && matrix.every(vector => vector !== null)) return matrix;
 	return texts.map(hashEmbedding);
 }
 
