@@ -10,13 +10,10 @@
 
 ### Fixed
 
-- Fixed LiteLLM discovery inventing a generic effort ladder: models now offer exactly the levels a deployment declares in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
-- GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
-
-- Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 - Fixed outdated intelligence scores and missing output speeds in the bundled catalog. Some entries, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway, still had scores from an earlier intelligence index.
 - Fixed LiteLLM discovery offering a generic set of reasoning effort levels. Models now offer only the levels declared in `model_info.reasoning_effort_levels`, and declaring `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
 - Fixed catalog refreshes that briefly hid available models and caused "Unknown model" errors. Codex models now stay available when ChatGPT's model list is slow or fails. Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
+- GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.3.0] - 2026-11-28
 
