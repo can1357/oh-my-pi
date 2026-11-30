@@ -473,6 +473,7 @@ class RemoteHealth extends remoteClass<AuthStorageProtocol>()({ model: "call" },
 class RemoteLimits
 	extends remoteClass<AuthStorageProtocol>()(
 		{
+			credentialBlocks: "callSync",
 			markReached: "call",
 			rotate: "call",
 			markServiceTierUnavailable: "call",

@@ -151,6 +151,8 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
  * Mirrors turn-recovery's `SIBLING_UNBLOCK_BUFFER_MS`.
  */
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
+/** Long quota windows can exceed the platform's single-timer limit. */
+const MAX_ADVISOR_QUOTA_TIMER_MS = 2_147_483_647;
 
 export interface AdvisorUsageLimitWaitArgs {
 	retryAtMs?: number;
@@ -167,13 +169,13 @@ export interface AdvisorUsageLimitWaitArgs {
 
 /**
  * Decide whether an advisor should wait out a usage-limit block and retry the
- * turn instead of latching {@link AdvisorRuntime}'s permanent quota state.
+ * turn instead of latching {@link AdvisorRuntime}'s quota pause.
  *
  * Mirrors the primary turn-recovery wait: a transient credential block (a short
  * provider retry-after / `blockedUntilMs`, or a sibling that frees soon via
  * `retryAtMs`) is waited out; a wait past `retry.maxDelayMs`, an exhausted retry
  * budget, or an error with no authoritative timing at all falls through to the
- * permanent latch (a genuine multi-hour quota window). Uses the block window,
+ * quota pause (e.g. a genuine multi-hour quota window). Uses the block window,
  * not the classification, so a per-minute burst limit misclassified as
  * `QUOTA_EXHAUSTED` still recovers.
  *
@@ -719,6 +721,13 @@ export class SessionAdvisors {
 		this.#advisorTerminalBoundaryOpen = !this.#advisorPrimaryWillContinue;
 		try {
 			this.#retuneAutoThinkingAdvisors();
+			if (this.#advisors.some(advisor => advisor.runtime.quotaExhausted)) {
+				// Notice logins from another process even when the primary uses a
+				// key override and its usual credential selection skips the store.
+				void this.#host.modelRegistry.authStorage.credentials
+					.poll()
+					.catch(err => logger.debug("advisor external credential poll failed", { err: String(err) }));
+			}
 			if (!this.#advisorPrimaryWillContinue) {
 				// Flush notes deferred during tool-loop steps at every terminal boundary.
 				// Delivery never pauses: advice already produced against work the
@@ -1759,10 +1768,11 @@ export class SessionAdvisors {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "quota_exhausted" });
 					this.#host.emitNotice(
 						"warning",
-						`Advisor "${advisorName}" quota exhausted — pausing until reset.`,
+						`Advisor "${advisorName}" quota exhausted — paused until a credential is available or the advisor is reset.`,
 						"advisor",
 					);
 				},
+				watchQuotaRecovery: resume => this.#watchAdvisorQuotaRecovery(advisorRef, resume),
 				notifyIdle: () => {
 					// Repaint on every idle transition, streaming or not: the status
 					// line masks `yielded` back to open while the primary streams, so
@@ -2401,6 +2411,66 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+	}
+
+	/** Resume only on a newly unblocked or newly added candidate for the paused request. */
+	#watchAdvisorQuotaRecovery(advisor: ActiveAdvisor, resume: () => void): () => void {
+		const auth = this.#host.modelRegistry.authStorage;
+		const { provider, id: modelId } = advisor.agent.state.model;
+		const sessionId = advisor.providerSessionId;
+		let previous = new Map(
+			auth.limits.credentialBlocks(provider, sessionId, modelId).map(block => [block.credentialId, block]),
+		);
+		let timer: NodeJS.Timeout | undefined;
+		let queued = false;
+		let stopped = false;
+		const check = (): void => {
+			queued = false;
+			if (stopped) return;
+			clearTimeout(timer);
+			try {
+				const current = auth.limits.credentialBlocks(provider, sessionId, modelId);
+				const now = Date.now();
+				let nextDeadline = Infinity;
+				for (const block of current) {
+					if (block.blockedUntilMs === undefined) {
+						const prior = previous.get(block.credentialId);
+						// A guessed backoff expiring is not evidence of restored quota,
+						// even if an unrelated auth change happens to arrive afterward.
+						if (
+							prior === undefined ||
+							(prior.blockedUntilMs !== undefined && (prior.providerTimed || prior.blockedUntilMs > now))
+						) {
+							this.#resetRecoveryBudgets(advisor);
+							resume();
+							return;
+						}
+					} else if (block.providerTimed) {
+						nextDeadline = Math.min(nextDeadline, block.blockedUntilMs);
+					}
+				}
+				previous = new Map(current.map(block => [block.credentialId, block]));
+				if (Number.isFinite(nextDeadline)) {
+					timer = setTimeout(check, Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - now))).unref();
+				}
+			} catch (err) {
+				logger.debug("advisor credential recovery check failed", { err: String(err) });
+			}
+		};
+		const scheduleCheck = (): void => {
+			// Pool notifications precede some local mutations' final bookkeeping.
+			// Defer the read and coalesce changes to credentials and their blocks.
+			if (queued || stopped) return;
+			queued = true;
+			queueMicrotask(check);
+		};
+		const unsubscribe = auth.credentials.onGeneration(scheduleCheck);
+		scheduleCheck();
+		return () => {
+			stopped = true;
+			unsubscribe();
+			clearTimeout(timer);
+		};
 	}
 
 	/**
