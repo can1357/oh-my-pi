@@ -880,8 +880,8 @@ export class Settings {
 	#projectSavePromise?: Promise<void>;
 	/** In-flight layer refresh; concurrent strict reloads share it, others queue behind it. */
 	#activeReload?: { kind: LayerRefreshKind; promise: Promise<void> };
-	/** Whether {@link startWatching} is active. */
-	#watchingFiles = false;
+	/** The active watch lifetime, including any reloads already queued or in flight. */
+	#watchAbort?: AbortController;
 	/** Disposers of the stat polls on config sources, keyed by resolved path. */
 	#configPolls = new Map<string, () => void>();
 	/** Debounce timer for poll-triggered reloads. */
@@ -1521,19 +1521,20 @@ export class Settings {
 	 * values; a single value this build cannot read keeps its last good value).
 	 * Each poll stats its path through every symlink, so atomic saves and
 	 * retargeted links surface like edits. Arming a poll also schedules one
-	 * reload, so edits that landed before it went live are not lost. Only the
-	 * persisting process-global instance watches; other instances ignore the
-	 * call. Stopped by {@link stopWatching} / {@link cancelPendingSaves}.
+	 * reload, so edits that landed before it went live are not lost. Any
+	 * persistent instance can opt in; this does not bind process-wide effects.
+	 * Stopped by {@link stopWatching} / {@link cancelPendingSaves}.
 	 */
 	startWatching(): void {
-		if (this.#watchingFiles || !this.#persist || this.#savesCancelled || globalInstance !== this) return;
-		this.#watchingFiles = true;
+		if (this.#watchAbort || !this.#persist || this.#savesCancelled) return;
+		this.#watchAbort = new AbortController();
 		this.#syncConfigPolls();
 	}
 
-	/** Stop config-file watching started by {@link startWatching}; idempotent. */
+	/** Stop this instance's polls and discard unapplied watch reloads; idempotent. */
 	stopWatching(): void {
-		this.#watchingFiles = false;
+		this.#watchAbort?.abort();
+		this.#watchAbort = undefined;
 		clearTimeout(this.#watchReloadTimer);
 		this.#watchReloadTimer = undefined;
 		for (const stop of this.#configPolls.values()) stop();
@@ -1556,7 +1557,7 @@ export class Settings {
 
 	/** Reconcile the stat polls with the current config sources. */
 	#syncConfigPolls(): void {
-		if (!this.#watchingFiles) return;
+		if (!this.#watchAbort) return;
 		const files = this.#configWatchPaths();
 		for (const [file, stop] of this.#configPolls) {
 			if (files.has(file)) continue;
@@ -1579,24 +1580,25 @@ export class Settings {
 	}
 
 	#scheduleWatchReload(): void {
-		if (!this.#watchingFiles) return;
+		const signal = this.#watchAbort?.signal;
+		if (!signal) return;
 		clearTimeout(this.#watchReloadTimer);
 		this.#watchReloadTimer = setTimeout(() => {
 			this.#watchReloadTimer = undefined;
-			void this.#reloadFromWatch();
+			void this.#reloadFromWatch(signal);
 		}, CONFIG_WATCH_DEBOUNCE_MS);
 		this.#watchReloadTimer.unref();
 	}
 
-	async #reloadFromWatch(): Promise<void> {
-		if (!this.#watchingFiles) return;
+	async #reloadFromWatch(signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return;
 		try {
-			await this.#exclusive("keep-last-good", () => this.#reloadPersistedLayers("keep-last-good"));
+			await this.#exclusive("keep-last-good", () => this.#reloadPersistedLayers("keep-last-good", signal));
 		} catch (error) {
 			logger.warn("Settings: failed to apply on-disk config change", { error: String(error) });
 		}
 		// Sources may have appeared, moved, or vanished; re-target the polls.
-		this.#syncConfigPolls();
+		if (!signal.aborted) this.#syncConfigPolls();
 	}
 
 	/**
@@ -1721,9 +1723,9 @@ export class Settings {
 		}
 	}
 
-	async #reloadPersistedLayers(mode: PersistedReloadMode): Promise<void> {
+	async #reloadPersistedLayers(mode: PersistedReloadMode, signal?: AbortSignal): Promise<void> {
 		const keepLastGood = mode === "keep-last-good";
-		for (;;) {
+		while (!signal?.aborted) {
 			try {
 				await this.flush();
 			} catch (error) {
@@ -1731,6 +1733,7 @@ export class Settings {
 				// layers read below, so an unwritable config never blocks a reload or reverts them.
 				logger.warn("Settings: reloading over unsaved changes", { error: String(error) });
 			}
+			if (signal?.aborted) return;
 			const mutationGeneration = this.#persistedMutationGeneration;
 
 			const [globalResult, projectResult, overlayResult] = await Promise.allSettled([
@@ -1738,6 +1741,7 @@ export class Settings {
 				this.#readProjectSettings(false, { rejectNewWarnings: keepLastGood }),
 				this.#readConfigOverlays(false),
 			]);
+			if (signal?.aborted) return;
 			if (mutationGeneration !== this.#persistedMutationGeneration) continue;
 			for (const result of [globalResult, projectResult, overlayResult]) {
 				if (result.status === "fulfilled") continue;
