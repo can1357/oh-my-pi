@@ -194,7 +194,8 @@ const MALFORMED_INDEX = { entries: [], lastError: "Malformed provider file cache
 async function defaultReadProviderFileSnapshot(indexPath: string): Promise<ImagesProviderFileSnapshot> {
 	let parsed: unknown;
 	try {
-		parsed = await Bun.file(indexPath).json();
+		// fs.readFile keeps the Windows event loop alive until ENOENT is delivered (#13470).
+		parsed = JSON.parse(await fs.readFile(indexPath, "utf8"));
 	} catch (error) {
 		if (isEnoent(error)) return { entries: [] };
 		return error instanceof SyntaxError ? MALFORMED_INDEX : { entries: [], lastError: safeDetail(error) };

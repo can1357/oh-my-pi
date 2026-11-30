@@ -61,6 +61,8 @@ export interface ModelHubCallbacks {
 	onLoginRequest?: (providerId: string) => void;
 	/** Open a provider's `manage-url`, where the user turns its access on or off at the host. */
 	onManageAccess?: (url: string) => void;
+	/** Pick the mark a provider shows in Tern's pickers (`providerIcons.<id>` in models.yml). */
+	onPickProviderIcon?: (providerId: string) => void;
 	/** Returns the rebuilt `--models` scope for the hub to list; `undefined` keeps the current one. */
 	onCatalogRefreshed?: (
 		providerId?: string,
