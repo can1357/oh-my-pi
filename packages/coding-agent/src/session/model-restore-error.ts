@@ -3,7 +3,8 @@ const MIGRATION_KEY_REMEDY = "add a retry.fallbackChains key that maps the old s
 /**
  * The refusal text. A launch names its `--model` remedy; a session switch has no
  * such flag (its caller passes the model itself), so it keeps the bare refusal.
- * For a removed provider both name the key remedy.
+ * For a removed provider both say the provider is not available (it may be
+ * renamed, uninstalled, or an extension that failed to load) and name the key remedy.
  */
 export function sessionModelRestoreMessage(
 	modelSelector: string,
@@ -11,10 +12,12 @@ export function sessionModelRestoreMessage(
 	at: "launch" | "switch",
 ): string {
 	const refusal = `Could not restore model ${modelSelector}`;
-	if (at === "switch") return removedProvider ? `${refusal}. To restore it, ${MIGRATION_KEY_REMEDY}.` : refusal;
-	return removedProvider
-		? `${refusal}. Use --model to choose a model, or ${MIGRATION_KEY_REMEDY}.`
-		: `${refusal}. Use --model to choose a model.`;
+	if (!removedProvider) return at === "switch" ? refusal : `${refusal}. Use --model to choose a model.`;
+	const provider = modelSelector.slice(0, Math.max(modelSelector.indexOf("/"), 0));
+	const missing = `${refusal}: provider ${provider} is not available`;
+	return at === "switch"
+		? `${missing}. To restore the model, ${MIGRATION_KEY_REMEDY}.`
+		: `${missing}. Use --model to choose a model, or ${MIGRATION_KEY_REMEDY}.`;
 }
 
 /** Saved models were exhausted without permission to substitute another model. */

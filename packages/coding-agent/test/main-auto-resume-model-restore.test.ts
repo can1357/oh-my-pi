@@ -233,7 +233,7 @@ describe("implicit auto-resume model restoration", () => {
 				level: "error",
 				// `lost` is not a provider of this install, so the refusal names the chain-key remedy too.
 				message:
-					"Could not restore model lost/missing. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.",
+					"Could not restore model lost/missing: provider lost is not available. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.",
 				source: "session-model-restore",
 			},
 		]);
