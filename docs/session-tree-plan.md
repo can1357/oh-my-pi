@@ -11,7 +11,7 @@ The session is stored as an append-only entry log, but runtime behavior is tree-
 - Every non-header entry has `id` and `parentId`.
 - The active position is `leafId` in `SessionManager`.
 - Appending an entry always creates a child of the current leaf.
-- Branching does **not** rewrite history; it only changes where the leaf points before the next append.
+- Moving the leaf within a session does **not** rewrite history; it only changes where the leaf points before the next append.
 
 Key files:
 
@@ -89,16 +89,16 @@ Important: summary entries are attached at the **new navigation position**, not 
 
 ## `/branch` and programmatic file branching
 
-Both user-facing commands stay in the current session file:
+The two user-facing commands differ in session scope:
 
-- `/tree` opens the entry-tree selector with filters, labels, and optional summaries.
-- `/branch` (alias `/rewind`) opens the fullscreen transcript rewind selector.
-- Transcript rewind calls `navigateTree(entryId, { summarize: false })`. User-request targets rewind past the prompt and replace the editor draft; other targets land on the selected entry.
+- `/tree` opens the entry-tree selector with filters, labels, and optional summaries, staying in the current session file.
+- `/branch` (alias `/rewind`) opens the fullscreen transcript rewind selector and moves onto a new session, leaving the original session file unchanged.
+- Transcript rewind calls `AgentSession.branch(entryId, { requireIdle: true })` for user-request targets, copying the conversation before the request and replacing the editor draft. For other targets it calls `AgentSession.fork(entryId)`, keeping the selected message and any additional recorded tool results needed to complete its tool-call batch.
 - `doubleEscapeAction` controls only the empty-editor double-Escape shortcut: `rewind` (default), `tree`, or `none`. It does not change `/branch` routing.
 
-The separate `AgentSession.branch(entryId)` API, used by extension/hook command contexts, still creates a new file (or an in-memory replacement):
+The `AgentSession.branch(entryId)` API, also used by extension/hook command contexts, creates a new file (or an in-memory replacement):
 
-- Source must be a **user message**.
+- Source must be a **user request** (a plain user message or a user-invoked skill/collaboration prompt).
 - Returns selected user text and image attachments for draft restoration.
 - A root prompt starts `newSession({ parentSession: previousSessionFile })`, carrying the prior title and title source.
 - Otherwise it calls `createBranchedSession(selectedEntry.parentId)` to copy history up to the prompt boundary.
@@ -149,7 +149,7 @@ Tree selector behavior (`tree-selector.ts`):
 Command routing:
 
 - `/tree` always opens the tree selector.
-- `/branch` (alias `/rewind`) always opens the transcript rewind selector and performs same-file navigation.
+- `/branch` (alias `/rewind`) always opens the transcript rewind selector and branches into a new session rather than navigating within the current file.
 
 ## Extension and hook touchpoints for tree operations
 
@@ -185,7 +185,7 @@ Adjacent but related lifecycle hooks:
 
 - `branch()` cannot target `null`; use `resetLeaf()` for root-before-first-entry state.
 - `branchWithSummary()` supports `null` target and records `fromId: "root"`.
-- Selecting the current leaf in `/tree` is normally a UI no-op, except interactive `ask` re-answer. Direct `navigateTree()` and transcript rewind can still rewind past a current-leaf user message.
+- Selecting the current leaf in `/tree` is normally a UI no-op, except interactive `ask` re-answer. Direct `navigateTree()` calls can still rewind past a current-leaf user message within the same session; transcript rewind can rewind past that request into a new session via `AgentSession.branch()`.
 - Requested summarization requires an active model. Built-in summary generation also requires a provider credential; hook-supplied summaries and navigation with no abandoned entries do not invoke that credential check.
 - If summarization is aborted, navigation is cancelled and leaf is unchanged.
 - In-memory sessions never return a branch file path from `createBranchedSession`, though their in-memory entries are replaced.

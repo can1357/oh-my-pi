@@ -392,7 +392,9 @@ export class InputTokenizer {
 			const code = buf.charCodeAt(k);
 			if (code >= 0x40 && code <= 0x7e) return { kind: "complete", end: k + 1 };
 			if (code === 0x24) {
-				// `$` is DECRPM's intermediate (`$y`) or rxvt's Shift suffix (`CSI 2 $`).
+				// `$` is DECRPM's intermediate (`CSI ? Ps ; Pm $ y`) or rxvt's Shift suffix (`CSI 2 $`);
+				// only DECRPM carries two parameters, so a bare `$` ends the key without waiting.
+				if (!buf.slice(i + 2, k).includes(";")) return { kind: "complete", end: k + 1 };
 				if (k + 1 >= n) return PARTIAL;
 				const following = buf.charCodeAt(k + 1);
 				return { kind: "complete", end: following >= 0x40 && following <= 0x7e ? k + 2 : k + 1 };

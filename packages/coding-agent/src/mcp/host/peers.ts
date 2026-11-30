@@ -179,7 +179,7 @@ class PeerWire {
 			this.kind = "http";
 			const gone = Promise.withResolvers<McpUpstreamExit>();
 			this.closed = gone.promise;
-			// A handshake-era stream that ends on its own took the session with it.
+			// The upstream closed: the server no longer knows the session (404), or teardown.
 			upstream.onClose = () => {
 				gone.resolve({ stderr: "" });
 				void upstream.close().catch(() => {});
@@ -233,6 +233,18 @@ class PeerWire {
 	/** Best-effort notification: an upstream that is gone has no use for it. */
 	notify(method: string, params: Record<string, unknown>): void {
 		void this.upstream.notify(method, params).catch(() => {});
+	}
+
+	/** Waits for `promise`, rejecting with {@link aborted} once `signal` aborts; the listener is dropped when either settles. */
+	async untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		const left = Promise.withResolvers<never>();
+		const onAbort = (): void => left.reject(this.aborted(signal));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			return await Promise.race([promise, left.promise]);
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
 	}
 
 	/** The rejection for a caller whose `signal` aborted. */
@@ -503,13 +515,9 @@ class ModernPeer implements McpPeer {
 			load = started;
 		}
 		load.waiters++;
-		const left = Promise.withResolvers<never>();
-		const onAbort = (): void => left.reject(this.#wire.aborted(signal));
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			await Promise.race([load.done, left.promise]);
+			await this.#wire.untilAborted(load.done, signal);
 		} finally {
-			signal?.removeEventListener("abort", onAbort);
 			if (--load.waiters === 0) {
 				if (this.#toolsLoad === load) this.#toolsLoad = undefined;
 				load.controller.abort();
@@ -765,16 +773,11 @@ class LegacyPeer implements McpPeer {
 		// Acknowledged only once the server accepted every URI; until then `signal` can still call it off.
 		const holds: [string, UriHold][] = [];
 		for (const uri of uris) holds.push([uri, this.#hold(uri)]);
-		const left = Promise.withResolvers<never>();
-		const onAbort = (): void => left.reject(this.#wire.aborted(signal));
-		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			await Promise.race([Promise.all(holds.map(([, hold]) => hold.ready)), left.promise]);
+			await this.#wire.untilAborted(Promise.all(holds.map(([, hold]) => hold.ready)), signal);
 		} catch (error) {
 			for (const [uri, hold] of holds) this.#release(uri, hold);
 			throw error;
-		} finally {
-			signal?.removeEventListener("abort", onAbort);
 		}
 
 		const ended = Promise.withResolvers<void>();
@@ -934,10 +937,11 @@ function httpStatusOf(error: MCPTransportError): number | undefined {
 
 /**
  * Statuses a handshake-era endpoint gives a POST it cannot read as one of its
- * own requests; 415 is rmcp 0.2, which fails to deserialize an unknown
- * method. Auth challenges (401/403) are never among them.
+ * own requests. rmcp 0.2 returns 415 when it cannot deserialize the method.
+ * Newer handshake-era rmcp servers return 422 when the request is not initialize.
+ * Auth challenges (401/403) are never among them.
  */
-const LEGACY_HTTP_STATUS: Record<number, true> = { 400: true, 404: true, 405: true, 415: true };
+const LEGACY_HTTP_STATUS: Record<number, true> = { 400: true, 404: true, 405: true, 415: true, 422: true };
 
 async function probeHttp(spec: McpServerSpec, deps: McpPeerDeps, signal: AbortSignal): Promise<McpProbeResult> {
 	const modern = upstreamFor(spec, "modern");

@@ -3,7 +3,7 @@
  * call is revived from disk, its cut-off call runs again, the agent answers, and the
  * parent receives the answer as the subagent's job.
  */
-import { expect, it, vi } from "bun:test";
+import { expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -11,6 +11,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -40,11 +41,14 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 	const notes = path.join(cwd, "notes.txt");
 	await Bun.write(notes, "the answer is 42\n");
 
+	// The process that spawned the subagent recorded its activation before the crash.
+	setSystemTime(new Date("2026-10-09T00:00:00Z"));
 	const main = SessionManager.create(cwd, workspace.join("sessions"));
+	recordSessionActivation(main);
+	setSystemTime();
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-	await main.close();
 	const child = await SessionManager.open(
 		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
 		undefined,
@@ -87,6 +91,10 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		timestamp: Date.now(),
 	});
 	await child.close();
+	recordSessionActivation(main);
+	await main.ensureOnDisk();
+	await main.close();
+	const active = await SessionManager.open(mainFile);
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -117,11 +125,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		defaultThinkingLevel: Effort.Medium,
 	});
 	const session = {
-		sessionManager: {
-			getSessionFile: () => mainFile,
-			getCwd: () => cwd,
-			getArtifactManager: () => undefined,
-		},
+		sessionManager: active,
 		asyncJobManager: workspace.manager,
 		settings,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
@@ -142,6 +146,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		expect(outcome.subagents).toEqual([AGENT_ID]);
 		return { delivered: await delivered.promise, readResults, readEfforts };
 	} finally {
+		await active.close();
 		authStorage.close();
 	}
 }

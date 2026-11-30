@@ -94,7 +94,10 @@ function toolCall(
 const toolPair = (idx: number) =>
 	toolCall(`obs-${idx}`, "read", {}, { result: { content: [{ type: "text", text: "ok" }] } });
 
-/** Run a subagent whose prompt plays `script`, then a terminal yield unless the script returns `false`. */
+/**
+ * Run a subagent whose prompt plays `script`, then a terminal yield unless the script returns `false`. `setup` runs
+ * inside session creation, where a fresh spawn registers its agent.
+ */
 async function runScripted(
 	script: (emit: (event: AgentSessionEvent) => void) => unknown,
 	overrides: Partial<ExecutorOptions> = {},
@@ -112,8 +115,10 @@ async function runScripted(
 		},
 		extra: { isAborted: () => aborted },
 	});
-	mockCreateAgentSession(fake.session);
-	setup?.(fake.session);
+	mockCreateAgentSession(() => {
+		setup?.(fake.session);
+		return fake.session;
+	});
 	return runSubprocess(
 		executorOptions({ description: "recent-output scenario", eventBus: new EventBus(), ...overrides }),
 	);
@@ -362,6 +367,7 @@ describe("clock-only progress", () => {
 					}
 				},
 				{ id, onProgress: () => emits++ },
+				// Session creation registers the spawned agent.
 				session => AgentRegistry.global().register({ id, displayName: id, kind: "sub", session }),
 			);
 		} finally {
