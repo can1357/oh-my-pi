@@ -118,7 +118,7 @@ describe("ExtensionUiController form dialog", () => {
 	it("offers Decline and Cancel beside Submit to a caller that tells them apart, and reports the one pressed", async () => {
 		const harness = makeHarness();
 		const dismissed: string[] = [];
-		const pending = harness.controller.showFormDialog(html, { onDismiss: action => dismissed.push(action) });
+		const pending = harness.controller.showFormDialog(formHtml, { onDismiss: action => dismissed.push(action) });
 		harness.term.press("tab"); // the Submit row
 		expect(harness.screen()).toMatch(/Submit\s+Decline\s+Cancel/);
 
@@ -131,7 +131,7 @@ describe("ExtensionUiController form dialog", () => {
 		expect(harness.composerFocused()).toBe(true);
 
 		// The form's own Cancel reports a cancel to the same caller.
-		const again = harness.controller.showFormDialog(html, { onDismiss: action => dismissed.push(action) });
+		const again = harness.controller.showFormDialog(formHtml, { onDismiss: action => dismissed.push(action) });
 		harness.term.press("tab");
 		harness.term.press("left"); // wraps back to Cancel
 		harness.term.press("enter");
@@ -139,7 +139,7 @@ describe("ExtensionUiController form dialog", () => {
 		expect(dismissed).toEqual(["decline", "cancel"]);
 
 		// A caller whose report throws still gets the dialog closed and the composer back.
-		const throwing = harness.controller.showFormDialog(html, {
+		const throwing = harness.controller.showFormDialog(formHtml, {
 			onDismiss: () => {
 				throw new Error("caller broke");
 			},
