@@ -1,12 +1,12 @@
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
-import type { BashOutputFormat } from "./classify";
+import { styleLspRows } from "../lsp-output";
 import { gitBlobFormat, styleGitRows } from "./git";
 import { styleJsonRows } from "./json";
 import { bashListRow } from "./list";
 import { searchedDirectory, styleSearchRows } from "./search";
-import type { BashDisplayFormat } from "./trace";
+import type { BashDisplayFormat, BashRowFormat } from "./trace";
 
 const TERMINAL_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/;
 const LINE_BREAK = /\r?\n/;
@@ -34,7 +34,7 @@ function styleBashRows(
 	columnCut: boolean,
 ): TspText[] {
 	const rows: TspText[] = lines.slice();
-	const style = (first: number, end: number, source: BashOutputFormat) => {
+	const style = (first: number, end: number, source: BashRowFormat) => {
 		const start = Math.max(first, firstStyled);
 		if (start >= end) return;
 		if (typeof source === "string") {
@@ -42,6 +42,8 @@ function styleBashRows(
 			const text = end === first + 1 ? lines[first]! : lines.slice(first, end).join("\n");
 			const colored = highlightSpans(text, source);
 			for (let i = start; i < end; i++) rows[i] = colored[i - first]!;
+		} else if (source.kind === "lsp") {
+			styleLspRows(lines, rows, first, end, start);
 		} else if (source.kind === "lines") {
 			if (source.operand && searchedDirectory(lines, first, end, source.operand)) return;
 			for (let i = start; i < end; i++) rows[i] = highlightSpans(lines[i]!, source.language)[0]!;
@@ -55,7 +57,7 @@ function styleBashRows(
 			for (let i = start; i < end; i++) rows[i] = bashListRow(lines[i]!, source);
 		}
 	};
-	const styleRange = (first: number, end: number, source: BashOutputFormat) => {
+	const styleRange = (first: number, end: number, source: BashRowFormat) => {
 		// A blob's tree heading is the range's first row, cut or not.
 		if (typeof source === "object" && source.kind === "git-blob") {
 			const blob = gitBlobFormat(source, lines[first]!);

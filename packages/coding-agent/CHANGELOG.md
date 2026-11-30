@@ -231,6 +231,7 @@
 - On Linux, prompts no longer hang when `systemd-logind` doesn't respond ([#20307](https://github.com/can1357/oh-my-pi/issues/20307)).
 - Extension presenters now receive TTSR notices and todo reminders, and invalid `context` hook output is dropped and reported ([#20994](https://github.com/can1357/oh-my-pi/issues/20994), [#20910](https://github.com/can1357/oh-my-pi/issues/20910)).
 - Codex auto-reset no longer uses another Team member's reset ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
+- Batched LSP calls in Bash highlight code excerpts and hover signatures without coloring line numbers or notices ([#21068](https://github.com/can1357/oh-my-pi/pull/21068) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - The shell's `fd` no longer holds memory for every file it walks past while searching a large tree ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
 - A CLI prompt starting with `/skill:<name>` (`omp "/skill:implement …"`, also with `-p`) runs the skill instead of sending the literal text; piped stdin and `@file` text go to the skill as context and never select one ([#16506](https://github.com/can1357/oh-my-pi/issues/16506))
 - The session picker previews a session started with `/skill:<name>` by that invocation instead of a later prompt or "(no messages)" ([#16502](https://github.com/can1357/oh-my-pi/issues/16502))

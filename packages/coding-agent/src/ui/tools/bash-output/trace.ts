@@ -15,7 +15,8 @@ interface TracedBashOutput {
 	readonly ranges: readonly SourceLines[];
 }
 
-export type BashDisplayFormat = BashOutputFormat | TracedBashOutput;
+export type BashRowFormat = BashOutputFormat | { readonly kind: "lsp" };
+export type BashDisplayFormat = BashRowFormat | TracedBashOutput;
 
 /** Whitespace a settled result may have trimmed from the end of the shell's output. */
 const TRIMMED_WHITESPACE = /[^\S\v\f]/;
