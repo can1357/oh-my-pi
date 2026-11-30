@@ -16,8 +16,8 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
-- Fixed a `wait` card freezing at its last frame when a new turn started while the wait was still running; it keeps repainting until its result lands ([#11136](https://github.com/can1357/oh-my-pi/issues/11136), [#19959](https://github.com/can1357/oh-my-pi/pull/19959) by [@JamieJ5926](https://github.com/JamieJ5926))
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
+- Fixed a `wait` card freezing at its last frame when a new turn started while the wait was still running; it keeps repainting until its result lands ([#11136](https://github.com/can1357/oh-my-pi/issues/11136), [#19959](https://github.com/can1357/oh-my-pi/pull/19959) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
