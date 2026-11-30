@@ -850,9 +850,9 @@ describe("ACP agent", () => {
 
 		expect(session.planModeState?.enabled).toBe(true);
 		expect(elicitations).toHaveLength(0);
-		// The refusal reaches the user only as this tool result, so it must name a way
-		// forward and must not send the agent back to `propose` on this client.
-		expect(text).toMatch(/Default mode/);
+		// The refusal reaches the agent only as this tool result: it must stop the agent from
+		// calling `propose` again on this client, and must not send it back into a refinement loop.
+		expect(text).toMatch(/Do not call propose again/);
 		expect(text).not.toMatch(/Plan refinement requested/);
 	});
 
