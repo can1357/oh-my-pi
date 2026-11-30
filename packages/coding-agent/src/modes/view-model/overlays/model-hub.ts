@@ -107,4 +107,10 @@ export interface ModelHubOptions {
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
 	currentSelector?: string;
+	/**
+	 * One-step flow: Enter on a model assigns it to the `default` role directly (no role strip),
+	 * and the hub closes once the thinking choice is confirmed or kept. Models that cannot fill
+	 * `default` still open the role strip. The Roles view and Assign mode are unchanged.
+	 */
+	quickPick?: boolean;
 }

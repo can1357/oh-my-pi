@@ -8,7 +8,7 @@ import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgCycleOrder, cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ModelHubCallbacks } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-hub";
+import type { ModelHubCallbacks, ModelHubOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-hub";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
@@ -152,6 +152,7 @@ interface HubOptions {
 	registry?: RegistryOverrides;
 	callbacks?: Partial<ModelHubCallbacks>;
 	terminalRows?: number;
+	hubOptions?: ModelHubOptions;
 }
 
 const openHubs: LayerTerminal[] = [];
@@ -186,6 +187,7 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 				registry: makeRegistry(modelsFn, options.registry),
 				scopedModels: options.scoped ? modelsFn().map(model => ({ model })) : [],
 				callbacks,
+				options: options.hubOptions,
 				terminalRows: () => rows,
 			}),
 		{ columns: 120, rows },
@@ -646,6 +648,127 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER, ENTER);
 			expect(assignment(onAssign)).toMatchObject({ model, thinking: ThinkingLevel.Inherit });
 			expectText(footer(hub), shown, hidden);
+		});
+
+		describe("quickPick", () => {
+			const quick = { quickPick: true };
+
+			test("Enter assigns default without a role strip; keeping thinking closes the hub", () => {
+				const { hub, onAssign, onCancel } = createHub([GPT_55], { scoped: true, hubOptions: quick });
+				press(hub, ENTER, ENTER); // sidebar → model list → pick
+				expect(assignment(onAssign)).toMatchObject({
+					model: GPT_55,
+					role: "default",
+					thinking: ThinkingLevel.Inherit,
+				});
+				expectText(footer(hub), ["inherit", "xhigh"], ["retry-fallback"]);
+				expect(onCancel).not.toHaveBeenCalled();
+				press(hub, ENTER); // keep the preselected level
+				expect(onAssign).toHaveBeenCalledTimes(1);
+				expect(onCancel).toHaveBeenCalledTimes(1);
+			});
+
+			test("Esc on the thinking strip keeps the assignment and closes the hub", () => {
+				const { hub, onAssign, onCancel } = createHub([GPT_55], { scoped: true, hubOptions: quick });
+				press(hub, ENTER, ENTER, ESC);
+				expect(onAssign).toHaveBeenCalledTimes(1);
+				expect(onCancel).toHaveBeenCalledTimes(1);
+			});
+
+			test("a changed thinking level is applied before the hub closes", async () => {
+				const change = Promise.withResolvers<boolean>();
+				let calls = 0;
+				const onAssign = vi.fn(() => (++calls === 1 ? true : change.promise));
+				const { hub, onCancel } = createHub([GPT_55], {
+					scoped: true,
+					hubOptions: quick,
+					callbacks: { onAssign },
+				});
+				press(hub, ENTER, ENTER, RIGHT, ENTER); // inherit → xhigh, confirm
+				expect(onAssign).toHaveBeenCalledTimes(2);
+				expect(onCancel).not.toHaveBeenCalled();
+				change.resolve(true);
+				await change.promise;
+				await Promise.resolve();
+				expect(onCancel).toHaveBeenCalledTimes(1);
+			});
+
+			test("a rejected assignment keeps the hub open", async () => {
+				const assignmentResult = Promise.withResolvers<boolean>();
+				const onAssign = vi.fn(() => assignmentResult.promise);
+				const { hub, onCancel } = createHub([GPT_55], {
+					scoped: true,
+					hubOptions: quick,
+					callbacks: { onAssign },
+				});
+				press(hub, ENTER, ENTER);
+				assignmentResult.resolve(false);
+				await assignmentResult.promise;
+				await Promise.resolve();
+				expect(onCancel).not.toHaveBeenCalled();
+				expectText(footer(hub), [], ["xhigh"]);
+			});
+
+			test("a model without a thinking ladder closes the hub right after assignment", () => {
+				const { hub, onAssign, onCancel } = createHub([makeModel("test", "plain-chat-model")], {
+					scoped: true,
+					hubOptions: quick,
+				});
+				press(hub, ENTER, ENTER);
+				expect(onAssign).toHaveBeenCalledTimes(1);
+				expect(onCancel).toHaveBeenCalledTimes(1);
+			});
+
+			test("a model that cannot fill default still opens the role strip", () => {
+				const { hub, onAssign, onCancel } = createHub([STT], { scoped: true, hubOptions: quick });
+				press(hub, ENTER, ENTER);
+				expect(onAssign).not.toHaveBeenCalled();
+				expectText(footer(hub), ["dictation"]);
+				expect(onCancel).not.toHaveBeenCalled();
+			});
+
+			test("the Enter hint reads set default only with the option on", () => {
+				const on = createHub([GPT_55], { scoped: true, hubOptions: quick }).hub;
+				const off = createHub([GPT_55], { scoped: true }).hub;
+				press(on, ENTER); // sidebar → model list, where Enter acts on a model
+				press(off, ENTER);
+				expect(footer(on)).toContain("set default");
+				expect(footer(off)).toContain("assign roles");
+			});
+
+			test("Roles-view thinking edits do not close the hub", () => {
+				const settings = { modelRoles: { default: "openai/gpt-5.5" } };
+				const { hub, onCancel } = createHub([GPT_55], { scoped: true, settings, hubOptions: quick });
+				press(hub, UP, ENTER, "t"); // All models → Roles → rows → thinking strip
+				expectText(footer(hub), ["xhigh"]);
+				press(hub, ESC);
+				expect(onCancel).not.toHaveBeenCalled();
+			});
+
+			test("project storage: the scope strip keeps the one-step flow and the hub closes after thinking", () => {
+				const settings = { modelRoleStorage: "project" };
+				const { hub, onAssign, onCancel } = createHub([GPT_55], { scoped: true, settings, hubOptions: quick });
+				press(hub, ENTER, ENTER); // pick: scope strip, nothing assigned yet
+				expect(onAssign).not.toHaveBeenCalled();
+				expectText(footer(hub), ["project", "global"]);
+				press(hub, ENTER); // project scope
+				expect(assignment(onAssign)).toMatchObject({ role: "default", scope: "project" });
+				expectText(footer(hub), ["xhigh"]);
+				expect(onCancel).not.toHaveBeenCalled();
+				press(hub, ENTER); // keep the preselected level
+				expect(onCancel).toHaveBeenCalledTimes(1);
+			});
+
+			test("project storage: Esc on the scope strip backs out to the list without assigning or closing", () => {
+				const settings = { modelRoleStorage: "project" };
+				const { hub, onAssign, onCancel } = createHub([GPT_55], { scoped: true, settings, hubOptions: quick });
+				press(hub, ENTER, ENTER, ESC);
+				expect(onAssign).not.toHaveBeenCalled();
+				expect(onCancel).not.toHaveBeenCalled();
+				expectText(footer(hub), [], ["global"]);
+				press(hub, ENTER); // the list is still live: picking again reopens the scope strip
+				expectText(footer(hub), ["global"]);
+			});
 		});
 
 		// #21016: the strip resolved level glyphs from the unicode table, ignoring the theme's preset.

@@ -25,6 +25,7 @@
 - `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
 - In Tern, the `/model` hub's `Set icon` (F7) on a provider Tern has no logo for picks the mark its pickers show: an icon, another provider's logo, or a picture file (PNG, JPEG, GIF, WebP, BMP, ICO) scaled to a square. The choice is saved under `providerIcons` in `models.yml`. With `composer.providerIcon` on, the provider's icon (that pick, else Tern's logo) leads the model name in Tern's composer bar.
 - In Tern, the model switcher (alt+p) shows a Frontier card beside the sheet when the window has room: your reachable models plotted by list price ($/M, log scale) against intelligence, dot size by speed, one dot per model however many providers reach it. A line runs through the models no other beats on both price and intelligence, the smartest, cheapest and fastest are tagged, and clicking a dot highlights that model in the list. The card follows the provider rail and hides for `@` quick roles.
+- Added `modelHub.quickPick` (Settings → Model → One-Step Model Picker): in `/model`, Enter on a model sets it as the `default` role and the hub closes after the thinking choice, instead of walking the role strip and staying open ([#14479](https://github.com/can1357/oh-my-pi/pull/14479) by [@lockwo](https://github.com/lockwo)).
 
 ### Changed
 

@@ -89,6 +89,12 @@ export interface StripChip {
 	readonly scope?: ModelRoleSelectionScope;
 }
 
+/**
+ * Where the hub lands once an assignment's follow-up strips finish: back on the
+ * model list, on the Roles view, or closed (the `quickPick` one-step flow).
+ */
+export type StripLanding = "list" | "roles" | "close";
+
 /** The footer strip: chips to pick from, or a name field. */
 export type StripState =
 	| {
@@ -100,8 +106,8 @@ export type StripState =
 			/** A thinking strip editing a fallback-chain entry instead of a role. */
 			fallbackIndex?: number;
 			scope?: ModelRoleSelectionScope;
-			/** Land back on the Roles view when a scope or thinking strip closes. */
-			returnToRoles: boolean;
+			/** Where to land when a scope or thinking strip finishes. */
+			after: StripLanding;
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
 	  }
@@ -258,6 +264,7 @@ export class ModelHubState {
 	#scheduledRefreshes = new Map<string, Timer>();
 	#pendingCredentialRefreshes = new Set<string>();
 	#currentSelector: string | undefined;
+	#quickPick: boolean;
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
 
@@ -273,6 +280,7 @@ export class ModelHubState {
 		this.callbacks = callbacks;
 		this.#scopedModels = scopedModels;
 		this.#currentSelector = options.currentSelector;
+		this.#quickPick = options.quickPick === true;
 		this.#rows = options.terminalRows ?? (() => 40);
 		this.browser = new ModelBrowserState(source, {
 			emptyText: () => this.emptyStateMessage(),
@@ -397,6 +405,11 @@ export class ModelHubState {
 
 	get scoped(): boolean {
 		return this.#scopedModels.length > 0;
+	}
+
+	/** One-step `/model`: Enter on a model assigns `default` directly. */
+	get quickPick(): boolean {
+		return this.#quickPick;
 	}
 
 	get currentSelector(): string | undefined {
@@ -1060,10 +1073,12 @@ export class ModelHubState {
 			const target = this.#assigning;
 			if (target) {
 				this.#assigning = null;
-				if (target.kind === "role") this.#assignRole(item, target.role, true);
+				if (target.kind === "role") this.#assignRole(item, target.role, "roles");
 				else if (target.kind === "fallbackKey") this.#openFallbackKeyStrip(item);
 				else this.#commitFallback(item, target);
-			} else this.#openRoleStrip(item);
+			} else if (this.#quickPick && this.source.getRoleInfo("default").accepts(item.model))
+				this.#assignRole(item, "default", "close");
+			else this.#openRoleStrip(item);
 			this.#bump();
 		});
 	}
@@ -1114,7 +1129,7 @@ export class ModelHubState {
 	}
 
 	/** Persist `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
-	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean, scope?: ModelRoleSelectionScope): void {
+	#assignRole(item: ModelBrowserItem, role: string, after: StripLanding, scope?: ModelRoleSelectionScope): void {
 		if (this.source.modelRoleStorage === "project" && scope === undefined) {
 			this.#strip = {
 				kind: "scope",
@@ -1125,7 +1140,7 @@ export class ModelHubState {
 					{ label: "global", action: "scope", scope: "global" },
 				],
 				index: 0,
-				returnToRoles,
+				after,
 			};
 			return;
 		}
@@ -1140,13 +1155,10 @@ export class ModelHubState {
 			this.#committed = { selector: item.selector, role, scope };
 			this.#sync();
 			if (supported.length === 0) {
-				if (returnToRoles) {
-					this.#setActiveEntry("roles");
-					this.#focus = "list";
-				}
+				this.#land(after);
 				return;
 			}
-			this.#openThinkingStrip(item, role, returnToRoles, scope, level);
+			this.#openThinkingStrip(item, role, after, scope, level);
 		});
 	}
 
@@ -1198,13 +1210,13 @@ export class ModelHubState {
 		}
 		// `retry-fallback` appends to the default chain: only models `default` accepts.
 		if (this.source.getRoleInfo("default").accepts(item.model)) chips.push({ label: "fallback", action: "fallback" });
-		this.#strip = { kind: "role", item, chips, index: 0, returnToRoles: false };
+		this.#strip = { kind: "role", item, chips, index: 0, after: "list" };
 	}
 
 	#openThinkingStrip(
 		item: ModelBrowserItem,
 		role: string,
-		returnToRoles: boolean,
+		after: StripLanding,
 		scope?: ModelRoleSelectionScope,
 		committed?: ConfiguredThinkingLevel,
 	): void {
@@ -1222,7 +1234,7 @@ export class ModelHubState {
 			scope,
 			chips: thinkingChips(options),
 			index: at >= 0 ? at : 0,
-			returnToRoles,
+			after,
 			initialThinkingLevel: current,
 		};
 	}
@@ -1274,7 +1286,7 @@ export class ModelHubState {
 			fallbackIndex: row.chainIndex,
 			chips: thinkingChips(options),
 			index: Math.max(0, options.indexOf(current)),
-			returnToRoles: true,
+			after: "roles",
 		};
 	}
 
@@ -1295,12 +1307,33 @@ export class ModelHubState {
 		if (at >= 0) this.#roleIndex = at;
 	}
 
-	#closeStrip(): void {
+	/** Leave the strip chain: back to the list, the Roles view, or the whole hub. */
+	#land(after: StripLanding): void {
+		switch (after) {
+			case "close":
+				this.callbacks.onCancel();
+				return;
+			case "roles":
+				this.#setActiveEntry("roles");
+				this.#focus = "list";
+				return;
+			case "list":
+				return;
+		}
+	}
+
+	/**
+	 * Close the strip. A thinking strip finishing a quick-pick flow also closes the hub, unless
+	 * `keepHubOpen` (the change is still being applied). Esc on a quick-pick scope strip backs out
+	 * to the model list: nothing was assigned yet.
+	 */
+	#closeStrip(options?: { keepHubOpen?: boolean }): void {
 		const strip = this.#strip;
 		this.#strip = null;
-		if ((strip?.kind === "scope" || strip?.kind === "thinking") && strip.returnToRoles) {
-			this.#setActiveEntry("roles");
-			this.#focus = "list";
+		if (strip?.kind === "thinking") {
+			if (strip.after !== "close" || !options?.keepHubOpen) this.#land(strip.after);
+		} else if (strip?.kind === "scope" && strip.after === "roles") {
+			this.#land("roles");
 		}
 	}
 
@@ -1314,7 +1347,7 @@ export class ModelHubState {
 			case "assign":
 				if (chip.role) {
 					this.#strip = null;
-					this.#assignRole(strip.item, chip.role, false, chip.scope);
+					this.#assignRole(strip.item, chip.role, "list", chip.scope);
 				}
 				break;
 			case "unassign": {
@@ -1351,7 +1384,7 @@ export class ModelHubState {
 			case "scope":
 				if (strip.role && chip.scope) {
 					this.#strip = null;
-					this.#assignRole(strip.item, strip.role, strip.returnToRoles, chip.scope);
+					this.#assignRole(strip.item, strip.role, strip.after, chip.scope);
 				}
 				break;
 			case "thinking": {
@@ -1369,8 +1402,11 @@ export class ModelHubState {
 						strip.item.selector,
 						strip.scope,
 					);
-					this.#closeStrip();
-					this.#finishAssignment(result, () => this.#sync());
+					this.#closeStrip({ keepHubOpen: true });
+					this.#finishAssignment(result, () => {
+						this.#sync();
+						if (strip.after === "close") this.#land("close");
+					});
 				} else this.#closeStrip();
 				break;
 			}
@@ -1416,7 +1452,7 @@ export class ModelHubState {
 				{ label: `for ${item.model.provider}/*`, action: "fallbackProvider" },
 			],
 			index: 0,
-			returnToRoles: false,
+			after: "list",
 		};
 	}
 
@@ -1871,7 +1907,7 @@ export class ModelHubState {
 			case "thinking":
 				if (role) {
 					const target = this.roleThinkingTarget(role);
-					if (target) this.#openThinkingStrip(target.item, role, true, target.scope);
+					if (target) this.#openThinkingStrip(target.item, role, "roles", target.scope);
 				} else if (row?.kind === "fallback") this.#openFallbackThinkingStrip(row);
 				return;
 		}

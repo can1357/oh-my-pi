@@ -391,7 +391,7 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 	const refresh = entry.kind === "provider" ? ` · ${keyLabel(theme, "f5")} refresh` : "";
 	if (hub.focus === "scope")
 		return `${enterRight} models · ${upDown} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
-	return `${enter} assign roles · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
+	return `${enter} ${hub.quickPick ? "set default" : "assign roles"} · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
 }
 
 /** The open strip's footer row (and its chips' columns). */
