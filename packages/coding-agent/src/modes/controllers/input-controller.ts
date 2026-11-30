@@ -649,7 +649,8 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.history.search")) {
-			this.ctx.showHistorySearch();
+			// The search takes the composer's place, which would close the dialog holding it.
+			if (!this.ctx.editorAreaDialogOpen()) this.ctx.showHistorySearch();
 			return true;
 		}
 		if (km.matches(key, "app.editor.external")) {

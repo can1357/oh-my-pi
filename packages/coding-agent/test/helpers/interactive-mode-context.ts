@@ -302,6 +302,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) =>
 			shell.overlays.show(factory, options),
 		),
+		editorAreaDialogOpen: vi.fn(() => false),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncExtensionLinks: vi.fn(),
