@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
+import { isListedUnderOwnPrefix, prefixedEffortRouting, underPrefix } from "./discovery/listed-wire-id";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -11,6 +12,7 @@ import {
 	isBundledModelSlice,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
+import { toModelSpec } from "./provider-models/bundled-references";
 import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
@@ -688,10 +690,38 @@ async function mergeDynamicModels<TApi extends Api>(
 		}
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
-		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) return;
+		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) {
+			// The runner keeps its route and fields, but the endpoint listed the model under
+			// its provider's own prefix, so the runner is sent under that prefix too.
+			// A cached runner already sent that way (its own id or an alias's) stays as it is.
+			if (isListedUnderOwnPrefix(dynamicModel)) {
+				const prefix = `${existingModel.provider}/`;
+				if (!(existingModel.requestModelId ?? existingModel.id).startsWith(prefix)) {
+					merged.set(dynamicModel.id, sentUnderOwnPrefix(existingModel));
+				}
+			}
+			return;
+		}
 		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
 	});
 	return Array.from(merged.values());
+}
+
+/**
+ * `model` sent under its provider's own prefix: its wire id (its own id, or the id an
+ * authored alias sends) and each routed effort id take the prefix the endpoint listed.
+ */
+function sentUnderOwnPrefix<TApi extends Api>(model: Model<TApi>): Model<TApi> {
+	const prefix = `${model.provider}/`;
+	// Rebuilt from spec stage, so the sparse authored compat stays sparse.
+	const spec = toModelSpec(model);
+	const routing = spec.thinking?.effortRouting;
+	return buildModel({
+		...spec,
+		requestModelId: underPrefix(spec.requestModelId ?? spec.id, prefix),
+		...(spec.thinking &&
+			routing && { thinking: { ...spec.thinking, effortRouting: prefixedEffortRouting(routing, prefix) } }),
+	});
 }
 
 /**

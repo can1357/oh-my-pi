@@ -11,6 +11,7 @@ import {
 	STANDARD_SAMPLING_PARAMETERS,
 } from "../types";
 import { discoveryFetch } from "../utils";
+import { ListingRoster } from "./own-prefix";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -100,7 +101,7 @@ export async function fetchGeminiModels(
 	const bundledById = new Map(
 		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
 	);
-	const modelsById = new Map<string, ModelSpec<"google-generative-ai">>();
+	const roster = new ListingRoster<"google-generative-ai">("google");
 	const seenTokens = new Set<string>();
 	let nextPageToken: string | undefined;
 
@@ -134,10 +135,8 @@ export async function fetchGeminiModels(
 		}
 
 		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById);
-			if (model) {
-				modelsById.set(model.id, model);
-			}
+			const listedId = normalizeModelId(item.name);
+			if (listedId) roster.add(listedId, id => normalizeModel(item, id, baseUrl, bundledById));
 		}
 
 		const token = normalizePageToken(parsed.nextPageToken);
@@ -151,7 +150,7 @@ export async function fetchGeminiModels(
 		nextPageToken = token;
 	}
 
-	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function buildModelsUrl(baseUrl: string, pageSize: number, pageToken?: string): URL {
@@ -191,13 +190,10 @@ function normalizePageToken(value: unknown): string | undefined {
 
 function normalizeModel(
 	item: GeminiModelListItem,
+	id: string,
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
 ): ModelSpec<"google-generative-ai"> | null {
-	const id = normalizeModelId(item.name);
-	if (!id) {
-		return null;
-	}
 	if (!supportsTextGeneration(item.supportedGenerationMethods)) {
 		return null;
 	}

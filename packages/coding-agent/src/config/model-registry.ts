@@ -4046,45 +4046,7 @@ export class ModelRegistry {
 				...(fetchVendorModels && {
 					fetchDynamicModels: async signal => {
 						const models = await fetchVendorModels(signal);
-						if (!models) return null;
-						const ownPrefix = `${descriptor.providerId}/`;
-						const bundled = getBundledModels(descriptor.providerId);
-						// A provider whose own catalog ids carry its name (`nvidia/...`)
-						// lists them that way on purpose: only the family filter applies.
-						if (bundled.some(row => row.id.startsWith(ownPrefix))) {
-							return models.filter(model => providerOwnsModelId(descriptor.providerId, model.id));
-						}
-						// A proxy may list a model under the provider's own prefix
-						// (`anthropic/claude-opus-5-5`) as well as bare, so a redirected
-						// entry must not offer a doubled `anthropic/anthropic/...`
-						// selector. A prefixed row is dropped when a bare discovered row
-						// carries the same id. When the prefixed row is the only listing
-						// of a catalog model, it becomes that model's bundled row at the
-						// discovered endpoint: the manager maps a discovered id with
-						// text-only metadata and the id for its name, which would replace
-						// the bundled row (its real name and image input), and an
-						// authoritative roster prunes every model it does not list. A
-						// renamed row still sends the id the endpoint listed.
-						const bundledById = new Map(bundled.map(row => [row.id, row] as const));
-						const bareIds = new Set(
-							models.filter(model => !model.id.startsWith(ownPrefix)).map(model => model.id),
-						);
-						const seen = new Set<string>();
-						return models.flatMap(model => {
-							const prefixed = model.id.startsWith(ownPrefix);
-							const id = prefixed ? model.id.slice(ownPrefix.length) : model.id;
-							if (!providerOwnsModelId(descriptor.providerId, id) || seen.has(id)) return [];
-							if (prefixed && bareIds.has(id)) return [];
-							seen.add(id);
-							if (!prefixed) return [model];
-							const requestModelId = model.requestModelId ?? model.id;
-							const catalogRow = bundledById.get(id);
-							return [
-								catalogRow
-									? { ...toModelSpec(catalogRow), baseUrl: model.baseUrl, requestModelId }
-									: { ...model, id, requestModelId },
-							];
-						});
+						return models && models.filter(model => providerOwnsModelId(descriptor.providerId, model.id));
 					},
 				}),
 			};
