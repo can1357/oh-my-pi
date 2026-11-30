@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/pause` now shows “ready to suspend” when `vibe_wait` is only waiting on paused workers and no other work is active ([#21143](https://github.com/can1357/oh-my-pi/pull/21143) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
