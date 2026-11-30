@@ -2,10 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added OS process containment through MXC (seatbelt, bubblewrap, processcontainer): `sandboxSupport()`, `sandboxDiscoverPaths(env)` and `SandboxProcess.spawn()` run an argv under read-write/read-only/denied path lists with an `allow`, `deny` or loopback-`proxy` network; `SandboxSupport.networkMissing`/`networkReason` explain unavailable network modes ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added `VcsCommitOptions.hookRunner` (runs a commit's hooks in place of the host) and `setRepoGuard()` in `@oh-my-pi/pi-natives/vcs` (refuses git operations on a repository with a `Refused` `VcsError`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
 ### Changed
 
 - x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.
 - `highlightCode` now uses bat's set of about 220 grammars plus Stencil's (adding Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly, among others).
+- Git operations no longer follow symlinks planted in `.git` in place of `HEAD`, refs, the commit message or worktree and submodule entries, and return only commit ids present in the repository ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ### Removed
 
@@ -14,6 +20,7 @@
 ### Fixed
 
 - Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- The native addon loader ignores `PI_NATIVES_DIR`, `XDG_DATA_HOME` and `LOCALAPPDATA` from a project's dotenv files ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ## [19.4.0] - 2026-11-30
 

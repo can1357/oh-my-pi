@@ -8,7 +8,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { VcsCommitHookSession, VcsGitRepo, VcsReconciledCommit } from "@oh-my-pi/pi-natives";
+import type { VcsCommitHookSession, VcsCommitOptions, VcsGitRepo, VcsReconciledCommit } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { shortenPath } from "../../utils/render-utils";
 import { assertNotColocatedJj, type Draft, type SelectedChange } from "./draft";
@@ -115,6 +115,8 @@ export async function commitSelection(
 		agent: JournalAgent;
 		hookSession?: VcsCommitHookSession;
 		signal?: AbortSignal;
+		/** Starts the commit hooks in place of the native spawn (the OS sandbox's contained spawn). */
+		hookRunner?: VcsCommitOptions["hookRunner"];
 	},
 ): Promise<CommitOutcome> {
 	const changes = draft.selection();
@@ -191,6 +193,7 @@ export async function commitSelection(
 						amend: request.amend ?? false,
 						noVerify: request.noVerify ?? false,
 						hookSession: context.hookSession,
+						hookRunner: context.hookRunner,
 					},
 					joined,
 					context.signal,

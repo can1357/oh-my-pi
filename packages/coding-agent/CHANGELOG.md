@@ -2,21 +2,34 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Rust SDK: `SessionState` and `BashResult` struct literals need `sandbox: None` ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- A project `.env` can no longer set the names that choose omp's config or natives dir (`PI_CONFIG_FILES`, agent/config dirs, profile, XDG roots); set them in your shell or omp's own `.env` ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+
 ### Added
 
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
+- Added an opt-in OS sandbox (seatbelt on macOS, bubblewrap on Linux, processcontainer on Windows) for `bash`, eval cells, the file tools, `read`'s binary analysis, eval's `dsm`, extension and hook commands, opted-in MCP and language servers, and the `browser` helper's Chromium: writes stay in the workspace, secret stores are unreadable, and the network is off, open, or allowlisted through an egress proxy that `read`, `grep` and `ast_grep` web reads follow too. Configure it with `/sandbox`, `sandbox.*` settings (a project can only tighten them) or `PI_SANDBOX=1`; `omp --smoke-test` checks it (see `docs/sandbox.md`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- With the sandbox on, git config and hooks and the project config omp loads (`.omp/`, `.claude/`, `.mcp.json`, …) are read-only to sandboxed commands; one they create or replace is ignored until you trust it in `/sandbox`, and the eval `commit` helper runs commit hooks contained ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added the `sandbox_request` tool: a sandbox refusal names the path, host or host-side action the agent can ask for; RPC clients can read and edit the sandbox, answer its prompts and revoke grants (see `docs/rpc.md#sandbox`) ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- Added the `/sandbox` panel (terminal and Tern), the sandbox access dialog, the `sandbox_request` tool card, and a `sandboxed` badge with blocked-host and likely-denial notes on bash and eval cards ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ### Changed
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
+- Approval modes now gate `read` and search URLs on `192.0.0.0/24`, `198.18.0.0/15` and the TEST-NET ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) like other non-public addresses ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- omp's own git no longer follows symlinks planted in `.git` in place of `HEAD`, refs, the commit message file or worktree entries, and treats a ref to a missing object as unresolved ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ### Fixed
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
+- On Windows, a cancelled JavaScript eval cell keeps the output it printed just before the cancel, and a hung Python probe no longer delays backend discovery ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
+- A config file that fails validation now prints one `Error:` line naming the file and setting instead of a stack trace ([#18701](https://github.com/can1357/oh-my-pi/pull/18701) by [@apoc](https://github.com/apoc))
 
 ## [19.4.0] - 2026-11-30
 

@@ -1,8 +1,8 @@
 import * as path from "node:path";
 import * as vm from "node:vm";
-import { $which } from "@oh-my-pi/pi-utils";
 import { type Document, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
+import { TEST_PYTHON } from "./python";
 
 /** One NDJSON frame the Python eval runner writes to stdout. */
 export interface RunnerFrame {
@@ -15,7 +15,7 @@ export interface RunnerFrame {
 	evalue?: string;
 }
 
-export const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
+export const pythonPath = TEST_PYTHON ?? "python";
 const runnerPath = path.resolve(import.meta.dir, "../../src/eval/py/runner.py");
 const repoRoot = path.resolve(import.meta.dir, "../../../..");
 
