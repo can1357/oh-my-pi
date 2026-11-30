@@ -42,12 +42,12 @@ export interface TabStrip {
 export function tabBar(
 	theme: Theme,
 	tabs: readonly TabStripItem[],
-	active: string | undefined,
+	active: string | number | undefined,
 	width: number,
 	hover?: string,
 ): TabStrip {
 	const max = Math.max(1, width);
-	const activeIndex = tabs.findIndex(tab => tab.id === active);
+	const activeIndex = typeof active === "number" ? active : tabs.findIndex(tab => tab.id === active);
 	const style = (tab: TabStripItem, index: number, text: string): string => {
 		if (tab.muted) return theme.fg("dim", text);
 		if (index === activeIndex) return theme.style("strong", theme.bg("selectedBg", theme.fg("text", text)));

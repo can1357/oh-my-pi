@@ -107,7 +107,9 @@ export function workingLabel(spec: WorkingSpec): string {
 /** The line a text terminal shows at wall time `now`. */
 export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: string) => string): string {
 	const variant = spec.variant;
-	const cancel = spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
+	// Only a maintenance line names the cancel key; the working look draws the key as its glyph.
+	const cancel =
+		variant === undefined || spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
 		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;

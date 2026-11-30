@@ -1,18 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import {
 	applyStealthPatches,
 	buildStealthInjectionScriptForTest,
 	closeLaunchedBrowser,
-	type LaunchHeadlessResult,
 	launchHeadlessBrowser,
 	STEALTH_SCRIPTS,
 	type StealthState,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import type { Server } from "bun";
-import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "../chromium-probe";
-
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+import { browserFixture } from "../../helpers/Ucodingagen15";
 
 /** The locale patch alone, and the bootstrap with no patch for the raw native control. */
 const PATCH = buildStealthInjectionScriptForTest([STEALTH_SCRIPTS.locale]);
@@ -178,198 +173,89 @@ const NATIVE_SHAPE = {
 	instanceOf: true,
 };
 
-let server: Server<undefined> | undefined;
-let launched: LaunchHeadlessResult | undefined;
-
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch(request) {
-			const url = new URL(request.url);
-			switch (url.pathname) {
-				case "/echo":
-					return Response.json({ acceptLanguage: request.headers.get("accept-language") });
-				case "/worker.js":
-					return new Response(
-						"postMessage({ language: navigator.language, languages: navigator.languages.join(',') });",
-						{ headers: { "content-type": "text/javascript" } },
-					);
-				default:
-					return new Response("<!doctype html><title>locale</title>", {
-						headers: { "content-type": "text/html" },
-					});
-			}
-		},
-	});
-	launched = await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
-}, 60_000);
-
-afterAll(async () => {
-	if (launched) await closeLaunchedBrowser(launched);
-	server?.stop(true);
+const fixture = browserFixture({
+	args: [...HOST_ARGS],
+	route(request) {
+		const url = new URL(request.url);
+		switch (url.pathname) {
+			case "/echo":
+				return Response.json({ acceptLanguage: request.headers.get("accept-language") });
+			case "/worker.js":
+				return new Response(
+					"postMessage({ language: navigator.language, languages: navigator.languages.join(',') });",
+					{ headers: { "content-type": "text/javascript" } },
+				);
+			default:
+				return new Response("<!doctype html><title>locale</title>", {
+					headers: { "content-type": "text/html" },
+				});
+		}
+	},
 });
 
-/** Opens a page with the chosen bootstrap preloaded, then probes it in the main world. */
-async function probe(scripts: string): Promise<LocaleReport> {
-	if (!launched || !server) throw new Error("browser not ready");
-	const page: Page = await launched.browser.newPage();
-	try {
-		await page.evaluateOnNewDocument(scripts);
-		await page.goto(server.url.href);
-		return (await page.evaluate(PROBE)) as LocaleReport;
-	} finally {
-		await page.close();
-	}
-}
+const probe = (scripts: string) => fixture.probe<LocaleReport>(PROBE, [scripts]);
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("stealth locale patch", () => {
-	it("presents the claimed language and languages where the browser reports the host's", async () => {
-		const control = await probe(CONTROL);
+describe.skipIf(!fixture.available)("stealth locale patch", () => {
+	it("changes page locale without shadowing the navigator or altering other realms", async () => {
+		const native = await probe(CONTROL);
 		const patched = await probe(PATCH);
-
-		// The launch flags put the host's accept language in front; the patch is what changes it.
-		expect(control.language).toBe("fr-FR");
-		expect(control.languages).toEqual(HOST_LANGUAGES);
-		expect(patched.language).toBe("en-US");
-		expect(patched.languages).toEqual(CLAIMED_LANGUAGES);
-
-		// Replacing the accessor keeps it on `Navigator.prototype` and leaves no own shadow and no
-		// change to the prototype chain or `instanceof`.
-		for (const report of [control, patched]) {
-			expect(report.prototype).toBe(true);
-			expect(report.instanceOf).toBe(true);
-			expect(report.ownLanguage).toBe(false);
-			expect(report.ownLanguages).toBe(false);
-			expect(report.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
-		}
-	}, 30_000);
-
-	it("keeps the native accessor descriptor, name and length and masks the replacements", async () => {
-		const control = await probe(CONTROL);
-		const patched = await probe(PATCH);
-
-		for (const report of [control, patched]) {
-			expect(report.languageGetter).not.toBeNull();
-			expect(report.languagesGetter).not.toBeNull();
-			// The getters stay ordinary functions with native metadata and the native attributes.
-			expect(report.languageGetter).toMatchObject({
-				...NATIVE_SHAPE,
-				pageSource: "function get language() { [native code] }",
-			});
-			expect(report.languagesGetter).toMatchObject({
-				...NATIVE_SHAPE,
-				name: "get languages",
-				pageSource: "function get languages() { [native code] }",
-			});
-			// The attributes are the ones the pristine realm still holds for the same accessor.
-			expect(report.languageGetter).toMatchObject({
-				enumerable: report.nativeLanguageGetter?.enumerable,
-				configurable: report.nativeLanguageGetter?.configurable,
-				name: report.nativeLanguageGetter?.name,
-				length: report.nativeLanguageGetter?.length,
-			});
-			expect(report.languagesGetter).toMatchObject({
-				enumerable: report.nativeLanguagesGetter?.enumerable,
-				configurable: report.nativeLanguagesGetter?.configurable,
-				name: report.nativeLanguagesGetter?.name,
-				length: report.nativeLanguagesGetter?.length,
-			});
-		}
-
-		// An untouched page agrees with the pristine realm on the native source.
-		expect(control.languageGetter?.pristineSource).toBe(control.nativeLanguageGetter?.pristineSource);
-		expect(control.languagesGetter?.pristineSource).toBe(control.nativeLanguagesGetter?.pristineSource);
-
-		// Open tell shared with every JavaScript-defined replacement: a pristine realm's own
-		// `toString` bypasses the page registry and prints the literal source.
-		expect(patched.languageGetter?.pristineSource).toBe("function get language() { [native code] }");
-		expect(patched.languagesGetter?.pristineSource).toBe("function get languages() { [native code] }");
-		expect(patched.nativeLanguageGetter?.pristineSource).toBe("function get language() { [native code] }");
-
-		// Open tell: a native accessor rejects a foreign receiver with `TypeError: Illegal
-		// invocation`; the replacement getters ignore `this`.
-		expect({ language: control.languageOnPlainReceiver, languages: control.languagesOnPlainReceiver }).toEqual({
-			language: "TypeError",
-			languages: "TypeError",
-		});
-		expect({ language: patched.languageOnPlainReceiver, languages: patched.languagesOnPlainReceiver }).toEqual({
+		expect(native).toMatchObject({ language: "fr-FR", languages: HOST_LANGUAGES });
+		expect(patched).toMatchObject({
 			language: "en-US",
-			languages: "en-US,en",
+			languages: CLAIMED_LANGUAGES,
+			prototype: true,
+			instanceOf: true,
+			ownLanguage: false,
+			ownLanguages: false,
+			intl: native.intl,
+			headerLanguages: HOST_LANGUAGES,
+			worker: native.worker,
 		});
-
-		// Open tell: native `navigator.languages` is frozen, sealed and cached; the patch returns a
-		// fresh mutable array on every access.
-		expect({
-			frozen: control.languagesFrozen,
-			identity: control.languagesIdentity,
-			mutation: control.languagesMutation,
-		}).toEqual({
-			frozen: true,
-			identity: true,
-			mutation: "throw",
-		});
-		expect({
-			frozen: patched.languagesFrozen,
-			identity: patched.languagesIdentity,
-			mutation: patched.languagesMutation,
-		}).toEqual({
-			frozen: false,
-			identity: false,
-			mutation: 3,
-		});
+		expect(patched.intl.dateTimeLocale).toBe("en-US");
+		expect(native.worker).toEqual({ language: "fr-FR", languages: "fr-FR,fr" });
+		expect(patched.header).toStartWith("fr-FR,fr");
+		expect(patched.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
 	}, 30_000);
 
-	it("leaves Intl and Date on the host ICU locale, so they agree with the claim only when the host does", async () => {
-		const control = await probe(CONTROL);
+	it("keeps accessor metadata, while documenting foreign receiver and array behavior", async () => {
+		const native = await probe(CONTROL);
 		const patched = await probe(PATCH);
-
-		// `--accept-lang` does not move Chromium's ICU locale; `--lang=en-US` does. That is what
-		// makes the patched navigator and `Intl` agree here, and a host with a non-English UI
-		// locale would leave them disagreeing.
-		expect(control.intl).toEqual({
-			dateTimeLocale: "en-US",
-			numberLocale: "en-US",
-			number: "1,234.5",
-			dateTime: "1/1/1970",
-			dateToString: expect.stringContaining("Thu Jan 01 1970"),
+		for (const [property, name] of [
+			["languageGetter", "get language"],
+			["languagesGetter", "get languages"],
+		] as const) {
+			const source = `function ${name}() { [native code] }`;
+			expect(patched[property]).toEqual(native[property]);
+			expect(patched[property]).toMatchObject({ ...NATIVE_SHAPE, name, pageSource: source, pristineSource: source });
+		}
+		expect(native).toMatchObject({
+			languageOnPlainReceiver: "TypeError",
+			languagesOnPlainReceiver: "TypeError",
+			languagesFrozen: true,
+			languagesIdentity: true,
+			languagesMutation: "throw",
 		});
-		expect(patched.intl).toEqual(control.intl);
-		expect(patched.intl.dateTimeLocale).toBe(patched.language);
-	}, 30_000);
-
-	it("desyncs the echoed Accept-Language header and workers when injected without the launcher override", async () => {
-		const control = await probe(CONTROL);
-		const patched = await probe(PATCH);
-
-		// Natively the server, the page and the worker all agree on the host's list.
-		expect(control.header?.startsWith("fr-FR,fr")).toBe(true);
-		expect(control.headerLanguages).toEqual(control.languages);
-		expect(control.worker).toEqual({ language: "fr-FR", languages: "fr-FR,fr" });
-
-		// The patch alone does not touch the request header or worker navigators: they still report
-		// the host list while the page claims `en-US,en` (open tell; the launcher sets both).
-		expect(patched.header?.startsWith("fr-FR,fr")).toBe(true);
-		expect(patched.headerLanguages).toEqual(HOST_LANGUAGES);
-		expect(patched.headerLanguages).not.toEqual(patched.languages);
-		expect(patched.worker).toEqual(control.worker);
-		expect(patched.worker.languages).not.toBe(patched.languages.join(","));
+		expect(patched).toMatchObject({
+			languageOnPlainReceiver: "en-US",
+			languagesOnPlainReceiver: "en-US,en",
+			languagesFrozen: false,
+			languagesIdentity: false,
+			languagesMutation: 3,
+		});
 	}, 30_000);
 
 	it("is redundant under the launcher override, which keeps the header and navigator in step", async () => {
-		if (!server) throw new Error("server not ready");
 		const browser = await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
 		try {
 			const state: StealthState = { browserSession: null, override: null };
 			const page = await browser.browser.newPage();
 			await applyStealthPatches(browser.browser, page, state);
-			await page.goto(server.url.href);
+			await page.goto(fixture.url);
 			const first = (await page.evaluate(PROBE)) as LocaleReport;
 			await page.reload();
 			const reloaded = (await page.evaluate(PROBE)) as LocaleReport;
 			const other = await browser.browser.newPage();
-			await other.goto(server.url.href);
+			await other.goto(fixture.url);
 			const secondTab = (await other.evaluate(PROBE)) as LocaleReport;
 			await other.close();
 

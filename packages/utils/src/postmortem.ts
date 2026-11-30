@@ -311,6 +311,15 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 
 // CLI-owned main threads handle signals and fatal errors; workers handle exit only.
 let inspectorOpened = false;
+let debugSignalHandler: (() => Promise<void>) | undefined;
+
+/**
+ * Set what SIGUSR2 runs on a CLI-owned main thread (out-of-band debug actions such as
+ * `omp debug`); `undefined` clears it. A rejection is logged, never fatal.
+ */
+export function setDebugSignalHandler(handler: (() => Promise<void>) | undefined): void {
+	debugSignalHandler = handler;
+}
 
 /** Origin of an EPIPE raised by a process communication channel. */
 export type BrokenPipeSource = "ipc-send" | "stdio-write";
@@ -823,6 +832,14 @@ export function installProcessHandlers(): void {
 			inspector.open(undefined, undefined, false);
 			const url = inspector.url();
 			process.stderr.write(`Inspector opened: ${url}\n`);
+		})
+		.on("SIGUSR2", () => {
+			const handler = debugSignalHandler;
+			if (!handler) {
+				logger.warn("SIGUSR2 received but no debug signal handler is registered");
+				return;
+			}
+			handler().catch(err => logger.error("Debug signal handler failed", { err }));
 		})
 		.on("uncaughtException", async thrown => {
 			// Expected cleanup is safe globally; unrelated synchronous errors stay fatal.

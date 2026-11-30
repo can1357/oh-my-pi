@@ -88,6 +88,16 @@ function hostDaemon(endpoint: string): DaemonClient {
 	};
 }
 
+const CALL_RESULTS: Record<string, (params: unknown, status: HostStatus) => unknown> = {
+	view: params => ({ text: `view:${field(params, "kind")}:${field(params, "target") ?? ""}` }),
+	exec: () => ({ output: "printed\n", value: "42", error: "ValueError: preserved" }),
+	save: (_params, status) => ({ idb: status.idbPath }),
+	rename: params => ({ ea: 4096, old: "main", new: field(params, "name") }),
+	comment: () => ({ ea: 4096 }),
+	set_type: params => ({ ea: 4096, type: field(params, "decl") }),
+	make_function: () => ({ ea: 4096, name: "created" }),
+};
+
 /** Real connections and eval kernels; only backend computation and the daemon's unit routing are stand-ins. */
 async function fixture(maxTimeout = 0) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-dsm-prelude-"));
@@ -150,35 +160,8 @@ async function fixture(maxTimeout = 0) {
 					canceled.resolve();
 					return;
 				} else if (request.op === "call") {
-					switch (request.method) {
-						case "view":
-							result = {
-								text: `view:${field(request.params, "kind")}:${field(request.params, "target") ?? ""}`,
-							};
-							break;
-						case "exec":
-							if (field(request.params, "code") === "wait") {
-								waiting.resolve();
-								return;
-							}
-							result = { output: "printed\n", value: "42", error: "ValueError: preserved" };
-							break;
-						case "save":
-							result = { idb: status.idbPath };
-							break;
-						case "rename":
-							result = { ea: 4096, old: "main", new: field(request.params, "name") };
-							break;
-						case "comment":
-							result = { ea: 4096 };
-							break;
-						case "set_type":
-							result = { ea: 4096, type: field(request.params, "decl") };
-							break;
-						case "make_function":
-							result = { ea: 4096, name: "created" };
-							break;
-					}
+					if (request.method === "exec" && field(request.params, "code") === "wait") return waiting.resolve();
+					result = CALL_RESULTS[request.method]?.(request.params, status);
 				}
 				connection.send(JSON.stringify({ id: request.id, ok: true, result }));
 			},
@@ -320,41 +303,38 @@ describe("dsm host capability", () => {
 		expect(f.acquire).toHaveBeenCalledTimes(1);
 	});
 
-	it("keeps explicit slice selection and accepts existing IDA databases", async () => {
+	it("routes open paths by slice and backend, naming another backend's database owner", async () => {
 		const f = await fixture();
+		const noSlice = { arch: undefined, signal: undefined };
 		await f.invoke({ action: "open", path: "sample:@arm64e" });
 		expect(f.acquire).toHaveBeenLastCalledWith(f.session, "ida", f.binary, { arch: "arm64e", signal: undefined });
-		const databasePath = path.join(f.dir, "existing.i64");
-		await Bun.write(databasePath, "database");
+		for (const name of ["existing.i64", "existing.bndb"]) await Bun.write(path.join(f.dir, name), "database");
 		await f.invoke({ action: "open", path: "existing.i64" });
-		expect(f.acquire).toHaveBeenLastCalledWith(f.session, "ida", databasePath, {
-			arch: undefined,
-			signal: undefined,
-		});
-	});
-
-	it("rejects another backend's database file by naming its owner", async () => {
-		const f = await fixture();
-		const binjaDatabase = path.join(f.dir, "existing.bndb");
-		await Bun.write(binjaDatabase, "database");
-		await Bun.write(path.join(f.dir, "existing.i64"), "database");
-		await expect(f.invoke({ action: "open", path: "existing.bndb" })).rejects.toThrow(
-			"Binary Ninja database existing.bndb cannot be opened with the active IDA backend; set disassembler.backend to binja.",
-		);
-		f.setBackend("ghidra");
-		await expect(f.invoke({ action: "open", path: "existing.i64" })).rejects.toThrow(
-			"IDA database existing.i64 cannot be opened with the active Ghidra backend; set disassembler.backend to ida.",
-		);
-		f.setBackend("binja");
-		await expect(f.invoke({ action: "open", path: "existing.i64" })).rejects.toThrow(
-			"IDA database existing.i64 cannot be opened with the active Binary Ninja backend; set disassembler.backend to ida.",
-		);
-		expect(f.acquire).not.toHaveBeenCalled();
+		expect(f.acquire).toHaveBeenLastCalledWith(f.session, "ida", path.join(f.dir, "existing.i64"), noSlice);
+		const refusals = [
+			[
+				"ida",
+				"existing.bndb",
+				"Binary Ninja database existing.bndb cannot be opened with the active IDA backend; set disassembler.backend to binja.",
+			],
+			[
+				"ghidra",
+				"existing.i64",
+				"IDA database existing.i64 cannot be opened with the active Ghidra backend; set disassembler.backend to ida.",
+			],
+			[
+				"binja",
+				"existing.i64",
+				"IDA database existing.i64 cannot be opened with the active Binary Ninja backend; set disassembler.backend to ida.",
+			],
+		] as const;
+		for (const [backend, file, message] of refusals) {
+			f.setBackend(backend);
+			await expect(f.invoke({ action: "open", path: file })).rejects.toThrow(message);
+		}
+		expect(f.acquire).toHaveBeenCalledTimes(2);
 		await f.invoke({ action: "open", path: "existing.bndb" });
-		expect(f.acquire).toHaveBeenLastCalledWith(f.session, "binja", binjaDatabase, {
-			arch: undefined,
-			signal: undefined,
-		});
+		expect(f.acquire).toHaveBeenLastCalledWith(f.session, "binja", path.join(f.dir, "existing.bndb"), noSlice);
 	});
 
 	it("keeps closed references invalid across a reopen or host replacement", async () => {

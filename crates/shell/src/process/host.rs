@@ -350,9 +350,10 @@ impl crate::bash::Host for NativeHost {
 		let lineage = spec.lineage;
 		let spawned = self.spawner.spawn(spec).map(|child| -> Box<dyn ExtProc> {
 			// A callout's `KILL` reaches the externals its tree left running.
-			if let Some(extras) = &self.extras {
-				extras.spawns.record(lineage, child.pid());
-			}
+			let child = match &self.extras {
+				Some(extras) => extras.spawns.track(lineage, child),
+				None => child,
+			};
 			match &self.bridge {
 				Some((ctl, root)) => Box::new(SignalsOnExit { child, ctl: ctl.clone(), root: *root }),
 				None => child,

@@ -57,6 +57,7 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// A Refuseless key lists its account's private models and bills its
 	// account rates, and discovery is authoritative.
 	refuseless: true,
+	verda: true,
 };
 
 /**
@@ -232,7 +233,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "otari":
 		case "arkanecloud":
 		case "bifrost":
-		case "refuseless": {
+		case "refuseless":
+		case "verda": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
@@ -271,8 +273,11 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// snapshots must not survive the switch to scoped discovery. Bump the
 			// version whenever the LiteLLM mappers change, or warm caches keep
 			// serving pre-change rows for the full TTL (rich-v1…v14 history in git).
+			// scoped-v2: rows cached before `reasoning_effort_levels` was read.
+			// scoped-v3: rows cached with `/model_group/info`'s defaulted
+			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
-			return `litellm:scoped-v1:${Bun.hash(scope).toString(36)}`;
+			return `litellm:scoped-v3:${Bun.hash(scope).toString(36)}`;
 		}
 		case "gmi-cloud":
 		case "siliconflow":

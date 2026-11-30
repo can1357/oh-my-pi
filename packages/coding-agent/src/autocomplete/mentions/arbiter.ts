@@ -7,6 +7,8 @@
  * - **Smart auto-switching**: once another category clearly wins (e.g. `@opus`
  *   has strong model matches and no strong file match, or `@m:`/`^`/`#123`
  *   explicitly locks a scope), that category takes over cleanly at full depth.
+ * - **Budgets only for mixes**: a list one category owns (a lock, a clear winner, Files alone) holds
+ *   everything its source returned, for the picker to scroll through; only mixed lists are cut short.
  * - **Scopes**: every registered category is a scope of the palette's scope bar. A mention is in
  *   one only when its syntax says so (`@m:`, `^`, `#123`, a path, the files lock): a clear winner
  *   takes the list over without becoming the scope.
@@ -27,8 +29,6 @@ import {
 	type MentionSourceResult,
 } from "./types";
 
-const LOCKED_SCOPE_CAP = 20;
-const DOMINANT_WINNER_CAP = 15;
 const FILES_WITH_OTHERS_CAP = 6;
 const SECONDARY_CATEGORY_CAP = 2;
 const TOTAL_MIXED_CAP = 10;
@@ -36,11 +36,8 @@ const TOTAL_MIXED_CAP = 10;
 /** What the jump row of each `@<namespace>:` token says it tags. */
 const NAMESPACE_DETAILS: Readonly<Record<MentionNamespace, string>> = {
 	m: "Tag a model + thinking effort (or ^)",
-	p2p: "Tag a local agent or a peer from any project",
-	ses: "Tag a past conversation",
-	git: "Tag a diff, branch, commit, or tag",
-	pr: "Tag a GitHub pull request (or #123)",
-	iss: "Tag a GitHub issue",
+	chat: "Tag a live peer or a past conversation",
+	git: "Tag a diff, branch, commit, tag, PR, or issue (or #123)",
 	mcp: "Tag an MCP resource",
 	ssh: "Tag an SSH host",
 };
@@ -69,7 +66,7 @@ function makeNamespaceShortcutItem(scope: MentionScopeDef, namespace: MentionNam
 	const detail = NAMESPACE_DETAILS[namespace];
 	const token = `@${namespace}:`;
 	const facts: Record<string, string> = { meta: token };
-	const shown = scope.subKind ? undefined : shownCount(count);
+	const shown = shownCount(count);
 	if (shown !== undefined) facts.right = String(shown);
 	return {
 		category: scope.category,
@@ -84,7 +81,7 @@ function makeNamespaceShortcutItem(scope: MentionScopeDef, namespace: MentionNam
 		icon: currentTheme().symbols.symbol(scope.symbol),
 		iconName: scope.icon,
 		pickerItem: {
-			id: `ns:${scope.subKind ?? scope.category}`,
+			id: `ns:${scope.category}`,
 			label: scope.label,
 			detail,
 			icon: scope.icon,
@@ -130,7 +127,7 @@ export function arbitrateMentions(
 				{
 					groupId: listed,
 					label: metaById.get(listed)?.label ?? listed,
-					items: res.items.slice(0, LOCKED_SCOPE_CAP),
+					items: res.items,
 					count: shownCount(res.total),
 				},
 			];
@@ -164,7 +161,7 @@ export function arbitrateMentions(
 				return a.bestTier - b.bestTier || categoryOrderIndex(a.category) - categoryOrderIndex(b.category);
 			});
 
-		// Match canonical namespace prefixes (e.g. `@se` → `@ses:`).
+		// Match canonical namespace prefixes (e.g. `@ch` → `@chat:`).
 		const matchingShortcuts: MentionItem[] = [];
 		for (const scope of MENTION_SCOPES) {
 			const namespace = scope.namespace;
@@ -188,7 +185,7 @@ export function arbitrateMentions(
 				{
 					groupId: topOther.category,
 					label: metaById.get(topOther.category)?.label ?? topOther.category,
-					items: topOther.items.slice(0, DOMINANT_WINNER_CAP),
+					items: topOther.items,
 					count: shownCount(topOther.total),
 				},
 			];
@@ -197,17 +194,10 @@ export function arbitrateMentions(
 
 			// Files ALWAYS go first when they have hits (and aren't outclassed by a clear non-file winner).
 			if (filesHasAny && filesRes) {
-				const cap =
-					nonFileStrong.length === 0 && matchingShortcuts.length === 0
-						? DOMINANT_WINNER_CAP
-						: Math.min(FILES_WITH_OTHERS_CAP, remaining);
-				selectedSections.push({
-					groupId: "files",
-					label: "Files",
-					items: filesRes.items.slice(0, cap),
-					count: shownCount(filesRes.total),
-				});
-				remaining -= Math.min(cap, filesRes.items.length);
+				const alone = nonFileStrong.length === 0 && matchingShortcuts.length === 0;
+				const items = alone ? filesRes.items : filesRes.items.slice(0, Math.min(FILES_WITH_OTHERS_CAP, remaining));
+				selectedSections.push({ groupId: "files", label: "Files", items, count: shownCount(filesRes.total) });
+				remaining -= items.length;
 			}
 
 			// Surface genuinely strong non-file hits below Files (concise cap, never flooding).
@@ -284,9 +274,7 @@ export function arbitrateMentions(
 	const scopes: MentionScopeView[] = [];
 	for (const def of MENTION_SCOPES) {
 		if (!metaById.has(def.category)) continue;
-		// Half a category's total (pull requests or issues) is known only while the query narrows to it.
-		const counted = def.subKind === undefined || (query.syntaxLock === def.category && query.subKind === def.subKind);
-		const count = counted ? shownCount(byId.get(def.category)?.total ?? 0) : undefined;
+		const count = shownCount(byId.get(def.category)?.total ?? 0);
 		scopes.push({ id: def.id, label: def.label, icon: def.icon, ...(count !== undefined ? { count } : {}) });
 	}
 	const scopeId = mentionScopeOf(query);

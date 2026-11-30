@@ -9,7 +9,9 @@
 
 use std::ops::{ControlFlow, Range};
 
-use crate::utok::{scan, utf::Unit};
+use xutf::Unit;
+
+use crate::utok::scan;
 
 /// A family's piece splitter.
 pub enum Splitter {
@@ -20,6 +22,8 @@ pub enum Splitter {
 	O200k,
 	/// tiktoken `cl100k_base` scanner.
 	Cl100k,
+	/// Qwen 2 scanner: `cl100k_base` with single-codepoint numbers.
+	Qwen2,
 	/// `DeepSeek` V3..V4 three-stage chain scanner.
 	DeepSeek,
 	/// Kimi K2/K3 scanner.
@@ -66,13 +70,15 @@ impl Splitter {
 	) -> ControlFlow<()> {
 		match self {
 			Self::O200k => scan_loop_until(units, f, scan::o200k::next_piece),
-			Self::Cl100k => scan_loop_until(units, f, scan::cl100k::next_piece),
+			Self::Cl100k => scan_loop_until(units, f, scan::cl100k::next_piece::<3, U>),
+			Self::Qwen2 => scan_loop_until(units, f, scan::cl100k::next_piece::<1, U>),
 			Self::DeepSeek => scan::deepseek::try_for_each_piece_range(units, f),
 			Self::Kimi => scan_loop_until(units, f, scan::kimi::next_piece),
 			Self::Qwen => scan_loop_until(units, f, scan::qwen::next_piece),
 			#[cfg(test)]
 			Self::Regex(_) => {
-				let bytes = U::as_utf8(units).expect("utoken: regex splitter requires UTF-8 input");
+				let bytes =
+					crate::utok::utf8_units(units).expect("utoken: regex splitter requires UTF-8 input");
 				let text =
 					std::str::from_utf8(bytes).expect("utoken: regex splitter requires valid UTF-8");
 				for piece in self.split(text) {

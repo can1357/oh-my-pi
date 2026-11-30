@@ -1,15 +1,11 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getWorktreeDir, hashPath, logger } from "@oh-my-pi/pi-utils";
+import { getWorktreeDir, hashPath } from "@oh-my-pi/pi-utils";
 import { parseGitUrl } from "../extensibility/plugins/git-url";
-import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
-import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 import { redactUrlForLog } from "../utils/redact-url";
 import { withRepoLock } from "../utils/repo-lock";
-import { resolveAvailableWorktreePath } from "../worktree/paths";
 import type { GlMrCheckoutSummary, GlToolDetails } from "./details/gitlab";
 import {
 	normalizeOptionalString,
@@ -20,11 +16,16 @@ import {
 } from "./gh-common";
 import { formatShortSha, pushLine } from "./gh-format";
 import {
-	joinSections,
+	addForkRemote,
+	ensureCheckoutWorktree,
+	formatCheckoutBatch,
+	formatWorktreeLocation,
+	listRemoteUrls,
+	partitionCheckouts,
 	requireGitRepoRoot,
 	requirePrimaryGitRepoRoot,
-	sanitizeRemoteName,
 	selectPrCloneUrl,
+	syncCheckoutBranch,
 	toLocalBranchRef,
 } from "./gh-pr-checkout";
 import { invalidateAllForNumber } from "./github-cache";
@@ -38,7 +39,7 @@ import {
 } from "./gl-common";
 import type { GitlabInput, GlMrApi, GlProjectApi } from "./gl-types";
 import type { ToolSession } from ".";
-import { throwIfAborted, ToolError } from "./tool-errors";
+import { ToolError } from "./tool-errors";
 
 const MR_FETCH_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -72,15 +73,6 @@ function remoteMatchesProject(
 	const parsed = parseGitUrl(remoteUrl);
 	if (!parsed) return false;
 	return `${parsed.host}/${parsed.path}`.toLowerCase() === expectedProjectFull.toLowerCase();
-}
-
-async function listRemoteUrls(repository: VcsGitRepo, signal: AbortSignal | undefined): Promise<Map<string, string>> {
-	const remotes = new Map<string, string>();
-	for (const remoteName of await repository.remoteList(signal)) {
-		const url = await repository.remoteUrl(remoteName, signal);
-		if (url) remotes.set(remoteName, url);
-	}
-	return remotes;
 }
 
 function findMatchingRemote(
@@ -135,16 +127,13 @@ async function ensureMrRemoteWithRepo(
 		if (url === remoteUrl) return { name: remoteName, url };
 	}
 
-	const preferredOwner = sourceProject.path_with_namespace?.split("/")[0] ?? "fork";
-	const preferredRemoteName = sanitizeRemoteName(preferredOwner);
-	let remoteName = preferredRemoteName;
-	let suffix = 2;
-	while (remotes.has(remoteName)) {
-		remoteName = `${preferredRemoteName}-${suffix}`;
-		suffix += 1;
-	}
-	await repository.remoteAdd(remoteName, remoteUrl, signal);
-	return { name: remoteName, url: remoteUrl };
+	return addForkRemote(
+		repository,
+		remotes,
+		sourceProject.path_with_namespace?.split("/")[0] ?? "fork",
+		remoteUrl,
+		signal,
+	);
 }
 
 function formatMrCheckoutResult(outcome: MrCheckoutOutcome): string {
@@ -159,11 +148,7 @@ function formatMrCheckoutResult(outcome: MrCheckoutOutcome): string {
 	pushLine(lines, "Target branch", mr.target_branch);
 	pushLine(lines, "Source branch", sourceBranch);
 	pushLine(lines, "Local branch", localBranch);
-	pushLine(
-		lines,
-		"Worktree",
-		clonedWith != null ? `${worktreePath} (cloned via ${formatIsolationBackend(clonedWith)})` : worktreePath,
-	);
+	pushLine(lines, "Worktree", formatWorktreeLocation(worktreePath, clonedWith));
 	pushLine(lines, "Remote", remoteName);
 	pushLine(lines, "Remote URL", redactUrlForLog(remoteUrl));
 	pushLine(lines, "Cross repository", isCrossRepository);
@@ -304,22 +289,7 @@ async function checkoutMergeRequest(
 					await wtRepo.reset("hard", remoteTrackingRef, signal);
 				}
 			} else {
-				const localBranchRef = toLocalBranchRef(localBranch);
-				const localBranchExists = await repository.refExists(localBranchRef, signal);
-				if (localBranchExists) {
-					const existingOid = await repository.resolveRef(localBranchRef, signal);
-					const expectedOid = headSha ?? fetchedOid;
-					if (existingOid !== expectedOid) {
-						if (!force) {
-							throw new ToolError(
-								`local branch ${localBranch} already exists at ${formatShortSha(existingOid ?? undefined) ?? existingOid ?? "unknown commit"}; pass force=true to reset it`,
-							);
-						}
-						await repository.createBranch(localBranch, remoteTrackingRef, true, signal);
-					}
-				} else {
-					await repository.createBranch(localBranch, remoteTrackingRef, false, signal);
-				}
+				await syncCheckoutBranch(repository, localBranch, remoteTrackingRef, headSha ?? fetchedOid, force, signal);
 			}
 
 			await repository.configSet(`${configPrefix}remote`, remote.name, signal);
@@ -346,30 +316,15 @@ async function checkoutMergeRequest(
 				signal,
 			);
 
-			let finalWorktreePath = existingWorktree?.path ?? worktreePath;
-			let clonedWith: IsoBackendKind | undefined;
-			if (!existingWorktree) {
-				finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
-				await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
-				const result = await repository.worktreeAdd(
-					finalWorktreePath,
-					localBranch,
-					{
-						detach: false,
-						clone: cfgWorktreeClone.get(session.settings),
-						backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
-					},
-					signal,
-				);
-				clonedWith = result.clonedWith ?? undefined;
-				if (result.cloneError) {
-					logger.warn("worktree clone fell back to plain checkout", {
-						path: finalWorktreePath,
-						error: result.cloneError,
-					});
-				}
-			}
-			const resolvedWorktreePath = await fs.realpath(finalWorktreePath);
+			const { resolvedWorktreePath, clonedWith } = await ensureCheckoutWorktree(
+				session,
+				repository,
+				localBranch,
+				worktreePath,
+				existingWorktrees,
+				existingWorktree,
+				signal,
+			);
 
 			return {
 				mr: { ...mr, iid: mrIid, web_url: mrWebUrl },
@@ -402,25 +357,9 @@ export async function executeMrCheckout(
 	const settled = await Promise.allSettled(
 		mrRefs.map(mrRef => checkoutMergeRequest(session, signal, { mrRef, repo, force })),
 	);
-	const outcomes: MrCheckoutOutcome[] = [];
-	const failures: Array<{ mrRef: string | undefined; reason: unknown }> = [];
-	for (let i = 0; i < settled.length; i++) {
-		const entry = settled[i]!;
-		if (entry.status === "fulfilled") outcomes.push(entry.value);
-		else failures.push({ mrRef: mrRefs[i], reason: entry.reason });
-	}
-	if (failures.length > 0) {
-		throwIfAborted(signal);
-		const failureLines = failures.map(
-			f => `- ${f.mrRef ?? "(current branch)"}: ${f.reason instanceof Error ? f.reason.message : String(f.reason)}`,
-		);
-		if (outcomes.length === 0) {
-			if (failures.length === 1) throw failures[0]!.reason;
-			throw new ToolError(`all ${failures.length} MR checkouts failed:\n${failureLines.join("\n")}`);
-		}
-		const sections = outcomes.map(formatMrCheckoutResult);
-		const header = `# ${outcomes.length}/${settled.length} Merge Request Worktrees checked out (${failures.length} failed)`;
-		const text = [header, "", ...joinSections(sections), "", "## Failed", ...failureLines].join("\n").trim();
+	const { outcomes, failureLines } = partitionCheckouts(settled, mrRefs, "MR", signal);
+	if (failureLines.length > 0) {
+		const text = formatCheckoutBatch("Merge Request", outcomes, formatMrCheckoutResult, settled.length, failureLines);
 		return buildGlTextResult(text, undefined, {
 			repo,
 			checkouts: outcomes.map(outcomeToSummary),
@@ -439,14 +378,7 @@ export async function executeMrCheckout(
 		});
 	}
 
-	const sections = outcomes.map(formatMrCheckoutResult);
-	const reusedCount = outcomes.reduce((acc, o) => acc + (o.reused ? 1 : 0), 0);
-	const newCount = outcomes.length - reusedCount;
-	const headerParts: string[] = [];
-	if (newCount > 0) headerParts.push(`${newCount} checked out`);
-	if (reusedCount > 0) headerParts.push(`${reusedCount} reused`);
-	const header = `# ${outcomes.length} Merge Request Worktrees (${headerParts.join(", ")})`;
-	const text = [header, "", ...joinSections(sections)].join("\n").trim();
+	const text = formatCheckoutBatch("Merge Request", outcomes, formatMrCheckoutResult, settled.length, []);
 	return buildGlTextResult(text, undefined, {
 		repo: repo ?? outcomes[0]?.project,
 		checkouts: outcomes.map(outcomeToSummary),

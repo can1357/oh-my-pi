@@ -1,68 +1,14 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { truncateToWidth } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
-/**
- * Tests for truncateToWidth behavior with Unicode characters.
- *
- * These tests verify that truncateToWidth properly handles text with
- * Unicode characters that have different byte vs display widths.
- */
-describe("truncateToWidth", () => {
-	it("should handle emoji characters", () => {
-		const message = "🎉 Celebration! 🚀 Launch 📦 Package ready for deployment now";
-		const maxMsgWidth = visibleWidth(message) - 2;
-
-		const truncated = truncateToWidth(message, maxMsgWidth);
-		const truncatedWidth = visibleWidth(truncated);
-
-		expect(truncatedWidth).toBeLessThanOrEqual(maxMsgWidth);
-	});
-
-	it("should handle mixed ASCII and wide characters", () => {
-		const message = "Hello 世界 Test 你好 More text here that is long";
-		const maxMsgWidth = visibleWidth(message) - 2;
-
-		const truncated = truncateToWidth(message, maxMsgWidth);
-		const truncatedWidth = visibleWidth(truncated);
-
-		expect(truncatedWidth).toBeLessThanOrEqual(maxMsgWidth);
-	});
-
-	it("should not truncate messages that fit", () => {
-		const message = "Short message";
-		const width = 50;
-		const maxMsgWidth = width - 2;
-
-		const truncated = truncateToWidth(message, maxMsgWidth);
-
-		expect(truncated).toBe(message);
-		expect(visibleWidth(truncated)).toBeLessThanOrEqual(maxMsgWidth);
-	});
-
-	it("should add ellipsis when truncating", () => {
-		const message = "This is a very long message that needs to be truncated";
-		const width = 30;
-		const maxMsgWidth = width - 2;
-
-		const truncated = truncateToWidth(message, maxMsgWidth);
-
-		expect(truncated).toContain("…");
-		expect(visibleWidth(truncated)).toBeLessThanOrEqual(maxMsgWidth);
-	});
-
-	it("should handle the exact crash case from issue report", () => {
-		// Terminal width is set to one column less than the full line
-		// The problematic text contained "✔" and "›" characters
-		const message = '✔ script to run › dev $ concurrently "vite" "node --import tsx ./server.ts"';
-		const cursorWidth = 2; // "› " or "  "
-		const terminalWidth = visibleWidth(message) + cursorWidth - 1;
-		const maxMsgWidth = terminalWidth - cursorWidth;
-
-		const truncated = truncateToWidth(message, maxMsgWidth);
-		const finalWidth = visibleWidth(truncated);
-
-		// The final line (cursor + message) must not exceed terminal width
-		expect(finalWidth + cursorWidth).toBeLessThanOrEqual(terminalWidth);
-	});
+it.each([
+	["mixed-width text", "🎉 Celebration! 世界 🚀 Launch"],
+	["reported crash", '✔ script to run › dev $ concurrently "vite" "node --import tsx ./server.ts"'],
+])("adds an ellipsis while fitting %s into one fewer column", (_case, text) => {
+	const width = visibleWidth(text);
+	expect(truncateToWidth(text, width)).toBe(text);
+	const truncated = truncateToWidth(text, width - 1);
+	expect(truncated).toContain("…");
+	expect(visibleWidth(truncated)).toBeLessThanOrEqual(width - 1);
 });

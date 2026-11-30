@@ -10,11 +10,12 @@
 //! Native walks read ahead while listings are slow (a network filesystem, a
 //! cold cache): the subdirectories the traversal will descend into next (in
 //! its order: the current directory's, then its ancestors' remaining ones)
-//! are opened and listed on the blocking pool, several at a time, so their
-//! latencies overlap. Fast listings stay on the traversal, where a hand-off
-//! would cost more than the listing. Reports and pruning are unaffected; a
-//! pruned directory's listing is dropped. Network mounts met below a local
-//! root are reported but not descended into ([`crate::fs::mounts`]).
+//! are opened and listed by the traversal's own blocking-pool workers,
+//! several at a time, so their latencies overlap. Fast listings stay on the
+//! traversal, where a hand-off would cost more than the listing. Reports and
+//! pruning are unaffected; a pruned directory's listing is dropped. Network
+//! mounts met below a local root are reported but not descended into
+//! ([`crate::fs::mounts`]).
 //!
 //! ```ignore
 //! let opts = TreeOptions { emit_root: true, ..Default::default() };
@@ -32,20 +33,21 @@ use std::{
 	ffi::OsStr,
 	io,
 	mem::ManuallyDrop,
+	panic::{AssertUnwindSafe, catch_unwind},
 	path::{Path, PathBuf},
 	pin::pin,
 	sync::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
+		mpsc::{self, RecvTimeoutError},
 	},
 	task::{Context, Poll, Waker},
+	thread::{self, ThreadId},
 	time::{Duration, Instant},
 };
 
-use tokio::{
-	runtime::Handle,
-	task::{JoinHandle, coop::consume_budget},
-};
+use parking_lot::Mutex;
+use tokio::{runtime::Handle, sync::oneshot, task::coop::consume_budget};
 
 use super::{
 	DirError, Options, SEP, WalkError, absolute_root, give_session, is_separator, pruned,
@@ -225,20 +227,17 @@ struct Frame {
 	ancestor: bool,
 }
 
-/// A subdirectory being opened and listed ahead of the traversal.
+/// A subdirectory being opened and listed ahead of the traversal. Dropping
+/// it withdraws the listing: one not started is skipped, one already running
+/// finishes and is dropped.
 struct Ahead {
 	/// Record of the subdirectory in its parent's listing.
-	index: usize,
-	task:  JoinHandle<io::Result<Option<Listed>>>,
+	index:  usize,
+	listed: oneshot::Receiver<Finished>,
 }
 
-impl Drop for Ahead {
-	/// A listing no longer wanted is not started; one already running
-	/// finishes and is dropped.
-	fn drop(&mut self) {
-		self.task.abort();
-	}
-}
+/// A read-ahead listing's outcome, or the panic it raised.
+type Finished = std::thread::Result<io::Result<Option<Listed>>>;
 
 /// An opened and listed directory, before it becomes a [`Frame`].
 struct Listed {
@@ -285,6 +284,19 @@ fn child_path(parent: &[u8], name: &[u8]) -> PathBuf {
 	path.extend_from_slice(name);
 	// SAFETY: an encoded `OsStr`, an ASCII separator, and a listed name.
 	PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(path) })
+}
+
+impl Target {
+	/// How [`list`] reaches the directory.
+	fn open(&self) -> Open<'_> {
+		match &self.parent {
+			Some(parent) => {
+				let path = self.path.as_os_str().as_encoded_bytes();
+				Open::Child(parent, &path[path.len() - self.name_len..])
+			},
+			None => Open::Path(&self.path),
+		}
+	}
 }
 
 /// What [`list`] needs besides the directory.
@@ -390,6 +402,163 @@ impl Active {
 impl Drop for Active {
 	fn drop(&mut self) {
 		self.0.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+/// How long an idle read-ahead worker waits for another listing before it
+/// returns its thread to the blocking pool.
+const LINGER: Duration = Duration::from_millis(10);
+
+/// The blocking threads listing ahead of one traversal.
+///
+/// Each worker takes a blocking-pool thread once and serves listings until
+/// none comes for [`LINGER`], so reading ahead costs a hand-off to an idle
+/// worker per directory instead of a blocking-pool spawn, whose lock every
+/// blocking task of the process contends on.
+struct Crew {
+	runtime: Handle,
+	roster:  Arc<Mutex<Roster>>,
+}
+
+/// A [`Crew`]'s idle workers.
+#[derive(Default)]
+struct Roster {
+	/// Most recently idle last: the longest idle run out their linger.
+	idle:   Vec<Idle>,
+	/// The traversal ended: workers leave instead of idling.
+	closed: bool,
+}
+
+/// A worker waiting for a listing; `None` sends it away.
+struct Idle {
+	id:   ThreadId,
+	hand: mpsc::SyncSender<Option<Job>>,
+}
+
+/// A listing for a [`Crew`] worker.
+struct Job {
+	target:  Target,
+	spec:    ListSpec,
+	/// Recycled buffer to list into.
+	listing: Listing,
+	/// Counts the listing in [`Cx::active`] until it is done or dropped.
+	active:  Active,
+	done:    oneshot::Sender<Finished>,
+}
+
+impl Crew {
+	fn new(runtime: Handle) -> Self {
+		Self { runtime, roster: Arc::default() }
+	}
+
+	/// Lists `job` on the most recently idle worker, else on a new one.
+	fn submit(&self, job: Job) {
+		let idle = self.roster.lock().idle.pop();
+		if let Some(worker) = idle {
+			// A listed worker keeps its receiver until it takes a message.
+			worker
+				.hand
+				.send(Some(job))
+				.expect("an idle worker waits for its listing");
+			return;
+		}
+		let roster = Arc::clone(&self.roster);
+		let runtime = self.runtime.clone();
+		// Dropped unstarted (runtime shutdown), the job's sender tells the
+		// traversal.
+		drop(
+			self
+				.runtime
+				.spawn_blocking(move || serve(&roster, &runtime, job)),
+		);
+	}
+}
+
+impl Drop for Crew {
+	/// Sends the idle workers away; busy ones leave once done.
+	fn drop(&mut self) {
+		let idle = {
+			let mut roster = self.roster.lock();
+			roster.closed = true;
+			std::mem::take(&mut roster.idle)
+		};
+		for worker in idle {
+			worker
+				.hand
+				.send(None)
+				.expect("an idle worker waits for its listing");
+		}
+	}
+}
+
+/// One [`Crew`] worker: lists `job`, then each listing handed to it while
+/// idle, until none comes for [`LINGER`] or the crew closes.
+fn serve(roster: &Mutex<Roster>, runtime: &Handle, mut job: Job) {
+	let fs = Fs::native();
+	let mut session = take_session(&fs);
+	let id = thread::current().id();
+	let (hand, jobs) = mpsc::sync_channel(1);
+	loop {
+		let outcome = job.run(&mut session, runtime);
+		// Idle before the traversal learns the outcome, so the listing it
+		// starts next finds this worker.
+		let closed = {
+			let mut roster = roster.lock();
+			if !roster.closed {
+				roster.idle.push(Idle { id, hand: hand.clone() });
+			}
+			roster.closed
+		};
+		if let Some((done, listed)) = outcome {
+			// Withdrawn meanwhile: the listing is dropped.
+			let _ = done.send(listed);
+		}
+		if closed {
+			break;
+		}
+		let next = match jobs.recv_timeout(LINGER) {
+			Ok(next) => next,
+			Err(RecvTimeoutError::Timeout) => {
+				let mut roster = roster.lock();
+				if let Some(at) = roster.idle.iter().position(|idle| idle.id == id) {
+					roster.idle.remove(at);
+					break;
+				}
+				drop(roster);
+				// Taken off the roster meanwhile: its message is on the way.
+				jobs.recv().expect("the worker holds a sender")
+			},
+			Err(RecvTimeoutError::Disconnected) => unreachable!("the worker holds a sender"),
+		};
+		match next {
+			Some(next) => job = next,
+			None => break,
+		}
+	}
+	give_session(&fs, session);
+}
+
+impl Job {
+	/// Lists the directory unless the traversal withdrew it: the outcome (a
+	/// panic included) and where it goes.
+	fn run(
+		self,
+		session: &mut Session,
+		runtime: &Handle,
+	) -> Option<(oneshot::Sender<Finished>, Finished)> {
+		let Self { target, spec, listing, active, done } = self;
+		if done.is_closed() {
+			return None;
+		}
+		let listed = catch_unwind(AssertUnwindSafe(|| {
+			now(runtime, list(session, target.open(), &target.path, &spec, listing))
+		}));
+		if listed.is_err() {
+			// A panic may have left the session mid-call.
+			*session = Fs::native().session();
+		}
+		drop(active);
+		Some((done, listed))
 	}
 }
 
@@ -568,7 +737,7 @@ impl Tree {
 				error: None,
 				after: After::Nothing,
 				fences,
-				runtime,
+				crew: runtime.filter(|_| window > 0).map(Crew::new),
 				window,
 				held_cap,
 				active: Arc::default(),
@@ -751,8 +920,9 @@ struct Cx {
 	after:     After,
 	/// Network mounts not descended into.
 	fences:    Fences,
-	/// Runs read-ahead listings; `None` for providers and outside tokio.
-	runtime:   Option<Handle>,
+	/// Runs read-ahead listings; `None` when none are read ahead (providers,
+	/// outside tokio, one worker).
+	crew:      Option<Crew>,
 	/// Most listings running ahead of the traversal; 0 reads none ahead.
 	window:    usize,
 	/// Most [`Ahead`]s held, running or finished.
@@ -916,8 +1086,9 @@ impl Cx {
 				if record.file_type != FileType::Dir || !self.descends(frame, name) {
 					continue;
 				}
-				let task = self.spawn(frame.dir.clone(), frame.own_abs, name, depth, record.children);
-				frame.ahead.push_back(Ahead { index: index - 1, task });
+				let listed =
+					self.list_ahead(frame.dir.clone(), frame.own_abs, name, depth, record.children);
+				frame.ahead.push_back(Ahead { index: index - 1, listed });
 				self.held += 1;
 			}
 			frame.scan = index;
@@ -945,38 +1116,33 @@ impl Cx {
 
 	/// Lists the subdirectory `name` at `depth` of `parent` (open, else by
 	/// path from its absolute path, the first `own_abs` bytes of
-	/// [`Cx::abs`]) on the blocking pool.
-	fn spawn(
+	/// [`Cx::abs`]) on the read-ahead [`Crew`].
+	fn list_ahead(
 		&mut self,
 		parent: Option<Arc<Dir>>,
 		own_abs: usize,
 		name: &[u8],
 		depth: usize,
 		children: u32,
-	) -> JoinHandle<io::Result<Option<Listed>>> {
-		let spec = self.spec(depth, children, self.root_dev);
-		let listing = self.pool.pop().unwrap_or_default();
-		let target =
-			Target { parent, path: child_path(&self.abs[..own_abs], name), name_len: name.len() };
-		let runtime = self.runtime.clone().expect("read-ahead runs on a runtime");
-		let active = Active::start(&self.active);
-		let pool = runtime.clone();
-		pool.spawn_blocking(move || {
-			let _active = active;
-			let Target { parent, path, name_len } = &target;
-			let open = match parent {
-				Some(parent) => {
-					let path = path.as_os_str().as_encoded_bytes();
-					Open::Child(parent, &path[path.len() - name_len..])
-				},
-				None => Open::Path(path),
-			};
-			let fs = Fs::native();
-			let mut session = take_session(&fs);
-			let listed = now(&runtime, list(&mut session, open, path, &spec, listing));
-			give_session(&fs, session);
-			listed
-		})
+	) -> oneshot::Receiver<Finished> {
+		let (done, listed) = oneshot::channel();
+		let job = Job {
+			target: Target {
+				parent,
+				path: child_path(&self.abs[..own_abs], name),
+				name_len: name.len(),
+			},
+			spec: self.spec(depth, children, self.root_dev),
+			listing: self.pool.pop().unwrap_or_default(),
+			active: Active::start(&self.active),
+			done,
+		};
+		self
+			.crew
+			.as_ref()
+			.expect("read-ahead runs on a runtime")
+			.submit(job);
+		listed
 	}
 
 	/// How to list a directory at `depth` with `children` entries (0 when
@@ -1142,11 +1308,12 @@ impl Cx {
 		post: Option<Post>,
 		saved: (usize, usize),
 	) -> io::Result<Option<Frame>> {
-		let listed = if let Some(mut ahead) = ahead {
-			match (&mut ahead.task).await {
-				Ok(listed) => listed?,
-				Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
-				Err(join) => return Err(io::Error::other(join)),
+		let listed = if let Some(ahead) = ahead {
+			match ahead.listed.await {
+				Ok(Ok(listed)) => listed?,
+				Ok(Err(panic)) => std::panic::resume_unwind(panic),
+				// The runtime dropped the worker unstarted.
+				Err(dropped) => return Err(io::Error::other(dropped)),
 			}
 		} else {
 			// A followed link's target is identified already.

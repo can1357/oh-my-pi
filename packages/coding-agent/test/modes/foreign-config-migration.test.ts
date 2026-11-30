@@ -1,26 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	findInheritedConfig,
 	keepInheritedConfig,
 	pendingForeignConfigMigration,
 } from "@oh-my-pi/pi-coding-agent/modes/foreign-config-migration";
 
-let root: string;
+let root: TempDir;
 let home: string;
 let agentDir: string;
 
 beforeEach(async () => {
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-foreign-config-"));
-	home = path.join(root, "home");
-	agentDir = path.join(root, "agent");
+	root = TempDir.createSync("@omp-foreign-config-");
+	home = root.join("home");
+	agentDir = root.join("agent");
 	await fs.mkdir(agentDir, { recursive: true });
 });
 
 afterEach(async () => {
-	await fs.rm(root, { recursive: true, force: true });
+	await root.remove();
 });
 
 async function put(relativePath: string, content: string): Promise<void> {
@@ -32,32 +32,18 @@ async function find(layers: Record<string, unknown>[], env: Record<string, strin
 	return findInheritedConfig(tools, agentDir);
 }
 
-describe("pendingForeignConfigMigration", () => {
-	it("offers nothing to users who never opted in, whatever their home holds", async () => {
-		await put(".claude/skills/review/SKILL.md", "---\ndescription: review\n---\n");
-		await put(".claude/CLAUDE.md", "be terse");
-
-		expect(await pendingForeignConfigMigration([{}], { home, env: {}, agentDir })).toEqual([]);
-	});
-
-	it("lets disabledProviders win over CLAUDE_CONFIG_DIR", async () => {
-		await put("claude-config/CLAUDE.md", "be terse");
-
-		const tools = await pendingForeignConfigMigration([{ disabledProviders: ["claude"] }], {
-			home,
-			env: { CLAUDE_CONFIG_DIR: path.join(home, "claude-config") },
-			agentDir,
-		});
-		expect(tools).toEqual([]);
-	});
-
-	it("offers once: the marker left by a finished offer silences it", async () => {
-		await Bun.write(path.join(agentDir, "foreign-config-reviewed"), "done\n");
-
-		expect(await pendingForeignConfigMigration([{ enabledProviders: ["*"] }], { home, env: {}, agentDir })).toEqual(
-			[],
-		);
-	});
+it.each(["not opted in", "disabled", "reviewed"])("does not offer migration when %s", async condition => {
+	await put(".claude/CLAUDE.md", "be terse");
+	const layers =
+		condition === "disabled"
+			? [{ disabledProviders: ["claude"] }]
+			: condition === "reviewed"
+				? [{ enabledProviders: ["*"] }]
+				: [{}];
+	const env: Record<string, string> = {};
+	if (condition === "disabled") env.CLAUDE_CONFIG_DIR = path.join(home, ".claude");
+	if (condition === "reviewed") await Bun.write(path.join(agentDir, "foreign-config-reviewed"), "done\n");
+	expect(await pendingForeignConfigMigration(layers, { home, env, agentDir })).toEqual([]);
 });
 
 describe("findInheritedConfig", () => {

@@ -3,7 +3,7 @@
 //! Contract (see `pretoken`): each family exposes
 //! `pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize` returning
 //! the END unit offset of the piece starting at `pos` (`pos < end <= len`).
-//! Scanners run natively over any UTF flavor via [`Unit::decode`] — no
+//! Scanners run natively over any UTF flavor via [`crate::utok::decode`] — no
 //! regex engine, no transcode. Correctness bar: piece boundaries identical
 //! to the family's reference regex under fancy-regex/`regex`-module
 //! semantics (leftmost-first alternation, greedy with backtracking);
@@ -20,7 +20,9 @@ pub mod kimi;
 pub mod o200k;
 pub mod qwen;
 
-use crate::utok::utf::Unit;
+use xutf::Unit;
+
+use crate::utok::decode;
 
 /// Shared character classes. `\s` in the reference regexes is exactly the
 /// Unicode `White_Space` property, i.e. [`char::is_whitespace`];
@@ -105,7 +107,7 @@ pub mod cls {
 /// Decode the codepoint at `i`, or `None` at end of input.
 #[inline]
 pub(crate) fn decode_at<U: Unit>(units: &[U], i: usize) -> Option<(char, usize)> {
-	(i < units.len()).then(|| U::decode(units, i))
+	(i < units.len()).then(|| decode(units, i))
 }
 
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at `pos`. Returns the end, or `pos` when
@@ -128,10 +130,10 @@ pub(crate) fn contraction_end<U: Unit>(units: &[U], pos: usize) -> usize {
 	}
 }
 
-/// `\p{N}{1,3}` at `pos`.
-pub(crate) fn digits_end<U: Unit>(units: &[U], pos: usize) -> Option<usize> {
+/// `\p{N}{1,max}` at `pos`.
+pub(crate) fn digits_end<U: Unit>(units: &[U], pos: usize, max: usize) -> Option<usize> {
 	let mut i = pos;
-	for _ in 0..3 {
+	for _ in 0..max {
 		match decode_at(units, i) {
 			Some((c, n)) if cls::is_number(c) => i += n,
 			_ => break,

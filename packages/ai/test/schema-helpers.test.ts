@@ -8,157 +8,73 @@ import {
 	mergePropertySchemas,
 } from "@oh-my-pi/pi-ai/utils/schema";
 
-describe("isJsonObject", () => {
-	it("returns true for plain objects", () => {
-		expect(isJsonObject({})).toBe(true);
-		expect(isJsonObject({ a: 1 })).toBe(true);
-	});
-
-	it("returns false for arrays", () => {
-		expect(isJsonObject([])).toBe(false);
-		expect(isJsonObject([1, 2])).toBe(false);
-	});
-
-	it("returns false for primitives and null", () => {
-		expect(isJsonObject(null)).toBe(false);
-		expect(isJsonObject(undefined)).toBe(false);
-		expect(isJsonObject(0)).toBe(false);
-		expect(isJsonObject("")).toBe(false);
-		expect(isJsonObject(false)).toBe(false);
-	});
+it.each([
+	[{}, true],
+	[[], false],
+	[null, false],
+	[undefined, false],
+	[0, false],
+	["", false],
+	[false, false],
+])("recognizes JSON object %j: %s", (value, expected) => {
+	expect(isJsonObject(value)).toBe(expected);
 });
 
-describe("areJsonValuesEqual", () => {
-	it("returns true for identical primitives", () => {
-		expect(areJsonValuesEqual(1, 1)).toBe(true);
-		expect(areJsonValuesEqual("a", "a")).toBe(true);
-		expect(areJsonValuesEqual(null, null)).toBe(true);
-		expect(areJsonValuesEqual(true, true)).toBe(true);
-	});
-
-	it("returns false for different primitives", () => {
-		expect(areJsonValuesEqual(1, 2)).toBe(false);
-		expect(areJsonValuesEqual("a", "b")).toBe(false);
-		expect(areJsonValuesEqual(null, undefined)).toBe(false);
-	});
-
-	it("compares nested objects deeply", () => {
-		expect(areJsonValuesEqual({ a: { b: 1 } }, { a: { b: 1 } })).toBe(true);
-		expect(areJsonValuesEqual({ a: { b: 1 } }, { a: { b: 2 } })).toBe(false);
-	});
-
-	it("compares arrays element-wise", () => {
-		expect(areJsonValuesEqual([1, 2, 3], [1, 2, 3])).toBe(true);
-		expect(areJsonValuesEqual([1, 2], [1, 2, 3])).toBe(false);
-		expect(areJsonValuesEqual([1, 2], [2, 1])).toBe(false);
-	});
-
-	it("handles mixed types correctly", () => {
-		expect(areJsonValuesEqual([], {})).toBe(false);
-		expect(areJsonValuesEqual({}, [])).toBe(false);
-		expect(areJsonValuesEqual(1, "1")).toBe(false);
-	});
-
-	it("handles empty structures", () => {
-		expect(areJsonValuesEqual({}, {})).toBe(true);
-		expect(areJsonValuesEqual([], [])).toBe(true);
-	});
-
-	it("distinguishes NaN via Object.is", () => {
-		expect(areJsonValuesEqual(Number.NaN, Number.NaN)).toBe(true);
-	});
-
-	it("distinguishes +0 and -0 via Object.is", () => {
-		expect(areJsonValuesEqual(0, -0)).toBe(false);
-	});
+it.each([
+	["same primitive", 1, 1, true],
+	["different primitives", "a", "b", false],
+	["null versus undefined", null, undefined, false],
+	["equal nested objects", { a: { b: 1 } }, { a: { b: 1 } }, true],
+	["unequal nested objects", { a: { b: 1 } }, { a: { b: 2 } }, false],
+	["equal arrays", [1, 2], [1, 2], true],
+	["unequal array lengths", [1, 2], [1, 2, 3], false],
+	["unequal array order", [1, 2], [2, 1], false],
+	["array versus object", [], {}, false],
+	["object versus array", {}, [], false],
+	["number versus string", 1, "1", false],
+	["empty objects", {}, {}, true],
+	["empty arrays", [], [], true],
+	["NaN", Number.NaN, Number.NaN, true],
+	["signed zero", 0, -0, false],
+] as const)("compares %s", (_case, lhs, rhs, expected) => {
+	expect(areJsonValuesEqual(lhs, rhs)).toBe(expected);
 });
 
-describe("mergeCompatibleEnumSchemas", () => {
-	it("merges two enum schemas with the same type", () => {
-		const a = { type: "string", enum: ["x", "y"] };
-		const b = { type: "string", enum: ["y", "z"] };
-		const result = mergeCompatibleEnumSchemas(a, b);
-		expect(result).toEqual({ type: "string", enum: ["x", "y", "z"] });
-	});
+const str = { type: "string" };
+const num = { type: "number" };
+const bool = { type: "boolean" };
+const x = { ...str, enum: ["x"] };
+const y = { ...str, enum: ["y"] };
+const xy = { ...str, enum: ["x", "y"] };
 
-	it("returns null when types differ", () => {
-		const a = { type: "string", enum: ["x"] };
-		const b = { type: "number", enum: [1] };
-		expect(mergeCompatibleEnumSchemas(a, b)).toBeNull();
-	});
-
-	it("returns null when non-enum keys differ", () => {
-		const a = { type: "string", enum: ["x"], description: "A" };
-		const b = { type: "string", enum: ["y"], description: "B" };
-		expect(mergeCompatibleEnumSchemas(a, b)).toBeNull();
-	});
-
-	it("returns null when one input lacks enum", () => {
-		const a = { type: "string", enum: ["x"] };
-		const b = { type: "string" };
-		expect(mergeCompatibleEnumSchemas(a, b)).toBeNull();
-	});
-
-	it("returns null for non-object inputs", () => {
-		expect(mergeCompatibleEnumSchemas(null, null)).toBeNull();
-		expect(mergeCompatibleEnumSchemas("x", "y")).toBeNull();
-	});
-
-	it("deduplicates enum values", () => {
-		const a = { type: "number", enum: [1, 2] };
-		const b = { type: "number", enum: [2, 3] };
-		const result = mergeCompatibleEnumSchemas(a, b);
-		expect(result).toEqual({ type: "number", enum: [1, 2, 3] });
-	});
+it.each([
+	["deduplicated compatible values", xy, y, xy],
+	["different types", x, { ...num, enum: [1] }, null],
+	["different non-enum keys", { ...x, description: "A" }, { ...y, description: "B" }, null],
+	["missing enum", x, str, null],
+	["non-objects", null, null, null],
+] as const)("merges enum schemas: %s", (_case, a, b, expected) => {
+	expect(mergeCompatibleEnumSchemas(a, b)).toEqual(expected);
 });
 
-describe("mergePropertySchemas", () => {
-	it("returns existing when schemas are equal", () => {
-		const schema = { type: "string" };
-		expect(mergePropertySchemas(schema, { type: "string" })).toEqual(schema);
-	});
-
-	it("merges compatible enum schemas", () => {
-		const a = { type: "string", enum: ["x"] };
-		const b = { type: "string", enum: ["y"] };
-		expect(mergePropertySchemas(a, b)).toEqual({ type: "string", enum: ["x", "y"] });
-	});
-
-	it("creates anyOf for incompatible schemas", () => {
-		const a = { type: "string" };
-		const b = { type: "number" };
-		expect(mergePropertySchemas(a, b)).toEqual({ anyOf: [a, b] });
-	});
-
-	it("appends to existing anyOf without duplicates", () => {
-		const a = { anyOf: [{ type: "string" }, { type: "number" }] };
-		const b = { type: "boolean" };
-		const result = mergePropertySchemas(a, b) as { anyOf: unknown[] };
-		expect(result.anyOf).toHaveLength(3);
-		expect(result.anyOf).toContainEqual({ type: "boolean" });
-	});
-
-	it("does not duplicate when merging with existing anyOf variant", () => {
-		const a = { anyOf: [{ type: "string" }, { type: "number" }] };
-		const b = { type: "string" };
-		const result = mergePropertySchemas(a, b) as { anyOf: unknown[] };
-		expect(result.anyOf).toHaveLength(2);
-	});
+const union = { anyOf: [str, num] };
+it.each([
+	["identical schemas", str, { ...str }, str],
+	["compatible enums", x, y, xy],
+	["incompatible schemas", str, num, union],
+	["new variant of an existing union", union, bool, { anyOf: [str, num, bool] }],
+	["existing variant of a union", union, str, union],
+] as const)("merges property schemas: %s", (_case, a, b, expected) => {
+	expect(mergePropertySchemas(a, b)).toEqual(expected);
 });
 
-describe("copySchemaWithout", () => {
-	it("copies all keys except the specified one", () => {
-		const schema = { type: "object", anyOf: [1, 2], description: "test" };
-		const result = copySchemaWithout(schema, "anyOf");
-		expect(result).toEqual({ type: "object", description: "test" });
-	});
-
-	it("returns a copy when key is not present", () => {
-		const schema = { type: "string" };
-		const result = copySchemaWithout(schema, "anyOf");
-		expect(result).toEqual({ type: "string" });
-		expect(result).not.toBe(schema);
-	});
+it("copies without mutating the input whether or not the key exists", () => {
+	const schema = { ...str, anyOf: [num] };
+	expect(copySchemaWithout(schema, "anyOf")).toEqual(str);
+	expect(schema.anyOf).toEqual([num]);
+	const copy = copySchemaWithout(str, "anyOf");
+	expect(copy).toEqual(str);
+	expect(copy).not.toBe(str);
 });
 
 describe("adaptSchemaForStrict", () => {

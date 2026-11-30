@@ -1,8 +1,8 @@
-import { truncateHeadBytes } from "../streaming-output";
-import { ToolError } from "../tool-errors";
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { errorMessage, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Protocol } from "devtools-protocol";
 import type { CDPSession, Frame, Page } from "puppeteer-core";
+import { truncateHeadBytes } from "../streaming-output";
+import { ToolError } from "../tool-errors";
 
 const MAX_RESULT_BYTES = 64 * 1024;
 const MAX_SUMMARY_BYTES = 4 * 1024;
@@ -16,116 +16,82 @@ const NO_WEBMCP_INVOKE = "This Chrome lists WebMCP tools but cannot invoke them;
 const WEBMCP_NOT_EXPOSED =
 	"Chrome does not expose WebMCP to this page. It needs a secure context (https or localhost) and either the site's WebMCP origin trial or Chrome started with --enable-features=WebMCP (chrome://flags/#enable-webmcp-testing).";
 
-/** Filters for WebMCP tool discovery. */
+/** Filters for WebMCP tool discovery: full metadata only for an exact `name`. */
 export interface WebMcpListOptions {
-	/** Return full metadata only for tools with this exact name. */
 	name?: string;
-	/** Restrict discovery to one frame id. */
 	frame?: string;
 }
 
-/** Options for invoking a WebMCP tool. */
+/** Options for invoking a WebMCP tool (`timeout` in ms). */
 export interface WebMcpInvokeOptions {
-	/** Restrict invocation to one frame id. */
 	frame?: string;
-	/** Invocation timeout in milliseconds. */
 	timeout?: number;
 }
 
-/** Options for reading the WebMCP catalog change log. */
+/** Options for reading the WebMCP catalog change log: events after `since`, then optionally clear them. */
 export interface WebMcpEventsOptions {
-	/** Return events whose sequence is greater than this cursor. */
 	since?: number;
-	/** Clear retained events after reading them. */
 	clear?: boolean;
 }
 
-/** One untrusted page-provided WebMCP tool description. */
+/** One untrusted page-provided WebMCP tool description; schema and annotations only for exact-name discovery. */
 export interface WebMcpToolRecord {
-	/** Page-defined tool name. */
 	name: string;
-	/** Page-defined tool description. */
 	description: string;
 	/** CDP identifier of the frame that owns the tool. */
 	frameId: string;
-	/** Origin of the owning frame. */
 	origin: string;
-	/** Page-defined JSON Schema, included only for exact-name discovery. */
 	inputSchema?: unknown;
-	/** Page-defined tool annotations, included only for exact-name discovery. */
 	annotations?: unknown;
 	/** Marks every page-provided field as untrusted content. */
 	untrusted: true;
 }
 
-/** WebMCP discovery result. */
+/** WebMCP discovery result; `reason`: why Chrome offers the page no WebMCP, and what turns it on. */
 export interface WebMcpListResult {
-	/** Whether Chrome exposes native WebMCP to the page. */
 	status: "ready" | "unavailable";
-	/** Matching page-provided tools. */
 	tools: WebMcpToolRecord[];
 	/** Whether the bounded summary omitted or shortened metadata. */
 	truncated: boolean;
-	/** Why Chrome offers the page no WebMCP, and what turns it on. */
 	reason?: string;
-	/** Marks every page-provided field as untrusted content. */
 	untrusted: true;
 }
 
-/** Successful WebMCP invocation result. */
+/** Successful WebMCP invocation result; an oversized result is a preview with its original size. */
 export interface WebMcpInvokeSuccess {
-	/** Indicates successful page-tool execution. */
 	ok: true;
-	/** JSON-cloneable page-provided result. */
 	result: unknown;
-	/** Whether an oversized page result was represented by a preview. */
 	truncated?: boolean;
-	/** Original encoded result size when truncated. */
 	originalBytes?: number;
-	/** Marks the page-provided result as untrusted content. */
 	untrusted: true;
 }
 
-/** Failed WebMCP invocation result. */
+/** Failed WebMCP invocation result: delimited page-provided or invocation error text. */
 export interface WebMcpInvokeFailure {
-	/** Indicates failed page-tool execution. */
 	ok: false;
-	/** Delimited page-provided or invocation error text. */
 	error: string;
-	/** Marks the error text as untrusted content. */
 	untrusted: true;
 }
 
 /** Result of invoking one page-provided WebMCP tool. */
 export type WebMcpInvokeResult = WebMcpInvokeSuccess | WebMcpInvokeFailure;
 
-/** One catalog transition observed while polling WebMCP state. */
+/** One catalog transition observed while polling WebMCP state (`sequence`: monotonic per tab). */
 export interface WebMcpCatalogEvent {
-	/** Monotonic per-tab event sequence. */
 	sequence: number;
-	/** Catalog transition kind. */
 	type: "registered" | "updated" | "unregistered";
-	/** Page-defined tool name. */
 	name: string;
-	/** CDP identifier of the owning frame. */
 	frameId: string;
-	/** Origin of the owning frame. */
 	origin: string;
-	/** Host timestamp when polling observed the transition. */
 	timestamp: number;
-	/** Marks page-provided event fields as untrusted content. */
 	untrusted: true;
 }
 
-/** WebMCP catalog events newer than the requested cursor. */
+/** WebMCP catalog events newer than the requested cursor; `truncated`: older retained events were omitted. */
 export interface WebMcpEventsResult {
-	/** Matching catalog transitions. */
 	events: WebMcpCatalogEvent[];
-	/** Latest per-tab event sequence. */
 	cursor: number;
-	/** Whether older retained events were omitted. */
 	truncated: boolean;
-	/** Marks page-provided event fields as untrusted content. */
 	untrusted: true;
 }
 
@@ -157,9 +123,20 @@ function untrustedBoundary(value: string): string {
 	return `[BEGIN UNTRUSTED WEBMCP CONTENT ${nonce}]\n${bounded}\n[END UNTRUSTED WEBMCP CONTENT ${nonce}]`;
 }
 
-function errorText(error: unknown): string {
-	if (error instanceof Error) return error.message;
-	return String(error);
+function failure(text: string): WebMcpInvokeFailure {
+	return { ok: false, error: untrustedBoundary(text), untrusted: true };
+}
+
+function publicRecord(entry: CatalogEntry, full: boolean): WebMcpToolRecord {
+	return {
+		name: entry.name,
+		description: entry.description,
+		frameId: entry.frameId,
+		origin: entry.origin,
+		...(full && entry.inputSchema !== undefined ? { inputSchema: entry.inputSchema } : {}),
+		...(full && entry.annotations !== undefined ? { annotations: entry.annotations } : {}),
+		untrusted: true,
+	};
 }
 
 /**
@@ -175,7 +152,7 @@ function boundedResult(value: unknown): WebMcpInvokeSuccess {
 	try {
 		encoded = JSON.stringify(value);
 	} catch (error) {
-		throw new Error(`WebMCP result is not JSON-serializable: ${errorText(error)}`);
+		throw new Error(`WebMCP result is not JSON-serializable: ${errorMessage(error)}`);
 	}
 	if (encoded === undefined) encoded = "null";
 	const bytes = Buffer.byteLength(encoded, "utf8");
@@ -185,11 +162,7 @@ function boundedResult(value: unknown): WebMcpInvokeSuccess {
 	const preview = truncateHeadBytes(encoded, Math.floor(MAX_RESULT_BYTES / 4)).text;
 	return {
 		ok: true,
-		result: {
-			preview: untrustedBoundary(preview),
-			truncated: true,
-			originalBytes: bytes,
-		},
+		result: { preview: untrustedBoundary(preview), truncated: true, originalBytes: bytes },
 		truncated: true,
 		originalBytes: bytes,
 		untrusted: true,
@@ -329,7 +302,7 @@ export class WebMcpController {
 		if (options.name !== undefined) {
 			return {
 				...availability,
-				tools: entries.map(entry => this.#publicRecord(entry, true)),
+				tools: entries.map(entry => publicRecord(entry, true)),
 				truncated: false,
 				untrusted: true,
 			};
@@ -345,13 +318,7 @@ export class WebMcpController {
 			}
 			const description = truncateHeadBytes(entry.description, MAX_SUMMARY_DESCRIPTION_BYTES).text;
 			if (description !== entry.description) truncated = true;
-			const record: WebMcpToolRecord = {
-				name: entry.name,
-				description,
-				frameId: entry.frameId,
-				origin: entry.origin,
-				untrusted: true,
-			};
+			const record = { ...publicRecord(entry, false), description };
 			const recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8") + 1;
 			if (bytes + recordBytes > MAX_SUMMARY_BYTES) {
 				truncated = true;
@@ -361,12 +328,7 @@ export class WebMcpController {
 			tools.push(record);
 		}
 		if (tools.length < entries.length) truncated = true;
-		return {
-			...availability,
-			tools,
-			truncated,
-			untrusted: true,
-		};
+		return { ...availability, tools, truncated, untrusted: true };
 	}
 
 	/** Invoke one page-provided tool and return a bounded JSON-cloneable result; aborting cancels the invocation. */
@@ -382,36 +344,26 @@ export class WebMcpController {
 			tool => tool.name === name && (options.frame === undefined || tool.frameId === options.frame),
 		);
 		if (matches.length === 0) {
-			return {
-				ok: false,
-				error: untrustedBoundary(
-					`No WebMCP tool named ${JSON.stringify(name)}${options.frame ? ` in frame ${JSON.stringify(options.frame)}` : ""}`,
-				),
-				untrusted: true,
-			};
+			const inFrame = options.frame ? ` in frame ${JSON.stringify(options.frame)}` : "";
+			return failure(`No WebMCP tool named ${JSON.stringify(name)}${inFrame}`);
 		}
 		if (matches.length > 1) {
-			return {
-				ok: false,
-				error: untrustedBoundary(
-					`WebMCP tool ${JSON.stringify(name)} exists in multiple frames: ${matches.map(tool => tool.frameId).join(", ")}`,
-				),
-				untrusted: true,
-			};
+			const frames = matches.map(tool => tool.frameId).join(", ");
+			return failure(`WebMCP tool ${JSON.stringify(name)} exists in multiple frames: ${frames}`);
 		}
 		try {
 			const response = await invokeNative(matches[0]!, this.#cloneInput(params), signal);
 			if (response.status !== "Completed") {
 				// Chrome reports a thrown page error with an empty `errorText` and the exception beside it.
-				const error =
-					response.errorText || response.exception?.description || `WebMCP invocation ${response.status}`;
-				return { ok: false, error: untrustedBoundary(error), untrusted: true };
+				return failure(
+					response.errorText || response.exception?.description || `WebMCP invocation ${response.status}`,
+				);
 			}
 			return boundedResult(response.output);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			if (isMissingCommand(error, "WebMCP.invokeTool")) throw new ToolError(NO_WEBMCP_INVOKE);
-			return { ok: false, error: untrustedBoundary(errorText(error)), untrusted: true };
+			return failure(errorMessage(error));
 		}
 	}
 
@@ -437,18 +389,6 @@ export class WebMcpController {
 		this.#catalog.clear();
 		this.#events = [];
 		this.#droppedThrough = 0;
-	}
-
-	#publicRecord(entry: CatalogEntry, full: boolean): WebMcpToolRecord {
-		return {
-			name: entry.name,
-			description: entry.description,
-			frameId: entry.frameId,
-			origin: entry.origin,
-			...(full && entry.inputSchema !== undefined ? { inputSchema: entry.inputSchema } : {}),
-			...(full && entry.annotations !== undefined ? { annotations: entry.annotations } : {}),
-			untrusted: true,
-		};
 	}
 
 	#cloneInput(params: unknown): object {
@@ -519,7 +459,7 @@ export class WebMcpController {
 		for (const [key, entry] of next) {
 			const previous = this.#catalog.get(key);
 			if (!previous) this.#recordEvent("registered", entry);
-			else if (this.#entryFingerprint(previous) !== this.#entryFingerprint(entry))
+			else if (JSON.stringify(publicRecord(previous, true)) !== JSON.stringify(publicRecord(entry, true)))
 				this.#recordEvent("updated", entry);
 		}
 		for (const [key, entry] of this.#catalog) {
@@ -533,17 +473,6 @@ export class WebMcpController {
 			page.mainFrame().evaluate(() => "modelContext" in document || "modelContext" in navigator),
 		);
 		return exposed ? undefined : WEBMCP_NOT_EXPOSED;
-	}
-
-	#entryFingerprint(entry: CatalogEntry): string {
-		return JSON.stringify({
-			name: entry.name,
-			description: entry.description,
-			frameId: entry.frameId,
-			origin: entry.origin,
-			inputSchema: entry.inputSchema,
-			annotations: entry.annotations,
-		});
 	}
 
 	#recordEvent(type: WebMcpCatalogEvent["type"], entry: CatalogEntry): void {

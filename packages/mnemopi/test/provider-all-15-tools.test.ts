@@ -1,24 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isolatedDataDir } from "./helpers/Umnemopi1";
+import { describe, expect, it } from "bun:test";
 import { handleToolCall } from "@oh-my-pi/pi-mnemopi/mcp-tools";
 
-let dataDir: string;
-
-beforeEach(() => {
-	dataDir = mkdtempSync(join(tmpdir(), "mnemopi-provider-tools-"));
-	process.env.MNEMOPI_DATA_DIR = dataDir;
-	process.env.MNEMOPI_NO_EMBEDDINGS = "1";
-	delete process.env.MNEMOPI_MCP_BANK;
-});
-
-afterEach(() => {
-	rmSync(dataDir, { recursive: true, force: true });
-	delete process.env.MNEMOPI_DATA_DIR;
-	delete process.env.MNEMOPI_NO_EMBEDDINGS;
-	delete process.env.MNEMOPI_MCP_BANK;
-});
+isolatedDataDir({ MNEMOPI_MCP_BANK: undefined, MNEMOPI_SHARED_SURFACE_DB: undefined });
 
 describe("all provider-compatible MCP tools", () => {
 	it("rejects unknown tools", async () => {

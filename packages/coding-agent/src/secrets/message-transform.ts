@@ -507,12 +507,15 @@ export function obfuscateNativeReplay<
 
 type UserFacingMessage = Extract<Message, { role: "user" | "developer" | "toolResult" }>;
 
-/** Obfuscate `text` blocks of a content array; image and other blocks pass through. */
-function obfuscateTextBlocks(
+/**
+ * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
+ * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
+ */
+export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
 	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
+	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): (TextContent | ImageContent)[] {
+): C | (TextContent | ImageContent)[] {
 	let changed = false;
 	const result = content.map((block): TextContent | ImageContent => {
 		if (block.type !== "text") return block;

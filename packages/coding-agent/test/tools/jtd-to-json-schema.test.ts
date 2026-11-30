@@ -1,321 +1,104 @@
 import { describe, expect, it } from "bun:test";
 import { isJTDSchema, jtdToJsonSchema } from "@oh-my-pi/pi-coding-agent/tools/jtd-to-json-schema";
 
+const string = { type: "string" };
+const array = { elements: string };
+const jsonArray = { type: "array", items: string };
+
+function object(properties: Record<string, object>, additionalProperties?: false) {
+	return {
+		type: "object",
+		properties,
+		required: Object.keys(properties),
+		...(additionalProperties === false && { additionalProperties }),
+	};
+}
+
+function expectUnchanged(input: object) {
+	const original = structuredClone(input);
+	expect(jtdToJsonSchema(input)).toBe(input);
+	expect(input).toEqual(original);
+}
+
 describe("jtdToJsonSchema", () => {
-	it("converts JTD elements and int32 primitives into JSON Schema", () => {
-		const converted = jtdToJsonSchema({
-			properties: {
-				results: {
-					elements: {
-						properties: {
-							issue: { type: "int32" },
-						},
-					},
-				},
-			},
-		});
-
-		expect(converted).toEqual({
-			type: "object",
-			properties: {
-				results: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: {
-							issue: { type: "integer" },
-						},
-						required: ["issue"],
-						additionalProperties: false,
-					},
-				},
-			},
-			required: ["results"],
-			additionalProperties: false,
-		});
-		expect(jtdToJsonSchema({ type: "int32" })).toEqual({ type: "integer" });
-		expect(isJTDSchema({ type: "int32" })).toBe(true);
+	it("converts JTD arrays and integers without treating a property named ref as a keyword (#1345)", () => {
+		const int32 = { type: "int32" };
+		const item = { properties: { ref: string, issue: int32 } };
+		const items = object({ ref: string, issue: { type: "integer" } }, false);
+		expect(isJTDSchema(int32)).toBe(true);
+		expect(jtdToJsonSchema(int32)).toEqual({ type: "integer" });
+		expect(jtdToJsonSchema({ properties: { files: { elements: item } } })).toEqual(
+			object({ files: { type: "array", items } }, false),
+		);
+		expect(jtdToJsonSchema(object({ files: { type: "array", elements: item } }))).toEqual(
+			object({ files: { type: "array", items } }),
+		);
 	});
 
-	it("normalizes nested JTD fragments inside JSON Schema nodes", () => {
-		const converted = jtdToJsonSchema({
-			type: "object",
-			properties: {
-				results: {
-					type: "array",
-					elements: {
-						properties: {
-							issue: { type: "int32" },
-						},
-					},
-				},
-			},
-			required: ["results"],
-		});
-
-		expect(converted).toEqual({
-			type: "object",
-			properties: {
-				results: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: {
-							issue: { type: "integer" },
-						},
-						required: ["issue"],
-						additionalProperties: false,
-					},
-				},
-			},
-			required: ["results"],
-		});
-	});
-	it("does not misinterpret user-named properties that collide with JTD keywords (#1345)", () => {
-		// Mirrors the `files[]` shape declared by the built-in scout agent:
-		// a JTD elements form whose item properties include one literally named `ref`.
-		const converted = jtdToJsonSchema({
-			properties: {
-				files: {
-					elements: {
-						properties: {
-							ref: { type: "string" },
-							description: { type: "string" },
-						},
-					},
-				},
-			},
-		});
-
-		expect(converted).toEqual({
-			type: "object",
-			properties: {
-				files: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: {
-							ref: { type: "string" },
-							description: { type: "string" },
-						},
-						required: ["ref", "description"],
-						additionalProperties: false,
-					},
-				},
-			},
-			required: ["files"],
-			additionalProperties: false,
-		});
-	});
-	it("preserves native JSON Schema identity and content", () => {
-		const input = {
+	it("keeps native references and a root properties map without type (#12893)", () => {
+		expectUnchanged({
 			$schema: "https://json-schema.org/draft/2020-12/schema",
-			oneOf: [
-				{
-					required: ["kind", "target"],
-					properties: {
-						kind: { const: "a" },
-						target: { $ref: "#/$defs/ref" },
-					},
-				},
-			],
-			$defs: {
-				ref: {
-					type: "object",
-					properties: {
-						uri: { type: "string" },
-					},
-				},
-			},
-		};
-		const expected = structuredClone(input);
-
-		const converted = jtdToJsonSchema(input);
-
-		expect(converted).toBe(input);
-		expect(converted).toEqual(expected);
-		expect(input).toEqual(expected);
-	});
-
-	it("preserves a native JSON Schema root that omits type (#12893)", () => {
-		// A root `properties` map with no `type` is legal JSON Schema and parses as JTD too.
-		// `items`/`required` are JSON-Schema-only keywords, so the document cannot be JTD —
-		// routing it through the JTD converter dropped `items` and OpenAI strict mode then
-		// rejected the yield tool with `array schema missing items`.
-		const input = {
-			properties: {
-				summary: { type: "string" },
-				findings: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: { kind: { type: "string", enum: ["defect", "scope"] } },
-						required: ["kind"],
-					},
-				},
-				attacks_failed: { type: "array", items: { type: "string" } },
-			},
-			required: ["summary", "findings", "attacks_failed"],
-		};
-		const expected = structuredClone(input);
-
-		const converted = jtdToJsonSchema(input);
-
+			oneOf: [{ properties: { target: { $ref: "#/$defs/ref" } } }],
+			$defs: { ref: string },
+		});
+		const input = { properties: { findings: jsonArray }, required: ["findings"] };
 		expect(isJTDSchema(input)).toBe(false);
-		expect(converted).toBe(input);
-		expect(converted).toEqual(expected);
+		expectUnchanged(input);
 	});
 
-	it("converts unambiguous nested JTD at single-schema positions", () => {
-		const annotation = { title: "keep" };
-		const keywords = [
-			"not",
-			"if",
-			"then",
-			"else",
-			"items",
-			"contains",
-			"propertyNames",
-			"additionalProperties",
-			"unevaluatedProperties",
-			"unevaluatedItems",
-			"contentSchema",
-		];
+	const single = [
+		"not",
+		"if",
+		"then",
+		"else",
+		"items",
+		"contains",
+		"propertyNames",
+		"additionalProperties",
+		"unevaluatedProperties",
+		"unevaluatedItems",
+		"contentSchema",
+	];
+	const lists = ["allOf", "anyOf", "oneOf", "prefixItems"];
+	const maps = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"];
+	const ref = { const: "kept" };
 
-		for (const keyword of keywords) {
-			const input: Record<string, unknown> = {
-				type: "object",
-				annotation,
-				[keyword]: { elements: { type: "string" } },
-			};
-
-			const converted = jtdToJsonSchema(input) as Record<string, unknown>;
-
-			expect(converted).not.toBe(input);
-			expect(converted.annotation).toBe(annotation);
-			expect(converted[keyword]).toEqual({
-				type: "array",
-				items: { type: "string" },
-			});
-		}
+	it.each([
+		...single.map(keyword => ({ keyword, input: array, expected: jsonArray })),
+		...lists.map(keyword => ({ keyword, input: [array], expected: [jsonArray] })),
+		...maps.map(keyword => ({ keyword, input: { ref, nested: array }, expected: { ref, nested: jsonArray } })),
+	])("converts nested schemas in $keyword, not data or sibling references", ({ keyword, input, expected }) => {
+		const annotation = { default: array };
+		const schema = { type: "object", annotation, [keyword]: input };
+		const converted = jtdToJsonSchema(schema) as Record<string, unknown>;
+		expect(converted[keyword]).toEqual(expected);
+		expect(converted.annotation).toBe(annotation);
+		expect(schema[keyword]).toBe(input);
+		if ("ref" in input) expect((converted[keyword] as { ref: unknown }).ref).toBe(ref);
 	});
 
-	it("converts unambiguous nested JTD at schema-array positions", () => {
-		const annotation = { title: "keep" };
-		const keywords = ["allOf", "anyOf", "oneOf", "prefixItems"];
-
-		for (const keyword of keywords) {
-			const nested = { elements: { type: "string" } };
-			const input: Record<string, unknown> = {
-				type: "object",
-				annotation,
-				[keyword]: [nested],
-			};
-
-			const converted = jtdToJsonSchema(input) as Record<string, unknown>;
-			const convertedArray = converted[keyword] as unknown[];
-
-			expect(converted).not.toBe(input);
-			expect(converted.annotation).toBe(annotation);
-			expect(convertedArray).not.toBe(input[keyword]);
-			expect(convertedArray[0]).not.toBe(nested);
-			expect(convertedArray).toEqual([
-				{
-					type: "array",
-					items: { type: "string" },
-				},
-			]);
-		}
-	});
-
-	it("converts schema-map values without treating member names as schemas", () => {
-		const keywords = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"];
-
-		for (const keyword of keywords) {
-			const ref = { const: "kept" };
-			const nested = { elements: { type: "string" } };
-			const inputMap = { ref, nested };
-			const input: Record<string, unknown> = {
-				type: "object",
-				[keyword]: inputMap,
-			};
-
-			const converted = jtdToJsonSchema(input) as Record<string, unknown>;
-			const convertedMap = converted[keyword] as Record<string, unknown>;
-
-			expect(converted).not.toBe(input);
-			expect(convertedMap).not.toBe(inputMap);
-			expect(convertedMap.ref).toBe(ref);
-			expect(convertedMap.nested).not.toBe(nested);
-			expect(convertedMap.nested).toEqual({
-				type: "array",
-				items: { type: "string" },
-			});
-		}
-	});
-
-	it("preserves data-valued and native extension members by complete identity", () => {
-		const dataValue = { elements: { type: "string" } };
-		const required = ["elements"];
-		const dependentRequired = { x: ["elements"] };
-		const vocabulary = { "https://example.test/elements": true };
-		const nativeExtension = {
-			discriminator: "kind",
-			mapping: { a: "#/$defs/a" },
-		};
-		const allOf = [nativeExtension];
-		const input: Record<string, unknown> = {
+	it("preserves data-valued and native extension members", () => {
+		expectUnchanged({
 			type: "object",
-			enum: [dataValue],
-			examples: [dataValue],
-			default: dataValue,
-			required,
-			dependentRequired,
-			$vocabulary: vocabulary,
-			allOf,
-		};
-		const expected = structuredClone(input);
-
-		const converted = jtdToJsonSchema(input) as Record<string, unknown>;
-
-		expect(converted).toBe(input);
-		expect(converted).toEqual(expected);
-		expect(converted.enum).toBe(input.enum);
-		expect((converted.enum as unknown[])[0]).toBe(dataValue);
-		expect(converted.examples).toBe(input.examples);
-		expect((converted.examples as unknown[])[0]).toBe(dataValue);
-		expect(converted.default).toBe(dataValue);
-		expect(converted.required).toBe(required);
-		expect(converted.dependentRequired).toBe(dependentRequired);
-		expect(converted.$vocabulary).toBe(vocabulary);
-		expect(converted.allOf).toBe(allOf);
-		expect((converted.allOf as unknown[])[0]).toBe(nativeExtension);
+			enum: [array],
+			examples: [array],
+			default: array,
+			required: ["elements"],
+			dependentRequired: { x: ["elements"] },
+			$vocabulary: { "https://example.test/elements": true },
+			allOf: [{ discriminator: "kind", mapping: { a: "#/$defs/a" } }],
+		});
 	});
 
-	it("preserves malformed and deprecated native keyword values for validation", () => {
-		const schemas: Record<string, unknown>[] = [
+	it("leaves malformed and deprecated native keywords for validation", () => {
+		for (const fields of [
 			{ type: "constructor" },
-			{ type: "object", items: [] },
-			{ type: "object", properties: [] },
-			{ type: "object", oneOf: {} },
-			{
-				type: "object",
-				dependencies: {
-					x: { elements: { type: "string" } },
-				},
-			},
-			{
-				type: "object",
-				additionalItems: { elements: { type: "string" } },
-			},
-		];
-
-		for (const schema of schemas) {
-			const expected = structuredClone(schema);
-			const converted = jtdToJsonSchema(schema);
-
-			expect(converted).toBe(schema);
-			expect(converted).toEqual(expected);
-		}
+			{ items: [] },
+			{ properties: [] },
+			{ oneOf: {} },
+			{ dependencies: { x: array } },
+			{ additionalItems: array },
+		])
+			expectUnchanged({ type: "object", ...fields });
 	});
 });

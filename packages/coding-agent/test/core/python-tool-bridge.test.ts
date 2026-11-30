@@ -11,43 +11,43 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { runPrelude } from "../eval/py/run-prelude";
 
-interface FakeCall {
-	id: string;
-	args: unknown;
-	signal?: AbortSignal;
-}
+const text = (value: string): AgentToolResult => ({ content: [{ type: "text", text: value }] });
 
-function makeFakeTool(name: string, calls: FakeCall[], result: AgentToolResult): AgentTool {
-	const tool = {
+function fakeTool(
+	name: string,
+	execute: (args: unknown) => Promise<AgentToolResult>,
+	parameters: object = { type: "object" },
+): AgentTool {
+	return {
 		name,
 		label: name,
 		description: name,
-		parameters: { type: "object" },
-		async execute(id: string, args: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
-			calls.push({ id, args, signal });
-			return result;
-		},
+		parameters,
+		execute: (_id: string, args: unknown) => execute(args),
 	} as unknown as AgentTool;
-	return tool;
 }
 
-function makeSession(tools: Map<string, AgentTool>): ToolSession {
-	return { getToolByName: (name: string) => tools.get(name) } as unknown as ToolSession;
-}
-
-async function call(
-	info: { url: string; token: string },
-	body: Record<string, unknown>,
-	overrides?: { token?: string },
-): Promise<Response> {
+async function call(body: Record<string, unknown>, token?: string): Promise<Response> {
+	const info = await ensurePyToolBridge();
 	return await fetch(`${info.url}/v1/tool`, {
 		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Authorization: `Bearer ${overrides?.token ?? info.token}`,
-		},
+		headers: { "Content-Type": "application/json", Authorization: `Bearer ${token ?? info.token}` },
 		body: JSON.stringify(body),
 	});
+}
+
+/** Registers `tools` under a fresh session id; returns that id and the unregister hook. */
+function register(tools: AgentTool[], emitStatus?: (event: { op: string }) => void) {
+	const session = `session-${crypto.randomUUID()}`;
+	const toolSession = {
+		getToolByName: (name: string) => tools.find(tool => tool.name === name),
+	} as unknown as ToolSession;
+	const unregister = registerPyToolBridge(session, "run", { toolSession, emitStatus });
+	return {
+		session,
+		unregister,
+		callTool: (name: string, args: unknown = {}) => call({ session, run: "run", name, args }),
+	};
 }
 
 describe("Python tool bridge HTTP server", () => {
@@ -55,74 +55,37 @@ describe("Python tool bridge HTTP server", () => {
 		await disposePyToolBridge();
 	});
 
-	it("dispatches calls to the registered ToolSession and returns the tool value", async () => {
-		const calls: FakeCall[] = [];
-		const readTool = makeFakeTool("read", calls, {
-			content: [{ type: "text", text: "file body" }],
-		});
-		const session = makeSession(new Map([["read", readTool]]));
-		const info = await ensurePyToolBridge();
-		const unregister = registerPyToolBridge("test-session-1", "run-1", { toolSession: session });
+	it("dispatches calls to the registered ToolSession and returns the tool value, dropping undeclared intent", async () => {
+		const calls: unknown[] = [];
+		const { callTool, unregister } = register([
+			fakeTool("read", async args => {
+				calls.push(args);
+				return text("file body");
+			}),
+		]);
 		try {
-			const res = await call(info, {
-				session: "test-session-1",
-				run: "run-1",
-				name: "read",
-				args: { path: "foo.ts" },
-			});
-			const body = await res.json();
+			const res = await callTool("read", { path: "foo.ts", [INTENT_FIELD]: "caller supplied" });
 			expect(res.status).toBe(200);
-			expect(body).toEqual({ ok: true, value: "file body" });
+			expect(await res.json()).toEqual({ ok: true, value: "file body" });
+			expect(calls).toEqual([{ path: "foo.ts" }]);
 		} finally {
 			unregister();
 		}
 	});
 
-	it("drops explicit caller intent for tools whose schema does not declare it", async () => {
-		const calls: FakeCall[] = [];
-		const tool = makeFakeTool("inspect", calls, {
-			content: [{ type: "text", text: "done" }],
-		});
-		const session = makeSession(new Map([["inspect", tool]]));
-		const info = await ensurePyToolBridge();
-		const unregister = registerPyToolBridge("explicit-intent-session", "explicit-intent-run", {
-			toolSession: session,
-		});
-		try {
-			const res = await call(info, {
-				session: "explicit-intent-session",
-				run: "explicit-intent-run",
-				name: "inspect",
-				args: { target: "value", [INTENT_FIELD]: "caller supplied" },
-			});
-			expect(await res.json()).toEqual({ ok: true, value: "done" });
-			expect(calls[0]!.args).toEqual({ target: "value" });
-		} finally {
-			unregister();
-		}
-	});
 	it("keeps Python defaults out of schema-owned intent parameters", async () => {
 		let executions = 0;
-		const constrained = {
-			name: "constrained",
-			label: "constrained",
-			description: "Reports the validated tool-owned parameter",
-			parameters: {
-				type: "object",
-				properties: { i: { type: "string", enum: ["allowed"] } },
-				additionalProperties: false,
-			},
-			async execute(_id: string, args: unknown): Promise<AgentToolResult> {
+		const constrained = fakeTool(
+			"constrained",
+			async args => {
 				executions++;
 				if (!isRecord(args)) throw new Error("Expected object arguments");
-				return { content: [{ type: "text", text: String(args.i ?? "omitted") }] };
+				return text(String(args.i ?? "omitted"));
 			},
-		} as unknown as AgentTool;
+			{ type: "object", properties: { i: { type: "string", enum: ["allowed"] } }, additionalProperties: false },
+		);
 		const info = await ensurePyToolBridge();
-		const sessionId = `python-intent-${crypto.randomUUID()}`;
-		const unregister = registerPyToolBridge(sessionId, "run", {
-			toolSession: makeSession(new Map([["constrained", constrained]])),
-		});
+		const { session, unregister } = register([constrained]);
 		try {
 			const code = `print(await tool.constrained())
 print(await tool.constrained(i=None))
@@ -137,7 +100,7 @@ else:
 			const output = await runPrelude(code, {
 				PI_TOOL_BRIDGE_URL: info.url,
 				PI_TOOL_BRIDGE_TOKEN: info.token,
-				PI_TOOL_BRIDGE_SESSION: sessionId,
+				PI_TOOL_BRIDGE_SESSION: session,
 			});
 			expect(output).toBe("omitted\nomitted\nallowed\ninvalid rejected\n");
 			expect(executions).toBe(3);
@@ -146,101 +109,47 @@ else:
 		}
 	}, 15_000);
 
-	it("returns ok=false when no session is registered for the given id", async () => {
-		const info = await ensurePyToolBridge();
-		const res = await call(info, { session: "missing", run: "run-missing", name: "read", args: {} });
-		expect(res.status).toBe(200);
-		const body = (await res.json()) as { ok: boolean; error?: string };
-		expect(body.ok).toBe(false);
-		expect(typeof body.error).toBe("string");
-	});
+	it("returns ok=false for an unknown session, a throwing tool, and yield (which never executes)", async () => {
+		const missing = await call({ session: "missing", run: "run-missing", name: "read", args: {} });
+		expect(missing.status).toBe(200);
+		expect(await missing.json()).toMatchObject({ ok: false, error: expect.any(String) });
 
-	it("surfaces tool errors as ok=false with the error message", async () => {
-		const session = {
-			getToolByName: () =>
-				({
-					name: "boom",
-					label: "boom",
-					description: "boom",
-					parameters: { type: "object" },
-					async execute(): Promise<AgentToolResult> {
-						throw new Error("kapow");
-					},
-				}) as unknown as AgentTool,
-		} as unknown as ToolSession;
-		const info = await ensurePyToolBridge();
-		const unregister = registerPyToolBridge("err-session", "run-err", { toolSession: session });
+		let yielded = false;
+		const { callTool, unregister } = register([
+			fakeTool("boom", async () => {
+				throw new Error("kapow");
+			}),
+			fakeTool("yield", async () => {
+				yielded = true;
+				return text("Result submitted.");
+			}),
+		]);
 		try {
-			const res = await call(info, { session: "err-session", run: "run-err", name: "boom", args: {} });
-			expect(res.status).toBe(200);
-			const body = await res.json();
-			expect(body).toEqual({ ok: false, error: "kapow" });
-		} finally {
-			unregister();
-		}
-	});
-
-	it("rejects yield with a direct-tool error without executing it", async () => {
-		const calls: FakeCall[] = [];
-		const tool = makeFakeTool("yield", calls, {
-			content: [{ type: "text", text: "Result submitted." }],
-		});
-		const session = makeSession(new Map([["yield", tool]]));
-		const info = await ensurePyToolBridge();
-		const unregister = registerPyToolBridge("yield-session", "run-yield", { toolSession: session });
-		try {
-			const res = await call(info, {
-				session: "yield-session",
-				run: "run-yield",
-				name: "yield",
-				args: { data: { result: "done" } },
-			});
-			expect(await res.json()).toMatchObject({
+			expect(await (await callTool("boom")).json()).toEqual({ ok: false, error: "kapow" });
+			expect(await (await callTool("yield", { data: { result: "done" } })).json()).toMatchObject({
 				ok: false,
 				error: expect.stringContaining("call the direct `yield` tool"),
 			});
-			expect(calls).toEqual([]);
+			expect(yielded).toBe(false);
 		} finally {
 			unregister();
 		}
 	});
 
-	it("rejects requests with a bad bearer token", async () => {
-		const info = await ensurePyToolBridge();
-		const res = await call(
-			info,
-			{ session: "anything", run: "run-anything", name: "read", args: {} },
-			{ token: "wrong" },
+	it("rejects a bad bearer token with 403 and a body missing required fields with 400", async () => {
+		expect((await call({ session: "anything", run: "run-anything", name: "read", args: {} }, "wrong")).status).toBe(
+			403,
 		);
-		expect(res.status).toBe(403);
-	});
-
-	it("returns 400 when body is missing required fields", async () => {
-		const info = await ensurePyToolBridge();
-		const res = await call(info, { name: "read" });
-		expect(res.status).toBe(400);
+		expect((await call({ name: "read" })).status).toBe(400);
 	});
 
 	it("invokes emitStatus alongside the tool result", async () => {
-		const calls: FakeCall[] = [];
-		const readTool = makeFakeTool("read", calls, {
-			content: [{ type: "text", text: "abc" }],
-		});
-		const session = makeSession(new Map([["read", readTool]]));
-		const info = await ensurePyToolBridge();
 		const statusEvents: Array<{ op: string }> = [];
-		const unregister = registerPyToolBridge("status-session", "run-status", {
-			toolSession: session,
-			emitStatus: event => statusEvents.push(event),
-		});
+		const { callTool, unregister } = register([fakeTool("read", async () => text("abc"))], event =>
+			statusEvents.push(event),
+		);
 		try {
-			const res = await call(info, {
-				session: "status-session",
-				run: "run-status",
-				name: "read",
-				args: { path: "foo.ts" },
-			});
-			expect(res.status).toBe(200);
+			expect((await callTool("read", { path: "foo.ts" })).status).toBe(200);
 			// Timeout pause/resume control events surround the tool's own status.
 			expect(statusEvents.filter(event => !isEvalTimeoutControlEvent(event)).map(event => event.op)).toEqual([
 				"read",
@@ -253,30 +162,18 @@ else:
 	it("force-stops with an in-flight response without an unhandled socket rejection", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const tool = {
-			name: "slow",
-			label: "slow",
-			description: "slow",
-			parameters: { type: "object" },
-			async execute(): Promise<AgentToolResult> {
+		const { callTool, unregister } = register([
+			fakeTool("slow", async () => {
 				started.resolve();
 				await release.promise;
-				return { content: [{ type: "text", text: "done" }] };
-			},
-		} as unknown as AgentTool;
-		const session = makeSession(new Map([["slow", tool]]));
-		const info = await ensurePyToolBridge();
-		const unregister = registerPyToolBridge("shutdown-session", "run-shutdown", { toolSession: session });
+				return text("done");
+			}),
+		]);
 		const unhandled: unknown[] = [];
 		const onUnhandled = (reason: unknown) => unhandled.push(reason);
 		process.on("unhandledRejection", onUnhandled);
 		try {
-			const response = call(info, {
-				session: "shutdown-session",
-				run: "run-shutdown",
-				name: "slow",
-				args: {},
-			}).then(
+			const response = callTool("slow").then(
 				res => res.text(),
 				() => undefined,
 			);
@@ -289,7 +186,6 @@ else:
 			const nextTurn = Promise.withResolvers<void>();
 			setImmediate(nextTurn.resolve);
 			await nextTurn.promise;
-
 			expect(unhandled).toEqual([]);
 		} finally {
 			release.resolve();

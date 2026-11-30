@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { parseCodeStatus, summarizeCode, wasmGrammarFor } from "../native";
+import { spawnText } from "./helpers/tnatives1";
 
 describe("parseCodeStatus", () => {
 	it.each([
@@ -44,18 +45,8 @@ describe("parseCodeStatus", () => {
 	});
 
 	it("distinguishes a missing wasm grammar from a corrupt grammar", async () => {
-		const child = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "fixtures/parse-status-grammar-probe.ts")],
-			{
-				stdout: "pipe",
-				stderr: "pipe",
-			},
-		);
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
+		const probe = path.join(import.meta.dir, "fixtures/parse-status-grammar-probe.ts");
+		const { stdout, stderr, exitCode } = await spawnText([process.execPath, probe]);
 		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
 		const result = JSON.parse(stdout);
 		expect(result.missing).toEqual({ parsed: false, language: null });

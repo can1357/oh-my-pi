@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -22,7 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/sharpshooter/queue";
 import type { SharpshooterDelta } from "@oh-my-pi/pi-coding-agent/sharpshooter/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 interface Harness {
 	agentDir: string;
@@ -72,30 +72,14 @@ function delta(
 	};
 }
 
-function completion(files: Array<{ name: string; content: string }>): ai.AssistantMessage {
+function completion(files: readonly { name: string; content: string }[]): ai.AssistantMessage {
 	return {
-		role: "assistant",
+		...createAssistantMessage(""),
 		api: "openai-completions",
 		provider: "test",
 		model: "claude-haiku-4-5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
 		stopReason: "toolUse",
-		content: [
-			{
-				type: "toolCall",
-				id: "replace-1",
-				name: "replace_memory_files",
-				arguments: { files },
-			},
-		],
+		content: [{ type: "toolCall", id: "replace-1", name: "replace_memory_files", arguments: { files } }],
 	};
 }
 
@@ -110,56 +94,63 @@ afterEach(() => {
 });
 
 describe("runSharpshooterConsolidation", () => {
+	let temp: TempDir;
+	let harness: Harness;
+	beforeEach(() => {
+		temp = TempDir.createSync("@pi-sharpshooter-consolidate-");
+		harness = createHarness(temp.path());
+	});
+	afterEach(async () => {
+		await temp.remove();
+	});
+
+	const append = (sessionId: string, ts: number, statement: string, overrides?: Partial<SharpshooterDelta>) =>
+		appendSharpshooterDelta(harness.agentDir, harness.cwd, delta(sessionId, ts, statement, overrides));
+	const queued = () => listSharpshooterDeltas(harness.agentDir, harness.cwd);
+	const state = () => readSharpshooterState(harness.agentDir, harness.cwd);
+	const run = (force = false) => runSharpshooterConsolidation({ ...harness, force });
+	const complete = (files: readonly { name: string; content: string }[] = completeFiles) =>
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(completion(files));
 	it("short-circuits while not due and force bypasses the due check", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-not-due-");
-		const harness = createHarness(temp.path());
-		await appendSharpshooterDelta(harness.agentDir, harness.cwd, delta("session-a", 1, "Keep one boundary."));
+		await append("session-a", 1, "Keep one boundary.");
 		await writeSharpshooterState(harness.agentDir, harness.cwd, {
 			v: 1,
 			lastConsolidatedAt: Date.now(),
 		});
-		const completeSpy = vi.spyOn(ai, "completeSimple").mockResolvedValue(completion(completeFiles));
+		const completeSpy = complete();
 
-		const skipped = await runSharpshooterConsolidation(harness);
+		const skipped = await run();
 		expect(skipped).toEqual({ ran: false, reason: "not_due" });
 		expect(completeSpy).not.toHaveBeenCalled();
 
-		const forced = await runSharpshooterConsolidation({ ...harness, force: true });
+		const forced = await run(true);
 		expect(forced).toEqual({ ran: true, sessions: 1, deltas: 1 });
 		expect(completeSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("stamps an empty queue without calling the model", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-empty-");
-		const harness = createHarness(temp.path());
 		const before = Date.now();
 		const completeSpy = vi.spyOn(ai, "completeSimple");
 
-		const result = await runSharpshooterConsolidation({ ...harness, force: true });
-		const state = await readSharpshooterState(harness.agentDir, harness.cwd);
+		const result = await run(true);
+		const stored = await state();
 
 		expect(result).toEqual({ ran: false, reason: "empty" });
 		expect(completeSpy).not.toHaveBeenCalled();
-		expect(state.lastConsolidatedAt).toBeGreaterThanOrEqual(before);
+		expect(stored.lastConsolidatedAt).toBeGreaterThanOrEqual(before);
 	});
 
 	it("writes all returned files, consumes only the listed deltas, and records the result", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-happy-");
-		const harness = createHarness(temp.path());
-		await appendSharpshooterDelta(harness.agentDir, harness.cwd, delta("session-a", 10, "Keep one boundary."));
-		await appendSharpshooterDelta(
-			harness.agentDir,
-			harness.cwd,
-			delta("session-b", 20, "Keep the product direct.", { kind: "product_decision" }),
-		);
-		const listed = await listSharpshooterDeltas(harness.agentDir, harness.cwd);
+		await append("session-a", 10, "Keep one boundary.");
+		await append("session-b", 20, "Keep the product direct.", { kind: "product_decision" });
+		const listed = await queued();
 		const listedFiles = listed.flatMap(group => group.deltas.map(item => item.file));
 		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
-			await appendSharpshooterDelta(harness.agentDir, harness.cwd, delta("session-a", 30, "Late arrival."));
+			await append("session-a", 30, "Late arrival.");
 			return completion(completeFiles);
 		});
 
-		const result = await runSharpshooterConsolidation({ ...harness, force: true });
+		const result = await run(true);
 
 		expect(result).toEqual({ ran: true, sessions: 2, deltas: 2 });
 		for (const file of completeFiles) {
@@ -168,123 +159,70 @@ describe("runSharpshooterConsolidation", () => {
 			);
 		}
 		for (const file of listedFiles) expect(await Bun.file(file).exists()).toBe(false);
-		const remaining = await listSharpshooterDeltas(harness.agentDir, harness.cwd);
+		const remaining = await queued();
 		expect(remaining).toHaveLength(1);
 		expect(remaining[0]?.deltas.map(item => item.delta.statement)).toEqual(["Late arrival."]);
-		const state = await readSharpshooterState(harness.agentDir, harness.cwd);
-		expect(state.lastResult).toMatchObject({ sessions: 2, deltas: 2, model: "claude-haiku-4-5" });
-		expect(state.lastResult?.at).toBe(state.lastConsolidatedAt);
+		const stored = await state();
+		expect(stored.lastResult).toMatchObject({ sessions: 2, deltas: 2, model: "claude-haiku-4-5" });
+		expect(stored.lastResult?.at).toBe(stored.lastConsolidatedAt);
 	});
 
-	it("rejects an over-budget file without consuming deltas or changing memory files", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-budget-");
-		const harness = createHarness(temp.path());
-		await appendSharpshooterDelta(harness.agentDir, harness.cwd, delta("session-a", 1, "Keep one boundary."));
-		const bankDir = sharpshooterBankDir(harness.agentDir, harness.cwd);
-		await Bun.write(path.join(bankDir, "architecture.md"), "old architecture");
-		await Bun.write(path.join(bankDir, "product.md"), "old product");
-		await Bun.write(path.join(bankDir, "style.md"), "old style");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(
-			completion([
-				{ name: "architecture.md", content: Array.from({ length: 121 }, (_, index) => `line ${index}`).join("\n") },
-				{ name: "product.md", content: "new product" },
-				{ name: "style.md", content: "new style" },
-			]),
-		);
+	const emptyFiles = completeFiles.map(file => ({ ...file, content: "" }));
+	it.each([
+		{
+			error: "120-line limit",
+			files: [{ ...completeFiles[0], content: "line\n".repeat(121) }, ...completeFiles.slice(1)],
+		},
+		{
+			error: "all-empty",
+			files: emptyFiles.map((file, index) => ({ ...file, content: index === 1 ? "  \n\t" : "" })),
+		},
+	])("keeps the queued deltas and existing memory on $error", async ({ error, files }) => {
+		await append("session-a", 1, "Keep one boundary.");
+		const bank = sharpshooterBankDir(harness.agentDir, harness.cwd);
+		for (const { name } of completeFiles) await Bun.write(path.join(bank, name), `old ${name}`);
+		complete(files);
 
-		const result = await runSharpshooterConsolidation({ ...harness, force: true });
-
-		expect(result.ran).toBe(false);
-		expect(result.reason).toBe("error");
-		expect(result.error).toContain("120-line limit");
-		expect(await Bun.file(path.join(bankDir, "architecture.md")).text()).toBe("old architecture");
-		expect(await Bun.file(path.join(bankDir, "product.md")).text()).toBe("old product");
-		expect(await Bun.file(path.join(bankDir, "style.md")).text()).toBe("old style");
-		expect(await listSharpshooterDeltas(harness.agentDir, harness.cwd)).toHaveLength(1);
-		const state = await readSharpshooterState(harness.agentDir, harness.cwd);
-		expect(state.lastError?.message).toContain("120-line limit");
+		expect(await run(true)).toMatchObject({ ran: false, reason: "error", error: expect.stringContaining(error) });
+		for (const { name } of completeFiles) expect(await Bun.file(path.join(bank, name)).text()).toBe(`old ${name}`);
+		expect(await queued()).toHaveLength(1);
+		expect((await state()).lastError?.message).toContain(error);
 	});
 
-	it("rejects an all-empty replacement without consuming deltas or wiping memory files", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-empty-wipe-");
-		const harness = createHarness(temp.path());
-		await appendSharpshooterDelta(harness.agentDir, harness.cwd, delta("session-a", 1, "Keep one boundary."));
-		const bankDir = sharpshooterBankDir(harness.agentDir, harness.cwd);
-		await Bun.write(path.join(bankDir, "architecture.md"), "old architecture");
-		await Bun.write(path.join(bankDir, "product.md"), "old product");
-		await Bun.write(path.join(bankDir, "style.md"), "old style");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(
-			completion([
-				{ name: "architecture.md", content: "" },
-				{ name: "product.md", content: "   \n\t " },
-				{ name: "style.md", content: "" },
-			]),
-		);
-
-		const result = await runSharpshooterConsolidation({ ...harness, force: true });
-
-		expect(result.ran).toBe(false);
-		expect(result.reason).toBe("error");
-		expect(result.error).toContain("all-empty");
-		expect(await Bun.file(path.join(bankDir, "architecture.md")).text()).toBe("old architecture");
-		expect(await Bun.file(path.join(bankDir, "product.md")).text()).toBe("old product");
-		expect(await Bun.file(path.join(bankDir, "style.md")).text()).toBe("old style");
-		expect(await listSharpshooterDeltas(harness.agentDir, harness.cwd)).toHaveLength(1);
-		const state = await readSharpshooterState(harness.agentDir, harness.cwd);
-		expect(state.lastError?.message).toContain("all-empty");
-	});
-
-	it("accepts an all-empty replacement when the current memory files are already empty", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-empty-noop-");
-		const harness = createHarness(temp.path());
-		await appendSharpshooterDelta(
-			harness.agentDir,
-			harness.cwd,
-			delta("session-a", 1, "One-shot decision.", {
-				friction: { corrective: false, regression: false, subtle: false },
-			}),
-		);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(
-			completion([
-				{ name: "architecture.md", content: "" },
-				{ name: "product.md", content: "" },
-				{ name: "style.md", content: "" },
-			]),
-		);
-
-		const result = await runSharpshooterConsolidation({ ...harness, force: true });
-
-		expect(result).toEqual({ ran: true, sessions: 1, deltas: 1 });
-		expect(await listSharpshooterDeltas(harness.agentDir, harness.cwd)).toHaveLength(0);
-		const state = await readSharpshooterState(harness.agentDir, harness.cwd);
-		expect(state.lastConsolidatedAt).toBeGreaterThan(0);
-		expect(state.lastError).toBeUndefined();
+	it("accepts an all-empty replacement when current memory is empty", async () => {
+		await append("session-a", 1, "One-shot decision.", {
+			friction: { corrective: false, regression: false, subtle: false },
+		});
+		complete(emptyFiles);
+		expect(await run(true)).toEqual({ ran: true, sessions: 1, deltas: 1 });
+		expect(await queued()).toEqual([]);
+		const stored = await state();
+		expect(stored.lastConsolidatedAt).toBeGreaterThan(0);
+		expect(stored.lastError).toBeUndefined();
 	});
 
 	it("reports a truncated reply as truncation and backs off instead of retrying on the next tick", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-truncated-");
-		const harness = createHarness(temp.path());
-		await appendSharpshooterDelta(harness.agentDir, harness.cwd, delta("session-a", 1, "Keep one boundary."));
+		await append("session-a", 1, "Keep one boundary.");
 		const completeSpy = vi.spyOn(ai, "completeSimple").mockResolvedValue({
 			...completion([]),
 			stopReason: "length",
 			content: [{ type: "thinking", thinking: "Folding the backlog into architecture.md" }],
 		});
 
-		const first = await runSharpshooterConsolidation(harness);
+		const first = await run();
 		expect(first.reason).toBe("error");
 		expect(first.error).toContain("truncated");
 		expect(first.error).not.toContain("exactly once");
-		const state = await readSharpshooterState(harness.agentDir, harness.cwd);
-		expect(state.lastError?.failures).toBe(1);
-		expect(await listSharpshooterDeltas(harness.agentDir, harness.cwd)).toHaveLength(1);
+		const stored = await state();
+		expect(stored.lastError?.failures).toBe(1);
+		expect(await queued()).toHaveLength(1);
 
-		const nextTick = await runSharpshooterConsolidation(harness);
+		const nextTick = await run();
 		expect(nextTick).toEqual({ ran: false, reason: "not_due" });
 		expect(completeSpy).toHaveBeenCalledTimes(1);
 
 		completeSpy.mockResolvedValue(completion(completeFiles));
-		const forced = await runSharpshooterConsolidation({ ...harness, force: true });
+		const forced = await run(true);
 		expect(forced).toEqual({ ran: true, sessions: 1, deltas: 1 });
 		expect((await readSharpshooterState(harness.agentDir, harness.cwd)).lastError).toBeUndefined();
 	});

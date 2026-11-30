@@ -16,6 +16,7 @@ import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
+import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import {
 	getMnemopiSessionState,
 	loadMnemopi,
@@ -31,9 +32,13 @@ import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
-
 const BASE = ["base identity", "base tools"];
+const BACKENDS = ["mnemopi", "hindsight"] as const;
+const PNG: ImageContent = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=",
+};
 
 function extension(name: string, handler: (event: BeforeAgentStartEvent) => Promise<unknown>): Extension {
 	return {
@@ -56,6 +61,41 @@ function extension(name: string, handler: (event: BeforeAgentStartEvent) => Prom
 		shortcuts: new Map(),
 	};
 }
+
+function tool(name: string, run: () => Promise<void> = async () => {}): AgentTool {
+	return {
+		name,
+		label: name,
+		description: name,
+		parameters: Type.Object({}),
+		execute: async () => {
+			await run();
+			return { content: [{ type: "text", text: "done" }], details: {} };
+		},
+	};
+}
+
+const makeTools = () => [tool("old_tool"), tool("new_tool")];
+
+/** A pause point: `pause` signals `started` and blocks until `release` resolves. */
+function gate() {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	return {
+		started,
+		release,
+		pause: async () => {
+			started.resolve();
+			await release.promise;
+		},
+	};
+}
+
+const queued = (text: string) => ({ content: [{ type: "text" as const, text }] });
+const userOrCustom = (messages: AgentMessage[]) =>
+	messages.filter(message => message.role === "user" || message.role === "custom");
+const customOf = (messages: AgentMessage[], type: string) =>
+	messages.filter(message => message.role === "custom" && message.customType === type);
 
 describe("queued user delivery policy", () => {
 	let session: AgentSession;
@@ -138,6 +178,8 @@ describe("queued user delivery policy", () => {
 		session.subscribe(event => {
 			if (event.type === "message_end") delivered.push(event.message);
 		});
+		/** Joined system prompt of the request at `index` (negative counts from the end). */
+		const prompt = (index: number) => requests.at(index)?.systemPrompt?.join("\n") ?? "";
 		return {
 			agent,
 			requests,
@@ -145,15 +187,34 @@ describe("queued user delivery policy", () => {
 			delivered,
 			manager,
 			extensions,
-			pausePreparation: (fn: () => Promise<void>) => {
+			prompt,
+			/** Asserts the request at `index` carries `present` and not `absent`. */
+			expectPrompt: (index: number, present: string, absent: string | RegExp) => {
+				expect(prompt(index)).toContain(present);
+				expect(prompt(index)).not.toMatch(absent);
+			},
+			toolsAt: (index: number) => requests.at(index)?.tools?.map(tool => tool.name),
+			pausePreparation: (fn?: () => Promise<void>) => {
 				beforePrepare = fn;
+			},
+			/** Holds preparation at the policy hook, runs `stop` there, then releases it. */
+			interrupt: async (start: () => Promise<unknown>, stop: () => Promise<unknown> = () => session.abort()) => {
+				const held = gate();
+				beforePrepare = held.pause;
+				const run = start();
+				await held.started.promise;
+				const stopped = stop();
+				held.release.resolve();
+				await Promise.all([run, stopped]);
+				beforePrepare = undefined;
 			},
 		};
 	}
 
+	/** Real memory backend whose recall returns `recall(attempt)`; attempts count from 1. */
 	async function setupMemory(
 		backendId: "mnemopi" | "hindsight",
-		recall: (query: string) => Promise<string | undefined>,
+		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
 	) {
 		const dir = TempDir.createSync("@pi-queued-memory-");
@@ -175,13 +236,8 @@ describe("queued user delivery policy", () => {
 			"hindsight.mentalModelsEnabled": false,
 		});
 		const backend = await memoryBackend.resolveMemoryBackend(settings);
-		const tools: AgentTool[] = ["old_tool", "new_tool"].map(name => ({
-			name,
-			label: name,
-			description: name,
-			parameters: Type.Object({}),
-			execute: async () => ({ content: [{ type: "text", text: "done" }], details: {} }),
-		}));
+		let recalls = 0;
+		const nextRecall = () => recall(++recalls);
 		const fixture = setup(
 			undefined,
 			async toolNames => ({
@@ -191,7 +247,7 @@ describe("queued user delivery policy", () => {
 					(await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session)) ?? "",
 				],
 			}),
-			{ settings, tools, policy },
+			{ settings, tools: makeTools(), policy },
 		);
 		if (backendId === "mnemopi") {
 			await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -202,359 +258,218 @@ describe("queued user delivery policy", () => {
 			});
 			setMnemopiSessionState(session, state);
 			state.attachSessionListeners();
-			vi.spyOn(state.memory, "recallEnhanced").mockImplementation(async query => {
-				const content = await recall(query);
+			vi.spyOn(state.memory, "recallEnhanced").mockImplementation(async () => {
+				const content = await nextRecall();
 				return content ? [{ id: "recalled", content, source: null, timestamp: null, score: 1 }] : [];
 			});
 		} else {
 			const client = new HindsightApi({ baseUrl: "http://unused.invalid" });
-			const state = new HindsightSessionState({
-				sessionId: session.sessionId,
-				session,
-				config: loadHindsightConfig(settings),
-				client,
-				bankId: "test-bank",
-				banksSet: new Set(["test-bank"]),
-			});
-			session.setHindsightSessionState(state);
-			vi.spyOn(client, "recall").mockImplementation(async (_bank, query) => {
-				const text = await recall(query);
+			session.setHindsightSessionState(
+				new HindsightSessionState({
+					sessionId: session.sessionId,
+					session,
+					config: loadHindsightConfig(settings),
+					client,
+					bankId: "test-bank",
+					banksSet: new Set(["test-bank"]),
+				}),
+			);
+			vi.spyOn(client, "recall").mockImplementation(async () => {
+				const text = await nextRecall();
 				return { results: text ? [{ id: "recalled", text }] : [] };
 			});
 		}
 		await session.setActiveToolsByName(["old_tool"]);
-		return fixture;
+		return { ...fixture, recalls: () => recalls };
 	}
 
-	it.each(["mnemopi", "hindsight"] as const)(
-		"retries cancelled real %s recall and keeps one committed copy on later turns",
-		async backendId => {
-			let recalls = 0;
-			const { requests, pausePreparation } = await setupMemory(backendId, async () => `recall-${++recalls}`);
-			const started = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			pausePreparation(async () => {
-				started.resolve();
-				await release.promise;
-			});
-			await session.steer("remember the project");
-			await started.promise;
-			const abort = session.abort();
-			release.resolve();
-			await abort;
-			expect(requests).toEqual([]);
+	it.each(BACKENDS.flatMap(backend => [[backend, "recall-"] as const, [backend, ""] as const]))(
+		"retries cancelled real %s recall %p and commits it once across later turns",
+		async (backendId, recalled) => {
+			// An empty successful recall must likewise be consumed only when delivery commits.
+			const fx = await setupMemory(backendId, attempt => (recalled ? `${recalled}${attempt}` : undefined));
+			await fx.interrupt(() => session.steer("remember the project"));
+			expect(fx.requests).toEqual([]);
 			expect(session.systemPrompt.join("\n")).not.toContain("recall-1");
 
-			pausePreparation(async () => {});
 			await session.prompt("resume");
 			await session.waitForIdle();
-			expect(recalls).toBe(2);
-			expect(requests[0].systemPrompt?.join("\n")).toContain("recall-2");
-			expect(requests[0].systemPrompt?.join("\n")).not.toContain("recall-1");
-			await session.prompt("continue");
-			expect(recalls).toBe(2);
-			expect(
-				requests
-					.at(-1)
-					?.systemPrompt?.join("\n")
-					.match(/recall-2/g),
-			).toHaveLength(1);
-			await session.refreshBaseSystemPrompt();
-			await session.prompt("after canonical rebuild");
-			expect(recalls).toBe(2);
-			expect(
-				requests
-					.at(-1)
-					?.systemPrompt?.join("\n")
-					.match(/recall-2/g),
-			).toHaveLength(1);
+			expect(fx.recalls()).toBe(2);
+			expect(fx.prompt(0)).not.toContain("recall-1");
+			if (recalled) expect(fx.prompt(0)).toContain("recall-2");
+			for (const next of ["continue", "after canonical rebuild"]) {
+				if (next !== "continue") await session.refreshBaseSystemPrompt();
+				await session.prompt(next);
+				expect(fx.recalls()).toBe(2);
+				if (recalled) expect(fx.prompt(-1).match(/recall-2/g)).toHaveLength(1);
+			}
 		},
 	);
 
-	it.each(["mnemopi", "hindsight"] as const)(
-		"consumes an empty successful real %s recall only when delivery commits",
-		async backendId => {
-			let recalls = 0;
-			const { requests, pausePreparation } = await setupMemory(backendId, async () => {
-				recalls++;
-				return undefined;
-			});
-			const started = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			pausePreparation(async () => {
-				started.resolve();
-				await release.promise;
-			});
-			await session.steer("empty recall");
-			await started.promise;
-			const abort = session.abort();
-			release.resolve();
-			await abort;
-			expect(requests).toEqual([]);
-			pausePreparation(async () => {});
-			await session.prompt("resume empty recall");
-			await session.waitForIdle();
-			expect(recalls).toBe(2);
-			await session.prompt("already recalled");
-			expect(recalls).toBe(2);
-		},
-	);
+	it.each(BACKENDS)("retries failed real %s recall on the next committed turn", async backendId => {
+		const fx = await setupMemory(backendId, attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		expect(fx.prompt(0)).not.toContain("recovered recall");
+		await session.prompt("lookup recovered");
+		expect(fx.prompt(1)).toContain("recovered recall");
+		await session.prompt("already recalled");
+		expect(fx.recalls()).toBe(2);
+	});
 
-	it.each(["mnemopi", "hindsight"] as const)(
-		"retries failed real %s recall on the next committed turn",
-		async backendId => {
-			let recalls = 0;
-			const { requests } = await setupMemory(backendId, async () => {
-				if (++recalls === 1) throw new Error("recall unavailable");
-				return "recovered recall";
-			});
-			await session.prompt("lookup unavailable");
-			expect(requests[0].systemPrompt?.join("\n")).not.toContain("recovered recall");
-			await session.prompt("lookup recovered");
-			expect(requests[1].systemPrompt?.join("\n")).toContain("recovered recall");
-			await session.prompt("already recalled");
-			expect(recalls).toBe(2);
-		},
-	);
+	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {
+		const held = gate();
+		const fx = await setupMemory(backendId, async attempt => {
+			if (attempt > 1) return "current recall";
+			await held.pause();
+			return "discarded recall";
+		});
+		await session.steer("discarded task");
+		await held.started.promise;
+		fx.agent.replaceQueues([], []);
+		held.release.resolve();
+		await session.waitForIdle();
+		expect(fx.requests).toEqual([]);
+		await session.prompt("replacement task");
+		expect(fx.recalls()).toBe(2);
+		fx.expectPrompt(0, "current recall", "discarded recall");
+	});
 
-	it.each(["mnemopi", "hindsight"] as const)(
-		"delivers real %s recall with the winning tool policy in the same request",
-		async backendId => {
-			let recalls = 0;
-			const { requests, pausePreparation } = await setupMemory(backendId, async () => {
-				recalls++;
-				return "staged memory";
-			});
-			pausePreparation(async () => {
-				await session.setActiveToolsByName(["new_tool"]);
-			});
-			await session.steer("refresh tools during policy preparation");
-			await session.waitForIdle();
-			expect(requests[0].tools?.map(tool => tool.name)).toEqual(["new_tool"]);
-			const prompt = requests[0].systemPrompt?.join("\n");
-			expect(prompt).toContain("tools:new_tool");
-			expect(prompt).not.toContain("tools:old_tool");
-			expect(prompt?.match(/staged memory/g)).toHaveLength(1);
-			await session.prompt("next turn");
-			expect(recalls).toBe(1);
-			expect(requests[1].systemPrompt?.join("\n").match(/staged memory/g)).toHaveLength(1);
-		},
-	);
+	it.each(BACKENDS)("does not carry pending real %s recall into a replacement session", async backendId => {
+		const fx = await setupMemory(backendId, attempt => `session-recall-${attempt}`);
+		await fx.interrupt(
+			() => session.steer("old session task"),
+			() => session.newSession(),
+		);
+		expect(fx.requests).toEqual([]);
+		expect(fx.agent.peekSteeringQueue()).toEqual([]);
+		await session.prompt("new session task");
+		fx.expectPrompt(0, "session-recall-2", "session-recall-1");
+	});
 
-	it.each(["mnemopi", "hindsight"] as const)(
-		"discards late real %s recall after the queue is replaced",
-		async backendId => {
-			const started = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			let recalls = 0;
-			const { agent, requests } = await setupMemory(backendId, async () => {
-				if (++recalls === 1) {
-					started.resolve();
-					await release.promise;
-					return "discarded recall";
-				}
-				return "current recall";
-			});
-			await session.steer("discarded task");
-			await started.promise;
-			agent.replaceQueues([], []);
-			release.resolve();
-			await session.waitForIdle();
-			expect(requests).toEqual([]);
-			await session.prompt("replacement task");
-			expect(recalls).toBe(2);
-			expect(requests[0].systemPrompt?.join("\n")).toContain("current recall");
-			expect(requests[0].systemPrompt?.join("\n")).not.toContain("discarded recall");
-		},
-	);
-
-	it.each(["mnemopi", "hindsight"] as const)(
-		"does not carry pending real %s recall into a replacement session",
-		async backendId => {
-			const started = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			let recalls = 0;
-			const { requests, pausePreparation } = await setupMemory(backendId, async () => `session-recall-${++recalls}`);
-			pausePreparation(async () => {
-				started.resolve();
-				await release.promise;
-			});
-			await session.steer("old session task");
-			await started.promise;
-			const transition = session.newSession();
-			release.resolve();
-			await transition;
-			expect(requests).toEqual([]);
-			pausePreparation(async () => {});
-			await session.prompt("new session task");
-			expect(requests[0].systemPrompt?.join("\n")).toContain("session-recall-2");
-			expect(requests[0].systemPrompt?.join("\n")).not.toContain("session-recall-1");
-		},
-	);
-
-	it.each([
-		["mnemopi", "reset"],
-		["mnemopi", "rekey"],
-		["hindsight", "reset"],
-		["hindsight", "rekey"],
-	] as const)(
+	it.each(BACKENDS.flatMap(backend => (["reset", "rekey"] as const).map(change => [backend, change] as const)))(
 		"declines real %s delivery when its memory state is invalidated by %s in the hook",
 		async (backendId, change) => {
-			let recalls = 0;
-			const { agent, requests, delivered, pausePreparation } = await setupMemory(
-				backendId,
-				async () => `owned-recall-${++recalls}`,
-				true,
-			);
+			const fx = await setupMemory(backendId, attempt => `owned-recall-${attempt}`, true);
 			const state = backendId === "mnemopi" ? getMnemopiSessionState(session) : session.getHindsightSessionState();
 			if (!state) throw new Error("Real memory state was not installed");
 			const basePrompt = session.systemPrompt;
-			pausePreparation(async () => {
+			fx.pausePreparation(async () => {
 				if (change === "reset") state.resetConversationTracking();
 				else state.setSessionId("rekeyed-memory-session");
 			});
 			await session.steer("retain rejected delivery");
 			await session.waitForIdle();
-			expect(requests).toEqual([]);
-			expect(delivered).toEqual([]);
+			expect(fx.requests).toEqual([]);
+			expect(fx.delivered).toEqual([]);
 			expect(session.systemPrompt).toEqual(basePrompt);
-			expect(agent.peekSteeringQueue()).toMatchObject([
-				{ content: [{ type: "text", text: "retain rejected delivery" }] },
-			]);
+			expect(fx.agent.peekSteeringQueue()).toMatchObject([queued("retain rejected delivery")]);
 
-			pausePreparation(async () => {});
+			fx.pausePreparation();
 			await session.prompt("resume valid delivery");
 			await session.waitForIdle();
-			expect(recalls).toBe(2);
-			expect(requests[0].systemPrompt?.join("\n")).toContain("owned-recall-2");
-			expect(requests[0].systemPrompt?.join("\n")).not.toContain("owned-recall-1");
+			expect(fx.recalls()).toBe(2);
+			fx.expectPrompt(0, "owned-recall-2", "owned-recall-1");
 		},
 	);
 
 	it("discards older real mnemopi background recall when a tool-tail user preparation takes ownership", async () => {
-		const backgroundStarted = Promise.withResolvers<void>();
-		const releaseBackground = Promise.withResolvers<void>();
-		let recalls = 0;
-		const { agent, manager, requests, pausePreparation } = await setupMemory("mnemopi", async () => {
-			const attempt = ++recalls;
-			if (attempt === 1) {
-				backgroundStarted.resolve();
-				await releaseBackground.promise;
-			}
+		const background = gate();
+		const fx = await setupMemory("mnemopi", async attempt => {
+			if (attempt === 1) await background.pause();
 			return `overlap-recall-${attempt}`;
 		});
-		const previousUser: AgentMessage = {
-			role: "user",
-			content: [{ type: "text", text: "previous unfinished task" }],
-			timestamp: 1,
-		};
+		const previousUser: AgentMessage = { role: "user", ...queued("previous unfinished task"), timestamp: 1 };
 		const toolTail = createAssistantMessage("");
 		toolTail.content = [{ type: "toolCall", id: "unfinished", name: "old_tool", arguments: {} }];
 		toolTail.stopReason = "toolUse";
-		manager.appendMessage(previousUser);
-		manager.appendMessage(toolTail);
-		agent.replaceMessages([previousUser, toolTail]);
+		fx.manager.appendMessage(previousUser);
+		fx.manager.appendMessage(toolTail);
+		fx.agent.replaceMessages([previousUser, toolTail]);
 
-		const removeDequeueGate = agent.addBeforeQueuedMessageDequeueHook(() => backgroundStarted.promise);
-		const prepared = Promise.withResolvers<void>();
-		const releasePolicy = Promise.withResolvers<void>();
-		pausePreparation(async () => {
-			prepared.resolve();
-			await releasePolicy.promise;
-		});
+		const removeDequeueGate = fx.agent.addBeforeQueuedMessageDequeueHook(() => background.started.promise);
+		const policy = gate();
+		fx.pausePreparation(policy.pause);
 		await session.steer("new task supersedes background recall");
-		await prepared.promise;
-		expect(recalls).toBe(2);
-		releaseBackground.resolve();
+		await policy.started.promise;
+		expect(fx.recalls()).toBe(2);
+		background.release.resolve();
 		// Drain the fulfilled lookup's promise chain without waiting for elapsed wall-clock time.
 		await setImmediate();
 		session.clearQueue({ forInterrupt: true });
 		const abort = session.abort();
-		releasePolicy.resolve();
+		policy.release.resolve();
 		await abort;
 		removeDequeueGate();
-		expect(requests).toEqual([]);
-		pausePreparation(async () => {});
+		expect(fx.requests).toEqual([]);
+		fx.pausePreparation();
 		await session.prompt("resume user delivery");
 		await session.waitForIdle();
-		expect(recalls).toBe(3);
-		const prompt = requests[0].systemPrompt?.join("\n");
-		expect(prompt).toContain("overlap-recall-3");
-		expect(prompt).not.toContain("overlap-recall-1");
-		expect(prompt).not.toContain("overlap-recall-2");
+		expect(fx.recalls()).toBe(3);
+		fx.expectPrompt(0, "overlap-recall-3", /overlap-recall-[12]/);
 	});
 
 	it.each([64, 512])("bounds real mnemopi staged recall at an injection limit of %s", async limit => {
-		let recalls = 0;
-		const { requests } = await setupMemory("mnemopi", async () => {
-			recalls++;
-			return `recall prefix ${"memory detail ".repeat(500)}recall overflow`;
-		});
+		const fx = await setupMemory("mnemopi", () => `recall prefix ${"memory detail ".repeat(500)}recall overflow`);
 		cfgMnemopiInjectionTokenLimit.set(session.settings, limit);
 		await session.refreshBaseSystemPrompt();
 		await session.prompt("bounded first recall");
 		// The fixture's base/tool blocks precede the backend-owned instruction blocks.
-		const memoryPrompt = requests[0].systemPrompt?.slice(BASE.length + 1).join("\n\n") ?? "";
+		const memoryPrompt = fx.requests[0].systemPrompt?.slice(BASE.length + 1).join("\n\n") ?? "";
 		expect(memoryPrompt.length).toBeLessThanOrEqual(limit * 4);
 		expect(memoryPrompt).not.toContain("recall overflow");
-		if (limit === 64) {
-			expect(memoryPrompt).not.toContain("recall prefix");
-		} else {
-			expect(memoryPrompt).toContain("recall prefix");
-		}
+		expect(memoryPrompt.includes("recall prefix")).toBe(limit !== 64);
 
 		cfgMnemopiInjectionTokenLimit.set(session.settings, 6000);
 		await session.refreshBaseSystemPrompt();
 		await session.prompt("use the committed full recall");
-		expect(recalls).toBe(1);
-		expect(requests[1].systemPrompt?.join("\n")).toContain("recall overflow");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.prompt(1)).toContain("recall overflow");
 	});
 
-	it("bootstraps a fresh steer and delivers returned context once with separate policy blocks", async () => {
-		const { requests, delivered } = setup();
+	it("prepares idle steer and follow-up from saved policy, never for synthetic continuations", async () => {
+		const { requests, manager, events, delivered } = setup();
 		await session.steer("first queued task");
 		await session.waitForIdle();
-		expect(requests.map(request => request.systemPrompt)).toEqual([
-			[...BASE, "policy:first queued task", "independent policy"],
-		]);
-		expect(
-			delivered.filter(message => message.role === "custom" && message.customType === "prepared-context"),
-		).toMatchObject([{ content: "context:first queued task", attribution: "user" }]);
-	});
-
-	it("uses saved policy changes on idle steer and follow-up instead of the prior override", async () => {
-		const { requests, manager, events } = setup();
-		await session.prompt("original");
 		manager.appendCustomEntry("policy-mode", { enabled: false });
 		await session.steer("off steer");
 		await session.waitForIdle();
 		manager.appendCustomEntry("policy-mode", { enabled: true });
 		await session.followUp("on follow-up");
 		await session.waitForIdle();
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		await session.waitForIdle();
+		const on = [...BASE, "policy:on follow-up", "independent policy"];
 		expect(requests.map(request => request.systemPrompt)).toEqual([
-			[...BASE, "policy:original", "independent policy"],
+			[...BASE, "policy:first queued task", "independent policy"],
 			[...BASE, "independent policy"],
-			[...BASE, "policy:on follow-up", "independent policy"],
+			on,
+			on,
 		]);
-		expect(events.map(event => event.prompt)).toEqual(["original", "off steer", "on follow-up"]);
+		expect(events.map(event => event.prompt)).toEqual(["first queued task", "off steer", "on follow-up"]);
+		expect(customOf(delivered, "prepared-context")).toMatchObject([
+			{ content: "context:first queued task", attribution: "user" },
+			{ content: "context:off steer" },
+			{ content: "context:on follow-up" },
+		]);
 	});
 
 	it("refreshes policy for live queued work without preparing tool-free iterations again", async () => {
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const held = gate();
 		const { requests, manager, events } = setup([
 			async () => {
-				started.resolve();
-				await release.promise;
+				await held.pause();
 				return { content: ["first response"] };
 			},
 			{ content: ["queued response"] },
 		]);
 		const prompt = session.prompt("running");
-		await started.promise;
+		await held.started.promise;
 		manager.appendCustomEntry("policy-mode", { enabled: false });
 		await session.steer("live steer");
-		release.resolve();
+		held.release.resolve();
 		await prompt;
 		await session.waitForIdle();
 		expect(requests.map(request => request.systemPrompt)).toEqual([
@@ -575,15 +490,10 @@ describe("queued user delivery policy", () => {
 			attribution: "user",
 			timestamp: 1,
 		};
-		const image: ImageContent = {
-			type: "image",
-			mimeType: "image/png",
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=",
-		};
 		const skill: AgentMessage = {
 			role: "custom",
 			customType: "skill-prompt",
-			content: [{ type: "text", text: "expanded " }, { type: "text", text: "skill body" }, image],
+			content: [{ type: "text", text: "expanded " }, { type: "text", text: "skill body" }, PNG],
 			display: true,
 			attribution: "user",
 			details: { name: "review", args: "focus", __queueChipText: "/skill:review focus" },
@@ -594,142 +504,82 @@ describe("queued user delivery policy", () => {
 		await session.steer("second task");
 		await session.waitForIdle();
 		expect(events.map(event => event.prompt)).toEqual(["expanded skill body\n\nsecond task"]);
-		expect(events[0].images).toEqual([image]);
+		expect(events[0].images).toEqual([PNG]);
 		expect(requests[0].systemPrompt).toEqual([
 			...BASE,
 			"policy:expanded skill body\n\nsecond task",
 			"independent policy",
 		]);
-		expect(delivered.filter(message => message.role === "custom" && message.customType === "skill-prompt")).toEqual([
-			skill,
-		]);
-		expect(
-			delivered.filter(message => message.role === "custom" && message.customType === "workflow-notice"),
-		).toEqual([companion]);
+		expect(customOf(delivered, "skill-prompt")).toEqual([skill]);
+		expect(customOf(delivered, "workflow-notice")).toEqual([companion]);
 	});
 
-	it("discards policy and returned context on abort while preserving the undelivered steer", async () => {
-		const { agent, requests, delivered, pausePreparation } = setup();
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		pausePreparation(async () => {
-			started.resolve();
-			await release.promise;
+	it.each<[string, string[], boolean, string[]]>([
+		["uses a changed", [...BASE, "updated tool policy"], false, [...BASE, "updated tool policy"]],
+		["does not re-enter handlers for a no-op", [...BASE], true, [...BASE, "policy:first", "independent policy"]],
+	])("%s base refreshed by a handler in the same request", async (_, rebuilt, policy, expected) => {
+		const { requests, events, pausePreparation } = setup(undefined, async () => ({ systemPrompt: rebuilt }), {
+			policy,
 		});
-		await session.steer("abort before delivery");
-		await started.promise;
-		const abort = session.abort();
-		release.resolve();
-		await abort;
-		expect(requests).toEqual([]);
-		expect(delivered.filter(message => message.role === "user" || message.role === "custom")).toEqual([]);
-		expect(session.systemPrompt).toEqual(BASE);
-		expect(agent.peekSteeringQueue()).toMatchObject([{ content: [{ type: "text", text: "abort before delivery" }] }]);
-	});
-
-	it("uses a handler's refreshed base in the same request without an extension override", async () => {
-		const { requests, pausePreparation } = setup(
-			undefined,
-			async () => ({ systemPrompt: [...BASE, "updated tool policy"] }),
-			{ policy: false },
-		);
-		pausePreparation(async () => {
-			await session.refreshBaseSystemPrompt();
-		});
+		pausePreparation(() => session.refreshBaseSystemPrompt());
 		await session.steer("first");
 		await session.waitForIdle();
-		expect(requests[0].systemPrompt).toEqual([...BASE, "updated tool policy"]);
+		expect(events).toHaveLength(1);
+		expect(requests.map(request => request.systemPrompt)).toEqual([expected]);
 	});
 
 	it.each(["ordinary", "queued"] as const)(
 		"rederives %s overrides from current tools and publishes only the successful context and recall",
 		async delivery => {
-			let recalls = 0;
-			const { requests, delivered, extensions, pausePreparation } = await setupMemory(
-				"hindsight",
-				async () => `override-memory-${++recalls}`,
-				true,
-			);
+			const fx = await setupMemory("hindsight", attempt => `override-memory-${attempt}`, true);
 			let attempts = 0;
-			extensions.push(
+			fx.extensions.push(
 				extension("attempt-context", async () => ({
 					message: { customType: "attempt-context", content: `attempt-context-${++attempts}`, display: false },
 				})),
 			);
 			// Repeating the same tool selection on retry must converge, not invalidate it again.
-			pausePreparation(async () => {
-				await session.setActiveToolsByName(["new_tool"]);
-			});
+			fx.pausePreparation(() => session.setActiveToolsByName(["new_tool"]));
 			if (delivery === "ordinary") await session.prompt("first");
 			else await session.steer("first");
 			await session.waitForIdle();
-			expect(requests).toHaveLength(1);
-			expect(requests[0].tools?.map(tool => tool.name)).toEqual(["new_tool"]);
-			const prompt = requests[0].systemPrompt?.join("\n");
-			expect(prompt).toContain("policy:first");
-			expect(prompt).toContain("independent policy");
-			expect(prompt).toContain("tools:new_tool");
-			expect(prompt).not.toContain("tools:old_tool");
-			expect(prompt?.match(/override-memory-2/g)).toHaveLength(1);
-			expect(prompt).not.toContain("override-memory-1");
-			const context = JSON.stringify(requests[0].messages);
+			expect(fx.requests.map(request => request.tools?.map(tool => tool.name))).toEqual([["new_tool"]]);
+			for (const part of ["policy:first", "independent policy"]) expect(fx.prompt(0)).toContain(part);
+			fx.expectPrompt(0, "tools:new_tool", "tools:old_tool");
+			expect(fx.prompt(0).match(/override-memory-2/g)).toHaveLength(1);
+			expect(fx.prompt(0)).not.toContain("override-memory-1");
+			const context = JSON.stringify(fx.requests[0].messages);
 			expect(context.match(/attempt-context-2/g)).toHaveLength(1);
 			expect(context).not.toContain("attempt-context-1");
 			expect(context.match(/context:first/g)).toHaveLength(1);
-			expect(delivered.filter(message => message.role === "user")).toMatchObject([
-				{ content: [{ type: "text", text: "first" }] },
-			]);
+			expect(fx.delivered.filter(message => message.role === "user")).toMatchObject([queued("first")]);
 
 			await session.prompt("next turn");
-			expect(recalls).toBe(2);
-			expect(requests[1].systemPrompt?.join("\n")).toContain("override-memory-2");
-			expect(requests[1].systemPrompt?.join("\n")).not.toContain("override-memory-1");
+			expect(fx.recalls()).toBe(2);
+			fx.expectPrompt(1, "override-memory-2", "override-memory-1");
 		},
 	);
 
-	it("does not re-enter handlers for a semantic no-op base refresh", async () => {
-		const { requests, events, pausePreparation } = setup(undefined, async () => ({ systemPrompt: [...BASE] }));
-		pausePreparation(async () => {
-			await session.refreshBaseSystemPrompt();
-		});
-		await session.prompt("stable policy");
-		expect(events).toHaveLength(1);
-		expect(requests.map(request => request.systemPrompt)).toEqual([
-			[...BASE, "policy:stable policy", "independent policy"],
-		]);
-	});
-
 	it("preserves absolute overrides and their downstream chain after a source-base retry", async () => {
-		const { requests, extensions, pausePreparation } = await setupMemory(
-			"hindsight",
-			async () => "hidden memory",
-			true,
-		);
+		const fx = await setupMemory("hindsight", () => "hidden memory", true);
 		// An absolute policy can intentionally mention old/base text. Never infer a patch from it.
 		const absolute = "tools:old_tool is a historical example; use only this absolute policy";
-		extensions.push(
+		fx.extensions.push(
 			extension("absolute", async () => ({ systemPrompt: absolute })),
 			extension("after-absolute", async event => ({ systemPrompt: [...event.systemPrompt, "absolute follower"] })),
 		);
-		pausePreparation(async () => {
-			await session.setActiveToolsByName(["new_tool"]);
-		});
+		fx.pausePreparation(() => session.setActiveToolsByName(["new_tool"]));
 		await session.steer("absolute policy");
 		await session.waitForIdle();
-		expect(requests[0].tools?.map(tool => tool.name)).toEqual(["new_tool"]);
-		expect(requests[0].systemPrompt).toEqual([absolute, "absolute follower"]);
+		expect(fx.toolsAt(0)).toEqual(["new_tool"]);
+		expect(fx.requests[0].systemPrompt).toEqual([absolute, "absolute follower"]);
 	});
 
 	it("retries a base change during returned-image normalization before publishing the request", async () => {
-		const { requests, extensions } = await setupMemory("hindsight", async () => "image memory", true);
-		const image: ImageContent = {
-			type: "image",
-			mimeType: "image/png",
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=",
-		};
-		extensions.push(
+		const fx = await setupMemory("hindsight", () => "image memory", true);
+		fx.extensions.push(
 			extension("image-context", async () => ({
-				message: { customType: "image-context", content: [image], display: false },
+				message: { customType: "image-context", content: [PNG], display: false },
 			})),
 		);
 		const normalizeImages = SessionProviderBoundary.prototype.normalizeImagesForModel;
@@ -747,120 +597,86 @@ describe("queued user delivery policy", () => {
 		});
 		await session.steer("image policy");
 		await session.waitForIdle();
-		expect(requests).toHaveLength(1);
-		expect(requests[0].tools?.map(tool => tool.name)).toEqual(["new_tool"]);
-		const prompt = requests[0].systemPrompt?.join("\n");
-		expect(prompt).toContain("tools:new_tool");
-		expect(prompt).not.toContain("tools:old_tool");
-		expect(prompt).toContain("policy:image policy");
-		expect(
-			requests[0].messages.flatMap(message =>
-				Array.isArray(message.content) ? message.content.filter(part => part.type === "image") : [],
-			),
-		).toHaveLength(1);
+		expect(fx.requests.map(request => request.tools?.map(tool => tool.name))).toEqual([["new_tool"]]);
+		fx.expectPrompt(0, "tools:new_tool", "tools:old_tool");
+		expect(fx.prompt(0)).toContain("policy:image policy");
+		expect(JSON.stringify(fx.requests[0].messages).match(/"type":"image"/g)).toHaveLength(1);
 	});
 
 	it.each(["ordinary", "queued"] as const)(
 		"bounds repeated %s source-base churn and retains the original without publishing staged work",
 		async delivery => {
-			let recalls = 0;
-			const { agent, requests, delivered, events, pausePreparation } = await setupMemory(
-				"hindsight",
-				async () => `churn-memory-${++recalls}`,
-				true,
-			);
+			const fx = await setupMemory("hindsight", attempt => `churn-memory-${attempt}`, true);
 			const dropped: string[] = [];
 			session.setPromptDropped(prompt => dropped.push(prompt.text));
 			let attempts = 0;
-			pausePreparation(async () => {
-				await session.setActiveToolsByName([++attempts % 2 === 1 ? "new_tool" : "old_tool"]);
-			});
+			fx.pausePreparation(() => session.setActiveToolsByName([++attempts % 2 === 1 ? "new_tool" : "old_tool"]));
 			if (delivery === "ordinary") {
 				await expect(session.prompt("retain original")).rejects.toThrow("System prompt changed");
 				expect(dropped).toEqual(["retain original"]);
 			} else {
 				// Use the real queue transaction without the session's idle scheduler swallowing its error.
-				agent.steer({ role: "user", content: [{ type: "text", text: "retain original" }], timestamp: 1 });
-				await expect(agent.continue()).rejects.toThrow("System prompt changed");
-				expect(agent.peekSteeringQueue()).toMatchObject([{ content: [{ type: "text", text: "retain original" }] }]);
+				fx.agent.steer({ role: "user", ...queued("retain original"), timestamp: 1 });
+				await expect(fx.agent.continue()).rejects.toThrow("System prompt changed");
+				expect(fx.agent.peekSteeringQueue()).toMatchObject([queued("retain original")]);
 			}
-			expect(events).toHaveLength(3);
-			expect(requests).toEqual([]);
-			expect(delivered.filter(message => message.role === "user" || message.role === "custom")).toEqual([]);
-			expect(session.systemPrompt.join("\n")).not.toContain("churn-memory-");
-			expect(session.systemPrompt.join("\n")).not.toContain("policy:retain original");
+			expect(fx.events).toHaveLength(3);
+			expect(fx.requests).toEqual([]);
+			expect(userOrCustom(fx.delivered)).toEqual([]);
+			expect(session.systemPrompt.join("\n")).not.toMatch(/churn-memory-|policy:retain original/);
 
-			pausePreparation(async () => {});
+			fx.pausePreparation();
 			await session.prompt("resumed original");
 			await session.waitForIdle();
-			expect(requests[0].systemPrompt?.join("\n")).toContain("churn-memory-4");
-			expect(requests[0].systemPrompt?.join("\n")).not.toMatch(/churn-memory-[123]/);
+			fx.expectPrompt(0, "churn-memory-4", /churn-memory-[123]/);
 		},
 	);
 
 	it("pauses automatic draining after live queued policy exhaustion until an explicit retry", async () => {
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const tools: AgentTool[] = ["old_tool", "new_tool"].map(name => ({
-			name,
-			label: name,
-			description: name,
-			parameters: Type.Object({}),
-			execute: async () => ({ content: [{ type: "text", text: "done" }], details: {} }),
-		}));
+		const held = gate();
 		const { agent, requests, delivered, extensions } = setup(
 			[
 				{ content: ["existing turn"] },
 				async () => {
-					started.resolve();
-					await release.promise;
+					await held.pause();
 					return { content: ["running turn"] };
 				},
 				{ content: ["queued response"] },
 				{ content: ["explicit resume response"] },
 			],
 			async toolNames => ({ systemPrompt: [...BASE, `tools:${toolNames.join(",")}`] }),
-			{ tools },
+			{ tools: makeTools() },
 		);
 		await session.setActiveToolsByName(["old_tool"]);
 		let attempts = 0;
 		extensions.push(
 			extension("churn", async event => {
 				if (event.prompt === "retain original" && ++attempts <= 3) {
-					// Stabilize after three changes so the broken scheduler makes a measurable
-					// fourth attempt instead of looping forever.
+					// Stabilize after three changes so a broken scheduler retries once more, not forever.
 					await session.setActiveToolsByName([attempts % 2 === 1 ? "new_tool" : "old_tool"]);
 				}
 			}),
 		);
 		await session.prompt("existing work");
 		await session.steer("running work");
-		const running = session.waitForIdle();
-		try {
-			await Promise.race([
-				started.promise,
-				running.then(() => {
-					throw new Error("Scheduled continuation ended before the live queue boundary");
-				}),
-			]);
-			await session.steer("retain original");
-		} finally {
-			release.resolve();
-		}
-		await running;
+		await held.started.promise;
+		await session.steer("retain original");
+		held.release.resolve();
 		await session.waitForIdle();
 
+		const errors = () => delivered.filter(message => message.role === "assistant" && message.stopReason === "error");
 		expect(attempts).toBe(3);
 		expect(requests).toHaveLength(2);
 		expect(agent.peekSteeringQueue()).toMatchObject([
-			{ role: "user", content: [{ type: "text", text: "retain original" }], attribution: "user" },
+			{ role: "user", ...queued("retain original"), attribution: "user" },
 		]);
-		const errors = delivered.filter(message => message.role === "assistant" && message.stopReason === "error");
-		expect(errors).toHaveLength(1);
-		expect(errors[0].role === "assistant" && errors[0].errorMessage).toContain("System prompt changed");
-		expect(
-			delivered.filter(message => message.role === "custom" && message.customType === "prepared-context"),
-		).toMatchObject([{ content: "context:existing work" }, { content: "context:running work" }]);
+		const [error, ...extraErrors] = errors();
+		expect(extraErrors).toEqual([]);
+		expect(error?.role === "assistant" && error.errorMessage).toContain("System prompt changed");
+		expect(customOf(delivered, "prepared-context")).toMatchObject([
+			{ content: "context:existing work" },
+			{ content: "context:running work" },
+		]);
 
 		await session.followUp("resume paused queue");
 		await session.waitForIdle();
@@ -868,107 +684,74 @@ describe("queued user delivery policy", () => {
 		expect(requests).toHaveLength(4);
 		expect(requests[2].tools?.map(tool => tool.name)).toEqual(["new_tool"]);
 		expect(requests[2].systemPrompt).toContain("policy:retain original");
-		expect(delivered.filter(message => message.role === "user")).toMatchObject([
-			{ content: [{ type: "text", text: "existing work" }] },
-			{ content: [{ type: "text", text: "running work" }] },
-			{ content: [{ type: "text", text: "retain original" }] },
-			{ content: [{ type: "text", text: "resume paused queue" }] },
-		]);
-		expect(delivered.filter(message => message.role === "assistant" && message.stopReason === "error")).toHaveLength(
-			1,
+		expect(delivered.filter(message => message.role === "user")).toMatchObject(
+			["existing work", "running work", "retain original", "resume paused queue"].map(queued),
 		);
+		expect(errors()).toHaveLength(1);
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 
 	it("lets cancellation during retry retain the queued original without consuming recall", async () => {
-		let recalls = 0;
-		const { agent, requests, delivered, pausePreparation } = await setupMemory(
-			"hindsight",
-			async () => `retry-memory-${++recalls}`,
-			true,
-		);
-		const retryStarted = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const fx = await setupMemory("hindsight", attempt => `retry-memory-${attempt}`, true);
+		const retry = gate();
 		let attempts = 0;
-		pausePreparation(async () => {
+		fx.pausePreparation(async () => {
 			await session.setActiveToolsByName(["new_tool"]);
-			if (++attempts === 2) {
-				retryStarted.resolve();
-				await release.promise;
-			}
+			if (++attempts === 2) await retry.pause();
 		});
 		await session.steer("cancel retry");
-		// A broken implementation must fail rather than hang waiting for a retry it never starts.
-		await Promise.race([
-			retryStarted.promise,
-			session.waitForIdle().then(() => {
-				throw new Error("Delivery finished before retry");
-			}),
-		]);
+		await retry.started.promise;
 		const abort = session.abort();
-		release.resolve();
+		retry.release.resolve();
 		await abort;
-		expect(requests).toEqual([]);
-		expect(delivered.filter(message => message.role === "user" || message.role === "custom")).toEqual([]);
+		expect(fx.requests).toEqual([]);
+		expect(userOrCustom(fx.delivered)).toEqual([]);
 		expect(session.systemPrompt.join("\n")).not.toContain("retry-memory-");
-		expect(agent.peekSteeringQueue()).toMatchObject([{ content: [{ type: "text", text: "cancel retry" }] }]);
+		expect(fx.agent.peekSteeringQueue()).toMatchObject([queued("cancel retry")]);
 
-		pausePreparation(async () => {});
+		fx.pausePreparation();
 		await session.prompt("resume cancelled retry");
 		await session.waitForIdle();
-		expect(requests[0].systemPrompt?.join("\n")).toContain("retry-memory-3");
-		expect(requests[0].systemPrompt?.join("\n")).not.toMatch(/retry-memory-[12]/);
+		fx.expectPrompt(0, "retry-memory-3", /retry-memory-[12]/);
 	});
 
 	it("declines a source-base change after preparation without partially committing memory or context", async () => {
-		let recalls = 0;
-		const { agent, requests, delivered } = await setupMemory(
-			"hindsight",
-			async () => `commit-memory-${++recalls}`,
-			true,
-		);
-		const prepare = agent.prepareQueuedMessages;
+		const fx = await setupMemory("hindsight", attempt => `commit-memory-${attempt}`, true);
+		const prepare = fx.agent.prepareQueuedMessages;
 		if (!prepare) throw new Error("Session queue preparation was not installed");
-		agent.prepareQueuedMessages = async (messages, signal, queue) => {
+		fx.agent.prepareQueuedMessages = async (messages, signal, queue) => {
 			const preparation = await prepare(messages, signal, queue);
 			await session.setActiveToolsByName(["new_tool"]);
 			return preparation;
 		};
 		await session.steer("changed before commit");
 		await session.waitForIdle();
-		expect(requests).toEqual([]);
-		expect(delivered.filter(message => message.role === "user" || message.role === "custom")).toEqual([]);
-		expect(session.systemPrompt.join("\n")).not.toContain("commit-memory-");
-		expect(session.systemPrompt.join("\n")).not.toContain("policy:changed before commit");
-		expect(agent.peekSteeringQueue()).toMatchObject([{ content: [{ type: "text", text: "changed before commit" }] }]);
+		expect(fx.requests).toEqual([]);
+		expect(userOrCustom(fx.delivered)).toEqual([]);
+		expect(session.systemPrompt.join("\n")).not.toMatch(/commit-memory-|policy:changed before commit/);
+		expect(fx.agent.peekSteeringQueue()).toMatchObject([queued("changed before commit")]);
 
-		agent.prepareQueuedMessages = prepare;
+		fx.agent.prepareQueuedMessages = prepare;
 		await session.prompt("resume commit");
 		await session.waitForIdle();
-		expect(requests[0].tools?.map(tool => tool.name)).toEqual(["new_tool"]);
-		expect(requests[0].systemPrompt?.join("\n")).toContain("commit-memory-2");
-		expect(requests[0].systemPrompt?.join("\n")).not.toContain("commit-memory-1");
+		expect(fx.toolsAt(0)).toEqual(["new_tool"]);
+		fx.expectPrompt(0, "commit-memory-2", "commit-memory-1");
 	});
 
 	it.each(["memory lookup", "prompt rebuild", "extension hook", "extension hook after rebuild"] as const)(
-		"does not apply late policy after abort during %s",
+		"does not apply late policy or context after abort during %s",
 		async phase => {
-			const started = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const pause = async () => {
-				started.resolve();
-				await release.promise;
-			};
-			const { agent, requests, pausePreparation } = setup(
+			const held = gate();
+			const { agent, requests, delivered, pausePreparation } = setup(
 				undefined,
 				phase === "prompt rebuild" || phase === "extension hook after rebuild"
 					? async () => {
-							if (phase === "prompt rebuild") await pause();
+							if (phase === "prompt rebuild") await held.pause();
 							return { systemPrompt: [...BASE, "rebuilt cancelled memory"] };
 						}
 					: undefined,
 			);
-			if (phase === "extension hook" || phase === "extension hook after rebuild") pausePreparation(pause);
+			if (phase === "extension hook" || phase === "extension hook after rebuild") pausePreparation(held.pause);
 			const backend: MemoryBackend = {
 				id: "mnemopi",
 				async start() {},
@@ -978,67 +761,32 @@ describe("queued user delivery policy", () => {
 				async clear() {},
 				async enqueue() {},
 				async beforeAgentStartPrompt() {
-					if (phase === "memory lookup") await pause();
+					if (phase === "memory lookup") await held.pause();
 					return { context: "memory from cancelled work", commit: () => true };
 				},
 			};
 			vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(backend);
 			await session.steer("cancel memory preparation");
-			await started.promise;
+			await held.started.promise;
 			const abort = session.abort();
-			release.resolve();
+			held.release.resolve();
 			await abort;
 			expect(requests).toEqual([]);
+			expect(userOrCustom(delivered)).toEqual([]);
 			expect(session.systemPrompt).toEqual(BASE);
-			expect(agent.peekSteeringQueue()).toMatchObject([
-				{ content: [{ type: "text", text: "cancel memory preparation" }] },
-			]);
+			expect(agent.peekSteeringQueue()).toMatchObject([queued("cancel memory preparation")]);
 		},
 	);
 
 	it("does not commit an ordinary prompt's stale policy after abort during preparation", async () => {
-		const { requests, pausePreparation } = setup();
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		pausePreparation(async () => {
-			started.resolve();
-			await release.promise;
-		});
-		const prompt = session.prompt("cancel ordinary");
-		await started.promise;
-		const abort = session.abort();
-		release.resolve();
-		await Promise.all([prompt, abort]);
+		const { requests, interrupt } = setup();
+		await interrupt(() => session.prompt("cancel ordinary"));
 		expect(requests).toEqual([]);
 		expect(session.systemPrompt).toEqual(BASE);
-	});
-
-	it("does not leak a pending queue preparation into a new session", async () => {
-		const { agent, requests, pausePreparation } = setup();
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		pausePreparation(async () => {
-			started.resolve();
-			await release.promise;
-		});
-		await session.steer("old session");
-		await started.promise;
-		const transition = session.newSession();
-		release.resolve();
-		await transition;
-		expect(requests).toEqual([]);
-		expect(agent.peekSteeringQueue()).toEqual([]);
-		expect(session.systemPrompt).toEqual(BASE);
-		pausePreparation(async () => {});
-		await session.prompt("new session");
-		expect(requests.map(request => request.systemPrompt)).toEqual([
-			[...BASE, "policy:new session", "independent policy"],
-		]);
 	});
 
 	it("prepares a steer after a running tool settles, not on subsequent tool iterations", async () => {
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const held = gate();
 		const { agent, requests, events, delivered } = setup([
 			{ content: [{ type: "toolCall", name: "work", arguments: {} }] },
 			{ content: [{ type: "toolCall", name: "work", arguments: {} }] },
@@ -1046,29 +794,14 @@ describe("queued user delivery policy", () => {
 		]);
 		let calls = 0;
 		agent.setTools([
-			{
-				name: "work",
-				label: "work",
-				description: "Do local work",
-				parameters: Type.Object({}),
-				execute: async () => {
-					if (calls++ === 0) {
-						started.resolve();
-						await release.promise;
-					}
-					return { content: [{ type: "text", text: "work completed" }], details: {} };
-				},
-			},
-		]);
-		const prompt = session.prompt("initial work");
-		await Promise.race([
-			started.promise,
-			prompt.then(() => {
-				throw new Error("Run ended before the tool boundary");
+			tool("work", async () => {
+				if (calls++ === 0) await held.pause();
 			}),
 		]);
+		const prompt = session.prompt("initial work");
+		await held.started.promise;
 		await session.steer("changed work");
-		release.resolve();
+		held.release.resolve();
 		await prompt;
 		await session.waitForIdle();
 		expect(events.map(event => event.prompt)).toEqual(["initial work", "changed work"]);
@@ -1077,59 +810,50 @@ describe("queued user delivery policy", () => {
 			[...BASE, "policy:changed work", "independent policy"],
 			[...BASE, "policy:changed work", "independent policy"],
 		]);
-		expect(
-			delivered.filter(message => message.role === "custom" && message.customType === "prepared-context"),
-		).toMatchObject([{ content: "context:initial work" }, { content: "context:changed work" }]);
+		expect(customOf(delivered, "prepared-context")).toMatchObject([
+			{ content: "context:initial work" },
+			{ content: "context:changed work" },
+		]);
 	});
 
-	it("does not add policy preparation to synthetic-only queue continuations", async () => {
-		const { requests, events } = setup();
-		await session.prompt("user task");
-		await session.followUp("internal continuation", undefined, { synthetic: true });
-		await session.waitForIdle();
-		expect(events.map(event => event.prompt)).toEqual(["user task"]);
-		expect(requests).toHaveLength(2);
-		expect(requests[1].systemPrompt).toEqual(requests[0].systemPrompt);
-	});
+	/** Holds every model call after the first; `onFirstCall` runs inside the first call's hook. */
+	function holdSecondModelCall(agent: Agent, onFirstCall: () => Promise<void> = async () => {}) {
+		const held = gate();
+		let calls = 0;
+		const remove = agent.addBeforeModelCallHook(async () => {
+			if (calls++ === 0) return onFirstCall();
+			if (calls === 2) held.started.resolve();
+			await held.release.promise;
+		});
+		return { ...held, remove };
+	}
 
 	it.each(["steering", "followUp"] as const)(
 		"withdraws %s input already dequeued for the next model call when interrupted",
 		async queue => {
 			const { agent, delivered } = setup();
 			const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
-			const reached = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			let calls = 0;
-			// The first model call queues the input; the run dequeues it once that call ends and
-			// holds the next call here, before the transcript records it.
-			const removeGate = agent.addBeforeModelCallHook(async () => {
-				if (calls++ === 0) {
-					if (queue === "steering") await session.steer("dequeued input", [image]);
-					else await session.followUp("dequeued input", [image]);
-					return;
-				}
-				reached.resolve();
-				await release.promise;
-			});
+			const enqueue = (text: string) =>
+				queue === "steering" ? session.steer(text, [image]) : session.followUp(text, [image]);
+			// Queued during the first call, dequeued when it ends, held before the transcript records it.
+			const held = holdSecondModelCall(agent, () => enqueue("dequeued input"));
 			const ends: AgentMessage[][] = [];
 			session.subscribe(event => {
 				if (event.type === "agent_end") ends.push(event.messages);
 			});
 			const run = session.prompt("first task");
-			await reached.promise;
+			await held.started.promise;
 			expect([...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue()]).toEqual([]);
-			if (queue === "steering") await session.steer("queued after", [image]);
-			else await session.followUp("queued after", [image]);
+			await enqueue("queued after");
 
 			const restored = session.clearQueue({ forInterrupt: true });
 			const abort = session.abort();
-			release.resolve();
+			held.release.resolve();
 			await abort;
 			await run;
-			removeGate();
+			held.remove();
 
-			// Neither the aborted turn nor a requeue records it or its prepared context, and the
-			// run's agent_end does not report it either.
+			// Neither the aborted turn, a requeue, nor the run's agent_end records it or its context.
 			expect(ends).not.toEqual([]);
 			expect(
 				[...delivered, ...ends.flat()].filter(message =>
@@ -1152,65 +876,43 @@ describe("queued user delivery policy", () => {
 
 	it("withdraws dequeued steering and follow-up into their own queues when interrupted", async () => {
 		const { agent, delivered } = setup();
-		const reached = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let calls = 0;
-		const removeGate = agent.addBeforeModelCallHook(async () => {
-			if (calls++ === 0) return;
-			reached.resolve();
-			await release.promise;
-		});
-		// Queued as the first response yields, so the yield-point drain dequeues both together for
-		// the next model call.
+		const held = holdSecondModelCall(agent);
+		// Queued as the first response yields, so one yield-point drain dequeues both.
 		agent.setOnBeforeYield(async () => {
 			agent.setOnBeforeYield(undefined);
 			await session.steer("dequeued steer");
 			await session.followUp("dequeued follow-up");
 		});
 		const run = session.prompt("first task");
-		await reached.promise;
+		await held.started.promise;
 		expect([...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue()]).toEqual([]);
 
 		const restored = session.clearQueue({ forInterrupt: true });
 		const abort = session.abort();
-		release.resolve();
+		held.release.resolve();
 		await abort;
 		await run;
-		removeGate();
+		held.remove();
 
 		expect(delivered.filter(message => JSON.stringify(message).includes("dequeued"))).toEqual([]);
-		expect(restored).toEqual({
-			steering: [{ text: "dequeued steer" }],
-			followUp: [{ text: "dequeued follow-up" }],
-		});
+		expect(restored).toEqual({ steering: [{ text: "dequeued steer" }], followUp: [{ text: "dequeued follow-up" }] });
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 
 	it("leaves input dequeued for the next model call to the continuing run on a plain queue clear", async () => {
 		const { agent, delivered } = setup();
-		const reached = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let calls = 0;
-		const removeGate = agent.addBeforeModelCallHook(async () => {
-			if (calls++ === 0) {
-				await session.steer("dequeued input");
-				return;
-			}
-			if (calls === 2) reached.resolve();
-			await release.promise;
-		});
+		const held = holdSecondModelCall(agent, () => session.steer("dequeued input"));
 		const run = session.prompt("first task");
-		await reached.promise;
+		await held.started.promise;
 
 		// Alt+Up only takes back what is still queued; the run keeps the batch it already took.
 		expect(session.clearQueue()).toEqual({ steering: [], followUp: [] });
-		release.resolve();
+		held.release.resolve();
 		await run;
-		removeGate();
+		held.remove();
 
-		expect(delivered.filter(message => message.role === "user").map(message => JSON.stringify(message))).toEqual([
-			expect.stringContaining("first task"),
-			expect.stringContaining("dequeued input"),
-		]);
+		expect(delivered.filter(message => message.role === "user")).toMatchObject(
+			["first task", "dequeued input"].map(queued),
+		);
 	});
 });

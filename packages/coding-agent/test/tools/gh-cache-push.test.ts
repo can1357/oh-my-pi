@@ -18,6 +18,7 @@ import {
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $ } from "bun";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const REPO = "owner/example";
 const FORK = "contributor/example";
@@ -49,10 +50,7 @@ function cached(repo: string): string | undefined {
 }
 
 function bash(): BashTool {
-	const session: ToolSession = {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
+	const session: ToolSession = toolSession(cwd, {
 		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
@@ -61,7 +59,7 @@ function bash(): BashTool {
 			"bashInterceptor.enabled": false,
 			"bash.direnv": "off",
 		}),
-	};
+	});
 	return new BashTool(session);
 }
 

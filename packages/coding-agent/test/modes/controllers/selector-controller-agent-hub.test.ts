@@ -22,23 +22,24 @@ import { initTheme } from "../../../src/ui/theme/service";
 const AGENT_ID = "Worker";
 const TEST_CWD = path.resolve("agent-hub-cwd");
 
-function persistedChildJsonl(id: string): string {
-	return [
-		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-07-30T01:13:37.835Z", cwd: TEST_CWD }),
-		JSON.stringify({
+const timestamp = "2026-07-30T01:13:37.835Z";
+/** A saved `main/Worker.jsonl` beside an empty `main.jsonl`; returns the main session file. */
+async function persistWorker(dir: TempDir): Promise<string> {
+	const entries = [
+		{ type: "session", version: 3, id: "worker", timestamp, cwd: TEST_CWD },
+		{
 			type: "session_init",
 			id: "init",
 			parentId: null,
-			timestamp: "2026-07-30T01:13:37.835Z",
+			timestamp,
 			systemPrompt: "system",
 			task: "work",
 			tools: ["read"],
-		}),
-	].join("\n");
-}
-
-function key(id: string, raw: string): KeyEvent {
-	return { id, kind: "press", raw };
+		},
+	];
+	await Bun.write(dir.join("main", "Worker.jsonl"), entries.map(entry => JSON.stringify(entry)).join("\n"));
+	await Bun.write(dir.join("main.jsonl"), "");
+	return dir.join("main.jsonl");
 }
 
 function registerSub(agents: AgentRegistry, id: string, status: "running" | "parked"): void {
@@ -84,19 +85,14 @@ function setup(
 		press(id: string, raw: string): void {
 			const target = focused();
 			if (!target) throw new Error("Nothing holds the keys");
-			bubbleKey(pathTo(overlays.nodes(), target), key(id, raw));
+			bubbleKey(pathTo(overlays.nodes(), target), { id, kind: "press", raw } satisfies KeyEvent);
 		},
 	};
 }
 
 describe("SelectorController.showAgentHub", () => {
-	beforeAll(() => {
-		initTheme();
-	});
-
-	afterEach(() => {
-		resetSettingsForTest();
-	});
+	beforeAll(() => initTheme());
+	afterEach(() => resetSettingsForTest());
 
 	it("opens the hub fullscreen with its picker holding the keys", () => {
 		const agents = new AgentRegistry();
@@ -104,7 +100,6 @@ describe("SelectorController.showAgentHub", () => {
 		const { controller, overlays, focused } = setup(agents);
 
 		controller.showAgentHub(new SessionObserverRegistry());
-
 		const layer = overlays.top()?.node;
 		expect(layer?.kind).toBe("overlay");
 		expect(layer?.props()).toMatchObject({ size: "full" });
@@ -135,40 +130,31 @@ describe("SelectorController.showAgentHub", () => {
 		expect(focused()).toBe(home);
 	});
 
-	it("requireContent keeps the hub closed when only Main is registered", () => {
+	it.each([
+		["keeps the hub closed when only Main is registered", "main", false],
+		["opens the hub once a subagent exists", "sub", true],
+	] as const)("requireContent %s", (_name, kind, open) => {
 		const agents = new AgentRegistry();
-		agents.register({
-			id: "Main",
-			displayName: "Main",
-			kind: "main",
-			session: null,
-			sessionFile: null,
-			status: "running",
-		});
+		if (kind === "sub") registerSub(agents, AGENT_ID, "running");
+		else
+			agents.register({
+				id: "Main",
+				displayName: "Main",
+				kind,
+				session: null,
+				sessionFile: null,
+				status: "running",
+			});
 		const { controller, overlays } = setup(agents);
 
 		controller.showAgentHub(new SessionObserverRegistry(), { requireContent: true });
-
-		expect(overlays.open()).toBe(false);
-	});
-
-	it("requireContent opens the hub once a subagent exists", () => {
-		const agents = new AgentRegistry();
-		registerSub(agents, AGENT_ID, "running");
-		const { controller, overlays } = setup(agents);
-
-		controller.showAgentHub(new SessionObserverRegistry(), { requireContent: true });
-
-		expect(overlays.open()).toBe(true);
+		expect(overlays.open()).toBe(open);
 		overlays.closeAll();
 	});
 
 	it("requireContent opens the hub after persisted subagents load", async () => {
 		using tempDir = TempDir.createSync("@omp-agent-hub-require-content-");
-		const sessionFile = path.join(tempDir.path(), "main.jsonl");
-		const workerSessionFile = path.join(tempDir.path(), "main", "Worker.jsonl");
-		await Bun.write(sessionFile, "");
-		await Bun.write(workerSessionFile, persistedChildJsonl("worker"));
+		const sessionFile = await persistWorker(tempDir);
 		const agents = new AgentRegistry();
 		const { controller, overlays } = setup(agents, { sessionFile });
 		const shown = Promise.withResolvers<void>();
@@ -184,15 +170,13 @@ describe("SelectorController.showAgentHub", () => {
 		expect(overlays.open()).toBe(false);
 		await shown.promise;
 		expect(overlays.open()).toBe(true);
-		expect(agents.get("Worker")?.sessionFile).toBe(workerSessionFile);
+		expect(agents.get("Worker")?.sessionFile).toBe(tempDir.join("main", "Worker.jsonl"));
 		overlays.closeAll();
 	});
 
 	it("the explicit hub opens before persisted subagents load", async () => {
 		using tempDir = TempDir.createSync("@omp-agent-hub-explicit-");
-		const sessionFile = path.join(tempDir.path(), "main.jsonl");
-		await Bun.write(sessionFile, "");
-		await Bun.write(path.join(tempDir.path(), "main", "Worker.jsonl"), persistedChildJsonl("worker"));
+		const sessionFile = await persistWorker(tempDir);
 		const agents = new AgentRegistry();
 		const { controller, overlays } = setup(agents, { sessionFile });
 

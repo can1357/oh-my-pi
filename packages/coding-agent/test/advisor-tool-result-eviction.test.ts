@@ -6,18 +6,15 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
+import { createAdvisedSession } from "./helpers/tcodingagen42";
 
 const FILE_CONTENTS = "export const retryBudget = 3; // advisor investigation payload\n".repeat(32);
-const READ_CALL = { type: "toolCall", name: "read", arguments: { path: "src/retry.ts" } } as const;
 
 describe("advisor stale tool-result eviction", () => {
 	let tempDir: TempDir;
@@ -40,107 +37,69 @@ describe("advisor stale tool-result eviction", () => {
 		await tempDir.remove();
 	});
 
-	function createAdvisor(advisorResponses: MockResponse[], primaryTurns: number, evictStaleResults = true) {
-		const primaryMock = createMockModel({
-			provider: "anthropic",
-			responses: Array.from({ length: primaryTurns }, () => ({ content: ["primary complete"] })),
-		});
-		const advisorMock = createMockModel({ provider: "anthropic", responses: advisorResponses });
-		const readTool: AgentTool = {
-			name: "read",
-			label: "Read",
-			description: "Mock read tool",
-			parameters: type({ "path?": "string" }),
-			execute: async () => ({ content: [{ type: "text", text: FILE_CONTENTS }], details: {} }),
-		};
-		const settings = Settings.isolated({
-			"advisor.syncBacklog": "1",
-			"advisor.evictStaleResults": evictStaleResults,
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			"todo.enabled": false,
-		});
-		session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: primaryMock, systemPrompt: [], tools: [] },
-				streamFn: primaryMock.stream,
-			}),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			advisorTools: fixedAdvisorTools(readTool),
-			advisorStreamFn: advisorMock.stream,
-		});
-		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be active");
-		return { session, advisor, advisorMock };
-	}
+	const toolResultTexts = (messages: readonly Message[]): string[] =>
+		messages.flatMap(message =>
+			message.role === "toolResult"
+				? message.content.flatMap(block => (block.type === "text" ? [block.text] : []))
+				: [],
+		);
 
-	function toolResultTexts(messages: readonly { role: string; content?: unknown }[]): string[] {
-		const texts: string[] = [];
-		for (const message of messages) {
-			if (message.role !== "toolResult") continue;
-			const content = message.content;
-			if (typeof content === "string") texts.push(content);
-			else if (Array.isArray(content)) {
-				for (const block of content) {
-					if (block && typeof block === "object" && (block as { type?: string }).type === "text") {
-						texts.push((block as { text: string }).text);
-					}
-				}
-			}
-		}
-		return texts;
-	}
-
+	/** Three primary updates, each reviewed; the first review reads the file. */
 	async function runThreeReviews(evictStaleResults: boolean) {
-		const {
-			session: live,
-			advisor,
-			advisorMock,
-		} = createAdvisor(
-			[
-				{ content: [READ_CALL] },
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			responses: [
+				{ content: [{ type: "toolCall", name: "read", arguments: { path: "src/retry.ts" } }] },
 				{ content: ["Reviewed the retry path."] },
 				{ content: ["Nothing new."] },
 				{ content: ["Still nothing."] },
 			],
-			3,
-			evictStaleResults,
-		);
+		});
+		const live = createAdvisedSession({
+			authStorage,
+			dir: tempDir,
+			primary: createMockModel({
+				provider: "anthropic",
+				responses: Array.from({ length: 3 }, () => ({ content: ["primary complete"] })),
+			}),
+			settings: {
+				"advisor.syncBacklog": "1",
+				"advisor.evictStaleResults": evictStaleResults,
+				"retry.enabled": false,
+			},
+			advisorTools: fixedAdvisorTools({
+				name: "read",
+				label: "Read",
+				description: "Mock read tool",
+				parameters: type({ "path?": "string" }),
+				execute: async () => ({ content: [{ type: "text", text: FILE_CONTENTS }], details: {} }),
+			}),
+			advisorStreamFn: advisorMock.stream,
+		});
+		session = live;
 
-		await live.prompt("first update: change the retry budget");
-		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-		await live.prompt("second update: adjust the backoff");
-		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-		await live.prompt("third update: log the retry");
-		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-
+		for (const update of ["first update: change the retry budget", "second update", "third update"]) {
+			await live.prompt(update);
+			expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
+		}
 		expect(advisorMock.calls).toHaveLength(4);
-		expect(advisor.state.error).toBeUndefined();
-		return advisorMock.calls;
+		expect(live.getAdvisorAgent()?.state.error).toBeUndefined();
+		return advisorMock.calls.map(call => call.context.messages);
 	}
 
 	it("keeps the latest review's file contents and stubs them one review later", async () => {
-		const calls = await runThreeReviews(true);
+		const [, , second, third] = await runThreeReviews(true);
 
 		// Review 2 follows the review that read the file, so it keeps the contents.
-		expect(toolResultTexts(calls[2].context.messages)).toContain(FILE_CONTENTS);
-		// Review 3 no longer pays for review 1's read.
-		const thirdReview = calls[3].context.messages;
-		const results = toolResultTexts(thirdReview);
+		expect(toolResultTexts(second!)).toContain(FILE_CONTENTS);
+		// Review 3 no longer pays for review 1's read; the work under review is untouched.
+		const results = toolResultTexts(third!);
 		expect(results.some(text => text.startsWith("[Stale result elided - "))).toBe(true);
 		expect(results).not.toContain(FILE_CONTENTS);
-		// The work under review is never touched, only the advisor's own output.
-		expect(JSON.stringify(thirdReview)).toContain("first update: change the retry budget");
+		expect(JSON.stringify(third)).toContain("first update: change the retry budget");
 	});
 
 	it("leaves every result in place when advisor.evictStaleResults is off", async () => {
-		const calls = await runThreeReviews(false);
-
-		expect(toolResultTexts(calls[3].context.messages)).toContain(FILE_CONTENTS);
+		expect(toolResultTexts((await runThreeReviews(false))[3]!)).toContain(FILE_CONTENTS);
 	});
 });

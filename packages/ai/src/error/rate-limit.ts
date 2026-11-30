@@ -1,3 +1,4 @@
+import { asRecord } from "@oh-my-pi/pi-utils";
 import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
 
 /**
@@ -163,12 +164,6 @@ const GOOGLE_RPC_QUOTA_FAILURE_TYPE = "type.googleapis.com/google.rpc.QuotaFailu
 const GOOGLE_RPC_RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
 const LONG_RATE_LIMIT_DELAY_MS = 5 * 60 * 1000;
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
 /** Parse an embedded JSON object from an error message. */
 export function parseJsonBody(errorMessage: string): Record<string, unknown> | undefined {
 	const start = errorMessage.indexOf("{");
@@ -176,7 +171,7 @@ export function parseJsonBody(errorMessage: string): Record<string, unknown> | u
 	if (start < 0 || end < start) return undefined;
 	try {
 		const parsed: unknown = JSON.parse(errorMessage.slice(start, end + 1));
-		return asRecord(parsed);
+		return asRecord(parsed) ?? undefined;
 	} catch {
 		return undefined;
 	}
@@ -627,6 +622,26 @@ export function matchesUsageLimitText(errorMessage: string): boolean {
  */
 export function isAccountScopedCapText(message: string): boolean {
 	return ACCOUNT_SCOPED_403_PATTERN.test(message);
+}
+
+// A limit the provider states for the requested model alone. Devin answers
+// "You have reached the rate limit for this model. Please try again later or
+// switch to a different model. Your limit will reset in 20 hours" while the
+// account's quota is untouched and its other models still serve. Its "Reached
+// free model rate limit. Please switch to a different model." stays
+// account-wide: Devin does not say whether that cap is per model or pooled
+// across every free model on the login, and model-scoping a pooled cap would
+// cost one refused request per free model before rotation settles. Only wording
+// that names "this model" is model-scoped.
+const MODEL_SCOPED_LIMIT_PATTERN = /\blimit for this model\b/i;
+
+/**
+ * Whether a usage-limit refusal names only the requested model, so its block
+ * belongs to that model on the credential rather than to the whole account
+ * (`markReached` checks `MarkUsageLimitOptions.errorMessage`).
+ */
+export function isModelScopedLimitText(message: string): boolean {
+	return MODEL_SCOPED_LIMIT_PATTERN.test(message);
 }
 
 /**

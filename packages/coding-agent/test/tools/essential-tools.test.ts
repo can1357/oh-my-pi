@@ -1,116 +1,61 @@
-/**
- * Re-registering an essential built-in (read / write / bash / edit / glob)
- * without an explicit `loadMode` must NOT demote it to `discoverable`, which —
- * with `tools.commands` on — unmounts it from the top-level schema and breaks
- * the command transport (`bash` runs every tool command).
- */
-import { describe, expect, it } from "bun:test";
+// Re-registering an essential built-in without `loadMode` must not demote it to `discoverable`: with
+// `tools.commands` on that unmounts it from the top-level schema and breaks the `bash` command transport.
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
 import { extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
-import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BUILTIN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	defaultLoadModeForToolName,
 	ESSENTIAL_BUILTIN_TOOL_NAMES,
 } from "@oh-my-pi/pi-coding-agent/tools/essential-tools";
 import { isMountableAsToolCommand } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { toolSession } from "../helpers/tcodingagen12";
 
-function makeSession(): ToolSession {
+function definition(name: string) {
 	return {
-		cwd: "/tmp/test",
-		hasUI: false,
-		skipPythonPreflight: true,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
+		name,
+		label: name,
+		description: `wrapped ${name}`,
+		parameters: type({}),
+		// No loadMode: e.g. a UI-only re-register of a built-in.
+		execute: async () => ({ content: [{ type: "text" as const, text: "" }] }),
 	};
 }
 
-const emptySchema = type({});
-const noopExecute = async () => ({ content: [{ type: "text" as const, text: "" }] });
+function registered(name: string): RegisteredToolAdapter {
+	const sourceInfo = extensionToolSourceInfo({ name }, "<test>");
+	return new RegisteredToolAdapter(
+		{ definition: definition(name), extensionPath: "<test>", sourceInfo },
+		{} as ExtensionRunner,
+	);
+}
 
-describe("essential built-in tool load mode", () => {
-	it("defaults omitted loadMode to essential for essential built-in names, discoverable otherwise", () => {
-		expect(defaultLoadModeForToolName("read")).toBe("essential");
-		expect(defaultLoadModeForToolName("bash")).toBe("essential");
-		expect(defaultLoadModeForToolName("edit")).toBe("essential");
-		expect(defaultLoadModeForToolName("glob")).toBe("essential");
-		expect(defaultLoadModeForToolName("some_extension_tool")).toBe("discoverable");
-		// An explicit mode always wins.
-		expect(defaultLoadModeForToolName("read", "discoverable")).toBe("discoverable");
-		expect(defaultLoadModeForToolName("some_extension_tool", "essential")).toBe("essential");
-	});
+it("lets an explicit loadMode win over the name-based default", () => {
+	expect(defaultLoadModeForToolName("read", "discoverable")).toBe("discoverable");
+	expect(defaultLoadModeForToolName("some_extension_tool", "essential")).toBe("essential");
+});
 
-	it("RegisteredToolAdapter keeps a re-registered essential built-in essential (not mountable)", () => {
-		const runner = {} as ExtensionRunner;
-		const adapter = new RegisteredToolAdapter(
-			{
-				definition: {
-					name: "read",
-					label: "Read",
-					description: "wrapped read",
-					parameters: emptySchema,
-					// No loadMode: a UI-only re-register of a built-in.
-					execute: noopExecute,
-				},
-				extensionPath: "<test>",
-				sourceInfo: extensionToolSourceInfo({ name: "read" }, "<test>"),
-			},
-			runner,
-		);
-		expect(adapter.loadMode).toBe("essential");
-		expect(isMountableAsToolCommand(adapter)).toBe(false);
-	});
+it.each([
+	["RegisteredToolAdapter(read)", () => registered("read"), "essential"],
+	["RegisteredToolAdapter(novel)", () => registered("my_ext_tool"), "discoverable"],
+	["CustomToolAdapter(bash)", () => new CustomToolAdapter(definition("bash"), () => ({}) as never), "essential"],
+] as const)("%s defaults to %s", (_label, create, loadMode) => {
+	const adapter = create();
+	expect(adapter.loadMode).toBe(loadMode);
+	expect(isMountableAsToolCommand(adapter)).toBe(loadMode === "discoverable");
+});
 
-	it("RegisteredToolAdapter still defaults a novel extension tool to discoverable", () => {
-		const runner = {} as ExtensionRunner;
-		const adapter = new RegisteredToolAdapter(
-			{
-				definition: {
-					name: "my_ext_tool",
-					label: "My Ext Tool",
-					description: "novel tool",
-					parameters: emptySchema,
-					execute: noopExecute,
-				},
-				extensionPath: "<test>",
-				sourceInfo: extensionToolSourceInfo({ name: "my_ext_tool" }, "<test>"),
-			},
-			runner,
-		);
-		expect(adapter.loadMode).toBe("discoverable");
-		expect(isMountableAsToolCommand(adapter)).toBe(true);
-	});
-
-	it("CustomToolAdapter keeps a re-registered essential built-in essential", () => {
-		const adapter = new CustomToolAdapter(
-			{
-				name: "bash",
-				label: "Bash",
-				description: "wrapped bash",
-				parameters: emptySchema,
-				execute: noopExecute,
-			},
-			() => ({}) as never,
-		);
-		expect(adapter.loadMode).toBe("essential");
-		expect(isMountableAsToolCommand(adapter)).toBe(false);
-	});
-
-	it("keeps ESSENTIAL_BUILTIN_TOOL_NAMES in sync with the tool classes that declare loadMode essential", async () => {
-		const session = makeSession();
-		for (const name in ESSENTIAL_BUILTIN_TOOL_NAMES) {
-			const factory = BUILTIN_TOOLS[name as keyof typeof BUILTIN_TOOLS];
-			expect(factory, `${name} must be a built-in factory`).toBeDefined();
-			// learn/manage_skill are conditional (need an autolearn backend) and
-			// return null in a default session; their essential loadMode is covered
-			// by autolearn-tools-gating.test.ts. Assert the rest build as essential.
-			const tool = await factory(session);
-			if (!tool) continue;
-			expect(tool.loadMode, `${name} must declare loadMode "essential"`).toBe("essential");
-		}
-	});
+it("keeps ESSENTIAL_BUILTIN_TOOL_NAMES in sync with the tool classes that declare loadMode essential", async () => {
+	const session = toolSession();
+	for (const name in ESSENTIAL_BUILTIN_TOOL_NAMES) {
+		const factory = BUILTIN_TOOLS[name as keyof typeof BUILTIN_TOOLS];
+		expect(factory, `${name} must be a built-in factory`).toBeDefined();
+		// learn/manage_skill need an autolearn backend and build null here (see autolearn-tools-gating.test.ts).
+		const tool = await factory(session);
+		if (!tool) continue;
+		expect(tool.loadMode, `${name} must declare loadMode "essential"`).toBe("essential");
+	}
 });

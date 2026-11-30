@@ -152,7 +152,8 @@ interface HashlineInputEntry {
 	hasLineEdits?: boolean;
 }
 
-interface InspectedInputEntry {
+/** A file an edit input touches, with its file operation and rename target. */
+export interface InspectedInputEntry {
 	path: string;
 	op?: Operation;
 	rename?: string;
@@ -259,6 +260,23 @@ export function getEditInputPaths(input: string, resolvedMode?: EditMode): reado
 	}
 }
 
+/** One entry per file of a native edit inspection, delete and move intents folded in; shared with the TUI presenter. */
+export function inspectionFileEntries(inspection: EditInspection): InspectedInputEntry[] {
+	const entries = new Map<string, InspectedInputEntry>();
+	for (const path of inspection.paths) entries.set(path, { path });
+	for (const intent of inspection.fileOps) {
+		const entry = entries.get(intent.path) ?? { path: intent.path };
+		if (intent.kind === "delete") {
+			entry.op = "delete";
+		} else if (intent.kind === "move") {
+			entry.op = "update";
+			entry.rename = intent.to;
+		}
+		entries.set(intent.path, entry);
+	}
+	return [...entries.values()];
+}
+
 /**
  * Per-file entries of a possibly partial payload. The native inspect re-parses
  * the whole payload, and the call header and compact activity row both ask on
@@ -278,19 +296,7 @@ function inspectInputEntries(args: EditRenderArgs, mode: EditMode, input: string
 		args[kInspectedInput] = { mode, input, error };
 		throw error;
 	}
-	const entries = new Map<string, InspectedInputEntry>();
-	for (const path of inspection.paths) entries.set(path, { path });
-	for (const intent of inspection.fileOps) {
-		const entry = entries.get(intent.path) ?? { path: intent.path };
-		if (intent.kind === "delete") {
-			entry.op = "delete";
-		} else if (intent.kind === "move") {
-			entry.op = "update";
-			entry.rename = intent.to;
-		}
-		entries.set(intent.path, entry);
-	}
-	const result = [...entries.values()];
+	const result = inspectionFileEntries(inspection);
 	args[kInspectedInput] = { mode, input, entries: result };
 	return result;
 }

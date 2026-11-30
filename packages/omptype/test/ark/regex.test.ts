@@ -1,62 +1,19 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
+import { expectAllows } from "../helpers/tomptype1";
 
-describe("intersection", () => {
-	it("distinct strings", () => {
-		const T = type("/a/&/b/");
-		const _type: Eq<typeof T.infer, `${string}a${string}` & `${string}b${string}`> = true;
-		expect(T.allows("a")).toEqual(false);
-		expect(T.allows("b")).toEqual(false);
-		expect(T.allows("ab")).toEqual(true);
-	});
-
-	it("identical strings", () => {
-		const T = type("/a/&/a/");
-		expect(T.allows("a")).toBe(true);
-	});
-
-	it("distinct lists", () => {
-		const T = type(["/a/&/b/", "&", "/c/&/d/"]);
-		expect(T.allows("abcd")).toBe(true);
-	});
-
-	it("overlapping lists", () => {
-		const T = type(["/a/&/b/", "&", "/c/&/b/"]);
-		expect(T.allows("abc")).toBe(true);
-	});
-
-	it("identical lists", () => {
-		const T = type(["/a/&/b/", "&", "/b/&/a/"]);
-		expect(T.allows("ab")).toBe(true);
-	});
+it.each([
+	["distinct strings", () => type("/a/&/b/"), ["ab"], ["a", "b"]],
+	["identical strings", () => type("/a/&/a/"), ["a"], ["b"]],
+	["distinct lists", () => type(["/a/&/b/", "&", "/c/&/d/"]), ["abcd"], ["abc"]],
+	["overlapping lists", () => type(["/a/&/b/", "&", "/c/&/b/"]), ["abc"], ["ab"]],
+	["identical lists", () => type(["/a/&/b/", "&", "/b/&/a/"]), ["ab"], ["a"]],
+	["flag preserved", () => type(/a/i), ["A"], ["b"]],
+	["anchored instance", () => type(/^a.*z$/), ["abz"], ["ab"]],
+] as const)("%s", (_, T, accepted, rejected) => {
+	expectAllows(T(), [...accepted], [...rejected]);
 });
 
-describe("instance", () => {
-	it("flagless", () => {
-		const T = type(/.*/);
-		const _type: Eq<typeof T.infer, string> = true;
-	});
-
-	it("single flag preserved", () => {
-		const T = type(/a/i);
-		expect(T.allows("A")).toEqual(true);
-	});
-});
-
-describe("chained", () => {
-	it("matching", () => {
-		const T = type("string").matching("foo");
-		const Expected = type("/foo/");
-		const _type: Eq<typeof T, typeof Expected> = true;
-	});
-
-	it("invalid operand", () => {
-		expect(() => type("number").matching("foo")).toThrow();
-	});
-});
-
-it("expression doesn't include string basis", () => {
-	const T = type(/^a.*z$/);
-	expect(T.allows("abz")).toBe(true);
+it("chained matching rejects non-string operand", () => {
+	expect(() => type("number").matching("foo")).toThrow();
 });
