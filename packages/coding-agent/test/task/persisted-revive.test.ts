@@ -73,7 +73,7 @@ function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>):
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
-		openToolScope: () => {},
+		openToolScope: () => true,
 		closeToolScope: () => [],
 		grantToolScope: () => {},
 	} as unknown as MCPManager;
