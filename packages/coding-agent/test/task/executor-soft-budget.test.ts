@@ -10,6 +10,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -365,6 +366,31 @@ describe("runSubprocess soft request budget", () => {
 		await manager.dispose({ timeoutMs: 1_000 });
 		AsyncJobManager.setInstance(undefined);
 
+		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(false);
+		expect(AgentRegistry.global().get(id)).toBeUndefined();
+		expect(await restoredStatus(rootSessionFile, id)).toBe("parked");
+	});
+
+	it("a foreground run its owner's process exit cuts off is released for restore like a manager shutdown", async () => {
+		const id = "ForegroundScout";
+		const { rootSessionFile, workerSessionFile } = await writeWorkerSession(tempDir.path(), id);
+		const promptStarted = Promise.withResolvers<void>();
+		const promptStopped = Promise.withResolvers<void>();
+		const fake = scoutSession(
+			async (_handle, index) => {
+				if (index !== 1) return;
+				promptStarted.resolve();
+				await promptStopped.promise;
+			},
+			() => promptStopped.resolve(),
+		);
+		// The owner's process-exit dispose aborts its turn, and so the task call's signal, with this reason.
+		const controller = new AbortController();
+		const run = runScout(id, fake, { signal: controller.signal }, workerSessionFile);
+		await promptStarted.promise;
+		controller.abort(INTERRUPTED_TURN_ERROR);
+
+		expect((await run).aborted).toBe(true);
 		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(false);
 		expect(AgentRegistry.global().get(id)).toBeUndefined();
 		expect(await restoredStatus(rootSessionFile, id)).toBe("parked");

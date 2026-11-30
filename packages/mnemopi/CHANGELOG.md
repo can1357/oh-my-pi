@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
 ### Fixed
 
 - Sleep consolidation now preserves transcripts and other free-form text, including commands and punctuation, and no longer cuts Unicode characters in half when limiting episode size ([#19477](https://github.com/can1357/oh-my-pi/issues/19477)).

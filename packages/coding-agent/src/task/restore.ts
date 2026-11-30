@@ -14,16 +14,26 @@
  * cut-off turn and drives it to `yield` (then through the steps a stepped run had not
  * sent yet), and the parent receives the result as the
  * ordinary `async-result` of a job with the subagent's id, the id its first run's
- * job had, so a parent waiting on that job finds it again.
+ * job had, so a parent waiting on that job finds it again. A parent whose own
+ * restored turn was cut off in the `task` call that spawned such subagents does not
+ * replay that call ({@link ContinuingSubagents}): it would spawn them a second time.
+ *
+ * `/restart` relaunches with `--restore` after a teardown that cuts every running
+ * turn off as a process exit does, so a restart and a crash go on the same way.
  */
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { AsyncJobError } from "../async";
+import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
+import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
-import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
-import { hasRestorableTurn, SESSION_ACTIVATION_CUSTOM_TYPE } from "../session/exit-diagnostics";
-import type { SessionEntry } from "../session/session-entries";
+import {
+	type ContinuingSubagents,
+	hasRestorableTurn,
+	SESSION_ACTIVATION_CUSTOM_TYPE,
+} from "../session/exit-diagnostics";
+import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import { extractSessionInit } from "../session/session-manager";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
@@ -86,21 +96,44 @@ export interface RestoreOutcome {
  * a resumed turn waiting on such a job finds it), then its own interrupted turn.
  */
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
-	const subagents = await restoreSubagents(session, options);
-	const turn = await session.restoreInterruptedTurn();
-	return { turn, subagents };
+	// Without background jobs (the `async.enabled` setting off) no result could be delivered.
+	const manager = session.asyncJobManager;
+	let revivals: Revival[] = [];
+	if (manager) {
+		revivals = await findRevivals(session);
+		for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
+	}
+	if (revivals.length > 0) logger.info("Restored interrupted subagents", { ids: revivals.map(r => r.id) });
+	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
+	return { turn, subagents: revivals.map(revival => revival.id) };
+}
+
+/** A subagent its last process left mid-turn that can go on. */
+interface Revival {
+	id: string;
+	ref: AgentRef;
+	sessionFile: string;
+	init: PersistedSessionInit;
+	entries: readonly SessionEntry[];
+}
+
+/** The revivals `ownerId` spawned, keyed by its spawning call. */
+function continuingOf(ownerId: string, revivals: readonly Revival[]): ContinuingSubagents {
+	const calls: Record<string, string[]> = {};
+	for (const { id, ref, init } of revivals) {
+		if ((ref.parentId ?? MAIN_AGENT_ID) !== ownerId || !init.parentToolCallId) continue;
+		(calls[init.parentToolCallId] ??= []).push(id);
+	}
+	return calls;
 }
 
 /**
- * Has every subagent of `session` that its last process left mid-turn go on with that
- * turn (see the module docs). Nothing is restored for a session without a file, or
- * without background jobs (the `async.enabled` setting off), which could not deliver
- * the results.
+ * Every subagent of `session` that its last process left mid-turn and that can go on
+ * (see the module docs), parents before their children. None for a session without a file.
  */
-async function restoreSubagents(session: AgentSession, options: RestoreOptions): Promise<string[]> {
+async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const sessionFile = session.sessionManager.getSessionFile();
-	const manager = session.asyncJobManager;
-	if (!sessionFile || !manager) return [];
+	if (!sessionFile) return [];
 	const previous = previousActivation(session.sessionManager.getEntries());
 	if (previous === undefined) {
 		logger.debug("Previous session activation unknown; subagents not restored");
@@ -113,7 +146,7 @@ async function restoreSubagents(session: AgentSession, options: RestoreOptions):
 	});
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
-	const restored: string[] = [];
+	const revivals: Revival[] = [];
 	for (const key of keys) {
 		const sub = subSessions[key]!;
 		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
@@ -128,44 +161,58 @@ async function restoreSubagents(session: AgentSession, options: RestoreOptions):
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		const sessionFileOfRef = ref.sessionFile;
-		const agentName = persistedAgentName(ref.displayName, init);
-		const steps = readStepProgress(sub.entries);
-		// Persist ownership before launching a revival: its transcript may remain
-		// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
-		session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
-		await session.sessionManager.flush();
-		manager.register(
-			"task",
-			id,
-			async ({ signal }) => {
-				const result = await runSubagentFollowUpTurn({
-					id,
-					agent: persistedAgentDefinition(ref.displayName, init),
-					message: init.task,
-					restore: true,
-					steps,
-					workPoolYieldItems: init.workPoolYieldItems,
-					outputSchema: init.outputSchema,
-					outputSchemaMode: init.outputSchemaMode,
-					signal,
-					eventBus: options.eventBus,
-					subagentEventBus: options.subagentEventBus,
-					artifactsDir: path.dirname(sessionFileOfRef),
-					maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-					...softRequestBudgetFor(agentName, session.settings),
-				});
-				const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-				const structuredOutput = result.structuredOutput;
-				if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-					throw new AsyncJobError(text, structuredOutput);
-				}
-				return structuredOutput ? { text, structured: structuredOutput } : text;
-			},
-			{ id, agentId: id, ownerId: ref.parentId },
-		);
-		restored.push(id);
+		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries });
 	}
-	if (restored.length > 0) logger.info("Restored interrupted subagents", { ids: restored });
-	return restored;
+	return revivals;
+}
+
+/**
+ * Register `revival`'s interrupted turn as a background job of its parent, telling it
+ * which of its own children in `revivals` go on beside it.
+ */
+async function startRevival(
+	session: AgentSession,
+	manager: AsyncJobManagerApi,
+	revival: Revival,
+	revivals: readonly Revival[],
+	options: RestoreOptions,
+): Promise<void> {
+	const { id, ref, sessionFile, init } = revival;
+	const agentName = persistedAgentName(ref.displayName, init);
+	const steps = readStepProgress(revival.entries);
+	const continuing = continuingOf(id, revivals);
+	// Persist ownership before launching a revival: its transcript may remain
+	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
+	session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
+	await session.sessionManager.flush();
+	manager.register(
+		"task",
+		id,
+		async ({ signal }) => {
+			const result = await runSubagentFollowUpTurn({
+				id,
+				agent: persistedAgentDefinition(ref.displayName, init),
+				message: init.task,
+				restore: true,
+				continuing,
+				steps,
+				workPoolYieldItems: init.workPoolYieldItems,
+				outputSchema: init.outputSchema,
+				outputSchemaMode: init.outputSchemaMode,
+				signal,
+				eventBus: options.eventBus,
+				subagentEventBus: options.subagentEventBus,
+				artifactsDir: path.dirname(sessionFile),
+				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+				...softRequestBudgetFor(agentName, session.settings),
+			});
+			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+			const structuredOutput = result.structuredOutput;
+			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
+				throw new AsyncJobError(text, structuredOutput);
+			}
+			return structuredOutput ? { text, structured: structuredOutput } : text;
+		},
+		{ id, agentId: id, ownerId: ref.parentId },
+	);
 }
