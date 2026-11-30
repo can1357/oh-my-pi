@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Custom themes without the `btwMode` color load again; it now falls back to `accent`.
+- Custom themes without the `btwMode` color load again; it now falls back to `accent` ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim)).
 
 ## [19.4.0] - 2026-11-30
 
