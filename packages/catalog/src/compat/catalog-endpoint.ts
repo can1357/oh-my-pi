@@ -6,7 +6,8 @@ import { classifyModel } from "./taxonomy";
 
 const bundledHosts = new Map<string, string | null>();
 
-const bundledModelClasses = new Map<string, ReadonlySet<string>>();
+/** A provider's bundled ids and the family classes they classify as (`unknown` left out). */
+const bundledModelOwnership = new Map<string, { ids: ReadonlySet<string>; classes: ReadonlySet<string> }>();
 
 /** Hostname of the provider's bundled base URL; every provider bundles one origin. */
 function bundledHost(provider: string): string | null {
@@ -63,21 +64,23 @@ export function isProviderCatalogEndpointUrl(provider: string, url: string | und
 }
 
 /**
- * Whether {@link modelId} is in a model family the provider's bundled catalog
- * serves. A redirected built-in discovery result must not turn a proxy's
- * aggregate roster into entries under the wrong provider.
+ * Whether {@link modelId} is one the provider's bundled catalog lists or in a
+ * model family it serves. A redirected built-in discovery result must not turn a
+ * proxy's aggregate roster into entries under the wrong provider, nor drop the
+ * provider's own models whose ids classify as no family.
  */
 export function providerOwnsModelId(provider: string, modelId: string): boolean {
 	if (!isGeneratedProvider(provider)) return false;
-	let classes = bundledModelClasses.get(provider);
-	if (!classes) {
-		classes = new Set(
-			getBundledModels(provider)
-				.map(model => model.identity.class)
-				.filter(modelClass => modelClass !== "unknown"),
-		);
-		bundledModelClasses.set(provider, classes);
+	let ownership = bundledModelOwnership.get(provider);
+	if (!ownership) {
+		const models = getBundledModels(provider);
+		ownership = {
+			ids: new Set(models.map(model => model.id)),
+			classes: new Set(models.map(model => model.identity.class).filter(modelClass => modelClass !== "unknown")),
+		};
+		bundledModelOwnership.set(provider, ownership);
 	}
+	if (ownership.ids.has(modelId)) return true;
 	const modelClass = classifyModel(provider, modelId, { lenient: true }).class;
-	return modelClass !== "unknown" && classes.has(modelClass);
+	return modelClass !== "unknown" && ownership.classes.has(modelClass);
 }
