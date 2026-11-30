@@ -1,229 +1,133 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ScopedModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const OPENAI_TEST_MODEL = getBundledModel("openai", "gpt-4o-mini");
+const PARENT_ID = "parent-cache-session";
 
-interface ArgsWithPromptCacheKey extends Args {
-	providerPromptCacheKey?: string;
-}
-
-interface SourceSessionFixture {
-	cwd: string;
-	sourceFile: string;
-	sourceHeader: SessionHeader;
-	forkSessionDir: string;
-}
-
-async function createSourceSessionFixture(tempDir: TempDir, parentId: string): Promise<SourceSessionFixture> {
+/** Writes a header-only parent session and forks it. */
+async function forkFixture(tempDir: TempDir) {
 	const cwd = tempDir.join("project");
-	const sourceDir = tempDir.join("source-sessions");
-	const forkSessionDir = tempDir.join("forked-sessions");
 	await fs.mkdir(cwd, { recursive: true });
-	await fs.mkdir(sourceDir, { recursive: true });
-	await fs.mkdir(forkSessionDir, { recursive: true });
-	const sourceFile = path.join(sourceDir, `${parentId}.jsonl`);
-	const sourceHeader: SessionHeader = {
+	const sourceFile = tempDir.join("source-sessions", `${PARENT_ID}.jsonl`);
+	const header = {
 		type: "session",
 		version: CURRENT_SESSION_VERSION,
-		id: parentId,
+		id: PARENT_ID,
 		timestamp: new Date().toISOString(),
 		cwd,
 	};
-	await Bun.write(sourceFile, `${JSON.stringify(sourceHeader)}\n`);
-	return { cwd, sourceFile, sourceHeader, forkSessionDir };
+	await Bun.write(sourceFile, `${JSON.stringify(header)}\n`);
+	const forkSessionDir = tempDir.join("forked-sessions");
+	await fs.mkdir(forkSessionDir, { recursive: true });
+	const manager = await SessionManager.forkFrom(sourceFile, cwd, forkSessionDir);
+	expect(manager.getHeader()?.parentSession).toBe(PARENT_ID);
+	return { cwd, manager };
 }
 
-async function createMinimalSession(
+async function withSession(
 	tempDir: TempDir,
 	options: CreateAgentSessionOptions,
-): Promise<{ session: AgentSession; authStorage: AuthStorage }> {
+	check: (session: AgentSession) => void,
+): Promise<void> {
 	const authStorage = await AuthStorage.create(tempDir.join("sdk-auth.db"));
 	authStorage.keys.setRuntime("openai", "test-key");
-	const shouldSupplyModel = options.sessionManager?.getHeader()?.parentSession === undefined;
-	const result = await createAgentSession({
-		...options,
-		cwd: options.cwd ?? tempDir.path(),
-		agentDir: tempDir.path(),
-		authStorage,
-		modelRegistry: undefined,
-		model: shouldSupplyModel ? (options.model ?? OPENAI_TEST_MODEL) : options.model,
-		settings: Settings.isolated({
-			"async.enabled": false,
-			"marketplace.autoUpdate": "off",
-		}),
-		disableExtensionDiscovery: true,
-		preloadedExtensions: undefined,
-		skills: [],
-		contextFiles: [],
-		promptTemplates: [],
-		slashCommands: [],
-		workspaceTree: {
-			rootPath: options.cwd ?? tempDir.path(),
-			rendered: "",
-			truncated: false,
-			totalLines: 0,
-			agentsMdFiles: [],
-		},
-		enableMCP: false,
-		enableLsp: false,
-		...(options.toolNames !== undefined ? { toolNames: options.toolNames } : {}),
-	});
-	return { session: result.session, authStorage };
+	const cwd = options.cwd ?? tempDir.path();
+	const isFork = options.sessionManager?.getHeader()?.parentSession !== undefined;
+	let session: AgentSession | undefined;
+	try {
+		({ session } = await createAgentSession({
+			...options,
+			cwd,
+			agentDir: tempDir.path(),
+			authStorage,
+			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
+			settings: Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" }),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			enableMCP: false,
+			enableLsp: false,
+		}));
+		check(session);
+	} finally {
+		await session?.dispose();
+		authStorage.close();
+	}
 }
 
 describe("provider prompt-cache key session affinity", () => {
-	it("parses --prompt-cache-key without folding it into provider session id or prompt text", () => {
-		const parsed = parseArgs([
-			"--provider-session-id",
-			"provider-lineage",
-			"--prompt-cache-key",
-			"cache-affinity",
-			"hello",
-		]);
-		const promptCacheArgs: ArgsWithPromptCacheKey = parsed;
-
-		expect(parsed.providerSessionId).toBe("provider-lineage");
-		expect(promptCacheArgs.providerPromptCacheKey).toBe("cache-affinity");
+	it("parses --prompt-cache-key separately from provider session id and prompt text", () => {
+		const parsed = parseArgs(["--provider-session-id", "lineage", "--prompt-cache-key", "affinity", "hello"]);
+		expect(parsed.providerSessionId).toBe("lineage");
+		expect(parsed.providerPromptCacheKey).toBe("affinity");
 		expect(parsed.messages).toEqual(["hello"]);
 		expect(parsed.unrecognizedFlags).toEqual([]);
 	});
 
 	it("creates an agent whose prompt-cache key can differ from provider request lineage", async () => {
 		using tempDir = TempDir.createSync("@omp-prompt-cache-sdk-");
-		let session: AgentSession | undefined;
-		let authStorage: AuthStorage | undefined;
-		try {
-			const created = await createMinimalSession(tempDir, {
-				providerSessionId: "provider-lineage",
-				providerPromptCacheKey: "cache-affinity",
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-			});
-			session = created.session;
-			authStorage = created.authStorage;
-
+		const options = {
+			providerSessionId: "provider-lineage",
+			providerPromptCacheKey: "cache-affinity",
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+		};
+		await withSession(tempDir, options, session => {
 			expect(session.agent.sessionId).toBe("provider-lineage");
 			expect(session.agent.promptCacheKey).toBe("cache-affinity");
-			expect(session.agent.promptCacheKey).not.toBe(session.agent.sessionId);
-		} finally {
-			await session?.dispose();
-			authStorage?.close();
-		}
+		});
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {
 		using tempDir = TempDir.createSync("@omp-prompt-cache-fork-");
-		const source = await createSourceSessionFixture(tempDir, "parent-cache-session");
-		const forkedManager = await SessionManager.forkFrom(source.sourceFile, source.cwd, source.forkSessionDir);
-		let session: AgentSession | undefined;
-		let authStorage: AuthStorage | undefined;
-		try {
-			const created = await createMinimalSession(tempDir, {
-				cwd: source.cwd,
-				sessionManager: forkedManager,
-			});
-			session = created.session;
-			authStorage = created.authStorage;
-			const childSessionId = forkedManager.getSessionId();
-
-			expect(forkedManager.getHeader()?.parentSession).toBe(source.sourceHeader.id);
-			expect(childSessionId).toBeString();
-			expect(childSessionId).not.toBe(source.sourceHeader.id);
-			expect(session.agent.sessionId).toBe(childSessionId);
-			expect(session.agent.promptCacheKey).toBe(source.sourceHeader.id);
-			expect(session.agent.promptCacheKey).not.toBe(session.agent.sessionId);
-		} finally {
-			await session?.dispose();
-			authStorage?.close();
-		}
+		const { cwd, manager } = await forkFixture(tempDir);
+		await withSession(tempDir, { cwd, sessionManager: manager }, session => {
+			expect(manager.getSessionId()).not.toBe(PARENT_ID);
+			expect(session.agent.sessionId).toBe(manager.getSessionId());
+			expect(session.agent.promptCacheKey).toBe(PARENT_ID);
+		});
 	});
 
-	it("does not auto-inherit parent prompt-cache affinity when fork startup changes request-shaping inputs", async () => {
-		const cases: Array<{ name: string; options: CreateAgentSessionOptions }> = [
-			{
-				name: "model",
-				options: { model: OPENAI_TEST_MODEL },
-			},
-			{
-				name: "thinking",
-				options: { thinkingLevel: ThinkingLevel.High },
-			},
-			{
-				name: "system",
-				options: { customSystemPrompt: "Use a different provider prompt." },
-			},
-			{
-				name: "tools",
-				options: { toolNames: ["read"] },
-			},
-		];
-
-		for (const entry of cases) {
-			using tempDir = TempDir.createSync(`@omp-prompt-cache-fork-${entry.name}-`);
-			const source = await createSourceSessionFixture(tempDir, `parent-cache-session-${entry.name}`);
-			const forkedManager = await SessionManager.forkFrom(source.sourceFile, source.cwd, source.forkSessionDir);
-			let session: AgentSession | undefined;
-			let authStorage: AuthStorage | undefined;
-			try {
-				const created = await createMinimalSession(tempDir, {
-					...entry.options,
-					cwd: source.cwd,
-					sessionManager: forkedManager,
-				});
-				session = created.session;
-				authStorage = created.authStorage;
-
-				expect(forkedManager.getHeader()?.parentSession).toBe(source.sourceHeader.id);
-				expect(session.agent.promptCacheKey, entry.name).toBeUndefined();
-			} finally {
-				await session?.dispose();
-				authStorage?.close();
-			}
-		}
+	it.each<[string, CreateAgentSessionOptions]>([
+		["model", { model: OPENAI_TEST_MODEL }],
+		["thinking", { thinkingLevel: ThinkingLevel.High }],
+		["system", { customSystemPrompt: "Use a different provider prompt." }],
+		["tools", { toolNames: ["read"] }],
+	])("does not auto-inherit parent prompt-cache affinity when fork startup changes %s", async (_name, extra) => {
+		using tempDir = TempDir.createSync("@omp-prompt-cache-fork-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		await withSession(tempDir, { ...extra, cwd, sessionManager: manager }, session => {
+			expect(session.agent.promptCacheKey).toBeUndefined();
+		});
 	});
 
 	it("does not pre-pin parent prompt-cache affinity when a scoped model selects the startup route", async () => {
 		using tempDir = TempDir.createSync("@omp-prompt-cache-scoped-model-");
-		const source = await createSourceSessionFixture(tempDir, "parent-cache-session-scoped");
-		const forkedManager = await SessionManager.forkFrom(source.sourceFile, source.cwd, source.forkSessionDir);
+		const { cwd, manager } = await forkFixture(tempDir);
 		const authStorage = await AuthStorage.create(tempDir.join("scoped-auth.db"));
 		authStorage.keys.setRuntime(OPENAI_TEST_MODEL.provider, "test-key");
 		try {
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-			const parsed = parseArgs([
-				"--cwd",
-				source.cwd,
-				"--models",
-				`${OPENAI_TEST_MODEL.provider}/${OPENAI_TEST_MODEL.id}`,
-			]);
-			const scopedModels: ScopedModel[] = [
-				{
-					model: OPENAI_TEST_MODEL,
-					explicitThinkingLevel: false,
-				},
-			];
-
 			const options = await buildSessionOptions(
-				parsed,
-				scopedModels,
-				forkedManager,
-				modelRegistry,
+				parseArgs(["--cwd", cwd, "--models", `${OPENAI_TEST_MODEL.provider}/${OPENAI_TEST_MODEL.id}`]),
+				[{ model: OPENAI_TEST_MODEL, explicitThinkingLevel: false }],
+				manager,
+				new ModelRegistry(authStorage, tempDir.join("models.yml")),
 				Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			);
-
 			expect(options.model).toBe(OPENAI_TEST_MODEL);
 			expect(options.providerPromptCacheKey).toBeUndefined();
 		} finally {

@@ -435,7 +435,7 @@ impl Launcher {
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}
-		self.spawns.record(lineage, child.pid());
+		child = self.spawns.track(lineage, child);
 		Ok(match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
@@ -636,8 +636,9 @@ impl crate::bash::Host for PiHost {
 		self.tools.commands.lookup(name).is_some()
 	}
 
-	/// Runs the extra `cmd` names on the runtime ([`crate::extras::ExtraTask`])
-	/// or the run's session command it names ([`crate::commands`]), or refuses
+	/// Runs the extra `cmd` names ([`crate::extras::ExtraTask`]) on the
+	/// extras' runtime ([`ToolConfig::runtime`], else the host's), or the
+	/// run's session command it names ([`crate::commands`]), or refuses
 	/// `suspend`.
 	fn start(&mut self, cmd: &NativeRef, inv: Invocation<'_>) -> io::Result<Box<dyn Task>> {
 		if *cmd == crate::extras::SUSPEND {
@@ -660,7 +661,8 @@ impl crate::bash::Host for PiHost {
 		);
 		// The table's spelling selects the extra (`sg` stays `sg`).
 		name.clone_into(&mut invocation.name);
-		Ok(Box::new(crate::extras::ExtraTask::start(&self.runtime, invocation)))
+		let runtime = self.tools.runtime.as_ref().unwrap_or(&self.runtime);
+		Ok(Box::new(crate::extras::ExtraTask::start(runtime, invocation)))
 	}
 
 	/// pi's extras keep no state across a snapshot ([`Task::checkpoint`] is

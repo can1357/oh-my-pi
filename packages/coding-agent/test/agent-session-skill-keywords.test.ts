@@ -1,147 +1,114 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { expect, it } from "bun:test";
+import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { buildInitialMessage } from "@oh-my-pi/pi-coding-agent/cli/initial-message";
+import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { renderWorkflowNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import {
-	convertToLlm,
-	SKILL_PROMPT_MESSAGE_TYPE,
-	type SkillPromptDetails,
-} from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
+import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
-type ObservedSkillTurn = {
-	texts: string[];
-};
+const h = useSessionHarness();
 
-// Workflowz requires active `task` and `eval` tools; keep both active so
-// keyword steering exercises the notice path.
-const mockTaskTool: AgentTool = {
-	name: "task",
-	label: "Task",
-	description: "Mock task tool",
-	parameters: type({}),
-	execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-};
+/** A skill on disk whose body is `body`, as a `/skill:<name>` command. */
+async function skillCommand(name: string, body: string, hide = false): Promise<[string, Skill]> {
+	const filePath = h.dir.join(name, "SKILL.md");
+	await Bun.write(filePath, `---\nname: ${name}\ndescription: ${name}\n---\n${body}\n`);
+	return [`skill:${name}`, { name, description: name, filePath, baseDir: h.dir.join(name), source: "test", hide }];
+}
 
-const mockEvalTool: AgentTool = {
-	name: "eval",
-	label: "Eval",
-	description: "Mock eval tool",
-	parameters: type({}),
-	execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-};
+const cliArgs = (messages: string[]): Args => ({
+	messages,
+	fileArgs: [],
+	unknownFlags: new Map(),
+	unrecognizedFlags: [],
+	invalidFlagValues: [],
+});
 
-describe("AgentSession skill prompt keyword steering", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage | undefined;
-	let session: AgentSession;
-	const observedTurns: ObservedSkillTurn[] = [];
+// #16506: a CLI prompt's `/skill:<name>` reached the model as literal text.
+it("runs a positional CLI /skill:<name> as the skill, even one hidden from the model", async () => {
+	const { session, mock } = h.create({ settings: { "compaction.enabled": false } });
+	const host = { skillCommands: new Map([await skillCommand("implement", "SKILL BODY 16506", true)]), session };
 
-	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-agent-session-skill-keywords-");
-		observedTurns.length = 0;
+	await submitCliPrompt(host, "/skill:implement fix HWINFCI-10640");
 
-		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const request = JSON.stringify(mock.calls[0].context.messages);
+	expect(request).toContain("SKILL BODY 16506");
+	expect(request).toContain("fix HWINFCI-10640");
+	expect(request).not.toContain("/skill:implement");
+	expect(
+		session.sessionManager
+			.getEntries()
+			.some(entry => entry.type === "custom_message" && entry.customType === SKILL_PROMPT_MESSAGE_TYPE),
+	).toBe(true);
+});
 
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [mockTaskTool, mockEvalTool],
-				messages: [],
-			},
-			convertToLlm,
-			streamFn: (_model, context) => {
-				observedTurns.push({
-					texts: context.messages.map(message => {
-						const content = message.content;
-						if (typeof content === "string") return content;
-						if (!Array.isArray(content)) return "";
-						const text: string[] = [];
-						for (const block of content) {
-							if (block.type === "text") text.push(block.text);
-						}
-						return text.join("\n");
-					}),
-				});
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const response = createAssistantMessage("done");
-					stream.push({ type: "start", partial: response });
-					stream.push({ type: "done", reason: "stop", message: response });
-				});
-				return stream;
-			},
-		});
+it("selects a skill only from positional text, passing stdin and @file text to it as context", async () => {
+	const { session, mock } = h.create({ settings: { "compaction.enabled": false } });
+	const host = {
+		skillCommands: new Map([
+			await skillCommand("implement", "IMPLEMENT BODY"),
+			await skillCommand("review", "REVIEW BODY"),
+		]),
+		session,
+	};
+	const fileText = '<file name="notes.md">\nExample: /skill:implement is documented here.\n</file>\n';
 
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"eval.py": false,
-				"eval.js": true,
-				"eval.workpool.freshAgents": true,
-				"eval.tools.enabled": true,
-			}),
-			modelRegistry,
-		});
+	const attached = buildInitialMessage({ parsed: cliArgs(["summarize this"]), fileText });
+	await submitCliPrompt(host, attached.initialMessage!, { commandStart: attached.commandStart });
+	expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain("IMPLEMENT BODY");
+
+	const explicit = buildInitialMessage({
+		parsed: cliArgs(["/skill:review check this"]),
+		fileText,
+		stdinContent: "Quoted /skill:implement from stdin",
+	});
+	await submitCliPrompt(host, explicit.initialMessage!, { commandStart: explicit.commandStart });
+	const request = JSON.stringify(mock.calls[1].context.messages);
+	expect(request).toContain("REVIEW BODY");
+	expect(request).toContain("Quoted /skill:implement from stdin");
+	expect(request).toContain("check this");
+	expect(request).not.toContain("IMPLEMENT BODY");
+});
+
+it("injects magic keyword notices and turn budgets from user-authored skill args", async () => {
+	const { session, mock } = h.create({
+		// Workflowz requires active `task` and `eval` tools.
+		tools: [stubTool("task"), stubTool("eval")],
+		settings: {
+			"compaction.enabled": false,
+			"eval.py": false,
+			"eval.js": true,
+			"eval.workpool.freshAgents": true,
+			"eval.tools.enabled": true,
+		},
+	});
+	const skillPath = h.dir.join("deep-research.md");
+	const details: SkillPromptDetails = {
+		name: "deep-research",
+		path: skillPath,
+		args: "workflowz +500k! compare these approaches",
+		lineCount: 1,
+	};
+	const content = `Skill body\n\n---\n\nSkill: ${skillPath}\nUser: ${details.args}`;
+	await session.promptCustomMessage({
+		customType: SKILL_PROMPT_MESSAGE_TYPE,
+		content,
+		display: true,
+		details,
+		attribution: "user",
 	});
 
-	afterEach(async () => {
-		if (session) {
-			await session.dispose();
-		}
-		authStorage?.close();
-		authStorage = undefined;
-		tempDir.removeSync();
+	expect(mock.calls).toHaveLength(1);
+	const request = JSON.stringify(mock.calls[0].context.messages);
+	expect(request).toContain(JSON.stringify(content));
+	const notice = renderWorkflowNotice({
+		scoutAvailable: true,
+		evalTools: true,
+		py: false,
+		js: true,
+		freshAgents: true,
+		perCallModel: false,
 	});
-
-	it("injects magic keyword notices and turn budgets from user-authored skill args", async () => {
-		const skillPath = path.join(tempDir.path(), "deep-research.md");
-		const details: SkillPromptDetails = {
-			name: "deep-research",
-			path: skillPath,
-			args: "workflowz +500k! compare these approaches",
-			lineCount: 1,
-		};
-		await session.promptCustomMessage({
-			customType: SKILL_PROMPT_MESSAGE_TYPE,
-			content: `Skill body\n\n---\n\nSkill: ${skillPath}\nUser: ${details.args}`,
-			display: true,
-			details,
-			attribution: "user",
-		});
-
-		expect(observedTurns).toHaveLength(1);
-		const observedTurn = observedTurns[0];
-		if (!observedTurn) throw new Error("Expected prompt context to be captured");
-		expect(observedTurn.texts).toContain(`Skill body\n\n---\n\nSkill: ${skillPath}\nUser: ${details.args}`);
-		expect(observedTurn.texts).toContain(
-			renderWorkflowNotice({
-				taskBatch: true,
-				scoutAvailable: true,
-				evalTools: true,
-				py: false,
-				js: true,
-				freshAgents: true,
-				perCallModel: false,
-			}),
-		);
-		expect(session.sessionManager.getTurnBudget()).toEqual({ total: 500_000, spent: 0, hard: true });
-	});
+	expect(request).toContain(JSON.stringify(notice).slice(1, -1));
+	expect(session.sessionManager.getTurnBudget()).toEqual({ total: 500_000, spent: 0, hard: true });
 });

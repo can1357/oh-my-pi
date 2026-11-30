@@ -11,7 +11,7 @@ import { noteAgentArrival, resetAgentIdentities } from "../../../src/ui/tools/ag
 import { NestedTaskResults, taskPresenter } from "../../../src/ui/tools/task";
 import { registerSubprocessToolView } from "../../../src/ui/tools/task/subprocess-views";
 import { checkFlowCase, flowCaseFiles, loadFlowCase } from "../transcript/tool-flows";
-import { loadScreenCase, plainToolRows, screenCaseFiles, type ToolScreen, toolScreenSuite } from "./screens";
+import { loadScreenCase, plainToolRows, screenCaseFiles, toolScreenSuite } from "./screens";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 
 /**
@@ -40,13 +40,7 @@ registerSubprocessToolView<{ n: number }>("lint_case", {
 	final: all => all.map(data => `lint final ${data.n}`).join("\n"),
 });
 
-export const taskScreen: ToolScreen = {
-	dir: "tools/task",
-	name: "task",
-	presenter: taskPresenter,
-};
-
-toolScreenSuite(taskScreen);
+toolScreenSuite({ dir: "tools/task", name: "task", presenter: taskPresenter });
 
 const NESTED = "tools/task-nested";
 const nestedFiles = screenCaseFiles(NESTED);

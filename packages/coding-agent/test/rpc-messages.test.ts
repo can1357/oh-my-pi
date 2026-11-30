@@ -30,7 +30,7 @@ describe("RPC message pagination", () => {
 				data: page,
 			});
 			expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-			expect(JSON.parse(encoded).success).toBe(true);
+			expect(JSON.parse(encoded).data).toEqual(page);
 			reconstructed.push(...page.messages);
 			cursor = page.nextCursor;
 			pageCount++;
@@ -41,12 +41,13 @@ describe("RPC message pagination", () => {
 	});
 
 	it("rejects a cursor after the session snapshot changes", () => {
-		const messages = Array.from({ length: snapshot.messageCount }, (_, index) => message(index, 1024));
-		const first = pageRpcMessages(messages, snapshot, { limit: 5 });
-		expect(first.nextCursor).toBeDefined();
+		const messages = [message(0, 10), message(1, 10)];
+		const original = { ...snapshot, messageCount: messages.length };
+		const first = pageRpcMessages(messages, original, { limit: 1 });
+		if (!first.nextCursor) throw new Error("Expected the second page cursor");
 
 		expect(() =>
-			pageRpcMessages(messages, { ...snapshot, leafId: "leaf-2" }, { cursor: first.nextCursor, limit: 5 }),
+			pageRpcMessages(messages, { ...original, leafId: "leaf-2" }, { cursor: first.nextCursor, limit: 1 }),
 		).toThrow("RPC message cursor is stale");
 	});
 

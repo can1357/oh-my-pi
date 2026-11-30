@@ -1,110 +1,54 @@
 import { describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-async function createSkill(body: string): Promise<{ dir: string; skill: Skill }> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skill-prompt-${Snowflake.next()}-`));
-	const filePath = path.join(dir, "SKILL.md");
-	await Bun.write(filePath, `---\nname: reviewer\ndescription: Review code\n---\n\n${body}\n`);
-	return {
-		dir,
-		skill: {
-			name: "reviewer",
-			description: "Review code",
-			filePath,
-			baseDir: dir,
-			source: "test",
-		},
-	};
-}
-
-async function createSkillFromRaw(raw: string): Promise<{ dir: string; skill: Skill }> {
-	const { dir, skill } = await createSkill("");
-	await Bun.write(skill.filePath, raw);
-	return { dir, skill };
+const header = "---\nname: reviewer\ndescription: Review code\n---";
+async function skillFile(dir: TempDir, content: string): Promise<Skill> {
+	const filePath = dir.join("SKILL.md");
+	await Bun.write(filePath, content);
+	return { name: "reviewer", description: "Review code", filePath, baseDir: dir.path(), source: "test" };
 }
 
 describe("buildSkillPromptMessage", () => {
-	test("defaults public skill prompt rendering to user-invoked bug-fix directory guidance", async () => {
-		const { dir, skill } = await createSkill("Review the supplied code carefully.");
-		try {
-			const built = await buildSkillPromptMessage(skill, {
-				args: "focus on risks",
-				prompt: "/skill:reviewer focus on risks",
-			});
-
-			expect(built.message).toContain("Review the supplied code carefully.");
-			expect(built.message).toContain(`[Skill directory: ${dir}]`);
-			expect(built.message).toContain("focus on risks");
-			// The raw draft is display-only: it never reaches the wire text.
-			expect(built.message).not.toContain("/skill:reviewer");
-			expect(built.details).toMatchObject({
-				name: "reviewer",
-				path: skill.filePath,
-				args: "focus on risks",
-				prompt: "/skill:reviewer focus on risks",
-				lineCount: 1,
-			});
-		} finally {
-			await removeWithRetries(dir);
-		}
+	test("renders default user guidance without leaking the raw slash command to the model", async () => {
+		await using dir = await TempDir.create("@omp-skill-prompt-");
+		const skill = await skillFile(dir, `${header}\n\nReview code carefully.`);
+		const args = "focus on risks";
+		const prompt = `/skill:reviewer ${args}`;
+		const built = await buildSkillPromptMessage(skill, { args, prompt });
+		expect(built.message).toContain("Review code carefully.");
+		expect(built.message).toContain(`[Skill directory: ${dir.path()}]`);
+		expect(built.message).toContain(args);
+		expect(built.message).not.toContain("/skill:reviewer");
+		expect(built.details).toMatchObject({ path: skill.filePath, args, prompt, lineCount: 1 });
 	});
 
-	test("keeps autoload skills on non-user minimal framing", async () => {
-		const { dir, skill } = await createSkill("Review silently loaded context.");
-		try {
-			const built = await buildSkillPromptMessage(skill, { args: "" }, "autoload");
-
-			expect(built.message).toContain("Review silently loaded context.");
-			expect(built.message).toContain(`Skill: ${skill.filePath}`);
-			expect(built.message).not.toContain("The user has invoked");
-			expect(built.message).not.toContain("[Skill directory:");
-			expect(built.details).toMatchObject({ name: "reviewer", path: skill.filePath, lineCount: 1 });
-		} finally {
-			await removeWithRetries(dir);
-		}
-	});
-
-	test("omits CRLF frontmatter but keeps body HTML comments in skill messages", async () => {
-		const { dir, skill } = await createSkill("Review the supplied code carefully.");
-		try {
-			await Bun.write(
-				skill.filePath,
-				"---\r\nname: reviewer\r\ndescription: Review code\r\n---\r\n\r\nReview the supplied code carefully.\r\n<!-- Never skip tests. -->\r\n",
-			);
-			for (const invocation of ["user", "autoload"] as const) {
-				const built = await buildSkillPromptMessage(skill, { args: "" }, invocation);
-				expect(built.message).toContain("Review the supplied code carefully.\n<!-- Never skip tests. -->");
-				expect(built.message).not.toContain("description: Review code");
-				expect(built.message).not.toContain("name: reviewer");
-			}
-		} finally {
-			await removeWithRetries(dir);
-		}
-	});
-
-	test("strips frontmatter whose closing delimiter ends the file", async () => {
-		const { dir, skill } = await createSkillFromRaw("---\nname: reviewer\ndescription: Review code\n---");
-		try {
-			const built = await buildSkillPromptMessage(skill, { args: "" }, "autoload");
+	test.each(["user", "autoload"] as const)(
+		"strips CRLF frontmatter but retains body comments in %s mode",
+		async mode => {
+			await using dir = await TempDir.create("@omp-skill-prompt-");
+			const body = "Review code carefully.\n<!-- Never skip tests. -->";
+			const skill = await skillFile(dir, `${header}\n\n${body}\n`.replaceAll("\n", "\r\n"));
+			const built = await buildSkillPromptMessage(skill, { args: "" }, mode);
+			expect(built.message).toContain(body);
+			expect(built.message).not.toContain("description: Review code");
 			expect(built.message).not.toContain("name: reviewer");
-			expect(built.details.lineCount).toBe(0);
-		} finally {
-			await removeWithRetries(dir);
-		}
-	});
+			if (mode === "autoload") {
+				expect(built.message).toContain(`Skill: ${skill.filePath}`);
+				expect(built.message).not.toContain("The user has invoked");
+				expect(built.message).not.toContain("[Skill directory:");
+			}
+		},
+	);
 
-	test("trims a skill body without frontmatter before the autoload separator", async () => {
-		const { dir, skill } = await createSkillFromRaw("Plain skill body.\n");
-		try {
-			const built = await buildSkillPromptMessage(skill, { args: "" }, "autoload");
-			expect(built.message.startsWith("Plain skill body.\n\n---\n")).toBe(true);
-			expect(built.details.lineCount).toBe(1);
-		} finally {
-			await removeWithRetries(dir);
-		}
+	test.each([
+		[header, "", 0],
+		["Plain skill body.\n", "Plain skill body.\n\n---\n", 1],
+	] as const)("accepts frontmatter-only and frontmatter-free input", async (raw, prefix, lines) => {
+		await using dir = await TempDir.create("@omp-skill-prompt-");
+		const built = await buildSkillPromptMessage(await skillFile(dir, raw), { args: "" }, "autoload");
+		expect(built.message).not.toContain("name: reviewer");
+		if (prefix) expect(built.message.startsWith(prefix)).toBe(true);
+		expect(built.details.lineCount).toBe(lines);
 	});
 });

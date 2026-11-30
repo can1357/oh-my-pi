@@ -17,7 +17,7 @@
  * @see ../../docs/extension-loading.md
  */
 import * as path from "node:path";
-import { logger, parseFrontmatter, tryParseJson } from "@oh-my-pi/pi-utils";
+import { logger, tryParseJson } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { readDirEntries, readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
@@ -32,6 +32,8 @@ import { legacyProviderAllowed } from "./agent-plugin-format";
 import {
 	discoverRuleFromMarkdown,
 	createSourceMeta,
+	CUSTOM_TOOL_EXTENSIONS,
+	customToolFromFile,
 	expandEnvVarsDeep,
 	loadFilesFromDir,
 	mergeLoadResults,
@@ -181,8 +183,6 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 // Custom Tools
 // =============================================================================
 
-const TOOL_EXTENSIONS = ["json", "md", "ts", "js", "sh", "bash", "py"];
-
 async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 	const roots = await allowedRoots(ctx, "other");
 	const perRoot = await Promise.all(
@@ -190,35 +190,9 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 			const toolsDir = path.join(root.path, "tools");
 			const [filesResult, entries] = await Promise.all([
 				loadFilesFromDir<CustomTool>(ctx, toolsDir, PROVIDER_ID, root.level, {
-					extensions: TOOL_EXTENSIONS,
-					transform: (name, content, filePath, source) => {
-						if (name.endsWith(".json")) {
-							const data = tryParseJson<{ name?: string; description?: string }>(content);
-							const toolName = data?.name || name.replace(/\.json$/, "");
-							const description =
-								typeof data?.description === "string" && data.description.trim()
-									? data.description
-									: `${toolName} custom tool`;
-							return { name: toolName, path: filePath, description, level: root.level, _source: source };
-						}
-						if (name.endsWith(".md")) {
-							const { frontmatter } = parseFrontmatter(content, { source: filePath });
-							const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
-							const description =
-								typeof frontmatter.description === "string" && frontmatter.description.trim()
-									? String(frontmatter.description)
-									: `${toolName} custom tool`;
-							return { name: toolName, path: filePath, description, level: root.level, _source: source };
-						}
-						const toolName = name.replace(/\.(ts|js|sh|bash|py)$/, "");
-						return {
-							name: toolName,
-							path: filePath,
-							description: `${toolName} custom tool`,
-							level: root.level,
-							_source: source,
-						};
-					},
+					extensions: CUSTOM_TOOL_EXTENSIONS,
+					transform: (name, content, filePath, source) =>
+						customToolFromFile(name, content, filePath, source, root.level),
 				}),
 				readDirEntries(toolsDir),
 			]);
