@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed `worktree add` and clone giving clean tracked files the wrong executable bit when `core.filemode` is off; each file now keeps the mode its index entry records, as git does ([#17558](https://github.com/can1357/oh-my-pi/issues/17558), [#20393](https://github.com/can1357/oh-my-pi/pull/20393) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Changed
 
 - x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.
@@ -17,6 +14,7 @@
 ### Fixed
 
 - Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed `worktree add` and clone giving clean tracked files the wrong executable bit when `core.filemode` is off; each file now keeps the mode its index entry records, as git does ([#17558](https://github.com/can1357/oh-my-pi/issues/17558), [#20393](https://github.com/can1357/oh-my-pi/pull/20393) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
