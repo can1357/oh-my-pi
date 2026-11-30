@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Ctrl+Z no longer suspends omp at once while a turn, subagents or background jobs are running. The first press names what is running, and a second press within 3 seconds suspends.
+- Ctrl+Z now asks for a second press before suspending while a turn, subagents or background jobs are running ([#21139](https://github.com/can1357/oh-my-pi/pull/21139) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.4.0] - 2026-11-30
 
