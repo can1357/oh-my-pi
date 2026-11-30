@@ -5499,9 +5499,7 @@ export class SessionMaintenance {
 		const cached = cache.get(reader.key);
 		if (cached?.view === view) return cached.message;
 		// The rebuild puts the retained prompts before the archive blocks; the view replaces only the archive.
-		const retained = (message.blocks ?? []).filter(
-			block => block.type === "text" && retainedPromptBlocks.has(block),
-		);
+		const retained = (message.blocks ?? []).filter(block => block.type === "text" && retainedPromptBlocks.has(block));
 		const blocks = [...retained, ...this.#host.sessionManager.snapcompactHistoryBlocks(view.archive)];
 		const images = blocks.filter(block => block.type === "image");
 		const readerMessage: CompactionSummaryMessage = {
