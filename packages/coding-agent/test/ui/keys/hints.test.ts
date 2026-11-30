@@ -136,6 +136,8 @@ describe("formatKeyHint with keycap glyphs", () => {
 		expect(formatKeys(["up", "down"], blanked("unicode", { "key.up": "" }))).toBe("↓");
 		expect(formatKeyCaps(["left", "right"], blanked("unicode", { "key.right": "" }))).toBe("←");
 		expect(formatKeyTwice("escape", blanked("nerd", { "key.esc": "" }))).toBe("");
+		expect(formatKey("alt+left", blanked("ascii", { "key.left": "" }))).toBe("");
+		expect(formatKey("shift+tab", blanked("ascii", { "key.tab": "" }))).toBe("");
 	});
 
 	it("draws a key a theme blanked as nothing, not as the key's word", () => {
