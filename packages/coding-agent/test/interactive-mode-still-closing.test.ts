@@ -1,154 +1,95 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem } from "@oh-my-pi/pi-utils";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode long shutdown status", () => {
-	let authStorage: AuthStorage;
-	let mode: InteractiveMode;
-	let session: AgentSession;
-	let tempDir: TempDir;
-
-	beforeAll(() => {
-		initTheme();
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@omp-still-closing-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("expected bundled model");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = vi.fn();
-		mode.ui.terminal.drainInput = async () => {};
+	const h = useModeHarness({ sessionManager: dir => SessionManager.inMemory(dir) });
+	beforeEach(() => {
 		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		vi.useFakeTimers();
+		vi.spyOn(h.mode, "showStatus").mockImplementation(() => {});
 	});
+	afterEach(() => vi.useRealTimers());
 
-	afterEach(async () => {
-		vi.useRealTimers();
-		mode.stop();
-		vi.restoreAllMocks();
-		await session.dispose();
-		authStorage.close();
-		tempDir.removeSync();
-		resetSettingsForTest();
-	});
+	/** A cleanup step that holds shutdown until released. */
+	function held() {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const hold = () => {
+			entered.resolve();
+			return release.promise;
+		};
+		return { hold, entered: entered.promise, release };
+	}
 
 	it.each(["live command", "BTW history", "main session"] as const)(
-		"shows progress before and during pending %s cleanup",
+		"shows progress only once pending %s cleanup lingers",
 		async pendingCleanup => {
-			vi.useFakeTimers();
-			const showStatus = vi.spyOn(mode, "showStatus").mockImplementation(() => {});
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const holdCleanup = () => {
-				entered.resolve();
-				return release.promise;
-			};
-			const dispose = vi.spyOn(session, "dispose").mockResolvedValue(undefined);
-			if (pendingCleanup === "live command") {
-				vi.spyOn(LiveCommandController.prototype, "stop").mockImplementation(holdCleanup);
-			} else if (pendingCleanup === "BTW history") {
-				vi.spyOn(BtwController.prototype, "flush").mockImplementation(holdCleanup);
-			} else {
-				dispose.mockImplementation(holdCleanup);
-			}
+			const { hold, entered, release } = held();
+			const dispose = vi.spyOn(h.session, "dispose").mockResolvedValue(undefined);
+			if (pendingCleanup === "live command")
+				vi.spyOn(LiveCommandController.prototype, "stop").mockImplementation(hold);
+			else if (pendingCleanup === "BTW history") vi.spyOn(BtwController.prototype, "flush").mockImplementation(hold);
+			else dispose.mockImplementation(hold);
 
-			const shutdown = mode.shutdown();
-			// Initial feedback must not wait for even the first cleanup to yield.
-			expect(showStatus).toHaveBeenCalledTimes(1);
-			await entered.promise;
-			expect(postmortem.quit).not.toHaveBeenCalled();
-
+			const shutdown = h.mode.shutdown();
+			await entered;
 			vi.advanceTimersByTime(2_999);
-			expect(showStatus).toHaveBeenCalledTimes(1);
+			expect(h.mode.showStatus).not.toHaveBeenCalled();
 			vi.advanceTimersByTime(1);
-			expect(showStatus).toHaveBeenCalledTimes(2);
+			expect(h.mode.showStatus).toHaveBeenCalledTimes(1);
 			expect(postmortem.quit).not.toHaveBeenCalled();
 
 			release.resolve();
 			await shutdown;
 			expect(postmortem.quit).toHaveBeenCalledTimes(1);
 			vi.advanceTimersByTime(10_000);
-			expect(showStatus).toHaveBeenCalledTimes(2);
+			expect(h.mode.showStatus).toHaveBeenCalledTimes(1);
 		},
 	);
 
 	it("cancels pending progress before returning the terminal", async () => {
-		vi.useFakeTimers();
-		const showStatus = vi.spyOn(mode, "showStatus").mockImplementation(() => {});
-		vi.spyOn(session, "dispose").mockResolvedValue(undefined);
-		const draining = Promise.withResolvers<void>();
-		const drained = Promise.withResolvers<void>();
-		vi.spyOn(mode.ui.terminal, "drainInput").mockImplementation(() => {
-			draining.resolve();
-			return drained.promise;
-		});
+		vi.spyOn(h.session, "dispose").mockResolvedValue(undefined);
+		const { hold, entered, release } = held();
+		// The shell stops last: its driver drains in-flight keys and restores the terminal.
+		vi.spyOn(h.mode.shell, "stop").mockImplementation(hold);
 
-		const shutdown = mode.shutdown();
-		await draining.promise;
-		expect(showStatus).toHaveBeenCalledTimes(1);
+		const shutdown = h.mode.shutdown();
+		await entered;
 		vi.advanceTimersByTime(10_000);
-		expect(showStatus).toHaveBeenCalledTimes(1);
 		expect(postmortem.quit).not.toHaveBeenCalled();
 
-		drained.resolve();
+		release.resolve();
 		await shutdown;
 		expect(postmortem.quit).toHaveBeenCalledTimes(1);
 		vi.advanceTimersByTime(10_000);
-		expect(showStatus).toHaveBeenCalledTimes(1);
+		expect(h.mode.showStatus).not.toHaveBeenCalled();
 	});
 
 	it("cancels progress after a BTW flush failure and allows shutdown to retry", async () => {
-		vi.useFakeTimers();
-		const showStatus = vi.spyOn(mode, "showStatus").mockImplementation(() => {});
+		const { mode, session } = h;
 		const showError = vi.spyOn(mode, "showError").mockImplementation(() => {});
 		const stop = vi.spyOn(mode, "stop");
 		const dispose = vi.spyOn(session, "dispose").mockResolvedValue(undefined);
-		const entered = Promise.withResolvers<void>();
-		const flush = Promise.withResolvers<void>();
-		vi.spyOn(BtwController.prototype, "flush").mockImplementationOnce(() => {
-			entered.resolve();
-			return flush.promise;
-		});
+		const { hold, entered, release } = held();
+		vi.spyOn(BtwController.prototype, "flush").mockImplementationOnce(hold);
 
 		const shutdown = mode.shutdown();
-		await entered.promise;
-		expect(showStatus).toHaveBeenCalledTimes(1);
+		await entered;
 		const failure = new Error("history storage unavailable");
-		flush.reject(failure);
+		release.reject(failure);
 		await shutdown;
 		expect(showError).toHaveBeenCalledWith(expect.stringContaining(failure.message));
 		expect(mode.isShuttingDown).toBe(false);
-		expect(dispose).not.toHaveBeenCalled();
-		expect(stop).not.toHaveBeenCalled();
-		expect(postmortem.quit).not.toHaveBeenCalled();
+		for (const call of [dispose, stop, postmortem.quit]) expect(call).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(10_000);
-		expect(showStatus).toHaveBeenCalledTimes(1);
 
 		await mode.shutdown();
-		expect(dispose).toHaveBeenCalledTimes(1);
-		expect(stop).toHaveBeenCalledTimes(1);
-		expect(postmortem.quit).toHaveBeenCalledTimes(1);
+		for (const call of [dispose, stop, postmortem.quit]) expect(call).toHaveBeenCalledTimes(1);
 		vi.advanceTimersByTime(10_000);
-		expect(showStatus).toHaveBeenCalledTimes(2);
+		expect(h.mode.showStatus).not.toHaveBeenCalled();
 	});
 });

@@ -36,6 +36,7 @@ export class RpcDictationBridge {
 				settings: current.settings,
 				registry: current.modelRegistry,
 				getSessionId: () => current.sessionId,
+				getSessionProvider: () => current.model?.provider,
 			}),
 	) {
 		this.#session = session;
@@ -100,6 +101,7 @@ export class RpcDictationBridge {
 		const callbacks: SttCallbacks = {
 			manualSubmit: true,
 			showStatus: () => {},
+			clearStatus: () => {},
 			showWarning: message => {
 				if (!capture.ended) capture.error = message;
 			},

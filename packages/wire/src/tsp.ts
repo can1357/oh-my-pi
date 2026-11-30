@@ -52,6 +52,7 @@ export const TSP_KINDS = [
 	"math",
 	"image",
 	"media",
+	"web",
 	"kv",
 	"table",
 	"tree",
@@ -70,6 +71,9 @@ export const TSP_KINDS = [
 	"editor",
 	"input",
 	"button",
+	"buttons",
+	"menu",
+	"doc",
 	"status",
 	"seg",
 	"overlay",
@@ -120,6 +124,11 @@ export interface TspSpan {
 	s?: string;
 	fx?: TspEffect;
 	href?: string;
+	/**
+	 * On a fleet mark (an `md` mark whose `href` is `agent://<id>` or `job://<id>`): the item's state, drawn as
+	 * its glyph and word color. A click on the chip sends `fleet.thread=<id>` on the `md` node.
+	 */
+	status?: TspTrayStatus;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -127,9 +136,11 @@ export type TspText = string | readonly TspSpan[];
 
 /**
  * What a pointer gesture on a node does. `zoom` shows an `image` (and the images
- * beside it) large in the terminal's viewer; it is an image's click by default.
+ * beside it) large in the terminal's viewer; it is an image's click by default. `annotate` opens an `image`
+ * (with a `blob`) in the terminal's annotator when `hello` lists `"annotate"`; Done sends the annotated
+ * picture back as a `change` event.
  */
-export type TspAction = "toggle" | "copy" | "open" | "zoom" | "select" | "activate" | (string & {});
+export type TspAction = "toggle" | "copy" | "open" | "zoom" | "select" | "activate" | "annotate" | (string & {});
 
 /**
  * One entry of `actions.menu` or `actions.hold`: an action name (labeled from it), `"-"` a separator, a dim
@@ -168,6 +179,15 @@ export interface TspCommonProps {
 		dblclick?: TspAction;
 		menu?: readonly TspMenuEntry[];
 		hold?: readonly TspMenuEntry[];
+		/** Runs on every press starting outside the node (and outside the dock's composer). */
+		outside?: TspAction;
+		/**
+		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
+		 * with the drag. Released past the threshold toward a side with an action, it flies off that way and the
+		 * action runs (an `action` event from this node, as a click's); short of it, it springs back. Sides
+		 * without an action do not throw.
+		 */
+		swipe?: { left?: TspAction; right?: TspAction; up?: TspAction; down?: TspAction };
 	};
 	title?: string;
 	/** Accessible name for icon-only or visual-only nodes. */
@@ -191,6 +211,20 @@ export interface TspCommonProps {
 	 * that don't know it ignore it and keep showing `title`.
 	 */
 	hovercard?: TspPropNode;
+	/**
+	 * `layout` makes the node a layout-transition container: descendants carrying a {@link motionKey} glide to
+	 * their new place and size when an update moves, resizes, adds or removes them; new keys fade in, leaving
+	 * ones fade out. Reduced motion turns it off.
+	 */
+	transition?: "layout";
+	/** A `transition` container's duration in ms (200 by default, at most 1000; 0 snaps). */
+	transitionMs?: number;
+	/**
+	 * The node's identity in its nearest `transition` container. Unlike `key`, it survives a move to another
+	 * parent, so the node glides there; give two shapes of one thing (a folded and an open question) the
+	 * same one so it resizes instead of swapping.
+	 */
+	motionKey?: string;
 }
 
 /** A {@link TspCommonProps.mark}. */
@@ -204,12 +238,106 @@ export type TspPreview = { lines: number } | "auto";
 export interface TspColProps {
 	gap?: TspSpace;
 	align?: "start" | "center" | "end" | "stretch";
+	/**
+	 * On a dock composer's container: fold it to its compact row now, as an unfocused pane's composer folds,
+	 * while the keys are elsewhere in the document (a question above it).
+	 */
+	folded?: boolean;
+	/** On `omp.tray`: a counter the program bumps to move keyboard focus into the tray (acted on a change, never on first sight). */
+	focus?: number;
+	/** On `omp.tray`: the `ref` of the card its `omp.tray.peek` child belongs to. */
+	peek?: string;
+	/** On `omp.tray` (sent while it has cards): what the main agent is doing. */
+	main?: TspTrayMain;
+	/**
+	 * On `omp.tray`: it holds only finished work (nothing queued, running or failed). The host keeps a
+	 * quiet tray out of sight until the user asks for it.
+	 */
+	quiet?: boolean;
+	/**
+	 * On `omp.tray`: an `agents.open` action on the tray opens the agent hub, as the HUD pill's agents
+	 * segment does. A host that shows no tray (a phone) opens the hub so; without it, it lists the
+	 * tray's agents itself.
+	 */
+	hub?: boolean;
+	/** On `omp.tray.card`: what the card stands for. */
+	item?: TspTrayItem;
+	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */
+	ref?: string;
+	/** On `omp.tray.card`: the item's state. */
+	status?: TspTrayStatus;
+	/**
+	 * On an agent's `omp.tray.card` while `running`: the call it is in only waits on its own agents or
+	 * jobs (`wait`, `vibe_wait`), so it does no work of its own until that call returns.
+	 */
+	waiting?: boolean;
+	/** On an agent's `omp.tray.card`: epoch ms of its last operation (its latest tool call start, or when it settled). */
+	acted?: number;
+	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
+	look?: boolean;
+	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
+	start?: number;
+	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
+	now?: number;
+	/** On `omp.tape`: the cursor follows the live edge. */
+	follow?: boolean;
+	/** On `omp.tape.lane`: the item's name. */
+	name?: string;
+	/** On `omp.tape.lane`: what the lane stands for. */
+	kind?: TspFleetKind;
+	/** On `omp.tape.lane`: a dim line after its name (`6m 08s · $0.34`, `bg_4 · bash`). */
+	meta?: string;
 }
+/** What an `omp.tray.card` stands for. */
+export type TspTrayItem = "agent" | "job" | "done";
+/**
+ * The state of a fleet item (an `omp.tray.card`, an `omp.tape.lane`, a receipt, a mention), in urgency
+ * order: `failed` (▲), `queued` (○), `running` (●), `done` (✓), `stopped` (■, killed, cancelled or aborted).
+ */
+export type TspTrayStatus = "failed" | "queued" | "running" | "done" | "stopped";
+/** What a fleet item is: a subagent or a background job. */
+export type TspFleetKind = "agent" | "job";
+/** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
+export type TspTapeState = "run" | "ok" | "err";
+/** What an `omp.tape.span` acted on: a door the Tape's inspector opens (a file at the pane's cwd, a thread, a URL). */
+export interface TspFleetTarget {
+	kind: "file" | "agent" | "job" | "url";
+	value: string;
+	/** A file's line, 1-based. */
+	line?: number;
+}
+/**
+ * The main agent on `omp.tray`: `idle` once it has yielded (no turn runs, or the run waits only on
+ * outside work); `waiting` while every call it executes only blocks on its agents or jobs (a `wait`,
+ * a `vibe_wait`, a `task` call running an agent inline), or its last calls were such and it has
+ * started nothing else since; `working` otherwise.
+ */
+export type TspTrayMain = "idle" | "working" | "waiting";
 export interface TspRowProps {
 	gap?: TspSpace;
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
 	justify?: "start" | "between" | "end";
 	wrap?: boolean;
+	/** On `omp.tray.ev`, `omp.agent.tail` rows and `omp.tape.span`: how the operation went, or `run` while it is in flight. */
+	state?: TspTapeState;
+	/**
+	 * On `omp.tray.done.item`: the finished agent's id. On `omp.composer.to` and `omp.fleet.sent`: the
+	 * addressed agent's id.
+	 */
+	ref?: string;
+	/**
+	 * On `omp.tray.done.item`: how the agent ended (`done`, `failed`, `stopped`), which colors its dot. On
+	 * `omp.composer.to`: the addressed agent's state.
+	 */
+	status?: TspTrayStatus;
+	/** On `omp.tape.span`: epoch ms it began. */
+	t0?: number;
+	/** On `omp.tape.span`: epoch ms it ended; absent while it is open. */
+	t1?: number;
+	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). */
+	label?: string;
+	/** On `omp.tape.span`: what it acted on. */
+	target?: TspFleetTarget;
 }
 export interface TspCardProps {
 	/** Header content, inline. */
@@ -223,6 +351,10 @@ export interface TspCardProps {
 	inset?: boolean;
 	/** `bare`: no ring, fill or insets — a plain head row over the body, for grouped/compact presentations inside another frame. */
 	variant?: "bare";
+	/** An attachment chip (`omp.composer.chip`): what it attaches. */
+	kind?: "image" | "video" | "paste";
+	/** A pasted-text chip (`omp.composer.chip`): the full pasted text. */
+	expansion?: string;
 }
 export interface TspSectionProps {
 	head?: TspText;
@@ -240,6 +372,11 @@ export interface TspSpacerProps {
 export interface TspTextProps {
 	text?: string;
 	spans?: readonly TspSpan[];
+	/**
+	 * What a cost text bills, by plan: dollars paid and subscription use. A host short of room (a
+	 * phone) shows one total from these in place of the text.
+	 */
+	spend?: { readonly paid: number; readonly subscription: number };
 	wrap?: TspWrap;
 	truncate?: TspTruncate;
 	lines?: number;
@@ -251,6 +388,31 @@ export interface TspMarkdownProps {
 	stream?: boolean;
 	/** Literal runs drawn as these spans wherever they occur in prose (a sent prompt's chip tokens). */
 	marks?: readonly TspSpan[];
+}
+/** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
+export interface TspDocComment {
+	/** The program's comment id; `comment`/`uncomment` events name it. */
+	id: string;
+	/** The commented source text. */
+	quote: string;
+	/** UTF-16 offset of the quote's first char in `text`; the first occurrence of `quote` when it doesn't match there. */
+	at?: number;
+	note: string;
+}
+/**
+ * A rich Markdown document the user reads, selects, edits in place (double-click, `edit`) and comments on
+ * (`comment`): edits arrive as `change` events with the full source, comments as `comment`/`uncomment`.
+ */
+export interface TspDocProps {
+	/** Markdown source in omp's dialect; the document's own current source is a no-op. */
+	text?: string;
+	/** Double-click enters in-place editing; Esc or a press outside leaves it. */
+	edit?: boolean;
+	/** A still, non-empty selection offers a Comment bubble. */
+	comment?: boolean;
+	comments?: readonly TspDocComment[];
+	/** Scroll heading number `heading` (0-based, document order, all levels) to the top; each new `n` scrolls again. */
+	jump?: { heading: number; n: number };
 }
 /** One marked line of a {@link TspCodeProps.marks}. */
 export interface TspCodeMark {
@@ -327,6 +489,8 @@ export interface TspDiffProps {
 	/** A language overriding the one `path` gives. */
 	lang?: string;
 	mode?: "unified" | "split" | "auto";
+	/** Long lines wrap inside their rows (absent: `true`); `false` keeps a line per row, scrolled sideways together. */
+	wrap?: boolean;
 }
 export interface TspAnsiProps {
 	/** Raw terminal output (SGR, OSC 8, `\r`, `\b` allowed). */
@@ -366,6 +530,21 @@ export interface TspMediaProps {
 	link?: string;
 	/** Size cap; the node otherwise fills its container. */
 	max?: { w?: TspExtent; h?: TspExtent };
+}
+/**
+ * A live web page shown inline (an `<iframe>` of a reply): passive until clicked, focused by a
+ * click, left with Escape, and replaced by a still of itself once idle. Programs check
+ * `cx.supports("web")` first.
+ */
+export interface TspWebProps {
+	/** The page: an `http(s)` or `file://` URL. */
+	url: string;
+	/** What the page is, until it reports its own title. */
+	title?: string;
+	/** Width as a CSS length (`"50%"`, `"400px"`, `"60vw"`, `"80ch"`, `"30em"`); default: the column's. */
+	w?: string;
+	/** Height as a CSS length; default: a 16:10 box of the width. */
+	h?: string;
 }
 export interface TspKvProps {
 	items: readonly { k: TspText; v: TspText }[];
@@ -458,6 +637,63 @@ export interface TspItemProps {
 	disabled?: boolean;
 	value?: TspText;
 }
+/**
+ * One row of a {@link TspMenuProps} menu: `"-"` a separator, `{ header }` a dim section title, an action id
+ * (labeled from it), or an item sending its `id` as an `action` event's `act`.
+ */
+export type TspMenuItem =
+	| string
+	| { header: string }
+	| {
+			id: string;
+			label?: string;
+			icon?: string;
+			/** Shortcut keys drawn at the row's right (display only). */
+			keys?: string | readonly string[];
+			/** A second line under the label (a rich row). */
+			detail?: string;
+			/** A check row, checked while true. */
+			checked?: boolean;
+			/** A radio row of this group. */
+			radio?: string;
+			/** Dimmed, not choosable; a string is the reason. */
+			disabled?: boolean | string;
+			danger?: boolean;
+			/** A submenu; the row itself sends nothing. */
+			items?: readonly TspMenuItem[];
+	  };
+/**
+ * A button opening a dropdown of commands. Choosing a row sends `action` (`act` = the row's id, `checked` for
+ * check/radio rows); opening or closing it sends `toggle` with `open`. As the last child of a split
+ * {@link TspButtonsProps} group it draws as the split's menu part. Pointer-only: it never takes focus.
+ */
+export interface TspMenuProps {
+	items?: readonly TspMenuItem[];
+	/** The trigger's label; without `text` and `icon` the trigger is a square … button. */
+	text?: string;
+	icon?: string;
+	trigger?: "default" | "quiet" | "primary";
+	/** A chevron after the label. */
+	caret?: boolean;
+	size?: "sm" | "md";
+	variant?: "default" | "dense";
+	/** Whether the menu shows; a change wins over the user's local open/close. */
+	open?: boolean;
+	/** The highlighted row's id (the program's keyboard cursor). */
+	active?: string;
+	/** Which trigger edge the menu lines up with. */
+	align?: "start" | "end";
+	/** The trigger is dimmed and does not open; a string is the reason. */
+	disabled?: boolean | string;
+}
+/** `button` children drawn as one control: joined, an action with its menu part (`split`), or a toolbar well. */
+export interface TspButtonsProps {
+	variant?: "joined" | "split" | "toolbar";
+	/** The children's size, winning over their own. */
+	size?: "sm" | "md";
+	/** Accessible name of the group. */
+	label?: string;
+}
 export interface TspTabsProps {
 	items: readonly { id: string; label: TspText }[];
 	active?: string;
@@ -490,6 +726,8 @@ export interface TspEditorDecoration {
 	to: number;
 	s: string;
 	fx?: TspEffect;
+	/** An image blob the range stands for (an attachment token): copying the range copies the image. */
+	blob?: string;
 }
 export interface TspEditorProps {
 	text?: string;
@@ -591,14 +829,16 @@ export interface TspPickerItem {
 }
 
 /**
- * A picker avatar: the `icon` when the terminal has it (`provider:<id>` names a
- * model provider's logo by its id), else up to two initials of `text` on a
- * gradient picked by `seed` (default `text`).
+ * A picker avatar: the `blob` picture when set, else the `icon` when the terminal
+ * has it (`provider:<id>` names a model provider's logo by its id), else up to two
+ * initials of `text` on a gradient picked by `seed` (default `text`).
  */
 export interface TspPickerMark {
 	text: string;
 	seed?: string;
 	icon?: string;
+	/** Content address (sha256 hex) of a square picture sent with verb `b`, drawn in place of `icon` and initials. */
+	blob?: string;
 }
 
 /** A right-aligned fact column in a picker. */
@@ -640,6 +880,28 @@ export interface TspPickerAction {
 	end?: boolean;
 	/** A toggle's state (`Task model ⌥P`): drawn pressed when true. */
 	on?: boolean;
+	/** Drawn in the head as an icon-only button before its esc keycap (`icon`, else the label's initial), its label and keys as tooltip; `on` tints it. */
+	head?: boolean;
+	/** A head action's icon name. */
+	icon?: string;
+	disabled?: string | true;
+}
+
+/** A picker's stepped slider. */
+export interface TspPickerLevel {
+	/** What it sets ("Thinking"): shown, or with `icon` its tooltip and accessible name. */
+	label: string;
+	/** An icon drawn in place of the label. */
+	icon?: string;
+	/** A dim note after the value in its chip (the model switcher: the highlighted model's provider). */
+	detail?: string;
+	/** Its steps, low to high: the terminal heats the track up the ladder (color, then motion). */
+	steps: readonly { id: string; label: string }[];
+	/** The current step's id. */
+	value: string;
+	/** The keys the program binds to step it, shown in its tooltip (`["alt", "left", "right"]`). */
+	keys?: readonly string[];
+	/** Drawn but frozen, the reason as its tooltip. */
 	disabled?: string | true;
 }
 
@@ -665,7 +927,45 @@ export interface TspPickerProps {
 	/** Plural noun for counts and empty copy ("models", "sessions"). */
 	noun?: string;
 	size?: "md" | "lg" | "screen";
-	layout?: "rows" | "cards" | "timeline" | "tree";
+	/**
+	 * False for a modeless inline palette (no backdrop dim, editor retains keyboard focus, hides when pane/window
+	 * blurs). Default: true.
+	 */
+	modal?: boolean;
+	/**
+	 * Where the sheet sits: absent, its size's place in the layer; `"composer"`, rising from the program's composer
+	 * (its `composerPart: "composer"` column), left edges aligned; `{ caret }`, rising from the composer aligned near
+	 * that editor's caret clamped to the composer bounds. Placed as if absent while no composer is drawn, and on a phone.
+	 * `query`: `[from, to]`, UTF-16 offsets into that editor's `text`: the part of the draft the picker's `query` is
+	 * typed as. While the search shows as a `"bar"`, that range and the editor's caret are left out of the editor's
+	 * drawing (the bar shows the query and the caret); ignored with any other `search` and on a phone.
+	 */
+	anchor?: "composer" | { caret: string; query?: [number, number] };
+	/**
+	 * Where the search sits: the head (default), `"list"` (inline in the list head), `"none"` (no search box;
+	 * query lives in the composer), or `"bar"`: a pill beside the list with the `scopes` as round buttons after
+	 * it; a click on one sends `action {act:"scope", value}` with the scope's id. The bar's pill completes the
+	 * `query` with the `selected` item (its `completion`, else its label) and shows that item's icon in place of the
+	 * search glyph (an active scope's stays) and its last text fact in place of the scope's count. Ignored on a phone.
+	 */
+	search?: "head" | "list" | "none" | "bar";
+	/**
+	 * Which way the list reads from a `"bar"` search: `"down"` (default), or `"up"`: the first item is the bottom row,
+	 * by the bar, the entries going up from it, groups and their items last first, and the sheet always rises from its
+	 * anchor. The program's up key then walks away from the bar, down back toward it.
+	 */
+	flow?: "down" | "up";
+	/** What accepting the `selected` item adds after `query` as typed (`crat` → `es/`): a `"bar"` search draws it dim after the query. */
+	completion?: string;
+	/** How tall rows run: regular (default), or `"snug"`: 30px rows and 26px group headers, the chrome tightened to match. Ignored on a phone. */
+	density?: "regular" | "snug";
+	/**
+	 * How items are laid out. `"tiles"`: one left-to-right strip of `icon` + `label` tiles, the other
+	 * facts dim after the label; the first column's fact is the tile's short name, standing in for the
+	 * label when the strip is too narrow, and it leads a description line under the strip that shows
+	 * the lit (`selected`) or hovered tile's `detail`.
+	 */
+	layout?: "rows" | "cards" | "timeline" | "tree" | "tiles";
 	/** The program's search text (keys stay the program's); `null` hides the field. */
 	query?: string | null;
 	/** Caret as a UTF-16 offset into `query`; absent puts it at the end. */
@@ -673,6 +973,8 @@ export interface TspPickerProps {
 	placeholder?: string;
 	scopes?: readonly TspPickerScope[];
 	scope?: string;
+	/** How `scopes` draw: a labeled column (default) or `"rail"` (icons only). A `group` change draws a separator. */
+	scopeStyle?: "column" | "rail";
 	tabs?: readonly { id: string; label: TspText; count?: number }[];
 	tab?: string;
 	columns?: readonly TspPickerColumn[];
@@ -691,7 +993,13 @@ export interface TspPickerProps {
 	current?: readonly string[];
 	/** Total before filtering, for the head count ("12 of 1,604"). */
 	total?: number;
-	preview?: "side" | "below" | "none";
+	/**
+	 * Where the preview children go: beside the list, below it, nowhere, or `"aside"`: a glass card of their own
+	 * beside an anchored `md` sheet, on the side with more free room, sharing the sheet's vertical edge; the card
+	 * hides (children stay mounted) when that room is too narrow, there are no children, or on a phone. Without an
+	 * `anchor`, `"aside"` behaves as `"side"`.
+	 */
+	preview?: "side" | "below" | "none" | "aside";
 	actions?: readonly TspPickerAction[];
 	/** A chip strip docked above the action bar (the model hub's role assignment). */
 	strip?: {
@@ -699,6 +1007,8 @@ export interface TspPickerProps {
 		items: readonly { id: string; label: TspText; on?: boolean; dot?: string }[];
 		selected?: string;
 	} | null;
+	/** A stepped slider docked above the action bar (the model switcher's thinking effort). A press or drag ending on another step sends `action {act:"level", value: <step id>}`. */
+	level?: TspPickerLevel | null;
 	state?: "ready" | "loading" | "error";
 	message?: TspText;
 	empty?: TspText;
@@ -776,8 +1086,6 @@ export interface TspPrefsProps {
 	lead?: string;
 	/** The program's search text; non-empty switches the page to search results. */
 	query?: string;
-	/** Caret as a UTF-16 offset into `query` while the program's search field has it; absent: no caret. */
-	cursor?: number;
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
@@ -891,6 +1199,13 @@ export interface TspAgentProps {
 	depth?: number;
 	collapsible?: boolean;
 	collapsed?: boolean;
+	/**
+	 * Unfolded inline as a thread (`tray.thread`, a mention click): its children are `omp.agent.tail`,
+	 * `omp.agent.out` and `omp.agent.acts`.
+	 */
+	open?: boolean;
+	/** A counter bumped to ask the host to scroll the row into view and focus it (acted on a change, never on first sight). */
+	reveal?: number;
 }
 
 /**
@@ -914,11 +1229,12 @@ export interface TspMeterMark {
 	icon?: string;
 }
 
-/** A value drawn as a bar, ring or block grid (§8.2): context %, usage windows, agent context. */
+/** A value drawn as a bar, ring, block grid or wave (§8.2): context %, usage windows, agent context, a call's voice. */
 export interface TspMeterProps {
 	/** 0–1, or null for unknown. */
 	value: number | null;
-	style?: "bar" | "ring" | "blocks";
+	/** `wave`: bars that swing with the value, animated by the host (a live voice or audio level); terminals and older hosts draw a bar. */
+	style?: "bar" | "ring" | "blocks" | "wave";
 	/** `blocks` only: exactly this many cells in one row, `round(value × steps)` of them filled (e.g. the effort chip's fallback meter). */
 	steps?: number;
 	/** Stacked parts instead of one fill (context breakdown); values sum to ≤ 1. */
@@ -941,9 +1257,29 @@ export interface TspChartMark {
 	title?: string;
 }
 
+/** One dot of a `scatter` chart. */
+export interface TspChartPoint {
+	/** Clicking a point with an id sends `{ev:"select", id:<chart id>, item:<point id>}`. */
+	id?: string;
+	/** Points with a non-finite `x`/`y`, or `x ≤ 0` under `xLog`, are skipped. */
+	x: number;
+	y: number;
+	/** ≥ 0: the dot's area grows with `size / max(size)` over the chart; absent draws the smallest dot. */
+	size?: number;
+	/** Drawn beside a frontier, tagged or selected dot (overlapping lower-priority labels drop); the tooltip's head. */
+	label?: string;
+	/** Dots of one group share a palette color (by first appearance); a legend lists the groups. */
+	group?: string;
+	/** A short word drawn above the label (`fastest`), colored by `tone`. */
+	tag?: string;
+	tone?: TspTone;
+	/** Replaces the generated tooltip (`label · x · y` with units). */
+	title?: string;
+}
+
 /** Series data drawn natively: the usage heatmap, app dashboards (§9.2). */
 export interface TspChartProps {
-	kind: "heatmap" | "bars" | "spark";
+	kind: "heatmap" | "bars" | "spark" | "scatter";
 	/** heatmap: rows × columns of 0–1 intensities (null = no data). */
 	cells?: readonly (readonly (number | null)[])[];
 	/** Column labels placed at column indexes (months). */
@@ -965,8 +1301,25 @@ export interface TspChartProps {
 	/** Colour token of the fill (`accent`, `statusLineCost`). */
 	token?: string;
 	summary?: TspText;
-	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark. */
+	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark, plot height for scatter. */
 	size?: "sm" | "md" | "lg";
+	/** scatter: the dots. */
+	points?: readonly TspChartPoint[];
+	/**
+	 * scatter: the corner better points lie toward. The Pareto set (no other point at least as good on both axes
+	 * and strictly better on one) is joined by a line in x order and the other points dim. Absent: no line.
+	 */
+	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
+	/** scatter: log₁₀ x axis. */
+	xLog?: boolean;
+	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
+	xUnit?: string;
+	yUnit?: string;
+	/** scatter: axis names (`$/M`, `Int`). */
+	xLabel?: string;
+	yLabel?: string;
+	/** scatter: the point id drawn ringed. */
+	selected?: string;
 }
 
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
@@ -979,14 +1332,29 @@ export interface TspShellProps {
 	replayEpoch?: number;
 	/** This mounted call received a real execution-start event, not a settled historical load. */
 	liveOrigin?: boolean;
+	/** The command text is still streaming in: the host marks its write head and the preview follows it. */
+	stream?: boolean;
 	/** Working directory shown ahead of the script when it differs from the project's. */
 	cwd?: string;
 	lang?: "bash" | "zsh";
 	/**
-	 * Clamp the command to its first `lines` drawn lines under a "N more lines" button; gives way inside an open
-	 * disclosure, and never applies in the inspector. The Raw/Pseudo switch and menu stay on the first line.
+	 * Clamp the command to `lines` drawn lines under an Expand button, the window following the write head
+	 * (`stream`), then the playhead, with the enclosing scope heads pinned; gives way inside an open
+	 * disclosure, and never applies in the inspector. The Raw/Pseudo switch and menu stay on the first visible line.
 	 */
 	preview?: { lines: number };
+	/**
+	 * Step mode: every segment with an execution node (`executionNode ?? node ?? row.node`) is a click target
+	 * (pointer, `role=button`, Enter/Space) sending the `shell-viz` action `select:<executionNode>`; hovering one
+	 * highlights every segment of that step. Chips with `expanded` keep sending `expand:<node>` only. No details
+	 * panel and no gutter Inspect command button; effect chips and annotations keep their text as a tooltip.
+	 */
+	steps?: boolean;
+	/**
+	 * Execution-node keys of the step whose output the host shows now: every segment drawn under one of them is
+	 * marked focused, re-applied whenever this changes even when the rows did not.
+	 */
+	focus?: readonly string[];
 }
 
 /** Kind-specific props, indexed by kind. */
@@ -1005,6 +1373,7 @@ export interface TspPropsByKind {
 	math: TspMathProps;
 	image: TspImageProps;
 	media: TspMediaProps;
+	web: TspWebProps;
 	kv: TspKvProps;
 	table: TspTableProps;
 	tree: TspTreeProps;
@@ -1023,6 +1392,9 @@ export interface TspPropsByKind {
 	editor: TspEditorProps;
 	input: TspInputProps;
 	button: TspButtonProps;
+	buttons: TspButtonsProps;
+	menu: TspMenuProps;
+	doc: TspDocProps;
 	status: TspStatusProps;
 	seg: TspSegProps;
 	overlay: TspOverlayProps;
@@ -1057,7 +1429,7 @@ export type TspPropNode = {
 }[TspKind];
 
 /** Kinds whose primary text the `text` and `splice` ops address (the `text` prop). */
-export const TSP_TEXT_KINDS = ["text", "md", "code", "ansi", "math", "editor", "input", "shimmer"] as const;
+export const TSP_TEXT_KINDS = ["text", "md", "code", "ansi", "math", "editor", "input", "shimmer", "doc"] as const;
 
 /** A node on the wire. */
 export type TspNode = {
@@ -1142,17 +1514,43 @@ export type TspReply =
 	  }
 	| { r: "blobs"; have: readonly string[] };
 
+/**
+ * An encoded picture a terminal hands back (an annotated `image`): standard base64 `data` of a
+ * `mime` image, `w`×`h` pixels.
+ */
+export interface TspPicture {
+	mime: "image/png" | "image/jpeg";
+	data: string;
+	w: number;
+	h: number;
+}
+
 /** Verb `e`: terminal → program events. */
 export type TspEvent =
 	| { ev: "ack"; sf: string; s: number }
 	| { ev: "resize"; sf?: string; cols: number; cell?: { w: number; h: number }; visible?: boolean }
 	| { ev: "theme"; dark: boolean }
 	| { ev: "motion"; reduce: boolean }
+	/** The terminal's features changed (a setting: Tern's Agents tray drops `tray`); the list replaces `hello.features`. */
+	| { ev: "features"; features: readonly string[] }
 	| { ev: "visible"; sf?: string; visible: boolean }
+	/** The window reads and shows this pane's checkout (branch, changes, pull request) itself: show them from `shown` and read none of it yourself while `true`. */
+	| { ev: "checkout"; sf?: string; shown: boolean }
 	| { ev: "toggle"; sf: string; id: string; key?: string; collapsed: boolean }
+	/** Menu opening/closing; a toggle of a named sub-item also reports its id. */
+	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
-	| { ev: "action"; sf: string; id: string; act: string; value?: string; mods?: readonly string[] }
+	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
+	| {
+			ev: "action";
+			sf: string;
+			id: string;
+			act: string;
+			value?: string;
+			mods?: readonly string[];
+			checked?: boolean;
+	  }
 	/** A typed value changed by pointer (prefs rows, picker toggles); `null` resets to the default. */
 	| {
 			ev: "change";
@@ -1161,6 +1559,24 @@ export type TspEvent =
 			item: string;
 			value: boolean | number | string | readonly string[] | null;
 	  }
+	/**
+	 * The user finished annotating `image` node `id` (one whose `actions.click` is `"annotate"`; sent only
+	 * on Done, only when `hello` lists `"annotate"`): `value` is the annotated picture, at its new size (a crop
+	 * makes it smaller).
+	 */
+	| { ev: "change"; sf: string; id: string; value: TspPicture }
+	/** The user edited a `doc` (~300 ms after typing pauses, and when editing ends): `text` is its full new source. */
+	| { ev: "change"; sf: string; id: string; text: string }
+	/**
+	 * A comment on a `doc`: a new one on `quote` (`at` its UTF-16 offset in the source the user saw), or the
+	 * edited `note` of existing comment `comment`.
+	 */
+	| { ev: "comment"; sf: string; id: string; quote: string; at: number; note: string }
+	| { ev: "comment"; sf: string; id: string; comment: string; note: string }
+	/** Comment `comment` of a `doc` deleted. */
+	| { ev: "uncomment"; sf: string; id: string; comment: string }
+	/** In-place editing of a `doc` started (`on`) or ended. */
+	| { ev: "editing"; sf: string; id: string; on: boolean }
 	/**
 	 * An edit over the terminal's selection in an `editor`/`input` node: replace
 	 * `[from, to)` with `text`, caret to `cursor` (UTF-16 offsets; `len` is the
@@ -1190,4 +1606,5 @@ export type TspEvent =
 	 */
 	| { ev: "focus"; sf: string; id: string }
 	| { ev: "error"; sf?: string; s?: number; op?: number; msg: string }
+	/** A lost surface, or (scoped to `sf`) settled main children dropped under the retention budget. */
 	| { ev: "gone"; sf?: string; ids: readonly string[] };

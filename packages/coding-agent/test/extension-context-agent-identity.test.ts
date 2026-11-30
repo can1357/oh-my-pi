@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -78,33 +77,30 @@ describe("ExtensionContext.agent", () => {
 		}
 	}
 
-	test("a top-level session reports itself as the main agent", async () => {
-		expect(await agentSeenByExtensions({})).toEqual({ kind: "main", id: "Main", name: "main", depth: 0 });
-	});
+	const MAIN: ExtensionAgentIdentity = { kind: "main", id: "Main", name: "main", depth: 0 };
 
-	test("a subagent session reports its kind, id, definition name, depth and parent", async () => {
-		expect(
-			await agentSeenByExtensions({
+	test.each<[string, Partial<CreateAgentSessionOptions>, ExtensionAgentIdentity]>([
+		["a top-level session reports itself as the main agent", {}, MAIN],
+		[
+			"a subagent session reports its kind, id, definition name, depth and parent",
+			{
 				taskDepth: 2,
 				parentTaskPrefix: "0-Explore",
 				agentId: "0-Explore",
 				agentDisplayName: "Explore",
 				agentName: "Explore",
 				parentAgentId: "Main",
-			}),
-		).toEqual({ kind: "sub", id: "0-Explore", name: "explore", depth: 2, parentId: "Main" });
-	});
-
-	test("a spawned session outside the task tool is a subagent at depth 0", async () => {
-		// `/tan` clones pass a parent prefix but no task depth or agent definition.
-		expect(
-			await agentSeenByExtensions({
-				parentTaskPrefix: "Main-tan-1",
-				agentId: "Main-tan-1",
-				agentDisplayName: "tan",
-				parentAgentId: "Main",
-			}),
-		).toEqual({ kind: "sub", id: "Main-tan-1", name: "sub", depth: 0, parentId: "Main" });
+			},
+			{ kind: "sub", id: "0-Explore", name: "explore", depth: 2, parentId: "Main" },
+		],
+		[
+			// `/tan` clones pass a parent prefix but no task depth or agent definition.
+			"a spawned session outside the task tool is a subagent at depth 0",
+			{ parentTaskPrefix: "Main-tan-1", agentId: "Main-tan-1", agentDisplayName: "tan", parentAgentId: "Main" },
+			{ kind: "sub", id: "Main-tan-1", name: "sub", depth: 0, parentId: "Main" },
+		],
+	])("%s", async (_name, options, expected) => {
+		expect(await agentSeenByExtensions(options)).toEqual(expected);
 	});
 
 	// Advisors share the session's runner for approval enforcement; an extension scoping
@@ -112,12 +108,12 @@ describe("ExtensionContext.agent", () => {
 	// on the advisor's own investigation (issue #13598).
 	test("an advisor's tool calls report the advisor, not the session's agent", async () => {
 		const RealSessionAdvisors = sessionAdvisors.SessionAdvisors;
-		let advisorTools: AgentTool[] = [];
+		let advisorTools: sessionAdvisors.AdvisorToolFactory | undefined;
 		const advisorsSpy = spyOn(sessionAdvisors, "SessionAdvisors").mockImplementation(function (
 			host: sessionAdvisors.SessionAdvisorsHost,
 			options: sessionAdvisors.SessionAdvisorsOptions,
 		) {
-			advisorTools = options.tools ?? [];
+			advisorTools = options.tools;
 			return new RealSessionAdvisors(host, options);
 		} as never);
 		const seen: Array<{ event: string; toolCallId: string; agent: ExtensionAgentIdentity }> = [];
@@ -136,7 +132,7 @@ describe("ExtensionContext.agent", () => {
 			advisorsSpy.mockRestore();
 		}
 		try {
-			const advisorGrep = advisorTools.find(tool => tool.name === "grep");
+			const advisorGrep = advisorTools?.create(new Set(["grep"])).tools.find(tool => tool.name === "grep");
 			await advisorGrep!.execute("advisor-call", { pattern: "needle", path: tempDir });
 			await session.getToolByName("read")!.execute("main-call", { path: path.join(tempDir, "probe.txt") });
 		} finally {
@@ -150,12 +146,11 @@ describe("ExtensionContext.agent", () => {
 			depth: 0,
 			parentId: "Main",
 		};
-		const main: ExtensionAgentIdentity = { kind: "main", id: "Main", name: "main", depth: 0 };
 		expect(seen).toEqual([
 			{ event: "tool_call", toolCallId: "advisor-call", agent: advisor },
 			{ event: "tool_result", toolCallId: "advisor-call", agent: advisor },
-			{ event: "tool_call", toolCallId: "main-call", agent: main },
-			{ event: "tool_result", toolCallId: "main-call", agent: main },
+			{ event: "tool_call", toolCallId: "main-call", agent: MAIN },
+			{ event: "tool_result", toolCallId: "main-call", agent: MAIN },
 		]);
 	});
 });

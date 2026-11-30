@@ -1,21 +1,25 @@
 # {{id}} ({{status}})
 
+{% if publishedEmpty %}
+Published output is empty. Concise transcript: `history://{{id}}`.
+{% else %}
 No final output yet: `agent://{{id}}` shows progress until the run publishes its output. Concise transcript: `history://{{id}}`.
-{{#each sections}}
+{% endif %}
+{% for section in sections %}
 
-## Yield{{#if labels}} [{{labels}}]{{/if}}
+## Yield{% if section.labels %} [{{ section.labels }}]{% endif %}
 
 ```json
-{{data}}
+{{ section.data }}
 ```
-{{/each}}
-{{#if lastText}}
+{% endfor %}
+{% if lastText %}
 
 ## Latest assistant text
 
 {{lastText}}
-{{/if}}
-{{#if empty}}
+{% endif %}
+{% if empty %}
 
 Nothing produced yet.
-{{/if}}
+{% endif %}

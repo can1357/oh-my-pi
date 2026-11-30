@@ -1,6 +1,7 @@
 /**
  * Owner-routed async job delivery: formatting and batch-message assembly for
- * `async-result` follow-ups.
+ * `async-result` follow-ups, and the rows a finished `/tan` leaves instead
+ * ({@link buildTanResultMessages}).
  *
  * Each {@link AgentSession} registers a delivery sink for its own agent id
  * (`AsyncJobManager.registerDeliverySink`) and enqueues formatted entries on
@@ -11,11 +12,17 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
-import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
+import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
+import type { StructuredSubagentOutput } from "../task/task-details";
 import { escapeHarnessTags } from "./harness-tags";
-import type { CustomMessage } from "./messages";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import {
+	type CustomMessage,
+	type NormalizedCustomMessagePayload,
+	TAN_RESULT_MESSAGE_TYPE,
+	type TanResultDetails,
+} from "./messages";
+import type { OutputMeta } from "../tools/output-meta-format";
+import { truncateMiddle } from "../tools/streaming-output";
 
 /**
  * `customType` of the injected async-result follow-up message. The task
@@ -113,12 +120,58 @@ export function taskAgentHandles(
 /** Longest command a completion header quotes before eliding its middle. */
 const COMMAND_IDENTITY_MAX_CHARS = 400;
 
-/** A bash command on one line, middle elided past the cap so commands differing only at the end stay distinct. */
-function commandIdentity(command: string): string {
+/**
+ * A bash command on one line, middle elided past the cap so commands differing only at the end stay distinct.
+ * Names the job in the notices that report on it: its completion and its `notify` matches.
+ */
+export function commandIdentity(command: string): string {
 	const oneLine = command.trim().replace(/\r\n|\r|\n/g, "\\n");
 	if (oneLine.length <= COMMAND_IDENTITY_MAX_CHARS) return oneLine;
 	const keep = COMMAND_IDENTITY_MAX_CHARS / 2;
 	return `${oneLine.slice(0, keep)}…${oneLine.slice(-keep)}`;
+}
+
+/**
+ * The rows a finished `/tan` job (`request`: the user's work it ran) leaves in
+ * its owner's session, which never ran that work: a breadcrumb the user sees,
+ * kept out of the model's context, and a hidden record linking the clone's
+ * output. Neither asks the owner to act, and the record carries no report
+ * body, so the owner neither resumes the tangent nor follows its next steps.
+ */
+export function buildTanResultMessages(
+	jobId: string,
+	job: AsyncJob,
+	request: string,
+): {
+	breadcrumb: NormalizedCustomMessagePayload<TanResultDetails>;
+	record: NormalizedCustomMessagePayload<TanResultDetails>;
+} {
+	const agentId = job.agentId ?? jobId;
+	const failed = job.status === "failed";
+	const details: TanResultDetails = {
+		jobId,
+		agentId,
+		work: request,
+		failed,
+		durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
+	};
+	const record = prompt.render(tanResultTemplate, {
+		agentId,
+		request: escapeHarnessTags(request),
+		failed,
+		showAgentUrl: taskAgentHandles(jobId, job, agentId) !== "history",
+	});
+	return {
+		breadcrumb: {
+			customType: TAN_RESULT_MESSAGE_TYPE,
+			content: request,
+			display: true,
+			excludeFromContext: true,
+			attribution: "agent",
+			details,
+		},
+		record: { customType: TAN_RESULT_MESSAGE_TYPE, content: record, display: false, attribution: "agent", details },
+	};
 }
 
 export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {

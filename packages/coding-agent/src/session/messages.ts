@@ -4,35 +4,44 @@
  * Extends the base AgentMessage type with coding-agent specific message types,
  * and provides a transformer to convert them to LLM-compatible messages.
  */
-import { type AgentMessage, isProviderRefusalMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, toProviderReplayMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	isUserInterruptAbort,
 	isCustomMessageContent,
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
 	type CustomMessage,
+	LIVE_DELEGATION_MESSAGE_TYPE,
+	LIVE_ENDED_MESSAGE_TYPE,
 	type HookMessage,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
-} from "@oh-my-pi/pi-tui/chat/messages";
+} from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+	TAN_RESULT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	DEFAULT_CUSTOM_MESSAGE_TYPE,
 	LIVE_DELEGATION_MESSAGE_TYPE,
+	LIVE_ENDED_MESSAGE_TYPE,
 	type CustomMessageContent,
 	type CustomMessagePayload,
 	type NormalizedCustomMessagePayload,
 	type BackgroundTanDispatchDetails,
+	type TanResultDetails,
 	type SkillPromptDetails,
 	SILENT_ABORT_MARKER,
 	isSilentAbort,
 	USER_INTERRUPT_LABEL,
 	isUserInterruptAbort,
+	AGENT_KILL_LABEL,
+	type InterruptReason,
+	isInterruptReason,
 	shouldRenderAbortReason,
 	GENERIC_ABORT_SENTINEL,
 	resolveAbortLabel,
@@ -45,19 +54,22 @@ export {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
-} from "@oh-my-pi/pi-tui/chat/messages";
+} from "./transcript/messages";
+import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	invalidateMessageCache,
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import type { AssistantMessage, ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
+import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
+import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
-import { stripXdUrlPrefix } from "@oh-my-pi/pi-tui/tools/xd-url";
 
 export {
 	type BranchSummaryMessage,
@@ -67,8 +79,9 @@ export {
 	createCustomMessage,
 } from "@oh-my-pi/pi-agent-core/compaction/messages";
 
-import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
+import { formatExitCodeNotice } from "../tools/details/bash";
+import { formatOutputNotice } from "../tools/output-meta-format";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
 /**
  * Logs provider-error turns so their actual cause is available outside the
@@ -82,6 +95,7 @@ export function logProviderTurnError(msg: AssistantMessage): void {
 		errorMessage: msg.errorMessage,
 		errorStatus: msg.errorStatus,
 		errorId: msg.errorId,
+		requestId: msg.requestId,
 	});
 }
 
@@ -184,13 +198,19 @@ export function buildReplanTitleContext(messages: AgentMessage[]): string {
 }
 
 /**
- * Title text of a message the operator wrote: a typed prompt, or a `/skill:`
- * invocation as its chip (never the expanded skill body). `undefined` for
- * agent-attributed and non-user messages, which automatic titles never name.
+ * Title text of a message the operator wrote: a typed prompt, a writable-collab
+ * peer's prompt (a web client's first instruction included), or a `/skill:`
+ * invocation as its chip (never the expanded skill body). Images never count.
+ * `undefined` for agent-attributed, text-less, and non-user messages, which
+ * automatic titles never name.
  */
 export function operatorTitleText(message: AgentMessage): string | undefined {
-	if (message.role === "custom") return titleTextFromSkillPrompt(message);
-	if (message.role !== "user" || message.attribution !== "user") return undefined;
+	if (message.role === "custom") {
+		if (message.customType !== COLLAB_PROMPT_MESSAGE_TYPE) return titleTextFromSkillPrompt(message);
+	} else if (message.role !== "user") {
+		return undefined;
+	}
+	if (message.attribution !== "user") return undefined;
 	return textFromContent(message.content) || undefined;
 }
 
@@ -298,7 +318,7 @@ function thinkingFromContent(content: unknown): string {
 
 function titleConversationTurnFromMessage(message: AgentMessage): TitleConversationTurn | undefined {
 	if (message.role === "custom") {
-		const text = titleTextFromSkillPrompt(message);
+		const text = operatorTitleText(message);
 		if (!text) return undefined;
 		return { role: "user", text };
 	}
@@ -319,6 +339,21 @@ function normalizeProviderReplayValue(value: unknown): unknown {
 		);
 	}
 	return value;
+}
+
+/** Provider-replay form of a bash or python execution's output meta. */
+function normalizeExecutionMetaForProviderReplay(
+	meta: BashExecutionMessage["meta"] | PythonExecutionMessage["meta"],
+): unknown {
+	if (!meta) return undefined;
+	return {
+		truncation: normalizeProviderReplayValue(meta.truncation),
+		artifactError: meta.artifactError,
+		limits: normalizeProviderReplayValue(meta.limits),
+		diagnostics: meta.diagnostics
+			? normalizeProviderReplayValue({ summary: meta.diagnostics.summary, messages: meta.diagnostics.messages })
+			: undefined,
+	};
 }
 
 function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknown {
@@ -381,19 +416,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
 				images: message.images ? normalizeProviderReplayValue(message.images) : undefined,
-				meta: message.meta
-					? {
-							truncation: normalizeProviderReplayValue(message.meta.truncation),
-							artifactError: message.meta.artifactError,
-							limits: normalizeProviderReplayValue(message.meta.limits),
-							diagnostics: message.meta.diagnostics
-								? normalizeProviderReplayValue({
-										summary: message.meta.diagnostics.summary,
-										messages: message.meta.diagnostics.messages,
-									})
-								: undefined,
-						}
-					: undefined,
+				meta: normalizeExecutionMetaForProviderReplay(message.meta),
 				excludeFromContext: message.excludeFromContext,
 			};
 		case "pythonExecution":
@@ -403,19 +426,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				output: message.output,
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
-				meta: message.meta
-					? {
-							truncation: normalizeProviderReplayValue(message.meta.truncation),
-							artifactError: message.meta.artifactError,
-							limits: normalizeProviderReplayValue(message.meta.limits),
-							diagnostics: message.meta.diagnostics
-								? normalizeProviderReplayValue({
-										summary: message.meta.diagnostics.summary,
-										messages: message.meta.diagnostics.messages,
-									})
-								: undefined,
-						}
-					: undefined,
+				meta: normalizeExecutionMetaForProviderReplay(message.meta),
 				excludeFromContext: message.excludeFromContext,
 			};
 		case "custom":
@@ -424,6 +435,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				role: message.role,
 				customType: message.customType,
 				content: normalizeProviderReplayValue(message.content),
+				excludeFromContext: message.role === "custom" ? message.excludeFromContext : undefined,
 			};
 		case "branchSummary":
 			return { role: message.role, summary: message.summary };
@@ -449,6 +461,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
+
+/** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
+export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
 
 /** Custom message type for the transient checkpoint-active reminder. */
 export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
@@ -523,40 +538,10 @@ export function demoteInterruptedThinking(
 	};
 }
 
-/**
- * True when the assistant turn at `messages[index]` is immediately followed by
- * its hidden `interrupted-thinking` continuity message — the marker that a
- * trailing thinking run was demoted on user interrupt. The run stays on the
- * persisted/displayed assistant message; this flag tells the LLM path to drop it.
- */
-function followedByInterruptedThinking(messages: AgentMessage[], index: number): boolean {
-	const next = messages[index + 1];
-	return next !== undefined && next.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE;
-}
-
 /** Drop an incomplete trailing thinking run from an interrupted assistant in the LLM view. */
 function stripDemotedThinkingForLlm(message: AssistantMessage): AssistantMessage {
 	const demoted = demoteInterruptedThinking(message);
 	return demoted ? { ...message, content: demoted.strippedContent } : message;
-}
-
-/**
- * Replay `xd://<device>` tool-call names under their bare device name. Sessions
- * saved before the agent loop canonicalized fallback-resolved names persist the
- * alias, which providers reject as a function name (#13352). Call ids are kept,
- * so call/result pairing is unchanged.
- */
-function canonicalizeXdToolCallNames(message: AssistantMessage): AssistantMessage {
-	let content: AssistantMessage["content"] | undefined;
-	for (let i = 0; i < message.content.length; i++) {
-		const block = message.content[i]!;
-		if (block.type !== "toolCall") continue;
-		const name = stripXdUrlPrefix(block.name);
-		if (name === block.name) continue;
-		content ??= message.content.slice();
-		content[i] = { ...block, name };
-	}
-	return content ? { ...message, content } : message;
 }
 
 /** A provider-rejection turn carrying nothing but the error flag: stopReason
@@ -672,6 +657,42 @@ export function assistantTurnDelivered(message: Pick<AssistantMessage, "content"
 	return message.content.some(isDeliverableContent);
 }
 
+/**
+ * Occupied context tokens carried by a usage record, using the same accounting
+ * as session compaction ({@link calculateContextTokens}): a provider-reported
+ * `contextTokens` wins; otherwise the billable `totalTokens` (or the bucket
+ * sum when no total is reported) minus provider-side orchestration tokens.
+ * Live `message.usage` payloads and persisted transcript records are loosely
+ * typed, so numeric fields are validated here. Returns 0 when the record
+ * carries no usage signal.
+ */
+export function usageContextTokens(raw: unknown): number {
+	if (!isRecord(raw)) return 0;
+	const field = (record: Record<string, unknown>, key: string): number => {
+		const value = record[key];
+		return typeof value === "number" && Number.isFinite(value) ? value : 0;
+	};
+	const contextTokens = raw.contextTokens;
+	const orchestration = isRecord(raw.orchestration) ? raw.orchestration : undefined;
+	return calculateContextTokens({
+		input: field(raw, "input"),
+		output: field(raw, "output"),
+		cacheRead: field(raw, "cacheRead"),
+		cacheWrite: field(raw, "cacheWrite"),
+		totalTokens: field(raw, "totalTokens"),
+		...(typeof contextTokens === "number" && Number.isFinite(contextTokens) ? { contextTokens } : {}),
+		...(orchestration
+			? {
+					orchestration: {
+						input: field(orchestration, "input"),
+						cacheRead: field(orchestration, "cacheRead"),
+						output: field(orchestration, "output"),
+					},
+				}
+			: {}),
+	});
+}
+
 /** Extract the optional `__queueChipText` field from a CustomMessage's
  *  `details` blob. Safe over `unknown`; returns undefined when the field is
  *  absent or non-string. */
@@ -768,6 +789,9 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 			: {
 					role: "user",
 					content: message.content,
+					...(isRecord(message.details) && message.details.duringLiveCall === true
+						? { duringLiveCall: true as const }
+						: {}),
 					attribution: "user",
 					timestamp: message.timestamp,
 				};
@@ -969,7 +993,7 @@ export function bashExecutionToText(msg: BashExecutionMessage): string {
 	if (msg.cancelled) {
 		text += "\n\n(command cancelled)";
 	} else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
-		text += `\n\nCommand exited with code ${msg.exitCode}`;
+		text += `\n\n${formatExitCodeNotice(msg.exitCode)}`;
 	}
 	text += formatOutputNotice(msg.meta);
 	return text;
@@ -1083,8 +1107,8 @@ const convertCache = new WeakMap<AgentMessage, ConvertMemoEntry>();
 // the streaming tail (`context.messages[len-1] = partial → trailing`). Between
 // owner invalidations (prune/shake/strip bump `convertGeneration`) and for a
 // given array identity, only the last index is ever swapped and the array only
-// grows — interior prefix messages are immutable. That invariant lets two
-// shortcuts skip the O(N) re-walk:
+// grows — interior prefix messages are immutable. While the reader's policy is
+// unchanged, that invariant lets two shortcuts skip the O(N) re-walk:
 //   - exact-repeat: same array, same length, same generation, same tail identity
 //     → hand back the same outer array.
 //   - slice-on-growth: same array, same generation, length grew → copy the
@@ -1095,10 +1119,13 @@ const convertCache = new WeakMap<AgentMessage, ConvertMemoEntry>();
 // from a stale mid-stream fragment.
 interface ConvertArrayMemo {
 	generation: number;
+	includeInterruptedThinking: boolean;
 	length: number;
 	output: Message[];
 	tail: AgentMessage | undefined;
 	prefixOutputLen: number;
+	/** {@link VoiceScope} state before the tail, so growth resumes the scan at the old tail. */
+	prefixVoiceOpen: boolean;
 }
 
 let convertGeneration = 0;
@@ -1183,20 +1210,31 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 			return out;
 		}
 		case "custom": {
-			if (!isCustomMessageContent(m.content)) return [];
+			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];
 			}
-			if (isUserInvokedSkillPrompt(m)) {
+			// A user-invoked skill is the user's own turn. An agent message is a user turn
+			// authored by that agent: never tool output, never developer or system authority.
+			const ircIncoming = m.customType === "irc:incoming";
+			if (ircIncoming || isUserInvokedSkillPrompt(m)) {
 				return [
 					{
 						role: "user",
 						content: customMessageContentToLlmContent(m.content),
-						attribution: "user",
+						attribution: ircIncoming ? "agent" : "user",
 						timestamp: m.timestamp,
 					},
 				];
+			}
+			// A spoken request: the model sees how its answer will reach the user; transcripts keep the request alone.
+			if (m.customType === LIVE_DELEGATION_MESSAGE_TYPE && typeof m.content === "string") {
+				const converted = convertMessageToLlm({
+					...m,
+					content: prompt.render(voiceRequestTemplate, { request: m.content }),
+				});
+				return converted ? [converted] : [];
 			}
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;
@@ -1221,30 +1259,74 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 			if (userInterrupted && !interruptedNext && source.content.length === 0 && m.requestControls === undefined) {
 				return [];
 			}
-			const converted = convertMessageToLlm(canonicalizeXdToolCallNames(source));
+			const converted = convertMessageToLlm(source);
 			return converted ? [converted] : [];
 		}
 		case "branchSummary":
 		case "compactionSummary":
 		case "user":
-		case "developer": {
+		case "developer":
+		case "toolResult": {
 			// Core roles share one transformer with agent-core —
 			// duplicating them here is how snapcompact frames once
 			// silently fell off the provider request.
 			const converted = convertMessageToLlm(m);
 			return converted ? [converted] : [];
 		}
-		case "toolResult": {
-			// Same pre-canonicalization history as `canonicalizeXdToolCallNames`;
-			// Gemini replays the result under this name.
-			const toolName = stripXdUrlPrefix(m.toolName);
-			const converted = convertMessageToLlm(toolName === m.toolName ? m : { ...m, toolName });
-			return converted ? [converted] : [];
-		}
 		default:
 			m satisfies never;
 			return [];
 	}
+}
+
+const NO_LLM_MESSAGES: readonly Message[] = [];
+
+/** Spoken-request state carried through one history conversion by {@link convertMessageAt}. */
+interface VoiceScope {
+	/** A converted spoken request (`live-delegation`) no live-ended notice has closed yet. */
+	open: boolean;
+}
+
+/** A prompt the user wrote: typed, a `/skill:` invocation, or a collab peer's prompt; never agent-sent or synthetic. */
+function isUserWrittenPrompt(m: AgentMessage): boolean {
+	if (m.role === "user") return m.attribution !== "agent" && m.synthetic !== true;
+	return m.role === "custom" && !m.excludeFromContext && isUserTurnInitiator(m);
+}
+
+/** Stamp new written input at admission, not during conversion: replay cannot consult a live controller. */
+export function markDuringLiveCall(m: AgentMessage): void {
+	if (!isUserWrittenPrompt(m)) return;
+	if (m.role === "user") m.duringLiveCall = true;
+	else if (m.role === "custom") m.details = { ...(isRecord(m.details) ? m.details : {}), duringLiveCall: true };
+}
+
+/** Change to the spoken-answer scope; `undefined` leaves the preceding scope intact. */
+export function liveVoiceScopeChange(m: AgentMessage): boolean | undefined {
+	if (m.role === "compactionSummary") return m.liveVoiceOpen;
+	if (m.role === "custom" && !m.excludeFromContext) {
+		if (m.customType === LIVE_DELEGATION_MESSAGE_TYPE) return true;
+		if (m.customType === LIVE_ENDED_MESSAGE_TYPE) return false;
+	}
+	if (!isUserWrittenPrompt(m)) return undefined;
+	const inCall =
+		m.role === "user"
+			? m.duringLiveCall
+			: m.role === "custom" && isRecord(m.details) && m.details.duringLiveCall === true;
+	return inCall ? undefined : false;
+}
+
+/** The notice that the live voice call is over, placed right before the user's prompt `next`. */
+function liveEndedNotice(next: AgentMessage): Message | undefined {
+	const notice = convertMessageToLlm({
+		role: "custom",
+		customType: LIVE_ENDED_MESSAGE_TYPE,
+		content: prompt.render(liveEndedTemplate),
+		display: false,
+		attribution: "agent",
+		timestamp: next.timestamp,
+	});
+	if (notice) copyPerCallContextMessage(notice, next);
+	return notice;
 }
 
 /**
@@ -1257,10 +1339,33 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 function convertMessageAt(
 	messages: AgentMessage[],
 	index: number,
+	includeInterruptedThinking: boolean,
+	voice: VoiceScope,
 	convert: (m: AgentMessage, interruptedNext: boolean) => Message[],
-): Message[] {
+): readonly Message[] {
 	const m = messages[index];
-	return convert(m, m.role === "assistant" && followedByInterruptedThinking(messages, index));
+	// Check the assistant's original neighbor even when the reader cannot see
+	// the quote: that marker still requires stripping the incomplete run.
+	if (m.role === "assistant") {
+		const next = messages[index + 1];
+		return convert(m, next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE);
+	}
+	if (!includeInterruptedThinking && m.role === "custom" && m.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) {
+		return NO_LLM_MESSAGES;
+	}
+	const change = liveVoiceScopeChange(m);
+	if (change !== undefined) {
+		const wasOpen = voice.open;
+		voice.open = change;
+		if (m.role === "custom" && m.customType === LIVE_ENDED_MESSAGE_TYPE) {
+			// A saved notice with no open scope would repeat one already sent.
+			if (!wasOpen) return NO_LLM_MESSAGES;
+		} else if (wasOpen && !change) {
+			const notice = liveEndedNotice(m);
+			if (notice) return [notice, ...convert(m, false)];
+		}
+	}
+	return convert(m, false);
 }
 
 /** A converted viewer message and its position in the source and converted histories. */
@@ -1275,22 +1380,30 @@ export interface ContextViewMessage {
  * and array conversion caches. Steering messages show the envelope
  * {@link wrapSteeringForModel} sends (sharing its wrapper cache); it maps
  * one-to-one, so source indices hold. Mirrors the {@link convertToLlm} loop
- * through {@link convertMessageAt}, then drops API-level provider refusals
- * like the send path's `filterProviderReplayMessages`, since they are never
- * replayed.
+ * through {@link convertMessageAt}, then applies the send path's replay policy
+ * (`toProviderReplayMessage`): provider refusals are dropped and provider-error
+ * tool placeholders lose the provider's error text.
  *
  * Kept separate from `convertToLlm` because the viewer needs source indices:
  * reporting them from `convertToLlm` would add a per-message callback and
  * disable its cache shortcuts, a cost every request would pay even when
  * `/context` is never opened.
  */
-export function convertMessagesForContextView(messages: AgentMessage[]): ContextViewMessage[] {
+export function convertMessagesForContextView(messages: AgentMessage[], model?: Model): ContextViewMessage[] {
 	const modelMessages = wrapSteeringForModel(messages);
+	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
 	const result: ContextViewMessage[] = [];
+	const voice: VoiceScope = { open: false };
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
-		for (const message of convertMessageAt(modelMessages, sourceIndex, convertOne)) {
-			if (message.role === "assistant" && isProviderRefusalMessage(message)) continue;
-			result.push({ message, sourceIndex, convertedIndex: result.length });
+		for (const message of convertMessageAt(
+			modelMessages,
+			sourceIndex,
+			includeInterruptedThinking,
+			voice,
+			convertOne,
+		)) {
+			const replay = toProviderReplayMessage(message);
+			if (replay) result.push({ message: replay, sourceIndex, convertedIndex: result.length });
 		}
 	}
 	return result;
@@ -1314,6 +1427,7 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
 
 /**
  * Transform AgentMessages (including custom types) to LLM-compatible Messages.
+ * A saved interrupted-thinking quote replays only for a known, eligible reader.
  *
  * This is used by:
  * - Agent's transormToLlm option (for prompt calls and queued messages)
@@ -1330,17 +1444,21 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
  * {@link convertMessageAt}; it stays separate so the index mapping `/context`
  * needs adds no cost here.
  */
-export function convertToLlm(messages: AgentMessage[]): Message[] {
+export function convertToLlm(messages: AgentMessage[], model?: Model): Message[] {
 	const len = messages.length;
+	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
 	const memo = convertArrayCache.get(messages);
-	const sameGeneration = memo !== undefined && memo.generation === convertGeneration;
+	const reusable =
+		memo !== undefined &&
+		memo.generation === convertGeneration &&
+		memo.includeInterruptedThinking === includeInterruptedThinking;
 	const tail = len > 0 ? messages[len - 1] : undefined;
 
 	// Exact-repeat: same array, same length, same trailing identity → reuse the
 	// outer array. The tail-identity check rejects the streaming snapshot swap
 	// (partial → settled trailing keeps array identity/length but mints a fresh
 	// tail), so a settled tail never reads a stale mid-stream fragment.
-	if (sameGeneration && memo.length === len && tail === memo.tail) {
+	if (reusable && memo.length === len && tail === memo.tail) {
 		return memo.output;
 	}
 
@@ -1353,8 +1471,9 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	// array while swapping earlier identities, forcing a full rebuild.
 	let out: Message[];
 	let start: number;
+	const voice: VoiceScope = { open: false };
 	if (
-		sameGeneration &&
+		reusable &&
 		len > memo.length &&
 		memo.length > 0 &&
 		messages[memo.length - 1] === memo.tail &&
@@ -1362,6 +1481,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	) {
 		out = memo.output.slice(0, memo.prefixOutputLen);
 		start = memo.length - 1;
+		voice.open = memo.prefixVoiceOpen;
 	} else {
 		out = [];
 		start = 0;
@@ -1370,9 +1490,13 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	// Output length contributed by messages[0 .. len-1), captured when the loop
 	// reaches the final index so the next growth can reuse this prefix.
 	let prefixOutputLen = 0;
+	let prefixVoiceOpen = false;
 	for (let i = start; i < len; i++) {
-		if (i === len - 1) prefixOutputLen = out.length;
-		const fragment = convertMessageAt(messages, i, convertOneCached);
+		if (i === len - 1) {
+			prefixOutputLen = out.length;
+			prefixVoiceOpen = voice.open;
+		}
+		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convertOneCached);
 		for (const msg of fragment) out.push(msg);
 	}
 	if (len === 0) prefixOutputLen = 0;
@@ -1381,10 +1505,12 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	// so a prior caller holding the previous memo output never sees it grow.
 	convertArrayCache.set(messages, {
 		generation: convertGeneration,
+		includeInterruptedThinking,
 		length: len,
 		output: out,
 		tail,
 		prefixOutputLen,
+		prefixVoiceOpen,
 	});
 	return out;
 }

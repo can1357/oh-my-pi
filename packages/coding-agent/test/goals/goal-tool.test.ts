@@ -1,327 +1,157 @@
-import { describe, expect, it, vi } from "bun:test";
-import { completionBudgetReport, GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
-import type { GoalModeState, GoalTokenUsage } from "@oh-my-pi/pi-coding-agent/goals/state";
-import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import { describe, expect, it } from "bun:test";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
+import { GoalTool, type GoalToolInput } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 
-function createUsage(overrides: Partial<GoalTokenUsage> = {}): GoalTokenUsage {
+function goalState(goal: Partial<Goal> = {}, enabled = goal.status !== "paused"): GoalModeState {
 	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		...overrides,
-	};
-}
-
-function createGoal(overrides: Partial<Goal> = {}): Goal {
-	return {
-		id: "goal-1",
-		objective: "Ship it",
-		status: "active",
-		tokenBudget: undefined,
-		tokensUsed: 0,
-		timeUsedSeconds: 0,
-		createdAt: 0,
-		updatedAt: 0,
-		...overrides,
-	};
-}
-
-function cloneState(state: GoalModeState | undefined): GoalModeState | undefined {
-	return state ? { ...state, goal: { ...state.goal } } : undefined;
-}
-
-function createToolSession(overrides: Partial<ToolSession>): ToolSession {
-	return overrides as ToolSession;
-}
-
-function createRuntimeHarness(initialState?: GoalModeState) {
-	let state = cloneState(initialState);
-	const runtime = new GoalRuntime({
-		getState: () => cloneState(state),
-		setState: next => {
-			state = cloneState(next);
+		enabled,
+		mode: "active",
+		goal: {
+			id: "goal-1",
+			objective: "Ship it",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 0,
+			updatedAt: 0,
+			...goal,
 		},
-		getCurrentUsage: () => createUsage(),
+	};
+}
+
+/** GoalTool wired to a real GoalRuntime over in-memory state. */
+function createToolHarness(initialState?: GoalModeState) {
+	let state = structuredClone(initialState);
+	const getState = () => structuredClone(state);
+	const runtime = new GoalRuntime({
+		getState,
+		setState: next => {
+			state = structuredClone(next);
+		},
+		getCurrentUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
 		emit: async () => {},
-		persist: (_mode, _state) => {},
-		sendHiddenMessage: async _message => {},
+		persist: () => {},
+		sendHiddenMessage: async () => {},
 		now: () => 0,
 	});
-	return {
-		runtime,
-		getState: () => cloneState(state),
-	};
+	const tool = new GoalTool({ getGoalRuntime: () => runtime, getGoalModeState: getState } as ToolSession);
+	return { tool, runtime, getState };
 }
 
 describe("GoalTool", () => {
-	it("routes create/get/complete operations and returns completion budget details", async () => {
-		const createGoalState: GoalModeState = {
-			enabled: true,
-			mode: "active",
-			goal: createGoal({ objective: "Create route", tokenBudget: 10 }),
-		};
-		const getGoalState: GoalModeState = {
-			enabled: true,
-			mode: "active",
-			goal: createGoal({ objective: "Get route", tokensUsed: 4, tokenBudget: 10 }),
-		};
-		const completedGoal = createGoal({
-			objective: "Complete route",
-			status: "complete",
-			tokensUsed: 7,
-			timeUsedSeconds: 3,
-			tokenBudget: 10,
-		});
-		const runtime = {
-			createGoal: vi.fn(async () => createGoalState),
-			completeGoalFromTool: vi.fn(async () => completedGoal),
-		};
-		const getGoalModeState = vi.fn(() => getGoalState);
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => runtime as unknown as GoalRuntime,
-				getGoalModeState,
-			}),
-		);
+	it("creates a goal from the trimmed objective and requested budget", async () => {
+		const h = createToolHarness();
+		const created = await h.tool.execute("call", { op: "create", objective: "  Create route  ", token_budget: 10 });
 
-		const created = await tool.execute("call-create", {
-			op: "create",
-			objective: "  Create route  ",
-			token_budget: 10,
-		});
-		expect(runtime.createGoal).toHaveBeenCalledWith({ objective: "Create route", tokenBudget: 10 });
 		expect(created.details).toMatchObject({
 			op: "create",
-			goal: createGoalState.goal,
+			goal: { objective: "Create route", tokenBudget: 10, status: "active" },
 			remainingTokens: 10,
 			completionBudgetReport: null,
 		});
+		expect(h.getState()).toMatchObject({ enabled: true, goal: { objective: "Create route" } });
+	});
 
-		const fetched = await tool.execute("call-get", { op: "get", objective: undefined, token_budget: undefined });
-		expect(getGoalModeState).toHaveBeenCalledTimes(1);
-		expect(fetched.details).toMatchObject({
-			op: "get",
-			goal: getGoalState.goal,
-			remainingTokens: 6,
-			completionBudgetReport: null,
-		});
-		expect(runtime.completeGoalFromTool).not.toHaveBeenCalled();
+	it("completes with the budget report and flips state to exiting with enabled cleared (fix #1)", async () => {
+		const h = createToolHarness(
+			goalState({ objective: "Complete route", tokensUsed: 7, timeUsedSeconds: 3, tokenBudget: 10 }),
+		);
+		const report =
+			"Goal achieved. Report final budget usage to the user: tokens used: 7 of 10; time used: 3 seconds.";
 
-		const completed = await tool.execute("call-complete", {
-			op: "complete",
-			objective: undefined,
-			token_budget: undefined,
-		});
-		expect(runtime.completeGoalFromTool).toHaveBeenCalledTimes(1);
-		expect(completed.details).toMatchObject({
-			op: "complete",
-			goal: completedGoal,
-			remainingTokens: 3,
-			completionBudgetReport: completionBudgetReport(completedGoal),
-		});
+		const completed = await h.tool.execute("call", { op: "complete" });
+
+		expect(completed.details).toMatchObject({ op: "complete", remainingTokens: 3, completionBudgetReport: report });
 		expect(completed.content[0]).toEqual({
 			type: "text",
-			text: "Goal: Complete route\nStatus: complete\nTokens: 7 used / 10 budget\nRemaining tokens: 3\n\nGoal achieved. Report final budget usage to the user: tokens used: 7 of 10; time used: 3 seconds.",
+			text: `Goal: Complete route\nStatus: complete\nTokens: 7 used / 10 budget\nRemaining tokens: 3\n\n${report}`,
 		});
-	});
-
-	it("rejects create when a goal already exists", async () => {
-		const harness = createRuntimeHarness({
-			enabled: true,
-			mode: "active",
-			goal: createGoal({ objective: "Existing" }),
-		});
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		await expect(
-			tool.execute("call-create", { op: "create", objective: "New goal", token_budget: 10 }),
-		).rejects.toThrow("cannot create a new goal because this session already has a goal");
-	});
-
-	it("rejects complete when no goal is active", async () => {
-		const harness = createRuntimeHarness();
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		await expect(
-			tool.execute("call-complete", { op: "complete", objective: undefined, token_budget: undefined }),
-		).rejects.toThrow("cannot complete goal because no goal is active");
-	});
-
-	it("rejects op=create when the objective is missing or only whitespace", async () => {
-		const harness = createRuntimeHarness();
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		await expect(
-			tool.execute("call-empty", { op: "create", objective: "   \t\n", token_budget: undefined }),
-		).rejects.toThrow("objective is required when op=create");
-		expect(harness.getState()).toBeUndefined();
-	});
-
-	it("rejects op=create when the token_budget is zero or negative", async () => {
-		const harness = createRuntimeHarness();
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		await expect(tool.execute("call-zero", { op: "create", objective: "Ship it", token_budget: 0 })).rejects.toThrow(
-			"token_budget must be a positive integer when provided",
-		);
-		await expect(tool.execute("call-neg", { op: "create", objective: "Ship it", token_budget: -5 })).rejects.toThrow(
-			"token_budget must be a positive integer when provided",
-		);
-		expect(harness.getState()).toBeUndefined();
-	});
-
-	it("flips state to exiting and clears enabled when op=complete succeeds (fix #1)", async () => {
-		const harness = createRuntimeHarness();
-		await harness.runtime.createGoal({ objective: "Ship the release", tokenBudget: 100 });
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		const result = await tool.execute("call-complete", {
-			op: "complete",
-			objective: undefined,
-			token_budget: undefined,
-		});
-
-		expect(result.details).toMatchObject({ op: "complete" });
-		const after = harness.getState();
-		expect(after?.enabled).toBe(false);
-		expect(after?.mode).toBe("exiting");
-		expect(after?.reason).toBe("completed");
-		expect(after?.goal.status).toBe("complete");
-	});
-
-	it("completes a paused goal (enabled=false) — was broken before fix", async () => {
-		const harness = createRuntimeHarness({
-			enabled: false,
-			mode: "active",
-			goal: createGoal({ objective: "Paused work", status: "paused" }),
-		});
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		const result = await tool.execute("call-complete", {
-			op: "complete",
-			objective: undefined,
-			token_budget: undefined,
-		});
-		expect(result.details?.goal?.status).toBe("complete");
-		expect(harness.getState()?.goal.status).toBe("complete");
-	});
-
-	it("allows create after previous goal is complete", async () => {
-		const harness = createRuntimeHarness({
+		expect(h.getState()).toMatchObject({
 			enabled: false,
 			mode: "exiting",
 			reason: "completed",
-			goal: createGoal({ status: "complete" }),
+			goal: { status: "complete" },
 		});
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		const result = await tool.execute("call-create", {
-			op: "create",
-			objective: "Next goal",
-			token_budget: undefined,
-		});
-		expect(result.details?.goal?.objective).toBe("Next goal");
-		expect(result.details?.goal?.status).toBe("active");
 	});
 
-	it("op=get returns a paused goal even when enabled=false", async () => {
-		const harness = createRuntimeHarness({
-			enabled: false,
-			mode: "active",
-			goal: createGoal({ status: "paused" }),
-		});
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		const result = await tool.execute("call-get", { op: "get", objective: undefined, token_budget: undefined });
-		expect(result.details?.goal?.status).toBe("paused");
-		expect(result.details?.goal?.objective).toBe("Ship it");
+	it.each<[string, GoalModeState | undefined, GoalToolInput, string]>([
+		[
+			"create when a goal already exists",
+			goalState({ objective: "Existing" }),
+			{ op: "create", objective: "New goal", token_budget: 10 },
+			"cannot create a new goal because this session already has a goal",
+		],
+		["complete with no goal", undefined, { op: "complete" }, "cannot complete goal because no goal is active"],
+		[
+			"create with a whitespace objective",
+			undefined,
+			{ op: "create", objective: "   \t\n" },
+			"objective is required when op=create",
+		],
+		...[0, -5].map((budget): [string, undefined, GoalToolInput, string] => [
+			`create with token_budget ${budget}`,
+			undefined,
+			{ op: "create", objective: "Ship it", token_budget: budget },
+			"token_budget must be a positive integer when provided",
+		]),
+	])("rejects %s without changing state", async (_name, initial, params, error) => {
+		const h = createToolHarness(initial);
+		await expect(h.tool.execute("call", params)).rejects.toThrow(error);
+		expect(h.getState()).toEqual(initial);
 	});
 
-	it("op=resume re-activates a paused goal", async () => {
-		const harness = createRuntimeHarness({
-			enabled: false,
-			mode: "active",
-			goal: createGoal({ status: "paused" }),
-		});
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
+	it.each<[string, GoalModeState, GoalToolInput, Goal["status"], Partial<GoalModeState> | undefined, boolean | null]>([
+		[
+			"complete finishes a paused goal",
+			goalState({ status: "paused" }),
+			{ op: "complete" },
+			"complete",
+			{ enabled: false },
+			null,
+		],
+		[
+			"create is allowed after the previous goal completed",
+			{ ...goalState({ status: "complete" }, false), mode: "exiting", reason: "completed" },
+			{ op: "create", objective: "Next goal" },
+			"active",
+			{ enabled: true, goal: expect.objectContaining({ objective: "Next goal" }) },
+			null,
+		],
+		[
+			"get returns a paused goal even when disabled",
+			goalState({ status: "paused" }),
+			{ op: "get" },
+			"paused",
+			{ enabled: false },
+			null,
+		],
+		["pause stops continuation", goalState(), { op: "pause" }, "paused", { enabled: false }, false],
+		[
+			"resume re-activates a paused goal",
+			goalState({ status: "paused" }),
+			{ op: "resume" },
+			"active",
+			{ enabled: true },
+			true,
+		],
+		["drop clears goal state", goalState(), { op: "drop" }, "dropped", undefined, null],
+	])("op %s", async (_name, initial, params, status, after, continues) => {
+		const h = createToolHarness(initial);
+		const result = await h.tool.execute("call", params);
 
-		const result = await tool.execute("call-resume", { op: "resume", objective: undefined, token_budget: undefined });
-		expect(result.details?.op).toBe("resume");
-		expect(result.details?.goal?.status).toBe("active");
-		expect(harness.getState()?.enabled).toBe(true);
-	});
-
-	it("op=drop clears goal state", async () => {
-		const harness = createRuntimeHarness({
-			enabled: true,
-			mode: "active",
-			goal: createGoal({ objective: "Drop me" }),
-		});
-		const tool = new GoalTool(
-			createToolSession({
-				getGoalRuntime: () => harness.runtime,
-				getGoalModeState: () => harness.getState(),
-			}),
-		);
-
-		const result = await tool.execute("call-drop", { op: "drop", objective: undefined, token_budget: undefined });
-		expect(result.details?.op).toBe("drop");
-		expect(result.details?.goal?.status).toBe("dropped");
-		expect(harness.getState()).toBeUndefined();
+		expect(result.details).toMatchObject({ op: params.op, goal: { status } });
+		if (after) expect(h.getState()).toMatchObject({ ...after, goal: { status, ...after.goal } });
+		else expect(h.getState()).toBeUndefined();
+		if (continues !== null) expect(h.runtime.buildContinuationPrompt() !== undefined).toBe(continues);
 	});
 
 	it("auto-approves every op in write mode; always-ask prompts only for goal changes (#14368)", () => {
-		const tool = new GoalTool(createToolSession({}));
-		for (const op of ["get", "create", "complete", "resume", "drop"]) {
+		const tool = new GoalTool({} as ToolSession);
+		for (const op of ["get", "create", "complete", "pause", "resume", "drop"]) {
 			expect(resolveApproval(tool, { op }, "write").policy).toBe("allow");
 			expect(resolveApproval(tool, { op }, "always-ask").policy).toBe(op === "get" ? "allow" : "prompt");
 		}

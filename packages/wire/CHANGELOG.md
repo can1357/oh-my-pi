@@ -2,6 +2,65 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added the TSP `actions.swipe` prop. Dragging a node past the threshold toward a side that has an action throws the node off in that direction and sends that action.
+- Added `TspPickerMark.blob`, a square picture that a picker mark shows in place of its icon and initials.
+- Added the TSP picker option `flow: "up"` for `bar` searches, which lists entries upward from the bar with the first item in the bottom row. Also added the `completion` option: the text appended to the query when the selected item is accepted, shown dimmed after the query in the bar.
+- Added `open` and `reveal` on agent rows to unfold a row inline as a thread, and `status` on `md` marks for fleet mention chips.
+- Added the Tape timeline. An `omp.tape` column (`start`, `now`, `follow`) holds `omp.tape.lane` columns (`ref`, `name`, `kind`, `status`, `meta`), and each lane holds `omp.tape.span` rows (`t0`, `t1`, `state` of `run`/`ok`/`err`, `label`, `target`).
+- Added `hub` on `omp.tray`. For hosts that don't show a tray, an `agents.open` action on the tray opens the agent hub.
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- Added the TSP `meter` style `wave`, which uses animated bars to show live voice or audio levels.
+- Added the TSP picker’s `bar` search mode, which shows a search field beside the list and renders `scopes` as buttons that emit a `scope` action with the selected value. The picker’s caret `anchor` now accepts a `query` range (`[from, to]`) so users can see and edit the anchored query in the search bar instead of the editor.
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added the TSP `annotate` image action, including its `change` event for delivering the annotated picture.
+- Added shared collab link support for generating, formatting, parsing, and normalizing relay-based collaboration links.
+
+## [19.2.0] - 2026-11-25
+
+### Added
+
+- Added a TSP checkout event to indicate when a pane displays its checkout view.
+- Added a waiting state for agent tray cards when an agent is running but waiting on its own agents or jobs.
+- Extended the TSP toggle event to support the open state used by menus and selectable controls, including the selected item ID when available.
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Added `toolIntentLabel` for displaying the brief prefix of a structured tool-call intent.
+- Added clickable shell-command steps with output selection and visual highlighting of the currently displayed step.
+- Added a terminal `features` event for notifying clients when terminal settings change.
+- Added collaboration guest support for resuming sessions and delivering queued messages, plus `followUp` prompts.
+
+## [19.0.0] - 2026-11-18
+
+### Added
+
+- Added tray state and interaction properties, including focus, peek, quiet, main status, item references, card status and actions, and event state.
+- Added layout transition properties to nodes for coordinating layout animations.
+- Added support for folding a dock composer into its compact row.
+
+## [18.22.0] - 2026-11-16
+
+### Added
+
+- Added optional picker icons for tooltips and accessible names, plus an option to control the placement of the search interface.
+- Added buttons, menu, and document component kinds, including menu-row action state changes and document text editing, commenting, and uncommenting events.
+
+## [18.18.6] - 2026-11-09
+
 ### Added
 
 - `actions.hold` (`TspMenuEntry[]`): what a long press on a touch screen offers, beside `actions.menu`; and `toast`'s `action` / `label` props for a button on the toast

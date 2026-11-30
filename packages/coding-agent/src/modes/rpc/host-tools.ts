@@ -1,8 +1,8 @@
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { type HostRequestHandlers, registerHostRequest } from "./host-request";
 import { applyToolProxy } from "../../extensibility/tool-proxy";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type {
 	RpcHostToolCallRequest,
@@ -11,12 +11,11 @@ import type {
 	RpcHostToolResult,
 	RpcHostToolUpdate,
 } from "./rpc-types";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
 type RpcHostToolOutput = (frame: RpcHostToolCallRequest | RpcHostToolCancelRequest) => void;
 
-type PendingHostToolCall = {
-	resolve: (result: AgentToolResult<unknown>) => void;
-	reject: (error: Error) => void;
+type PendingHostToolCall = HostRequestHandlers<AgentToolResult<unknown>> & {
 	onUpdate?: AgentToolUpdateCallback<unknown>;
 };
 
@@ -136,43 +135,15 @@ export class RpcHostToolBridge {
 			return Promise.reject(this.#closedError);
 		}
 
-		const id = Snowflake.next() as string;
-		const { promise, resolve, reject } = Promise.withResolvers<AgentToolResult<unknown>>();
-		let settled = false;
-
-		const cleanup = () => {
-			signal?.removeEventListener("abort", onAbort);
-			this.#pendingCalls.delete(id);
-		};
-
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			this.#output({
-				type: "host_tool_cancel",
-				id: Snowflake.next() as string,
-				targetId: id,
-			});
-			reject(new Error(`Host tool "${definition.name}" was aborted`));
-		};
-
-		signal?.addEventListener("abort", onAbort, { once: true });
-		this.#pendingCalls.set(id, {
-			resolve: result => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				resolve(result);
+		const { id, promise } = registerHostRequest<AgentToolResult<unknown>, PendingHostToolCall>(
+			this.#pendingCalls,
+			signal,
+			handlers => ({ ...handlers, onUpdate }),
+			targetId => {
+				this.#output({ type: "host_tool_cancel", id: Snowflake.next() as string, targetId });
+				return new Error(`Host tool "${definition.name}" was aborted`);
 			},
-			reject: error => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(error);
-			},
-			onUpdate,
-		});
+		);
 
 		this.#output({
 			type: "host_tool_call",

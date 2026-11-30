@@ -32,7 +32,7 @@ import {
 	trailingOutsidePreservedPlaceholderChunk,
 	transformOutsidePlaceholdersTracked,
 } from "./placeholder-scan";
-import { compileSecretRegex } from "./regex";
+import { advanceRegexAfterEmptyMatch, compileSecretRegex, requiredLiteral } from "./regex";
 import { RegistryRevision, TrackedMap, TrackedSet } from "./registry-revision";
 import {
 	ensureDistinctReplacement,
@@ -68,8 +68,20 @@ interface CompiledRegexEntry {
 	mode: "obfuscate" | "replace";
 	replacement?: string;
 	friendlyName?: string;
-	/** Pre-folded probes (lower-cased when the regex is case-insensitive); null = always scan. */
-	probes: readonly string[] | null;
+	/** Gate from `literalPrefixes`, checked before every scan of this entry; null = always scan. */
+	probe: RegExp | null;
+	/**
+	 * Literals one of which every match contains: `literalPrefixes`, else the
+	 * one {@link requiredLiteral} reads from the pattern; null = none known.
+	 */
+	scanProbes: readonly string[] | null;
+	/**
+	 * Finds any of `scanProbes`. Exact only before running the regex on that
+	 * same text, as value collection does: redaction matches a
+	 * placeholder-expanded view, where an expanded secret can supply the
+	 * literal, so it is gated by `probe` alone.
+	 */
+	scanProbe: RegExp | null;
 	ignoreCase: boolean;
 }
 
@@ -78,6 +90,25 @@ interface RegexMatchSpan {
 	entry: number;
 	start: number;
 	end: number;
+}
+
+/** A regex-entry match found by `#collectRegexMatches`, with how it relates to placeholders in the text. */
+interface CollectedRegexMatch {
+	start: number;
+	end: number;
+	value: string;
+	canonicalValue: string;
+	scanMatchLength: number;
+	recursive: boolean;
+	preserveGeneratedPlaceholders: boolean;
+	preserveInputPlaceholders: boolean;
+	inputPlaceholderOutside: string;
+	inputPlaceholderOutsideIndependentlyMatches: boolean;
+	inputPlaceholderOutsideStart: number;
+	inputPlaceholderOutsideChunkCount: number;
+	inputPlaceholderInnerIndependentlyMatches: boolean;
+	defaultReplacement: string | undefined;
+	scanContext: RegexMatchContext;
 }
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue | undefined };
@@ -90,16 +121,39 @@ const NON_ASCII_RE = /[^\x00-\x7F]/;
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
 
-/** Per-string results reused within one {@link SecretObfuscator.batch}. */
+/** Distinct shared-values contents remembered at once; see `#sharedEpoch`. */
+const MAX_SHARED_EPOCHS = 64;
+
+/**
+ * Batches a {@link TextScan} may sit unread before it is dropped. A request
+ * runs a few batches over the same history, so history texts stay cached
+ * while texts that left the context are released.
+ */
+const SCAN_RETENTION_BATCHES = 8;
+
+/**
+ * Per-string results reused across {@link SecretObfuscator.batch} calls. Each
+ * field records what it depends on, so a registry write invalidates only what
+ * it can change.
+ */
 interface TextScan {
-	/** Registry revision the entry was computed under; stale entries are recomputed. */
-	revision: number;
+	/** Batch that last read this entry; idle entries are swept. */
+	batch: number;
 	/** Regex values in the raw text (a pure function of the text: regex entries never change). */
 	initialValues: readonly string[];
+	/** Literal-mapping version `literalFree` was computed under. */
+	literalVersion: number;
 	/** No configured literal and no `$$` occurs (depends on the literal mappings). */
 	literalFree: boolean;
+	/** Registry revision `collectedValues` was computed under. */
+	collectedRevision: number;
 	/** Standalone collection result, i.e. after replace simulation; filled on first use. */
 	collectedValues: readonly string[] | undefined;
+	/** Registry revision and shared-values epoch `output` was computed under. */
+	outputRevision: number;
+	outputEpoch: number;
+	/** Last {@link SecretObfuscator.obfuscate} result for this text. */
+	output: string | undefined;
 }
 
 interface RegexScanMemo {
@@ -120,8 +174,48 @@ interface RegexScanMemo {
  */
 function buildLiteralDetector(literals: readonly string[], flags?: string): RegExp | undefined {
 	if (literals.length === 0) return undefined;
-	const sorted = [...new Set(literals)].sort((a, b) => b.length - a.length);
-	return new RegExp(sorted.map(literal => RegExp.escape(literal)).join("|"), flags);
+	return new RegExp(literalTrie(literals.map(literal => [...literal])), flags);
+}
+
+/**
+ * Alternation of code-point sequences with shared prefixes factored out, so
+ * the engine compares a common prefix (`SECRET_1`, `SECRET_2`, …) once per
+ * position instead of once per literal. A sequence that ends where others
+ * continue makes them redundant for an existence test, so they are dropped.
+ */
+function literalTrie(words: readonly string[][]): string {
+	const branches = new Map<string, string[][]>();
+	for (const word of words) {
+		if (word.length === 0) return "";
+		const rest = branches.get(word[0]!);
+		if (rest === undefined) branches.set(word[0]!, [word.slice(1)]);
+		else rest.push(word.slice(1));
+	}
+	const alternatives: string[] = [];
+	for (const [head, rests] of branches) {
+		const tail = rests.length === 1 ? RegExp.escape(rests[0]!.join("")) : literalTrie(rests);
+		alternatives.push(RegExp.escape(head) + (tail === "" || rests.length === 1 ? tail : `(?:${tail})`));
+	}
+	return alternatives.join("|");
+}
+
+function isUnicode(regex: RegExp): boolean {
+	return regex.unicode || regex.unicodeSets;
+}
+
+/**
+ * `probes` when a literal search can gate `regex`: always for a
+ * case-sensitive entry; for a case-insensitive one only when every probe is
+ * ASCII, where an `i`/`iu` search finds every case variant the entry itself
+ * can match. Null means the entry is always scanned.
+ */
+function gateableProbes(regex: RegExp, probes: readonly string[]): readonly string[] | null {
+	return regex.ignoreCase && probes.some(probe => NON_ASCII_RE.test(probe)) ? null : probes;
+}
+
+/** One search for any of `probes`, in `regex`'s case mode. */
+function probeDetector(regex: RegExp, probes: readonly string[]): RegExp {
+	return buildLiteralDetector(probes, regex.ignoreCase ? (isUnicode(regex) ? "iu" : "i") : undefined)!;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -132,11 +226,11 @@ function buildLiteralDetector(literals: readonly string[], flags?: string): RegE
  * Invariant: every piece of state redaction reads either never changes after
  * construction (regex entries, a readonly field of a readonly array) or lives
  * in a collection bound to `#revision` (`TrackedMap`, `TrackedSet`,
- * `SecretValueSet` with a revision), whose writes bump it. The short-lived
- * reuse inside one batch or call (per-string scans, the regex scan memo,
- * sorted literal caches) is keyed by `#revision.value`, so a mint partway
- * through can never leave a stale result in use. No redaction result is kept
- * across batches.
+ * `SecretValueSet` with a revision), whose writes bump it. Every reused result
+ * (per-string scans and `obfuscate` outputs across batches, the regex scan
+ * memo, sorted literal caches) is keyed by `#revision.value` or by the
+ * narrower version it depends on, so a mint partway through can never leave a
+ * stale result in use.
  */
 export class SecretObfuscator {
 	/** Registry version; see the class invariant. Declared first: the tracked fields below bind to it. */
@@ -204,14 +298,19 @@ export class SecretObfuscator {
 
 	/** Probes of case-sensitive probed regex entries. */
 	readonly #rawProbes: readonly string[];
-	/** Matches any probe of a case-sensitive / case-insensitive (folded) probed regex entry; undefined when there are none. */
-	#rawProbeDetector: RegExp | undefined;
-	#foldedProbeDetector: RegExp | undefined;
-	/** `i`-flag form of the folded probes, set only when every folded probe is ASCII; see {@link #foldedProbeHit}. */
-	#asciiFoldedProbeDetector: RegExp | undefined;
+	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
+	readonly #rawProbeDetector: RegExp | undefined;
+	readonly #caselessProbeDetector: RegExp | undefined;
 
-	/** Per-string scan results of the {@link batch} in progress, if any; dropped when it ends. */
-	#batchScans: Map<string, TextScan> | undefined;
+	/** Per-string results kept across batches; only read and written while a {@link batch} is open. */
+	readonly #scans = new Map<string, TextScan>();
+	/** Whether a {@link batch} is open. */
+	#inBatch = false;
+	/** Outermost batches started so far; stamps {@link TextScan.batch}. */
+	#batchCount = 0;
+	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
+	readonly #epochByContent = new Map<string, number>();
+	#epochCount = 0;
 
 	/** Placeholder ranges and expanded scan view of the last text `#collectRegexMatches` scanned. */
 	#lastRegexScan: RegexScanMemo | undefined;
@@ -275,33 +374,37 @@ export class SecretObfuscator {
 				) {
 					continue;
 				}
-				const ignoreCase = regex.ignoreCase;
 				const prefixes = entry.literalPrefixes;
 				// An empty list would skip everything; treat it like "no metadata".
-				const probes =
+				const declared =
 					prefixes !== undefined && prefixes.length > 0 && prefixes.every(prefix => prefix.length > 0)
-						? prefixes.map(prefix => (ignoreCase ? prefix.toLowerCase() : prefix))
+						? gateableProbes(regex, prefixes)
 						: null;
+				const derived = declared === null ? requiredLiteral(regex) : undefined;
+				const scanProbes = derived === undefined ? declared : gateableProbes(regex, [derived]);
 				regexEntries.push({
 					regex,
 					mode,
 					replacement: entry.replacement,
 					friendlyName: entry.friendlyName,
-					probes,
-					ignoreCase,
+					probe: declared && probeDetector(regex, declared),
+					scanProbes,
+					scanProbe: scanProbes && probeDetector(regex, scanProbes),
+					ignoreCase: regex.ignoreCase,
 				});
 			} catch {
 				// Invalid regex — skip silently (validation happens at load time)
 			}
 		}
 		this.#regexEntries = regexEntries;
-		this.#rawProbes = regexEntries.flatMap(entry => (entry.ignoreCase ? [] : (entry.probes ?? [])));
+		this.#rawProbes = regexEntries.flatMap(entry => (entry.ignoreCase ? [] : (entry.scanProbes ?? [])));
 		this.#rawProbeDetector = buildLiteralDetector(this.#rawProbes);
-		const foldedProbes = regexEntries.flatMap(entry => (entry.ignoreCase ? (entry.probes ?? []) : []));
-		this.#foldedProbeDetector = buildLiteralDetector(foldedProbes);
-		if (!foldedProbes.some(probe => NON_ASCII_RE.test(probe))) {
-			this.#asciiFoldedProbeDetector = buildLiteralDetector(foldedProbes, "i");
-		}
+		const caseless = regexEntries.filter(entry => entry.ignoreCase && entry.scanProbes !== null);
+		// `iu` folding matches a superset of what `i` does on ASCII probes, so one detector covers both kinds.
+		this.#caselessProbeDetector = buildLiteralDetector(
+			caseless.flatMap(entry => entry.scanProbes!),
+			caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i",
+		);
 		let index = 0;
 		let hasRealSec = regexEntries.length > 0;
 		for (const entry of entries) {
@@ -376,6 +479,11 @@ export class SecretObfuscator {
 		this.#literalCacheReplaceVersion = replaceVersion;
 	}
 
+	/** Changes whenever the plain or replace literal mappings do. */
+	get #literalVersion(): number {
+		return this.#plainMappings.version + this.#replaceMappings.version;
+	}
+
 	get #configuredLiterals(): string[] {
 		return [...[...this.#replaceMappings.keys()].filter(secret => secret.length > 0), ...this.#plainMappings.keys()];
 	}
@@ -414,20 +522,6 @@ export class SecretObfuscator {
 		this.#syncLiteralCaches();
 		this.#cleanDetector ??= buildLiteralDetector(["$$", ...this.#configuredLiterals, ...this.#rawProbes])!;
 		return this.#cleanDetector.test(text);
-	}
-
-	/**
-	 * Whether any case-insensitive probe occurs in the lower-cased text. On
-	 * ASCII text with ASCII probes an `i`-flag regex gives the same answer
-	 * without copying the text; anything else (where `toLowerCase` and regex
-	 * case-insensitivity can disagree, e.g. `K` U+212A) folds as before.
-	 */
-	#foldedProbeHit(text: string, folded: () => string): boolean {
-		if (this.#foldedProbeDetector === undefined) return false;
-		if (this.#asciiFoldedProbeDetector !== undefined && !NON_ASCII_RE.test(text)) {
-			return this.#asciiFoldedProbeDetector.test(text);
-		}
-		return this.#foldedProbeDetector.test(folded());
 	}
 
 	/** Whether this pass will mint a keyed placeholder from a regex match. */
@@ -522,7 +616,7 @@ export class SecretObfuscator {
 				const match = regex.exec(text);
 				if (match === null) break;
 				if (match[0].length === 0) {
-					regex.lastIndex++;
+					advanceRegexAfterEmptyMatch(regex, text);
 					continue;
 				}
 				matches.push({ entry, start: match.index, end: match.index + match[0].length });
@@ -532,10 +626,51 @@ export class SecretObfuscator {
 		return matches;
 	}
 
-	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace. */
+	/**
+	 * Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace.
+	 * Inside a {@link batch}, the result is reused while the registry and the shared values are unchanged.
+	 */
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
+		if (!this.#inBatch) return this.#obfuscateNow(text, sharedValues);
+		const epoch = this.#sharedEpoch(sharedValues);
+		const revision = this.#revision.value;
+		const memo = this.#scans.get(text);
+		if (memo !== undefined && memo.outputRevision === revision && memo.outputEpoch === epoch) {
+			memo.batch = this.#batchCount;
+			return memo.output!;
+		}
+		const result = this.#obfuscateNow(text, sharedValues);
+		// A call that minted is recomputed next time: its result may differ once the mint is known.
+		const scan = this.#scans.get(text);
+		if (scan !== undefined && epoch !== undefined && this.#revision.value === revision) {
+			scan.output = result;
+			scan.outputRevision = revision;
+			scan.outputEpoch = epoch;
+		}
+		return result;
+	}
+
+	/**
+	 * Identifies the contents of a shared-values set: 0 when empty, equal for
+	 * equal {@link SecretValueSet}s, undefined (not memoizable) for other sets.
+	 */
+	#sharedEpoch(values: ReadonlySet<string>): number | undefined {
+		if (values.size === 0) return 0;
+		if (!(values instanceof SecretValueSet)) return undefined;
+		const key = values.contentKey;
+		let epoch = this.#epochByContent.get(key);
+		if (epoch === undefined) {
+			// Epochs only grow, so a cleared key gets a fresh epoch and never aliases an old one.
+			if (this.#epochByContent.size >= MAX_SHARED_EPOCHS) this.#epochByContent.clear();
+			epoch = ++this.#epochCount;
+			this.#epochByContent.set(key, epoch);
+		}
+		return epoch;
+	}
+
+	#obfuscateNow(text: string, sharedValues: ReadonlySet<string>): string {
 		const { values: currentValues, literalFree } = this.#collectStandalone(text);
 		// Clean (no regex value, no literal, no placeholder candidate) text came
 		// back from collection as the empty raw scan.
@@ -602,10 +737,9 @@ export class SecretObfuscator {
 		}
 		PLACEHOLDER_RE.lastIndex = 0;
 
-		const folded = this.#foldedOnce(text);
 		let origin: string | undefined;
 		for (const entry of this.#regexEntries) {
-			if (!this.#entryMayMatch(entry, text, folded)) continue;
+			if (!this.#entryMayMatch(entry, text)) continue;
 			origin ??= "I".repeat(text.length);
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(text, entry.regex, entry.mode, origin, entry.replacement);
@@ -617,16 +751,25 @@ export class SecretObfuscator {
 
 	/**
 	 * Run `run` as one outbound batch (collect, then redact, over one message
-	 * list) so each string is scanned once for both. Nothing outlives the batch.
-	 * Nested calls join the outer batch.
+	 * list) so each string is scanned once for both. Per-string scans and
+	 * outputs carry to later batches, so history re-sent every request is not
+	 * rescanned; strings no batch read for {@link SCAN_RETENTION_BATCHES}
+	 * batches are dropped. Nested calls join the outer batch.
 	 */
 	batch<T>(run: () => T): T {
-		if (this.#batchScans !== undefined) return run();
-		this.#batchScans = new Map();
+		if (this.#inBatch) return run();
+		this.#inBatch = true;
+		this.#batchCount++;
 		try {
 			return run();
 		} finally {
-			this.#batchScans = undefined;
+			this.#inBatch = false;
+			if (this.#batchCount % SCAN_RETENTION_BATCHES === 0) {
+				const oldest = this.#batchCount - SCAN_RETENTION_BATCHES;
+				for (const [text, scan] of this.#scans) {
+					if (scan.batch <= oldest) this.#scans.delete(text);
+				}
+			}
 		}
 	}
 
@@ -667,7 +810,6 @@ export class SecretObfuscator {
 	}
 
 	#obfuscateDirtyText(text: string): string {
-		let result = text;
 		// `origin` runs parallel to `result` (one tag char per result char): "I" for
 		// bytes carried from the INPUT (placeholders from a PRIOR obfuscate() call)
 		// and "F" for bytes this call freshly inserted. The SDK obfuscates messages
@@ -677,17 +819,11 @@ export class SecretObfuscator {
 		// corrupt a prior replacement marker, e.g. REDACTED -> REDACTEDDACTED).
 		// Tracking by RANGE (not token value) keeps a fresh placeholder that happens
 		// to equal a prior one (same secret seen raw again) eligible for cross-match.
-		let origin = "I".repeat(text.length);
 		// 1. Process replace-mode plain secrets
-		for (const [secret, replacement] of this.#replaceEntries) {
-			({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(result, origin, secret, replacement, "I"));
-		}
-		for (const secretValue of this.#collectRegexSecretValues(result)) {
-			this.#currentRegexSecretValues.add(secretValue);
-		}
-		for (const secretValue of this.#collectRegexSecretValuesAfterRegexReplacements(result, origin)) {
-			this.#currentRegexSecretValues.add(secretValue);
-		}
+		let { text: result, origin } = this.#applyReplaceLiteralsCollectingRegexValues(
+			text,
+			this.#currentRegexSecretValues,
+		);
 		({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
 
 		// 2. Process obfuscate-mode plain secrets
@@ -703,47 +839,15 @@ export class SecretObfuscator {
 		}
 
 		// 3. Process regex entries — discover new matches
-		const foldedResult = this.#foldedOnce(result);
 		for (const entry of this.#regexEntries) {
-			if (!this.#entryMayMatch(entry, result, foldedResult)) continue;
+			if (!this.#entryMayMatch(entry, result)) continue;
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(result, entry.regex, entry.mode, origin, entry.replacement);
 
 			for (const match of matches) {
 				if (entry.mode === "replace") {
 					if (match.preserveGeneratedPlaceholders) {
-						if (
-							match.preserveInputPlaceholders &&
-							entry.replacement === undefined &&
-							match.inputPlaceholderOutsideChunkCount === 1 &&
-							match.inputPlaceholderOutsideStart >= 0 &&
-							origin
-								.slice(
-									match.inputPlaceholderOutsideStart,
-									match.inputPlaceholderOutsideStart + match.inputPlaceholderOutside.length,
-								)
-								.includes("F") &&
-							this.#generatedReplaceChunks.has(match.inputPlaceholderOutside)
-						) {
-							continue;
-						}
-						// Same greedy-spillover fixed point as the obfuscate branch below: when
-						// the match only reached across a prior-call placeholder because the
-						// placeholder's own value satisfies the regex, and the surrounding raw
-						// bytes do not independently match, re-redacting those bytes drifts the
-						// deterministic scramble across passes (e.g. `…#…#ZZJ5sotJ` →
-						// `…#…#ZZpvsotJ`), invalidating prompt-cache prefixes despite no new
-						// input. Leave the placeholder and its spillover verbatim — a fixed
-						// point. Structurally-required bytes (placeholder value alone cannot
-						// match) and independently-matching outside chunks still fall through to
-						// the redaction below. Only prior-call (`origin "I"`) placeholders set
-						// these flags, so first-pass redaction of genuinely new bytes is intact.
-						if (
-							match.inputPlaceholderInnerIndependentlyMatches &&
-							!match.inputPlaceholderOutsideIndependentlyMatches
-						) {
-							continue;
-						}
+						if (this.#keepsPreservedPlaceholderMatch(match, origin, entry)) continue;
 						let replaceEnd = match.end;
 						let span = result.slice(match.start, replaceEnd);
 						if (entry.replacement !== undefined) {
@@ -769,16 +873,12 @@ export class SecretObfuscator {
 						// whole redacted span "I" would relabel a same-call-fresh ("F")
 						// placeholder as prior-call, wrongly triggering the spillover-skip
 						// above for a LATER regex entry over content this call just redacted.
-						const spanOrigin = origin.slice(match.start, replaceEnd);
-						const redacted =
-							entry.replacement !== undefined
-								? redactWithFixedReplacementOutsidePlaceholders(
-										span,
-										spanOrigin,
-										entry.replacement,
-										placeholder => this.#isGeneratedPlaceholder(placeholder),
-									)
-								: this.#redactRegexMatchOutsidePlaceholders(span, spanOrigin, entry.regex, match.scanContext);
+						const redacted = this.#redactAroundPreservedPlaceholders(
+							span,
+							origin.slice(match.start, replaceEnd),
+							entry,
+							match,
+						);
 						result = replaceRange(result, match.start, replaceEnd, redacted.text);
 						origin = replaceRange(origin, match.start, replaceEnd, redacted.origin);
 					} else {
@@ -1063,38 +1163,20 @@ export class SecretObfuscator {
 		let currentOrigin = origin;
 		for (const entry of this.#regexEntries) {
 			if (entry.mode !== "replace" || entry.replacement !== undefined) continue;
-			if (!this.#entryMayMatch(entry, result, this.#foldedOnce(result))) continue;
+			if (!this.#entryMayMatch(entry, result)) continue;
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(result, entry.regex, entry.mode, currentOrigin, entry.replacement);
 			entry.regex.lastIndex = 0;
 			for (const match of matches) {
 				if (!match.preserveGeneratedPlaceholders) continue;
-				if (
-					match.preserveInputPlaceholders &&
-					entry.replacement === undefined &&
-					match.inputPlaceholderOutsideChunkCount === 1 &&
-					match.inputPlaceholderOutsideStart >= 0 &&
-					currentOrigin
-						.slice(
-							match.inputPlaceholderOutsideStart,
-							match.inputPlaceholderOutsideStart + match.inputPlaceholderOutside.length,
-						)
-						.includes("F") &&
-					this.#generatedReplaceChunks.has(match.inputPlaceholderOutside)
-				) {
-					continue;
-				}
-				if (match.inputPlaceholderInnerIndependentlyMatches && !match.inputPlaceholderOutsideIndependentlyMatches) {
-					continue;
-				}
+				if (this.#keepsPreservedPlaceholderMatch(match, currentOrigin, entry)) continue;
 				const span = result.slice(match.start, match.end);
-				const spanOrigin = currentOrigin.slice(match.start, match.end);
-				const redacted =
-					entry.replacement !== undefined
-						? redactWithFixedReplacementOutsidePlaceholders(span, spanOrigin, entry.replacement, placeholder =>
-								this.#isGeneratedPlaceholder(placeholder),
-							)
-						: this.#redactRegexMatchOutsidePlaceholders(span, spanOrigin, entry.regex, match.scanContext);
+				const redacted = this.#redactAroundPreservedPlaceholders(
+					span,
+					currentOrigin.slice(match.start, match.end),
+					entry,
+					match,
+				);
 				if (redacted.text === span) continue;
 				result = replaceRange(result, match.start, match.end, redacted.text);
 				currentOrigin = replaceRange(currentOrigin, match.start, match.end, redacted.origin);
@@ -1104,24 +1186,56 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * Cheap literal gate before a regex scan: with prefix metadata, a text
-	 * containing none of the prefixes cannot match, and `includes` costs a
-	 * fraction of a lookbehind regex over the whole provider context. Without
-	 * metadata the regex always runs. `folded` is the caller's lower-cased
-	 * copy for case-insensitive entries, computed once per text.
+	 * Whether a replace-mode match that spans preserved placeholders must stay verbatim. Either its single outside chunk
+	 * is a replace chunk freshly generated this call, or it is a greedy spillover: the match only reached across a
+	 * prior-call placeholder because the placeholder's own value satisfies the regex, and the surrounding raw bytes do
+	 * not independently match. Re-redacting those bytes drifts the deterministic scramble across passes (e.g.
+	 * `…#…#ZZJ5sotJ` → `…#…#ZZpvsotJ`), invalidating prompt-cache prefixes despite no new input; leaving them is a
+	 * fixed point. Structurally-required bytes (placeholder value alone cannot match) and independently-matching outside
+	 * chunks still get redacted. Only prior-call (`origin "I"`) placeholders set these flags, so first-pass redaction of
+	 * genuinely new bytes is intact.
 	 */
-	#entryMayMatch(entry: CompiledRegexEntry, text: string, folded: () => string): boolean {
-		if (entry.probes === null) return true;
-		const haystack = entry.ignoreCase ? folded() : text;
-		for (const probe of entry.probes) {
-			if (haystack.includes(probe)) return true;
+	#keepsPreservedPlaceholderMatch(match: CollectedRegexMatch, origin: string, entry: CompiledRegexEntry): boolean {
+		if (
+			match.preserveInputPlaceholders &&
+			entry.replacement === undefined &&
+			match.inputPlaceholderOutsideChunkCount === 1 &&
+			match.inputPlaceholderOutsideStart >= 0 &&
+			origin
+				.slice(
+					match.inputPlaceholderOutsideStart,
+					match.inputPlaceholderOutsideStart + match.inputPlaceholderOutside.length,
+				)
+				.includes("F") &&
+			this.#generatedReplaceChunks.has(match.inputPlaceholderOutside)
+		) {
+			return true;
 		}
-		return false;
+		return match.inputPlaceholderInnerIndependentlyMatches && !match.inputPlaceholderOutsideIndependentlyMatches;
 	}
 
-	#foldedOnce(text: string): () => string {
-		let folded: string | undefined;
-		return () => (folded ??= text.toLowerCase());
+	/** Redacts a replace-mode `span` around the generated placeholders it preserves: the entry's fixed replacement, else a regex-shaped marker per chunk. */
+	#redactAroundPreservedPlaceholders(
+		span: string,
+		spanOrigin: string,
+		entry: CompiledRegexEntry,
+		match: CollectedRegexMatch,
+	): { text: string; origin: string } {
+		return entry.replacement !== undefined
+			? redactWithFixedReplacementOutsidePlaceholders(span, spanOrigin, entry.replacement, placeholder =>
+					this.#isGeneratedPlaceholder(placeholder),
+				)
+			: this.#redactRegexMatchOutsidePlaceholders(span, spanOrigin, entry.regex, match.scanContext);
+	}
+
+	/**
+	 * Cheap literal gate before a regex scan: a text containing none of the
+	 * entry's probes cannot match, and a literal search costs a fraction of a
+	 * lookbehind regex over the whole provider context. Without probes the
+	 * regex always runs.
+	 */
+	#entryMayMatch(entry: CompiledRegexEntry, text: string): boolean {
+		return entry.probe === null || entry.probe.test(text);
 	}
 
 	/** Find the obfuscate index for a known secret value. */
@@ -1249,20 +1363,20 @@ export class SecretObfuscator {
 	/** `rawProbeHit`, when the caller already knows no case-sensitive probe occurs, skips that detector. */
 	#collectRegexSecretValues(text: string, rawProbeHit?: boolean): Set<string> {
 		const values = new Set<string>();
-		const folded = this.#foldedOnce(text);
-		// One combined scan per haystack rules out every probed entry at once;
+		// One combined scan per case mode rules out every probed entry at once;
 		// only when some probe occurs do entries check their own probes.
 		const rawHit = rawProbeHit ?? this.#rawProbeDetector?.test(text) ?? false;
-		const foldedProbeHit = this.#foldedProbeHit(text, folded);
+		const caselessHit = this.#caselessProbeDetector?.test(text) ?? false;
 		for (const entry of this.#regexEntries) {
-			if (entry.probes !== null && !(entry.ignoreCase ? foldedProbeHit : rawHit)) continue;
-			if (!this.#entryMayMatch(entry, text, folded)) continue;
+			if (entry.scanProbe !== null && !((entry.ignoreCase ? caselessHit : rawHit) && entry.scanProbe.test(text))) {
+				continue;
+			}
 			entry.regex.lastIndex = 0;
 			for (;;) {
 				const match = entry.regex.exec(text);
 				if (match === null) break;
 				if (match[0].length === 0) {
-					entry.regex.lastIndex++;
+					advanceRegexAfterEmptyMatch(entry.regex, text);
 					continue;
 				}
 				values.add(match[0]);
@@ -1281,19 +1395,31 @@ export class SecretObfuscator {
 	 * and redaction of the same string within a {@link batch}.
 	 */
 	#scanText(text: string): TextScan {
-		const scans = this.#batchScans;
-		const cached = scans?.get(text);
-		if (cached !== undefined && cached.revision === this.#revision.value) return cached;
+		const literalVersion = this.#literalVersion;
+		const cached = this.#inBatch ? this.#scans.get(text) : undefined;
+		if (cached !== undefined) {
+			cached.batch = this.#batchCount;
+			if (cached.literalVersion !== literalVersion) {
+				cached.literalVersion = literalVersion;
+				cached.literalFree = this.#isLiteralFree(text);
+			}
+			return cached;
+		}
 		// Clean text (the common case) is ruled out in one combined pass.
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
 		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction ? undefined : false);
 		const scan: TextScan = {
-			revision: this.#revision.value,
+			batch: this.#batchCount,
 			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
+			literalVersion,
 			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
+			collectedRevision: -1,
 			collectedValues: undefined,
+			outputRevision: -1,
+			outputEpoch: -1,
+			output: undefined,
 		};
-		scans?.set(text, scan);
+		if (this.#inBatch) this.#scans.set(text, scan);
 		return scan;
 	}
 
@@ -1309,22 +1435,25 @@ export class SecretObfuscator {
 			return { values: EMPTY_SECRET_VALUES, literalFree: true };
 		const values = new Set(scan.initialValues);
 		const reusable =
-			this.#batchScans !== undefined &&
-			this.#currentRegexSecretValues.size === 0 &&
-			this.#sharedRegexSecretValues.size === 0;
-		if (reusable && scan.collectedValues !== undefined && scan.revision === this.#revision.value) {
+			this.#inBatch && this.#currentRegexSecretValues.size === 0 && this.#sharedRegexSecretValues.size === 0;
+		if (reusable && scan.collectedValues !== undefined && scan.collectedRevision === this.#revision.value) {
 			return { values: new Set(scan.collectedValues), literalFree: scan.literalFree };
 		}
 		const revision = this.#revision.value;
-		const collected = this.#collectAfterReplaceSimulation(text, values);
-		if (reusable && scan.revision === revision && this.#revision.value === revision) {
-			scan.collectedValues = [...collected];
+		// Add regex values that only appear once replace-mode literals and regexes are applied.
+		this.#applyReplaceLiteralsCollectingRegexValues(text, values);
+		if (reusable && this.#revision.value === revision) {
+			scan.collectedValues = [...values];
+			scan.collectedRevision = revision;
 		}
-		return { values: collected, literalFree: scan.literalFree };
+		return { values, literalFree: scan.literalFree };
 	}
 
-	/** Add regex values that only appear once replace-mode literals and regexes are applied. */
-	#collectAfterReplaceSimulation(text: string, values: Set<string>): Set<string> {
+	/**
+	 * Applies replace-mode literals to `text` (every byte tagged as input, "I") and adds to `values` each regex secret
+	 * value visible in the result, including ones only replace-mode regexes reveal.
+	 */
+	#applyReplaceLiteralsCollectingRegexValues(text: string, values: Set<string>): { text: string; origin: string } {
 		let result = text;
 		let origin = "I".repeat(text.length);
 		for (const [secret, replacement] of this.#replaceEntries) {
@@ -1336,7 +1465,7 @@ export class SecretObfuscator {
 		for (const secretValue of this.#collectRegexSecretValuesAfterRegexReplacements(result, origin)) {
 			values.add(secretValue);
 		}
-		return values;
+		return { text: result, origin };
 	}
 
 	#collectRegexSecretValuesAfterRegexReplacements(text: string, origin: string): Set<string> {
@@ -1345,7 +1474,7 @@ export class SecretObfuscator {
 		let simulatedOrigin = origin;
 		for (const entry of this.#regexEntries) {
 			if (entry.mode !== "replace") continue;
-			if (!this.#entryMayMatch(entry, simulated, this.#foldedOnce(simulated))) continue;
+			if (!this.#entryMayMatch(entry, simulated)) continue;
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(
 				simulated,
@@ -1514,26 +1643,50 @@ export class SecretObfuscator {
 	): { text: string; origin: string } {
 		// No occurrence: the rebuild below would reproduce both strings verbatim.
 		if (search.length === 0 || !text.includes(search)) return { text, origin };
+		return this.#rewriteOutsidePlaceholdersTracked(
+			text,
+			origin,
+			placeholder => placeholder !== search,
+			(from, to) => {
+				let chunkText = "";
+				let chunkOrigin = "";
+				let last = from;
+				let idx = text.indexOf(search, from);
+				while (idx !== -1 && idx + search.length <= to) {
+					chunkText += text.slice(last, idx) + replacement;
+					chunkOrigin += origin.slice(last, idx) + tag.repeat(replacement.length);
+					last = idx + search.length;
+					idx = text.indexOf(search, last);
+				}
+				return { text: chunkText + text.slice(last, to), origin: chunkOrigin + origin.slice(last, to) };
+			},
+		);
+	}
+
+	/**
+	 * Rebuilds `text` and its parallel `origin` tags: generated placeholders that `keep` accepts carry over verbatim with
+	 * their tags, and each non-empty stretch between them becomes `chunk(from, to)`.
+	 */
+	#rewriteOutsidePlaceholdersTracked(
+		text: string,
+		origin: string,
+		keep: (placeholder: string) => boolean,
+		chunk: (from: number, to: number) => { text: string; origin: string },
+	): { text: string; origin: string } {
 		PLACEHOLDER_RE.lastIndex = 0;
 		let outText = "";
 		let outOrigin = "";
 		let pending = 0;
 		const emitChunk = (from: number, to: number): void => {
-			let last = from;
-			let idx = text.indexOf(search, from);
-			while (idx !== -1 && idx + search.length <= to) {
-				outText += text.slice(last, idx) + replacement;
-				outOrigin += origin.slice(last, idx) + tag.repeat(replacement.length);
-				last = idx + search.length;
-				idx = text.indexOf(search, last);
-			}
-			outText += text.slice(last, to);
-			outOrigin += origin.slice(last, to);
+			if (from >= to) return;
+			const out = chunk(from, to);
+			outText += out.text;
+			outOrigin += out.origin;
 		};
 		for (;;) {
 			const match = PLACEHOLDER_RE.exec(text);
 			if (match === null) break;
-			if (!(this.#isGeneratedPlaceholder(match[0]) && match[0] !== search)) {
+			if (!(this.#isGeneratedPlaceholder(match[0]) && keep(match[0]))) {
 				resumePlaceholderScanAfterRejectedCandidate(match);
 				continue;
 			}
@@ -1561,30 +1714,15 @@ export class SecretObfuscator {
 		origin: string,
 		friendlyName: string | undefined,
 	): { text: string; origin: string } {
-		PLACEHOLDER_RE.lastIndex = 0;
-		let outText = "";
-		let outOrigin = "";
-		let pending = 0;
-		const emitChunk = (from: number, to: number): void => {
-			if (from >= to) return;
-			const placeholder = this.#placeholderForRegexChunk(text.slice(from, to), friendlyName);
-			outText += placeholder;
-			outOrigin += "F".repeat(placeholder.length);
-		};
-		for (;;) {
-			const match = PLACEHOLDER_RE.exec(text);
-			if (match === null) break;
-			if (!this.#isGeneratedPlaceholder(match[0])) {
-				resumePlaceholderScanAfterRejectedCandidate(match);
-				continue;
-			}
-			emitChunk(pending, match.index);
-			outText += match[0];
-			outOrigin += origin.slice(match.index, match.index + match[0].length);
-			pending = match.index + match[0].length;
-		}
-		emitChunk(pending, text.length);
-		return { text: outText, origin: outOrigin };
+		return this.#rewriteOutsidePlaceholdersTracked(
+			text,
+			origin,
+			() => true,
+			(from, to) => {
+				const placeholder = this.#placeholderForRegexChunk(text.slice(from, to), friendlyName);
+				return { text: placeholder, origin: "F".repeat(placeholder.length) };
+			},
+		);
 	}
 
 	#knownPlaceholderRanges(text: string): Array<{ start: number; end: number }> {
@@ -1608,48 +1746,16 @@ export class SecretObfuscator {
 		mode: "obfuscate" | "replace",
 		origin: string,
 		replacement: string | undefined,
-	): Array<{
-		start: number;
-		end: number;
-		value: string;
-		canonicalValue: string;
-		scanMatchLength: number;
-		recursive: boolean;
-		preserveGeneratedPlaceholders: boolean;
-		preserveInputPlaceholders: boolean;
-		inputPlaceholderOutside: string;
-		inputPlaceholderOutsideIndependentlyMatches: boolean;
-		inputPlaceholderOutsideStart: number;
-		inputPlaceholderOutsideChunkCount: number;
-		inputPlaceholderInnerIndependentlyMatches: boolean;
-		defaultReplacement: string | undefined;
-		scanContext: RegexMatchContext;
-	}> {
+	): CollectedRegexMatch[] {
 		const { ranges: knownPlaceholderRanges, scan: regexScan } = this.#regexScanFor(text);
 		const scanText = regexScan.text;
 		regex.lastIndex = 0;
-		const matches: Array<{
-			start: number;
-			end: number;
-			value: string;
-			canonicalValue: string;
-			scanMatchLength: number;
-			recursive: boolean;
-			preserveGeneratedPlaceholders: boolean;
-			preserveInputPlaceholders: boolean;
-			inputPlaceholderOutside: string;
-			inputPlaceholderOutsideIndependentlyMatches: boolean;
-			inputPlaceholderOutsideStart: number;
-			inputPlaceholderOutsideChunkCount: number;
-			inputPlaceholderInnerIndependentlyMatches: boolean;
-			defaultReplacement: string | undefined;
-			scanContext: RegexMatchContext;
-		}> = [];
+		const matches: CollectedRegexMatch[] = [];
 		for (;;) {
 			const match = regex.exec(scanText);
 			if (match === null) break;
 			if (match[0].length === 0) {
-				regex.lastIndex++;
+				advanceRegexAfterEmptyMatch(regex, scanText);
 				continue;
 			}
 			let start = match.index;

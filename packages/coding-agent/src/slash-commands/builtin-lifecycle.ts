@@ -1,16 +1,15 @@
-import { SEANCE_SLASH_COMMAND } from "./seance";
 import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
-import { logger, setProjectDir } from "@oh-my-pi/pi-utils";
-import { clearClaudePluginRootsCache } from "../discovery/helpers";
-import { rebindMemoryBackendForCwd } from "../hindsight/backend";
+import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
+import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
+import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
-import type { FreshSessionResult, HandoffResult } from "../session/agent-session";
-import { COMPACT_MODES, parseCompactArgs } from "../session/compact-modes";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
+import { isInterruptReason } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
@@ -18,12 +17,13 @@ import {
 	createSessionWorktree,
 	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
-	type SessionWorktree,
+	runSessionWorktreeHook,
 } from "../session/session-worktree";
+import type { SessionWorktree } from "../worktree/backend";
 import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
-import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { resolveToCwd } from "../tools/path-utils";
-import { commandConsumed, errorMessage, usage } from "./helpers/parse";
+import { commandConsumed, usage } from "./helpers/parse";
+import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
 import type {
 	ParsedSlashCommand,
@@ -33,9 +33,78 @@ import type {
 	TuiSlashCommandRuntime,
 } from "./types";
 
-function formatFreshSessionResult(result: FreshSessionResult): string {
-	const stateLabel = result.closedProviderSessions === 1 ? "provider state" : "provider states";
-	return `Fresh provider session started (${result.closedProviderSessions} ${stateLabel} pruned).`;
+function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs | { error: string } {
+	return command.name === "handoff"
+		? { mode: "handoff", instructions: command.args || undefined }
+		: parseCompactArgs(command.args);
+}
+
+async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const parsed = parseCompactionCommand(command);
+	if ("error" in parsed) return usage(parsed.error, runtime);
+	let failed = false;
+	const run = async (): Promise<void> => {
+		const before = runtime.session.getContextUsage?.()?.tokens;
+		try {
+			const { mode, instructions } = parsed;
+			await runtime.session.compact(
+				instructions,
+				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
+			);
+		} catch (err) {
+			// Don't append an out-of-turn notice after the host already reported its interrupt.
+			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
+				return;
+			}
+			const message = errorMessage(err);
+			logger.error("Compaction failed", { error: message });
+			failed = true;
+			await runtime.output(`Compaction failed: ${message}`);
+			return;
+		}
+		const after = runtime.session.getContextUsage?.()?.tokens;
+		await runtime.output(
+			before == null || after == null
+				? "Compaction complete."
+				: `Compaction complete. Tokens: ${before} -> ${after} (saved ${before - after}).`,
+		);
+	};
+	if (runtime.runCommandInBackground) {
+		runtime.runCommandInBackground(run);
+		return;
+	}
+	await run();
+	return commandConsumed({ failed });
+}
+
+async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const parsed = parseCompactionCommand(command);
+	if (!("error" in parsed) && parsed.mode === "handoff" && refuseImages(command, runtime)) return;
+	clearSubmittedText(runtime);
+	if ("error" in parsed) {
+		runtime.ctx.showWarning(parsed.error);
+		return;
+	}
+	const { ctx } = runtime;
+	const origin = runtime.followUp;
+	// A switch still applying (or rolling back) decides which conversation is live.
+	if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
+	if (origin && !continuesConversation(ctx.sessionManager, origin)) {
+		restoreDetachedDraft(ctx.composer, command.text, runtime.input?.images, runtime.input?.imageLinks);
+		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
+		return;
+	}
+	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
+		// Background compaction doesn't hold the submission slot or its follow-ups.
+		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
+	} else if (origin && ctx.session.isStreaming) {
+		ctx.yieldCompaction = { ...origin, text: command.text, instructions: parsed.instructions, mode: parsed.mode };
+		ctx.updatePendingMessagesDisplay();
+		ctx.showStatus("Queued compaction for when the agent yields");
+		ctx.runYieldCompaction();
+	} else {
+		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
+	}
 }
 
 export const shutdownHandlerTui = (
@@ -47,50 +116,145 @@ export const shutdownHandlerTui = (
 	return commandConsumed();
 };
 
+/** Text after the command name, verbatim (unlike `args`, which a `:` separator may have split). */
+function commandText(command: ParsedSlashCommand): string {
+	return command.text.slice(`/${command.name}`.length).trim();
+}
+
+/** TUI handler for a command that takes its whole draft, images included; an unsent draft returns to the editor. */
+function wholeDraftHandler(
+	run: (ctx: InteractiveModeContext, text: string, images: ImageContent[] | undefined) => Promise<boolean>,
+): SlashCommandSpec["handleTui"] {
+	return (command, runtime) =>
+		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, commandText(command), runtime.input?.images), {
+			restoreText: true,
+		});
+}
+
+/** TUI handler for a text-only command: a draft with images is refused and returned to the editor. */
+function textOnlyHandler(
+	run: (ctx: InteractiveModeContext, text: string) => Promise<void>,
+): SlashCommandSpec["handleTui"] {
+	return async (command, runtime) => {
+		if (refuseImages(command, runtime)) return;
+		const text = commandText(command);
+		clearSubmittedText(runtime);
+		await run(runtime.ctx, text);
+	};
+}
+
+/** TUI handler for a relocation command: record it in history, then hand the path to `run`. */
+function relocateHandler(
+	run: (ctx: InteractiveModeContext, arg: string | undefined) => Promise<unknown>,
+): SlashCommandSpec["handleTui"] {
+	return async (command, runtime) => {
+		runtime.ctx.composer.addToHistory(command.text);
+		clearSubmittedText(runtime);
+		await run(runtime.ctx, command.args || undefined);
+	};
+}
+
 /** Parse the `/shake` subcommand into a {@link ShakeMode}; empty defaults to elide. */
 function parseShakeMode(args: string): ShakeMode | { error: string } {
 	const verb = args.trim().toLowerCase();
 	if (verb === "" || verb === "elide") return "elide";
-	if (verb === "images") return "images";
-	if (verb === "thinking") return "thinking";
+	if (verb === "images" || verb === "thinking") return verb;
 	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
 }
 
 /** Format the session's workspace directories (cwd + additional) for display. */
 function formatWorkspaceDirectories(runtime: SlashCommandRuntime, note?: string): string {
-	const cwd = runtime.sessionManager.getCwd();
-	const additional = runtime.sessionManager.getAdditionalDirectories();
-	const lines = ["Workspace directories:", `  ${cwd} (working directory)`, ...additional.map(d => `  ${d}`)];
+	const lines = [
+		"Workspace directories:",
+		`  ${runtime.sessionManager.getCwd()} (working directory)`,
+		...runtime.sessionManager.getAdditionalDirectories().map(d => `  ${d}`),
+	];
 	return note ? `${note}\n${lines.join("\n")}` : lines.join("\n");
 }
-async function fatalMoveFailure(text: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	await runtime.output(text);
-	await runtime.session.dispose();
-	return commandConsumed();
+
+/** Fail unless `resolved` is an existing directory. */
+async function requireDirectory(resolved: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult | false> {
+	try {
+		if (!(await fs.stat(resolved)).isDirectory()) return usage(`Not a directory: ${resolved}`, runtime);
+	} catch {
+		return usage(`Directory does not exist: ${resolved}`, runtime);
+	}
+	return false;
+}
+
+/** `/add-dir` and `/remove-dir`: change the session's additional workspace directories and refresh the prompt. */
+function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["handle"] {
+	const add = verb === "add";
+	return async (command, runtime) => {
+		const { session, sessionManager } = runtime;
+		if (session.isStreaming) return usage(`Cannot ${verb} a directory while streaming.`, runtime);
+		if (!command.args) {
+			return usage(
+				add ? formatWorkspaceDirectories(runtime, "Usage: /add-dir <path>") : "Usage: /remove-dir <path>",
+				runtime,
+			);
+		}
+		const resolved = resolveToCwd(command.args, runtime.cwd);
+		if (add) {
+			const missing = await requireDirectory(resolved, runtime);
+			if (missing) return missing;
+		} else if (resolved === path.resolve(runtime.cwd)) {
+			return usage("Cannot remove the working directory; use /move to change it.", runtime);
+		}
+		let changed: string | null;
+		try {
+			changed = add
+				? await sessionManager.addWorkspaceDirectory(resolved)
+				: await sessionManager.removeWorkspaceDirectory(resolved);
+		} catch (err) {
+			return usage(errorMessage(err), runtime);
+		}
+		if (changed === null) {
+			await runtime.output(add ? `Already in the workspace: ${resolved}` : `Not a workspace directory: ${resolved}`);
+			return;
+		}
+		await session.refreshBaseSystemPrompt();
+		await runtime.output(formatWorkspaceDirectories(runtime, `${add ? "Added" : "Removed"} ${changed}.`));
+	};
+}
+
+/** Re-scope the process to `cwd`; returns the memory warning for the caller to report once the move settled. */
+async function rescopeHeadlessToCwd(
+	runtime: SlashCommandRuntime,
+	cwd: string,
+	options?: CwdRescopeOptions,
+): Promise<string | undefined> {
+	setProjectDir(cwd);
+	const memoryWarning = await rescopeSessionToCwd(runtime.session, runtime.settings, cwd, options);
+	await runtime.refreshCommands?.();
+	return memoryWarning;
 }
 
 /** A move rollback failed: re-align the workspace to wherever the session ended up and report it. */
 async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError: unknown): Promise<SlashCommandResult> {
 	const actual = runtime.sessionManager.getCwd();
+	let memoryWarning: string | undefined;
 	try {
-		await rescopeHeadlessToCwd(runtime, actual);
+		memoryWarning = await rescopeHeadlessToCwd(runtime, actual, { restore: true });
 	} catch {
-		return fatalMoveFailure(
+		await runtime.output(
 			`Move failed and rollback failed: ${errorMessage(rollbackError)} (failed to re-align workspace to ${actual}; process remains at source while session is at ${actual})`,
-			runtime,
 		);
+		await runtime.session.dispose();
+		return commandConsumed();
 	}
-	return usage(
+	const result = await usage(
 		`Move failed and rollback failed: ${errorMessage(rollbackError)} (workspace remains at ${actual})`,
 		runtime,
 	);
+	if (memoryWarning) await runtime.output(memoryWarning);
+	return result;
 }
 
 /**
- * Relocate the headless session to `resolvedPath` (an existing directory):
- * flush settings, move the session file, re-scope the process, rolling back
- * on failure. Returns a result when the move did not complete; `undefined`
- * on success so the caller can report its own confirmation.
+ * Relocate the headless session to the existing directory `resolvedPath`, rolling back on failure;
+ * returns a result only when the move did not complete. The memory warning is reported once the
+ * move or its rollback settled, so a failed delivery cannot roll back a committed move.
  */
 async function relocateHeadlessSession(
 	runtime: SlashCommandRuntime,
@@ -117,20 +281,25 @@ async function relocateHeadlessSession(
 		}
 		return usage(`Move failed: ${errorMessage(err)}`, runtime);
 	}
+	let memoryWarning: string | undefined;
+	let failure: SlashCommandResult | undefined;
 	try {
-		await rescopeHeadlessToCwd(runtime, resolvedPath);
+		memoryWarning = await rescopeHeadlessToCwd(runtime, resolvedPath);
 	} catch (err) {
 		try {
 			await runtime.sessionManager.rollbackMove(previousState);
-			await rescopeHeadlessToCwd(runtime, previousState.cwd);
+			memoryWarning = await rescopeHeadlessToCwd(runtime, previousState.cwd, { restore: true });
 		} catch (rollbackError) {
 			return reportFailedRollback(runtime, rollbackError);
 		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
+		failure = await usage(`Move failed: ${errorMessage(err)}`, runtime);
 	}
-	await runtime.notifyConfigChanged?.();
-	await runtime.notifyTitleChanged?.();
-	return undefined;
+	if (!failure) {
+		await runtime.notifyConfigChanged?.();
+		await runtime.notifyTitleChanged?.();
+	}
+	if (memoryWarning) await runtime.output(memoryWarning);
+	return failure;
 }
 
 /** Session id `/pin` and `/unpin` act on (the argument's match, else the active session), or the usage result. */
@@ -149,6 +318,97 @@ async function resolvePinTarget(
 	return runtime.sessionManager.getSessionId() || usage(`No active session to ${verb}.`, runtime);
 }
 
+/** `/memory` in ACP mode; the TUI has its own controller. */
+async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const { session, settings, cwd } = runtime;
+	const verb = (command.args.trim().split(/\s+/)[0] ?? "").toLowerCase() || "view";
+	const backend = await resolveMemoryBackend(settings);
+	const agentDir = settings.getAgentDir();
+	switch (verb) {
+		case "view": {
+			const payload = await backend.buildDeveloperInstructions(agentDir, cwd, settings, session);
+			await runtime.output(payload || "Memory payload is empty.");
+			return;
+		}
+		case "clear":
+		case "reset":
+			await backend.clear(agentDir, cwd, session);
+			await session.refreshBaseSystemPrompt();
+			await runtime.output("Memory cleared.");
+			return;
+		case "enqueue":
+		case "rebuild":
+		case "sync":
+			await backend.enqueue(agentDir, cwd, session);
+			await runtime.output(verb === "sync" ? "Memory consolidation ran." : "Memory consolidation enqueued.");
+			return;
+		case "queue": {
+			const payload = await backend.queuePreview?.({ agentDir, cwd, session });
+			await runtime.output(payload ?? `Memory queue is not available for the ${backend.id} backend.`);
+			return;
+		}
+		case "stats":
+		case "diagnose": {
+			const hook = verb === "stats" ? backend.stats : backend.diagnose;
+			const payload = await hook?.(agentDir, cwd, session);
+			await runtime.output(payload ?? memoryStatsUnavailableMessage(backend.id, verb));
+			return;
+		}
+		case "mm":
+			return usage(
+				"Mental-model maintenance via /memory mm is unsupported in ACP mode; use the hindsight HTTP API directly.",
+				runtime,
+			);
+		default:
+			return usage("Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync>", runtime);
+	}
+}
+
+/** `/rename [title]` in ACP mode: set the typed title, or generate one (in the background when the host supports it). */
+async function handleRename(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<void> {
+	const { session, sessionManager } = runtime;
+	const runRename = async (): Promise<void> => {
+		const sessionId = sessionManager.getSessionId();
+		const titleSignal = session.titleGenerationSignal;
+		let titleRevision = sessionManager.titleRevision;
+		const isCurrent = () =>
+			runtime.session === session &&
+			runtime.sessionManager === sessionManager &&
+			!runtime.signal?.aborted &&
+			// An interrupt cancels a generated title; a typed one applies regardless.
+			!(titleSignal.aborted && !command.args) &&
+			sessionManager.getSessionId() === sessionId &&
+			sessionManager.titleRevision === titleRevision;
+		try {
+			const generation = session.renameTitle(command.args, runtime.signal);
+			titleRevision = sessionManager.titleRevision;
+			const title = await generation;
+			if (!isCurrent() || title === undefined) return;
+			if (!title) {
+				await runtime.output("Could not generate a session title. Use /rename <title> to set one.");
+				return;
+			}
+			const persistence = sessionManager.setSessionName(title, "user");
+			titleRevision = sessionManager.titleRevision;
+			const ok = await persistence;
+			if (!isCurrent()) return;
+			if (!ok) {
+				await runtime.output("Session name not changed (a user-set name takes precedence).");
+				return;
+			}
+			await runtime.notifyTitleChanged?.();
+			if (!isCurrent()) return;
+			await runtime.output(`Session renamed to ${title}.`);
+		} catch (err) {
+			if (!isCurrent()) return;
+			if (command.args || !runtime.runCommandInBackground) throw err;
+			await runtime.output(`Rename failed: ${errorMessage(err)}`);
+		}
+	};
+	if (!command.args && runtime.runCommandInBackground) runtime.runCommandInBackground(runRename);
+	else await runRename();
+}
+
 export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "ssh",
@@ -156,31 +416,24 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Manage SSH hosts (add, list, remove)",
 		acpDescription: "Manage SSH connections",
 		inlineHint: "<subcommand>",
-		subcommands: [
-			{
-				name: "add",
-				description: "Add an SSH host",
-				usage: "<name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--scope project|user]",
-			},
-			{ name: "list", description: "List all configured SSH hosts" },
-			{ name: "remove", description: "Remove an SSH host", usage: "<name> [--scope project|user]" },
-			{ name: "help", description: "Show help message" },
-		],
+		subcommands: subcommands({
+			add: [
+				"Add an SSH host",
+				"<name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--scope project|user]",
+			],
+			list: "List all configured SSH hosts",
+			remove: ["Remove an SSH host", "<name> [--scope project|user]"],
+			help: "Show help message",
+		}),
 		allowArgs: true,
 		handle: handleSshAcp,
-		handleTui: async (command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleSSHCommand(command.text);
-		},
+		handleTui: clearThen((ctx, command) => ctx.handleSSHCommand(command.text)),
 	},
 	{
 		name: "new",
 		icon: "plus",
 		description: "Start a new session",
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleNewCommand();
-		},
+		handleTui: clearThen(ctx => ctx.handleNewCommand()),
 	},
 	{
 		name: "fresh",
@@ -190,19 +443,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			runtime.ctx.session.isStreaming ? "Fresh: unavailable while streaming" : "Fresh: ready",
 		handle: async (_command, runtime) => {
 			const result = runtime.session.freshSession();
-			if (!result) {
-				await runtime.output(
-					"Wait for the current response to finish or abort it before refreshing provider state.",
-				);
-				return commandConsumed();
-			}
-			await runtime.output(formatFreshSessionResult(result));
-			return commandConsumed();
+			const pruned = result?.closedProviderSessions;
+			await runtime.output(
+				result
+					? `Fresh provider session started (${pruned} ${pruned === 1 ? "provider state" : "provider states"} pruned).`
+					: "Wait for the current response to finish or abort it before refreshing provider state.",
+			);
 		},
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleFreshCommand();
-		},
+		handleTui: clearThen(ctx => ctx.handleFreshCommand()),
 	},
 	{
 		name: "clear",
@@ -210,19 +458,13 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Clear the conversation context in place, keeping the session",
 		getTuiAutocompleteDescription: runtime =>
 			runtime.ctx.session.isStreaming ? "Clear: unavailable while streaming" : "Clear: drop context, keep session",
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleResetContextCommand();
-		},
+		handleTui: clearThen(ctx => ctx.handleResetContextCommand()),
 	},
 	{
 		name: "delete",
 		icon: "trash",
 		description: "Delete the current session and start a new one",
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleDeleteCommand();
-		},
+		handleTui: clearThen(ctx => ctx.handleDeleteCommand()),
 	},
 	{
 		name: "compact",
@@ -240,222 +482,74 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const usage = runtime.ctx.session.getContextUsage();
 			return usage ? `Compact: context ${Math.round(usage.percent)}% used` : "Compact: context unavailable";
 		},
-		handle: async (command, runtime) => {
-			const parsed = parseCompactArgs(command.args);
-			if ("error" in parsed) return usage(parsed.error, runtime);
-			// Print mode turns a failed compaction into a nonzero exit; the
-			// flag is closure state because the background-dispatch branch
-			// (RPC) returns before `runCompact` settles.
-			let compactFailed = false;
-			const runCompact = async (): Promise<void> => {
-				const before = runtime.session.getContextUsage?.();
-				const beforeTokens = before?.tokens;
-				try {
-					await runtime.session.compact(parsed.instructions, parsed.mode ? { mode: parsed.mode } : undefined);
-				} catch (err) {
-					// RPC `abort` and ACP `session/cancel` propagate their explicit
-					// USER_INTERRUPT_LABEL through the compaction abort signal. The client
-					// already saw the interrupt it sent; emitting anything here would
-					// append an out-of-turn chunk. Other cancellations (including an
-					// extension veto) remain visible.
-					if (err instanceof CompactionCancelledError && err.cause === USER_INTERRUPT_LABEL) return;
-					// Compaction precondition failures (no model, already compacted, too
-					// small) and provider errors propagate as plain Errors; surface them
-					// via runtime.output so they don't fail the ACP prompt turn.
-					compactFailed = true;
-					await runtime.output(`Compaction failed: ${errorMessage(err)}`);
-					return;
-				}
-				const after = runtime.session.getContextUsage?.();
-				const afterTokens = after?.tokens;
-				if (beforeTokens != null && afterTokens != null) {
-					const saved = beforeTokens - afterTokens;
-					await runtime.output(`Compaction complete. Tokens: ${beforeTokens} -> ${afterTokens} (saved ${saved}).`);
-				} else {
-					await runtime.output("Compaction complete.");
-				}
-			};
-			// Provider-backed: background-dispatch under RPC so the serialized command
-			// queue stays free for `abort` (SlashCommandRuntime.runCommandInBackground).
-			// ACP/TUI have no such hook and keep the inline await.
-			if (runtime.runCommandInBackground) {
-				runtime.runCommandInBackground(runCompact);
-				return commandConsumed();
-			}
-			await runCompact();
-			return commandConsumed({ failed: compactFailed });
-		},
-		handleTui: async (command, runtime) => {
-			const parsed = parseCompactArgs(command.args);
-			clearSubmittedText(runtime);
-			if ("error" in parsed) {
-				runtime.ctx.showWarning(parsed.error);
-				return;
-			}
-			const { ctx } = runtime;
-			const origin = runtime.followUp;
-			// A switch still applying (or rolling back) decides which conversation is live; judge after it.
-			if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
-			if (origin && !continuesConversation(ctx.sessionManager, origin)) {
-				// Input hooks ran while the conversation changed: never compact one it was not sent in.
-				restoreDetachedDraft(ctx.editor, command.text, runtime.input?.images, runtime.input?.imageLinks);
-				ctx.showWarning("Conversation changed before /compact ran; returned it to the editor");
-				return;
-			}
-			if (origin && ctx.session.isStreaming) {
-				ctx.yieldCompaction = {
-					...origin,
-					text: command.text,
-					instructions: parsed.instructions,
-					mode: parsed.mode,
-				};
-				ctx.updatePendingMessagesDisplay();
-				ctx.showStatus("Queued compaction for when the agent yields");
-				// A prompt still in setup may bail without an agent run, and so without the settle that runs this.
-				ctx.runYieldCompaction();
-				return;
-			}
-			await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
-		},
+		handle: handleCompact,
+		handleTui: handleCompactTui,
 	},
 	{
 		name: "shake",
 		icon: "vibrate",
 		description: "Drop heavy content from context (tool results, large blocks)",
 		acpDescription: "Shake heavy content out of the conversation context",
-		subcommands: [
-			{ name: "elide", description: "Strip tool results + large blocks (default)" },
-			{ name: "images", description: "Strip image blocks" },
-			{ name: "thinking", description: "Drop all thinking blocks" },
-		],
+		subcommands: subcommands({
+			elide: "Strip tool results + large blocks (default)",
+			images: "Strip image blocks",
+			thinking: "Drop all thinking blocks",
+		}),
 		acpInputHint: "[elide|images|thinking]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);
 			if (typeof mode !== "string") return usage(mode.error, runtime);
-			const result = await runtime.session.shake(mode);
-			await runtime.output(formatShakeSummary(result));
-			return commandConsumed();
+			await runtime.output(formatShakeSummary(await runtime.session.shake(mode)));
 		},
-		handleTui: async (command, runtime) => {
-			clearSubmittedText(runtime);
+		handleTui: clearThen(async (ctx, command) => {
 			const mode = parseShakeMode(command.args);
-			if (typeof mode !== "string") {
-				runtime.ctx.showWarning(mode.error);
-				return;
-			}
-			await runtime.ctx.handleShakeCommand(mode);
-		},
+			if (typeof mode === "string") await ctx.handleShakeCommand(mode);
+			else ctx.showWarning(mode.error);
+		}),
 	},
 	{
 		name: "handoff",
 		icon: "handoff",
-		description: "Summarize the session into a handoff document and compact in place",
-		acpDescription: "Summarize the session into a handoff document and compact in place",
+		description: "Compact in the background with a handoff summary (alias for /compact handoff)",
 		inlineHint: "[focus instructions]",
 		allowArgs: true,
-		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) {
-				return usage("Wait for the current response to finish or abort it before handing off.", runtime);
-			}
-			if (runtime.session.isGeneratingHandoff) {
-				return usage("Handoff generation is already in progress.", runtime);
-			}
-			// Print mode turns a failed handoff into a nonzero exit; closure
-			// state because the background-dispatch branch (RPC) returns
-			// before `runHandoff` settles.
-			let handoffFailed = false;
-			const runHandoff = async (): Promise<void> => {
-				let result: HandoffResult | undefined;
-				try {
-					result = await runtime.session.handoff(command.args || undefined);
-				} catch (err) {
-					const message = errorMessage(err);
-					// A user interrupt (ACP `session/cancel`, TUI Esc) already settled the
-					// owning turn: `AgentSession.abort()` forwards its reason into the
-					// handoff abort controller, and `throwIfHandoffAborted` rethrows a
-					// reasoned abort verbatim — so the throw arrives as
-					// `USER_INTERRUPT_LABEL`, not "Handoff cancelled". Emitting anything
-					// here would append an out-of-turn chunk after the client already saw
-					// `stopReason: "cancelled"`, so consume silently.
-					if (message === USER_INTERRUPT_LABEL) {
-						return;
-					}
-					// `session.handoff()` normalizes an unreasoned cancellation to this
-					// exact message; every other throw is a real failure (no model
-					// selected, nothing to hand off, already compacted, provider error)
-					// and is surfaced verbatim behind the same "<verb> failed:" prefix
-					// `/compact` uses.
-					if (message === "Handoff cancelled") {
-						await runtime.output("Handoff cancelled.");
-						return;
-					}
-					// Persist the real failure so it stays debuggable after the client
-					// message scrolls away (same rationale as the TUI path, #7993).
-					logger.error("Handoff failed", { error: message });
-					handoffFailed = true;
-					await runtime.output(`Handoff failed: ${message}`);
-					return;
-				}
-				if (!result) {
-					await runtime.output("Handoff cancelled.");
-					return;
-				}
-				// `savedPath` is deliberately not reported: `SessionHandoff` only writes
-				// the document to disk when `options.autoTriggered` is set, which the
-				// user-invoked path never passes.
-				await runtime.output("Context handed off and compacted in place.");
-			};
-			if (runtime.runCommandInBackground) {
-				runtime.runCommandInBackground(runHandoff);
-				return commandConsumed();
-			}
-			await runHandoff();
-			return commandConsumed({ failed: handoffFailed });
-		},
-		handleTui: async (command, runtime) => {
-			if (refuseImages(command, runtime)) return;
-			const customInstructions = command.args || undefined;
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleHandoffCommand(customInstructions);
-		},
+		handle: handleCompact,
+		handleTui: handleCompactTui,
 	},
-	SEANCE_SLASH_COMMAND,
 	{
 		name: "resume",
 		icon: "history",
 		description: "Resume a different session",
 		inlineHint: "[session id|@claude|@codex]",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
+		handleTui: clearThen(async (ctx, command) => {
 			const sessionArg = command.args.trim();
-			clearSubmittedText(runtime);
-			const foreignSource = sessionArg === "@claude" ? "claude" : sessionArg === "@codex" ? "codex" : undefined;
-			if (foreignSource) {
-				runtime.ctx.showSessionSelector(foreignSource);
+			if (sessionArg === "@claude" || sessionArg === "@codex") {
+				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : "codex");
 				return;
 			}
 			if (!sessionArg) {
-				runtime.ctx.showSessionSelector();
+				ctx.showSessionSelector();
 				return;
 			}
 			const target = await resolveResumeTarget(
 				sessionArg,
-				runtime.ctx.sessionManager.getCwd(),
-				runtime.ctx.sessionManager.getSessionDir(),
+				ctx.sessionManager.getCwd(),
+				ctx.sessionManager.getSessionDir(),
 				{ allowGlobalFallback: true },
 			);
 			if (!target) {
-				runtime.ctx.showError(`Session "${sessionArg}" not found`);
+				ctx.showError(`Session "${sessionArg}" not found`);
 				return;
 			}
 			try {
-				await runtime.ctx.handleResumeSession(target.session.path, { continuation: target.continuation });
+				await ctx.handleResumeSession(target.session.path, { continuation: target.continuation });
 			} catch (error) {
 				// The picker reports a failed switch itself; `/resume <id>` has no picker.
-				runtime.ctx.showError(error instanceof Error ? error.message : String(error));
+				ctx.showError(error instanceof Error ? error.message : String(error));
 			}
-		},
+		}),
 	},
 	{
 		name: "pin",
@@ -469,7 +563,6 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const pinned = await toggleSessionPin(sessionId);
 			await runtime.notifySessionPinChanged?.(sessionId, pinned);
 			await runtime.output(pinned ? "Session pinned to the top of the resume list." : "Session unpinned.");
-			return commandConsumed();
 		},
 	},
 	{
@@ -484,7 +577,6 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const wasPinned = await unpinSession(sessionId);
 			await runtime.notifySessionPinChanged?.(sessionId, false);
 			await runtime.output(wasPinned ? "Session unpinned." : "Session is not pinned.");
-			return commandConsumed();
 		},
 	},
 	{
@@ -493,15 +585,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Ask a side question, or browse this session's BTW history",
 		inlineHint: "[question]",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			const question = command.text.slice(`/${command.name}`.length).trim();
-			await runWithDetachedDraft(
-				command,
-				runtime,
-				() => runtime.ctx.handleBtwCommand(question, runtime.input?.images),
-				{ restoreText: true },
-			);
-		},
+		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
 	},
 	{
 		name: "tan",
@@ -509,12 +593,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Run a full background agent on tangential work",
 		inlineHint: "<work>",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			const work = command.text.slice(`/${command.name}`.length).trim();
-			await runWithDetachedDraft(command, runtime, () => runtime.ctx.handleTanCommand(work, runtime.input?.images), {
-				restoreText: true,
-			});
-		},
+		handleTui: wholeDraftHandler((ctx, work, images) => ctx.handleTanCommand(work, images)),
 	},
 	{
 		name: "omfg",
@@ -522,12 +601,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Forge a TTSR rule from a complaint to stop a recurring behavior",
 		inlineHint: "<complaint>",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			if (refuseImages(command, runtime)) return;
-			const complaint = command.text.slice(`/${command.name}`.length).trim();
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleOmfgCommand(complaint);
-		},
+		handleTui: textOnlyHandler((ctx, complaint) => ctx.handleOmfgCommand(complaint)),
 	},
 	{
 		name: "cleanse",
@@ -535,12 +609,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Detect and fix project diagnostics with weighted parallel subagents",
 		inlineHint: "[request] [--all]",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			if (refuseImages(command, runtime)) return;
-			const args = command.text.slice(`/${command.name}`.length).trim();
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleCleanseCommand(args);
-		},
+		handleTui: textOnlyHandler((ctx, args) => ctx.handleCleanseCommand(args)),
 	},
 	{
 		name: "retry",
@@ -550,41 +619,26 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				return usage("Wait for the current response to finish or abort it before retrying.", runtime);
 			}
-			const didRetry = await runtime.session.retry();
-			if (!didRetry) {
-				return usage("Nothing to retry.", runtime);
-			}
+			if (!(await runtime.session.retry())) return usage("Nothing to retry.", runtime);
 			await runtime.output("Retrying the last failed turn.");
-			// `AgentSession.retry()` only schedules the continuation as a
-			// post-prompt task; it returns before the retried turn streams. Hosts
-			// whose prompt turn owns the event subscription (ACP) must stay open
-			// across that turn — `AcpAgent.prompt` installs the subscription
-			// before running the command and `#finishPrompt` unsubscribes, so
-			// returning early would silently swallow the entire retried turn
-			// (model output and tool calls). RPC and TUI omit this hook: they
-			// stream the continuation through their own session subscription, and
-			// blocking their command queue here would strand a follow-up `abort`.
+			// `retry()` only schedules the continuation as a post-prompt task. ACP's prompt
+			// turn owns the event subscription, so it must stay open across the retried turn
+			// or the whole turn is swallowed; RPC and TUI omit the hook (they stream through
+			// their own subscription, and blocking their queue would strand an `abort`).
 			await runtime.keepTurnOpenUntilIdle?.();
-			// `retry()` returned true, so a real agent turn is now scheduled — RPC
-			// hosts must not be told this was local-only work.
+			// A real agent turn is now scheduled: RPC hosts must not treat this as local-only work.
 			return commandConsumed({ agentInvoked: true });
 		},
-		handleTui: async (_command, runtime) => {
-			const didRetry = await runtime.ctx.session.retry();
-			if (!didRetry) {
-				runtime.ctx.showStatus("Nothing to retry");
-			}
-			clearSubmittedText(runtime);
-		},
+		// The viewed session, like Alt+R: a focused subagent retries its own failed turn.
+		handleTui: thenClear(async ctx => {
+			if (!(await ctx.viewSession.retry())) ctx.showStatus("Nothing to retry");
+		}),
 	},
 	{
 		name: "debug",
 		icon: "bug",
 		description: "Open debug tools selector",
-		handleTui: async (_command, runtime) => {
-			await runtime.ctx.showDebugSelector();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.showDebugSelector()),
 	},
 	{
 		name: "memory",
@@ -592,89 +646,27 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Inspect and operate memory maintenance",
 		acpDescription: "Manage memory",
 		acpInputHint: "<subcommand>",
-		subcommands: [
-			{ name: "view", description: "Show current memory injection payload" },
-			{ name: "stats", description: "Show memory backend statistics" },
-			{ name: "diagnose", description: "Run memory backend diagnostics" },
-			{ name: "queue", description: "Show pending memory deltas awaiting consolidation" },
-			{ name: "sync", description: "Run memory consolidation now" },
-			{ name: "clear", description: "Clear persisted memory data and artifacts" },
-			{ name: "reset", description: "Alias for clear" },
-			{ name: "enqueue", description: "Enqueue memory consolidation maintenance" },
-			{ name: "rebuild", description: "Alias for enqueue" },
-			{ name: "mm list", description: "List mental models on the active bank" },
-			{ name: "mm show", description: "Show one mental model (id required)" },
-			{
-				name: "mm refresh",
-				description: "Refresh auto-refresh models bank-wide, or one model by id",
-			},
-			{ name: "mm history", description: "Diff the change history of a mental model" },
-			{ name: "mm seed", description: "Create any built-in mental models that are missing" },
-			{ name: "mm delete", description: "Delete a mental model from the bank (id required)" },
-			{ name: "mm reload", description: "Re-pull the cached <mental_models> block" },
-		],
+		subcommands: subcommands({
+			view: "Show current memory injection payload",
+			stats: "Show memory backend statistics",
+			diagnose: "Run memory backend diagnostics",
+			queue: "Show pending memory deltas awaiting consolidation",
+			sync: "Run memory consolidation now",
+			clear: "Clear persisted memory data and artifacts",
+			reset: "Alias for clear",
+			enqueue: "Enqueue memory consolidation maintenance",
+			rebuild: "Alias for enqueue",
+			"mm list": "List mental models on the active bank",
+			"mm show": "Show one mental model (id required)",
+			"mm refresh": "Refresh auto-refresh models bank-wide, or one model by id",
+			"mm history": "Diff the change history of a mental model",
+			"mm seed": "Create any built-in mental models that are missing",
+			"mm delete": "Delete a mental model from the bank (id required)",
+			"mm reload": "Re-pull the cached <mental_models> block",
+		}),
 		allowArgs: true,
-		handle: async (command, runtime) => {
-			const verb = (command.args.trim().split(/\s+/)[0] ?? "").toLowerCase() || "view";
-			const backend = await resolveMemoryBackend(runtime.settings);
-			switch (verb) {
-				case "view": {
-					const payload = await backend.buildDeveloperInstructions(
-						runtime.settings.getAgentDir(),
-						runtime.cwd,
-						runtime.settings,
-						runtime.session,
-					);
-					await runtime.output(payload || "Memory payload is empty.");
-					return commandConsumed();
-				}
-				case "clear":
-				case "reset": {
-					await backend.clear(runtime.settings.getAgentDir(), runtime.cwd, runtime.session);
-					await runtime.session.refreshBaseSystemPrompt();
-					await runtime.output("Memory cleared.");
-					return commandConsumed();
-				}
-				case "enqueue":
-				case "rebuild": {
-					await backend.enqueue(runtime.settings.getAgentDir(), runtime.cwd, runtime.session);
-					await runtime.output("Memory consolidation enqueued.");
-					return commandConsumed();
-				}
-				case "queue": {
-					const payload = await backend.queuePreview?.({
-						agentDir: runtime.settings.getAgentDir(),
-						cwd: runtime.cwd,
-						session: runtime.session,
-					});
-					await runtime.output(payload ?? `Memory queue is not available for the ${backend.id} backend.`);
-					return commandConsumed();
-				}
-				case "sync": {
-					await backend.enqueue(runtime.settings.getAgentDir(), runtime.cwd, runtime.session);
-					await runtime.output("Memory consolidation ran.");
-					return commandConsumed();
-				}
-				case "stats":
-				case "diagnose": {
-					const hook = verb === "stats" ? backend.stats : backend.diagnose;
-					const payload = await hook?.(runtime.settings.getAgentDir(), runtime.cwd, runtime.session);
-					await runtime.output(payload ?? memoryStatsUnavailableMessage(backend.id, verb));
-					return commandConsumed();
-				}
-				case "mm":
-					return usage(
-						"Mental-model maintenance via /memory mm is unsupported in ACP mode; use the hindsight HTTP API directly.",
-						runtime,
-					);
-				default:
-					return usage("Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync>", runtime);
-			}
-		},
-		handleTui: async (command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleMemoryCommand(command.text);
-		},
+		handle: handleMemory,
+		handleTui: clearThen((ctx, command) => ctx.handleMemoryCommand(command.text)),
 	},
 	{
 		name: "rename",
@@ -682,77 +674,25 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Rename the current session (omit title to generate)",
 		inlineHint: "[title]",
 		allowArgs: true,
-		handle: async (command, runtime) => {
-			const session = runtime.session;
-			const sessionManager = runtime.sessionManager;
-			const runRename = async (): Promise<void> => {
-				const sessionId = sessionManager.getSessionId();
-				const titleSignal = session.titleGenerationSignal;
-				let titleRevision = sessionManager.titleRevision;
-				const isCurrent = () =>
-					runtime.session === session &&
-					runtime.sessionManager === sessionManager &&
-					!runtime.signal?.aborted &&
-					// An interrupt cancels a generated title; a typed one applies regardless.
-					!(titleSignal.aborted && !command.args) &&
-					sessionManager.getSessionId() === sessionId &&
-					sessionManager.titleRevision === titleRevision;
-				try {
-					const generation = session.renameTitle(command.args, runtime.signal);
-					titleRevision = sessionManager.titleRevision;
-					const title = await generation;
-					if (!isCurrent() || title === undefined) return;
-					if (!title) {
-						await runtime.output("Could not generate a session title. Use /rename <title> to set one.");
-						return;
-					}
-					const persistence = sessionManager.setSessionName(title, "user");
-					titleRevision = sessionManager.titleRevision;
-					const ok = await persistence;
-					if (!isCurrent()) return;
-					if (!ok) {
-						await runtime.output("Session name not changed (a user-set name takes precedence).");
-						return;
-					}
-					await runtime.notifyTitleChanged?.();
-					if (!isCurrent()) return;
-					await runtime.output(`Session renamed to ${title}.`);
-				} catch (err) {
-					if (!isCurrent()) return;
-					if (command.args || !runtime.runCommandInBackground) throw err;
-					await runtime.output(`Rename failed: ${errorMessage(err)}`);
-				}
-			};
-			if (!command.args && runtime.runCommandInBackground) {
-				runtime.runCommandInBackground(runRename);
-				return commandConsumed();
-			}
-			await runRename();
-			return commandConsumed();
-		},
-		handleTui: async (command, runtime) => {
-			clearSubmittedText(runtime);
-			const session = runtime.ctx.session;
-			const sessionManager = runtime.ctx.sessionManager;
+		handle: handleRename,
+		handleTui: clearThen(async (ctx, command) => {
+			const { session, sessionManager } = ctx;
 			const sessionId = sessionManager.getSessionId();
 			// `renameTitle` resolves undefined for a generated title an interrupt cancelled.
 			const generation = session.renameTitle(command.args.trim());
 			const titleRevision = sessionManager.titleRevision;
 			const title = await generation;
 			if (
-				runtime.ctx.session !== session ||
-				runtime.ctx.sessionManager !== sessionManager ||
+				ctx.session !== session ||
+				ctx.sessionManager !== sessionManager ||
 				sessionManager.getSessionId() !== sessionId ||
 				sessionManager.titleRevision !== titleRevision ||
 				title === undefined
 			)
 				return;
-			if (!title) {
-				runtime.ctx.showStatus("Could not generate a session title. Use /rename <title> to set one.");
-				return;
-			}
-			await runtime.ctx.handleRenameCommand(title);
-		},
+			if (title) await ctx.handleRenameCommand(title);
+			else ctx.showStatus("Could not generate a session title. Use /rename <title> to set one.");
+		}),
 	},
 	{
 		name: "move",
@@ -765,24 +705,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) return usage("Cannot move while streaming.", runtime);
 			if (!command.args) return usage("Usage: /move <path>", runtime);
 			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
-			try {
-				const stat = await fs.stat(resolvedPath);
-				if (!stat.isDirectory()) {
-					return usage(`Not a directory: ${resolvedPath}`, runtime);
-				}
-			} catch {
-				return usage(`Directory does not exist: ${resolvedPath}`, runtime);
-			}
-			const failure = await relocateHeadlessSession(runtime, resolvedPath);
+			const failure =
+				(await requireDirectory(resolvedPath, runtime)) || (await relocateHeadlessSession(runtime, resolvedPath));
 			if (failure) return failure;
 			await runtime.output(`Moved to ${runtime.sessionManager.getCwd()}.`);
-			return commandConsumed();
 		},
-		handleTui: async (command, runtime) => {
-			runtime.ctx.editor.addToHistory(command.text);
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleMoveCommand(command.args || undefined);
-		},
+		handleTui: relocateHandler((ctx, arg) => ctx.handleMoveCommand(arg)),
 	},
 	{
 		name: "wt",
@@ -798,7 +726,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const sourceCwd = runtime.sessionManager.getCwd();
 			let worktree: SessionWorktree;
 			try {
-				worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch);
+				worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
+					session: runtime.sessionManager.getSessionId(),
+				});
 			} catch (err) {
 				return usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
 			}
@@ -811,13 +741,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				);
 			}
 			await runtime.output(formatSessionWorktreeSummary(worktree, cleanup.cleaned));
-			return commandConsumed();
+			for (const warning of await runSessionWorktreeHook(worktree, runtime.session)) {
+				// Cancelled while the hook ran: ACP has answered the prompt, and a late warning would land in the next turn.
+				if (!runtime.signal?.aborted) await runtime.output(`Warning: ${warning}`);
+			}
 		},
-		handleTui: async (command, runtime) => {
-			runtime.ctx.editor.addToHistory(command.text);
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleWorktreeCommand(command.args || undefined);
-		},
+		handleTui: relocateHandler((ctx, arg) => ctx.handleWorktreeCommand(arg)),
 	},
 	{
 		name: "add-dir",
@@ -826,30 +755,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		acpDescription: "Add a workspace directory to this session",
 		inlineHint: "<path>",
 		allowArgs: true,
-		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) return usage("Cannot add a directory while streaming.", runtime);
-			if (!command.args) return usage(formatWorkspaceDirectories(runtime, "Usage: /add-dir <path>"), runtime);
-			const resolved = resolveToCwd(command.args, runtime.cwd);
-			try {
-				const stat = await fs.stat(resolved);
-				if (!stat.isDirectory()) return usage(`Not a directory: ${resolved}`, runtime);
-			} catch {
-				return usage(`Directory does not exist: ${resolved}`, runtime);
-			}
-			let added: string | null;
-			try {
-				added = await runtime.sessionManager.addWorkspaceDirectory(resolved);
-			} catch (err) {
-				return usage(errorMessage(err), runtime);
-			}
-			if (added === null) {
-				await runtime.output(`Already in the workspace: ${resolved}`);
-				return commandConsumed();
-			}
-			await runtime.session.refreshBaseSystemPrompt();
-			await runtime.output(formatWorkspaceDirectories(runtime, `Added ${added}.`));
-			return commandConsumed();
-		},
+		handle: workspaceDirectoryHandler("add"),
 	},
 	{
 		name: "remove-dir",
@@ -858,27 +764,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		acpDescription: "Remove a workspace directory from this session",
 		inlineHint: "<path>",
 		allowArgs: true,
-		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) return usage("Cannot remove a directory while streaming.", runtime);
-			if (!command.args) return usage("Usage: /remove-dir <path>", runtime);
-			const resolved = resolveToCwd(command.args, runtime.cwd);
-			if (resolved === path.resolve(runtime.cwd)) {
-				return usage("Cannot remove the working directory; use /move to change it.", runtime);
-			}
-			let removed: string | null;
-			try {
-				removed = await runtime.sessionManager.removeWorkspaceDirectory(resolved);
-			} catch (err) {
-				return usage(errorMessage(err), runtime);
-			}
-			if (removed === null) {
-				await runtime.output(`Not a workspace directory: ${resolved}`);
-				return commandConsumed();
-			}
-			await runtime.session.refreshBaseSystemPrompt();
-			await runtime.output(formatWorkspaceDirectories(runtime, `Removed ${removed}.`));
-			return commandConsumed();
-		},
+		handle: workspaceDirectoryHandler("remove"),
 	},
 	{
 		name: "dirs",
@@ -886,7 +772,6 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
 			await runtime.output(formatWorkspaceDirectories(runtime));
-			return commandConsumed();
 		},
 	},
 	{
@@ -898,21 +783,6 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "restart",
 		icon: "restart",
 		description: "Restart omp with the same launch flags, resuming this session and its running subagents",
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.restart();
-		},
+		handleTui: clearThen(ctx => ctx.restart()),
 	},
 ];
-async function rescopeHeadlessToCwd(runtime: SlashCommandRuntime, cwd: string): Promise<void> {
-	setProjectDir(cwd);
-	await runtime.settings.reloadForCwd(cwd);
-	await rebindMemoryBackendForCwd(runtime.session);
-	clearClaudePluginRootsCache();
-	const src = discoverTitleSystemPromptFile(cwd);
-	const p = await resolvePromptInput(src, "title system prompt");
-	runtime.session.setTitleSystemPrompt(p);
-	await runtime.session.refreshSkillsAndCommands();
-	await runtime.refreshCommands?.();
-	await runtime.reloadPlugins();
-}

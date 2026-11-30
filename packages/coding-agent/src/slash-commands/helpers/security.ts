@@ -1,31 +1,22 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { parseInternalUrl } from "../../internal-urls/parse";
 import { SecurityProtocolHandler } from "../../internal-urls/security-protocol";
 import validationRequestPrompt from "../../prompts/security/validate-request.md" with { type: "text" };
 import { selectSecurityOAuthAccount } from "../../security/auth";
 import { CodexSecurityCloudClient, pullCodexSecurityCloudResults } from "../../security/cloud";
 import type { SecurityDispositionStatus } from "../../security/contracts";
-import type { SecurityPreflightInput } from "../../security/coordinator";
-import { getSecurityCoordinator } from "../../security/coordinator";
+import type { SecurityCoordinator, SecurityPreflightInput } from "../../security/coordinator";
 import { importCodexSecurityBundle, importSarifFile } from "../../security/importers";
 import type { SecurityTargetRequest } from "../../security/preflight";
 import { SecurityStore, writeSecurityFileAtomic } from "../../security/store";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../../utils/render-utils";
 import { parseCommandArgs } from "../../utils/command-args";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
-import { commandConsumed, errorMessage, parseSubcommand, usage } from "./parse";
+import { commandConsumed, parseSubcommand, usage } from "./parse";
 
 import { cfgSecurityEnabled } from "../../tools/settings";
-
-interface SecurityPlanCliOptions {
-	target: SecurityTargetRequest;
-	knowledgeBasePaths: string[];
-	outputRoot?: string;
-	archiveExisting?: boolean;
-	credentialId?: number;
-}
 
 const DISPOSITIONS: ReadonlySet<SecurityDispositionStatus> = new Set([
 	"open",
@@ -35,7 +26,9 @@ const DISPOSITIONS: ReadonlySet<SecurityDispositionStatus> = new Set([
 	"wont_fix",
 ]);
 
-function coordinatorFor(runtime: SlashCommandRuntime) {
+async function coordinatorFor(runtime: SlashCommandRuntime): Promise<SecurityCoordinator> {
+	// Keep the scanner out of normal slash-command startup and result-only actions.
+	const { getSecurityCoordinator } = await import("../../security/coordinator");
 	return getSecurityCoordinator({
 		cwd: runtime.cwd,
 		settings: runtime.settings,
@@ -60,7 +53,7 @@ function parsePositiveCredential(value: string): number {
 	return credentialId;
 }
 
-function parsePlanOptions(rest: string): SecurityPlanCliOptions {
+function parsePlanOptions(rest: string): SecurityPreflightInput {
 	const tokens = parseCommandArgs(rest);
 	const includePaths: string[] = [];
 	const excludePaths: string[] = [];
@@ -106,34 +99,16 @@ function parsePlanOptions(rest: string): SecurityPlanCliOptions {
 				throw new Error(`Unknown security plan option: ${token}`);
 		}
 	}
-	const common = { includePaths, excludePaths };
 	const target: SecurityTargetRequest =
 		kind === "ref_diff"
-			? {
-					kind,
-					baseRevision: baseRevision ?? "",
-					headRevision: headRevision ?? "",
-					...common,
-				}
-			: kind === "working_tree"
-				? { kind, ...common }
-				: kind === "scoped_path"
-					? { kind, ...common }
-					: { kind: "repository", ...common };
+			? { kind, baseRevision: baseRevision ?? "", headRevision: headRevision ?? "", includePaths, excludePaths }
+			: { kind, includePaths, excludePaths };
 	return { target, knowledgeBasePaths, outputRoot, archiveExisting, credentialId };
 }
 
-async function preflight(runtime: SlashCommandRuntime, rest: string) {
-	const options = parsePlanOptions(rest);
-	const input: SecurityPreflightInput = {
-		target: options.target,
-		knowledgeBasePaths: options.knowledgeBasePaths,
-		outputRoot: options.outputRoot,
-		archiveExisting: options.archiveExisting,
-		credentialId: options.credentialId,
-		model: runtime.session.model,
-	};
-	return coordinatorFor(runtime).preflight(input);
+async function preflight(runtime: SlashCommandRuntime, rest: string, coordinator?: SecurityCoordinator) {
+	const input = { ...parsePlanOptions(rest), model: runtime.session.model };
+	return (coordinator ?? (await coordinatorFor(runtime))).preflight(input);
 }
 
 function scanIdFromInput(value: string): string {
@@ -151,7 +126,7 @@ function findingTarget(value: string): { uri: string; scanId: string; findingId:
 	return { uri: `security://scans/${scanId}/findings/${findingId}`, scanId, findingId };
 }
 
-async function showResource(runtime: SlashCommandRuntime, rest: string): Promise<void> {
+async function showResource(runtime: SlashCommandRuntime, rest: string): Promise<undefined> {
 	const raw = rest.trim();
 	if (!raw) throw new Error("show requires a scan id or security:// URI");
 	const uri = raw.startsWith("security://") ? raw : `security://scans/${scanIdFromInput(raw)}`;
@@ -160,7 +135,7 @@ async function showResource(runtime: SlashCommandRuntime, rest: string): Promise
 	await runtime.output(resource.content);
 }
 
-async function importResults(runtime: SlashCommandRuntime, rest: string): Promise<void> {
+async function importResults(runtime: SlashCommandRuntime, rest: string): Promise<undefined> {
 	const [source] = parseCommandArgs(rest);
 	if (!source) throw new Error("import requires a SARIF file or Codex Security bundle directory");
 	const store = await SecurityStore.openForCwd(runtime.cwd);
@@ -173,7 +148,7 @@ async function importResults(runtime: SlashCommandRuntime, rest: string): Promis
 	await runtime.output(`Imported ${bundle.findings.length} finding(s) as security scan ${bundle.scan.id}.`);
 }
 
-async function exportResults(runtime: SlashCommandRuntime, rest: string): Promise<void> {
+async function exportResults(runtime: SlashCommandRuntime, rest: string): Promise<undefined> {
 	const tokens = parseCommandArgs(rest);
 	const scanId = tokens[0];
 	if (!scanId) throw new Error("export requires <scan-id> --output <path> [--format bundle|sarif|report]");
@@ -266,7 +241,7 @@ function cloudClientFor(runtime: SlashCommandRuntime, credentialId?: number): Co
 	return new CodexSecurityCloudClient({ authStorage, account });
 }
 
-async function handleCloudCommand(runtime: SlashCommandRuntime, rest: string): Promise<void> {
+async function handleCloudCommand(runtime: SlashCommandRuntime, rest: string): Promise<undefined> {
 	const { verb, rest: optionsText } = parseSubcommand(rest);
 	const subcommand = verb || "scans";
 	const options = parseCloudOptions(optionsText, subcommand);
@@ -333,7 +308,7 @@ async function handleCloudCommand(runtime: SlashCommandRuntime, rest: string): P
 	}
 }
 
-async function updateDisposition(runtime: SlashCommandRuntime, rest: string): Promise<void> {
+async function updateDisposition(runtime: SlashCommandRuntime, rest: string): Promise<undefined> {
 	const [scanId, findingId, status, ...rationaleParts] = parseCommandArgs(rest);
 	if (!scanId || !findingId || !status) {
 		throw new Error("disposition requires <scan-id> <finding-id> <status> [rationale]");
@@ -351,6 +326,89 @@ async function updateDisposition(runtime: SlashCommandRuntime, rest: string): Pr
 	await runtime.output(`Finding ${finding.id} disposition is now ${finding.disposition.status}.`);
 }
 
+/** `/security <subcommand>`; failures are reported as `Security: <error>`. */
+async function runSecurityCommand(
+	verb: string,
+	rest: string,
+	runtime: SlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	const openStore = () => SecurityStore.openForCwd(runtime.cwd);
+	switch (verb || "scans") {
+		case "plan": {
+			const plan = await preflight(runtime, rest);
+			await runtime.output(`Security plan ${plan.id} is ready. Fingerprint: ${plan.fingerprint}.`);
+			return;
+		}
+		case "scan": {
+			const coordinator = await coordinatorFor(runtime);
+			const target = rest.trim();
+			const planId = target.startsWith("secplan_") ? target : (await preflight(runtime, rest, coordinator)).id;
+			const operation = await coordinator.start({ planId });
+			await runtime.output(`Security scan ${operation.scanId} started as ${operation.operationId}.`);
+			return;
+		}
+		case "status": {
+			const coordinator = await coordinatorFor(runtime);
+			const operationId = rest.trim();
+			if (!operationId) {
+				await runtime.output(JSON.stringify(await coordinator.listOperations(), null, 2));
+				return;
+			}
+			const operation = await coordinator.status(operationId);
+			if (!operation) throw new Error(`Unknown security operation: ${operationId}`);
+			await runtime.output(JSON.stringify(operation, null, 2));
+			return;
+		}
+		case "cancel": {
+			const operationId = rest.trim();
+			if (!operationId) throw new Error("cancel requires an operation id");
+			const coordinator = await coordinatorFor(runtime);
+			await runtime.output(
+				(await coordinator.cancel(operationId))
+					? `Cancellation requested for ${operationId}.`
+					: `No cancellable security operation ${operationId}.`,
+			);
+			return;
+		}
+		case "scans": {
+			const scans = await (await openStore()).listScans();
+			await runtime.output(
+				scans.length === 0
+					? "No security scans are stored for this project."
+					: scans
+							.map(scan => `${scan.id} ${scan.status} ${scan.findingCount} finding(s) ${scan.producer.name}`)
+							.join("\n"),
+			);
+			return;
+		}
+		case "show":
+			return showResource(runtime, rest);
+		case "import":
+			return importResults(runtime, rest);
+		case "export":
+			return exportResults(runtime, rest);
+		case "validate": {
+			const { uri, scanId, findingId } = findingTarget(rest);
+			return { prompt: prompt.render(validationRequestPrompt, { findingUri: uri, scanId, findingId }).trim() };
+		}
+		case "compare": {
+			const [beforeScanId, afterScanId] = parseCommandArgs(rest);
+			if (!beforeScanId || !afterScanId) throw new Error("compare requires <before-scan-id> <after-scan-id>");
+			await runtime.output(JSON.stringify(await (await openStore()).compare(beforeScanId, afterScanId), null, 2));
+			return;
+		}
+		case "cloud":
+			return handleCloudCommand(runtime, rest);
+		case "disposition":
+			return updateDisposition(runtime, rest);
+		default:
+			return usage(
+				"Usage: /security <plan|scan|status|cancel|scans|cloud|show|import|export|validate|compare|disposition>",
+				runtime,
+			);
+	}
+}
+
 export async function handleSecurityCommand(
 	command: ParsedSlashCommand,
 	runtime: SlashCommandRuntime,
@@ -360,92 +418,7 @@ export async function handleSecurityCommand(
 	}
 	const { verb, rest } = parseSubcommand(command.args);
 	try {
-		switch (verb || "scans") {
-			case "plan": {
-				const plan = await preflight(runtime, rest);
-				await runtime.output(`Security plan ${plan.id} is ready. Fingerprint: ${plan.fingerprint}.`);
-				return commandConsumed();
-			}
-			case "scan": {
-				const coordinator = coordinatorFor(runtime);
-				const planId = rest.trim().startsWith("secplan_") ? rest.trim() : (await preflight(runtime, rest)).id;
-				const operation = await coordinator.start({ planId });
-				await runtime.output(`Security scan ${operation.scanId} started as ${operation.operationId}.`);
-				return commandConsumed();
-			}
-			case "status": {
-				const coordinator = coordinatorFor(runtime);
-				const operationId = rest.trim();
-				if (operationId) {
-					const operation = await coordinator.status(operationId);
-					if (!operation) throw new Error(`Unknown security operation: ${operationId}`);
-					await runtime.output(JSON.stringify(operation, null, 2));
-				} else {
-					await runtime.output(JSON.stringify(await coordinator.listOperations(), null, 2));
-				}
-				return commandConsumed();
-			}
-			case "cancel": {
-				const operationId = rest.trim();
-				if (!operationId) throw new Error("cancel requires an operation id");
-				await runtime.output(
-					(await coordinatorFor(runtime).cancel(operationId))
-						? `Cancellation requested for ${operationId}.`
-						: `No cancellable security operation ${operationId}.`,
-				);
-				return commandConsumed();
-			}
-			case "scans": {
-				const scans = await (await SecurityStore.openForCwd(runtime.cwd)).listScans();
-				await runtime.output(
-					scans.length === 0
-						? "No security scans are stored for this project."
-						: scans
-								.map(scan => `${scan.id} ${scan.status} ${scan.findingCount} finding(s) ${scan.producer.name}`)
-								.join("\n"),
-				);
-				return commandConsumed();
-			}
-			case "show":
-				await showResource(runtime, rest);
-				return commandConsumed();
-			case "import":
-				await importResults(runtime, rest);
-				return commandConsumed();
-			case "export":
-				await exportResults(runtime, rest);
-				return commandConsumed();
-			case "validate": {
-				const target = findingTarget(rest);
-				return {
-					prompt: prompt
-						.render(validationRequestPrompt, {
-							findingUri: target.uri,
-							scanId: target.scanId,
-							findingId: target.findingId,
-						})
-						.trim(),
-				};
-			}
-			case "compare": {
-				const [beforeScanId, afterScanId] = parseCommandArgs(rest);
-				if (!beforeScanId || !afterScanId) throw new Error("compare requires <before-scan-id> <after-scan-id>");
-				const report = await (await SecurityStore.openForCwd(runtime.cwd)).compare(beforeScanId, afterScanId);
-				await runtime.output(JSON.stringify(report, null, 2));
-				return commandConsumed();
-			}
-			case "cloud":
-				await handleCloudCommand(runtime, rest);
-				return commandConsumed();
-			case "disposition":
-				await updateDisposition(runtime, rest);
-				return commandConsumed();
-			default:
-				return usage(
-					"Usage: /security <plan|scan|status|cancel|scans|cloud|show|import|export|validate|compare|disposition>",
-					runtime,
-				);
-		}
+		return (await runSecurityCommand(verb, rest, runtime)) ?? commandConsumed();
 	} catch (error) {
 		await runtime.output(`Security: ${errorMessage(error)}`);
 		return commandConsumed();

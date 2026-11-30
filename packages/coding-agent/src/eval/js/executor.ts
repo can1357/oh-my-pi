@@ -1,14 +1,16 @@
-import { DEFAULT_MAX_BYTES, type OutputArtifactError, OutputSink } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
+import { formatTimeoutNotice } from "../../tools/details/bash";
+import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
-import { DisplayOutputCollector } from "../executor-base";
-import type { EvalDisplayOutput } from "../types";
-import { executeInVmContext } from "./context-manager";
+import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
+import { executeInVmContext, hasLiveVmContext } from "./context-manager";
+import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
 import type { JsStatusEvent } from "./shared/types";
@@ -31,6 +33,7 @@ export interface JsExecutorOptions {
 	onReply?: (text: string) => void;
 	signal?: AbortSignal;
 	sessionId: string;
+	parentToolCallId?: string;
 	/** Logical owner identifier; scopes retained-worker cleanup. */
 	kernelOwnerId?: string;
 	reset?: boolean;
@@ -41,27 +44,10 @@ export interface JsExecutorOptions {
 	packages?: string[];
 	/** Package target. Repository mutation requires explicit project selection. */
 	environment?: JsPackageEnvironmentMode;
-	artifactPath?: string;
-	artifactId?: string;
+	allocateArtifact?: ArtifactAllocator;
 	session: ToolSession;
 	/** On-disk roots the helpers substitute for internal-URL schemes (e.g. `local://`). */
 	localRoots?: Record<string, string>;
-}
-
-export interface JsResult {
-	output: string;
-	exitCode: number | undefined;
-	cancelled: boolean;
-	truncated: boolean;
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	displayOutputs: EvalDisplayOutput[];
 }
 
 function getExecutionTimeoutMs(options: Pick<JsExecutorOptions, "deadlineMs" | "timeoutMs">): number | undefined {
@@ -84,28 +70,21 @@ function formatJsTimeoutAnnotation(timeoutMs: number | undefined): string {
 	// Timeout cancellation force-kills the worker (the only way to interrupt
 	// synchronous user code), which discards the persistent VM state. Say so,
 	// or the model will keep referencing variables that no longer exist.
-	const reset = "The JS worker was force-killed and its VM state was reset; variables from earlier cells are gone.";
-	if (timeoutMs === undefined) return `Command timed out. ${reset}`;
-	const secs = Math.max(1, Math.round(timeoutMs / 1000));
-	return `Command timed out after ${secs} seconds. ${reset}`;
+	return `${formatTimeoutNotice(timeoutMs)}; JS worker killed, state gone`;
 }
 
 function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean): string {
 	const timing = installDeadlineReached
-		? `timed out after ${Math.round(JS_PACKAGE_INSTALL_TIMEOUT_MS / 1000)} seconds`
-		: "was cancelled by the caller's timeout";
-	return (
-		`JavaScript package installation ${timing}. ` +
-		"Any existing retained JS worker was not restarted; earlier variables, if any, remain available."
-	);
+		? `timed out after ${Math.round(JS_PACKAGE_INSTALL_TIMEOUT_MS / 1000)}s`
+		: "cut off by the cell timeout";
+	return `package install ${timing}; JS state kept`;
 }
 
-export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
+export async function executeJs(code: string, options: JsExecutorOptions): Promise<EvalCellResult> {
 	const display = new DisplayOutputCollector();
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
-		artifactPath: options.artifactPath,
-		artifactId: options.artifactId,
+		allocateArtifact: options.allocateArtifact,
 		spillThreshold: DEFAULT_MAX_BYTES,
 		headBytes: resolveOutputSinkHeadBytes(options.session.settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(options.session.settings),
@@ -125,9 +104,10 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 		: options.signal;
 	let packageWorkComplete = false;
 	let runtimeEntered = false;
+	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
+	const cwd = options.cwd ?? options.session.cwd;
 
 	try {
-		const cwd = options.cwd ?? options.session.cwd;
 		const installOptions = {
 			cwd,
 			packages,
@@ -141,6 +121,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				: await installJsPackages(installOptions);
 		packageSignal?.throwIfAborted();
 		if (install.summary) outputSink.push(`${install.summary}\n`);
+		// Bun's resolver caches node_modules directory listings per process, so a retained
+		// worker cannot see packages added after it looked there: restart it to resolve them.
+		const restartForInstall = packages.length > 0 && !options.reset && hasLiveVmContext(options.sessionId);
+		if (restartForInstall) {
+			outputSink.push("[JS worker restarted for new packages; globals cleared]\n");
+		}
 		packageWorkComplete = true;
 		// Start the legacy compute timer only after host-side package work. The
 		// eval tool's normal idle watchdog is already paused by the status
@@ -165,13 +151,14 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			localRoots: options.localRoots,
 			packageRoot: install.environment.packageRoot,
 			packageEnvironment: install.environment.description,
-			reset: options.reset,
+			reset: options.reset || restartForInstall,
 			code,
-			filename: options.filename ?? `js-cell-${crypto.randomUUID()}.js`,
+			filename,
 			timeoutMs: runtimeTimeoutMs ?? options.idleTimeoutMs,
 			runState: {
 				signal,
 				onReply: options.onReply,
+				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
 					if (output.type === "status") {
@@ -212,9 +199,9 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				const annotation = runtimeEntered
 					? formatJsTimeoutAnnotation(runtimeTimeoutMs ?? options.idleTimeoutMs)
 					: packageWorkComplete
-						? "Command timed out before JavaScript execution began. Any existing retained JS worker remains available."
+						? "timed out before JS ran; JS state kept"
 						: formatPackageInstallTimeoutAnnotation(packageTimeoutSignal?.aborted === true);
-				outputSink.push(annotation);
+				outputSink.push(`[${annotation}]`);
 			}
 			const summary = await outputSink.dump();
 			return {
@@ -232,8 +219,23 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				displayOutputs,
 			};
 		}
-		const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-		outputSink.push(message);
+		const message =
+			error instanceof Error
+				? formatCellError(error.stack ?? error.message, {
+						filename,
+						cwd,
+						header: Error.prototype.toString.call(error),
+					})
+				: String(error);
+		// The cell's own code reached for a page global (`document.querySelector(…)` written for the page). Checked by
+		// name: the worker's error arrives rebuilt as a plain Error carrying it.
+		const pageGlobal =
+			error instanceof Error && error.name === "ReferenceError" && PAGE_ONLY_GLOBAL_RE.test(error.message);
+		outputSink.push(
+			pageGlobal
+				? `${message}\nEval code runs in omp's Bun runtime, not in a page; run page code in a browser tab with tab.evaluate(() => …).`
+				: message,
+		);
 		const summary = await outputSink.dump();
 		return {
 			output: summary.output,

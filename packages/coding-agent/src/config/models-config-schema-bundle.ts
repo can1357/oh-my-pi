@@ -1,6 +1,32 @@
 import { type NarrowContext, type } from "@oh-my-pi/omptype";
-import { MODEL_KINDS, RUNNER_API_KINDS } from "@oh-my-pi/pi-catalog/types";
+import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
+import { MODEL_KINDS, MODEL_TOKENIZERS, RUNNER_API_KINDS, SPEECH_FORMATS } from "@oh-my-pi/pi-catalog/types";
 import { once } from "@oh-my-pi/pi-utils";
+import {
+	isConfigurableFrameSize,
+	MAX_CONFIGURED_FRAME_SIZE,
+	MIN_CONFIGURED_FRAME_SIZE,
+	SHAPE_VARIANT_NAMES,
+} from "@oh-my-pi/snapcompact";
+
+/**
+ * Input modalities the catalog can express (`input-modalities` axis). A
+ * models.yml may name others; the file normalizer drops those before this
+ * schema runs, so the schema and the normalizer have to read the same list.
+ */
+export function supportedInputModalities(): readonly string[] {
+	const declared = AXES["input-modalities"].values;
+	const modalities: string[] = [];
+	if (declared) {
+		for (const value of declared) {
+			if (typeof value === "string") modalities.push(value);
+		}
+	}
+	if (modalities.length === 0) {
+		throw new Error("catalog input-modalities axis declares no modalities");
+	}
+	return modalities;
+}
 
 function validateMaxContextWindow(
 	value: { maxContextWindow?: number; contextWindow?: number },
@@ -78,6 +104,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"toolStrictMode?": '"all_strict" | "none"',
 		"streamIdleTimeoutMs?": "number >= 0",
 		"streamMarkupHealingPattern?": '"kimi" | "dsml" | "qwen" | "thinking"',
+		"supportsPromptCacheBreakpoints?": "boolean",
 		"supportsLongPromptCacheRetention?": "boolean",
 		"supportsReasoningParams?": "boolean",
 		"supportsReasoningSummary?": "boolean",
@@ -88,6 +115,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsConfigurationUpdate?": "boolean",
 		"supportsSteering?": "boolean",
 		"stripImageInput?": "boolean",
+		"neutralizeDeepseekSpecialTokens?": "boolean",
 		// anthropic-messages compat flags (same `compat` slot, per-api interpretation)
 		"supportsContextManagement?": "boolean",
 		"supportsEagerToolInputStreaming?": "boolean",
@@ -118,7 +146,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ApiCompatSchema = OpenAICompatSchema.and(BedrockCompatSchema);
 
 	const ApiSchema = type(
-		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-gemini-cli" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "workers-ai-systemone" | "typesafe"',
+		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "google-decisions" | "workers-ai-systemone" | "liquid-systemone" | "nace-systemone" | "typesafe"',
 	);
 
 	// Models may also name a runner API (web search is built in). `validateProviderConfiguration`
@@ -128,6 +156,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		type.enumerated(...Object.keys(RUNNER_API_KINDS).filter(api => api !== "web-search")),
 	);
 	const ModelKindSchema = type.enumerated(...MODEL_KINDS.filter(kind => kind !== "search"));
+	const SpeechFormatsSchema = type.enumerated(...SPEECH_FORMATS).array();
+	const ModelInputSchema = type.enumerated(...supportedInputModalities()).array();
 
 	const EffortSchema = type('"minimal" | "low" | "medium" | "high" | "xhigh" | "max"');
 
@@ -179,8 +209,18 @@ export const getModelsConfigSchemaBundle = once(() => {
 			};
 		});
 
-	const ModelTokenizerSchema = type(
-		'"claude-v3" | "claude-v47" | "claude-v5" | "claude-v5-sonnet" | "qwen3" | "deepseek-v3" | "kimi-k2" | "glm5" | "cl100k" | "o200k"',
+	const ModelTokenizerSchema = type.enumerated(...MODEL_TOKENIZERS);
+
+	const SnapcompactShapeSchema = type({
+		variant: type.enumerated(...SHAPE_VARIANT_NAMES),
+		"frameSize?": "number",
+	}).narrow(
+		(value, ctx) =>
+			value.frameSize === undefined ||
+			isConfigurableFrameSize(value.frameSize) ||
+			ctx.mustBe(
+				`snapcompactShape.frameSize an integer from ${MIN_CONFIGURED_FRAME_SIZE} to ${MAX_CONFIGURED_FRAME_SIZE}`,
+			),
 	);
 
 	const RemoteCompactionSchema = type({
@@ -219,9 +259,10 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"baseUrl?": "string",
 		"reasoning?": "boolean",
 		"thinking?": ModelThinkingSchema,
-		"input?": '("text" | "image")[]',
+		"input?": ModelInputSchema,
 		"imageInputDecoder?": '"stb"',
 		"imageCountBudget?": "number",
+		"snapcompactShape?": SnapcompactShapeSchema,
 		"tokenizer?": ModelTokenizerSchema,
 		"supportsTools?": "boolean",
 		"cost?": {
@@ -235,6 +276,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"long?": "number",
 		},
 		"premiumMultiplier?": "number",
+		"voice?": "string",
+		"speechFormats?": SpeechFormatsSchema,
 		"contextWindow?": "number",
 		"maxContextWindow?": "number",
 		"maxTokens?": "number",
@@ -279,9 +322,10 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"kind?": ModelKindSchema,
 		"reasoning?": "boolean",
 		"thinking?": ModelThinkingSchema,
-		"input?": '("text" | "image")[]',
+		"input?": ModelInputSchema,
 		"imageInputDecoder?": '"stb"',
 		"imageCountBudget?": "number",
+		"snapcompactShape?": SnapcompactShapeSchema,
 		"tokenizer?": ModelTokenizerSchema,
 		"supportsTools?": "boolean",
 		"cost?": {
@@ -295,6 +339,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"long?": "number",
 		},
 		"premiumMultiplier?": "number",
+		"voice?": "string",
+		"speechFormats?": SpeechFormatsSchema,
 		"contextWindow?": "number",
 		"maxContextWindow?": "number",
 		"maxTokens?": "number",
@@ -327,7 +373,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 	});
 
 	const ProviderDiscoverySchema = type({
-		type: '"ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "apple-foundation-models"',
+		type: '"ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter" | "apple-foundation-models"',
 		"timeoutMs?": "number",
 		/**
 		 * Defaults to `true`. Set `false` to fetch the model list from
@@ -406,7 +452,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * every model under this provider via the auth-gateway's
 		 * `POST /v1/pi/stream` endpoint instead of the per-provider SDK. The
 		 * provider's `baseUrl` must point at a compatible `omp auth-gateway`
-		 * and `apiKey` must carry the gateway bearer.
+		 * and `apiKey` must carry the gateway bearer. The provider's model list
+		 * comes from the gateway's `GET /v1/pi/models`.
 		 */
 		"transport?": '"pi-native"',
 	}).narrow((value, ctx) => {
@@ -421,6 +468,14 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },
+		/**
+		 * Provider marks in Tern's pickers, by provider id: an icon name (`cpu`,
+		 * `provider:openai` for another provider's logo) or a path to a picture
+		 * (`.png`, `.jpg`, `.ico`, …). Kept out of `providers` so a build that
+		 * predates it, which rejects a provider entry holding nothing it knows,
+		 * still loads the file.
+		 */
+		"providerIcons?": { "[string]": "string" },
 	});
 
 	return {

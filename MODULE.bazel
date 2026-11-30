@@ -207,7 +207,7 @@ crate.annotation(
     # CMake explicitly installs to lib; the upstream host-Linux lib64 search
     # points at a nonexistent directory even when cross-compiling for macOS.
     patches = ["//bazel/patches:opusic-sys-install-libdir.patch"],
-    version = "0.7.5",
+    version = "0.7.7",
 )
 
 # wasmtime-c-api-impl (tree-sitter's `wasm` feature) runs `cmake -P` to install
@@ -229,29 +229,13 @@ crate.annotation(
     crate = "tree-sitter",
 )
 
-# cargo-bazel omits workspace-local build dependencies from generated registry
-# build scripts; restore nix 0.28's edge to the patched cfg_aliases crate.
-crate.annotation(
-    build_script_deps = ["@@//crates/vendor/cfg_aliases:cfg_aliases"],
-    crate = "nix",
-    version = "0.28.0",
-)
-
-# Same for normal dependencies: grep-printer's edge to the vendored
-# grep-searcher (a workspace member via [patch.crates-io]) is dropped, so its
-# rustc invocation has no `--extern grep_searcher`.
+# cargo-bazel omits workspace-local dependencies from generated registry
+# crates: grep-printer's edge to the vendored grep-searcher (a workspace
+# member via [patch.crates-io]) is dropped, so its rustc invocation has no
+# `--extern grep_searcher`. Restore it.
 crate.annotation(
     crate = "grep-printer",
     deps = ["@@//crates/vendor/grep-searcher:grep-searcher"],
-)
-# Restore registry crates' edges to the patched workspace-local jaq-core.
-crate.annotation(
-    crate = "jaq-json",
-    deps = ["@@//crates/vendor/jaq-core:jaq-core"],
-)
-crate.annotation(
-    crate = "jaq-std",
-    deps = ["@@//crates/vendor/jaq-core:jaq-core"],
 )
 
 # Release addons must never pick up a host libpcre2 (Homebrew paths leaked into
@@ -280,7 +264,12 @@ llvm_msvc_tools(name = "llvm_msvc_tools")
 
 xwin_sysroot = use_repo_rule("//bazel/toolchains/msvc:sysroot.bzl", "xwin_sysroot_repository")
 
-xwin_sysroot(name = "xwin_sysroot")
+# Pinned like the arm64 splat below: the manifest's latest SDK (10.0.26100)
+# no longer resolves x86_64 headers ("unable to find x86_64 headers").
+xwin_sysroot(
+    name = "xwin_sysroot",
+    sdk_version = "10.0.22621",
+)
 
 xwin_sysroot(
     name = "xwin_sysroot_arm64",
@@ -331,7 +320,7 @@ crate.annotation(
 # linux). Split like the msvc toolchain so flag iteration in cc.bzl never
 # invalidates the downloads:
 #   @llvm_darwin_tools      pruned LLVM 23.1.3 (clang, ld64.lld, llvm-ar, ...)
-#   @macos_sdk              MacOSX27.0.sdk from Apple's software update CDN
+#   @macos_sdk              MacOSX27.2.sdk from Apple's software update CDN
 #   @darwin_cc_{arm64,x64}  wrappers + macOS-flavored cc_toolchain
 llvm_darwin_tools = use_repo_rule("//bazel/toolchains:llvm.bzl", "llvm_darwin_tools_repository")
 
@@ -353,7 +342,7 @@ darwin_cc(
     arch = "x86_64",
 )
 
-# Swift toolchains for the Apple Foundation Models bridge in pi-natives: the
+# Swift toolchains for the Apple Foundation Models bridge in omp-natives: the
 # host probe for mac exec hosts, the pinned swift.org release for linux ones.
 applefm_swift = use_repo_rule("//bazel/toolchains/swift:applefm.bzl", "applefm_swift_repository")
 

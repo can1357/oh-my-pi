@@ -38,9 +38,7 @@ export function supportsRemoteImageUrls(model: Model): boolean {
 	if (modelMatchesHost(model, "moonshotNative")) return false;
 	if (URL_CAPABLE_OPENAI_APIS[model.api]) return true;
 	if (model.api === "anthropic-messages") return model.provider === "anthropic";
-	// Antigravity's Cloud Code endpoint fetches arbitrary https fileUri;
 	// Vertex documents public https URLs for Gemini fileData.
-	if (model.api === "google-gemini-cli") return model.provider === "google-antigravity";
 	return model.api === "google-vertex";
 }
 
@@ -95,12 +93,7 @@ export function decorateContextProviderFiles(
 
 /** True when any user/developer/toolResult message carries an image block. */
 export function contextHasImages(context: Context): boolean {
-	return context.messages.some(
-		message =>
-			isImageBearing(message) &&
-			Array.isArray(message.content) &&
-			message.content.some(block => block.type === "image"),
-	);
+	return someContextImage(context, () => true);
 }
 
 /**
@@ -158,20 +151,20 @@ export function stripContextProviderFiles(context: Context): Context {
 
 /** True when any outgoing image block carries a provider-native reference. */
 export function contextHasProviderFiles(context: Context): boolean {
-	return context.messages.some(
-		message =>
-			isImageBearing(message) &&
-			Array.isArray(message.content) &&
-			message.content.some(block => block.type === "image" && block.providerFile !== undefined),
-	);
+	return someContextImage(context, block => block.providerFile !== undefined);
 }
 
 /** True when any outgoing image block carries a URL mirror. */
 export function contextHasImageUrls(context: Context): boolean {
+	return someContextImage(context, block => block.url !== undefined);
+}
+
+/** True when an image block of any user/developer/toolResult message satisfies `matches`. */
+function someContextImage(context: Context, matches: (block: ImageContent) => boolean): boolean {
 	return context.messages.some(
 		message =>
 			isImageBearing(message) &&
 			Array.isArray(message.content) &&
-			message.content.some(block => block.type === "image" && block.url !== undefined),
+			message.content.some(block => block.type === "image" && matches(block)),
 	);
 }

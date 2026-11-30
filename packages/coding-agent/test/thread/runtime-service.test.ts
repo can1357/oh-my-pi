@@ -2,20 +2,18 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MessageChannel } from "node:worker_threads";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
-import type { MainThreadLink, SubagentMainApi, SubagentWorkerApi } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService, WorkerPeer } from "../../src/thread/services";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { EventBus } from "../../src/utils/event-bus";
+import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 /** Main-side view of the fixture's probe: every call is async across the link. */
 type Probe = (op: string, ...args: unknown[]) => Promise<unknown>;
@@ -55,32 +53,10 @@ function newManager(): AsyncJobManager {
 }
 
 async function startWorker(): Promise<Probe> {
-	const spawned = new Worker(new URL("../fixtures/runtime-service-worker.ts", import.meta.url).href, {
-		type: "module",
-	});
-	const channel = new MessageChannel();
-	const counter = new SharedArrayBuffer(4);
-	const { promise: ready, resolve } = Promise.withResolvers<void>();
-	const onReady = (event: MessageEvent): void => {
-		if (event.data?.ready) {
-			spawned.removeEventListener("message", onReady);
-			resolve();
-		}
-	};
-	spawned.addEventListener("message", onReady);
-	spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-	await ready;
 	const threadId = `w${nextWorker++}` as const;
-	const link: MainThreadLink = new RpcLink<SubagentMainApi, SubagentWorkerApi>(
-		{
-			send: frame => spawned.postMessage(frame),
-			listen: handler => {
-				const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-				spawned.addEventListener("message", listener);
-				return () => spawned.removeEventListener("message", listener);
-			},
-		},
-		{ name: `main↔${threadId}`, syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+	const { worker: spawned, link } = await spawnLinkedWorker(
+		new URL("../fixtures/runtime-service-worker.ts", import.meta.url),
+		`main↔${threadId}`,
 	);
 	link.handle("ping", nonce => nonce);
 	const peer: WorkerPeer = { threadId, link };
@@ -318,16 +294,17 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 	});
 
 	it("allocates artifact ids on main so two workers never collide", async () => {
-		const artifacts = new ArtifactManager(path.join(tmp, "artifacts"));
+		const sessionDir = path.join(tmp, "session");
+		const artifacts = new ArtifactManager(path.join(sessionDir, "local"), sessionDir);
 		const [first, second] = await Promise.all([startWorker(), startWorker()]);
 		const [a, b] = await Promise.all([first("allocate", artifacts, 40), second("allocate", artifacts, 40)]);
 		if (!Array.isArray(a) || !Array.isArray(b)) throw new Error("allocate returned no ids");
 		const all = new Set<unknown>([...a, ...b]);
 		expect(all.size).toBe(80);
-		expect(artifacts.allocateId()).toBe(80);
+		expect((await artifacts.allocatePath()).id).toBe("80");
 
 		const saved = await first("save", artifacts, "worker content");
-		expect(saved).toMatchObject({ dir: artifacts.dir });
+		expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir });
 		const id = typeof saved === "object" && saved !== null ? Reflect.get(saved, "id") : undefined;
 		if (typeof id !== "string") throw new Error("save returned no id");
 		const file = await artifacts.getPath(id);

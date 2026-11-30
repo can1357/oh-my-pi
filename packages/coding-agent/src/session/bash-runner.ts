@@ -5,8 +5,10 @@ import type { Settings } from "../config/settings";
 import {
 	type BashPtyOptions,
 	type BashResult,
+	drainAbortedShells,
 	executeBash as executeBashCommand,
 	releaseShellSessions,
+	sessionShellEnv,
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
@@ -68,6 +70,8 @@ export interface BashRunnerHost {
 export class BashRunner {
 	readonly #host: BashRunnerHost;
 	#abortControllers = new Set<AbortController>();
+	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
+	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
 	#sessionTarget: BashSessionTarget;
 
@@ -136,13 +140,17 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
-					env: shellEnv,
+					env: {
+						...shellEnv,
+						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
+					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
 			}
+			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
 			await this.#recordResultForTarget(target, command, result, options);
 			return result;
@@ -175,6 +183,11 @@ export class BashRunner {
 	/** Cancels every running bash command. */
 	abort(): void {
 		for (const abortController of this.#abortControllers) abortController.abort();
+	}
+
+	/** Waits for every cancelled command's native TERM→KILL cleanup, whichever session it started under. */
+	async drainCancelled(): Promise<void> {
+		await Promise.all([...this.#cancelledSessionIds].map(drainAbortedShells));
 	}
 
 	/** Whether a bash command is currently running. */
@@ -290,7 +303,7 @@ export class BashRunner {
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
 		try {
 			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText, "bash-original");
+			return await destination?.manager.saveArtifact(originalText);
 		} catch {
 			return undefined;
 		}

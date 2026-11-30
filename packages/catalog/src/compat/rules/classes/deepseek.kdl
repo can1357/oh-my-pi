@@ -70,6 +70,11 @@ class "deepseek" {
 			requires-reasoning-content-for-tool-calls #true
 		}
 	}
+	// The DeepSeek encoder parses `<｜…｜>` in message text as special tokens, and
+	// V4.1's rejects its image placeholder outright ("Message content contains
+	// image special token"); a tool result quoting the chat template would
+	// otherwise fail every later request. Source: https://github.com/jundot/omlx/issues/4010
+	neutralize-deepseek-special-tokens #true
 	strip-image-input #true
 	models token="ocr" {
 		strip-image-input #false
@@ -129,11 +134,14 @@ class "deepseek" {
 			}
 		}
 	}
-	// DeepSeek's API retired the V4.0 vision preview and serves its legacy id
-	// with the current Flash (api-docs.deepseek.com/guides/vision); hosts that
-	// still run the preview keep their fallback.
+	// DeepSeek's API retired the V4.0 Flash ids and serves both with the
+	// current multimodal Flash (api-docs.deepseek.com/guides/vision; the
+	// response reports `model: deepseek-flash`), so neither may inherit the
+	// V4.0 text-only strip. Hosts that still run V4.0 weights or the preview
+	// keep their fallback.
 	on "deepseek" {
-		models "deepseek-v4-flash-vision-exp" {
+		models "deepseek-v4-flash" "deepseek-v4-flash-vision-exp" {
+			strip-image-input #false
 			image-tokenization {
 				regime "deepseek-patch"
 				verified #true

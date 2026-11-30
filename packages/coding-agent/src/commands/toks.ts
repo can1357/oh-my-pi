@@ -1,6 +1,6 @@
 /**
  * Count a file or text through every embedded offline tokenizer and print a
- * per-encoding stats table (see `crates/pi-natives/src/utok`).
+ * per-encoding stats table (see `crates/natives/src/utok`).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -22,6 +22,12 @@ const ENCODINGS: Record<natives.Encoding, { name: string; models: string }> = {
 	[natives.Encoding.DeepSeekV3]: { name: "deepseek-v3", models: "DeepSeek V3–V4" },
 	[natives.Encoding.KimiK2]: { name: "kimi-k2", models: "Kimi K2–K3" },
 	[natives.Encoding.Glm5]: { name: "glm5", models: "GLM-5.x" },
+	[natives.Encoding.Qwen2]: { name: "qwen2", models: "Qwen 2–3.0 · MiMo" },
+	[natives.Encoding.MiniMax]: { name: "minimax", models: "MiniMax M1–M3.x" },
+	[natives.Encoding.Llama4]: { name: "llama4", models: "Llama 4 · Muse" },
+	[natives.Encoding.Gemma3]: { name: "gemma3", models: "Gemma 3" },
+	[natives.Encoding.Gemma4]: { name: "gemma4", models: "Gemma 4 E4B" },
+	[natives.Encoding.Gemini4]: { name: "gemini4", models: "Gemini 4" },
 	[natives.Encoding.Jev]: { name: "jev", models: "TypeSafe Jev 1.13" },
 };
 
@@ -98,12 +104,13 @@ export default class Toks extends Command {
 
 		const baseline = rows.find(row => row.encoding === natives.Encoding.O200kBase)?.tokens ?? 0;
 		const label = source.kind === "file" ? path.relative(process.cwd(), source.path) || source.path : "text";
+		const modelsWidth = Math.max(...rows.map(row => row.models.length)) + 2;
 		const out = [
 			`${chalk.dim("input")}  ${label}`,
 			`${chalk.dim("size")}   ${formatBytes(bytes)} · ${count(chars, "char")} · ${count(lines, "line")}`,
 			"",
 			chalk.dim(
-				`${"encoding".padEnd(18)}${"models".padEnd(22)}${"tokens".padStart(10)}${"chars/tok".padStart(11)}${"vs o200k".padStart(10)}`,
+				`${"encoding".padEnd(18)}${"models".padEnd(modelsWidth)}${"tokens".padStart(10)}${"chars/tok".padStart(11)}${"vs o200k".padStart(10)}`,
 			),
 		];
 		for (const row of rows) {
@@ -113,7 +120,7 @@ export default class Toks extends Command {
 					? "—"
 					: `${row.tokens >= baseline ? "+" : ""}${(((row.tokens - baseline) / baseline) * 100).toFixed(1)}%`;
 			out.push(
-				`${row.name.padEnd(18)}${chalk.dim(row.models.padEnd(22))}${chalk.bold(int(row.tokens).padStart(10))}${ratio.padStart(11)}${delta.padStart(10)}`,
+				`${row.name.padEnd(18)}${chalk.dim(row.models.padEnd(modelsWidth))}${chalk.bold(int(row.tokens).padStart(10))}${ratio.padStart(11)}${delta.padStart(10)}`,
 			);
 		}
 		process.stdout.write(`${out.join("\n")}\n`);

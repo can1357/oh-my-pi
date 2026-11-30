@@ -41,6 +41,8 @@ pub trait DataT: 'static {
     fn cancelled(_data: &Self::Data<'_>) -> bool {
         false
     }
+
+
 }
 
 /// Types that provide an `'a`-lived LUT for the data types given in `D`.

@@ -1,8 +1,8 @@
-import type { SpotlightRequestParams } from "@oh-my-pi/pi-tui/chat/spotlight";
+import type { SpotlightRequestParams } from "../tools/details/spotlight";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { SpotlightClient, SpotlightRequest } from "./client";
 import { SpotlightError } from "./client";
-import { SHAPE_PROBE } from "./shape";
+import { shapeProbeFor } from "./shape";
 import type { CallContext, Scorer, SpotlightThinking } from "./types";
 
 /** Prompt tokens one request may spend on its items; Spotlight takes ≤32,768 per question, state included. */
@@ -23,6 +23,11 @@ export interface ScorerUsage {
 	calls: number;
 	/** Requests that failed (no credential, timeout, HTTP error); the caller fell back to unranked rules. */
 	failures: number;
+	/**
+	 * Failed requests by cause: the error code Spotlight or the client gave (`no_credential`, `timeout`, `transport`,
+	 * `bad_reply`, `rate_limited`, …), else `http_<status>`; absent while none failed.
+	 */
+	failureCauses?: Record<string, number>;
 	/** Wall time of the requests, summed. */
 	ms: number;
 	/** Prompt tokens Spotlight billed. */
@@ -50,10 +55,11 @@ export class RecordingScorer implements Scorer {
 	async score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null> {
 		if (items.length === 0) return [];
 		const state = { task: ctx.task, commands: ctx.commands, said: ctx.said, intent: ctx.intent };
+		const probe = shapeProbeFor(ctx.intent);
 		this.params ??= {
 			...state,
 			source: ctx.source,
-			probe: SHAPE_PROBE,
+			probe,
 			model: this.#client.model,
 			thinking: this.#thinking,
 		};
@@ -86,7 +92,7 @@ export class RecordingScorer implements Scorer {
 					state,
 					source: ctx.source,
 					items: batchItems,
-					questions: { line: SHAPE_PROBE },
+					questions: { line: probe },
 					thinking: this.#thinking,
 				};
 				this.usage.calls++;
@@ -99,13 +105,23 @@ export class RecordingScorer implements Scorer {
 				} catch (error) {
 					if (!(error instanceof SpotlightError)) throw error;
 					this.usage.failures++;
+					const cause = error.code ?? `http_${error.status}`;
+					this.usage.failureCauses ??= {};
+					this.usage.failureCauses[cause] = (this.usage.failureCauses[cause] ?? 0) + 1;
 					logger.debug("spotlight ranking failed", {
 						status: error.status,
 						code: error.code,
 						error: error.message,
 					});
 					// After a timeout or transport failure, wake the endpoint for the next call.
-					if (error.status === 0 && error.code !== "no_credential" && !signal?.aborted) this.#client.warm();
+					if (
+						error.status === 0 &&
+						error.code !== "no_credential" &&
+						error.code !== "policy" &&
+						!signal?.aborted
+					) {
+						this.#client.warm();
+					}
 					return null;
 				}
 			}),

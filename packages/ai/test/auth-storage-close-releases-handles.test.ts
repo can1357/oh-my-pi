@@ -34,14 +34,10 @@ afterEach(async () => {
 });
 
 function expectExclusiveAccess(dbPath: string): void {
-	const observer = new Database(dbPath);
-	try {
-		// Leaving WAL requires an exclusive lock; a still-open connection from
-		// the closed store makes this throw SQLITE_BUSY.
-		observer.run("PRAGMA journal_mode=DELETE");
-	} finally {
-		observer.close();
-	}
+	using observer = new Database(dbPath);
+	// Leaving WAL requires an exclusive lock; a still-open connection from
+	// the closed store makes this throw SQLITE_BUSY.
+	observer.run("PRAGMA journal_mode=DELETE");
 }
 
 test("close() releases the connection after the lease/cache statements have run", async () => {

@@ -16,8 +16,7 @@
  * fallbacks cover unmatched targets.
  */
 import { Effort, THINKING_EFFORTS } from "../effort";
-import { hostMatchesUrl, modelMatchesHost } from "../hosts";
-import { withoutUnverifiedThinking } from "../model-thinking";
+import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, modelMatchesHost } from "../hosts";
 import type {
 	Api,
 	CatalogPolicyInputs,
@@ -43,7 +42,13 @@ import {
 } from "./anthropic";
 import { applyCompatOverrides } from "./apply";
 import { API_COMPAT_RECORDS, AXES, type CompatRecordName } from "./axes";
-import { hasModelScopedEffortsRule, resolveCascade } from "./cascade";
+import {
+	catalogAxisProviders,
+	hasModelScopedEffortsRule,
+	resolveCascade,
+	resolveCascadeCatalog,
+	resolveCascadeCatalogAxis,
+} from "./cascade";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
 import type { ModelIdentity, RequestPolicy, ResolvedAxes, ResolveTarget } from "./types";
@@ -123,9 +128,9 @@ class IdentityFacts {
 
 /**
  * The id a spec resolves identity and rules under: its own, unless that names
- * no model and the row sends a model that does on the wire. A Devin Fusion
- * pairing runs only its lead, so the lead's reviewed rules (cache-write rate,
- * long-context tier) apply to it at build time.
+ * no model and the row sends a model that does on the wire. A custom alias
+ * (`review-alias` → `gpt-6-luna`) thereby gets the wire model's reviewed rules
+ * at build time.
  */
 function policyModelId(spec: CatalogPolicyInputs): string {
 	const wireId = spec.requestModelId;
@@ -272,31 +277,7 @@ const LOCAL_OPENAI_COMPAT_PROVIDERS: Record<string, true> = {
 	vllm: true,
 	ollama: true,
 };
-const PROXY_OPENAI_COMPAT_PROVIDERS: Record<string, true> = { litellm: true };
-function hasLocalLoopbackBaseUrl(baseUrl: string | undefined): boolean {
-	if (!baseUrl) return false;
-	let hostname: string;
-	try {
-		hostname = new URL(baseUrl).hostname.toLowerCase();
-		if (hostname.endsWith(".")) hostname = hostname.slice(0, -1);
-	} catch {
-		return false;
-	}
-	if (
-		hostname === "localhost" ||
-		hostname === "127.0.0.1" ||
-		hostname === "0.0.0.0" ||
-		hostname === "::1" ||
-		hostname === "[::1]"
-	) {
-		return true;
-	}
-	if (hostname.startsWith("10.")) return true;
-	if (hostname.startsWith("192.168.")) return true;
-	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
-	if (hostname.endsWith(".local")) return true;
-	return false;
-}
+const PROXY_OPENAI_COMPAT_PROVIDERS: Record<string, true> = { litellm: true, bifrost: true };
 
 function resolveReasoningDisableMode(
 	thinkingFormat: ResolvedOpenAISharedCompat["thinkingFormat"],
@@ -329,8 +310,43 @@ function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	}
 }
 
+/** Endpoint facts shared by a provider's catalog rows; model identity stays row-specific. */
+class OpenAIEndpoint {
+	readonly hosts;
+	readonly official: boolean;
+	readonly loopback: boolean;
+
+	constructor(provider: string, baseUrl: string) {
+		this.hosts = classifyEndpointHosts(provider, baseUrl);
+		this.official = isOfficialOpenAIEndpoint(provider, baseUrl);
+		this.loopback = hasLocalLoopbackBaseUrl(baseUrl);
+	}
+}
+
+// Both inputs matter: a custom provider on the same URL inherits URL matches, not a native provider's flags.
+const endpointsByUrl = new Map<string, Map<string, OpenAIEndpoint>>();
+const MAX_ENDPOINTS = 256;
+let endpointCount = 0;
+
+function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
+	let providers = endpointsByUrl.get(baseUrl);
+	const cached = providers?.get(provider);
+	if (cached) return cached;
+	if (endpointCount >= MAX_ENDPOINTS) {
+		endpointsByUrl.clear();
+		endpointCount = 0;
+		providers = undefined;
+	}
+	if (!providers) endpointsByUrl.set(baseUrl, (providers = new Map()));
+	const endpoint = new OpenAIEndpoint(provider, baseUrl);
+	providers.set(provider, endpoint);
+	endpointCount++;
+	return endpoint;
+}
+
 interface OpenAIDetection {
 	facts: IdentityFacts;
+	endpoint: OpenAIEndpoint;
 	isZai: boolean;
 	isZhipu: boolean;
 	isMoonshotNative: boolean;
@@ -354,34 +370,34 @@ function detectOpenAI(
 ): OpenAIDetection {
 	const provider = spec.provider;
 	const backendProvider = spec.providerType ?? provider;
-	const baseUrl = spec.baseUrl;
-	const hostModel = { provider, baseUrl };
-	const isZai = modelMatchesHost(hostModel, "zai");
-	const isZhipu = modelMatchesHost(hostModel, "zhipu");
-	const isMoonshotNative = modelMatchesHost(hostModel, "moonshotNative");
-	const isXiaomiHost = modelMatchesHost(hostModel, "xiaomi");
-	const isDirectDeepseekApi = modelMatchesHost(hostModel, "deepseekDirect");
-	const isDeepseekFamily = modelMatchesHost(hostModel, "deepseekFamily") || facts.is("deepseek");
+	const endpoint = openAIEndpoint(provider, spec.baseUrl);
+	const isZai = endpoint.hosts.model.zai;
+	const isZhipu = endpoint.hosts.model.zhipu;
+	const isMoonshotNative = endpoint.hosts.model.moonshotNative;
+	const isXiaomiHost = endpoint.hosts.model.xiaomi;
+	const isDirectDeepseekApi = endpoint.hosts.model.deepseekDirect;
+	const isDeepseekFamily = endpoint.hosts.model.deepseekFamily || facts.is("deepseek");
 	const isDeepseekReasoning = isDeepseekFamily && reasoningCapable;
 	const isLocalOpenAICompatBackend =
 		PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
-		(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || hasLocalLoopbackBaseUrl(baseUrl));
+		(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || endpoint.loopback);
 	return {
 		facts,
+		endpoint,
 		isZai,
 		isZhipu,
 		isMoonshotNative,
-		isOpenCodeHost: modelMatchesHost(hostModel, "opencode"),
+		isOpenCodeHost: endpoint.hosts.model.opencode,
 		isOpenCodeProvider: provider === "opencode-go" || provider === "opencode-zen",
 		isDirectDeepseekApi,
 		isDeepseekReasoning,
 		isDirectDeepseekReasoning: isDirectDeepseekApi && isDeepseekReasoning,
-		isVenice: modelMatchesHost(hostModel, "venice"),
+		isVenice: endpoint.hosts.model.venice,
 		requiresEnabledThinking: isMoonshotNative && facts.is("kimi") && facts.family("k2.7-code"),
 		isXiaomiMimo: isXiaomiHost && facts.is("mimo"),
 		isLocalOpenAICompatBackend,
-		isLocalServingBackend: isLocalOpenAICompatBackend || hasLocalLoopbackBaseUrl(baseUrl),
-		isOpenRouter: modelMatchesHost(hostModel, "openrouter"),
+		isLocalServingBackend: isLocalOpenAICompatBackend || endpoint.loopback,
+		isOpenRouter: endpoint.hosts.model.openrouter,
 	};
 }
 
@@ -397,31 +413,29 @@ function detectOpenAICompat(
 	reasoningCapable: boolean,
 ): ResolvedOpenAICompat {
 	const provider = spec.provider;
-	const baseUrl = spec.baseUrl;
-	const hostModel = { provider, baseUrl };
-	const facts = d.facts;
-	const isCerebras = modelMatchesHost(hostModel, "cerebras");
-	const isCerebrasHost = hostMatchesUrl(baseUrl, "cerebras");
-	const isKilo = modelMatchesHost(hostModel, "kilo");
-	const isAlibaba = modelMatchesHost(hostModel, "alibabaDashscope");
-	const isXiaomiHost = modelMatchesHost(hostModel, "xiaomi");
-	const isGrok = modelMatchesHost(hostModel, "xai");
-	const isMistral = modelMatchesHost(hostModel, "mistral");
-	const isGoogleAistudioOpenAI = hostMatchesUrl(baseUrl, "googleAistudio");
-	const isOpenAIHost = modelMatchesHost(hostModel, "openai");
-	const isAzureHost = modelMatchesHost(hostModel, "azureOpenAI");
-	const isVercelGateway = modelMatchesHost(hostModel, "vercelAIGateway");
-	const isTogether = modelMatchesHost(hostModel, "together");
-	const isFireworks = hostMatchesUrl(baseUrl, "fireworks");
-	const isGroqHost = modelMatchesHost(hostModel, "groq");
-	const isMiniMaxHost = modelMatchesHost(hostModel, "minimax");
-	const isQwenPortal = modelMatchesHost(hostModel, "qwenPortal");
+	const { endpoint, facts } = d;
+	const isCerebras = endpoint.hosts.model.cerebras;
+	const isCerebrasHost = endpoint.hosts.url.cerebras;
+	const isKilo = endpoint.hosts.model.kilo;
+	const isAlibaba = endpoint.hosts.model.alibabaDashscope;
+	const isXiaomiHost = endpoint.hosts.model.xiaomi;
+	const isGrok = endpoint.hosts.model.xai;
+	const isMistral = endpoint.hosts.model.mistral;
+	const isGoogleAistudioOpenAI = endpoint.hosts.url.googleAistudio;
+	const isOpenAIHost = endpoint.hosts.model.openai;
+	const isAzureHost = endpoint.hosts.model.azureOpenAI;
+	const isVercelGateway = endpoint.hosts.model.vercelAIGateway;
+	const isTogether = endpoint.hosts.model.together;
+	const isFireworks = endpoint.hosts.url.fireworks;
+	const isGroqHost = endpoint.hosts.model.groq;
+	const isMiniMaxHost = endpoint.hosts.model.minimax;
+	const isQwenPortal = endpoint.hosts.model.qwenPortal;
 	const isMoonshotKimi = facts.is("kimi") && d.isMoonshotNative;
 	const isMoonshotKimiK3 = isMoonshotKimi && facts.family("k3");
 	const usesMoonshotKimiPreservedThinking = isMoonshotKimi && facts.family("k2.6");
-	const isAnthropicModel = modelMatchesHost(hostModel, "anthropic") || facts.is("anthropic");
+	const isAnthropicModel = endpoint.hosts.model.anthropic || facts.is("anthropic");
 	const isQwen = facts.is("qwen");
-	const isDeepseekFamily = modelMatchesHost(hostModel, "deepseekFamily") || facts.is("deepseek");
+	const isDeepseekFamily = endpoint.hosts.model.deepseekFamily || facts.is("deepseek");
 	const supportsZaiReasoningEffort = (d.isZai || d.isZhipu) && facts.is("glm") && facts.revGte("5.2");
 
 	const isNonStandard =
@@ -429,8 +443,8 @@ function detectOpenAICompat(
 		isGrok ||
 		isMistral ||
 		isGoogleAistudioOpenAI ||
-		hostMatchesUrl(baseUrl, "chutes") ||
-		hostMatchesUrl(baseUrl, "deepseekFamily") ||
+		endpoint.hosts.url.chutes ||
+		endpoint.hosts.url.deepseekFamily ||
 		isFireworks ||
 		isAlibaba ||
 		d.isZai ||
@@ -446,12 +460,11 @@ function detectOpenAICompat(
 		d.isMoonshotNative ||
 		d.isZai ||
 		d.isZhipu ||
-		hostMatchesUrl(baseUrl, "chutes") ||
+		endpoint.hosts.url.chutes ||
 		isFireworks ||
 		d.isDirectDeepseekApi;
 
-	const supportsPromptCacheBreakpoints =
-		isOfficialOpenAIEndpoint(provider, baseUrl) && facts.is("openai") && facts.revGte("5.6");
+	const supportsPromptCacheBreakpoints = endpoint.official && facts.is("openai") && facts.revGte("5.6");
 
 	const supportsMultipleSystemMessagesDefault =
 		!isMiniMaxHost &&
@@ -480,39 +493,39 @@ function detectOpenAICompat(
 		facts.is("glm") &&
 		facts.revGte("5") &&
 		!facts.family("vision") &&
-		(hostMatchesUrl(baseUrl, "zai") || hostMatchesUrl(baseUrl, "zhipu") || hostMatchesUrl(baseUrl, "opencode"))
+		(endpoint.hosts.url.zai || endpoint.hosts.url.zhipu || endpoint.hosts.url.opencode)
 			? GLM_CODING_PLAN_STREAM_IDLE_TIMEOUT_MS
-			: facts.is("mimo") && hostMatchesUrl(baseUrl, "xiaomi")
+			: facts.is("mimo") && endpoint.hosts.url.xiaomi
 				? 300_000
 				: reasoningCapable &&
 					  facts.is("kimi") &&
 					  (facts.family("k3") || facts.family("k2.7-code")) &&
-					  hostMatchesUrl(baseUrl, "moonshotNative")
+					  endpoint.hosts.url.moonshotNative
 					? 300_000
-					: reasoningCapable && facts.is("deepseek") && hostMatchesUrl(baseUrl, "deepseekDirect")
+					: reasoningCapable && facts.is("deepseek") && endpoint.hosts.url.deepseekDirect
 						? 300_000
 						: d.isLocalServingBackend
 							? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 							: undefined;
 
-	const wireModelIdMode: ResolvedOpenAISharedCompat["wireModelIdMode"] = hostMatchesUrl(baseUrl, "openrouter")
+	const wireModelIdMode: ResolvedOpenAISharedCompat["wireModelIdMode"] = endpoint.hosts.url.openrouter
 		? "openrouter"
 		: "raw";
 
 	// Provider and lineage formats are rule-owned; endpoint-only dialects remain here.
 	const thinkingFormat: ResolvedOpenAISharedCompat["thinkingFormat"] =
-		(facts.is("kimi") && !facts.family("k3") && hostMatchesUrl(baseUrl, "moonshotNative")) ||
-		hostMatchesUrl(baseUrl, "zai") ||
-		hostMatchesUrl(baseUrl, "zhipu") ||
-		(facts.is("mimo") && hostMatchesUrl(baseUrl, "xiaomi"))
+		(facts.is("kimi") && !facts.family("k3") && endpoint.hosts.url.moonshotNative) ||
+		endpoint.hosts.url.zai ||
+		endpoint.hosts.url.zhipu ||
+		(facts.is("mimo") && endpoint.hosts.url.xiaomi)
 			? "zai"
-			: hostMatchesUrl(baseUrl, "openrouter")
+			: endpoint.hosts.url.openrouter
 				? "openrouter"
-				: isQwen && hostMatchesUrl(baseUrl, "nvidia")
+				: isQwen && endpoint.hosts.url.nvidia
 					? "qwen-chat-template"
-					: isQwen && (isFireworks || hostMatchesUrl(baseUrl, "venice"))
+					: isQwen && (isFireworks || endpoint.hosts.url.venice)
 						? "openai"
-						: hostMatchesUrl(baseUrl, "alibabaDashscope") || isQwen
+						: endpoint.hosts.url.alibabaDashscope || isQwen
 							? "qwen"
 							: "openai";
 
@@ -537,6 +550,8 @@ function detectOpenAICompat(
 		maxTokensField: useMaxTokens ? "max_tokens" : "max_completion_tokens",
 		requiresToolResultName: isMistral,
 		requiresAssistantAfterToolResult: isMistral,
+		foldUserAfterToolResult: false,
+		splitToolCalls: false,
 		requiresThinkingAsText: isMistral,
 		requiresMistralToolIds: isMistral,
 		thinkingFormat,
@@ -544,7 +559,7 @@ function detectOpenAICompat(
 		reasoningDisableMode: d.isVenice ? "venice-disable-thinking" : resolveReasoningDisableMode(thinkingFormat),
 		omitReasoningEffort: false,
 		includeEncryptedReasoning: true,
-		filterReasoningHistory: d.isOpenRouter && isAnthropicModel,
+		filterReasoningHistory: false,
 		thinkingKeep: usesMoonshotKimiPreservedThinking ? "all" : undefined,
 		reasoningContentField: "reasoning_content",
 		mistralReasoningContentParts: undefined,
@@ -573,12 +588,12 @@ function detectOpenAICompat(
 		wireModelIdMode,
 		isVercelGatewayHost: isVercelGateway,
 		supportsStrictMode:
-			hostMatchesUrl(baseUrl, "openai") ||
-			hostMatchesUrl(baseUrl, "azureOpenAI") ||
-			hostMatchesUrl(baseUrl, "cerebras") ||
-			hostMatchesUrl(baseUrl, "together") ||
-			hostMatchesUrl(baseUrl, "openrouter") ||
-			hostMatchesUrl(baseUrl, "deepseekFamily"),
+			endpoint.hosts.url.openai ||
+			endpoint.hosts.url.azureOpenAI ||
+			endpoint.hosts.url.cerebras ||
+			endpoint.hosts.url.together ||
+			endpoint.hosts.url.openrouter ||
+			endpoint.hosts.url.deepseekFamily,
 		extraBody: undefined,
 		toolStrictMode: isCerebrasHost ? "all_strict" : "mixed",
 		toolSchemaFlavor:
@@ -590,15 +605,16 @@ function detectOpenAICompat(
 		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
 		streamIdleTimeoutMs,
 		stripDeepseekSpecialTokens: false,
+		neutralizeDeepseekSpecialTokens: false,
 		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
 		stripThinkingHistory: undefined,
 		// URL-derived like the Responses field; unset off the official OpenAI API.
-		officialEndpoint: isOfficialOpenAIEndpoint(spec.provider, baseUrl) || undefined,
-		streamMarkupHealingPattern: detectStreamMarkupHealing(spec.provider, facts, baseUrl),
+		officialEndpoint: endpoint.official || undefined,
+		streamMarkupHealingPattern: detectStreamMarkupHealing(spec.provider, facts, endpoint),
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
-		promptCacheSessionHeader: hostMatchesUrl(baseUrl, "xai") ? "x-grok-conv-id" : undefined,
+		promptCacheSessionHeader: detectPromptCacheSessionHeader(endpoint),
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
@@ -608,6 +624,15 @@ function detectOpenAICompat(
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
 	};
+}
+
+/** Worker-affinity header a host routes on to keep a conversation on its cached prefix. */
+function detectPromptCacheSessionHeader(
+	endpoint: OpenAIEndpoint,
+): ResolvedOpenAISharedCompat["promptCacheSessionHeader"] {
+	if (endpoint.hosts.url.xai) return "x-grok-conv-id";
+	if (endpoint.hosts.url.morph) return "x-session-id";
+	return undefined;
 }
 
 /**
@@ -620,14 +645,16 @@ function detectOpenAICompat(
 function detectStreamMarkupHealing(
 	provider: string,
 	facts: IdentityFacts,
-	baseUrl: string,
+	endpoint: OpenAIEndpoint,
 ): ResolvedOpenAISharedCompat["streamMarkupHealingPattern"] {
 	// The dedicated Kimi grammar targets the K2 chat template; K3 and unranked
-	// Kimi ids keep the generic healer, matching the census.
+	// Kimi ids keep the generic healer, matching the census. The Kimi Code
+	// providers own the pattern in their provider rules instead
+	// (`stream-markup-healing-pattern "kimi"` in rules/providers/kimi-code*.kdl).
 	const isKimiK2 = facts.is("kimi") && facts.identity.family?.startsWith("k2") === true;
-	if (provider === "kimi-code" || provider === "moonshot" || isKimiK2) return "kimi";
+	if (provider === "moonshot" || isKimiK2) return "kimi";
 	if (facts.is("deepseek")) return "dsml";
-	if (isOfficialOpenAIEndpoint(provider, baseUrl)) return undefined;
+	if (endpoint.official) return undefined;
 	return "thinking";
 }
 
@@ -713,52 +740,49 @@ function resolveOpenAIResponsesPolicy(
 	const baseUrl = spec.baseUrl ?? "";
 	const provider = spec.provider;
 	const backendProvider = spec.providerType ?? provider;
-	const hostModel = { provider, baseUrl };
-	const isAzure = modelMatchesHost(hostModel, "azureOpenAI");
-	const isOpenRouter = modelMatchesHost(hostModel, "openrouter");
-	const isOpenAIUrl = hostMatchesUrl(baseUrl, "openai");
-	const isVercelGateway = modelMatchesHost(hostModel, "vercelAIGateway");
-	const isXaiHost = modelMatchesHost(hostModel, "xai");
-	const supportsPromptCacheBreakpoints =
-		isOfficialOpenAIEndpoint(provider, baseUrl) && facts.is("openai") && facts.revGte("5.6");
+	const endpoint = openAIEndpoint(provider, baseUrl);
+	const isAzure = endpoint.hosts.model.azureOpenAI;
+	const isOpenRouter = endpoint.hosts.model.openrouter;
+	const isOpenAIUrl = endpoint.hosts.url.openai;
+	const isVercelGateway = endpoint.hosts.model.vercelAIGateway;
+	const isXaiHost = endpoint.hosts.model.xai;
+	const supportsPromptCacheBreakpoints = endpoint.official && facts.is("openai") && facts.revGte("5.6");
 	const thinkingFormat: ResolvedOpenAISharedCompat["thinkingFormat"] = isOpenRouter ? "openrouter" : "openai";
 	const reasoningCapable = compatReasoning(spec, axes);
 	const isLocalServingBackend =
 		(PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
 			LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true) ||
-		hasLocalLoopbackBaseUrl(baseUrl);
+		endpoint.loopback;
 	const isAnthropicModel = facts.is("anthropic");
 	const isDeepseekFamily = facts.is("deepseek");
 
 	const compat: ResolvedOpenAIResponsesCompat = {
-		supportsDeveloperRole: isAzure || isOpenAIUrl || hostMatchesUrl(baseUrl, "githubCopilot"),
+		supportsDeveloperRole: isAzure || isOpenAIUrl || endpoint.hosts.url.githubCopilot,
 		supportsStrictMode:
 			isAzure ||
-			hostMatchesUrl(baseUrl, "openai") ||
-			hostMatchesUrl(baseUrl, "azureOpenAI") ||
-			hostMatchesUrl(baseUrl, "cerebras") ||
-			hostMatchesUrl(baseUrl, "together") ||
-			hostMatchesUrl(baseUrl, "openrouter") ||
-			hostMatchesUrl(baseUrl, "deepseekFamily"),
+			endpoint.hosts.url.openai ||
+			endpoint.hosts.url.azureOpenAI ||
+			endpoint.hosts.url.cerebras ||
+			endpoint.hosts.url.together ||
+			endpoint.hosts.url.openrouter ||
+			endpoint.hosts.url.deepseekFamily,
 		supportsReasoningEffort: !isXaiHost,
 		trustExplicitThinkingOnly: undefined,
 		supportsLongPromptCacheRetention: isOpenAIUrl,
 		supportsPromptCacheBreakpoints,
 		promptCacheBreakpointTtl: supportsPromptCacheBreakpoints ? "30m" : undefined,
 		// Provider ids are rule-owned; the URL arm keeps custom Azure endpoints paired.
-		strictResponsesPairing: hostMatchesUrl(baseUrl, "azureOpenAI"),
+		strictResponsesPairing: endpoint.hosts.url.azureOpenAI,
 		// Azure's provider id alone only implies support while its endpoint is
 		// resolved at runtime; an explicit non-Azure baseUrl is a proxy, like Codex.
 		supportsImageDetailOriginal:
-			isOpenAIUrl ||
-			hostMatchesUrl(baseUrl, "azureOpenAI") ||
-			(isAzure && !baseUrl) ||
-			hostMatchesUrl(baseUrl, "openaiCodex"),
+			isOpenAIUrl || endpoint.hosts.url.azureOpenAI || (isAzure && !baseUrl) || endpoint.hosts.url.openaiCodex,
 		supportsReasoningSummary: !isXaiHost,
 		statefulResponses: undefined,
 		supportsAllTurnsReasoningContext: false,
 		supportsConfigurationUpdate: false,
 		supportsSteering: false,
+		uncachedInstructions: false,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
 		reasoningEffortMap: {},
@@ -769,7 +793,7 @@ function resolveOpenAIResponsesPolicy(
 		reasoningDisableMode: resolveReasoningDisableMode(thinkingFormat),
 		omitReasoningEffort: false,
 		includeEncryptedReasoning: true,
-		filterReasoningHistory: isOpenRouter && isAnthropicModel,
+		filterReasoningHistory: false,
 		disableReasoningOnForcedToolChoice: facts.is("kimi"),
 		disableReasoningOnToolChoice: isDeepseekFamily && reasoningCapable && !isOpenRouter,
 		disableReasoningWithTools: false,
@@ -790,6 +814,8 @@ function resolveOpenAIResponsesPolicy(
 		requiresMistralToolIds: false,
 		requiresToolResultName: false,
 		requiresAssistantAfterToolResult: false,
+		foldUserAfterToolResult: false,
+		splitToolCalls: false,
 		requiresAssistantContentForToolCalls: facts.is("kimi"),
 		openRouterRouting: undefined,
 		vercelGatewayRouting: undefined,
@@ -800,25 +826,23 @@ function resolveOpenAIResponsesPolicy(
 		alwaysSendMaxTokens: facts.is("kimi"),
 		clampOutputToModelMax:
 			PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
-			(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || hasLocalLoopbackBaseUrl(baseUrl)),
+			(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || endpoint.loopback),
 		supportsObfuscationOptOut: isOpenAIUrl || provider === "openai",
 		storeResponses: false,
 		connectionBoundNativeHistory: false,
 		// The Codex backend is official at the URL its requests default to when `baseUrl` is unset, and at paths
 		// under it such as `/codex` and `/codex/responses`, which its requests resolve to the same endpoint.
-		officialEndpoint:
-			isOfficialOpenAIEndpoint(provider, baseUrl) ||
-			(api === "openai-codex-responses" && isOfficialCodexApiUrl(baseUrl)),
+		officialEndpoint: endpoint.official || (api === "openai-codex-responses" && isOfficialCodexApiUrl(baseUrl)),
 		harmonyLeakMitigation: false,
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		cacheControlFormat: isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		stripDeepseekSpecialTokens: false,
-		streamMarkupHealingPattern: detectStreamMarkupHealing(provider, facts, baseUrl),
+		streamMarkupHealingPattern: detectStreamMarkupHealing(provider, facts, endpoint),
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
-		promptCacheSessionHeader: hostMatchesUrl(baseUrl, "xai") ? "x-grok-conv-id" : undefined,
+		promptCacheSessionHeader: detectPromptCacheSessionHeader(endpoint),
 		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
@@ -871,10 +895,12 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsObfuscationOptOut: compat.supportsObfuscationOptOut,
 		storeResponses: compat.storeResponses,
 		toolNamePrefix: compat.toolNamePrefix,
+		reasoningSummaryDefault: compat.reasoningSummaryDefault,
 		connectionBoundNativeHistory: compat.connectionBoundNativeHistory,
 		supportsAllTurnsReasoningContext: compat.supportsAllTurnsReasoningContext,
 		supportsConfigurationUpdate: compat.supportsConfigurationUpdate,
 		supportsSteering: compat.supportsSteering,
+		uncachedInstructions: compat.uncachedInstructions,
 		officialEndpoint: compat.officialEndpoint,
 		harmonyLeakMitigation: compat.harmonyLeakMitigation,
 		cacheControlFormat: compat.cacheControlFormat,
@@ -939,6 +965,7 @@ function resolveAnthropicPolicy(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		stripThinkingHistory: undefined,
 		fastMode: undefined,
+		additiveSessionHeader: undefined,
 		disabledThinking: undefined,
 		streamIdleTimeoutMs: spec.compat?.streamIdleTimeoutMs,
 	};
@@ -983,6 +1010,7 @@ function resolveDevinPolicy(spec: ModelSpec<"devin-agent">, axes: ResolvedAxes):
 		trustExplicitThinkingOnly: false,
 		modelRouter: false,
 		supportsParallelToolCalls: false,
+		temperatureFloor: undefined,
 	};
 	applyWireAxes(compat, axes.wire, "devin-agent");
 	applyCompatOverrides(compat, spec.compat);
@@ -990,19 +1018,14 @@ function resolveDevinPolicy(spec: ModelSpec<"devin-agent">, axes: ResolvedAxes):
 }
 
 function resolveGooglePolicy(
-	spec: ModelSpec<"google-generative-ai" | "google-vertex" | "google-gemini-cli">,
+	spec: ModelSpec<"google-generative-ai" | "google-vertex">,
 	axes: ResolvedAxes,
 ): ResolvedGoogleCompat {
 	const compat: ResolvedGoogleCompat = {
 		supportsFunctionPartId: false,
 		requiresSkipThoughtSignature: false,
 		requiresSkipThoughtSignatureOnFirstFunctionCall: false,
-		dropUnsignedThinking: false,
-		ccaLegacyParametersSchema: false,
 		multimodalFunctionResponse: false,
-		flashStreamLeakWorkaround: false,
-		claudeThinkingBetaHeader: false,
-		antigravityClaudeToolMode: false,
 		stripImageInput: false,
 		// Unset means "no image contract": images go out as sent. Keys exist so
 		// a KDL rule or a user `compat` block can declare one.
@@ -1048,7 +1071,6 @@ const FIREWORKS_THINKING_EFFORT_MAP: Readonly<Partial<Record<Effort, string>>> =
 function defaultThinkingMode<TApi extends Api>(spec: ModelSpec<TApi>, facts: IdentityFacts): ThinkingConfig["mode"] {
 	switch (spec.api) {
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 			// Gemini 3+ `google-level` is a `thinking-mode` rule in classes/gemini.kdl.
 			return "budget";
@@ -1148,12 +1170,11 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
 /**
  * Compat-time reasoning capability. `axes.reasoning` also promotes targets on
  * reviewed effort corrections (the cascade's thinking-axis gate), but compat
- * may only be repaired where the matching contract opted in with
- * `thinking-upgrade-neutral`; everywhere else a spec that reports no reasoning
- * stays the authoritative capability surface.
+ * repairs missing or stale capability evidence only where the matching contract
+ * opted in with `thinking-upgrade-neutral`. Otherwise explicit false is authoritative.
  */
 function compatReasoning<TApi extends Api>(spec: ModelSpec<TApi>, axes: ResolvedAxes): boolean {
-	if (spec.reasoning) return true;
+	if (spec.reasoning === true) return true;
 	return axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
 }
 
@@ -1184,20 +1205,32 @@ function resolveThinkingPolicy<TApi extends Api>(
 		spec.thinking !== undefined && Array.isArray(spec.thinking.efforts) && spec.thinking.efforts.length > 0
 			? spec.thinking
 			: undefined;
-	// An explicit wire vocabulary is authoritative when discovery reports no
-	// reasoning (e.g. Synthetic's `none`-only off-switch): reviewed KDL must
-	// not re-expand it into an unadvertised ladder. Absent metadata is
-	// repaired only where KDL opts in with `thinking-upgrade-neutral`
-	// alongside a reviewed `thinking-efforts` ladder (the cascade upgrade for
-	// stale source capability data). On deployments whose discovery reports no
-	// capabilities (`thinking-unverified`), an unclassified neutral spec — nothing
-	// says whether it reasons — gets an unverified ladder the user may opt into.
-	const unverified = !compatReasoning(spec, axes);
+	// Reviewed neutral-upgrade rules may repair stale false capability data;
+	// reviewed unverified rules also preserve their existing provisional opt-in
+	// for capability-less seeds. An explicit vocabulary remains authoritative.
 	if (
-		unverified &&
-		(explicitThinking !== undefined || facts.identity.class !== "unknown" || rule.unverified !== true)
+		spec.reasoning === false &&
+		!compatReasoning(spec, axes) &&
+		(rule.unverified !== true || explicitThinking !== undefined)
 	) {
 		return undefined;
+	}
+	const unverified = !compatReasoning(spec, axes) && explicitThinking === undefined;
+	if (unverified) {
+		const supportedApi =
+			spec.api === "openai-completions" ||
+			spec.api === "openrouter" ||
+			spec.api === "openai-responses" ||
+			spec.api === "azure-openai-responses" ||
+			spec.api === "anthropic-messages" ||
+			spec.api === "google-generative-ai" ||
+			spec.api === "google-vertex";
+		if ((spec.kind ?? "chat") !== "chat" || (!supportedApi && rule.unverified !== true)) return undefined;
+		return {
+			mode: rule.mode ?? defaultThinkingMode(spec, facts),
+			efforts: THINKING_EFFORTS,
+			unverified: true,
+		};
 	}
 	if (omitsWireReasoningEffort(spec.api, compat)) return undefined;
 	if (explicitThinking !== undefined) {
@@ -1216,11 +1249,6 @@ function resolveThinkingPolicy<TApi extends Api>(
 	}
 	const effortMap = mergeEffortMap(spec, rule.effortMap, compat, config.efforts);
 	if (effortMap !== undefined) config.effortMap = effortMap;
-	if (unverified) {
-		// Off-by-default opt-in: no default level, mandatory effort, or wire off-switch.
-		config.unverified = true;
-		return config;
-	}
 	if (rule.defaultLevel !== undefined) config.defaultLevel = rule.defaultLevel;
 	if (rule.effortBudgets !== undefined) config.effortBudgets = rule.effortBudgets;
 	const supportsDisplay = rule.supportsDisplay ?? defaultSupportsDisplay(spec, facts);
@@ -1258,7 +1286,28 @@ function mergeEffortMap(
 			: undefined;
 	const configured = readCompatEffortMap(compat);
 	if (detected === undefined && ruleMap === undefined && configured === undefined) return undefined;
-	return filterEffortMap({ ...detected, ...ruleMap, ...configured }, efforts);
+	const served = filterEffortMap({ ...detected, ...ruleMap, ...configured }, efforts);
+	const aliases = ruleMap === undefined ? undefined : effortAliases(ruleMap, efforts);
+	return aliases === undefined ? served : { ...served, ...aliases };
+}
+
+/**
+ * `thinking-effort-map` entries that send an unserved effort to a served tier
+ * (`medium "high"` on a low/high/max ladder); `clampThinkingLevelForModel`
+ * follows them instead of stepping down. Wire-value maps never alias.
+ */
+function effortAliases(
+	map: Partial<Record<Effort, string>>,
+	efforts: readonly Effort[],
+): Partial<Record<Effort, string>> | undefined {
+	let aliases: Partial<Record<Effort, string>> | undefined;
+	for (const effort of THINKING_EFFORTS) {
+		const target = effortValue(map[effort]);
+		if (efforts.includes(effort) || target === undefined || !efforts.includes(target)) continue;
+		aliases ??= {};
+		aliases[effort] = target;
+	}
+	return aliases;
 }
 
 /**
@@ -1345,7 +1394,18 @@ export function resolveDiscoveryApi(spec: ModelSpec<Api>, providerType: string):
 export function resolveCatalogAxes(spec: CatalogPolicyInputs, route?: ResolveRoute): Record<string, unknown> {
 	const target = buildResolveTarget(spec, resolveIdentity(spec));
 	target.upstream = route?.upstream;
-	return resolveCascade(target).catalog;
+	return resolveCascadeCatalog(target);
+}
+
+/** One catalog assignment for a built model; skip identity and rule resolution for ineligible providers. */
+export function resolveCatalogAxis(model: CatalogPolicyInputs, axis: string): unknown {
+	const provider = model.providerType ?? model.provider;
+	const providers = catalogAxisProviders(axis);
+	if (providers && !providers.has(provider)) return undefined;
+	const target = buildResolveTarget(model, resolveIdentity(model), provider);
+	// A built row's provisional thinking ladder is not evidence of reasoning capability.
+	if (model.thinking?.unverified) target.reasoning = false;
+	return resolveCascadeCatalogAxis(target, axis);
 }
 
 /**
@@ -1357,7 +1417,7 @@ export function resolveModelPolicy<TApi extends Api>(
 	route?: ResolveRoute,
 ): ResolvedModelPolicy<TApi>;
 export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute): ResolvedModelPolicy<Api> {
-	const spec = withoutUnverifiedThinking(input);
+	const spec = input.thinking?.unverified ? { ...input, reasoning: undefined, thinking: undefined } : input;
 	const identity = resolveIdentity(spec);
 	const facts = new IdentityFacts(identity);
 	const target = buildResolveTarget(spec, identity);
@@ -1384,11 +1444,7 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = resolveOllamaPolicy(spec, axes);
 	} else if (specUsesApi(spec, "devin-agent")) {
 		compat = resolveDevinPolicy(spec, axes);
-	} else if (
-		specUsesApi(spec, "google-generative-ai") ||
-		specUsesApi(spec, "google-vertex") ||
-		specUsesApi(spec, "google-gemini-cli")
-	) {
+	} else if (specUsesApi(spec, "google-generative-ai") || specUsesApi(spec, "google-vertex")) {
 		compat = resolveGooglePolicy(spec, axes);
 	} else {
 		compat = undefined;

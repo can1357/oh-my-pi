@@ -1,6 +1,3 @@
-import { subprocessToolRegistry } from "./subprocess-tool-registry";
-import { isTaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
 /**
  * Task tool - Delegate tasks to specialized agents.
  *
@@ -16,7 +13,8 @@ import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
  *   - Progress tracking via JSON events
  *   - Session artifacts for debugging
  */
-import * as fs from "node:fs/promises";
+import { subprocessToolRegistry } from "./subprocess-tool-registry";
+import { isTaskToolDetails } from "./task-details";
 import * as path from "node:path";
 import type {
 	AgentTool,
@@ -25,54 +23,36 @@ import type {
 	ToolSpeculationPolicy,
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { $env, hasFsCode, isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
+import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
-import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
+import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
+import { IrcBus } from "../irc/bus";
 import { isIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
-import { isScoutSpawnable, type ResolvedSpawnPolicy, resolveSpawnPolicy } from "./spawn-policy";
-import { isBundledSeance, seanceTaskGuidance, seanceTaskSchemaFields, validateSeanceParams } from "./seance";
-import { SEANCE_AGENT_NAME } from "./seance-policy";
-import {
-	type AgentDefinition,
-	canSpawnAtDepth,
-	getTaskSchema,
-	MAX_TASK_FILE_BYTES,
-	type TaskToolSchemaInstance,
-} from "./types";
-import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
+import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
+import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
-import { sessionResolveContext } from "../internal-urls/context";
-import { InternalUrlRouter } from "../internal-urls/router";
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
-import { type DiscoveryResult, discoverAgents } from "./discovery";
+import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
-import {
-	approvedTaskFile,
-	bindTaskFileApproval,
-	taskFileApprovalPath,
-	taskFileMatchesApproval,
-	taskFileRestrictionPaths,
-} from "./file-approval";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
-import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/tools/task";
-import { copyTaskFields, repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
+import { renderStepsBrief } from "./steps";
+import { copyTaskFields, repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
 	isBlankModelPlaceholder,
@@ -82,28 +62,28 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "./structured-subagent";
-import { SpawnRun, type SpawnPermit } from "./spawn-run";
+import { type SpawnPermit, SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
-
 import { cfgAsyncEnabled } from "../tools/settings";
 import {
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
-	cfgTaskEnableLsp,
-	cfgTaskFile,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskMaxConcurrency,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskMaxRuntimeMs,
 	cfgTaskSpeculativeLaunch,
+	cfgTaskSteps,
 	cfgTaskStructured,
 	perCallModelEnabled,
 } from "./settings";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
 
 function createUsageTotals(): Usage {
 	return {
@@ -151,7 +131,7 @@ export { discoverAgents, getAgent } from "./discovery";
 export { AgentOutputManager } from "./output-manager";
 export * from "./read-only-policy";
 export type { AgentDefinition, SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "./types";
-export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "./task-details";
 export * from "./result-summary";
 export {
 	TASK_SUBAGENT_EVENT_CHANNEL,
@@ -172,18 +152,11 @@ interface TaskDescriptionOptions {
 	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	evalToolsEnabled: boolean;
 	structured: boolean;
-	file: boolean;
+	steps: boolean;
 	asyncEnabled: boolean;
 	ircEnabled: boolean;
-	planMode: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
-}
-
-/** Plan mode hides seance; a `spawns` list led by it defaults to the next permitted agent. */
-function defaultAgentFor(spawnPolicy: ResolvedSpawnPolicy, planMode: boolean): string {
-	if (!planMode || spawnPolicy.defaultAgent !== SEANCE_AGENT_NAME) return spawnPolicy.defaultAgent;
-	return spawnPolicy.allowedAgents?.find(agent => agent !== SEANCE_AGENT_NAME) ?? spawnPolicy.defaultAgent;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -199,24 +172,23 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
-	if (options.planMode) {
-		filteredAgents = filteredAgents.filter(agent => !isBundledSeance(agent));
-	}
 	const renderedAgents = filteredAgents.map(agent => ({
 		name: agent.name,
 		description: agent.description,
 		readOnly: isReadOnlyAgent(agent),
+		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
+		// `yield` is internal plumbing, never a capability the spawner routes on.
+		tools: agent.tools?.filter(tool => tool !== "yield"),
 		blocking: agent.blocking === true,
 		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 		structured: !options.structured && agent.structured === true,
 	}));
-	const seanceAgent = filteredAgents.find(agent => agent.name === SEANCE_AGENT_NAME);
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
 		scoutAvailable,
 		spawningDisabled,
-		defaultAgent: defaultAgentFor(spawnPolicy, options.planMode),
+		defaultAgent: spawnPolicy.defaultAgent,
 		isolationEnabled: options.isolationEnabled,
 		applyIsolatedChanges: options.applyIsolatedChanges,
 		batchEnabled: options.batchEnabled,
@@ -225,16 +197,36 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		perCallModelAdvertisement: options.perCallModelAdvertisement,
 		evalToolsEnabled: options.evalToolsEnabled,
 		structured: options.structured,
-		file: options.file,
+		steps: options.steps,
 		asyncEnabled: options.asyncEnabled,
 		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
-		seanceGuidance: seanceAgent && isBundledSeance(seanceAgent) ? seanceTaskGuidance : "",
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
 	});
 }
+/**
+ * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
+ * rather than mutating the caller's: an in-place edit on a shared/cached AgentToolResult would be a hidden trap.
+ */
+function appendAdvisory(
+	result: AgentToolResult<TaskToolDetails>,
+	advisory: string | undefined,
+): AgentToolResult<TaskToolDetails> {
+	if (!advisory) return result;
+	let appended = false;
+	const content = result.content.map(part => {
+		if (!appended && part.type === "text" && typeof part.text === "string") {
+			appended = true;
+			return { ...part, text: `${part.text}\n\n${advisory}` };
+		}
+		return part;
+	});
+	if (!appended) content.push({ type: "text", text: advisory });
+	return { ...result, content };
+}
+
 function createTaskModeError(text: string): AgentToolResult<TaskToolDetails> {
 	return {
 		content: [{ type: "text", text }],
@@ -268,12 +260,19 @@ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string 
 	if (batchEnabled && params.tasks !== undefined && params.agent !== undefined) {
 		return "Top-level `agent` is not part of the batch shape. Set `tasks[].agent` instead.";
 	}
+	if (batchEnabled && params.tasks !== undefined && params.model !== undefined) {
+		return "Top-level `model` is not part of the batch shape. Set `tasks[].model` instead.";
+	}
 	// Every other flat-form field sent at a batch call's top level is refused with its own message —
-	// `agent` above, `task`/`taskFile` in `validateSpawnParams`, `model`/`sourceSession` in the seance
-	// checks. `isolated` has to join them rather than be quietly ignored: it is the field that decides
-	// whether a child writes into the user's live checkout, and a call that asked for isolation and
-	// silently did not get it is worse than one that was told where to put the flag. Refusing also
-	// keeps the speculative launcher and dispatch in agreement, since both refuse.
+	// `agent` and `model` above, `task`/`steps` in `validateSpawnParams`. `isolated` has to join them
+	// rather than be quietly ignored: it is the field that decides whether a child writes into the
+	// user's live checkout, and a call that asked for isolation and silently did not get it is worse
+	// than one that was told where to put the flag. The speculative launcher cannot see this key, so
+	// it stops on its own: once a top-level `isolated` has streamed, `TaskLaunchSession` constructs
+	// no new run and cancels a start whose run is not constructed yet, and while isolation is
+	// enabled it holds every item without its own `isolated` until the whole call has streamed. A run
+	// constructed before a trailing key (one waiting for a permit included) is aborted when
+	// `finalize` sees this refusal.
 	if (batchEnabled && params.tasks !== undefined && params.isolated !== undefined) {
 		return "Top-level `isolated` is not part of the batch shape. Set `tasks[].isolated` instead.";
 	}
@@ -290,7 +289,7 @@ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string 
  * Validate the spawn parameter contract against the wire shapes. With
  * `task.batch` the model-facing shape is `{ context, tasks[] }` — `tasks`
  * non-empty with one task source per item and unique names, `context`
- * non-empty, no top-level `task` or `taskFile` alongside. The flat `{ agent?, ...item }`
+ * non-empty, no top-level `task` or `steps` alongside. The flat `{ agent?, ...item }`
  * form stays accepted at runtime under either setting (internal callers, stale
  * transcripts). Missing `agent` values resolve against the session spawn
  * policy later, in `spawnParamsFor`. Returns a problem description, or
@@ -303,30 +302,34 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 	return `${label} has an invalid \`effort\` value ${JSON.stringify(effort)}. Use "lo", "med", or "hi".`;
 }
 
-function validateTaskInput(item: TaskItem | undefined, label: string, fileEnabled: boolean): string | undefined {
-	const hasTask = item?.task !== undefined;
-	const hasTaskFile = item?.taskFile !== undefined;
-	if (!fileEnabled) {
-		if (typeof item?.task !== "string" || item.task.trim() === "") {
-			return label === "The call"
-				? "Missing `task`. Provide complete, self-contained instructions for the agent."
-				: `${label} is missing \`task\`. Every task needs complete, self-contained instructions.`;
-		}
-		return undefined;
+/**
+ * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
+ * advertises only the one `task.steps` selects, which names the missing field;
+ * internal callers and stale transcripts may send either.
+ */
+function validateTaskInput(item: TaskItem | undefined, label: string, stepsEnabled: boolean): string | undefined {
+	if (item?.task !== undefined && item.steps !== undefined) {
+		return `${label} takes \`task\` or \`steps\`, not both.`;
 	}
-	if (hasTask === hasTaskFile) {
-		return `${label} must provide exactly one of \`task\` or \`taskFile\`.`;
+	if (item?.steps !== undefined) {
+		const { steps } = item;
+		const valid =
+			Array.isArray(steps) &&
+			steps.length > 0 &&
+			steps.every(step => typeof step === "string" && step.trim() !== "");
+		return valid
+			? undefined
+			: `${label} has invalid \`steps\`: provide a non-empty list of non-empty instructions, one per stage.`;
 	}
-	if (hasTask && (typeof item?.task !== "string" || item.task.trim() === "")) {
-		return `${label} needs non-empty, self-contained \`task\` instructions.`;
+	if (typeof item?.task === "string" && item.task.trim() !== "") return undefined;
+	if (stepsEnabled && item?.task === undefined) {
+		return label === "The call"
+			? "Missing `steps`. Provide the agent's ordered stages, one instruction each."
+			: `${label} is missing \`steps\`. Every task needs its ordered stages, one instruction each.`;
 	}
-	if (
-		hasTaskFile &&
-		(typeof item?.taskFile !== "string" || (!path.isAbsolute(item.taskFile) && !item.taskFile.startsWith("local://")))
-	) {
-		return `${label} \`taskFile\` must be an absolute path or local:// URL to a UTF-8 file.`;
-	}
-	return undefined;
+	return label === "The call"
+		? "Missing `task`. Provide complete, self-contained instructions for the agent."
+		: `${label} is missing \`task\`. Every task needs complete, self-contained instructions.`;
 }
 
 /**
@@ -353,34 +356,30 @@ function invalidScalarReason(item: TaskItem | undefined, label: string): string 
 function validateSpawnParams(
 	params: TaskParams,
 	batchEnabled: boolean,
-	fileEnabled: boolean,
-	defaultAgent: string,
+	stepsEnabled: boolean,
 	settings: Settings,
 ): string | undefined {
 	const tasks = params.tasks;
-	if (
-		!fileEnabled &&
-		(params.taskFile !== undefined || (Array.isArray(tasks) && tasks.some(item => item?.taskFile !== undefined)))
-	) {
-		return "task.file is disabled, so the task tool does not accept `taskFile`.";
-	}
 	if (batchEnabled && tasks !== undefined) {
-		if (!Array.isArray(tasks) || tasks.length === 0) {
-			return "Missing `tasks`. Provide at least one task item with `task` or `taskFile`.";
+		if (typeof tasks === "string") {
+			return '`tasks` must be an array of task items, not a JSON string. Pass a real JSON array, e.g. [{"task":"instructions","solutionSpace":"Open-ended"}].';
 		}
-		if (params.task !== undefined || params.taskFile !== undefined) {
-			return "Top-level `task` or `taskFile` is not part of the batch shape. Put the work in `tasks[]` items.";
+		if (!Array.isArray(tasks) || tasks.length === 0) {
+			return `Missing \`tasks\`. Provide at least one task item with \`${stepsEnabled ? "steps" : "task"}\`.`;
+		}
+		if (params.task !== undefined || params.steps !== undefined) {
+			return "Top-level `task` or `steps` is not part of the batch shape. Put the work in `tasks[]` items.";
 		}
 		for (let i = 0; i < tasks.length; i++) {
 			const item = tasks[i];
 			const label = `Task ${i + 1}${typeof item?.name === "string" && item.name ? ` (\`${item.name}\`)` : ""}`;
 			const scalarError = invalidScalarReason(item, label);
 			if (scalarError) return scalarError;
-			const inputError = validateTaskInput(item, label, fileEnabled);
+			const inputError = validateTaskInput(item, label, stepsEnabled);
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, defaultAgent, settings);
+			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
 		}
 		const seen = new Map<string, string>();
@@ -400,35 +399,22 @@ function validateSpawnParams(
 		}
 		return undefined;
 	}
-	if (batchEnabled && params.task === undefined && params.taskFile === undefined) {
+	if (batchEnabled && params.task === undefined && params.steps === undefined) {
 		return "Missing `tasks`. Provide a `tasks` array (one subagent per item) with a shared `context`.";
 	}
 	return (
 		invalidScalarReason(params, "The call") ??
-		validateTaskInput(params, "The call", fileEnabled) ??
+		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", defaultAgent, settings)
+		validateModel(params, "The call", settings)
 	);
 }
 
-/**
- * A `model` on a call naming `seance` is checked at preflight, once the name resolves:
- * the bundled seance takes it as its source-session override, a shadowing agent as a per-call model.
- */
-function validateModel(
-	item: TaskItem | TaskParams,
-	label: string,
-	defaultAgent: string,
-	settings: Settings,
-): string | undefined {
-	return (item.agent?.trim() || defaultAgent) === SEANCE_AGENT_NAME
-		? undefined
-		: invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
+function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
+	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
 }
 
-function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel" | "seanceModel"> {
-	if (params.model === undefined) return {};
-	if (params.agent === SEANCE_AGENT_NAME) return { seanceModel: params.model };
+function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
 	// `validateModel` rejected anything but one string before dispatch.
 	return typeof params.model === "string" ? { perCallModel: params.model } : {};
 }
@@ -443,100 +429,16 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if (Array.isArray(params.tasks) && params.tasks.length > 0) {
 		return params.tasks;
 	}
-	const item: TaskItem = { name: params.name, agent: params.agent, task: params.task, taskFile: params.taskFile };
+	const item: TaskItem = { name: params.name, agent: params.agent, task: params.task };
+	if (params.steps !== undefined) item.steps = params.steps;
 	if ("solutionSpace" in params) item.solutionSpace = params.solutionSpace;
 	if ("outputSchema" in params) item.outputSchema = params.outputSchema;
 	if ("schemaMode" in params) item.schemaMode = params.schemaMode;
 	if ("tools" in params) item.tools = params.tools;
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
-	if ("sourceSession" in params) item.sourceSession = params.sourceSession;
 	if ("model" in params) item.model = params.model;
 	return [item];
-}
-
-interface ResolvedTaskItem extends TaskItem {
-	taskFileSha256?: string;
-}
-
-interface SpawnParams extends TaskParams {
-	taskFileSha256?: string;
-}
-
-/**
- * The `taskFile` values a call submits, for binding and for the restriction check that reads what
- * binding captured.
- *
- * A blank one names no file. It is the placeholder a model fills a declared field with, dispatch
- * drops it, and `validateTaskInput` refuses it on its own ("must be an absolute path or local://
- * URL"), so no run ever reads it. Resolving it anyway lands on the process working directory, and
- * the capture that follows is what the approval gate then treats as a path this call touches — a
- * restricted folder covering that directory would stop a call that reads nothing there.
- *
- * Dropping them here rather than at the restriction check is what makes the two agree: the
- * binding stores the targets it captured, and the restriction check returns those stored targets
- * whenever a binding exists. A filter applied only to the check's own argument is bypassed the
- * moment the wrapper binds, which is immediately before it resolves approval.
- */
-function submittedTaskFiles(args: unknown): string[] {
-	if (!isRecord(args)) return [];
-	const items = Array.isArray(args.tasks) ? args.tasks : [args];
-	return items.flatMap(item =>
-		isRecord(item) && typeof item.taskFile === "string" && item.taskFile.trim() !== "" ? [item.taskFile] : [],
-	);
-}
-
-/** The filesystem path a `taskFile` names; approval and dispatch share it so both see the same file. */
-function taskFilePath(session: ToolSession, taskFile: string): string | undefined {
-	return taskFile.startsWith("local://")
-		? InternalUrlRouter.instance().locateSync(taskFile, sessionResolveContext(session))
-		: taskFile;
-}
-
-async function resolveTaskFile(owner: object, session: ToolSession, item: TaskItem): Promise<ResolvedTaskItem> {
-	if (item.taskFile === undefined) return item;
-	try {
-		const approved = approvedTaskFile(owner, item.taskFile);
-		const filePath = approved?.path ?? taskFilePath(session, item.taskFile);
-		if (filePath === undefined) throw new Error("does not resolve to a local file");
-		// On POSIX, a non-blocking open lets fstat reject a FIFO without waiting for a writer.
-		const file = await fs
-			.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (approved ? fs.constants.O_NOFOLLOW : 0))
-			.catch(error => {
-				if (approved && (hasFsCode(error, "ELOOP") || hasFsCode(error, "ENOENT") || hasFsCode(error, "ENOTDIR"))) {
-					throw new Error("changed after approval; retry the call");
-				}
-				throw error;
-			});
-		try {
-			const stat = await file.stat({ bigint: true });
-			if (approved && !taskFileMatchesApproval(stat, approved)) {
-				throw new Error("changed after approval; retry the call");
-			}
-			if (!stat.isFile()) throw new Error("must resolve to a regular file");
-			const bytes = await Bun.file(file.fd)
-				.slice(0, MAX_TASK_FILE_BYTES + 1)
-				.bytes();
-			if (bytes.byteLength > MAX_TASK_FILE_BYTES) throw new Error("exceeds the 4 MiB limit");
-			let task: string;
-			try {
-				task = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-			} catch {
-				throw new Error("contains invalid UTF-8");
-			}
-			if (!task.trim()) throw new Error("must contain non-empty task instructions");
-			return copyTaskFields(item, {
-				task,
-				taskFileSha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
-			});
-		} finally {
-			await file.close();
-		}
-	} catch (error) {
-		throw new Error(
-			`taskFile ${JSON.stringify(item.taskFile)}: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
 }
 
 /**
@@ -548,28 +450,27 @@ async function resolveTaskFile(owner: object, session: ToolSession, item: TaskIt
  * distinguishes an absent `isolated` from an explicit one. The item's
  * `isolated` (batch form) wins over the top-level flag (flat form).
  */
-function spawnParamsFor(params: TaskParams, item: ResolvedTaskItem, defaultAgent: string): SpawnParams {
-	const spawn: SpawnParams = { agent: item.agent?.trim() || defaultAgent };
+function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string): TaskParams {
+	const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };
 	if (item.name !== undefined) spawn.name = item.name;
 	if (item.task !== undefined) spawn.task = item.task;
-	if (item.taskFile !== undefined) spawn.taskFile = item.taskFile;
-	if (item.taskFileSha256 !== undefined) spawn.taskFileSha256 = item.taskFileSha256;
+	if (item.steps !== undefined) spawn.steps = item.steps;
 	if (item.solutionSpace !== undefined) spawn.solutionSpace = item.solutionSpace;
 	if (params.context !== undefined) spawn.context = params.context;
 	if ("outputSchema" in item) spawn.outputSchema = item.outputSchema;
 	if ("schemaMode" in item) spawn.schemaMode = item.schemaMode;
 	if ("tools" in item) spawn.tools = item.tools;
 	if ("effort" in item) spawn.effort = item.effort;
-	if ("sourceSession" in item) spawn.sourceSession = item.sourceSession;
 	if ("model" in item) spawn.model = item.model;
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
 		// Flat-form only in practice: `validateShapeParams` refuses a top-level `isolated` on a batch
-		// call, so a batch spawn never reads it here. That refusal is also what keeps the speculative
-		// launcher and dispatch in agreement — the launcher plans each streamed prefix from a call it
-		// rebuilds as `{ context, tasks }`, which carries no top-level keys at all, so a value read
-		// from one here would be a value the launcher's plan could never have.
+		// call, so a batch spawn never reads it here. The speculative launcher plans each streamed
+		// prefix from a call it rebuilds as `{ context, tasks }`, which carries no top-level keys, so
+		// it cannot read the value either: when the key streams it constructs no new run and cancels
+		// a start whose run is not constructed yet, and while isolation is enabled it starts an item
+		// without its own `isolated` only once the whole call has streamed.
 		spawn.isolated = params.isolated;
 	}
 	return spawn;
@@ -582,14 +483,11 @@ interface SpawnPlan {
 	spawns: TaskParams[];
 }
 
-/**
- * Optional fields whose empty strings are placeholders on ordinary task calls. Seance's model
- * override is validated separately and must not fall back to the saved model when explicitly empty.
- */
-const BLANKABLE_KEYS = ["model", "sourceSession", "outputSchema"] as const;
+/** Optional fields whose empty strings are placeholders on ordinary task calls. */
+const BLANKABLE_KEYS = ["model", "outputSchema"] as const;
 
-/** A field this pass may drop, including the conditional `task`/`taskFile` pair. */
-type BlankableKey = (typeof BLANKABLE_KEYS)[number] | "task" | "taskFile";
+/** A field this pass may drop. */
+type BlankableKey = (typeof BLANKABLE_KEYS)[number];
 
 /** An empty or whitespace-only string: the shape a model sends for a field it has nothing to put in. */
 function isBlankString(value: unknown): boolean {
@@ -603,58 +501,29 @@ function isBlankString(value: unknown): boolean {
  * 2. Its declared wire type admits an array, so the raw streamed arguments and the validated ones
  *    carry the same value and the speculative launcher plans what dispatch plans.
  *
- * Only `model` satisfies both. `invalidModelSelectorReason` gives it (1), and ./types declares it
- * `string | string[]` on every variant, which gives it (2).
- *
- * `sourceSession` was a member and had to be removed: it satisfies (1) — the seance checks refuse a
- * populated array — but ./seance declares it `string` alone, so validation rewrites an array to its
- * JSON text. The launcher, planning from the raw arguments, dropped `sourceSession: []` and started
- * the child; dispatch kept `"[]"` and refused the whole call, so the run was started, did work, and
- * was discarded. Both review arms reproduced that independently. The blank-*string* arm still
- * covers it, which is the form a model actually sends for a field the schema offered it.
+ * Only `model` satisfies both. `invalidModelSelectorReason` gives it (1). For (2), ./types declares
+ * it `string | string[]` wherever it advertises the field (while `task.perCallModel` allows task
+ * calls); where it does not, validation leaves the undeclared value as sent (a root key is put
+ * back, an item's is kept by `keepItemModelKey`) unless the call needs repair, which deletes an
+ * item's key outright, array or not.
  *
  * `outputSchema` fails (1): its declared type admits any object, an array is one, and nothing
  * downstream shape-checks it (`resolveSchema` takes it by presence), so a populated array is
  * forwarded rather than refused. Treating an array as filler there dropped a caller's
  * `outputSchema: []` and handed back the agent's own schema.
- *
- * `task` and `taskFile` satisfy (1) — `validateTaskInput` answers a populated array with the message
- * for the field it is — and fail (2) wherever they exist at all. `task` is declared `string` in
- * every variant; `taskFile` is declared `string` only where `task.file` is on, and elsewhere the
- * key is deleted outright. Either way an array never reaches dispatch as an array: validation
- * rewrites it to its JSON text, or the key is gone. So they are excluded for the same reason as
- * `sourceSession`, and more broadly, since `sourceSession` fails (2) only where it is declared and
- * these two fail it in every configuration that declares them at all. The criterion **forbids**
- * their membership. Adding `taskFile` reproduces the
- * started-then-discarded run, measured; adding `task` does not reach the executor — without a real
- * `taskFile` it is not among the conditional keys, and with one the launch refuses immediately
- * because `taskFile` is present — so the violation of (2) is the reason to exclude it, not an
- * observed start. An earlier revision of this comment claimed both were measured to start.
  */
 const ARRAY_BLANKABLE_KEYS: Partial<Record<BlankableKey, true>> = { model: true };
-
-/** A string that names something: the other half of a `task`/`taskFile` pair that was really chosen. */
-function isRealString(value: unknown): boolean {
-	return typeof value === "string" && value.trim() !== "";
-}
 
 /**
  * Drop one of those fields when it holds an empty or whitespace-only string: it means the field
  * was left out. Models that fill every declared property send these placeholders, and the
- * per-call gate, the seance checks and the output-schema preflight would otherwise refuse a call
- * that names nothing at all.
- *
- * `task` and `taskFile` are the conditional pair. That is what the defect is: a model that chose
- * one of the two fills the other in with nothing, and the "exactly one of" rule then sees both as
- * provided. So each is dropped beside a real value of the other — and, when both are blank, only
- * `taskFile` is, because an item that names no work at all must keep its own refusal ("needs
- * non-empty `task` instructions") rather than be told to choose between two fields it already
- * chose between. A blank `taskFile` alone is untouched and keeps the absolute-path refusal.
+ * per-call gate and the output-schema preflight would otherwise refuse a call that names nothing
+ * at all.
  *
  * `null` is left alone: an `outputSchema: null` is a real signal — presence, not truthiness, makes
  * the caller's schema win, so it is how an internal caller says "no schema, and ignore the agent's
- * own". An array that names nothing is dropped only for a per-call `model`, not a bundled seance
- * override; see {@link ARRAY_BLANKABLE_KEYS} for the conditions on array placeholders.
+ * own". An array that names nothing is dropped only for `model`; see {@link ARRAY_BLANKABLE_KEYS}
+ * for the conditions on array placeholders.
  *
  * The copy keeps every contract-bearing field however the caller stores it. A spread takes own
  * enumerable properties only, and an internal caller bypassing the wire schema may hand us an
@@ -662,15 +531,9 @@ function isRealString(value: unknown): boolean {
  * blank sibling would then delete that selector on the way to the gate, and the spawn would run
  * on the agent's configured model while the approval prompt still named the requested one.
  */
-function withoutBlankFields<T extends TaskItem | TaskParams>(item: T, defaultAgent: string): T {
-	const agent = typeof item.agent === "string" ? item.agent.trim() || defaultAgent : defaultAgent;
-	const keys: BlankableKey[] = [...BLANKABLE_KEYS];
-	if (isRealString(item.taskFile)) keys.push("task");
-	if (isRealString(item.task) || isBlankString(item.task)) keys.push("taskFile");
+function withoutBlankFields<T extends TaskItem | TaskParams>(item: T): T {
 	let out = item;
-	for (const key of keys) {
-		// Resolve a seance model's meaning only after dispatch discovers the actual agent definition.
-		if (key === "model" && agent === SEANCE_AGENT_NAME) continue;
+	for (const key of BLANKABLE_KEYS) {
 		const blank =
 			isBlankString(item[key]) || (ARRAY_BLANKABLE_KEYS[key] === true && isBlankModelPlaceholder(item[key]));
 		if (!blank) continue;
@@ -688,23 +551,20 @@ function withoutBlankFields<T extends TaskItem | TaskParams>(item: T, defaultAge
 function planSpawns(
 	rawParams: unknown,
 	batchEnabled: boolean,
-	fileEnabled: boolean,
+	stepsEnabled: boolean,
 	defaultAgent: string,
-	seanceAdvertised: boolean,
 	settings: Settings,
 ): SpawnPlan | string {
 	const repaired = repairTaskParams(rawParams as TaskParams);
 	// Only object-shaped calls and items: anything else is left for the shape checks to reject.
-	const unblanked = isRecord(repaired) ? withoutBlankFields(repaired, defaultAgent) : repaired;
+	const unblanked = isRecord(repaired) ? withoutBlankFields(repaired) : repaired;
 	const params = Array.isArray(unblanked.tasks)
 		? copyTaskFields(unblanked, {
-				tasks: unblanked.tasks.map(task => (isRecord(task) ? withoutBlankFields(task, defaultAgent) : task)),
+				tasks: unblanked.tasks.map(task => (isRecord(task) ? withoutBlankFields(task) : task)),
 			})
 		: unblanked;
 	const error =
-		validateShapeParams(batchEnabled, params) ??
-		validateSpawnParams(params, batchEnabled, fileEnabled, defaultAgent, settings) ??
-		validateSeanceParams({ params, batchEnabled, defaultAgent, seanceAdvertised });
+		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -715,7 +575,7 @@ function planSpawns(
  * calls) a pre-claimed agent id, and a run already started speculatively.
  */
 interface SyncSpawnRef {
-	item: ResolvedTaskItem;
+	item: TaskItem;
 	index: number;
 	run?: SpawnRun;
 	preAllocatedId?: string;
@@ -801,7 +661,7 @@ export function buildSpecializationAdvisory(
 	return prompt
 		.render(taskSpecializationAdvisoryTemplate, {
 			count: generics.length,
-			agent: generics[0],
+			agents: [...new Set(generics)].map(name => `\`${name}\``).join(", "),
 			scoutAvailable,
 		})
 		.trim();
@@ -854,53 +714,71 @@ class TaskJobError extends AsyncJobError {}
 
 /**
  * Process-level create-time discovery memo and published reload snapshots,
- * keyed by resolved cwd plus the exact effective `extensions` array.
+ * keyed by resolved cwd, effective extension roots and discovery providers.
  *
- * `TaskTool.create` runs for every (sub)agent session in this process. Sessions
- * may share a cwd while carrying different overlay/runtime extension settings,
- * so cwd alone is not an isolation boundary. Explicit plugin reloads replace
- * only the matching cwd+extensions snapshot. Execution-time discovery
- * (`#runSpawn`) intentionally stays fresh. The memo also tracks the live
- * `discoverAgents` binding: test spies swap that binding, which invalidates
+ * Startup can begin the scan before a ToolSession exists. `TaskTool.create`
+ * looks up the session's current identity so it shares that work only if the
+ * scope and settings still match. Explicit reloads replace only the matching
+ * snapshot; execution-time discovery stays fresh.
+ * The memo tracks the live `discoverAgents` binding, so a test spy invalidates
  * both caches automatically.
  */
 const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
 const discoverySnapshots = new Map<string, AgentDefinition[]>();
 let discoveryMemoFn: typeof discoverAgents | undefined;
 
-/** Stable cache identity for the filesystem root and the full effective extension-root struct. */
-function discoveryCacheKey(cwd: string, extensionRoots?: EffectiveExtensionRoots): string {
-	return `${path.resolve(cwd)}\0${JSON.stringify(extensionRoots ?? null)}`;
+function discoveryCacheKey(
+	cwd: string,
+	extensionRoots?: EffectiveExtensionRoots,
+	sources = getAgentDiscoverySources(),
+): string {
+	return `${path.resolve(cwd)}\0${sources}\0${JSON.stringify(extensionRoots ?? null)}`;
 }
 
-function discoverAgentsForCreate(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
+function discoverAgentsForCreate(
+	cwd: string,
+	extensionRoots?: EffectiveExtensionRoots,
+	refresh = false,
+): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
 	if (discoveryMemoFn !== fn) {
 		discoveryMemoFn = fn;
 		discoveryMemo.clear();
 		discoverySnapshots.clear();
 	}
-	const key = discoveryCacheKey(cwd, extensionRoots);
-	let pending = discoveryMemo.get(key);
+	const sources = getAgentDiscoverySources();
+	const key = discoveryCacheKey(cwd, extensionRoots, sources);
+	let pending = refresh ? undefined : discoveryMemo.get(key);
 	if (!pending) {
-		pending = fn(cwd, undefined, extensionRoots);
+		pending = fn(cwd, undefined, extensionRoots, sources);
 		discoveryMemo.set(key, pending);
 		pending.catch(() => {
 			if (discoveryMemo.get(key) === pending) discoveryMemo.delete(key);
 		});
 	}
-	return pending;
+	if (!refresh) return pending;
+	return pending.then(result => {
+		if (discoveryMemo.get(key) === pending) discoverySnapshots.set(key, result.agents);
+		return result;
+	});
 }
 
 /** Rescan one cwd and publish its definitions to existing and future task tools. */
 export async function refreshAgentDiscovery(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<void> {
-	const key = discoveryCacheKey(cwd, extensionRoots);
-	discoveryMemo.delete(key);
-	const pending = discoverAgentsForCreate(cwd, extensionRoots);
-	const { agents } = await pending;
-	if (discoveryMemo.get(key) === pending) {
-		discoverySnapshots.set(key, agents);
-	}
+	await discoverAgentsForCreate(cwd, extensionRoots, true);
+}
+
+/** A spawn's `assignment`, labelling and displaying the run: its `task`, or every step as one brief. */
+function spawnAssignment(item: TaskItem): string {
+	return item.steps ? renderStepsBrief(item.steps) : (item.task ?? "").trim();
+}
+
+/** Approval lines for a spawn's `steps`, numbered as the child receives them; none without steps. */
+function formatApprovalSteps(steps: unknown): string[] {
+	if (!Array.isArray(steps)) return [];
+	return steps.flatMap((step, index) =>
+		typeof step === "string" ? [`Step ${index + 1}:\n${truncateForPrompt(step)}`] : [],
+	);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -917,25 +795,9 @@ export async function refreshAgentDiscovery(cwd: string, extensionRoots?: Effect
 export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme> {
 	readonly name = "task";
 	readonly approval = "exec" as const;
-	readonly bindApprovalTargets = (args: unknown): void => {
-		bindTaskFileApproval(this, submittedTaskFiles(args), taskFile => taskFilePath(this.session, taskFile));
-	};
-	// Restricted folders cover task files, but approvals are never remembered per file: the grant would
-	// cover whatever the path holds later, and inline items in the same batch. Both this and the
-	// binding above take the same list, so the blanks `submittedTaskFiles` drops are absent from the
-	// captured targets this returns once a binding exists.
-	readonly approvalRestrictionPaths = (args: unknown): readonly string[] | undefined =>
-		taskFileRestrictionPaths(this, submittedTaskFiles(args), taskFile => taskFilePath(this.session, taskFile));
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<TaskParams>;
 		const lines: string[] = [];
-		const formatTaskFile = (taskFile: string): string => {
-			const submitted = truncateForPrompt(sanitizeText(JSON.stringify(taskFile)));
-			const target = taskFileApprovalPath(this, taskFile);
-			return target !== undefined && target !== taskFile
-				? `${submitted} -> ${truncateForPrompt(sanitizeText(JSON.stringify(target)))}`
-				: submitted;
-		};
 		if (typeof params.agent === "string") {
 			lines.push(`Agent: ${truncateForPrompt(params.agent)}`);
 		}
@@ -948,9 +810,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (typeof params.task === "string" && params.task.trim()) {
 			lines.push(`Task:\n${truncateForPrompt(params.task)}`);
 		}
-		if (typeof params.taskFile === "string" && params.taskFile.trim()) {
-			lines.push(`Task file: ${formatTaskFile(params.taskFile)}`);
-		}
+		lines.push(...formatApprovalSteps(params.steps));
 		if (typeof params.context === "string" && params.context.trim()) {
 			lines.push(`Context:\n${truncateForPrompt(params.context)}`);
 		}
@@ -981,13 +841,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if ("task" in firstTask && typeof firstTask.task === "string" && firstTask.task.trim()) {
 					lines.push(`Task:\n${truncateForPrompt(firstTask.task)}`);
 				}
+				if (isRecord(firstTask)) lines.push(...formatApprovalSteps(firstTask.steps));
 			}
 			for (const [index, item] of tasks.entries()) {
 				if (isRecord(item) && typeof item.model === "string" && item.model.trim()) {
 					lines.push(`Task ${index + 1} model: ${truncateForPrompt(item.model)}`);
-				}
-				if (isRecord(item) && typeof item.taskFile === "string" && item.taskFile.trim()) {
-					lines.push(`Task ${index + 1} file: ${formatTaskFile(item.taskFile)}`);
 				}
 			}
 			if (tasks.length > 1) {
@@ -1010,11 +868,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	// calls still normalize through arktype; `execute()` resolves `agent`
 	// defaults independently, so the success path is unchanged.
 	readonly lenientArgValidation = true;
-	readonly renderResult = renderResult;
-	// Suppress the streaming call preview once a (partial or final) result exists
-	// so the task renders as ONE block that transitions in place — not a pending
-	// call frame stacked above the result frame. Mirrors `taskToolRenderer`.
-	readonly mergeCallAndResult = true;
 	readonly #discoveredAgents: AgentDefinition[];
 	readonly #blockedAgent: string | undefined;
 	/**
@@ -1025,6 +878,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * spawns and work already parked in the semaphore queue.
 	 */
 	#spawnSemaphore: Semaphore | undefined;
+	/** Whether a spawn result already carried the job-lifecycle reference. */
+	#lifecycleShown = false;
 	readonly #permit: SpawnPermit = {
 		acquire: signal => this.#getSpawnSemaphore().acquire(signal),
 		release: () => this.#releaseSpawnSemaphore(),
@@ -1048,9 +903,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const plan = planSpawns(
 				args,
 				this.#isBatchEnabled(),
-				cfgTaskFile.get(this.session.settings),
+				cfgTaskSteps.get(this.session.settings),
 				this.#defaultAgent(),
-				this.#seanceSchemaFields() !== undefined,
 				this.session.settings,
 			);
 			return typeof plan === "string" ? undefined : plan.spawns;
@@ -1072,6 +926,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					sink: context.coordinator,
 					tool: this,
 					launcher: this.#launcher,
+					isolationEnabled:
+						this.session.getPlanModeState?.()?.enabled !== true &&
+						cfgTaskIsolationEnabled.get(this.session.settings),
 					onClose: () => {
 						if (this.#launchSessions.get(id) === session) this.#launchSessions.delete(id);
 					},
@@ -1091,22 +948,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			file: cfgTaskFile.get(this.session.settings),
+			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
 			defaultAgent: this.#defaultAgent(),
-			seanceFields: this.#seanceSchemaFields(),
 		});
-	}
-
-	renderCall(args: unknown, options: Parameters<typeof renderTaskCall>[1], theme: Theme) {
-		return renderTaskCall(repairTaskParams(args as TaskParams), options, theme);
 	}
 
 	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
 	get delegationGuidance(): string {
 		if (!cfgAsyncEnabled.get(this.session.settings)) return "";
 		return prompt.render(taskAsyncContractTemplate, {
-			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			waitTool: hasWaitTool(this.session),
 		});
 	}
@@ -1121,6 +972,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
 		const perCallModel = perCallModelEnabled(this.session.settings, "task");
+		const perCallModelAdvertisement =
+			this.session.advertisedPerCallModel?.() ??
+			(perCallModel
+				? getPerCallModelAdvertisement(
+						this.session.settings,
+						this.session.getActiveModel?.(),
+						this.session.modelRegistry,
+					)
+				: undefined);
 		return renderDescription({
 			agents,
 			sessionAgents,
@@ -1130,19 +990,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			batchEnabled: this.#isBatchEnabled(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			perCallModelEnabled: perCallModel,
-			perCallModelAdvertisement: perCallModel
-				? getPerCallModelAdvertisement(
-						this.session.settings,
-						this.session.getActiveModel?.(),
-						this.session.modelRegistry,
-					)
-				: undefined,
+			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			file: cfgTaskFile.get(this.session.settings),
+			steps: cfgTaskSteps.get(this.session.settings),
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
 			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
-			planMode,
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 		});
@@ -1183,43 +1036,35 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * and lenient argument fallbacks still deliver the field, and honoring it
 	 * would override the agent's configured thinking selector.
 	 */
+	/** Isolation request plus the session's agent block, LSP/IRC switches, and runtime cap, shared by preflight and dispatch. */
+	#sessionRunParams(
+		params: TaskParams,
+	): Pick<StructuredSubagentRequest, "isolation" | "blockedAgent" | "enableLsp" | "enableIrc" | "maxRuntimeMs"> {
+		return {
+			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+			blockedAgent: this.#blockedAgent,
+			enableLsp: this.session.enableLsp ?? true,
+			enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+		};
+	}
+
 	#effortParams(params: TaskParams): Pick<StructuredSubagentRequest, "effort"> {
 		if (params.effort === undefined || !cfgTaskEnableEffort.get(this.session.settings)) return {};
 		return { effort: params.effort };
 	}
 
-	#seanceSchemaFields() {
-		const spawnPolicy = resolveSpawnPolicy(this.session.getSessionSpawns());
-		const planMode = this.session.getPlanModeState?.()?.enabled === true;
-		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
-		if (
-			planMode ||
-			!spawnPolicy.enabled ||
-			disabledAgents.includes(SEANCE_AGENT_NAME) ||
-			(spawnPolicy.allowedAgents !== null && !spawnPolicy.allowedAgents.includes(SEANCE_AGENT_NAME))
-		) {
-			return undefined;
-		}
-		const agents =
-			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
-			this.#discoveredAgents;
-		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
-		const seanceAgent = [...agents, ...sessionAgents].find(agent => agent.name === SEANCE_AGENT_NAME);
-		return seanceAgent && isBundledSeance(seanceAgent) ? seanceTaskSchemaFields : undefined;
-	}
-
 	#defaultAgent(): string {
-		return defaultAgentFor(
-			resolveSpawnPolicy(this.session.getSessionSpawns()),
-			this.session.getPlanModeState?.()?.enabled === true,
-		);
+		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
 	}
 
 	/** Session-retained id allocator; async ids are claimed before job registration. */
 	#outputManager(): AgentOutputManager {
 		let manager = this.session.agentOutputManager;
 		if (!manager) {
-			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null));
+			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
+				settings: this.session.settings,
+			});
 			this.session.agentOutputManager = manager;
 		}
 		return manager;
@@ -1228,7 +1073,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Start one spawn's subagent run behind the session semaphore. */
 	#launch(spawn: {
 		toolCallId: string;
-		params: SpawnParams;
+		params: TaskParams;
 		index: number;
 		agentId?: string;
 		detached: boolean;
@@ -1263,8 +1108,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number,
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
-		// File bytes must be captured at dispatch, not while arguments stream.
-		if (spawn.taskFile !== undefined) return undefined;
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
@@ -1303,27 +1146,33 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
-			assignment: (params.task ?? "").trim(),
+			assignment: spawnAssignment(params),
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
-			sourceSession: params.sourceSession,
 			...spawnModelFields(params),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
-			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
-			blockedAgent: this.#blockedAgent,
-			enableLsp: (this.session.enableLsp ?? true) && cfgTaskEnableLsp.get(this.session.settings),
-			enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
-			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+			...this.#sessionRunParams(params),
 		});
+	}
+
+	/** Start or reuse discovery of the agents a TaskTool will offer for this session scope. */
+	static async discoverAgents(
+		session: Pick<ToolSession, "cwd" | "effectiveExtensionRoots">,
+	): Promise<AgentDefinition[]> {
+		return (await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.())).agents;
+	}
+
+	/** Create a TaskTool synchronously from agents found by {@link TaskTool.discoverAgents}. */
+	static withAgents(session: ToolSession, agents: AgentDefinition[]): TaskTool {
+		return new TaskTool(session, agents);
 	}
 
 	/**
 	 * Create a TaskTool instance with async agent discovery.
 	 */
 	static async create(session: ToolSession): Promise<TaskTool> {
-		const { agents } = await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.());
-		return new TaskTool(session, agents);
+		return new TaskTool(session, await TaskTool.discoverAgents(session));
 	}
 
 	async execute(
@@ -1357,21 +1206,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const plan = planSpawns(
 			rawParams,
 			batchEnabled,
-			cfgTaskFile.get(this.session.settings),
+			cfgTaskSteps.get(this.session.settings),
 			defaultAgent,
-			this.#seanceSchemaFields() !== undefined,
 			this.session.settings,
 		);
 		if (typeof plan === "string") {
 			return createTaskModeError(plan);
 		}
 		const { params } = plan;
-		const spawnItems: ResolvedTaskItem[] = [];
-		try {
-			for (const item of plan.items) spawnItems.push(await resolveTaskFile(this, this.session, item));
-		} catch (error) {
-			return createTaskModeError(error instanceof Error ? error.message : String(error));
-		}
+		const spawnItems = plan.items;
 		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
 		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
 		if (evalToolNames.length > 0) {
@@ -1467,17 +1310,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				signal,
 				onUpdate,
 			);
-			if (!advisory) return result;
-			let appended = false;
-			const content = result.content.map(part => {
-				if (!appended && part.type === "text" && typeof part.text === "string") {
-					appended = true;
-					return { ...part, text: `${part.text}\n\n${advisory}` };
-				}
-				return part;
-			});
-			if (!appended) content.push({ type: "text", text: advisory });
-			return { ...result, content };
+			return appendAdvisory(result, advisory);
 		}
 
 		// Coordination only makes sense for spawns that keep running after this
@@ -1496,27 +1329,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						this.session.getSessionSpawns?.() ?? "*",
 					),
 				});
-		// Returns a fresh result (copied content array, copied text part) rather
-		// than mutating the caller's — task results are short-lived here, but an
-		// in-place edit on a shared/cached AgentToolResult would be a hidden trap.
-		const withAdvisory = (result: AgentToolResult<TaskToolDetails>): AgentToolResult<TaskToolDetails> => {
-			if (!advisory) return result;
-			let appended = false;
-			const content = result.content.map(part => {
-				if (!appended && part.type === "text" && typeof part.text === "string") {
-					appended = true;
-					return { ...part, text: `${part.text}\n\n${advisory}` };
-				}
-				return part;
-			});
-			if (!appended) content.push({ type: "text", text: advisory });
-			return { ...result, content };
-		};
 		const outputManager = this.#outputManager();
 		const callStartedAt = Date.now();
 		const spawns: Array<{
 			agentId: string;
-			item: ResolvedTaskItem;
+			item: TaskItem;
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
@@ -1529,7 +1346,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const run = adopted.get(index);
 			const agentId =
 				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
-			const assignment = (item.task ?? "").trim();
+			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,
 				item,
@@ -1545,7 +1362,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					status: "pending",
 					task: renderSubagentUserPrompt(assignment),
 					assignment,
-					...(item.taskFile !== undefined ? { taskFile: item.taskFile, taskFileSha256: item.taskFileSha256 } : {}),
 					recentTools: [],
 					recentOutput: [],
 					toolCount: 0,
@@ -1636,10 +1452,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			failedSchedules.length > 0
 				? ` Failed to schedule ${failedSchedules.length} spawn${failedSchedules.length === 1 ? "" : "s"}: ${failedSchedules.join("; ")}.`
 				: "";
-		const renderSpawnFeedback = (mixed: boolean): string =>
-			prompt
+		// Job lifecycle (proc://, expiry, agent://) rides the first spawn result only: later
+		// calls reuse it, and sessions that never spawn never pay for it.
+		const renderSpawnFeedback = (mixed: boolean): string => {
+			const lifecycle = !this.#lifecycleShown;
+			this.#lifecycleShown = true;
+			return prompt
 				.render(taskSpawnFeedbackTemplate, {
 					mixed,
+					lifecycle,
+					ircEnabled,
 					singular: started.length === 1,
 					singleCall: spawns.length === 1,
 					showListing: mixed || spawns.length > 1,
@@ -1651,6 +1473,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					scheduleFailureSummary,
 				})
 				.trim();
+		};
 
 		if (syncSpawns.length === 0) {
 			if (spawns.length === 1) {
@@ -1659,7 +1482,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 					details: buildAsyncDetails(),
 				});
-				return withAdvisory({
+				return appendAdvisory(
+					{
+						content: [
+							{
+								type: "text",
+								text: renderSpawnFeedback(false),
+							},
+						],
+						details: buildAsyncDetails(),
+					},
+					advisory,
+				);
+			}
+			onUpdate?.({
+				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
+				details: buildAsyncDetails(),
+			});
+			return appendAdvisory(
+				{
 					content: [
 						{
 							type: "text",
@@ -1667,21 +1508,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						},
 					],
 					details: buildAsyncDetails(),
-				});
-			}
-			onUpdate?.({
-				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
-			});
-			return withAdvisory({
-				content: [
-					{
-						type: "text",
-						text: renderSpawnFeedback(false),
-					},
-				],
-				details: buildAsyncDetails(),
-			});
+				},
+				advisory,
+			);
 		}
 
 		// Mixed call: the async jobs above already run detached; the blocking
@@ -1748,11 +1577,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const text = [merged.contentParts.join("\n\n"), spawnedSummary]
 			.filter(section => section.trim().length > 0)
 			.join("\n\n");
-		return withAdvisory({
-			content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
-			...(merged.isError ? { isError: true } : {}),
-			details: buildAsyncDetails(),
-		});
+		return appendAdvisory(
+			{
+				content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
+				...(merged.isError ? { isError: true } : {}),
+				details: buildAsyncDetails(),
+			},
+			advisory,
+		);
 	}
 
 	/**
@@ -1764,7 +1596,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	#registerSpawnJob(options: {
 		manager: AsyncJobManagerApi;
 		toolCallId: string;
-		spawnParams: SpawnParams;
+		spawnParams: TaskParams;
 		agentId: string;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
@@ -1796,17 +1628,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			// nothing about the worktree itself: the runner keeps it when captured
 			// changes could not be written, and names that path in the result.
 			const isolated = spawnParams.isolated === true;
-			const ref = aborted ? AgentRegistry.global().get(agentId) : undefined;
+			// A failed or killed run may never have written the transcript a revival
+			// reads, so a resumable-looking ref alone does not make it messageable.
+			const transcriptAvailable = await hasResolvableTranscript(agentId);
+			const ref = AgentRegistry.global().get(agentId);
 			return `\n\n${prompt.render(taskFollowUpTemplate, {
 				agentId,
 				aborted,
 				isolated,
 				ircEnabled,
-				resumable: !isolated && isResumable(ref),
-				transcriptAvailable: aborted ? await hasResolvableTranscript(agentId) : true,
+				resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
+				transcriptAvailable,
 			})}`;
 		};
-		return manager.register(
+		const jobId = manager.register(
 			"task",
 			agentId,
 			async ({ jobId, signal: runSignal, reportProgress, markRunning }) => {
@@ -1978,6 +1813,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				},
 			},
 		);
+		// A spawn that ends without ever registering its agent (cancelled while
+		// queued, or failed before its session opened) never takes the messages
+		// held for it; drop them so none reach a later agent of the same id.
+		const dropHeld = () => {
+			if (AgentRegistry.global().get(agentId)) return;
+			const bus = IrcBus.existing();
+			let held = bus?.take(agentId);
+			while (held) held = bus?.take(agentId);
+		};
+		void manager.getJob(jobId)?.promise.then(dropHeld, dropHeld);
+		return jobId;
 	}
 
 	/**
@@ -2127,7 +1973,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Spawn a fresh subagent and run it to completion; the body of every {@link SpawnRun}. */
 	async #runSpawn(
 		toolCallId: string,
-		params: SpawnParams,
+		params: TaskParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 		preAllocatedId?: string,
@@ -2138,9 +1984,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		tools?: TextTap,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
-		const assignment = (params.task ?? "").trim();
-		const taskFileMetadata =
-			params.taskFile !== undefined ? { taskFile: params.taskFile, taskFileSha256: params.taskFileSha256 } : {};
+		const assignment = spawnAssignment(params);
 		const context = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
 		let latestProgress: AgentProgress | undefined;
 		try {
@@ -2149,8 +1993,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				invocationKind: "task",
 				assignment,
 				context,
+				steps: params.steps,
 				agent: params.agent,
-				sourceSession: params.sourceSession,
 				...spawnModelFields(params),
 				...this.#resultParams(params),
 				...this.#effortParams(params),
@@ -2178,15 +2022,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
-				...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
-				blockedAgent: this.#blockedAgent,
-				enableLsp: (this.session.enableLsp ?? true) && cfgTaskEnableLsp.get(this.session.settings),
-				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+				...this.#sessionRunParams(params),
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
 				onProgress: progress => {
-					latestProgress = { ...progress, ...taskFileMetadata, recentTools: progress.recentTools.slice() };
+					latestProgress = { ...progress, recentTools: progress.recentTools.slice() };
 					onUpdate?.({
 						content: [{ type: "text", text: `Running agent ${progress.id}...` }],
 						details: {
@@ -2199,7 +2039,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				},
 			});
 			return this.#buildResultPayload(
-				{ ...execution.result, ...taskFileMetadata },
+				execution.result,
 				execution.policy.discovery.projectAgentsDir,
 				Date.now() - startTime,
 				execution.mergeSummary,
@@ -2214,7 +2054,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const salvaged = settled
 				? {
 						...settled,
-						...taskFileMetadata,
 						error: settled.error ?? (cause instanceof Error ? cause.message : message),
 					}
 				: undefined;
@@ -2255,6 +2094,5 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 }
 
 subprocessToolRegistry.register<TaskToolDetails>("task", {
-	...taskSubprocessRenderer,
 	extractData: event => (isTaskToolDetails(event.result?.details) ? event.result.details : undefined),
 });

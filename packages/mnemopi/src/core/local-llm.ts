@@ -228,7 +228,11 @@ async function tryHostLlm(prompt: string, maxTokens: number, temperature: number
 	if (!hostBackendWillHandleCall()) {
 		return [false, null];
 	}
+	return [true, await callHostLlmText(prompt, maxTokens, temperature)];
+}
 
+/** The host LLM's trimmed answer (provider/model from the environment), or null when empty; shared by host-first callers. */
+export async function callHostLlmText(prompt: string, maxTokens: number, temperature: number): Promise<string | null> {
 	const raw = await callHostLlm(prompt, {
 		maxTokens,
 		temperature,
@@ -237,7 +241,7 @@ async function tryHostLlm(prompt: string, maxTokens: number, temperature: number
 		model: envString("MNEMOPI_HOST_LLM_MODEL").trim() || null,
 	});
 	const text = typeof raw === "string" ? raw.trim() : "";
-	return [true, text === "" ? null : text];
+	return text === "" ? null : text;
 }
 
 export function cleanOutput(text: string): string {
@@ -320,6 +324,7 @@ export async function callRemoteLlm(
 	temperature = 0.3,
 	options: RemoteLlmOptions = {},
 ): Promise<string | null> {
+	if (activeLlmOptions()?.allowRemote?.() === false) return null;
 	const baseUrl = llmBaseUrl();
 	if (baseUrl === "") {
 		return null;
@@ -347,7 +352,10 @@ export async function callRemoteLlm(
 				headers,
 				body,
 				signal: AbortSignal.timeout(60000),
-				fetch: fetchImpl,
+				fetch: (input, init) => {
+					if (activeLlmOptions()?.allowRemote?.() === false) throw new Error("Remote LLM is not allowed");
+					return fetchImpl(input, init);
+				},
 			});
 			if (res.status === 401) {
 				throw new ProviderHttpError("mnemopi remote LLM request unauthorized (401)", 401, { headers: res.headers });

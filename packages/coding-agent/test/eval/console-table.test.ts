@@ -1,66 +1,27 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
-import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
-
-let runtime: JsRuntime;
-
-function makeHooks(): {
-	hooks: RuntimeHooks;
-	texts: string[];
-	displays: EvalDisplayOutput[];
-} {
-	const texts: string[] = [];
-	const displays: EvalDisplayOutput[] = [];
-	const hooks: RuntimeHooks = {
-		onText: (chunk: string) => {
-			texts.push(chunk);
-		},
-		onDisplay: (output: EvalDisplayOutput) => {
-			displays.push(output);
-		},
-		callTool: async () => undefined,
-	};
-	return { hooks, texts, displays };
-}
+import { describe, expect, it } from "bun:test";
+import { collectHooks, sharedJsRuntime } from "../helpers/codingagen-11";
 
 describe("console.table bridge", () => {
-	beforeAll(() => {
-		runtime = new JsRuntime({
-			initialCwd: process.cwd(),
-			sessionId: "console-table-test",
-		});
-	});
+	const rt = sharedJsRuntime("console-table-test");
+	async function table(code: string) {
+		const collected = collectHooks();
+		await rt().run(code, undefined, collected.hooks);
+		return { text: collected.texts.join(""), texts: collected.texts, displays: collected.displays };
+	}
 
-	afterAll(() => {
-		runtime.dispose();
-	});
-
-	it("renders an array of objects as an ASCII table on text output", async () => {
-		const { hooks, texts } = makeHooks();
-		await runtime.run("console.table([{ name: 'Ada', age: 36 }, { name: 'Linus', age: 54 }]);", undefined, hooks);
-		expect(texts.length).toBe(1);
-		const out = texts[0];
-		// Box-drawing frame proves we routed through node:console.Console, not util.inspect.
-		expect(out).toContain("┌");
-		expect(out).toContain("(index)");
-		expect(out).toContain("name");
-		expect(out).toContain("age");
-		expect(out).toContain("Ada");
-		expect(out).toContain("Linus");
-		expect(out.endsWith("\n")).toBe(true);
-	});
-
-	it("emits a table view of the rendered box, with numeric columns flagged", async () => {
-		const { hooks, texts, displays } = makeHooks();
-		await runtime.run(
+	it("renders an ASCII table on text output plus a table view with numeric columns flagged", async () => {
+		const { text, texts, displays } = await table(
 			"console.table([{ name: 'Ada', score: -1.5e3 }, { name: 'Linus', score: NaN }, { name: 'Grace' }]);",
-			undefined,
-			hooks,
 		);
+		expect(texts).toHaveLength(1);
+		// Box-drawing frame proves we routed through node:console.Console, not util.inspect.
+		expect(text).toContain("┌");
+		expect(text).toContain("(index)");
+		expect(text.endsWith("\n")).toBe(true);
 		expect(displays).toHaveLength(1);
 		const [output] = displays;
 		if (output?.type !== "view") throw new Error("expected a table view");
-		expect(texts.join("")).toContain(output.text);
+		expect(text).toContain(output.text);
 		expect(output.view).toEqual({
 			kind: "table",
 			columns: [{ head: "", numeric: true }, { head: "name" }, { head: "score", numeric: true }],
@@ -73,20 +34,12 @@ describe("console.table bridge", () => {
 	});
 
 	it("emits no view when the data is not tabular", async () => {
-		const { hooks, texts, displays } = makeHooks();
-		await runtime.run("console.table(5);", undefined, hooks);
-		expect(texts.join("")).toBe("5\n");
-		expect(displays).toEqual([]);
+		expect(await table("console.table(5);")).toMatchObject({ text: "5\n", displays: [] });
 	});
 
 	it("honors the optional columns filter", async () => {
-		const { hooks, texts } = makeHooks();
-		await runtime.run("console.table([{ name: 'Ada', age: 36, secret: 'hidden' }], ['name']);", undefined, hooks);
-		const out = texts.join("");
-		expect(out).toContain("name");
-		expect(out).toContain("Ada");
-		expect(out).not.toContain("secret");
-		expect(out).not.toContain("hidden");
-		expect(out).not.toContain("age");
+		const { text } = await table("console.table([{ name: 'Ada', age: 36, secret: 'hidden' }], ['name']);");
+		expect(text).toContain("Ada");
+		for (const hidden of ["secret", "hidden", "age"]) expect(text).not.toContain(hidden);
 	});
 });

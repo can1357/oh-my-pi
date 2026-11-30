@@ -1,15 +1,16 @@
 import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
-import type { OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import type { ToolSession } from "../tools";
 import type { BackendProbeOptions } from "./probe";
-import type { EvalLanguage, EvalStatusEvent } from "@oh-my-pi/pi-tui/tools/eval";
-import type { EvalDisplayOutput } from "./types";
+import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
+import type { EvalCellResult } from "./executor-base";
 
 /** Per-cell execute() options. */
 export interface ExecutorBackendExecOptions {
 	cwd: string;
 	sessionId: string;
+	/** ID of the eval invocation, not the session or its reusable kernel. */
+	parentToolCallId?: string;
 	sessionFile: string | undefined;
 	kernelOwnerId: string | undefined;
 	signal?: AbortSignal;
@@ -45,22 +46,11 @@ export interface ExecutorBackendExecOptions {
 	onReply?: (text: string) => void;
 }
 
-/** Result returned by a backend's execute(). */
-export interface ExecutorBackendResult {
-	output: string;
-	exitCode: number | undefined;
-	cancelled: boolean;
-	truncated: boolean;
-	artifactId: string | undefined;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	displayOutputs: EvalDisplayOutput[];
-}
+/**
+ * Result returned by a backend's execute(): one eval cell's output. Named for the backend contract;
+ * `tools/details/eval` already uses `EvalCellResult` for transcript cells.
+ */
+export type ExecutorBackendResult = EvalCellResult;
 
 /** Outcome of {@link ExecutorBackend.checkAvailability}. */
 export interface BackendAvailability {
@@ -85,16 +75,11 @@ export interface ExecutorBackend {
  * Resolve the on-disk roots that the eval helpers substitute for internal-URL
  * schemes from {@link contextLocalProtocolOptions}, resolved the way the
  * protocol handlers do, so an eval `write("local://x")` and a later
- * `read local://x` agree on the location. `local://` maps to its root;
- * `artifact://` maps to the session's artifacts dir, the dir `read artifact://<id>`
- * searches first, so `read("artifact://<id>")` returns the artifact's text.
+ * `read local://x` agree on the location. `local://` maps to its root, which
+ * also holds the session's spills (`local://<N>.log`).
  * A scheme is absent when its root does not resolve (read would fail the same way).
  */
 export function resolveEvalUrlRoots(session: ToolSession): Record<string, string> {
-	const protocolOptions = contextLocalProtocolOptions(session);
-	const options = LocalProtocolHandler.resolveOptions({ localProtocolOptions: protocolOptions });
-	const roots = options ? buildEvalUrlRoots(options) : {};
-	const artifactsDir = protocolOptions?.getArtifactsDir?.();
-	if (artifactsDir) roots.artifact = artifactsDir;
-	return roots;
+	const options = LocalProtocolHandler.resolveOptions({ localProtocolOptions: contextLocalProtocolOptions(session) });
+	return options ? buildEvalUrlRoots(options) : {};
 }

@@ -1,0 +1,253 @@
+// Integration tests: every case drives a real daemon process in a private runtime
+// dir (see test/fixtures/daemon-harness.ts); state is observed by polling with a deadline.
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { procmgr } from "@oh-my-pi/pi-utils";
+import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
+import { daemonTokenPath } from "../../src/daemon/paths";
+import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
+import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+
+setDefaultTimeout(60_000);
+
+const SHELL = process.platform === "win32" ? procmgr.resolveWindowsShell() : "/bin/sh";
+const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
+
+let harness: IsolatedDaemon;
+
+beforeEach(async () => {
+	harness = await IsolatedDaemon.create();
+});
+
+afterEach(async () => {
+	await harness.dispose();
+});
+
+/** Read per call: the harness points `OMP_DAEMON_DIR` at its own dir. */
+function parentEnv(): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const name in process.env) {
+		const value = process.env[name];
+		if (value !== undefined) env[name] = value;
+	}
+	return env;
+}
+
+function shProc(script: string): ProcSpec {
+	return { application: SHELL, args: ["-c", script], env: parentEnv(), cwd: harness.dir, pty: false };
+}
+
+async function client() {
+	const connected = await daemonClient();
+	harness.track(connected.welcome.daemon.pid);
+	return connected;
+}
+
+/** Collects a child's stdout and resolves lines as they arrive. */
+function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promise<string> {
+	const lines: string[] = [];
+	const decoder = new TextDecoder();
+	let buffer = "";
+	void (async () => {
+		for await (const chunk of stream) {
+			const parts = (buffer + decoder.decode(chunk, { stream: true })).split("\n");
+			buffer = parts.pop() ?? "";
+			lines.push(...parts);
+		}
+	})().catch(() => {
+		// The child was killed mid-read; the next read times out naming what was missing.
+	});
+	return what => waitFor(() => lines.shift(), what, 30_000);
+}
+
+describe("daemon client", () => {
+	it("converges two processes that start at once with no daemon on one daemon", async () => {
+		const children = [0, 1].map(() =>
+			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "ignore",
+				env: parentEnv(),
+			}),
+		);
+		try {
+			const readers = children.map(child => lineReader(child.stdout));
+			// Both are loaded and waiting before either may dial: the start really races.
+			for (const next of readers) expect(await next("child ready")).toBe("ready");
+			for (const child of children) {
+				child.stdin.write("go\n");
+				await child.stdin.flush();
+			}
+			const answers = await Promise.all(
+				readers.map(async next => JSON.parse(await next("daemon pid")) as { pid?: number; error?: string }),
+			);
+			for (const answer of answers) if (answer.pid !== undefined) harness.track(answer.pid);
+			expect(answers.map(answer => answer.error)).toEqual([undefined, undefined]);
+			expect(answers[0].pid).toBe(answers[1].pid!);
+
+			const probe = await probeDaemon();
+			try {
+				expect(probe?.welcome.daemon.pid).toBe(answers[0].pid!);
+			} finally {
+				probe?.close();
+			}
+		} finally {
+			for (const child of children) child.kill("SIGKILL");
+			await Promise.all(children.map(child => child.exited));
+		}
+	});
+
+	it("starts the daemon outside the spawning process's cwd", async () => {
+		// The shared daemon outlives its spawner; holding a project dir as cwd blocks removing it on Windows.
+		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
+		try {
+			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-cwd.ts")], {
+				cwd: project,
+				stdout: "pipe",
+				stderr: "ignore",
+				env: parentEnv(),
+			});
+			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
+				pid?: number;
+				error?: string;
+			};
+			await child.exited;
+			if (answer.pid !== undefined) harness.track(answer.pid);
+			expect(answer.error).toBeUndefined();
+			const daemonCwd = await Bun.file(path.join(harness.dir, "daemon-cwd")).text();
+			expect(await fs.realpath(daemonCwd)).toBe(await fs.realpath(harness.dir));
+		} finally {
+			await fs.rm(project, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {
+		const daemonPid = (await client()).welcome.daemon.pid;
+		// Keeps the daemon from idling out while the shared client is replaced.
+		const keep = (await probeDaemon())!;
+		await closeDaemonClient();
+		const realToken = await fs.readFile(daemonTokenPath(), "utf8");
+		try {
+			await fs.writeFile(daemonTokenPath(), "not-the-daemon-token");
+			// A retry loop would end in the 10s "did not answer" error instead of the daemon's verdict.
+			await expect(daemonClient()).rejects.toThrow(/authentication failed/);
+			// Nothing replaced the daemon that refused the token.
+			expect((await keep.request({ op: "ping" })).pid).toBe(daemonPid);
+		} finally {
+			await fs.writeFile(daemonTokenPath(), realToken);
+			keep.close();
+		}
+	});
+
+	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {
+		expect(await probeDaemon()).toBeUndefined();
+		// No token is created for a daemon that may not exist.
+		expect(await Bun.file(daemonTokenPath()).exists()).toBe(false);
+
+		// A token left by an exited daemon: probing dials once and still spawns nothing.
+		await fs.writeFile(daemonTokenPath(), "stale-token", { mode: 0o600 });
+		expect(await probeDaemon()).toBeUndefined();
+		// A spawned daemon would take the lock well within this window.
+		const deadline = Date.now() + 1_500;
+		while (Date.now() < deadline) {
+			expect(daemonLockHeld()).toBe(false);
+			await Bun.sleep(50);
+		}
+	});
+
+	it("rejects an aborted open and releases the lease its late answer grants", async () => {
+		const daemon = await client();
+		const key = "abort-open";
+		const controller = new AbortController();
+		const opening = daemon.open(
+			{
+				kind: "proc",
+				scope: GLOBAL_SCOPE,
+				key,
+				proc: { ...shProc("read line; echo READY; exec sleep 60"), ready: { log: "^READY", timeoutMs: 30_000 } },
+				policy: { hold: "leases", idleMs: 0 },
+			},
+			controller.signal,
+		);
+		const started = await waitFor(async () => {
+			const { units } = await daemon.request({ op: "list", kind: "proc" });
+			return units.find(unit => unit.key === key && unit.pids.length > 0);
+		}, "unit launch");
+		harness.track(...started.pids);
+		controller.abort();
+		// Not created earlier: Bun's `expect(promise).rejects` drives the event loop until the promise settles.
+		await expect(opening).rejects.toThrow(/aborted/);
+
+		// Readiness answers the abandoned open; the client must give the granted lease back.
+		await daemon.request({ op: "send", unit: { kind: "proc", scope: GLOBAL_SCOPE, key }, data: "go\n" });
+		// This client's connection stays open: only a released lease lets `idleMs: 0` stop the unit.
+		await waitFor(async () => {
+			const { unit } = await daemon.request({ op: "describe", unit: started.id });
+			return unit.state === "exited" || unit.state === "failed";
+		}, "the unleased unit to stop");
+		await waitFor(() => !isAlive(started.pids[0]), "the unit process to exit");
+	});
+
+	it("fires onReconnect and redelivers an unacked completion after the daemon is killed", async () => {
+		const daemon = await client();
+		const firstPid = daemon.welcome.daemon.pid;
+		let reconnects = 0;
+		const removeReconnect = daemon.onReconnect(() => {
+			reconnects++;
+		});
+		const deliveries: { event: DaemonCompletionEvent; daemonPid: number }[] = [];
+		const removeSink = daemon.onCompletion("owner-reconnect", event => {
+			deliveries.push({ event, daemonPid: daemon.welcome.daemon.pid });
+			// The first delivery stays unacked.
+			if (deliveries.length === 1) throw new Error("sink failed before ack");
+		});
+		try {
+			// Requests on one connection are handled in order: the subscription is in place after this.
+			await daemon.request({ op: "ping" });
+			// Leased: an unleased `idleMs: 0` unit is stopped as idle at once, and a stopped unit reports no completion.
+			const proc = shProc("exit 3");
+			await daemon.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "completes", owner: "owner-reconnect", proc });
+			await waitFor(() => deliveries.length >= 1, "first completion delivery");
+			// Crash the daemon with the completion unacked and no request in flight.
+			process.kill(firstPid, "SIGKILL");
+			const redelivered = await waitFor(
+				() => deliveries.find(delivery => delivery.daemonPid !== firstPid),
+				"redelivery from the respawned daemon",
+				40_000,
+			);
+			harness.track(redelivered.daemonPid);
+			expect(reconnects).toBeGreaterThanOrEqual(1);
+			expect(redelivered.event.completionId).toBe(deliveries[0].event.completionId);
+			expect(redelivered.event.unit).toMatchObject({ key: "completes", exitCode: 3 });
+		} finally {
+			removeSink();
+			removeReconnect();
+		}
+	});
+
+	it("tunnels bytes sent immediately after attach to a proc unit and its output back", async () => {
+		const daemon = await client();
+		const { unit } = await daemon.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "cat", proc: shProc("exec cat") });
+		harness.track(...unit.pids);
+		const tunnel = await daemon.attach(unit.id);
+		try {
+			// Written before any reader is installed on either side.
+			tunnel.send("first line\n");
+			tunnel.send(new TextEncoder().encode("second line\n"));
+			let received = "";
+			const decoder = new TextDecoder();
+			tunnel.start(
+				chunk => {
+					received += decoder.decode(chunk, { stream: true });
+				},
+				() => {},
+			);
+			await waitFor(() => received.includes("second line\n"), "echoed tunnel bytes");
+			expect(received).toBe("first line\nsecond line\n");
+		} finally {
+			tunnel.close();
+		}
+	});
+});

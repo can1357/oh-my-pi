@@ -5,7 +5,8 @@
  *   {@link RemoteMCPManager}. Tools come back as plain views ({@link toWorkerCustomTool}), re-sent
  *   only when main's tool views changed since the worker's last read for that view, whose
  *   `execute` runs the main-side MCP tool (streaming `onUpdate` and abort signals cross), tool and
- *   notification subscriptions are held on main per worker and dropped when it exits, and the
+ *   notification subscriptions are held on main per worker and dropped when it exits, the tool views
+ *   it opens are closed when it exits (their grants kept on their agents' records), and the
  *   worker's `MCPManager.instance()/load()/available()` answer from main's process global. A worker
  *   never connects MCP servers itself (`createAgentSession` skips discovery off the main thread).
  * - **Tool contexts** (`"custom-tool-context"`, see `./tool-context`): main-thread tools called from a
@@ -13,11 +14,13 @@
  * - **`LocalProtocolOptions`** (`"local-protocol-options"`): a main-side options object reaches a
  *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously;
  *   a worker-side one reaches main as a snapshot of its current values.
- * - **Prepared extensions** (`"prepared-extension"`): a `PreparedExtension` crosses as its module
- *   path; the receiver re-imports the module on first bind, so the factory runs in the receiving
- *   thread against that thread's `ExtensionAPI`. Model providers such factories register in a
- *   worker are dropped by the worker's model-registry mirror: the parent bound the same prepared
- *   extensions to main's registry, which the mirror follows (see `./auth`).
+ * - **Prepared extensions** (`"prepared-extension"`): a module-backed `PreparedExtension` crosses as
+ *   its module path; the receiver re-imports the module on first bind, so the factory runs in the
+ *   receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
+ *   (its `<inline-N>` path is only a source id): it crosses without a factory, and the sender warns
+ *   once per extension that worker-thread subagents run without it. Model providers such factories
+ *   register in a worker are dropped by the worker's model-registry mirror: the parent bound the same
+ *   prepared extensions to main's registry, which the mirror follows (see `./auth`).
  *
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
@@ -28,11 +31,19 @@ import type { CustomTool } from "../../extensibility/custom-tools/types";
 import { importExtensionModule } from "../../extensibility/extensions/loader";
 import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
-import { MCPManager, type MCPManagerApi, type MCPManagerGlobal, type MCPToolScope } from "../../mcp/manager";
+import {
+	MCPManager,
+	type MCPManagerApi,
+	type MCPManagerGlobal,
+	type MCPToolGrant,
+	type MCPToolScope,
+} from "../../mcp/manager";
+import { AgentRegistry } from "../../registry/agent-registry";
 import type { ExecutorOptions } from "../../task/executor";
 import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
+import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { trackWorkerSubscription } from "./support";
 import type { ThreadService, WorkerPeer } from "../services";
 import { MCP_MANAGER_KIND, type McpManagerProtocol, type McpToolsReply, RemoteMCPManager } from "./mcp-remote";
@@ -117,7 +128,7 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  * behave identically in a worker. Call once on the options a main-thread caller hands to a
  * worker-hosted `runSubprocess`; returns a shallow copy (other fields are untouched).
  *
- * - `extensionRoots`, `preparedSession.promptSuffix`: called synchronously by the child → `rpcSync`.
+ * - `extensionRoots`: called synchronously by the child → `rpcSync`.
  * - `customTools`: {@link toWorkerCustomTool} views.
  * - `parentTelemetry`: `toWorkerTelemetryConfig` (captures the active span as the child's parent, so
  *   call this inside the parent's `execute_tool task` context).
@@ -130,14 +141,6 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 	const bridged: ExecutorOptions = { ...options };
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
-	const seance = options.preparedSession;
-	if (seance) {
-		const promptSuffix = seance.promptSuffix;
-		bridged.preparedSession = {
-			fork: seance.fork,
-			promptSuffix: rpcSync((resolvedModel?: string) => promptSuffix(resolvedModel)),
-		};
-	}
 	if (options.customTools) bridged.customTools = options.customTools.map(tool => toWorkerCustomTool(tool));
 	if (options.parentTelemetry) bridged.parentTelemetry = toWorkerTelemetryConfig(options.parentTelemetry);
 	return bridged;
@@ -254,15 +257,32 @@ function isWirePreparedExtension(value: unknown): value is WirePreparedExtension
 	);
 }
 
+/** Inline prepared extensions this thread already reported as missing from worker-thread subagents. */
+const reportedInlineExtensions = new WeakSet<PreparedExtension>();
+
+/**
+ * An inline factory is a closure of the session that created it: no other thread can rebuild it, so
+ * only in-process child sessions rebind it. Warn once per extension, by source id and function name,
+ * instead of silently binding the receiver without its hooks.
+ */
+function reportInlineTransfer(prepared: PreparedExtension): void {
+	if (reportedInlineExtensions.has(prepared)) return;
+	reportedInlineExtensions.add(prepared);
+	logger.warn("Inline extension unavailable in worker-thread subagents; use an extension file to inherit it", {
+		extension: prepared.path,
+		factory: prepared.factory?.name || undefined,
+	});
+}
+
 const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 	kind: PREPARED_EXTENSION_KIND,
 	is: isPreparedExtension,
-	encode: prepared => ({
-		path: prepared.path,
-		resolvedPath: prepared.resolvedPath,
-		error: prepared.error,
-		loadable: prepared.factory !== null,
-	}),
+	encode: prepared => {
+		// Only a module path can be re-imported by the receiver; an `<inline-N>` source id never can.
+		const loadable = prepared.factory !== null && isFilesystemSourcePath(prepared.resolvedPath);
+		if (prepared.factory !== null && !loadable) reportInlineTransfer(prepared);
+		return { path: prepared.path, resolvedPath: prepared.resolvedPath, error: prepared.error, loadable };
+	},
 	decode: data => {
 		if (!isWirePreparedExtension(data)) throw new Error("prepared-extension: malformed wire value");
 		return {
@@ -278,13 +298,49 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 // MCP manager (main side)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Main-side subscriptions one worker holds, dropped when it exits. */
+/** An MCP tool view a worker opened on main and has not closed. */
+interface WorkerToolScope {
+	readonly manager: MCPManager;
+	/** Registry id of the agent whose session the view serves, once that session opened on main. */
+	owner?: string;
+}
+
+/** Main-side subscriptions and MCP tool views one worker holds, ended when it exits. */
 class PeerIntegrationState {
 	readonly subscriptions = new Set<() => void>();
+	readonly #toolScopes = new Map<MCPToolScope, WorkerToolScope>();
 
+	/** Open `scope` for the worker; only a view this open opened is the worker's to close when it exits. */
+	openToolScope(manager: MCPManager, scope: MCPToolScope, seed: MCPToolScope | null | undefined): boolean {
+		const opened = manager.openToolScope(scope, seed);
+		if (opened) this.#toolScopes.set(scope, { manager });
+		return opened;
+	}
+
+	closeToolScope(manager: MCPManager, scope: MCPToolScope): MCPToolGrant[] {
+		const grants = manager.closeToolScope(scope);
+		if (this.#toolScopes.get(scope)?.manager === manager) this.#toolScopes.delete(scope);
+		return grants;
+	}
+
+	/** `agentId` owns the open view `scope`, if the worker opened one. */
+	ownToolScope(scope: MCPToolScope, agentId: string): void {
+		const open = this.#toolScopes.get(scope);
+		if (open) open.owner = agentId;
+	}
+
+	/**
+	 * The worker exited: end its subscriptions, and close each view it left open (its subagent's dispose never
+	 * reached main), keeping the grants on the owner's record as that dispose would have.
+	 */
 	release(): void {
 		// Each unsubscribe deletes its own (already visited) entry, which Set iteration tolerates.
 		for (const unsubscribe of this.subscriptions) unsubscribe();
+		for (const [scope, { manager, owner }] of this.#toolScopes) {
+			const grants = manager.closeToolScope(scope);
+			if (owner !== undefined) AgentRegistry.global().setHistory(owner, { mcpToolGrants: grants });
+		}
+		this.#toolScopes.clear();
 	}
 }
 
@@ -296,6 +352,15 @@ function peerState(link: MainThreadLink): PeerIntegrationState {
 	const state = new PeerIntegrationState();
 	Reflect.set(link, kPeerIntegrations, state);
 	return state;
+}
+
+/**
+ * Main side: the worker on `link` opened the session of agent `agentId`, whose MCP tool view is `scope`. If that
+ * worker opened the view, its exit keeps the view's grants on the agent's record.
+ */
+export function ownWorkerToolScope(link: MainThreadLink, scope: MCPToolScope, agentId: string): void {
+	const state: unknown = Reflect.get(link, kPeerIntegrations);
+	if (state instanceof PeerIntegrationState) state.ownToolScope(scope, agentId);
 }
 
 /** Swallow a rejection from a worker callback (its link may be closing). */
@@ -315,7 +380,9 @@ function toolsReply(manager: MCPManager, knownVersion: number, scope: MCPToolSco
 function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpManagerProtocol> {
 	return {
 		tools: toolsReply,
-		openToolScope: (manager, scope, seed) => manager.openToolScope(scope, seed),
+		openToolScope: (manager, scope, seed) => state.openToolScope(manager, scope, seed),
+		closeToolScope: (manager, scope) => state.closeToolScope(manager, scope),
+		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
 		trackToolCall: (manager, scope, toolCallId) =>
 			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
 		onToolsChanged: (manager, listener) =>
@@ -337,6 +404,11 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
 		serverInstructions: manager => manager.getServerInstructions(),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
+		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
+		unmountServer: (manager, name) => manager.unmountServer(name),
+		restartServer: (manager, name) => manager.restartServer(name),
+		listServers: manager => manager.listServers(),
+		describeServer: (manager, name) => manager.describeServer(name),
 	};
 }
 

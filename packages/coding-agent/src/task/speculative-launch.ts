@@ -3,11 +3,19 @@
  *
  * While a `{ context, tasks[] }` call streams, {@link TaskLaunchSession} starts
  * each item's subagent as soon as that item's JSON object closes, instead of
- * waiting for the whole call. When the call finishes streaming:
+ * waiting for the whole call. Dispatch refuses a batch call with a top-level
+ * `isolated`, so once that key streams no new run is constructed and a start
+ * still in progress (its run not constructed yet) is cancelled. A run
+ * constructed before a trailing key, one waiting for a concurrency permit
+ * included, can still begin executing before the call finishes; it is aborted
+ * when the call finishes, and dispatch does not run it again. While the
+ * session can isolate a child, an item with no `isolated` of its own waits for
+ * the whole call ({@link TaskLaunchSessionOptions.isolationEnabled}). When the
+ * call finishes streaming:
  *
  * - invalid call (parse/validation error) → every launched run is aborted;
  * - launched items differ from the finished call → every launched run is aborted;
- * - otherwise the not-yet-launched remainder starts too.
+ * - otherwise every item not launched yet starts too.
  *
  * Dispatch then adopts the runs whose spawn params still match
  * ({@link TaskLaunchSession.adopt}); anything unadopted is aborted when the
@@ -24,7 +32,7 @@ import {
 	type ToolSpeculationAssessmentContext,
 	type ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core";
-import type { TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import type { TaskParams } from "./task-details";
 import type { SpawnRun } from "./spawn-run";
 
 /**
@@ -48,6 +56,7 @@ export class BatchArgsScanner {
 	#items: Record<string, unknown>[] = [];
 	#itemsOpened = 0;
 	#malformed = false;
+	#keys = new Set<string>();
 
 	/** Shared `context`, once its string has closed. */
 	get context(): string | undefined {
@@ -67,6 +76,11 @@ export class BatchArgsScanner {
 	/** Input left the batch shape (non-object items, non-array `tasks`, unparsable item). */
 	get malformed(): boolean {
 		return this.#malformed;
+	}
+
+	/** Top-level keys whose name has closed, in any position. */
+	get keys(): ReadonlySet<string> {
+		return this.#keys;
 	}
 
 	/** Scan the streamed buffer; a buffer that does not extend the previous one restarts the scan. */
@@ -158,8 +172,12 @@ export class BatchArgsScanner {
 			this.#malformed = true;
 			return;
 		}
-		if (this.#expectKey) this.#key = typeof value === "string" ? value : undefined;
-		else if (this.#key === "context" && typeof value === "string") this.#context = value;
+		if (this.#expectKey) {
+			this.#key = typeof value === "string" ? value : undefined;
+			if (this.#key !== undefined) this.#keys.add(this.#key);
+		} else if (this.#key === "context" && typeof value === "string") {
+			this.#context = value;
+		}
 	}
 
 	#closeItem(literal: string): void {
@@ -184,6 +202,7 @@ export class BatchArgsScanner {
 		this.#items = [];
 		this.#itemsOpened = 0;
 		this.#malformed = false;
+		this.#keys = new Set();
 	}
 }
 
@@ -191,7 +210,7 @@ export class BatchArgsScanner {
 export interface TaskLauncher {
 	/** Per-spawn params of a batch call (or streamed prefix), or undefined when it fails validation. */
 	spawns(args: unknown): TaskParams[] | undefined;
-	/** Preflight and start one spawn; undefined when it may not start early. */
+	/** Preflight and start one spawn; undefined when it may not start early, or when `signal` aborted before its run was constructed. */
 	start(toolCallId: string, spawn: TaskParams, index: number, signal: AbortSignal): Promise<SpawnRun | undefined>;
 }
 
@@ -199,6 +218,16 @@ export interface TaskLaunchSessionOptions {
 	sink: SpeculativeOperationSink;
 	tool: SpeculativeToolReference;
 	launcher: TaskLauncher;
+	/**
+	 * Whether this session could isolate a child (`task.isolation.enabled`, outside plan mode).
+	 *
+	 * While it can, only an item that carries its own `isolated` starts early. An item that leaves
+	 * the field out is isolated or not by what the finished call says, and the launcher cannot read
+	 * a top-level `isolated` that has not streamed yet: it rebuilds each prefix as
+	 * `{ context, tasks }`. Starting such an item early writes in the user's checkout for a call
+	 * that may be asking for isolation, so it starts at `finalize`, once the whole call has streamed.
+	 */
+	isolationEnabled: boolean;
 	/** Called once when the session stops owning launches (adopted or discarded). */
 	onClose: () => void;
 }
@@ -212,9 +241,10 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	/** Canonical spawn params per planned index, set synchronously so reconciliation covers in-flight launches. */
 	readonly #planned = new Map<number, string>();
 	readonly #runs = new Map<number, SpawnRun>();
+	/** Cancels starts still in progress: on close, and when a top-level `isolated` halts the call. */
 	readonly #controller = new AbortController();
 	#queue: Promise<void> = Promise.resolve();
-	/** Launching stopped for good: authorization, preflight, or start refused an item. */
+	/** Launching stopped for good: authorization, preflight, or start refused an item, or the call carries a top-level `isolated`. */
 	#halted = false;
 	#closed = false;
 
@@ -226,12 +256,26 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		if (this.#closed || this.#halted || partialJson === undefined) return;
 		const scanner = this.#scanner;
 		scanner.feed(partialJson);
+		// The rebuilt `{ context, tasks }` prefix below cannot carry a top-level `isolated`, which
+		// dispatch refuses on a batch call: planning without it would start children unisolated. A
+		// launch already past authorization may still be inside `launcher.start`, so the start signal
+		// is aborted too; a run that already started is left for `finalize` to abort.
+		if (scanner.keys.has("isolated")) {
+			this.#halted = true;
+			this.#controller.abort();
+			return;
+		}
 		// Items are launchable only once `context` closed before them: every
 		// spawn carries it, and a later `context` would change launched params.
 		const context = scanner.context;
 		if (scanner.malformed || context === undefined) return;
 		const items = scanner.items;
-		for (let index = this.#planned.size; index < items.length; index++) {
+		for (let index = 0; index < items.length; index++) {
+			// The loop starts at 0 on every chunk, because an earlier item may still be waiting (see
+			// `isolationEnabled`); an item already planned must not be planned again.
+			if (this.#planned.has(index)) continue;
+			// See `isolationEnabled`: an item that names no `isolated` of its own starts at `finalize`.
+			if (this.#options.isolationEnabled && items[index]?.isolated === undefined) continue;
 			const batch = { context, tasks: items.slice(0, index + 1) };
 			const spawn = this.#options.launcher.spawns(batch)?.[index];
 			if (!spawn) {
@@ -255,7 +299,10 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 			return;
 		}
 		if (this.#halted) return;
-		for (let index = this.#planned.size; index < spawns.length; index++) {
+		// Every item the stream did not launch, which with `isolationEnabled` is every item that
+		// carried no `isolated` of its own.
+		for (let index = 0; index < spawns.length; index++) {
+			if (this.#planned.has(index)) continue;
 			this.#schedule(context.toolCall, context.args, spawns[index], index);
 		}
 	}
@@ -263,23 +310,6 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	matchesFinalArgs(args: Readonly<Record<string, unknown>>): boolean {
 		const spawns = this.#options.launcher.spawns(args);
 		return spawns !== undefined && this.#matches(spawns);
-	}
-
-	/**
-	 * Settles once every launch queued so far has finished its launch step. Nothing in production
-	 * needs it — `adopt` awaits the same queue — but a test that asserts *no* launch was scheduled
-	 * has no event of its own to wait for, and waiting on time instead is the defect this seam
-	 * exists to remove: a bounded cap is indistinguishable from a pass whenever an await upstream of
-	 * the start grows past it, and a microtask drain is the same mistake in smaller units. The queue
-	 * is already resolved when nothing was scheduled, so the passing path costs nothing.
-	 *
-	 * It is honest about settling and says nothing about vacuity: it also resolves immediately when
-	 * a streamed prefix never closed an item, so a caller whose fixture stops short would pass having
-	 * proved nothing. What makes an assertion behind it meaningful is the mutation control around it
-	 * — the rows that use this red when the behaviour is reverted — not the barrier on its own.
-	 */
-	drained(): Promise<void> {
-		return this.#queue;
 	}
 
 	/**
@@ -326,7 +356,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		return true;
 	}
 
-	/** Plan `index` now; authorize and start it behind earlier launches so ids and permits stay in item order. */
+	/** Plan `index` now; authorize and start it behind the launches already queued, so ids and permits follow planning order. */
 	#schedule(toolCall: AgentToolCall, args: Readonly<Record<string, unknown>>, spawn: TaskParams, index: number): void {
 		this.#planned.set(index, canonicalJson(spawn));
 		this.#queue = this.#queue.then(() => this.#launch(toolCall, args, spawn, index));
@@ -341,7 +371,8 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		if (this.#closed || this.#halted) return;
 		const { sink, tool, launcher } = this.#options;
 		const authorization = (await sink.authorizeLaunch?.({ tool, toolCall, args })) ?? { allowed: false };
-		if (this.#closed) return;
+		// The wait is where a later chunk arrives: `update` may have halted the session since.
+		if (this.#closed || this.#halted) return;
 		if (!authorization.allowed) {
 			this.#halted = true;
 			return;

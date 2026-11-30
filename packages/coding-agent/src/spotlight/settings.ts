@@ -2,8 +2,9 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
+import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { register } from "../config/registry";
-import { ALL_TOOLS, DEFAULT_SPOTLIGHT_MODEL, DEFAULT_SPOTLIGHT_URL } from "./types";
+import { ALL_TOOLS, DEFAULT_SPOTLIGHT_MODEL } from "./types";
 
 export const cfgSpotlightExperimentEnabled = register({
 	id: "spotlight.experiment.enabled",
@@ -93,7 +94,7 @@ export const cfgSpotlightThinking = register({
 	id: "spotlight.thinking",
 	type: "enum",
 	values: ["low", "med", "high", "max"] as const,
-	default: "low",
+	default: "med",
 });
 
 /** Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. */

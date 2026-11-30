@@ -1,7 +1,15 @@
+import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { mapOpenAIReasoningEffort } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
+import { concreteThinkingLevel, toReasoningEffort } from "../../../thinking/levels";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { debug } from "@oh-my-pi/pi-utils/logger";
 import type { AgentStorageApi } from "../../../session/agent-storage";
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, SearchProviderError } from "../../../web/search/types";
 import { SEARCH_PROVIDER_LABELS, type SearchProviderId, type SearchSource } from "../types";
-import { decodeBody, readBodyCapped } from "../../response-body";
+import { decodeBody } from "../../response-body";
+import { formatQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { dateToAgeSeconds } from "../utils";
 
 /**
@@ -17,17 +25,17 @@ import { dateToAgeSeconds } from "../utils";
  * @param envKey - Pre-resolved environment variable value (or null)
  * @param storageProviders - Provider names to look up in AgentStorage
  */
-export function findCredential(
+export async function findCredential(
 	storage: AgentStorageApi | null | undefined,
 	envKey: string | null | undefined,
 	...storageProviders: string[]
-): string | null {
+): Promise<string | null> {
 	if (envKey) return envKey;
 	if (!storage) return null;
 
 	try {
 		for (const provider of storageProviders) {
-			const records = storage.listAuthCredentials(provider);
+			const records = await storage.listAuthCredentials(provider);
 			for (const record of records) {
 				const credential = record.credential;
 				if (credential.type === "api_key" && credential.key.trim().length > 0) {
@@ -39,6 +47,7 @@ export function findCredential(
 			}
 		}
 	} catch {
+		debug("Could not read stored credentials for web provider", { providers: storageProviders });
 		return null;
 	}
 
@@ -73,6 +82,23 @@ export function withHardTimeout(signal: AbortSignal | undefined, ms: number = SE
 }
 
 /**
+ * Wire `reasoning.effort` for an OpenAI-style hosted-search request (Codex,
+ * OpenAI Responses) from the web role's thinking level. Clamps to the model's
+ * ladder and applies its effort map, as chat requests do. `undefined` — omit
+ * the field and keep the server default — when the level is unset, `auto`,
+ * `off`, or `inherit`, or the model does not reason.
+ */
+export function searchReasoningEffort(
+	model: Model<Api>,
+	thinkingLevel: ConfiguredThinkingLevel | undefined,
+): string | undefined {
+	const effort = clampThinkingLevelForModel(model, toReasoningEffort(concreteThinkingLevel(thinkingLevel)));
+	if (effort === undefined) return undefined;
+	const compat = model.compat && "reasoningEffortMap" in model.compat ? model.compat : undefined;
+	return mapOpenAIReasoningEffort(model, compat, effort);
+}
+
+/**
  * Map a provider's raw source list to the unified SearchSource shape,
  * clamped to the requested result count and annotated with ageSeconds.
  */
@@ -92,6 +118,39 @@ export function toSearchSources(
 		publishedDate: source.publishedDate,
 		ageSeconds: dateToAgeSeconds(source.publishedDate),
 	}));
+}
+
+/** Parsed scraper results as sources: first occurrence of each URL, at most `numResults`. */
+export function uniqueResultSources(
+	results: Iterable<{ title: string; url: string; snippet?: string }>,
+	numResults: number,
+): SearchSource[] {
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const result of results) {
+		if (seen.has(result.url)) continue;
+		seen.add(result.url);
+		sources.push({ title: result.title, url: result.url, snippet: result.snippet });
+		if (sources.length >= numResults) break;
+	}
+	return sources;
+}
+
+/**
+ * The error to throw when a scraper page load fails: provider errors and caller aborts pass through,
+ * the hard timeout becomes a 504, anything else a 503 naming `label` (e.g. "Mojeek search").
+ */
+export function scraperFetchError(
+	provider: SearchProviderId,
+	label: string,
+	error: unknown,
+	signal: AbortSignal,
+	callerSignal: AbortSignal | undefined,
+): unknown {
+	if (error instanceof SearchProviderError || callerSignal?.aborted) return error;
+	if (signal.aborted) return new SearchProviderError(provider, `${label} timed out.`, 504);
+	const message = error instanceof Error ? error.message : String(error);
+	return new SearchProviderError(provider, `${label} failed: ${message}`, 503);
 }
 
 /**
@@ -151,6 +210,24 @@ export function siteHosts(sites: readonly string[]): string[] {
 }
 
 /**
+ * Query text for search APIs that take only plain terms in `syntax`. A query without
+ * directives passes through verbatim; otherwise its terms are rendered, and a
+ * directives-only query falls back to its constraint values (site hosts, `intitle:`
+ * words, …) as keywords, never the operators themselves.
+ *
+ * @throws {SearchProviderError} 400 when nothing searchable remains (a date-only query).
+ */
+export function keywordQuery(provider: SearchProviderId, parsed: StructuredQuery, syntax: QuerySyntax): string {
+	const query = parsed.hasDirectives ? formatQuery({ ...parsed, raw: "" }, syntax) : parsed.raw.trim();
+	if (query) return query;
+	throw new SearchProviderError(
+		provider,
+		`${SEARCH_PROVIDER_LABELS[provider]} needs search terms; date-only queries are not supported`,
+		400,
+	);
+}
+
+/**
  * Read a provider response body up to a byte cap, truncating or throwing when
  * the limit is exceeded. Shared so streaming-cap fixes land in one place.
  */
@@ -160,7 +237,7 @@ export async function readLimitedText(
 	maxBytes: number,
 	truncate = false,
 ): Promise<string> {
-	const body = await readBodyCapped(response, maxBytes);
+	const body = await readBoundedBody(response, maxBytes);
 	if (!body) return "";
 	if (body.truncated && !truncate) {
 		throw new SearchProviderError(provider, `${SEARCH_PROVIDER_LABELS[provider]} API response exceeded 2 MiB`, 500);
