@@ -258,24 +258,29 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
 export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
 	limit = Math.max(0, limit);
 	const columns = Math.max(1, width);
-	const first = Math.max(0, lines.length - limit);
-	let hidden = first;
-	for (let i = 0; i < first; i++) {
+	const shown: string[] = [];
+	let hidden = 0;
+	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i]!;
-		if (visibleWidth(line) > columns) hidden += wrap(line, columns).length - 1;
+		const remaining = limit - shown.length;
+		if (!remaining && visibleWidth(line) <= columns) {
+			hidden++;
+			continue;
+		}
+
+		const wrapped = wrap(line, columns);
+		const first = Math.max(0, wrapped.length - remaining);
+		hidden += first;
+		for (let j = wrapped.length - 1; j >= first; j--) shown.push(wrapped[j]!);
 	}
-	const rows: string[] = [];
-	for (let i = first; i < lines.length; i++) {
-		const wrapped = wrap(lines[i]!, columns);
-		if (wrapped.length) rows.push(...wrapped);
-		else rows.push("");
+	if (hidden) {
+		const marker = theme.fg(
+			"dim",
+			`… (${hidden} earlier lines, showing ${shown.length} of ${hidden + shown.length})`,
+		);
+		shown.push(`${marker} ${expandHint(theme)}`);
 	}
-	const omitted = Math.max(0, rows.length - limit);
-	hidden += omitted;
-	if (!hidden) return rows;
-	const shown = omitted ? rows.slice(omitted) : rows;
-	const marker = theme.fg("dim", `… (${hidden} earlier lines, showing ${shown.length} of ${hidden + shown.length})`);
-	return [`${marker} ${expandHint(theme)}`, ...shown];
+	return shown.reverse();
 }
 
 /** `⟦text⟧` with the theme's brackets. */
