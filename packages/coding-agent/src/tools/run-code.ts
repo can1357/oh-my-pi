@@ -44,17 +44,16 @@ function foldRunArg<T>(value: unknown, fold: RunArgFold<T>, seen: Set<object>): 
 	const isObject = isPlainObject(value);
 	if (isObject) {
 		const keys = Reflect.ownKeys(value);
-		const re = value.__omp_re;
 		if (keys.length === 1 && keys[0] === "__omp_fn" && typeof value.__omp_fn === "string")
 			return fold.fn(value.__omp_fn);
-		if (
-			keys.length === 1 &&
-			keys[0] === "__omp_re" &&
-			isPlainObject(re) &&
-			typeof re.source === "string" &&
-			(re.flags === undefined || typeof re.flags === "string")
-		) {
-			return fold.re(re.source, re.flags ?? "");
+		if (keys.length === 1 && keys[0] === "__omp_re") {
+			const re = value.__omp_re;
+			if (
+				isPlainObject(re) &&
+				typeof re.source === "string" &&
+				(re.flags === undefined || typeof re.flags === "string")
+			)
+				return fold.re(re.source, re.flags ?? "");
 		}
 	}
 	if (!isObject && !Array.isArray(value)) return fold.leaf(value);

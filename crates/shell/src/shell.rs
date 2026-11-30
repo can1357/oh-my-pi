@@ -254,6 +254,9 @@ pub struct ShellRunResult {
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
+	pub exited:      bool,
 	pub minimized:   Option<MinimizerResult>,
 	pub working_dir: Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
@@ -611,6 +614,7 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 /// What a run reports when it ends normally.
 struct CommandResult {
 	status:      i32,
+	exited:      bool,
 	minimized:   Option<MinimizerResult>,
 	working_dir: String,
 	moved_cwd:   bool,
@@ -624,10 +628,12 @@ impl CommandResult {
 		session: &ShellSessionCore,
 		started_in: &[u8],
 		status: i32,
+		exited: bool,
 		minimized: Option<MinimizerResult>,
 	) -> Self {
 		Self {
 			status,
+			exited,
 			minimized,
 			working_dir: session.cwd.to_str_lossy().into_owned(),
 			moved_cwd: session.cwd != started_in,
@@ -640,6 +646,7 @@ impl CommandResult {
 			exit_code:   Some(self.status),
 			cancelled:   false,
 			timed_out:   false,
+			exited:      self.exited,
 			minimized:   self.minimized,
 			working_dir: Some(self.working_dir),
 			moved_cwd:   self.moved_cwd,
@@ -654,6 +661,7 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
 		timed_out:   matches!(reason, AbortReason::Timeout),
+		exited:      false,
 		minimized:   None,
 		working_dir: None,
 		moved_cwd:   false,
@@ -1178,7 +1186,7 @@ async fn run_process_command(
 			report_close_failure(&mut stderr, &err, &mut result);
 		}
 		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-		Ok(CommandResult::ended(session, &started_in, outcome.status, None))
+		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 	}
 	.await;
 	restore_session_filesystem(session);
@@ -1484,7 +1492,7 @@ async fn run_shell_command_in_filesystem(
 		minimizer::engine::MinimizerMode::None
 	};
 
-	let (status, minimized) = match minimizer_mode {
+	let (status, exited, minimized) = match minimizer_mode {
 		minimizer::engine::MinimizerMode::SegmentedChain => {
 			run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await?
 		},
@@ -1493,7 +1501,7 @@ async fn run_shell_command_in_filesystem(
 		},
 	};
 
-	Ok(CommandResult::ended(session, &started_in, status, minimized))
+	Ok(CommandResult::ended(session, &started_in, status, exited, minimized))
 }
 
 async fn run_shell_command_single(
@@ -1502,7 +1510,7 @@ async fn run_shell_command_single(
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
 	minimizer_mode: minimizer::engine::MinimizerMode,
-) -> Result<(i32, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>)> {
 	debug_assert!(!matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain));
 	let options = scope.options;
 
@@ -1528,6 +1536,7 @@ async fn run_shell_command_single(
 	)
 	.await?;
 	let status = command_run.outcome.status;
+	let exited = command_run.outcome.exited;
 
 	let mut minimized_out = None;
 	if let Some(buffered) = command_run.buffered
@@ -1571,7 +1580,7 @@ async fn run_shell_command_single(
 		}
 	}
 
-	Ok((status, minimized_out))
+	Ok((status, exited, minimized_out))
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
@@ -1587,7 +1596,7 @@ async fn run_shell_command_segmented_chain(
 	scope: &CommandScope<'_>,
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
-) -> Result<(i32, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>)> {
 	let options = scope.options;
 	let unsegmented = minimizer::engine::MinimizerMode::None;
 	let Some(config) = options.minimizer.as_ref() else {
@@ -1610,6 +1619,7 @@ async fn run_shell_command_segmented_chain(
 	let mut aggregate = Some(ChainCapture::new());
 	let mut previous_succeeded = true;
 	let mut last_status = None;
+	let mut ended_early = false;
 	let max_capture_bytes = config.max_capture_bytes as usize;
 	for segment in segments {
 		if segment.run_if_previous_succeeded && !previous_succeeded {
@@ -1648,6 +1658,7 @@ async fn run_shell_command_segmented_chain(
 		.await?;
 
 		let exit = command_run.outcome.status;
+		let exited = command_run.outcome.exited;
 		previous_succeeded = exit == 0;
 
 		if let Some(buffered) = command_run.buffered {
@@ -1679,8 +1690,11 @@ async fn run_shell_command_segmented_chain(
 		}
 
 		// `exit` and errexit end the command (the session itself stays usable).
-		let keep_running = !command_run.outcome.exited && !scope.cancel.is_cancelled();
+		let keep_running = !exited && !scope.cancel.is_cancelled();
 		last_status = Some(exit);
+		if exited {
+			ended_early = true;
+		}
 		if !keep_running {
 			break;
 		}
@@ -1718,7 +1732,7 @@ async fn run_shell_command_segmented_chain(
 	// not minimized — `minimized_out` stays `None`, matching the whole-command
 	// path and `apply_shell_minimizer`.
 
-	Ok((status, minimized_out))
+	Ok((status, ended_early, minimized_out))
 }
 
 /// Run `command` once on the session, its stdout and stderr merged into one
@@ -1999,7 +2013,7 @@ async fn run_shell_command_streams_in_filesystem(
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-	Ok(CommandResult::ended(session, &started_in, outcome.status, None))
+	Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 }
 
 async fn read_output_bytes(

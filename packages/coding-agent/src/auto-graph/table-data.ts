@@ -988,7 +988,7 @@ export function writtenSlack(cell: NumberCell): number {
 }
 
 /** The cell of `column` at `row` as a plain number of the column's dimension; ranges and transitions hold no single value. */
-function plainValue(column: TableColumn, row: number): NumberCell | undefined {
+export function plainValue(column: TableColumn, row: number): NumberCell | undefined {
 	const cell = column.cells[row];
 	return isNumber(cell) && cell.dim === column.dim && cell.upper === undefined && cell.to === undefined
 		? cell

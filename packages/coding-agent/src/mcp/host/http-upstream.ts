@@ -26,10 +26,9 @@ import { routeProgressNotification, withProgressToken } from "../progress";
 import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
-import { toJsonRpcError } from "../types";
 import type { McpRemoteSpec } from "./contract";
 import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
-import { jsonRpcErrorOf } from "./stdio-upstream";
+import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
 export type HttpUpstreamMode = "modern" | "legacy";
@@ -74,6 +73,13 @@ function sseConnectTimeoutMs(timeoutMs: number): number {
 
 function abortError(signal: AbortSignal): Error {
 	return signal.reason instanceof Error ? signal.reason : new DOMException("MCP HTTP request aborted", "AbortError");
+}
+
+/** The JSON-RPC messages in one SSE `data` payload (a single message or a batch); non-object entries are dropped. */
+function sseJsonRpcMessages(data: string): Record<string, unknown>[] {
+	if (data === "") return [];
+	const raw: unknown = JSON.parse(data);
+	return (Array.isArray(raw) ? raw : [raw]).filter(isRecord);
 }
 
 function notConnected(): MCPTransportError {
@@ -610,10 +616,7 @@ export class HttpUpstream implements MCPTransport {
 		}
 		try {
 			for await (const event of readSseEvents(body, signal)) {
-				if (event.data === "") continue;
-				const raw: unknown = JSON.parse(event.data);
-				for (const message of Array.isArray(raw) ? raw : [raw]) {
-					if (!isRecord(message)) continue;
+				for (const message of sseJsonRpcMessages(event.data)) {
 					if (typeof message.method === "string" || message.id !== expectedId) {
 						this.#dispatchSSEMessage(message);
 						continue;
@@ -678,10 +681,7 @@ export class HttpUpstream implements MCPTransport {
 						for await (const event of readSseEvents(current, signal)) {
 							if (event.id !== undefined) resume.lastEventId = event.id || null;
 							if (event.retry !== undefined) resume.retryMs = event.retry;
-							if (event.data === "") continue;
-							const raw: unknown = JSON.parse(event.data);
-							for (const message of Array.isArray(raw) ? raw : [raw]) {
-								if (!isRecord(message)) continue;
+							for (const message of sseJsonRpcMessages(event.data)) {
 								if (
 									!captured &&
 									message.id === expectedId &&
@@ -765,13 +765,7 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	async #handleServerRequest(id: string | number, method: string, params: unknown): Promise<void> {
-		let response: Record<string, unknown>;
-		try {
-			if (!this.onRequest) throw Object.assign(new Error("Method not found"), { code: -32601 });
-			response = { jsonrpc: "2.0", id, result: (await this.onRequest(method, params)) ?? {} };
-		} catch (error) {
-			response = { jsonrpc: "2.0", id, error: toJsonRpcError(error) };
-		}
+		const response = await answerServerRequest(this.onRequest?.bind(this), id, method, params);
 		if (!this.#connected) return;
 		const bound = this.#bound();
 		try {

@@ -181,6 +181,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.modelsHelp,
 	},
 	{
+		name: "mv",
+		load: () => import("./commands/mv").then(m => m.default),
+		help: commandHelp.mvHelp,
+	},
+	{
 		name: "plugin",
 		load: () => import("./commands/plugin").then(m => m.default),
 		aliases: ["plugins"],

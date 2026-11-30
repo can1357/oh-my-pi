@@ -8,6 +8,7 @@ import * as os from "node:os";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { type TabStrip, tabBar } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -20,7 +21,7 @@ import {
 import type { MCPConnectionHealth } from "../../../extensibility/inventory/mcp-runtime";
 import { snapshotMcpRuntime } from "../../../extensibility/inventory/mcp-runtime";
 import { type Extension, type ExtensionState, isShadowedExtension } from "../../../extensibility/inventory/types";
-import type { ExtensionDashboardModel, ProviderTabView } from "../../overlays/panels/extensions-dashboard-model";
+import type { ExtensionDashboardModel } from "../../overlays/panels/extensions-dashboard-model";
 import {
 	clampOffset,
 	type ExtensionListModel,
@@ -590,76 +591,6 @@ export function inspectorRows(
 	return lines;
 }
 
-// ─── Tab bar ────────────────────────────────────────────────────────────────
-
-/** The tab bar's rows and where each tab sits (row, columns). */
-export function tabBarRows(
-	tabs: readonly ProviderTabView[],
-	active: number,
-	hover: string | null,
-	width: number,
-	theme: Theme,
-): { rows: string[]; zones: { line: number; start: number; end: number; index: number }[] } {
-	const max = Math.max(1, width);
-	const chunksOf = (labels: readonly string[]) => {
-		const chunks: { text: string; index?: number }[] = [];
-		tabs.forEach((tab, i) => {
-			const style = (text: string) =>
-				tab.muted
-					? theme.fg("dim", text)
-					: i === active
-						? theme.style("strong", theme.bg("selectedBg", theme.fg("text", text)))
-						: tab.id === hover
-							? theme.bg("selectedBg", theme.fg("text", text))
-							: theme.fg("muted", text);
-			chunks.push({ text: style(` ${labels[i]} `), index: i });
-			if (i < tabs.length - 1) chunks.push({ text: "  " });
-		});
-		return chunks;
-	};
-	const total = (chunks: { text: string }[]) => chunks.reduce((sum, chunk) => sum + visibleWidth(chunk.text), 0);
-	const labels = tabs.map(tab => tab.label);
-	let chunks = chunksOf(labels);
-	if (total(chunks) > max) {
-		const order = tabs
-			.map((_, i) => i)
-			.filter(i => i !== active)
-			.sort((a, b) => Math.abs(b - active) - Math.abs(a - active));
-		for (const i of order) {
-			labels[i] = tabs[i]!.short;
-			chunks = chunksOf(labels);
-			if (total(chunks) <= max) break;
-		}
-	}
-	const rows: string[] = [];
-	const zones: { line: number; start: number; end: number; index: number }[] = [];
-	let line = "";
-	let used = 0;
-	for (const chunk of chunks) {
-		const cells = visibleWidth(chunk.text);
-		if (cells <= 0) continue;
-		if (cells > max) {
-			if (line) rows.push(line);
-			line = "";
-			used = 0;
-			if (chunk.index !== undefined) zones.push({ line: rows.length, start: 0, end: max, index: chunk.index });
-			rows.push(truncate(chunk.text, max, "…"));
-			continue;
-		}
-		if (used > 0 && used + cells > max) {
-			rows.push(line);
-			line = "";
-			used = 0;
-		}
-		if (chunk.index !== undefined)
-			zones.push({ line: rows.length, start: used, end: used + cells, index: chunk.index });
-		line += chunk.text;
-		used += cells;
-	}
-	if (line) rows.push(line);
-	return { rows: rows.length > 0 ? rows : [""], zones };
-}
-
 // ─── Dashboard ──────────────────────────────────────────────────────────────
 
 const TITLE = "Extension Control Center";
@@ -668,7 +599,8 @@ const TITLE = "Extension Control Center";
 export interface DashboardLayout {
 	readonly rows: string[];
 	readonly tabRows: number;
-	readonly zones: { line: number; start: number; end: number; index: number }[];
+	/** The painted tab bar (rows and where each tab sits). */
+	readonly tabs: TabStrip;
 	readonly contentRows: number;
 	readonly left: number;
 	readonly right: number;
@@ -688,7 +620,7 @@ export function dashboardLayout(
 	const row = (content: string) =>
 		`${edge(box.vertical)} ${width > 4 ? padTo(truncate(content, width - 4, "…"), width - 4) : ""} ${edge(box.vertical)}`;
 	const divider = edge(`${box.teeRight}${box.horizontal.repeat(Math.max(0, width - 2))}${box.teeLeft}`);
-	const tabs = tabBarRows(model.tabViews(), model.activeTab, model.hoverTab, inner, theme);
+	const tabs = tabBar(theme, model.tabViews(), model.activeTab, inner, model.hoverTab ?? undefined);
 	const contentRows = Math.max(5, Math.max(14, height) - (tabs.rows.length + 5));
 	const left = Math.floor(inner / 2);
 	const right = Math.max(0, inner - left - 3);
@@ -716,7 +648,7 @@ export function dashboardLayout(
 	return {
 		rows,
 		tabRows: tabs.rows.length,
-		zones: tabs.zones,
+		tabs,
 		contentRows,
 		left,
 		right,

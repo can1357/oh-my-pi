@@ -5,7 +5,7 @@ import { lzmaAloneDecompress } from "./codecs/lzma";
 import { xzDecompress } from "./codecs/xz";
 import { zstdDecompress } from "./codecs/zstd";
 import { ensureParentDirectories, upsertArchiveEntry } from "./entries";
-import { ArchiveError } from "./error";
+import { ArchiveError, toArchiveError } from "./error";
 import { assertInMemorySize } from "./limits";
 import { normalizeArchiveEntryPath } from "./paths";
 import type { ByteSource } from "./source";
@@ -149,8 +149,7 @@ export const readDeb: FormatReader = async (source, options) => {
 	try {
 		return await readDebImpl(source, options);
 	} catch (error) {
-		if (error instanceof ArchiveError) throw error;
-		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+		throw toArchiveError(error);
 	}
 };
 
