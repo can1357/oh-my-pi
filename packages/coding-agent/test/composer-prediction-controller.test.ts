@@ -10,6 +10,7 @@ import {
 	PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
 	ComposerPredictionController,
 	parseComposerPrediction,
@@ -18,7 +19,10 @@ import {
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createInputHarness } from "./helpers/input-harness";
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
@@ -71,6 +75,7 @@ interface PendingTurn {
 
 interface HarnessOptions {
 	enabled?: boolean;
+	streaming?: boolean;
 	alternatives?: boolean;
 	draft?: string;
 	compacting?: boolean;
@@ -81,6 +86,7 @@ interface HarnessOptions {
 	thinkingLevel?: ThinkingLevel;
 	deadlineMs?: number;
 	meterProvider?: MeterProvider;
+	sessionManager?: SessionManager;
 }
 
 const MODEL = { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-messages" } as Model;
@@ -91,15 +97,19 @@ function userMessage(content: string, timestamp: number): Message {
 
 function harness(options: HarnessOptions = {}) {
 	const turns: PendingTurn[] = [];
-	const sessionManager = SessionManager.inMemory();
-	const firstLeafId = sessionManager.appendMessage(userMessage("fix the bug", 1));
-	const messages: AgentMessage[] = [userMessage("fix the bug", 1)];
+	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+	const firstLeafId = options.sessionManager
+		? sessionManager.getLeafId()
+		: sessionManager.appendMessage(userMessage("fix the bug", 1));
+	const messages: AgentMessage[] = options.sessionManager
+		? sessionManager.buildSessionContext().messages
+		: [userMessage("fix the bug", 1)];
 	const session = {
 		model: options.model ?? MODEL,
 		thinkingLevel: options.thinkingLevel,
 		// Provider-facing id, as after `/fresh` or with an SDK `providerSessionId`: not the journal's.
 		sessionId: "provider-session",
-		isStreaming: false,
+		isStreaming: options.streaming ?? false,
 		isCompacting: options.compacting ?? false,
 		messages,
 		sessionManager,
@@ -134,14 +144,13 @@ function harness(options: HarnessOptions = {}) {
 	);
 	const reply = async (index: number, replyText: string) => {
 		const turn = turns[index]!;
-		const assistantMessage = {
-			api: MODEL.api,
-			provider: MODEL.provider,
-			model: MODEL.id,
-			usage: { input: 10, output: 5 },
-			stopReason: "stop",
-			content: [{ type: "text", text: replyText }],
-		} as unknown as EphemeralTurnResult["assistantMessage"];
+		const assistantMessage = createAssistantMessage(replyText);
+		assistantMessage.api = MODEL.api;
+		assistantMessage.provider = MODEL.provider;
+		assistantMessage.model = MODEL.id;
+		assistantMessage.usage.input = 10;
+		assistantMessage.usage.output = 5;
+		assistantMessage.usage.totalTokens = 15;
 		turn.options.onUsage?.(assistantMessage);
 		turn.resolve({ replyText, assistantMessage });
 		await turn.promise;
@@ -269,8 +278,9 @@ describe("ComposerPredictionController", () => {
 			expect.objectContaining({
 				purpose: "composer-prediction",
 				parentId: firstLeafId,
-				usage: { input: 10, output: 5 },
-				completion: { reply: "too late" },
+				usage: expect.objectContaining({ input: 10, output: 5 }),
+				// Kept for `omp stats`, marked so a resume does not revive it.
+				completion: { reply: "too late", offered: false },
 			}),
 		]);
 	});
@@ -355,6 +365,270 @@ describe("ComposerPredictionController", () => {
 		await reply(2, "latest prediction");
 		expect(controller.choices).toEqual(["latest prediction"]);
 	});
+});
+
+describe("ComposerPredictionController resume", () => {
+	const ALTERNATIVES = ["run the tests", "show the diff"];
+
+	function journal(
+		manager: SessionManager,
+		reply: string | undefined,
+		stopReason: "stop" | "error" = "stop",
+		parentId = manager.getLeafId(),
+	): void {
+		manager.appendModelUsage(
+			{
+				purpose: "composer-prediction",
+				api: MODEL.api,
+				provider: MODEL.provider,
+				model: MODEL.id,
+				usage: createAssistantMessage("").usage,
+				stopReason,
+				completion: reply === undefined ? undefined : { reply },
+			},
+			{ sessionId: manager.getSessionId(), parentId },
+		);
+	}
+
+	function savedPrediction(reply = "run the tests\nshow the diff"): SessionManager {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(createAssistantMessage("The change is ready."));
+		journal(manager, reply);
+		return manager;
+	}
+
+	it("restores journaled alternatives after closing and reopening the same file, without requesting or sending", async () => {
+		using dir = TempDir.createSync("@pi-prediction-resume-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		manager.appendMessage(createAssistantMessage("The change is ready."));
+		const original = harness({ alternatives: true, sessionManager: manager });
+		original.controller.request();
+		await original.reply(0, "run the tests\nshow the diff");
+		expect(original.controller.choices).toEqual(ALTERNATIVES);
+		const file = manager.getSessionFile()!;
+		const sessionId = manager.getSessionId();
+		original.controller.cancel();
+		await manager.close();
+
+		const reopened = await SessionManager.open(file);
+		try {
+			const before = await Bun.file(file).text();
+			const resumed = harness({ alternatives: true, sessionManager: reopened });
+			const submitted: string[] = [];
+			resumed.editor.onSubmit = text => {
+				submitted.push(text);
+			};
+			// The composer reads the controller as the app wires it, so Tab goes through the real field.
+			resumed.editor.setPredictions({
+				choices: () => resumed.controller.choices,
+				shown: () => resumed.controller.shown(),
+				accepted: rank => resumed.controller.accepted(rank),
+			});
+			resumed.controller.restore();
+			expect(reopened.getSessionId()).toBe(sessionId);
+			expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+			expect(resumed.editor.text()).toBe("");
+			expect(createInputHarness().press({ composer: resumed.editor }, "tab")).toBe("composer");
+			expect(resumed.editor.text()).toBe("run the tests");
+			expect(submitted).toEqual([]);
+			expect(resumed.turns).toEqual([]);
+			expect(await Bun.file(file).text()).toBe(before);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("restores a single prediction but skips ambiguous multiline replies after alternatives are disabled", () => {
+		const single = harness({ sessionManager: savedPrediction("run the tests") });
+		single.controller.restore();
+		expect(single.controller.choices).toEqual(["run the tests"]);
+		const changed = harness({ sessionManager: savedPrediction() });
+		changed.controller.restore();
+		expect(changed.controller.choices).toBeUndefined();
+		expect(changed.turns).toEqual([]);
+	});
+
+	it("does not revive a cancelled late reply, including cancellation after the usage callback", async () => {
+		const manager = savedPrediction();
+		const original = harness({ alternatives: true, sessionManager: manager });
+		original.controller.request();
+		const turn = original.turns[0]!;
+		const assistantMessage = createAssistantMessage("cancelled prediction");
+		turn.options.onUsage?.(assistantMessage);
+		original.controller.cancel();
+		turn.resolve({ replyText: "cancelled prediction", assistantMessage });
+		await turn.promise;
+		const resumed = harness({ alternatives: true, sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toBeUndefined();
+		expect(resumed.turns).toEqual([]);
+		// The cancelled reply stays in the journal for `omp stats`.
+		expect(resumed.usageEntries().at(-1)?.completion).toEqual({ reply: "cancelled prediction", offered: false });
+	});
+
+	it("journals the text that was offered when the provider's final message has none, and restores it", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(createAssistantMessage("The change is ready."));
+		const original = harness({ sessionManager: manager });
+		original.controller.request();
+		const turn = original.turns[0]!;
+		// The reply arrived as streamed text; the final message the usage comes with is empty.
+		const assistantMessage = createAssistantMessage("");
+		turn.options.onUsage?.(assistantMessage);
+		turn.resolve({ replyText: "run the tests", assistantMessage });
+		await turn.promise;
+		expect(original.controller.choices).toEqual(["run the tests"]);
+		expect(original.usageEntries().map(entry => entry.completion)).toEqual([
+			{ reply: "run the tests", offered: true },
+		]);
+		const resumed = harness({ sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toEqual(["run the tests"]);
+	});
+
+	it("hides a restored prediction on a metadata-only sibling branch sharing the same message", () => {
+		const manager = savedPrediction();
+		const predictionLeaf = manager.getLeafId()!;
+		const answer = manager.getBranch().find(entry => entry.type === "message")!;
+		const resumed = harness({ alternatives: true, sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+		manager.appendCustomEntry("session_exit", {});
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+		manager.branch(answer.id);
+		manager.appendCustomEntry("sibling", {});
+		expect(resumed.controller.choices).toBeUndefined();
+		manager.branch(predictionLeaf);
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+	});
+
+	it("does not restore a prediction from a sibling branch or another session", async () => {
+		const manager = savedPrediction();
+		const predictionLeaf = manager.getLeafId()!;
+		const answer = manager.getBranch().find(entry => entry.type === "message")!;
+		manager.branch(answer.id);
+		const sibling = harness({ sessionManager: manager });
+		sibling.controller.restore();
+		expect(sibling.controller.choices).toBeUndefined();
+		expect(sibling.turns).toEqual([]);
+
+		manager.branch(predictionLeaf);
+		const origin = harness({ alternatives: true, sessionManager: manager });
+		origin.controller.restore();
+		expect(origin.controller.choices).toEqual(ALTERNATIVES);
+		await manager.newSession();
+		expect(origin.controller.choices).toBeUndefined();
+		const fresh = harness({ sessionManager: SessionManager.inMemory() });
+		fresh.controller.restore();
+		expect(fresh.controller.choices).toBeUndefined();
+		expect(fresh.turns).toEqual([]);
+	});
+
+	it("ignores off-branch late usage even when it is physically last in the journal", () => {
+		const manager = savedPrediction();
+		const answer = manager.getBranch().find(entry => entry.type === "message")!;
+		manager.appendMessage(userMessage("Something else", 2));
+		journal(manager, "stale sibling prediction", "stop", answer.id);
+		const resumed = harness({ sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toBeUndefined();
+		expect(resumed.turns).toEqual([]);
+	});
+
+	it("keeps a recorded prediction across shutdown metadata, advisor cards and excluded rows", () => {
+		const manager = savedPrediction();
+		manager.appendCustomEntry("session_exit", { reason: "SIGHUP" });
+		manager.appendMessage({
+			role: "custom",
+			customType: "advisor",
+			content: "note",
+			display: true,
+			timestamp: 2,
+		});
+		manager.appendCustomMessageEntry("plugin-stats", "row", true, undefined, undefined, undefined, true);
+		const resumed = harness({ alternatives: true, sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+		expect(resumed.turns).toEqual([]);
+	});
+
+	it("keeps a recorded prediction across the eval runtime snapshot a resumed session appends", () => {
+		const manager = savedPrediction();
+		manager.appendCustomEntry("session_exit", { reason: "SIGHUP" });
+		// What a resumed session that used eval appends at startup, before the composer is restored.
+		manager.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "eval runtime: no kernel retained", false);
+		const resumed = harness({ alternatives: true, sessionManager: manager });
+		resumed.controller.restore();
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+
+		// A display-context rebuild appends a fresh snapshot to the live history afterwards.
+		resumed.messages.push({
+			role: "custom",
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "eval runtime: python kernel alive",
+			display: false,
+			timestamp: 3,
+		});
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+
+		// Any other context row still ends the turn the prediction was made for.
+		resumed.messages.push({ role: "custom", customType: "plugin", content: "context", display: false, timestamp: 4 });
+		expect(resumed.controller.choices).toBeUndefined();
+		expect(resumed.turns).toEqual([]);
+	});
+
+	for (const [name, reply, stopReason] of [
+		["missing completion", undefined, "stop"],
+		["declined prediction", "NO_PREDICTION", "stop"],
+		["failed request", "retry this", "error"],
+		["unusable response", "word ".repeat(200), "stop"],
+	] as const) {
+		it(`does not revive an older prediction after a ${name}`, () => {
+			const manager = savedPrediction();
+			journal(manager, reply, stopReason);
+			const resumed = harness({ sessionManager: manager });
+			resumed.controller.restore();
+			expect(resumed.controller.choices).toBeUndefined();
+			expect(resumed.turns).toEqual([]);
+		});
+	}
+
+	for (const [name, advance] of [
+		["new prompt", (manager: SessionManager) => manager.appendMessage(userMessage("Something else", 2))],
+		["context row", (manager: SessionManager) => manager.appendCustomMessageEntry("plugin", "context", false)],
+		[
+			"compaction",
+			(manager: SessionManager) => manager.appendCompaction("summary", undefined, manager.getBranch()[0]!.id, 100),
+		],
+		["branch summary", (manager: SessionManager) => manager.branchWithSummary(manager.getLeafId(), "new context")],
+		["clear", (manager: SessionManager) => manager.appendResetBoundary()],
+	] as const) {
+		it(`does not restore across a ${name}`, () => {
+			const manager = savedPrediction();
+			advance(manager);
+			const resumed = harness({ sessionManager: manager });
+			resumed.controller.restore();
+			expect(resumed.controller.choices).toBeUndefined();
+			expect(resumed.turns).toEqual([]);
+		});
+	}
+
+	for (const options of [
+		{ enabled: false },
+		{ focusedAgentId: "worker" },
+		{ compacting: true },
+		{ streaming: true },
+		{ draft: " " },
+		{ draft: "my own unsent text" },
+	]) {
+		it(`leaves the composer alone on resume with ${JSON.stringify(options)}`, () => {
+			const resumed = harness({ ...options, sessionManager: savedPrediction() });
+			resumed.controller.restore();
+			expect(resumed.controller.choices).toBeUndefined();
+			expect(resumed.editor.text()).toBe(options.draft ?? "");
+			expect(resumed.turns).toEqual([]);
+		});
+	}
 });
 
 describe("ComposerPredictionController metrics", () => {
