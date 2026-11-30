@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- The exit and fatal-error banners no longer suggest an `omp --resume <id>` that cannot find a session opened by path from outside the sessions folder (such as a pi transcript); they print the shell-quoted file path instead ([#9544](https://github.com/can1357/oh-my-pi/issues/9544), [#19969](https://github.com/can1357/oh-my-pi/pull/19969) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Changed
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
@@ -14,6 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- The exit and fatal-error banners no longer suggest an `omp --resume <id>` that cannot find a session opened by path from outside the sessions folder (such as a pi transcript); they print the shell-quoted file path instead ([#9544](https://github.com/can1357/oh-my-pi/issues/9544), [#19969](https://github.com/can1357/oh-my-pi/pull/19969) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
