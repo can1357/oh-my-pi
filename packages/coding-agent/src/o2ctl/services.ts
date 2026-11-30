@@ -1,4 +1,4 @@
-/** `o2ctl`: project service management from the embedded shell. */
+/** `o2ctl services`: project service management from the embedded shell. */
 import * as fs from "node:fs/promises";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils";
@@ -13,26 +13,26 @@ import {
 	serviceStatus,
 	serviceUnitLogPath,
 	stopService,
-} from "./services";
+} from "../launch/services";
+import { usageError, usageHelp } from "./usage";
 
-/** Name of the embedded shell's control command. */
-export const O2CTL_COMMAND = "o2ctl";
-
-const USAGE = `usage: o2ctl services add <name> <pid|%job>     adopt a running process without restarting it
-       o2ctl services list (or ls)              list this project's services
-       o2ctl services status <name>             show a service's state
-       o2ctl services logs <name> [--lines N]   show recent output (default 100, max 1000 lines)
-       o2ctl services restart <name>            restart a service with a saved launch command
-       o2ctl services stop <name>               stop a service and its process tree
-       o2ctl services detach <name>             unregister an adopted service without stopping it
-`;
+/** `o2ctl services` usage lines, without the `usage:` lead. */
+export const SERVICES_USAGE: readonly string[] = [
+	"o2ctl services add <name> <pid|%job>     adopt a running process without restarting it",
+	"o2ctl services list (or ls)              list this project's services",
+	"o2ctl services status <name>             show a service's state",
+	"o2ctl services logs <name> [--lines N]   show recent output (default 100, max 1000 lines)",
+	"o2ctl services restart <name>            restart a service with a saved launch command",
+	"o2ctl services stop <name>               stop a service and its process tree",
+	"o2ctl services detach <name>             unregister an adopted service without stopping it",
+];
 
 function usage(message: string): ShellCommandResult {
-	return { stdout: "", stderr: `o2ctl: ${message}\n${USAGE}`, exitCode: 2 };
+	return usageError(message, SERVICES_USAGE);
 }
 
 function help(): ShellCommandResult {
-	return { stdout: USAGE, stderr: "", exitCode: 0 };
+	return usageHelp(SERVICES_USAGE);
 }
 
 /** The pid `target` names: a decimal pid, or a job spec of the calling shell that runs a program. */
@@ -56,29 +56,8 @@ async function adoptedOutput(logPath: string): Promise<string | undefined> {
 	}
 }
 
-/** Serve one `o2ctl` invocation of the embedded shell; failures reject with their reason. */
-export async function runO2ctlCommand(
-	session: ToolSession,
-	request: ShellCommandRequest,
-	signal?: AbortSignal,
-): Promise<ShellCommandResult> {
-	const [namespace, ...rest] = request.argv;
-	switch (namespace) {
-		case "services":
-			return services(session, rest, request, signal);
-		case "-h":
-		case "--help":
-		case "help":
-			return help();
-		case undefined:
-			return usage("missing namespace");
-		default:
-			return usage(`unknown namespace \`${namespace}\` (only \`services\` exists)`);
-	}
-}
-
 /** Dispatch a project-scoped service command. */
-async function services(
+export async function runServicesCommand(
 	session: ToolSession,
 	argv: readonly string[],
 	request: ShellCommandRequest,

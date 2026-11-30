@@ -681,5 +681,6 @@ export type RelayControlMessage = RelayControlToHost | RelayControlToGuest;
 
 export * from "./shell-trace";
 export * from "./shell-viz";
+export * from "./spotlight";
 export * from "./stream";
 export * from "./tsp";

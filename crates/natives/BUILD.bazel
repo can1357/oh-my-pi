@@ -8,6 +8,16 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+# x64 addons target the x86-64-v2 floor; hot paths pick AVX2 at runtime. The
+# x86-64-v2 CPU model also tunes for Sandy Bridge, which splits every 256-bit
+# load of that dispatched AVX2 code into two 128-bit halves (32-token SmolLM
+# prefill: 31.3 ms vs 25.3 ms, the latter matching an x86-64-v3 build), so
+# tune generically like a plain x86-64 build. Tuning never changes the ISA.
+_X64_RUSTC_FLAGS = [
+    "-Ctarget-cpu=x86-64-v2",
+    "-Ztune-cpu=generic",
+]
+
 # Only Darwin links need an SDK. The env file is empty on mac hosts so rustc
 # keeps native Xcode discovery; Linux cross links get an absolute SDKROOT
 # before rustc could fall back to the unavailable xcrun.
@@ -27,7 +37,10 @@ rust_binary(
     crate_root = "src/syntaxes/generate.rs",
     edition = "2024",
     rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
-    deps = ["@crates//:syntect"],
+    deps = [
+        "@crates//:syntect",
+        "@crates//:two-face",
+    ],
 )
 
 genrule(
@@ -86,8 +99,7 @@ rust_binary(
         "-Cpanic=abort",
         "-Cstrip=symbols",
     ] + select({
-        "//bazel/variants:baseline": ["-Ctarget-cpu=x86-64-v2"],
-        "//bazel/variants:modern": ["-Ctarget-cpu=x86-64-v3"],
+        "@platforms//cpu:x86_64": _X64_RUSTC_FLAGS,
         "//conditions:default": [],
     }) + select({
         "//bazel/triples:x86_64-unknown-linux-musl": ["-Ctarget-feature=-crt-static"],
@@ -183,8 +195,7 @@ rust_shared_library(
     }),
     rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
     rustc_flags = select({
-        "//bazel/variants:baseline": ["-Ctarget-cpu=x86-64-v2"],
-        "//bazel/variants:modern": ["-Ctarget-cpu=x86-64-v3"],
+        "@platforms//cpu:x86_64": _X64_RUSTC_FLAGS,
         "//conditions:default": [],
     }) + select({
         # napi_build::setup() equivalents (build.rs is not wired into Bazel):
