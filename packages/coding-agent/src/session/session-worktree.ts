@@ -98,6 +98,23 @@ export async function cleanSourceCheckoutIfConfigured(
 /** Bytes at the end of a failed hook's output that are searched for its last line. */
 const HOOK_OUTPUT_TAIL_BYTES = 4096;
 
+/** `post-checkout hook exited with N` plus the last line of a failed hook's output. */
+export function describePostCheckoutHookExit(hook: {
+	exitCode: number;
+	stdout: Uint8Array;
+	stderr: Uint8Array;
+}): string {
+	// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
+	// them apart, and stderr's last line wins.
+	const tails = [hook.stdout, hook.stderr].map(bytes =>
+		new TextDecoder().decode(bytes.subarray(-HOOK_OUTPUT_TAIL_BYTES)),
+	);
+	const lastLine = sanitizeDisplayLines(tails.join("\n"))
+		.map(line => line.trim())
+		.findLast(Boolean);
+	return `post-checkout hook exited with ${hook.exitCode}${lastLine ? `: ${lastLine}` : ""}`;
+}
+
 /**
  * Runs the `post-checkout` hook of a worktree `/wt` created, a linked git worktree or an ovnfs
  * checkout, with the arguments `git worktree add` gives it, then has `session` rediscover skills and
@@ -114,17 +131,7 @@ export async function runSessionWorktreeHook(
 	const warnings: string[] = [];
 	try {
 		const hook = await vcs.runPostCheckoutHook(worktree.path, worktree.baseCommit);
-		if (hook.exitCode !== 0) {
-			// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
-			// them apart, and stderr's last line wins.
-			const tails = [hook.stdout, hook.stderr].map(bytes =>
-				new TextDecoder().decode(bytes.subarray(-HOOK_OUTPUT_TAIL_BYTES)),
-			);
-			const lastLine = sanitizeDisplayLines(tails.join("\n"))
-				.map(line => line.trim())
-				.findLast(Boolean);
-			warnings.push(`post-checkout hook exited with ${hook.exitCode}${lastLine ? `: ${lastLine}` : ""}`);
-		}
+		if (hook.exitCode !== 0) warnings.push(describePostCheckoutHookExit(hook));
 	} catch (error) {
 		warnings.push(`post-checkout hook could not run: ${error instanceof Error ? error.message : String(error)}`);
 	}

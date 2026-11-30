@@ -2,9 +2,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { $ } from "bun";
 import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getWorktreeDir, hashPath, logger, slugify } from "@oh-my-pi/pi-utils";
+import { $which, getWorktreeDir, hashPath, logger, slugify, untilAborted } from "@oh-my-pi/pi-utils";
+import { describePostCheckoutHookExit } from "../session/session-worktree";
 import { github } from "../utils/github";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 import { resolveAvailableWorktreePath } from "../worktree/paths";
@@ -24,6 +26,7 @@ import {
 	requireCurrentGitBranch,
 	requireNonEmpty,
 } from "./gh-common";
+import { sanitizeDisplayWarnings } from "../utils/render-utils";
 import { pushLine } from "./gh-format";
 import { formatShortSha } from "./gh-format";
 import type { GhPrViewData, GhRepoViewData, GithubInput } from "./gh-types";
@@ -230,12 +233,15 @@ export function formatPrCheckoutResult(options: {
 	remoteUrl: string;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
+	warnings?: string[];
 }): string {
-	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith } = options;
+	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith, warnings = [] } = options;
 	const lines: string[] = [
 		reused ? `# Pull Request #${data.number ?? "?"} Worktree` : `# Checked Out Pull Request #${data.number ?? "?"}`,
 		"",
 	];
+	// Ahead of the metadata so a collapsed card still shows them.
+	for (const warning of sanitizeDisplayWarnings(warnings)) lines.push(`Warning: ${warning}`);
 	pushLine(lines, "Title", data.title ?? undefined);
 	pushLine(lines, "URL", data.url);
 	pushLine(lines, "Base", data.baseRefName);
@@ -366,6 +372,74 @@ export interface PrCheckoutOutcome {
 	headRefName: string;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
+	/** Display-ready notes about the worktree's `post-checkout` hook. */
+	warnings: string[];
+}
+
+/** File in a worktree's git dir that records its `post-checkout` hook failed or was cut short. */
+const HOOK_FAILED_MARKER = "omp-post-checkout-hook-failed";
+
+/** True when `target` is `dir` or lies below it. */
+function isInside(dir: string, target: string): boolean {
+	const relative = path.relative(dir, target);
+	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+async function writeHookFailedMarker(worktreePath: string, reason: string): Promise<void> {
+	try {
+		await Bun.write(path.join(vcs.requireGit(worktreePath).info().gitDir, HOOK_FAILED_MARKER), `${reason}\n`);
+	} catch (error) {
+		logger.warn("could not record failed post-checkout hook", { worktreePath, error });
+	}
+}
+
+/** Warns when the hook of a reused worktree failed or was interrupted when the worktree was created. */
+async function earlierHookFailure(worktreePath: string): Promise<string[]> {
+	try {
+		const reason = (await Bun.file(path.join(vcs.requireGit(worktreePath).info().gitDir, HOOK_FAILED_MARKER)).text()).trim();
+		return [`post-checkout hook failed when this worktree was created: ${reason.replace(/^post-checkout hook /, "")}`];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Runs the `post-checkout` hook of the worktree `pr_checkout` just created, as `git worktree add`
+ * and `/wt` do. Git resolves a relative `core.hooksPath` (husky's `.husky/_`) inside the new
+ * worktree, where the PR's own files live, so a hooks directory inside the worktree skips the hook.
+ * Never throws except for an abort: a failing hook keeps the worktree, comes back as a warning and
+ * leaves a marker in the worktree's git dir for later reuse.
+ */
+async function runNewWorktreeHook(
+	worktreePath: string,
+	head: string | null | undefined,
+	signal: AbortSignal | undefined,
+): Promise<string[]> {
+	// Without a `git` executable no hook can run, as with `/wt`.
+	if (!head || !$which("git")) return [];
+	signal?.throwIfAborted();
+	const located = await $`git rev-parse --path-format=absolute --git-path hooks`.cwd(worktreePath).quiet().nothrow();
+	const hooksDir = located.exitCode === 0 ? located.text().trim() : "";
+	if (!hooksDir) return ["post-checkout hook skipped: git could not tell where this repository's hooks live"];
+	const resolvedHooksDir = await fs.realpath(hooksDir).catch(() => hooksDir);
+	if (isInside(worktreePath, hooksDir) || isInside(worktreePath, resolvedHooksDir)) {
+		return ["post-checkout hook skipped: the hooks directory is inside the PR worktree, so it would run code the PR controls"];
+	}
+	let failure: string | undefined;
+	try {
+		const hook = await untilAborted(signal, () => vcs.runPostCheckoutHook(worktreePath, head));
+		if (hook.exitCode !== 0) failure = describePostCheckoutHookExit(hook);
+	} catch (error) {
+		if (signal?.aborted) {
+			// `vcs.runPostCheckoutHook` cannot kill the hook process; an abort only stops waiting for it.
+			await writeHookFailedMarker(worktreePath, "post-checkout hook interrupted");
+			throw error;
+		}
+		failure = `post-checkout hook could not run: ${error instanceof Error ? error.message : String(error)}`;
+	}
+	if (!failure) return [];
+	await writeHookFailedMarker(worktreePath, failure);
+	return [failure];
 }
 
 export async function checkoutPullRequest(
@@ -486,6 +560,15 @@ export async function checkoutPullRequest(
 				}
 			}
 			const resolvedWorktreePath = await fs.realpath(finalWorktreePath);
+			// Still under the repo lock: a concurrent checkout of the same PR then finds the worktree
+			// with the hook already finished and its failure recorded.
+			const hookWarnings = existingWorktree
+				? await earlierHookFailure(resolvedWorktreePath)
+				: await runNewWorktreeHook(
+						resolvedWorktreePath,
+						await repository.resolveRef(toLocalBranchRef(localBranch), signal),
+						signal,
+					);
 
 			return {
 				data,
@@ -496,6 +579,7 @@ export async function checkoutPullRequest(
 				headRefName,
 				reused: Boolean(existingWorktree),
 				clonedWith,
+				warnings: hookWarnings,
 			};
 		},
 		signal,

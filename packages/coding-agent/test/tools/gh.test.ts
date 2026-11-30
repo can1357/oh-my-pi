@@ -988,6 +988,164 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		}
 	});
 
+	// Hook scripts are POSIX sh, like the other hook suites.
+	describe.skipIf(process.platform === "win32")("pr_checkout post-checkout hook", () => {
+		let fixture: PrCheckoutFixture;
+		let hookLog: string;
+		beforeEach(async () => {
+			fixture = await createPrFixture();
+			hookLog = path.join(fixture.baseDir, "hook.log");
+		});
+		afterEach(async () => {
+			vi.restoreAllMocks();
+			await fixture.cleanup();
+		});
+
+		async function writeHook(file: string, body: string): Promise<void> {
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			await fs.writeFile(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+		}
+
+		/** The hook the repository's own `.git/hooks` holds, which `git worktree add` would run. */
+		const installGitDirHook = (body: string) => writeHook(path.join(fixture.repoRoot, ".git", "hooks", "post-checkout"), body);
+
+		function mockPr(number: number, headRefName = fixture.headRefName, headRefOid = fixture.headRefOid): void {
+			vi.spyOn(github, "json").mockResolvedValueOnce({
+				number,
+				title: `PR ${number}`,
+				url: `https://github.com/owner/repo/pull/${number}`,
+				baseRefName: "main",
+				headRefName,
+				headRefOid,
+				isCrossRepository: false,
+				maintainerCanModify: true,
+			});
+		}
+
+		async function readHookLines(): Promise<string[]> {
+			const text = await Bun.file(hookLog)
+				.text()
+				.catch(() => "");
+			return text.split("\n").filter(Boolean);
+		}
+
+		/** A PR branch that carries its own `.githooks/post-checkout`, pushed to origin. */
+		async function pushPrBranchWithHook(branch: string): Promise<string> {
+			runGit(fixture.repoRoot, ["checkout", "-b", branch, fixture.headRefName]);
+			await writeHook(path.join(fixture.repoRoot, ".githooks", "post-checkout"), `echo "pr-controlled" >> "${hookLog}"`);
+			runGit(fixture.repoRoot, ["add", ".githooks"]);
+			runGit(fixture.repoRoot, ["commit", "-m", "pr hook"]);
+			runGit(fixture.repoRoot, ["push", "origin", branch]);
+			const oid = runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+			runGit(fixture.repoRoot, ["checkout", "main"]);
+			return oid;
+		}
+
+		it("runs the hook in a new PR worktree with git worktree add's arguments", async () => {
+			await installGitDirHook(`echo "$(pwd -P)|$1|$2|$3" >> "${hookLog}"`);
+			mockPr(301);
+			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "301" });
+			const worktree = result.details?.checkouts?.[0]?.worktreePath ?? "";
+			const zeros = "0".repeat(fixture.headRefOid.length);
+
+			expect(await readHookLines()).toEqual([`${worktree}|${zeros}|${fixture.headRefOid}|1`]);
+			expect(textOf(result)).not.toContain("Warning:");
+		}, 30_000);
+
+		it("does not run the hook when the PR worktree is reused", async () => {
+			await installGitDirHook(`echo run >> "${hookLog}"`);
+			const tool = ghTool(fixture.repoRoot);
+			mockPr(302);
+			await tool.execute("pr-checkout", { op: "pr_checkout", pr: "302" });
+			mockPr(302);
+			const second = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "302" });
+
+			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(await readHookLines()).toEqual(["run"]);
+			expect(textOf(second)).not.toContain("Warning:");
+		}, 30_000);
+
+		it("runs a hook found through an absolute core.hooksPath outside the worktree", async () => {
+			const hooksDir = path.join(fixture.baseDir, "shared-hooks");
+			await writeHook(path.join(hooksDir, "post-checkout"), `echo shared >> "${hookLog}"`);
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", hooksDir]);
+			mockPr(303);
+			await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "303" });
+
+			expect(await readHookLines()).toEqual(["shared"]);
+		}, 30_000);
+
+		it("skips the hook and says so when core.hooksPath is relative, so the PR's own hook would run", async () => {
+			const branch = "feature/with-hook";
+			const oid = await pushPrBranchWithHook(branch);
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", ".githooks"]);
+			mockPr(304, branch, oid);
+			const result = await ghTool(fixture.repoRoot).execute("pr-checkout", { op: "pr_checkout", pr: "304" });
+			const worktree = result.details?.checkouts?.[0]?.worktreePath ?? "";
+
+			// The PR's hook is really on disk in the worktree, and git would have run it.
+			expect(await Bun.file(path.join(worktree, ".githooks", "post-checkout")).exists()).toBe(true);
+			expect(await readHookLines()).toEqual([]);
+			expect(textOf(result)).toContain("Warning: post-checkout hook skipped");
+		}, 30_000);
+
+		it("reports a failing hook as a warning and warns again when the worktree is reused", async () => {
+			await installGitDirHook(`echo "first line" >&2\necho "boom: nope" >&2\nexit 7`);
+			const tool = ghTool(fixture.repoRoot);
+			mockPr(305);
+			const first = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "305" });
+			expect(first.details?.checkouts?.[0]?.reused).toBe(false);
+			expect(textOf(first)).toContain("Warning: post-checkout hook exited with 7: boom: nope");
+
+			mockPr(305);
+			const second = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "305" });
+			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(textOf(second)).toContain("Warning: post-checkout hook failed when this worktree was created");
+			expect(textOf(second)).toContain("boom: nope");
+		}, 30_000);
+
+		it("makes a concurrent checkout of the same PR see the running hook's failure", async () => {
+			await installGitDirHook(`sleep 0.5\necho run >> "${hookLog}"\necho "boom: nope" >&2\nexit 7`);
+			mockPr(306);
+			mockPr(306);
+			const tool = ghTool(fixture.repoRoot);
+			const [a, b] = await Promise.all([
+				tool.execute("pr-checkout-a", { op: "pr_checkout", pr: "306" }),
+				tool.execute("pr-checkout-b", { op: "pr_checkout", pr: "306" }),
+			]);
+
+			expect(await readHookLines()).toEqual(["run"]);
+			expect([a, b].map(r => r.details?.checkouts?.[0]?.reused).sort()).toEqual([false, true]);
+			for (const result of [a, b]) expect(textOf(result)).toContain("boom: nope");
+		}, 30_000);
+
+		it("stops waiting for a hook when the tool call is aborted and warns on the next reuse", async () => {
+			const started = path.join(fixture.baseDir, "hook-started");
+			await installGitDirHook(`touch "${started}"\nsleep 30`);
+			mockPr(307);
+			const abort = new AbortController();
+			const tool = ghTool(fixture.repoRoot);
+			const pending = tool.execute("pr-checkout", { op: "pr_checkout", pr: "307" }, abort.signal);
+			const settled = pending.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const deadline = Date.now() + 15_000;
+			while (!(await Bun.file(started).exists())) {
+				if (Date.now() > deadline) throw new Error("hook never started");
+				// A real child process signals readiness only through the filesystem; there is no event to await.
+				await Bun.sleep(25);
+			}
+			abort.abort();
+			expect(await settled).toBeDefined();
+
+			mockPr(307);
+			const again = await tool.execute("pr-checkout", { op: "pr_checkout", pr: "307" });
+			expect(again.details?.checkouts?.[0]?.reused).toBe(true);
+			expect(textOf(again)).toContain("Warning: post-checkout hook failed when this worktree was created");
+		}, 30_000);
+	});
+
 	describe("pr_checkout arrays and pr_push metadata", () => {
 		// One mutable fixture covers disjoint branches and worktrees for both contracts.
 		let fixture: PrCheckoutFixture;
