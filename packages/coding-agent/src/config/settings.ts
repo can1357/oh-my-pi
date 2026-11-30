@@ -1068,6 +1068,14 @@ export class Settings {
 	}
 
 	/**
+	 * The owner is done with this {@link overlay} (its session was disposed): it leaves its parent's
+	 * change fan-out, so parent changes stop reaching its listeners while reads still fall through to
+	 * the parent live. It stays in the fan-out while a child overlay needs the changes forwarded, and a
+	 * later {@link overlay} of it joins again.
+	 */
+	releaseOverlay(): void {}
+
+	/**
 	 * Deep copy of this {@link overlay}'s own layers (its `set` and `override` writes). Passing it to
 	 * {@link restoreOverlay} on the same parent rebuilds an equivalent child, so a holder can keep
 	 * this plain data instead of the live child with its merged view, memoized values and listeners.

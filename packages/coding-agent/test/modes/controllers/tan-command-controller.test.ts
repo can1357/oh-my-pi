@@ -13,6 +13,8 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTemperature } from "@oh-my-pi/pi-coding-agent/session/settings";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../../helpers/tcodingagen17";
@@ -223,6 +225,26 @@ const userRequest = (text: string): AgentMessage => ({
 	attribution: "user",
 	timestamp: Date.now(),
 });
+
+/** Records each settings overlay `/tan` derives for its clone, calling through to the real derivation. */
+function captureCloneSettings(): Settings[] {
+	const overlays: Settings[] = [];
+	const derive = executorModule.createSubagentSettings;
+	vi.spyOn(executorModule, "createSubagentSettings").mockImplementation((base, overrides, tier) => {
+		const overlay = derive(base, overrides, tier);
+		overlays.push(overlay);
+		return overlay;
+	});
+	return overlays;
+}
+
+/** Logs each `temperature` change the clone's settings overlay is told about. */
+function logTemperatureChanges(overlay: Settings | undefined): number[] {
+	if (!overlay) throw new Error("/tan derived no settings overlay for its clone");
+	const seen: number[] = [];
+	cfgTemperature.listen(overlay, value => void seen.push(value));
+	return seen;
+}
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -599,5 +621,57 @@ describe("TanCommandController", () => {
 			);
 			expect(requests).toHaveLength(1);
 		});
+	});
+
+	// Each `/tan` derives a settings overlay its parent forwards every change into; once the tan is
+	// over, the parent must keep no forwarder for it, or each `/tan` leaves one for the session.
+	describe("settings overlay", () => {
+		it("forwards parent setting changes to the clone until its dispose ends, and none after", async () => {
+			const overlays = captureCloneSettings();
+			const tan = await dispatch("chase the tangent");
+			const parent = tan.harness.ctx.settings;
+			const seen = logTemperatureChanges(overlays[0]);
+			tan.clone.dispose.mockImplementation(async () => {
+				// The clone is still live while it tears down.
+				cfgTemperature.override(parent, 0.7);
+				await Promise.resolve();
+			});
+			expect(await tan.run()).toBe("done");
+
+			cfgTemperature.override(parent, 0.8);
+			// Listeners run one microtask after the write.
+			await Promise.resolve();
+			expect(seen).toEqual([0.7]);
+			// Reads of the released overlay still fall through to the parent.
+			expect(cfgTemperature.get(overlays[0]!)).toBe(0.8);
+		}, 5_000);
+
+		it("stops forwarding parent setting changes to a tan whose job starts already aborted", async () => {
+			const overlays = captureCloneSettings();
+			const tan = await dispatch("chase the tangent");
+			const seen = logTemperatureChanges(overlays[0]);
+			await expect(tan.run(AbortSignal.abort())).rejects.toThrow("Aborted before execution");
+			expect(tan.created()).toBeUndefined();
+
+			cfgTemperature.override(tan.harness.ctx.settings, 0.7);
+			await Promise.resolve();
+			expect(seen).toEqual([]);
+		}, 5_000);
+
+		it("stops forwarding parent setting changes to a tan whose job the job manager refuses", async () => {
+			const overlays = captureCloneSettings();
+			const harness = createContext();
+			const refusal = "Background job limit reached (1). Wait for running jobs to finish or cancel one.";
+			harness.register.mockImplementation(() => {
+				throw new Error(refusal);
+			});
+			expect(await new TanCommandController(harness.ctx).start("chase the tangent")).toBe(false);
+			expect(harness.ctx.showError).toHaveBeenCalledWith(refusal);
+			const seen = logTemperatureChanges(overlays[0]);
+
+			cfgTemperature.override(harness.ctx.settings, 0.7);
+			await Promise.resolve();
+			expect(seen).toEqual([]);
+		}, 5_000);
 	});
 });

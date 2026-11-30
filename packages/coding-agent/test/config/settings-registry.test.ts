@@ -145,6 +145,36 @@ describe("settings registry", () => {
 		expect(seen.slice(3)).toEqual(["temperature=0.1"]);
 	});
 
+	it("forwards parent writes through a released overlay only while an overlay below it is live", async () => {
+		const parent = Settings.isolated();
+		const released = parent.overlay();
+		const child = released.overlay();
+		const seen: string[] = [];
+		const log = (name: string) => (value: unknown) => void seen.push(`${name}=${value}`);
+		cfgTemperature.listen(released, log("released"));
+		cfgTemperature.listen(child, log("child"));
+
+		// A parked subagent's overlay still carries parent writes to its live child subagent's.
+		released.releaseOverlay();
+		cfgTemperature.override(parent, 0.7);
+		await tick();
+		expect(seen.sort()).toEqual(["child=0.7", "released=0.7"]);
+
+		// Once the child is released too, neither is told about parent writes; reads still fall through live.
+		child.releaseOverlay();
+		cfgTemperature.override(parent, 0.8);
+		await tick();
+		expect(seen).toHaveLength(2);
+		expect(cfgTemperature.get(child)).toBe(0.8);
+
+		// A later child of the released overlay (a nested subagent revived under it) follows parent writes again.
+		const revived = released.overlay();
+		cfgTemperature.listen(revived, log("revived"));
+		cfgTemperature.override(parent, 0.9);
+		await tick();
+		expect(seen.slice(2).sort()).toEqual(["released=0.9", "revived=0.9"]);
+	}, 5_000);
+
 	it("keeps host overlays authoritative and inherited values live, across parent changes and cwd clones", async () => {
 		const operator = Settings.isolated({ temperature: 0.2 });
 		operator.setModelRole("review", "mock/operator");
