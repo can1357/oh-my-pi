@@ -4044,8 +4044,8 @@ export class ModelRegistry {
 				...managerOptions,
 				cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { endpointBaseUrl }),
 				...(fetchVendorModels && {
-					fetchDynamicModels: async () => {
-						const models = await fetchVendorModels();
+					fetchDynamicModels: async signal => {
+						const models = await fetchVendorModels(signal);
 						if (!models) return null;
 						const ownPrefix = `${descriptor.providerId}/`;
 						const bundled = getBundledModels(descriptor.providerId);
