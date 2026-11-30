@@ -303,6 +303,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #provisional = new Set<SessionEntry>();
 	#provisionalSeq = 0;
 	#settings: Settings | undefined;
+	/** Instance {@link settings}'s overlays were built over, so a later release stops at it. */
+	#settingsBase: Settings | undefined;
 	#tokenizer: { model: Model | undefined; tokenizer: Tokenizer } | undefined;
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
@@ -446,9 +448,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	get settings(): Settings {
 		if (this.#settings) return this.#settings;
 		const source = this.#view.settings;
-		let settings = source.base ?? Settings.isolated();
+		const base = source.base ?? Settings.isolated();
+		let settings = base;
 		for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+		this.#settingsBase = base;
 		this.#settings = settings;
+		// A mirror whose home is already gone keeps no forwarder for the view it just rebuilt.
+		if (this.#closed !== undefined) this.#releaseSettings();
 		return settings;
 	}
 
@@ -981,7 +987,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	/**
 	 * Bridge only: the home closed the session or died. The mirror keeps its
 	 * last data, reports idle to run-state subscribers that saw it running,
-	 * and drops every listener.
+	 * drops every listener, and takes the settings it rebuilt out of the main
+	 * instance's change fan-out.
 	 */
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;
@@ -999,6 +1006,15 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
+		this.#releaseSettings();
+	}
+
+	/** Releases each overlay {@link settings} built over its base; reads of them still follow it live. */
+	#releaseSettings(): void {
+		const base = this.#settingsBase;
+		for (let settings = this.#settings; settings && settings !== base; settings = settings.overlayParent()) {
+			settings.releaseOverlay();
+		}
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
@@ -1057,7 +1073,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (changed.toolNames) this.#toolNames = new Set(changed.toolNames);
 		if (changed.builtInTools) this.#builtInTools = new Set(changed.builtInTools);
 		if (changed.runToolCallIds) this.#runToolCallIds = new Set(changed.runToolCallIds);
-		if (changed.settings) this.#settings = undefined;
+		if (changed.settings) {
+			this.#releaseSettings();
+			this.#settings = undefined;
+			this.#settingsBase = undefined;
+		}
 	}
 
 	/** Seed the tok/s meter from the newest completed assistant turn (attach, watch restart). */

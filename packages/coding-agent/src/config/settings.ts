@@ -832,6 +832,10 @@ export class Settings {
 	#childForwarders = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
+	/** This overlay's entry in its parent's `#childForwarders`; unset while detached ({@link releaseOverlay}). */
+	#forwarder: SettingChangeListener | undefined;
+	/** Set by {@link releaseOverlay}: the parent forwards changes here only while a child overlay needs them. */
+	#released = false;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
 	#derived = false;
 	/** Parent {@link revision} `#merged` was last built from; any other parent revision re-merges. */
@@ -1041,7 +1045,8 @@ export class Settings {
 	 * Child view: reads fall through to this instance live (a later edit here reaches the
 	 * child and its listeners), while overrides and later writes stay local and non-persistent.
 	 * Use `derived: true` for subagent-injected settings, which must not grant models.
-	 * Plain overlays are host-created authority boundaries.
+	 * Plain overlays are host-created authority boundaries. An owner done with the child (its
+	 * session disposed) calls {@link releaseOverlay}.
 	 *
 	 * @throws Error when `overrides` names an unknown setting or a value its definition rejects.
 	 */
@@ -1052,19 +1057,56 @@ export class Settings {
 		child.#derived = options.derived ?? false;
 		inheritWarnings(child, this);
 		child.#rebuildMerged();
-		// The parent holds only a weak reference, so a discarded child is collected without an
-		// explicit dispose; its listener unsubscribes on the next parent change.
-		const ref = new WeakRef(child);
+		child.#attachToParent();
+		return child;
+	}
+
+	/** Joins the parent's change fan-out; a released parent that left its own parent's joins it again first. */
+	#attachToParent(): void {
+		const parent = this.#parent;
+		if (!parent || this.#forwarder) return;
+		if (parent.#released) parent.#attachToParent();
+		this.#forwarder = parent.#addChildForwarder(new WeakRef(this));
+	}
+
+	/**
+	 * Forwards every change here into the child `ref` points at. Only a weak reference is held, so a
+	 * discarded child is collected without an explicit release; its forwarder unsubscribes on the next
+	 * change.
+	 */
+	#addChildForwarder(ref: WeakRef<Settings>): SettingChangeListener {
 		const forward: SettingChangeListener = setting => {
 			const target = ref.deref();
-			if (!target) {
-				this.#childForwarders.delete(forward);
-				return;
-			}
-			target.#applyParentChange(setting);
+			if (target) target.#applyParentChange(setting);
+			else this.#dropChildForwarder(forward);
 		};
 		this.#childForwarders.add(forward);
-		return child;
+		return forward;
+	}
+
+	/**
+	 * The owner is done with this {@link overlay} (its session was disposed): it leaves its parent's
+	 * change fan-out, so parent changes stop reaching its listeners while reads still fall through to
+	 * the parent live. It stays in the fan-out while a child overlay needs the changes forwarded, and a
+	 * later {@link overlay} of it joins again.
+	 */
+	releaseOverlay(): void {
+		this.#released = true;
+		this.#detachIfUnused();
+	}
+
+	/** Removes a child's forwarder, then leaves the parent's fan-out if released and now childless. */
+	#dropChildForwarder(forward: SettingChangeListener): void {
+		this.#childForwarders.delete(forward);
+		this.#detachIfUnused();
+	}
+
+	#detachIfUnused(): void {
+		const forward = this.#forwarder;
+		const parent = this.#parent;
+		if (!this.#released || !forward || !parent || this.#childForwarders.size > 0) return;
+		this.#forwarder = undefined;
+		parent.#dropChildForwarder(forward);
 	}
 
 	/**

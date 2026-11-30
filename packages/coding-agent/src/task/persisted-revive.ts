@@ -493,6 +493,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		mcpFollower?.dispose();
 		throw error;
 	}
+	session.addDisposer(() => subagentSettings.releaseOverlay());
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
 	if (init.perCallModel) {
 		try {

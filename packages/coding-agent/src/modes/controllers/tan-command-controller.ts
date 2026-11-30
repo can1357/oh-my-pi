@@ -223,8 +223,6 @@ export class TanCommandController {
 				"task",
 				label,
 				async ({ signal }) => {
-					if (signal.aborted) throw new Error("Aborted before execution");
-
 					let clone: AgentSession | undefined;
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
 					// so the clone follows MCP reloads for its whole run. A fork of the owner
@@ -238,6 +236,7 @@ export class TanCommandController {
 						: undefined;
 					try {
 						try {
+							if (signal.aborted) throw new Error("Aborted before execution");
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
@@ -412,26 +411,33 @@ export class TanCommandController {
 							signal.removeEventListener("abort", abortClone);
 						}
 					} finally {
-						// Keep the finished tan in the Agent Hub instead of unregistering it:
-						// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
-						// skips its unregister, then null the disposed session so the hub
-						// treats it as a transcript-only parked agent. An aborted tan is
-						// terminal — let dispose unregister it.
-						if (clone) {
-							if (signal.aborted) {
-								agentRegistry.setStatus(cloneId, "aborted");
-								await clone.dispose();
-							} else {
-								agentRegistry.setStatus(cloneId, "parked");
-								await clone.dispose();
-								agentRegistry.detachSession(cloneId);
+						try {
+							// Keep the finished tan in the Agent Hub instead of unregistering it:
+							// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
+							// skips its unregister, then null the disposed session so the hub
+							// treats it as a transcript-only parked agent. An aborted tan is
+							// terminal — let dispose unregister it.
+							if (clone) {
+								if (signal.aborted) {
+									agentRegistry.setStatus(cloneId, "aborted");
+									await clone.dispose();
+								} else {
+									agentRegistry.setStatus(cloneId, "parked");
+									await clone.dispose();
+									agentRegistry.detachSession(cloneId);
+								}
 							}
+						} finally {
+							// The tan is over: its settings overlay leaves the parent's change fan-out.
+							settings.releaseOverlay();
 						}
 					}
 				},
 				{ ownerId, agentId: cloneId, request: trimmedWork },
 			);
 		} catch (error) {
+			// The job never ran (the manager refused it, or the fork failed): its settings go with it.
+			settings.releaseOverlay();
 			if (cloneFile) await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
