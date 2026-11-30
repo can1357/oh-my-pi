@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An SDK session given its own `agentDir` now journals its idle recaps in that directory's history.db, and its `archive` prelude's `recaps()` and its resumed recap line read them from there, never from the default journal. Deleting such a session removes its recaps from that journal ([#20743](https://github.com/can1357/oh-my-pi/pull/20743) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
