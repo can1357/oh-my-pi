@@ -240,6 +240,12 @@ function snapcompactHistoryBlocksForContext(
 }
 
 /**
+ * The retained prompt blocks {@link buildSessionContext} puts beside a snapcompact archive. A reader without image
+ * input swaps the archive for its text view, and keeps these blocks.
+ */
+export const retainedPromptBlocks = new WeakSet<TextContent>();
+
+/**
  * User-written text from the summarized span `[start, end)`, kept as plain text
  * beside a snapcompact archive. The archive's frames can drop chronological middle
  * content, so these messages are read back from the session path, newest first,
@@ -278,7 +284,9 @@ function retainedUserTextBlocks(
 		remaining = 0;
 	}
 	if (kept.length === 0) return [];
-	return [{ type: "text", text: kept.reverse().join("\n\n") }];
+	const block: TextContent = { type: "text", text: kept.reverse().join("\n\n") };
+	retainedPromptBlocks.add(block);
+	return [block];
 }
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
