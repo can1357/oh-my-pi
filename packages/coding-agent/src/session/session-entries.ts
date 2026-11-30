@@ -413,6 +413,11 @@ export interface PersistedSessionInit {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/**
+	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
+	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
+	 */
+	parentToolCallId?: string;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */

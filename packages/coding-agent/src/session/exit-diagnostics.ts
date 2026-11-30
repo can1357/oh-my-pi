@@ -108,6 +108,33 @@ function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 	};
 }
 
+/**
+ * Subagents `omp --restore` goes on with as background jobs, keyed by the id of the
+ * parent's `task` call that spawned them. A restored turn whose cut-off batch holds
+ * such a call must not replay it: the replay would spawn them a second time.
+ */
+export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
+
+/**
+ * The `continuing` subagents spawned by a call of the branch's last tool batch since
+ * its last user prompt: the batch a restored turn would otherwise replay.
+ */
+export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "user") return [];
+		if (message.role !== "assistant" || !message.content.some(isToolCallContent)) continue;
+		const ids: string[] = [];
+		for (const part of message.content) {
+			if (part.type === "toolCall") ids.push(...(continuing[part.id] ?? []));
+		}
+		return ids;
+	}
+	return [];
+}
+
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
 export const INTERRUPTED_TURN_ERROR = "Previous OMP process exited before completing the turn.";
 
