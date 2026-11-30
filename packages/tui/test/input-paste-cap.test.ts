@@ -196,4 +196,19 @@ describe("bracketed paste over its byte cap", () => {
 		tokenizer.process("x");
 		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
 	});
+
+	it("keeps a split end marker at the tail of an oversized terminal message held by a drop", () => {
+		const clock = new FakeClock();
+		const log: string[] = [];
+		const tokenizer = new InputTokenizer(
+			{ sequence: seq => log.push(seq), paste: text => log.push(`<paste:${text}>`) },
+			{ clock, pasteByteLimit: 16, maxStringBytes: 64, pasteTimeout: 500 },
+		);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		tokenizer.process(`\x1b_tsp;${"B".repeat(40)}`);
+		tokenizer.process(`${"B".repeat(20)}\x1b[2`);
+		tokenizer.process("01~x");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
+	});
 });
