@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import { type Api, getEnvApiKey, type ImageContent, type Model, type TextContent } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
@@ -18,6 +18,7 @@ import {
 	parseArchivePathCandidates,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
@@ -239,7 +240,7 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];
 	const x = session.modelRegistry
-		? await resolveXReader(url, session.settings, session.modelRegistry, signal)
+		? await resolveXReader(url, session.settings, session.modelRegistry, session.getActiveModel?.(), signal)
 		: undefined;
 	if (x) {
 		siteCredentials.push({ site: "x", token: x.token });
@@ -256,19 +257,22 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 /**
  * The Grok model, bearer, base URL and extra headers for reading an X URL: the first model of
  * {@link xaiModelChain} whose credential resolves (an API key or a refreshed OAuth access token),
- * never sending official xAI OAuth credentials to a custom endpoint. `undefined` for other URLs and
- * without usable xAI credentials.
+ * never sending official xAI OAuth credentials to a custom endpoint. Under `--offline` only models on
+ * the session model's provider qualify. `undefined` for other URLs and without usable xAI credentials.
  */
 async function resolveXReader(
 	url: string,
 	settings: Settings,
 	modelRegistry: ModelRegistry,
+	sessionModel: Model<Api> | undefined,
 	signal: AbortSignal | undefined,
 ) {
 	const target = parseXUrl(url);
 	if (!target || target.kind === "unsupported") return undefined;
+	const offline = cfgOffline.get(settings);
 	for (const model of xaiModelChain(modelRegistry, settings)) {
 		if (model.provider !== "xai" && model.provider !== "xai-oauth") continue;
+		if (offline && model.provider !== sessionModel?.provider) continue;
 		const customEndpoint = model.baseUrl.replace(/\/+$/, "") !== XAI_DEFAULT_BASE_URL;
 		const origin = modelRegistry.authStorage.keys.source(model.provider)?.kind;
 		const officialOAuthCredential =
