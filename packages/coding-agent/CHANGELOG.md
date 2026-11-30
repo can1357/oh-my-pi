@@ -11,11 +11,14 @@
 
 - The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
 - Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
+- Grep, AST grep, and LSP hover previews skip highlighting hidden output that cannot affect the visible rows. Expanded grep now shows the first match even when one file's context exceeds the preview limit ([#21200](https://github.com/can1357/oh-my-pi/pull/21200) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Folded shell output skips wrapping short hidden lines while preserving the displayed row count ([#21199](https://github.com/can1357/oh-my-pi/pull/21199) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Fixed
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A Claude `Refusal (reasoning_extraction)` caused by other models' reasoning is now retried once without it even when Claude is served under an id omp does not recognize (such as Databricks' `databricks-claude-*`), instead of ending the turn ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
 
 ## [19.4.0] - 2026-11-30
