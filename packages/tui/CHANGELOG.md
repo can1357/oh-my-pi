@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- JPEG, WebP and other non-PNG images in a block written to scrollback on Kitty with in-place resize (Herdr, `PI_TUI_RESIZE_IN_PLACE`) now draw instead of leaving blank rows ([#21150](https://github.com/can1357/oh-my-pi/issues/21150)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
