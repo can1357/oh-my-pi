@@ -625,6 +625,12 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
+				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
+				const rootId = await rootSessionId();
+				if (!shouldContinue()) return;
+				if (rootId !== undefined && existing.history?.rootSessionId !== rootId) {
+					registry.setHistory(id, { rootSessionId: rootId }, sessionFile);
+				}
 				owned?.set(id, sessionFile);
 				transcripts.push({
 					id,
