@@ -16,7 +16,7 @@
 
 ### Changed
 
-- Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free.
+- Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
 
 ### Fixed
 
