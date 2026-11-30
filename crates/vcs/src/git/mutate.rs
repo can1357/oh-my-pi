@@ -378,21 +378,23 @@ impl GitRepo {
 				.ok_or_else(|| Error::backend("git commit", "author identity is not configured"))?
 				.map_err(|err| Error::backend("git commit", err))?
 		};
-		// A commit with a hook session behaves like `git commit -m`: the message
-		// is cleaned up before and after the hooks, and `prepare-commit-msg`
-		// runs. Without one the message and hooks are as callers always saw them.
+		// A commit with a hook session runs its hooks as `git commit -m` does:
+		// `prepare-commit-msg` runs, and the message file ends with a newline,
+		// as git always writes it, so a trailer a hook appends lands on its own
+		// line. Without a session the hooks and message are as callers always
+		// saw them.
 		let git_like = options.hook_session.is_some();
-		let message = if git_like {
-			cleanup_message(message)
+		let message = if git_like && !message.ends_with('\n') {
+			std::borrow::Cow::Owned(format!("{message}\n"))
 		} else {
-			message.to_owned()
+			std::borrow::Cow::Borrowed(message)
 		};
 		// Not `.git/COMMIT_EDITMSG`: overlapping calls reread whichever message
 		// landed last, so the hooks edit a private file and only it is read back.
 		let message_file = CommitMessageFile::create(&self.info().git_dir, &message)?;
 		// Hooks that read `.git/COMMIT_EDITMSG` instead of `$1` still see this
 		// message, as under `git commit`.
-		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), &message);
+		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message.as_bytes());
 		if git_like {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
 			run_commit_hook(
@@ -407,12 +409,12 @@ impl GitRepo {
 		}
 		let message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
-		let message = if git_like {
-			cleanup_message(&message)
-		} else {
-			message
-		};
-		if git_like && message.is_empty() {
+		// Git refuses a message with nothing but blanks, hooks included.
+		if git_like
+			&& message
+				.bytes()
+				.all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+		{
 			return Err(Error::backend("git commit", "Aborting commit due to empty commit message."));
 		}
 		let id = if sign {
@@ -1281,28 +1283,6 @@ impl Drop for CommitMessageFile {
 /// `buildSpawnEnv` (`packages/utils/src/procmgr.ts`), which this list mirrors.
 const SESSION_HOOK_ENV: [(&str, &str); 3] =
 	[("GIT_EDITOR", ":"), ("OMPCODE", "1"), ("CLAUDECODE", "1")];
-
-/// Message cleanup `git commit -m` applies (`cleanup=whitespace`): trailing
-/// whitespace stripped per line, runs of blank lines collapsed, leading and
-/// trailing blank lines removed, one final newline. Empty stays empty.
-fn cleanup_message(message: &str) -> String {
-	let mut out = String::with_capacity(message.len() + 1);
-	let mut blank = false;
-	for line in message.lines() {
-		let line = line.trim_end();
-		if line.is_empty() {
-			blank = !out.is_empty();
-			continue;
-		}
-		if blank {
-			out.push('\n');
-			blank = false;
-		}
-		out.push_str(line);
-		out.push('\n');
-	}
-	out
-}
 
 /// Run a commit hook; `index_path` is exported as `GIT_INDEX_FILE` when the
 /// commit is built from an alternate index, as `git commit --only` does.
@@ -2741,7 +2721,9 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
-	use crate::types::{CommitAuthor, CommitHookSession};
+	use crate::types::CommitAuthor;
+	#[cfg(unix)]
+	use crate::types::CommitHookSession;
 
 	fn git(dir: &Path, args: &[&str]) -> String {
 		let output = Command::new("git")
@@ -2948,6 +2930,7 @@ mod tests {
 		write_hook(&hooks.join(name), body, true);
 	}
 
+	#[cfg(unix)]
 	fn session(id: &str) -> Option<CommitHookSession> {
 		Some(CommitHookSession {
 			session_id:   id.into(),
@@ -2983,7 +2966,7 @@ mod tests {
 			fs::read_to_string(&log).unwrap(),
 			"pre-commit\nprepare-commit-msg message\ncommit-msg\n"
 		);
-		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\nTrailer: yes");
+		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nTrailer: yes");
 
 		fs::remove_file(&log).unwrap();
 		repo
@@ -3045,42 +3028,24 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn session_commit_cleans_message_like_git_commit_m() {
-		let (temp, repo) = fixture();
-		repo
-			.commit_create("\n\nsubject  \n\n\n\nbody\t\n\n", &CommitOptions {
-				allow_empty: true,
-				hook_session: session("s"),
-				..Default::default()
-			})
-			.unwrap();
-		assert_eq!(
-			git(temp.path(), &["cat-file", "commit", "HEAD"])
-				.split_once("\n\n")
-				.unwrap()
-				.1,
-			"subject\n\nbody"
-		);
-	}
-
-	#[cfg(unix)]
-	#[test]
 	fn session_commit_refuses_message_emptied_by_hook() {
 		let (temp, repo) = fixture();
-		install_hook(&temp, "prepare-commit-msg", ": > \"$1\"");
 		let head = git(temp.path(), &["rev-parse", "HEAD"]);
-		let err = repo
-			.commit_create("subject", &CommitOptions {
-				allow_empty: true,
-				hook_session: session("s"),
-				..Default::default()
-			})
-			.unwrap_err();
-		assert!(
-			err.to_string()
-				.contains("Aborting commit due to empty commit message.")
-		);
-		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), head);
+		for body in [": > \"$1\"", "printf ' \\t\\r\\n\\n' > \"$1\""] {
+			install_hook(&temp, "prepare-commit-msg", body);
+			let err = repo
+				.commit_create("subject", &CommitOptions {
+					allow_empty: true,
+					hook_session: session("s"),
+					..Default::default()
+				})
+				.unwrap_err();
+			assert!(
+				err.to_string()
+					.contains("Aborting commit due to empty commit message.")
+			);
+			assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), head);
+		}
 	}
 
 	/// A hook session reaches every commit hook with `GIT_EDITOR=:` and the
@@ -3092,20 +3057,27 @@ mod tests {
 	fn commit_hooks_see_hook_session_env() {
 		const TEST: &str = "git::mutate::tests::commit_hooks_see_hook_session_env";
 		if std::env::var_os("OMP_VCS_HOOK_ENV_CHILD").is_none() {
-			let status = Command::new(std::env::current_exe().unwrap())
+			let output = Command::new(std::env::current_exe().unwrap())
 				.args(["--exact", TEST])
 				.env("OMP_VCS_HOOK_ENV_CHILD", "1")
 				.env("OMPCODE", "parent")
 				.env("CLAUDECODE", "parent")
 				.env("GIT_EDITOR", "parent")
-				.status()
+				.output()
 				.unwrap();
-			assert!(status.success());
+			let stdout = String::from_utf8_lossy(&output.stdout);
+			// A renamed test would run nothing and pass.
+			assert!(
+				output.status.success() && stdout.contains(" 1 passed;"),
+				"{stdout}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
 			return;
 		}
 		let (temp, repo) = fixture();
 		let log = temp.path().join(".git").join("env");
-		for name in ["prepare-commit-msg", "commit-msg"] {
+		let names = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"];
+		for name in names {
 			install_hook(
 				&temp,
 				name,
@@ -3122,10 +3094,11 @@ mod tests {
 				..Default::default()
 			})
 			.unwrap();
-		assert_eq!(
-			fs::read_to_string(&log).unwrap(),
-			"prepare-commit-msg sess : 1 1\ncommit-msg sess : 1 1\n"
-		);
+		let expected: String = names
+			.iter()
+			.map(|name| format!("{name} sess : 1 1\n"))
+			.collect();
+		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when
