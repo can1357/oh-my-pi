@@ -93,7 +93,7 @@ async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCom
 }
 
 async function handleRemoveCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const parsed = parseNamedScopeArgs(rest, "Invalid --scope value. Use project or user.");
+	const parsed = parseNamedScopeArgs(rest.split(/\s+/).filter(Boolean));
 	if (parsed.error) return usage(parsed.error, runtime);
 	if (!parsed.name) return usage("Usage: /ssh remove <name> [--scope project|user]", runtime);
 	try {

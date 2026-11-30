@@ -72,6 +72,7 @@ export function PluginSelector(props: {
 				const entry = byId.get(id);
 				if (entry) props.callbacks.onSelect(entry.plugin.name, entry.marketplace, entry.scope);
 			}}
+			acceptCancelAction={false}
 			onCancel={props.callbacks.onCancel}
 		/>
 	);

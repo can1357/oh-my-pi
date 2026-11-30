@@ -22,7 +22,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - Use it for tedious navigation through several known steps: settings panes, sidebars, menus, chains of links or buttons. Loop over the steps in one call instead of an `ax()` read and a turn per step:
     `for (const step of ["Network", "Wi-Fi", "Details…"]) await win.act(step);`.
   - Name the element and what sets it apart (its group, sheet or row); it reads the text around each element, but does not reason about positions or about which step to take next.
-  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. `dryRun` only picks.
+  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `win.ref(ref).press()`. An unsure pick gets a second look with a screenshot of the window: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
   - Holding a ref already, call `win.ref(ref).press()`; for controls absent from AX, use pixels.
 - `await win.expect(condition)`: the judge checks the window's app, title and a screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
 {% endif %}

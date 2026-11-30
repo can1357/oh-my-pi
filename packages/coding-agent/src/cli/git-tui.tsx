@@ -6,7 +6,7 @@ import type { ModelUsageLedger } from "../session/model-usage-journal";
 import { type FullscreenShell, presentFullscreen, withStandaloneShell } from "../ui/apps/fullscreen";
 import { GitApp, GitAppModel, GitHelp, gitHelpSheet } from "../ui/apps/git";
 import type { OverlayHandle } from "../ui/shell/overlays";
-import { findNode } from "../ui/styles/panels/common";
+import { findNode } from "../ui/node-tree";
 import { aiStage } from "./git-tui/ai-stage";
 import { AvatarLoader } from "./git-tui/avatar";
 import type { GitTuiHost } from "./git-tui/model/git-tui";

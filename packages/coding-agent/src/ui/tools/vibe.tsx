@@ -12,62 +12,13 @@
 import type { TspCardStatus, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { VibeCli, VibeOp, VibeScreenSnapshot, VibeSessionState, VibeToolDetails } from "../../tools/details/vibe";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { cleanText, ErrorText, NoteText, oneLine } from "./agent-common";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 
-export type VibeOp = "spawn" | "send" | "wait" | "kill" | "list";
-export type VibeCli = "fast" | "good";
-export type VibeSessionState = "starting" | "running" | "idle" | "dead";
 type SettledStatus = "completed" | "failed" | "cancelled";
-
-/** One worker session as the wall shows it. */
-export interface VibeScreen {
-	readonly id: string;
-	readonly cli: VibeCli;
-	readonly state: VibeSessionState;
-	readonly killed?: boolean;
-	readonly model?: string;
-	readonly turns: number;
-	readonly queued: number;
-	readonly turnStartedAt?: number;
-	readonly turnMessage?: string;
-	readonly currentTool?: string;
-	readonly currentToolArgs?: string;
-	readonly lastIntent?: string;
-	readonly trace: readonly string[];
-	readonly outputTail: readonly string[];
-	readonly lastActivity?: string;
-	readonly lastActivityAt: number;
-}
-
-export interface VibeDetails {
-	readonly op: VibeOp;
-	readonly screens: readonly VibeScreen[];
-	readonly hiddenKilled?: readonly string[];
-	readonly spawned?: {
-		readonly id: string;
-		readonly cli: VibeCli;
-		readonly jobId: string;
-	};
-	readonly send?: {
-		readonly id: string;
-		readonly mode: "turn" | "steered" | "queued";
-		readonly jobId?: string;
-	};
-	readonly wait?: {
-		readonly settled: readonly {
-			readonly id: string;
-			readonly jobId: string;
-			readonly status: SettledStatus;
-		}[];
-		readonly stillRunning: readonly string[];
-		readonly timedOut: boolean;
-		readonly waiting?: boolean;
-	};
-	readonly killed?: { readonly id: string; readonly cancelledTurn: boolean };
-}
 
 export interface VibeArgs {
 	readonly cli?: VibeCli;
@@ -134,7 +85,7 @@ function Composer(props: { readonly message: string }): JSXNode {
 	);
 }
 
-function screenStatus(screen: VibeScreen, settled: SettledStatus | undefined): [TspCardStatus, TspTone] {
+function screenStatus(screen: VibeScreenSnapshot, settled: SettledStatus | undefined): [TspCardStatus, TspTone] {
 	if (settled === "failed") return ["error", "error"];
 	if (settled === "cancelled") return ["cancelled", "warning"];
 	if (settled === "completed") return ["done", "success"];
@@ -164,7 +115,7 @@ const STATE_COLOR: Record<VibeSessionState, string> = {
 
 /** One worker's "TV": identity head, cli badge and turn age, then its live trace or last activity. */
 function ScreenCard(props: {
-	readonly screen: VibeScreen;
+	readonly screen: VibeScreenSnapshot;
 	readonly settled?: SettledStatus;
 	readonly now: number;
 }): JSXNode {
@@ -260,7 +211,7 @@ function callView(op: VibeOp, args: VibeArgs): ToolView {
 	};
 }
 
-function resultView(op: VibeOp, result: ToolResult<VibeDetails>, args: VibeArgs | undefined): ToolView {
+function resultView(op: VibeOp, result: ToolResult<VibeToolDetails>, args: VibeArgs | undefined): ToolView {
 	const details = result.details;
 	const label = callLabel(op, args, false);
 	const line = `vibe ${callLabel(op, args, true)}`;
@@ -366,7 +317,7 @@ function resultView(op: VibeOp, result: ToolResult<VibeDetails>, args: VibeArgs 
 	};
 }
 
-function vibePresenter(op: VibeOp): ToolPresenter<VibeArgs, VibeDetails> {
+function vibePresenter(op: VibeOp): ToolPresenter<VibeArgs, VibeToolDetails> {
 	return {
 		inline: true,
 		merge: true,

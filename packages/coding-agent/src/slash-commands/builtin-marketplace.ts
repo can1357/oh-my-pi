@@ -8,7 +8,7 @@ import {
 import type { MarketplaceManager } from "../extensibility/plugins/marketplace/manager";
 import type { InteractiveModeContext } from "../modes/types";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
-import { subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { parseMarketplaceInstallArgs, parsePluginScopeArgs } from "./marketplace-install-parser";
 import type { SlashCommandSpec } from "./types";
 
@@ -71,7 +71,7 @@ interface MarketplaceIo {
 	tui: boolean;
 	output: (text: string) => Promise<void> | void;
 	/** Reload plugin state after install, uninstall, or upgrade (ACP only). */
-	reload?: () => Promise<void>;
+	reload?: () => Promise<void> | undefined;
 }
 
 /** Run one `/marketplace` subcommand; returns false when it was rejected (the reason is already reported). */
@@ -248,14 +248,18 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 			}
 			try {
 				const { createMarketplaceManager } = await loadMarketplaceHelper();
-				const io: MarketplaceIo = { tui: false, output: runtime.output, reload: runtime.reloadPlugins };
+				const io: MarketplaceIo = {
+					tui: false,
+					output: text => runtime.output(text),
+					reload: () => runtime.reloadPlugins?.(),
+				};
 				const ok = await runMarketplaceVerb(verb, rest, await createMarketplaceManager(runtime), io);
 				if (!ok) return commandConsumed({ failed: true });
 			} catch (err) {
 				return usage(`Marketplace error: ${errorMessage(err)}`, runtime);
 			}
 		},
-		handleTui: thenClear(async (ctx, command) => {
+		handleTui: clearThen(async (ctx, command) => {
 			const [verb = "", ...restTokens] = command.args.trim().split(/\s+/);
 			const rest = restTokens.join(" ").trim();
 			// Bare /marketplace or /marketplace install → interactive browser.
