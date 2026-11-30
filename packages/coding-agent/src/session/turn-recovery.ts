@@ -19,12 +19,7 @@ import type {
 	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
-import {
-	calculateRateLimitBackoffMs,
-	isBillingCapUsageLimit,
-	isModelScopedLimitText,
-	parseRateLimitReason,
-} from "@oh-my-pi/pi-ai";
+import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -932,7 +927,7 @@ export class TurnRecovery {
 							// Provider-stated timing only when the error text parsed;
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
-							modelScoped: isModelScopedLimitText(errorMessage),
+							errorMessage,
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,

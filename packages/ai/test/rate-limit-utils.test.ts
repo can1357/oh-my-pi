@@ -509,17 +509,17 @@ describe("isUsageLimitOutcome", () => {
 		expect(calculateRateLimitBackoffMs(parseRateLimitReason(TPM_EXHAUSTED))).toBeLessThanOrEqual(60_000);
 	});
 
-	it("marks Devin's per-model rate limits as model-scoped but not its account caps", () => {
+	it("model-scopes only Devin's per-model rate limit, not its free-model limit of unstated breadth", () => {
 		const perModel =
 			"Devin stream error resource_exhausted: You have reached the rate limit for this model. Please try again later or switch to a different model. Your limit will reset in 20 hours 2 minutes (at Nov 30 18:01 UTC).";
 		const freeModel =
 			"Devin stream error resource_exhausted: Reached free model rate limit. Please switch to a different model. Your limit will reset in 3 minutes (at 16:56 UTC).";
 		for (const message of [perModel, freeModel]) {
-			// Still a statusless cap that rotates and blocks; only the block's breadth changes.
+			// Still a statusless cap that rotates and blocks; only the block's breadth differs.
 			expect(isUsageLimitOutcome(undefined, message)).toBe(true);
-			expect(isModelScopedLimitText(message)).toBe(true);
 		}
-		for (const accountCap of [DEVIN_TRAILER, DEVIN_WEEKLY, DEVIN_DAILY, ACCOUNT_RATE_LIMIT]) {
+		expect(isModelScopedLimitText(perModel)).toBe(true);
+		for (const accountCap of [freeModel, DEVIN_TRAILER, DEVIN_WEEKLY, DEVIN_DAILY, ACCOUNT_RATE_LIMIT]) {
 			expect(isModelScopedLimitText(accountCap)).toBe(false);
 		}
 	});

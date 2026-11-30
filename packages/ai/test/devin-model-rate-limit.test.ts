@@ -15,6 +15,10 @@ const PER_MODEL_LIMIT =
 	"Devin stream error resource_exhausted: You have reached the rate limit for this model. Please try again later or switch to a different model. Your limit will reset in 20 hours 2 minutes (at Nov 30 18:01 UTC).";
 const ACCOUNT_LIMIT =
 	"Devin stream error permission_denied: Reached overall message rate limit. Please try again later. Your limit will reset in 13 minutes.";
+// Devin does not say whether this cap is per model or pooled across every free
+// model on the login, so it blocks the whole login.
+const FREE_MODEL_LIMIT =
+	"Devin stream error resource_exhausted: Reached free model rate limit. Please switch to a different model. Your limit will reset in 3 minutes (at 16:56 UTC).";
 
 /** A Devin usage report whose weekly quota window has `usedFraction` spent and resets in `resetInMs`. */
 function weeklyQuota(usedFraction: number, resetInMs: number): UsageReport {
@@ -127,9 +131,12 @@ describe("Devin model-specific rate limits", () => {
 		expect(await storage.keys.get(PROVIDER, "other-session", { modelId: OTHER_MODEL })).toMatch(/^login-[ab]$/);
 	});
 
-	it("still blocks the whole login for an account-wide cap", async () => {
-		await rotate("login-a", LIMITED_MODEL, ACCOUNT_LIMIT);
-		await rotate("login-b", LIMITED_MODEL, ACCOUNT_LIMIT);
+	it.each([
+		["an account-wide cap", ACCOUNT_LIMIT],
+		["a free-model cap of unstated breadth", FREE_MODEL_LIMIT],
+	])("still blocks the whole login for %s", async (_label, message) => {
+		await rotate("login-a", LIMITED_MODEL, message);
+		await rotate("login-b", LIMITED_MODEL, message);
 
 		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
 		expect(await health(OTHER_MODEL)).toBe("depleted");
@@ -144,7 +151,7 @@ describe("Devin model-specific rate limits", () => {
 			modelId: LIMITED_MODEL,
 			retryAfterMs: 20 * HOUR_MS,
 			providerTimed: true,
-			modelScoped: true,
+			errorMessage: PER_MODEL_LIMIT,
 		});
 
 		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, hours: 20 }]);

@@ -332,7 +332,10 @@ export class RateLimits implements LimitsApi {
 
 		// A limit stated for the requested model alone blocks only that model; the
 		// account keeps serving its other models and must not read as depleted.
-		const modelLimitScope = options?.modelScoped ? modelUsageLimitBlockScope(options.modelId) : undefined;
+		const modelLimitScope =
+			options?.errorMessage !== undefined && isModelScopedLimitText(options.errorMessage)
+				? modelUsageLimitBlockScope(options.modelId)
+				: undefined;
 		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId, modelLimitScope);
 		const now = Date.now();
 		const requestedBlockedUntilMs = now + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
@@ -548,7 +551,7 @@ export class RateLimits implements LimitsApi {
 			const mark = await this.markReached(provider, sessionId, {
 				retryAfterMs,
 				providerTimed: retryAfterMs !== undefined,
-				modelScoped: message !== undefined && isModelScopedLimitText(message),
+				errorMessage: message,
 				baseUrl: options?.baseUrl,
 				modelId: options?.modelId,
 				apiKey: options?.apiKey,
