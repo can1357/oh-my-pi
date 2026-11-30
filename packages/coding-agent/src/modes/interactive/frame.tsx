@@ -20,12 +20,14 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
+import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import { Composer, ComposerChips } from "../../ui/composer";
 import {
 	DeferredCommand,
@@ -59,6 +61,30 @@ import { composerShape, type StatusAttachment } from "../../ui/styles/composer/s
 import { welcomeTip } from "../../ui/welcome/tips";
 import { Welcome, WelcomeModel } from "../../ui/welcome/welcome";
 import type { DockModels, StatusLineView } from "../types";
+
+/** Fullscreen transcript scroll actions and the scroll each asks for. */
+const TRANSCRIPT_SCROLL_KEYS: readonly (readonly [Keybinding, TranscriptScroll])[] = [
+	["app.transcript.pageUp", "page-up"],
+	["app.transcript.pageDown", "page-down"],
+	["app.transcript.halfPageUp", "half-up"],
+	["app.transcript.halfPageDown", "half-down"],
+	["app.transcript.previousPrompt", "previous-prompt"],
+	["app.transcript.nextPrompt", "next-prompt"],
+	["app.transcript.lineUp", "line-up"],
+	["app.transcript.lineDown", "line-down"],
+	["app.transcript.top", "start"],
+	["app.transcript.bottom", "end"],
+];
+
+const TRANSCRIPT_SELECTION_KEYS: readonly (readonly [Keybinding, SelectionMotion])[] = [
+	["app.transcript.selectLeft", "left"],
+	["app.transcript.selectRight", "right"],
+	["app.transcript.selectUp", "up"],
+	["app.transcript.selectDown", "down"],
+	["app.transcript.selectLineStart", "line-start"],
+	["app.transcript.selectLineEnd", "line-end"],
+	["app.transcript.clearSelection", "clear"],
+];
 
 /** How the frame starts. */
 export interface AppFrameOptions {
@@ -119,10 +145,21 @@ export class AppFrame {
 	#barRoutes: ReadonlyMap<string, (value?: string) => void> | undefined;
 	/** Shortest gap between terminal frames, ms (`1000 / tui.maxFps`). */
 	readonly frameInterval: Signal<number> = signal(16);
+	/** Milliseconds per terminal spinner frame (`tui.motion` / `tui.spinnerInterval`); 0 draws them still. */
+	readonly spinnerInterval: Signal<number> = signal(DEFAULT_SPINNER_INTERVAL_MS);
+	/** Decorative motion off in the terminal renderer (`tui.motion` reduced or none). */
+	readonly reduceMotion: Signal<boolean> = signal(false);
 	/** `tui.hyperlinks` as an override of the terminal's capability (`undefined` under `auto`). */
 	readonly hyperlinks: Signal<boolean | undefined> = signal(undefined);
 	/** `tui.textSizing`: sized headings where the terminal supports them. */
 	readonly textSizing: Signal<boolean> = signal(false);
+	/** `tui.screen`: where the terminal renderer draws the session. */
+	readonly screen: Signal<ScreenMode> = signal<ScreenMode>("inline");
+	readonly copyOnSelect: Signal<boolean> = signal(true);
+	readonly wheelLines: Signal<number> = signal(0);
+	readonly scrollbar: Signal<boolean> = signal(true);
+	readonly exitTranscript: Signal<boolean> = signal(true);
+	readonly fullscreenMouse: Signal<boolean> = signal(true);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
@@ -155,6 +192,24 @@ export class AppFrame {
 			route(value);
 			return true;
 		});
+		// The fullscreen transcript's scroll keys go ahead of the editor's page keys (the completion
+		// popup keeps its paging; inline no transcript window takes them), and a submitted prompt
+		// brings the transcript back to its live end.
+		this.composer.addKeyHandler(key => {
+			if (key.kind === "release" || this.composer.completing()) return false;
+			if (this.screen.peek() !== "fullscreen" || !this.shell.host || this.shell.host.native) return false;
+			const bindings = getKeybindings();
+			if (bindings.matches(key, "tui.input.submit")) {
+				this.shell.scrollTranscript("end");
+				return false;
+			}
+			if (bindings.matches(key, "app.transcript.search")) return this.shell.host?.openSearch() ?? false;
+			if (bindings.matches(key, "app.transcript.copySelection")) return this.shell.host?.copySelection() ?? false;
+			const by = TRANSCRIPT_SCROLL_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
+			if (by !== undefined) return this.shell.scrollTranscript(by);
+			const motion = TRANSCRIPT_SELECTION_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
+			return motion !== undefined && (this.shell.host?.extendSelection(motion) ?? false);
+		});
 		this.welcome = new WelcomeModel(options.version, { intro: options.intro === true });
 		const todo = new TodoHudModel();
 		const status = new StatusHudModel(todo);
@@ -176,7 +231,8 @@ export class AppFrame {
 
 	/**
 	 * Start rendering on the process terminal, focus resting on the composer; `clearHistory`
-	 * clears the terminal's scrollback first (a fresh screen for the session).
+	 * erases the terminal's screen and scrollback with the first frame (a fresh screen for an
+	 * inline session).
 	 */
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
@@ -192,11 +248,20 @@ export class AppFrame {
 				? {}
 				: { native: options.native ?? this.#terminal?.native }),
 			frameInterval: this.frameInterval,
+			spinnerInterval: this.spinnerInterval,
+			reduceMotion: this.reduceMotion,
 			hyperlinks: this.hyperlinks,
 			textSizing: this.textSizing,
+			screen: this.screen,
+			copyOnSelect: this.copyOnSelect,
+			wheelLines: this.wheelLines,
+			scrollbar: this.scrollbar,
+			exitTranscript: this.exitTranscript,
+			fullscreenMouse: this.fullscreenMouse,
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
+			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
+			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		if (options.clearHistory) this.shell.host?.replayHistory();
 		// Tern draws omp's icons with its own Nerd Font: a native surface always uses those symbols.
 		if (this.shell.native()) await setSymbolPreset("nerd");
 	}
@@ -212,10 +277,20 @@ export class AppFrame {
 		this.composer.setImeSafeCursor(enabled);
 	}
 
+	/** `tui.resizeScrollback` changed: resizes that settle from now on follow `mode` (start takes the initial one). */
+	setResizeScrollback(mode: ResizeScrollback): void {
+		this.shell.host?.driver.setResizeScrollback(mode);
+	}
+
 	/** Draw the bar. A startup prediction has no session routes, so it advertises no click actions. */
 	setStatusLine(
 		statusLine: StatusLineView | undefined,
-		live: { readonly actions: ComposerBarRoutes; readonly rate?: Accessor<number | undefined> } | null,
+		live: {
+			readonly actions: ComposerBarRoutes;
+			readonly rate?: Accessor<number | undefined>;
+			/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
+			readonly providerIcon?: Accessor<boolean>;
+		} | null,
 	): void {
 		this.#barRoutes = statusLine && live ? new Map(Object.entries(live.actions)) : undefined;
 		this.#statusLine.set(statusLine);
@@ -231,6 +306,19 @@ export class AppFrame {
 		this.#statusPanel.set(line.panel);
 		const click = (action: ComposerBarAction) => (live ? { click: action } : undefined);
 		const facts = composerFacts({ settings: statusLine.settings, facts: statusLine.facts, click });
+		// Facts change every token; the chip rebuilds only when the mark itself does.
+		const providerIcon = computed(
+			(): { provider: string; icon?: string; blob?: string } | undefined => {
+				const provider = statusLine.facts().model?.provider;
+				if (!live?.providerIcon?.() || !provider) return undefined;
+				const logo = ternLogo(provider);
+				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
+				return mark && { provider, ...mark };
+			},
+			{
+				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
+			},
+		);
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
@@ -240,7 +328,9 @@ export class AppFrame {
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own.
+			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
+			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
+			// the model glyph's place.
 			model: (
 				<row
 					key="model"
@@ -261,8 +351,25 @@ export class AppFrame {
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 								actions={click("thinking.cycle")}
 							/>
-						) : (
+						) : live?.providerIcon?.() ? undefined : (
 							<icon key="icon" name="model" />
+						);
+					}}
+					{() => {
+						const mark = providerIcon();
+						if (!mark) return undefined;
+						return mark.blob ? (
+							<image
+								key="provider"
+								role="omp.composer.model.provider"
+								blob={mark.blob}
+								alt={mark.provider}
+								w={PROVIDER_ICON_SIDE}
+								h={PROVIDER_ICON_SIDE}
+								max={{ w: "2ch", h: "1lines" }}
+							/>
+						) : (
+							<icon key="provider" name={mark.icon ?? "model"} />
 						);
 					}}
 					<text key="name" spans={facts.model} wrap="none" />

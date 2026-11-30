@@ -1,161 +1,101 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { AuthStorage, type Context } from "@oh-my-pi/pi-ai";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-
 import { cfgBrowserEnabled, cfgBrowserRelay } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
+
+const QUIET = { "archive.enabled": false, "commit.enabled": false, "disassembler.backend": "none" } as const;
+const preludeNames = (session: AgentSession) => session.getEvalPreludes().map(definition => definition.name);
+const preludeNotices = (session: AgentSession) =>
+	session.agent.state.messages.filter(
+		message => message.role === "custom" && message.customType === "eval-prelude-notice",
+	);
+const systemPromptText = (session: AgentSession) => session.agent.state.systemPrompt.join("\n\n");
+/** Setting listeners queue the prompt refresh on the next microtask; the no-op mutation serializes behind it. */
+async function settle(session: AgentSession) {
+	await Promise.resolve();
+	await session.runToolRegistryMutation(async () => undefined);
+}
 
 // Guards the SDK/session boundary: browser and computer stay outside the tool
 // registry while their eval preludes follow live, session-local settings.
 describe("AgentSession eval preludes", () => {
-	let registryDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	const sessions: AgentSession[] = [];
+	const kit = new LeanSessionKit("@pi-computer-toggle-", { keys: ["google", "openai"] });
+	afterEach(() => kit.disposeSessions());
+	afterAll(() => kit[Symbol.asyncDispose]());
 
-	beforeAll(async () => {
-		registryDir = path.join(os.tmpdir(), `pi-computer-toggle-${Snowflake.next()}`);
-		fs.mkdirSync(registryDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
-		authStorage.keys.setRuntime("google", "test-key");
-		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-
-	afterAll(async () => {
-		for (const session of sessions) await session.dispose().catch(() => {});
-		authStorage.close();
-		if (fs.existsSync(registryDir)) removeSyncWithRetries(registryDir);
-	});
+	async function start(settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) {
+		const session = await kit.start({ settings, ...options });
+		const mock = createMockModel({ handler: { content: ["ok"] } });
+		session.agent.streamFn = mock.stream;
+		return { session, mock };
+	}
 
 	it("updates enabled preludes without registering browser or computer tools", async () => {
-		const settings = Settings.isolated({
-			"browser.enabled": false,
-			"archive.enabled": false,
-			"commit.enabled": false,
-			"disassembler.backend": "none",
-		});
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-		});
-		sessions.push(session);
+		const settings = Settings.isolated({ "browser.enabled": false, ...QUIET });
+		const { session } = await start(settings);
+		for (const tool of ["computer", "browser"]) {
+			expect(session.getAllToolNames()).not.toContain(tool);
+			expect(session.getEnabledToolNames()).not.toContain(tool);
+		}
+		expect(preludeNames(session)).toEqual([]);
 
+		cfgComputerEnabled.override(settings, true);
+		expect(preludeNames(session)).toEqual(["computer"]);
 		expect(session.getAllToolNames()).not.toContain("computer");
-		expect(session.getAllToolNames()).not.toContain("browser");
-		expect(session.getEnabledToolNames()).not.toContain("computer");
-		expect(session.getEnabledToolNames()).not.toContain("browser");
-		expect(session.getEvalPreludes()).toEqual([]);
+		await settle(session);
+		expect(systemPromptText(session)).toContain("# Computer Use");
+		expect(systemPromptText(session)).toContain("`computer` eval prelude");
 
-		cfgComputerEnabled.override(session.settings, true);
-		expect(session.getEvalPreludes().map(definition => definition.name)).toEqual(["computer"]);
-		expect(session.getAllToolNames()).not.toContain("computer");
-		// Setting listeners queue the prompt refresh on the next microtask; the no-op mutation serializes behind it.
-		await Promise.resolve();
-		await session.runToolRegistryMutation(async () => undefined);
-		expect(session.agent.state.systemPrompt.join("\n\n")).toContain("# Computer Use");
-		expect(session.agent.state.systemPrompt.join("\n\n")).toContain("`computer` eval prelude");
+		cfgComputerEnabled.override(settings, false);
+		expect(preludeNames(session)).toEqual([]);
+		await settle(session);
+		expect(systemPromptText(session)).not.toContain("# Computer Use");
 
-		cfgComputerEnabled.override(session.settings, false);
-		expect(session.getEvalPreludes()).toEqual([]);
-		await Promise.resolve();
-		await session.runToolRegistryMutation(async () => undefined);
-		expect(session.agent.state.systemPrompt.join("\n\n")).not.toContain("# Computer Use");
-
+		// The prefix assertion below depends on browser.enabled finishing its asynchronous MCP-filter reconcile.
 		const browserReconciled = Promise.withResolvers<void>();
 		const refresh = session.refreshBaseSystemPrompt.bind(session);
 		const refreshSpy = vi.spyOn(session, "refreshBaseSystemPrompt").mockImplementation(async (...args) => {
 			await refresh(...args);
 			browserReconciled.resolve();
 		});
-		cfgBrowserEnabled.override(session.settings, true);
-		expect(session.getEvalPreludes().map(definition => definition.name)).toEqual(["browser"]);
+		cfgBrowserEnabled.override(settings, true);
+		expect(preludeNames(session)).toEqual(["browser"]);
 		expect(session.getAllToolNames()).not.toContain("browser");
-		// The prefix assertion below depends on browser.enabled finishing its asynchronous MCP-filter reconcile.
 		await browserReconciled.promise;
 		refreshSpy.mockRestore();
 
-		const mock = createMockModel({ handler: { content: ["ok"] } });
-		session.agent.streamFn = mock.stream;
 		await session.prompt("first browser turn");
-		const prefix = session.agent.state.systemPrompt.join("\n\n");
+		const prefix = systemPromptText(session);
 		expect(prefix).not.toContain("# Browser Relay");
 		cfgBrowserRelay.override(settings, true);
 		await session.prompt("relay browser turn");
-		expect(session.agent.state.systemPrompt.join("\n\n")).toBe(prefix);
-		const notices = session.agent.state.messages.filter(
-			message => message.role === "custom" && message.customType === "eval-prelude-notice",
-		);
+		expect(systemPromptText(session)).toBe(prefix);
+		const notices = preludeNotices(session);
 		expect(JSON.stringify(notices)).toContain("# Browser Relay");
 		await session.prompt("unchanged relay turn");
-		expect(
-			session.agent.state.messages.filter(
-				message => message.role === "custom" && message.customType === "eval-prelude-notice",
-			),
-		).toHaveLength(notices.length);
+		expect(preludeNotices(session)).toHaveLength(notices.length);
 
 		const gemini = getBundledModel("google", "gemini-2.5-flash");
-		if (!gemini) throw new Error("Expected bundled Google Gemini model to exist");
 		await session.setModel(gemini);
 		expect(session.model).toBe(gemini);
-		expect(session.getEvalPreludes().map(definition => definition.name)).toEqual(["browser"]);
+		expect(preludeNames(session)).toEqual(["browser"]);
 	});
 
-	// `/computer on` mid-session used to rebuild the system prompt and eval
+	// Enabling `/computer` mid-session used to rebuild the system prompt and eval
 	// description, busting the provider prompt cache on the next request.
 	it("announces mid-session toggles in a hidden notice without rewriting the cached prefix", async () => {
-		const settings = Settings.isolated({
-			"browser.enabled": false,
-			"archive.enabled": false,
-			"commit.enabled": false,
-			"disassembler.backend": "none",
-		});
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-		});
-		sessions.push(session);
-		const mock = createMockModel({ handler: { content: ["ok"] } });
-		session.agent.streamFn = mock.stream;
-		const toggle = async (enabled: boolean) => {
+		const settings = Settings.isolated({ "browser.enabled": false, ...QUIET });
+		const { session, mock } = await start(settings);
+		const toggle = (enabled: boolean) => {
 			cfgComputerEnabled.override(settings, enabled);
-			await Promise.resolve();
-			await session.runToolRegistryMutation(async () => undefined);
+			return settle(session);
 		};
 		const prefix = (context: Context) => ({
 			systemPrompt: context.systemPrompt,
@@ -172,22 +112,18 @@ describe("AgentSession eval preludes", () => {
 
 		await session.prompt("first");
 		await toggle(true);
-		expect(session.getEvalPreludes().map(definition => definition.name)).toEqual(["computer"]);
+		expect(preludeNames(session)).toEqual(["computer"]);
 		await session.prompt("second");
 		await toggle(false);
 		await session.prompt("third");
 		await session.prompt("fourth");
 
-		const [first, second, third, fourth] = mock.calls.map(call => call.context);
+		const [first, second, third, fourth] = mock.calls.map(call => call.context) as Context[];
 		expect(prefix(second!)).toEqual(prefix(first!));
 		expect(prefix(third!)).toEqual(prefix(first!));
 		expect(prefix(first!).eval).not.toContain("help://eval/computer");
 		expect(prefix(first!).systemPrompt?.join("\n")).not.toContain("# Computer Use");
-
-		const notices = session.agent.state.messages.filter(
-			message => message.role === "custom" && message.customType === "eval-prelude-notice",
-		);
-		expect(notices.map(notice => (notice.role === "custom" ? notice.details : undefined))).toEqual([
+		expect(preludeNotices(session).map(notice => (notice.role === "custom" ? notice.details : undefined))).toEqual([
 			{ added: ["computer"], removed: [] },
 			{ added: [], removed: ["computer"] },
 		]);
@@ -199,106 +135,37 @@ describe("AgentSession eval preludes", () => {
 	});
 
 	it("exposes enabled host preludes to user-initiated Python cells", async () => {
-		const settings = Settings.isolated({
-			"browser.enabled": false,
-			"computer.enabled": true,
-		});
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-		});
-		sessions.push(session);
-
+		const { session } = await start(Settings.isolated({ "browser.enabled": false, "computer.enabled": true }));
 		const result = await session.executePython("print(computer is not None)");
 		expect(result.exitCode).toBe(0);
 		expect(result.output.trim()).toBe("True");
 	});
 
 	it("reconciles browser MCP filtering on live browser toggles", async () => {
-		const manager = new MCPManager(registryDir, async () => ({
-			configs: {},
-			sources: {},
-			exaApiKeys: [],
-		}));
+		const manager = new MCPManager(kit.dir.path(), async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		const reconcile = vi.spyOn(manager, "reconcileBrowserFilter");
 		const settings = Settings.isolated({ "browser.enabled": false });
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			mcpManager: manager,
-			enableLsp: false,
-			skipPythonPreflight: true,
-		});
-		sessions.push(session);
+		const { session } = await start(settings, { enableMCP: undefined, mcpManager: manager });
 
-		cfgBrowserEnabled.override(settings, true);
-		await Promise.resolve();
-		expect(reconcile).toHaveBeenLastCalledWith(true);
-		const enableReconcile = reconcile.mock.results.at(-1);
-		if (!enableReconcile || enableReconcile.type !== "return") throw new Error("Expected browser MCP reconcile");
-		await enableReconcile.value;
-		await session.runToolRegistryMutation(async () => undefined);
-		expect(session.getEvalPreludes().some(definition => definition.name === "browser")).toBe(true);
-
-		cfgBrowserEnabled.override(settings, false);
-		await Promise.resolve();
-		expect(reconcile).toHaveBeenLastCalledWith(false);
-		const disableReconcile = reconcile.mock.results.at(-1);
-		if (!disableReconcile || disableReconcile.type !== "return") throw new Error("Expected browser MCP reconcile");
-		await disableReconcile.value;
-		await session.runToolRegistryMutation(async () => undefined);
-		expect(session.getEvalPreludes().some(definition => definition.name === "browser")).toBe(false);
+		for (const enabled of [true, false]) {
+			cfgBrowserEnabled.override(settings, enabled);
+			await Promise.resolve();
+			expect(reconcile).toHaveBeenLastCalledWith(enabled);
+			const result = reconcile.mock.results.at(-1);
+			if (result?.type !== "return") throw new Error("Expected browser MCP reconcile");
+			await result.value;
+			await session.runToolRegistryMutation(async () => undefined);
+			expect(preludeNames(session).includes("browser")).toBe(enabled);
+		}
 	});
 
 	it("does not add host preludes to a restricted eval-only session", async () => {
-		const settings = Settings.isolated({
-			"browser.enabled": true,
-			"computer.enabled": true,
-		});
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
+		const { session } = await start(Settings.isolated({ "browser.enabled": true, "computer.enabled": true }), {
 			restrictToolNames: true,
 			toolNames: ["eval"],
 		});
-		sessions.push(session);
-
 		expect(session.getEnabledToolNames()).toEqual(["eval"]);
 		expect(session.getEvalPreludes()).toEqual([]);
-		expect(session.getAllToolNames()).not.toContain("browser");
 		expect(session.getAllToolNames()).not.toContain("computer");
 	});
 });

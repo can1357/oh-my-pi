@@ -39,6 +39,7 @@ export const LineMatcher = nativeBindings.LineMatcher ?? missingNativeClass("Lin
 export const LiveWebRtcPeer = nativeBindings.LiveWebRtcPeer ?? missingNativeClass("LiveWebRtcPeer");
 export const MacAppearanceObserver = nativeBindings.MacAppearanceObserver ?? missingNativeClass("MacAppearanceObserver");
 export const MacOSFrontApp = nativeBindings.MacOSFrontApp ?? missingNativeClass("MacOSFrontApp");
+export const MessageCounter = nativeBindings.MessageCounter ?? missingNativeClass("MessageCounter");
 export const NativeOAuthCallback = nativeBindings.NativeOAuthCallback ?? missingNativeClass("NativeOAuthCallback");
 export const PhononTts = nativeBindings.PhononTts ?? missingNativeClass("PhononTts");
 export const PipeStreams = nativeBindings.PipeStreams ?? missingNativeClass("PipeStreams");
@@ -124,7 +125,7 @@ export const isoResolve = nativeBindings.isoResolve ?? missingNativeExport("isoR
 export const isoStart = nativeBindings.isoStart ?? missingNativeExport("isoStart");
 export const isoStop = nativeBindings.isoStop ?? missingNativeExport("isoStop");
 export const killProcessFamily = nativeBindings.killProcessFamily ?? missingNativeExport("killProcessFamily");
-export const listProcessesWithEnv = nativeBindings.listProcessesWithEnv ?? missingNativeExport("listProcessesWithEnv");
+export const listProcessesWithEnvPrefix = nativeBindings.listProcessesWithEnvPrefix ?? missingNativeExport("listProcessesWithEnvPrefix");
 export const listWorkspace = nativeBindings.listWorkspace ?? missingNativeExport("listWorkspace");
 export const macOSAutocorrectWord = nativeBindings.macOSAutocorrectWord ?? missingNativeExport("macOSAutocorrectWord");
 export const macOSCheckSpelling = nativeBindings.macOSCheckSpelling ?? missingNativeExport("macOSCheckSpelling");
@@ -152,6 +153,7 @@ export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("rend
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderSnapcompactPng = nativeBindings.renderSnapcompactPng ?? missingNativeExport("renderSnapcompactPng");
 export const repairHeredocContinuations = nativeBindings.repairHeredocContinuations ?? missingNativeExport("repairHeredocContinuations");
+export const resolveSnapcompactFont = nativeBindings.resolveSnapcompactFont ?? missingNativeExport("resolveSnapcompactFont");
 export const restoreConsoleInputMode = nativeBindings.restoreConsoleInputMode ?? missingNativeExport("restoreConsoleInputMode");
 export const runShellMain = nativeBindings.runShellMain ?? missingNativeExport("runShellMain");
 export const search = nativeBindings.search ?? missingNativeExport("search");
@@ -159,7 +161,7 @@ export const setHangulCompatJamoWidthOverride = nativeBindings.setHangulCompatJa
 export const shellBuiltins = nativeBindings.shellBuiltins ?? missingNativeExport("shellBuiltins");
 export const shellReservedCommandNames = nativeBindings.shellReservedCommandNames ?? missingNativeExport("shellReservedCommandNames");
 export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExport("sliceWithWidth");
-export const snapcompactSupportedChars = nativeBindings.snapcompactSupportedChars ?? missingNativeExport("snapcompactSupportedChars");
+export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");
@@ -232,6 +234,12 @@ export const Encoding = {
 	DeepSeekV3: "DeepSeekV3",
 	KimiK2: "KimiK2",
 	Glm5: "Glm5",
+	Qwen2: "Qwen2",
+	MiniMax: "MiniMax",
+	Llama4: "Llama4",
+	Gemma3: "Gemma3",
+	Gemma4: "Gemma4",
+	Gemini4: "Gemini4",
 	Jev: "Jev",
 };
 export const FileType = {
@@ -336,6 +344,13 @@ export const ShellSpeechOp = {
 	Voices: "voices",
 	Speak: "speak",
 	Cancel: "cancel",
+};
+export const ThinkingReplay = {
+	Native: 0,
+	Text: 1,
+	Dropped: 2,
+	Demoted: 3,
+	SignatureGated: 4,
 };
 export const TranscriptRecordKind = {
 	User: "user",

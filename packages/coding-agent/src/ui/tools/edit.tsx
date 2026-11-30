@@ -26,6 +26,7 @@ import {
 	type EditMode,
 	type EditToolDetails,
 	type EditToolPerFileResult,
+	inspectionFileEntries,
 	type Operation,
 	type PerFileDiffPreview,
 } from "../../tools/details/edit";
@@ -240,19 +241,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			const inspection = editInspect(mode, JSON.stringify({ input }));
-			const entries = new Map<string, FileEntry>();
-			for (const path of inspection.paths) entries.set(path, { path });
-			for (const intent of inspection.fileOps) {
-				const entry = entries.get(intent.path) ?? { path: intent.path };
-				if (intent.kind === "delete") entry.op = "delete";
-				else if (intent.kind === "move") {
-					entry.op = "update";
-					entry.rename = intent.to;
-				}
-				entries.set(intent.path, entry);
-			}
-			inspected = { mode, input, entries: [...entries.values()] };
+			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -647,6 +636,8 @@ function fileParts(
 	const link = line ? { ...paths, line } : paths;
 
 	const body: JSXNode[] = [];
+	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
+	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (isError) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
@@ -660,8 +651,12 @@ function fileParts(
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 
-	// Terminal: a delete or move-only result is one status row; anything else a card.
-	const inline = !isError && !details?.diff && !details?.diagnostics && (op === "delete" || rename !== undefined);
+	const inline =
+		!isError &&
+		!checkoutNotice &&
+		!details?.diff &&
+		!details?.diagnostics &&
+		(op === "delete" || rename !== undefined);
 	let card: EditCard;
 	if (inline) {
 		card = {
@@ -676,6 +671,7 @@ function fileParts(
 		};
 	} else {
 		const parts: EditBodyPart[] = [];
+		if (checkoutNotice) parts.push({ k: "note", text: checkoutNotice });
 		const headerDiff = isError ? undefined : details?.diff || previewDiff;
 		if (isError) {
 			if (errorText) parts.push({ k: "error", text: errorText });

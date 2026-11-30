@@ -42,6 +42,75 @@ export function noStoreErrorResponse(status: number, type: string, message: stri
 	return new Response(JSON.stringify({ error: { type, message } }), { status, headers: NO_STORE_JSON_HEADERS });
 }
 
+/**
+ * Reads a gateway request's JSON body, answering a client abort (before or after the read) with a 499
+ * and malformed JSON with a 400, both shaped by the route's own `errorResponse` envelope.
+ */
+export async function readGatewayJsonBody(
+	req: Request,
+	signal: AbortSignal,
+	errorResponse: (status: number, type: string, message: string) => Response,
+): Promise<{ body: unknown } | Response> {
+	if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
+	let body: unknown;
+	try {
+		body = await req.json();
+	} catch (error) {
+		if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
+		return errorResponse(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
+	}
+	if (signal.aborted) return errorResponse(499, "request_aborted", "client closed request");
+	return { body };
+}
+
+/** Per-request state every JSON gateway route starts from. */
+export interface GatewayJsonRequest {
+	startedAt: number;
+	requestId: string;
+	/** Mirrors the client's abort; routes hand its signal upstream. */
+	controller: AbortController;
+	/** The route's 499 answer for a client that went away. */
+	aborted: () => Response;
+	body: unknown;
+}
+
+/**
+ * An `AbortController` that follows the inbound request's abort signal. Routes
+ * abort it themselves when the response body is cancelled mid-stream, which
+ * `req.signal` alone does not observe.
+ */
+export function mirrorRequestAbort(req: Request): AbortController {
+	const controller = new AbortController();
+	if (req.signal.aborted) {
+		controller.abort(req.signal.reason);
+	} else {
+		req.signal.addEventListener("abort", () => controller.abort(req.signal.reason), { once: true });
+	}
+	return controller;
+}
+
+/**
+ * Starts a JSON gateway request: stamps its start time and id, mirrors the client abort, and reads the
+ * body. Resolves the error response to send instead when the client left or the JSON is malformed.
+ */
+export async function beginGatewayJsonRequest(
+	req: Request,
+	errorResponse: (status: number, type: string, message: string) => Response,
+): Promise<GatewayJsonRequest | Response> {
+	const startedAt = performance.now();
+	const requestId = crypto.randomUUID();
+	const controller = mirrorRequestAbort(req);
+	const read = await readGatewayJsonBody(req, controller.signal, errorResponse);
+	if (read instanceof Response) return read;
+	return {
+		startedAt,
+		requestId,
+		controller,
+		aborted: () => errorResponse(499, "request_aborted", "client closed request"),
+		body: read.body,
+	};
+}
+
 /** OpenAI wire error body: `{ error: { message, type } }`. */
 export function openAIErrorResponse(status: number, type: string, message: string): Response {
 	return new Response(JSON.stringify({ error: { message, type } }), {

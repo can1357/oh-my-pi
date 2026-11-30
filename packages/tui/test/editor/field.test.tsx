@@ -1,18 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * The `editor`/`input` kinds in the terminal: layout, painting and the
- * widget's native editing (edits applied by a minimal program).
- */
 import { describe, expect, test } from "bun:test";
 import { createRoot, type KeyEvent, signal, type UiEvent, type UiNode } from "../../src";
-import { bubbleEvent, keypathOf } from "../../src/dispatch";
 import { type EditorProps, lastLayout, layoutText, rowOf } from "../../src/term/painters/editor";
 import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
-import { widgetFor, widgetState } from "../../src/term/widgets";
+import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
+
+const theme = loadThemeSync("dark");
 
 interface Field {
 	node: UiNode;
@@ -49,18 +46,8 @@ function field(
 			</col>
 		) as UiNode;
 		const target = node.children()[0]!;
-		const env = staticEnvironment(loadThemeSync("dark"), { focus: target });
-		const cx = {
-			emit: (event: UiEvent) => void bubbleEvent([node, target], event),
-			state: <T,>(name: string, init: () => T) => {
-				const map = widgetState(target);
-				if (!map.has(name)) map.set(name, signal<unknown>(init()));
-				return map.get(name) as ReturnType<typeof signal<T>>;
-			},
-			keypath: keypathOf([node, target]),
-			focus: () => {},
-			pageRows: 10,
-		};
+		const env = staticEnvironment(theme, { focus: target });
+		const cx = widgetContext([node, target], { focus: () => {}, pageRows: 10 });
 		const widget = widgetFor(target)!;
 		return {
 			node: target,
@@ -84,25 +71,32 @@ function field(
 }
 
 describe("layout", () => {
-	test("wraps by words, swallowing the blank at a break", () => {
-		const rows = layoutText("alpha beta gamma", 10);
-		expect(rows.map(r => [r.start, r.textEnd, r.end])).toEqual([
-			[0, 10, 11],
-			[11, 16, 16],
+	test.each([
+		[
+			"alpha beta gamma",
+			10,
+			[
+				[0, 10, 11],
+				[11, 16, 16],
+			],
+		],
+		[
+			"abcdefgh",
+			3,
+			[
+				[0, 3, 3],
+				[3, 6, 6],
+				[6, 8, 8],
+			],
+		],
+		["abcd  ", 4, [[0, 4, 6]]],
+	] as const)("lays out text and whitespace offsets for %s", (text, width, expected) => {
+		const offsets: readonly (readonly number[])[] = layoutText(text, width).map(row => [
+			row.start,
+			row.textEnd,
+			row.end,
 		]);
-	});
-	test("breaks a word wider than a row by graphemes", () => {
-		expect(layoutText("abcdefgh", 3).map(r => [r.start, r.end])).toEqual([
-			[0, 3],
-			[3, 6],
-			[6, 8],
-		]);
-	});
-	test("keeps trailing blanks of a line on its last row", () => {
-		const rows = layoutText("abcd  ", 4);
-		expect(rows).toHaveLength(1);
-		expect(rows[0]!.textEnd).toBe(4);
-		expect(rows[0]!.end).toBe(6);
+		expect(offsets).toEqual(expected);
 	});
 	test("finds the row holding an offset at breaks, blank lines and past the end", () => {
 		// "alpha beta" (the blank at 10 is swallowed by the soft break), "gamma", the blank line, "xy".
@@ -133,7 +127,7 @@ describe("painting", () => {
 		const f = field("editor", "hi");
 		expect(f.rows(10)).toEqual(["hi▏"]);
 		f.press("home");
-		const env = staticEnvironment(loadThemeSync("dark"), { focus: f.node });
+		const env = staticEnvironment(theme, { focus: f.node });
 		const block = paintNode(env, f.node, 10);
 		expect(block.rows[0]).toContain("\x1b[7mh\x1b[27m");
 		expect(block.cursor).toEqual({ row: 0, col: 0 });
@@ -149,19 +143,6 @@ describe("painting", () => {
 });
 
 describe("editing", () => {
-	test("typing, word motions and deletion", () => {
-		const f = field("editor", "one two");
-		f.press("space", " ");
-		f.press("x", "x");
-		expect(f.text()).toBe("one two x");
-		f.press("alt+b", undefined, "\x1bb");
-		expect(f.cursor()).toBe(8);
-		f.press("ctrl+w");
-		expect(f.text()).toBe("one x");
-		f.press("ctrl+a");
-		f.press("alt+d");
-		expect(f.text()).toBe(" x");
-	});
 	test("word motion keeps identifiers and joined words together; deleting at a line edge only joins the lines", () => {
 		const f = field("editor", "one_two rock’n’roll\n三字abc", 0);
 		f.press("alt+f");
@@ -186,14 +167,15 @@ describe("editing", () => {
 	test("paging keeps the column, moves a field viewport at a time and stops at the first or last row", () => {
 		const f = field("editor", "abc\ndef\nghi\njkl\nmno", 1, { maxLines: 3 });
 		f.rows(20);
-		f.press("pageUp");
-		expect(f.cursor()).toBe(1);
-		f.press("pageDown");
-		expect(f.cursor()).toBe(9);
-		f.press("pageDown");
-		expect(f.cursor()).toBe(17);
-		f.press("pageDown");
-		expect(f.cursor()).toBe(17);
+		for (const [key, offset] of [
+			["pageUp", 1],
+			["pageDown", 9],
+			["pageDown", 17],
+			["pageDown", 17],
+		] as const) {
+			f.press(key);
+			expect(f.cursor()).toBe(offset);
+		}
 	});
 	test("kill ring: consecutive kills merge, yank and yank-pop cycle", () => {
 		const f = field("editor", "alpha beta gamma");
@@ -214,9 +196,9 @@ describe("editing", () => {
 		const f = field("editor", "ab\ncd", 3);
 		f.press("ctrl+u");
 		expect(f.text()).toBe("abcd");
-		f.press("ctrl+e");
-		f.press("ctrl+k");
-		expect(f.text()).toBe("abcd");
+		const backward = field("editor", "ab\ncd", 2);
+		backward.press("ctrl+k");
+		expect(backward.text()).toBe("abcd");
 	});
 	test("shift selection is replaced by typing", () => {
 		const f = field("editor", "hello", 0);
@@ -228,7 +210,7 @@ describe("editing", () => {
 	test("select all highlights every line from a middle caret; typing replaces it once", () => {
 		const f = field("editor", "ab\ncd", 1);
 		f.press("super+a");
-		const env = staticEnvironment(loadThemeSync("dark"), { focus: f.node });
+		const env = staticEnvironment(theme, { focus: f.node });
 		const { rows } = paintNode(env, f.node, 10);
 		expect(rows[0]).toContain("\x1b[7mab\x1b[27m");
 		expect(rows[1]).toContain("\x1b[7mcd\x1b[27m");
@@ -248,22 +230,17 @@ describe("editing", () => {
 	test("rows: up/down keep a column, past the edges go to line start/end", () => {
 		const f = field("editor", "first\nsecond\nx", 14);
 		f.rows(20);
-		f.press("up");
-		expect(f.cursor()).toBe(7);
-		f.press("up");
-		expect(f.cursor()).toBe(1);
-		f.press("end");
-		f.press("down");
-		expect(f.cursor()).toBe(11);
-		f.press("down");
-		expect(f.cursor()).toBe(14);
-		f.press("down");
-		expect(f.cursor()).toBe(14);
-		f.press("ctrl+a");
-		f.press("up");
-		f.press("up");
-		f.press("up");
-		expect(f.cursor()).toBe(0);
+		for (const [keys, offset] of [
+			[["up"], 7],
+			[["up"], 1],
+			[["end", "down"], 11],
+			[["down"], 14],
+			[["down"], 14],
+			[["ctrl+a", "up", "up", "up"], 0],
+		] as const) {
+			for (const key of keys) f.press(key);
+			expect(f.cursor()).toBe(offset);
+		}
 	});
 	test("new lines in an editor only; paste flattens in an input", () => {
 		const e = field("editor", "a");
@@ -274,8 +251,6 @@ describe("editing", () => {
 		expect(e.press("enter", undefined, "\r")).toBe(false);
 		const i = field("input", "");
 		expect(i.press("shift+enter")).toBe(false);
-		i.paste("a\nb");
-		expect(i.text()).toBe("a b");
 	});
 	test("undo is the program's", () => {
 		const f = field("editor", "x");

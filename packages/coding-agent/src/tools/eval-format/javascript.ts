@@ -740,6 +740,17 @@ export function formatJavaScriptForDisplay(source: string): string {
 		if (afterForSemicolon) afterForSemicolon = false;
 	}
 
+	/** Emit `source[index, end)` as one value token (string, template, regex, number) and move past it. */
+	function appendValue(end: number): void {
+		prepareToken("value", source[index], end);
+		flushWhitespace();
+		append(source.slice(index, end));
+		index = end;
+		regexAllowed = false;
+		pendingFor = false;
+		lastTokenWasWord = false;
+	}
+
 	while (index < source.length) {
 		const char = source[index];
 		const next = source[index + 1];
@@ -772,36 +783,15 @@ export function formatJavaScriptForDisplay(source: string): string {
 			continue;
 		}
 		if (char === "'" || char === '"') {
-			const end = scanQuoted(source, index);
-			prepareToken("value", char, end);
-			flushWhitespace();
-			append(source.slice(index, end));
-			index = end;
-			regexAllowed = false;
-			pendingFor = false;
-			lastTokenWasWord = false;
+			appendValue(scanQuoted(source, index));
 			continue;
 		}
 		if (char === "`") {
-			const end = scanTemplate(source, index);
-			prepareToken("value", char, end);
-			flushWhitespace();
-			append(source.slice(index, end));
-			index = end;
-			regexAllowed = false;
-			pendingFor = false;
-			lastTokenWasWord = false;
+			appendValue(scanTemplate(source, index));
 			continue;
 		}
 		if (char === "/" && regexAllowed) {
-			const end = scanRegex(source, index);
-			prepareToken("value", char, end);
-			flushWhitespace();
-			append(source.slice(index, end));
-			index = end;
-			regexAllowed = false;
-			pendingFor = false;
-			lastTokenWasWord = false;
+			appendValue(scanRegex(source, index));
 			continue;
 		}
 		if (isIdentifierStart(char)) {
@@ -819,14 +809,7 @@ export function formatJavaScriptForDisplay(source: string): string {
 			continue;
 		}
 		if (char >= "0" && char <= "9") {
-			const end = scanNumber(source, index);
-			prepareToken("value", char, end);
-			flushWhitespace();
-			append(source.slice(index, end));
-			index = end;
-			regexAllowed = false;
-			pendingFor = false;
-			lastTokenWasWord = false;
+			appendValue(scanNumber(source, index));
 			continue;
 		}
 		if (char === "{") {

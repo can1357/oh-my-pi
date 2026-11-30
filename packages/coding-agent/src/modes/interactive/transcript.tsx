@@ -29,20 +29,22 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
+	TranscriptBlock as PresentedTranscriptBlock,
+	TranscriptEvent,
 	TranscriptPresentation,
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
+import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
-import { TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
+import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
 import { isWaitingPollDetails } from "../../tools/details/wait";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
@@ -59,6 +61,7 @@ import type { ToolCommandMounted } from "../../ui/tools/tool-command";
 import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/shell";
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
+import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -72,6 +75,7 @@ import {
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
 	AssistantView,
@@ -85,7 +89,8 @@ import type {
 /** The view's display flags, as signals every block reads. */
 export interface DisplayFlags {
 	readonly toolOutputExpanded: Signal<boolean>;
-	readonly hideToolActivity: Signal<boolean>;
+	/** `display.toolActivity`. */
+	readonly toolActivity: Signal<ToolActivityMode>;
 	/** Thinking hidden (the effective state: the setting, or thinking off with nothing to reveal). */
 	readonly hideThinking: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
@@ -127,6 +132,8 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
 }
@@ -306,7 +313,7 @@ export class TranscriptPresenter {
 			figureCell: display.figureCell,
 			figureRows: display.figureRows,
 			embedHost: { cwd: () => sessionManager.getCwd(), capturePage },
-			showToolResultImages: () => !display.hideToolActivity(),
+			showToolResultImages: () => display.toolActivity() !== "hidden",
 			tableCharts: display.tableCharts,
 			toolResultMedia: signals.toolResultMedia,
 			linkTargets: signals.linkTargets,
@@ -318,6 +325,7 @@ export class TranscriptPresenter {
 			turnUsage: signals.turnUsage,
 			rewound: signals.rewound,
 			thinkingRate,
+			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
 			textRenderers: () => {
 				this.#rendererRevision();
@@ -407,7 +415,7 @@ export class TranscriptPresenter {
 							presentation={presentation}
 							expanded={fold.expanded}
 							onToggle={fold.toggle}
-							activityVisible={() => !display.hideToolActivity()}
+							activityVisible={() => display.toolActivity() !== "hidden"}
 							packed={packed}
 						>
 							{face.face({ expanded: fold.expanded, onToggle: expanded => fold.toggle(!expanded) })}
@@ -417,9 +425,48 @@ export class TranscriptPresenter {
 			: face.face;
 		const own = face.compact;
 		const compact = presented ? (own ? () => packed() || own() : packed) : own;
-		const block = this.#mount(factory, { before: options?.before, ...(compact ? { compact } : {}) });
+		const block = this.#mount(factory, {
+			before: options?.before,
+			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
+			...(compact ? { compact } : {}),
+		});
 		this.register(block, { kind: "message", message });
 		if (!options?.live) this.#settle(block);
+		return block;
+	}
+
+	// ─── Session events ─────────────────────────────────────────────────────
+
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the presenters ask;
+	 * settled at once. `event` keeps its `type` but may change while the block is on screen (a TTSR
+	 * hit merging more rules): its notice and the presenters' answer follow.
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
+		const { display } = this.#host;
+		const id = `${untrack(event).type}:${++nextEventId}`;
+		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
+		const packed = signal(false);
+		const factory = () => {
+			const fold = cardExpansion(display.toolOutputExpanded);
+			const presentation = computed(() => this.presentationOf(presented()));
+			this.#watchPresentation(() => block, presentation);
+			const visible = () => display.toolActivity() !== "hidden";
+			return (
+				<PresentedBlockNode
+					block={presented}
+					presentation={presentation}
+					expanded={fold.expanded}
+					onToggle={fold.toggle}
+					activityVisible={visible}
+					packed={packed}
+				>
+					{eventFace(event, fold, visible)}
+				</PresentedBlockNode>
+			);
+		};
+		const block = this.#mount(factory, { compact: packed });
+		this.#settle(block);
 		return block;
 	}
 
@@ -456,9 +503,11 @@ export class TranscriptPresenter {
 			shellVisualization: display.shellVisualization.peek(),
 			inspectShell: source => presentShellInspector(this.#host.shell, source),
 			mcpMarkdown: display.mcpMarkdown.peek(),
+			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		if (editMode) call.setRenderContext({ editMode });
+		const fleet = spec.name === "task" && builtIn ? this.#host.fleet : undefined;
+		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
@@ -477,7 +526,7 @@ export class TranscriptPresenter {
 				untrack(() => call.setExpanded(value));
 			});
 			effect(() => {
-				const value = !display.hideToolActivity();
+				const value = display.toolActivity() !== "hidden";
 				untrack(() => call.setActivityVisible(value));
 			});
 			effect(() => {
@@ -493,11 +542,13 @@ export class TranscriptPresenter {
 					args: call.facts.args(),
 					...(result ? { result } : {}),
 					isError: result?.isError === true,
+					// What omp's own card draws: a viewport-only Bash card shows its job frames as static
+					// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
 					isPartial: result === undefined || call.facts.partial(),
 				});
 			});
 			effect(() => {
-				const presentation = toolPresentation(answer());
+				const presentation = toolPresentation(answer(), display.toolActivity());
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);
@@ -582,7 +633,7 @@ export class TranscriptPresenter {
 			<SpotlightNotice
 				toolCallId={toolCallId}
 				spotlight={spotlight}
-				hidden={() => this.#host.display.hideToolActivity()}
+				hidden={() => this.#host.display.toolActivity() === "hidden"}
 				onOpen={() => this.#host.openSpotlight?.(spotlight, reduced)}
 			/>
 		);
@@ -602,7 +653,7 @@ export class TranscriptPresenter {
 			answers.set(read.id, key);
 			if (last !== undefined && last !== key && untrack(() => this.#host.shell.transcript.retired(block)))
 				this.#oweReplay();
-			return toolPresentation(answer);
+			return toolPresentation(answer, display.toolActivity());
 		});
 		const factory = () => {
 			effect(() => {
@@ -610,7 +661,7 @@ export class TranscriptPresenter {
 				untrack(() => group.setExpanded(value));
 			});
 			effect(() => {
-				const value = !display.hideToolActivity();
+				const value = display.toolActivity() !== "hidden";
 				untrack(() => group.setActivityVisible(value));
 			});
 			effect(() => {
@@ -626,7 +677,7 @@ export class TranscriptPresenter {
 		const pending: PendingTool = {
 			block,
 			group,
-			updateArgs: (args, id) => group.updateArgs(isRecord(args) ? args : {}, id),
+			updateArgs: (args, id, timestamp) => group.updateArgs(isRecord(args) ? args : {}, id, timestamp),
 			updateStreamPreview: () => {},
 			updateResult: (result, partial, id) => {
 				group.updateResult(result as ReadResult, partial, id);
@@ -725,7 +776,7 @@ export class TranscriptPresenter {
 				presentation={presentation}
 				expanded={run.expanded}
 				onToggle={collapsed => run.toggle(collapsed)}
-				activityVisible={() => !display.hideToolActivity()}
+				activityVisible={() => display.toolActivity() !== "hidden"}
 				{...(packed ? { packed } : {})}
 			>
 				<ExecRunBlock run={run} />
@@ -783,9 +834,41 @@ function PresentedBlockNode(props: {
 	);
 }
 
-/** A presenters' answer as a tool card's presentation (a string label or row loses its control sequences). */
-function toolPresentation(answer: TranscriptPresentation): ToolPresentation {
-	if (answer === undefined || answer === "full") return "full";
+/** Event blocks mounted so far: the counter behind their process-unique ids. */
+let nextEventId = 0;
+
+/** omp's own notice for `event`, folding with `fold`; a TTSR notice lists the rules `event` has now. */
+function eventFace(
+	event: Accessor<TranscriptEvent>,
+	fold: { readonly expanded: Accessor<boolean>; readonly toggle: (collapsed: boolean) => void },
+	visible: Accessor<boolean>,
+): JSXNode {
+	const first = untrack(event);
+	if (first.type === "todo_reminder")
+		return (
+			<TodoReminder todos={first.todos} attempt={first.attempt} maxAttempts={first.maxAttempts} visible={visible} />
+		);
+	const rules = () => {
+		const current = event();
+		return current.type === "ttsr_triggered" ? current.rules : first.rules;
+	};
+	return (
+		<TtsrNotice
+			rules={rules}
+			expanded={fold.expanded}
+			onToggle={expanded => fold.toggle(!expanded)}
+			visible={visible}
+		/>
+	);
+}
+
+/**
+ * A presenters' answer as a tool card's presentation (a string label or row loses its control
+ * sequences); without an answer the call draws as `display.toolActivity` says.
+ */
+function toolPresentation(answer: TranscriptPresentation, mode: ToolActivityMode): ToolPresentation {
+	if (answer === undefined) return mode === "concise" ? "concise" : "full";
+	if (answer === "full") return "full";
 	if (answer === "hidden" || answer === "compact") return answer;
 	const { label, rows } = answer.compact;
 	return {
@@ -809,7 +892,7 @@ function textOf(message: AssistantMessage | undefined): string {
  * How long a live `todo` result keeps its card live for its completion strike: at most the strike's
  * frames plus one from the list's first paint, which lands a frame later.
  */
-const TODO_STRIKE_HOLD_MS = (TODO_STRIKE_TOTAL_FRAMES + 2) * SPINNER_INTERVAL_MS;
+const TODO_STRIKE_HOLD_MS = (TODO_STRIKE_TOTAL_FRAMES + 2) * TODO_STRIKE_FRAME_MS;
 
 /** Whether a final `todo` result completed tasks (its card strikes them through). */
 function completesTasks(result: ToolCallResult): boolean {
