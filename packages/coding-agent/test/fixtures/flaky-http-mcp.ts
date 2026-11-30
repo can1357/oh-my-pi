@@ -1,10 +1,9 @@
 #!/usr/bin/env bun
 /**
  * Test fixture: a minimal Streamable HTTP MCP server whose availability can be
- * flipped. While "down" it closes its GET SSE streams (the client sees the
- * transport end, like a process restart) and answers every request with 503;
- * back "up" it is a fresh generation with new session ids, like a server that
- * has just been redeployed.
+ * flipped. While "down" it closes its GET SSE streams and answers every request
+ * with 503; back "up" it is a fresh generation that has forgotten every session
+ * (404 for their ids), like a server that has just been redeployed.
  *
  * Doubles as the manual reproduction for the reconnect schedule. Standalone:
  *
@@ -39,6 +38,8 @@ export function startFlakyHttpMcpServer(
 	const log = options.log ?? (() => {});
 	const state = { down: false, generation: 1, initializes: 0, refusals: 0 };
 	const closeStream = new Set<() => void>();
+	/** Session ids the current generation knows. */
+	const sessions = new Set<string>();
 
 	const server = Bun.serve({
 		port: options.port ?? 0,
@@ -62,6 +63,10 @@ export function startFlakyHttpMcpServer(
 			}
 			if (options.authorization && request.headers.get("Authorization") !== options.authorization()) {
 				return new Response("unauthorized", { status: 401 });
+			}
+			const session = request.headers.get("Mcp-Session-Id");
+			if (session !== null && !sessions.has(session)) {
+				return new Response("Session not found", { status: 404 });
 			}
 			if (request.method === "GET") {
 				let close = () => {};
@@ -91,10 +96,13 @@ export function startFlakyHttpMcpServer(
 
 			const message = (await request.json()) as { id?: number | string; method: string };
 			if (message.id === undefined) return new Response(null, { status: 202 });
+			let sessionId = session;
 			let result: unknown = {};
 			switch (message.method) {
 				case "initialize":
 					state.initializes += 1;
+					sessionId = `g${state.generation}-${state.initializes}`;
+					sessions.add(sessionId);
 					log(`initialize #${state.initializes} (generation ${state.generation})`);
 					result = {
 						protocolVersion: "2025-11-25",
@@ -119,7 +127,7 @@ export function startFlakyHttpMcpServer(
 			}
 			return Response.json(
 				{ jsonrpc: "2.0", id: message.id, result },
-				{ headers: { "Mcp-Session-Id": `g${state.generation}-${state.initializes}` } },
+				sessionId === null ? undefined : { headers: { "Mcp-Session-Id": sessionId } },
 			);
 		},
 	});
@@ -137,6 +145,7 @@ export function startFlakyHttpMcpServer(
 			log("DOWN");
 		} else {
 			state.generation += 1;
+			sessions.clear();
 			log(`UP as generation ${state.generation}`);
 		}
 	}

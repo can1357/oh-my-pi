@@ -185,7 +185,7 @@ describe("unfolded agents", () => {
 			expect(byRole(row, "omp.agent.out").length).toBe(1);
 			const acts = byRole(row, "omp.agent.acts")[0]!;
 			expect(clicks(acts)).toEqual([
-				"agent.steer=UxPhone",
+				"tray.open=UxPhone",
 				"tray.stop=UxPhone",
 				"tray.kill=UxPhone",
 				"agent.fold=UxPhone",
@@ -325,6 +325,40 @@ describe("receipts", () => {
 		// Settled already: a later change records nothing more.
 		jobs.set([...jobs.manager.getAllJobs()]);
 		expect(rows.length).toBe(1);
+	});
+
+	it("say what the report leads with, as plain text, and count only the run's own edits", () => {
+		const report = (body: string) =>
+			`<task-result id="UxMenus" agent="task" status="completed" duration="1m">\n<output>\n${body}\n</output>\n</task-result>`;
+		const tools = [{ tool: "edit", args: "a.rs", added: 10, removed: 2, endMs: 1 }];
+		const session = (recentTools: AgentProgress["recentTools"]): ObservableSession => ({
+			id: "UxMenus",
+			kind: "subagent",
+			label: "UxMenus",
+			status: "completed",
+			lastUpdate: 0,
+			progress: progress("UxMenus", { status: "completed", recentTools, recentOutput: ["Nothing is committed."] }),
+		});
+		const sessions = new Map([["UxMenus", session(tools)]]);
+		const run = (id: string, status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job(id, status, { type: "task", agentId: "UxMenus", ...extra });
+		const jobs = jobManager([run("task-1", "running")]);
+		const { rows } = fleet({ sessions, jobs: () => jobs.manager });
+		jobs.set([
+			run("task-1", "completed", {
+				resultText: report(
+					"## Summary\n\n- **Gave** git menus visible row actions (`menus.rs`).\n- Rendered goldens.",
+				),
+			}),
+		]);
+		sessions.set("UxMenus", session([...tools, { tool: "edit", args: "b.rs", added: 3, removed: 1, endMs: 2 }]));
+		jobs.set([run("task-2", "running")]);
+		jobs.set([run("task-2", "completed", { resultText: report("Done: the menus golden is green.") })]);
+		const receipts = rows.map(row => row.details as FleetReceiptDetails);
+		expect(receipts.map(({ summary, added, removed }) => ({ summary, added, removed }))).toEqual([
+			{ summary: "Gave git menus visible row actions (menus.rs).", added: 10, removed: 2 },
+			{ summary: "Done: the menus golden is green.", added: 3, removed: 1 },
+		]);
 	});
 
 	it("record none where the tray is not drawn", () => {
