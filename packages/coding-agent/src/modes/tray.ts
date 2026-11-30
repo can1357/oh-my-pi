@@ -1428,6 +1428,8 @@ export interface TrayHost {
 	main(): TrayMain;
 	/** Focus agent `id`'s session, as the hub's Open transcript does. */
 	focusAgent(id: string): void;
+	/** Open the agent hub, as the HUD pill's agents segment does (`agents.open` on the tray). */
+	showAgentHub(): void;
 	/** The jobs sheet, on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
 	/** Address the composer's draft to agent `id` and focus it (Steer). */
@@ -1614,6 +1616,9 @@ export class TrayFeed {
 				return;
 			case "jobs.open":
 				this.#host.showJobsSheet();
+				return;
+			case "agents.open":
+				this.#host.showAgentHub();
 				return;
 		}
 	}
