@@ -100,7 +100,7 @@ Modern mode:
 - Responses are JSON or an SSE stream ending with the response. `subscriptions/listen` is a POST whose stream stays open. Closing the stream is the cancellation.
 - No session id, GET stream, DELETE or `Last-Event-ID`.
 
-Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close.
+Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close. A GET answered with 405, another error status or a body that is not `text/event-stream` runs without a listener; a listener stream that ends without a resumable event id is dropped while the session stays open. Session loss is a 404 on a POST that carried the session id.
 
 Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport does not refresh credentials: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
 

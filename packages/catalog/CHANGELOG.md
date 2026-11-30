@@ -5,8 +5,13 @@
 ### Added
 
 - Added Verda Inference provider: `/login verda` or `VERDA_INFERENCE_API_KEY`, with Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017 ([#19496](https://github.com/can1357/oh-my-pi/pull/19496) by [@EzgiTastan](https://github.com/EzgiTastan))
+- Local text counts now use Google’s published tokenizers for supported Gemini 2.0–3.5 models, Gemma 3 270M/1B/4B/12B/27B, and Gemma 4 E4B.
+- Gemini 4 Argon, Hydrogen, Carbon and Neon (and their effort variants) now count tokens with the local `gemini4` tokenizer, reconstructed from billed usage. `-fast` variants keep the existing fallback.
+- Local text counts for Xiaomi MiMo V2.x, MiniMax M1–M3.x, Meta Muse Spark, Wonder, Ember and Glimmer, and Llama 4 now use the models' published tokenizers instead of the OpenAI fallback.
 
 ### Fixed
+
+- Bundled intelligence scores and speeds now match the current catalog: rows that kept scores from an earlier intelligence index (such as OpenRouter's and Vercel AI Gateway's Claude Fable 5.1) take the current ones, and output speeds are filled again.
 
 - Fixed LiteLLM discovery inventing a generic effort ladder: models now offer exactly the levels a deployment declares in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 

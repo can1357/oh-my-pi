@@ -20,7 +20,7 @@ pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
 	if let Some(e) = word(units, pos) {
 		return contraction_end(units, e);
 	}
-	if let Some(e) = digits_end(units, pos) {
+	if let Some(e) = digits_end(units, pos, 3) {
 		return e;
 	}
 	if let Some(e) = punct_end(units, pos, true) {

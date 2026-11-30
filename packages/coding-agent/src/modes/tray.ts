@@ -307,9 +307,10 @@ const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 /**
  * The first line of model-written markdown that says something, as plain
  * text: fences and rules skipped, quote, heading and list markers dropped,
- * inline markup stripped. Empty when no line has text.
+ * inline markup stripped. Empty when no line has text. The tray's outcome
+ * lines and the fleet's receipts ({@link FleetThreads}) read through it.
  */
-function plainLine(lines: readonly string[]): string {
+export function plainLine(lines: readonly string[]): string {
 	for (const raw of lines) {
 		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
 		const text = raw
@@ -1427,6 +1428,8 @@ export interface TrayHost {
 	main(): TrayMain;
 	/** Focus agent `id`'s session, as the hub's Open transcript does. */
 	focusAgent(id: string): void;
+	/** Open the agent hub, as the HUD pill's agents segment does (`agents.open` on the tray). */
+	showAgentHub(): void;
 	/** The jobs sheet, on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
 	/** Address the composer's draft to agent `id` and focus it (Steer). */
@@ -1613,6 +1616,9 @@ export class TrayFeed {
 				return;
 			case "jobs.open":
 				this.#host.showJobsSheet();
+				return;
+			case "agents.open":
+				this.#host.showAgentHub();
 				return;
 		}
 	}

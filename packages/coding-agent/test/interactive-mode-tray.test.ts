@@ -592,7 +592,7 @@ describe("InteractiveMode tray", () => {
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
 		const quiet = trayOf();
-		expect(quiet.p).toEqual({ role: "omp.tray", quiet: true, main: "idle" });
+		expect(quiet.p).toEqual({ role: "omp.tray", hub: true, quiet: true, main: "idle" });
 		// Nothing grouped: each finished agent is its own card, in spawn order, no done card.
 		const cards = children(quiet);
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual(["agent:TrayScan", "agent:TrayOld"]);
