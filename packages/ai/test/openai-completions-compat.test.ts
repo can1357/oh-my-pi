@@ -344,13 +344,9 @@ describe("openai-completions compatibility", () => {
 			],
 		});
 		const replayedIds = async (sourceModel: string) => {
-			const payload = await captureOpenAICompletionsPayload(gateway, replayFrom(sourceModel));
-			const messages = getPayloadMessages(payload);
-			const callIds = messages.flatMap(message => {
-				const toolCalls = message.tool_calls;
-				return Array.isArray(toolCalls) ? toolCalls.map(call => toObject(call)?.id) : [];
-			});
-			const resultIds = messages.flatMap(message => (message.role === "tool" ? [message.tool_call_id] : []));
+			const payload = await capturePayload(gateway, replayFrom(sourceModel));
+			const callIds = payload.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []);
+			const resultIds = payload.messages.flatMap(message => (message.role === "tool" ? [message.tool_call_id] : []));
 			return { callIds, resultIds };
 		};
 
