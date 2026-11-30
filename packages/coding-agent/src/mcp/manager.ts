@@ -2169,19 +2169,24 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Discover the server again and replace everything memoized from it: tools
-	 * now, resources and prompts in the background. The server is not ready
-	 * while this runs, and stays so when it fails.
+	 * now, resources and prompts in the background through the returned
+	 * `catalog`, which never rejects. The server is not ready while the tools
+	 * reload, and stays so when it fails.
 	 */
-	async #reloadServer(name: string, connection: HostedMCPConnection, signal?: AbortSignal): Promise<void> {
+	async #reloadServer(
+		name: string,
+		connection: HostedMCPConnection,
+		signal?: AbortSignal,
+	): Promise<{ catalog: Promise<void> }> {
 		this.#ready.delete(name);
 		await discoverServer(connection, { signal });
 		const serverTools = await listTools(connection, { signal });
-		if (this.#connections.get(name) !== connection) return;
+		if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
 		this.#publishServerTools(name, connection, serverTools);
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
-		void this.#loadServerResourcesAndPrompts(name, connection);
+		return { catalog: this.#loadServerResourcesAndPrompts(name, connection) };
 	}
 
 	/** Register `serverTools` as what `name` offers on its current attachment; the server is ready from here. */
@@ -2237,7 +2242,9 @@ export class MCPManager implements MCPManagerApi {
 	 * The link took a new attachment (the host was replaced, a credential
 	 * refresh or a reconnect retargeted it): what the server offers may differ,
 	 * so reload it, unless a reconnect in flight does. The returned promise
-	 * settles with that reload, which is what the link counts as the recovery.
+	 * settles with that reload and the catalog load it starts, which is what
+	 * the link counts as the recovery: a listing refused on refreshed
+	 * credentials ends it instead of refreshing them again.
 	 */
 	#linkReattached(name: string, change: HostLinkReattach): Promise<void> | undefined {
 		const connection = this.#connections.get(name);
@@ -2253,9 +2260,11 @@ export class MCPManager implements MCPManagerApi {
 		}
 		logger.debug("MCP host link re-attached", { path: `mcp:${name}` });
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
+		let catalog: Promise<void> = Promise.resolve();
 		const reload: Promise<void> = this.#reloadServer(name, connection, signal)
 			.then(
-				() => {
+				loaded => {
+					catalog = loaded.catalog;
 					if (this.#ready.has(name)) this.#emitConnectionStatus({ type: "connected", serverName: name });
 				},
 				error => {
@@ -2269,7 +2278,7 @@ export class MCPManager implements MCPManagerApi {
 				if (this.#pendingReloads.get(name) === reload) this.#pendingReloads.delete(name);
 			});
 		this.#pendingReloads.set(name, reload);
-		return reload;
+		return reload.then(() => catalog);
 	}
 
 	/** Wire a stored connection's link: one reconnect when the link cannot re-attach by itself. */
