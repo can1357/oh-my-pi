@@ -7,6 +7,7 @@
  * Addon-free (only the preset tables), so CLI help text can format keys
  * without loading the native addon.
  */
+import type { SymbolSet } from "./contract";
 import type { SymbolPreset } from "./schema";
 import { presetSymbols } from "./symbols";
 
@@ -14,6 +15,13 @@ import { presetSymbols } from "./symbols";
 export interface KeyStyle {
 	readonly preset: SymbolPreset;
 	readonly platform: NodeJS.Platform;
+	/** The glyphs keys draw from, a theme's with its overrides applied; the preset's own table when unset. */
+	readonly symbols?: SymbolSet;
+}
+
+/** The key style a theme draws: its glyphs (overrides included) on `platform`. */
+export function keyStyleOf(symbols: SymbolSet, platform: NodeJS.Platform): KeyStyle {
+	return { preset: symbols.preset, platform, symbols };
 }
 
 /** Modifiers in display order (⌃⌥⇧⌘, as macOS menus list them). */
@@ -62,6 +70,11 @@ function modifierSymbol(modifier: string, mac: boolean): string {
 	return modifier === "shift" ? "key.shift" : `key.${modifier}${mac ? "Mac" : ""}`;
 }
 
+/** The glyph of symbol `key` in `style`; "" when the table has none. */
+function glyph(style: KeyStyle, key: string): string {
+	return style.symbols ? style.symbols.symbol(key) : (presetSymbols(style.preset)[key] ?? "");
+}
+
 /** A chord's parts: modifiers then the key; a trailing `+` is the plus key itself (`+`, `ctrl++`). */
 function chordParts(key: string): string[] {
 	return key.endsWith("+") ? [...key.slice(0, -1).split("+").slice(0, -1), "+"] : key.split("+");
@@ -78,7 +91,6 @@ function chordParts(key: string): string[] {
  * capitalized (`f5` → `F5`).
  */
 export function formatKey(key: string, style: KeyStyle): string {
-	const symbols = presetSymbols(style.preset);
 	const mac = style.platform === "darwin";
 	const parts = chordParts(key);
 	const base = parts.pop()!;
@@ -86,12 +98,12 @@ export function formatKey(key: string, style: KeyStyle): string {
 	let out = "";
 	for (const modifier of MODIFIERS) {
 		if (!modifiers.includes(modifier)) continue;
-		const label = symbols[modifierSymbol(modifier, mac)] ?? modifier;
-		out += LETTERS.test(label) ? `${label}+` : label + (symbols["key.joiner"] ?? "");
+		const label = glyph(style, modifierSymbol(modifier, mac)) || modifier;
+		out += LETTERS.test(label) ? `${label}+` : label + glyph(style, "key.joiner");
 	}
 	const lower = base.toLowerCase();
-	if (isModifier(lower)) out += symbols[modifierSymbol(lower, mac)] ?? lower;
-	else if (NAMED_KEYS[lower]) out += symbols[NAMED_KEYS[lower]] ?? lower;
+	if (isModifier(lower)) out += glyph(style, modifierSymbol(lower, mac)) || lower;
+	else if (NAMED_KEYS[lower]) out += glyph(style, NAMED_KEYS[lower]) || lower;
 	else if (WORD_KEYS[lower]) out += WORD_KEYS[lower];
 	else if (base.length === 1) out += parts.length === 0 ? base : base.toUpperCase();
 	else out += base[0]!.toUpperCase() + base.slice(1);
@@ -124,7 +136,7 @@ export function formatKeyCaps(keys: readonly string[], style: KeyStyle): string 
 /** A double tap of `key`: `←←` with glyphs, `Left Left` with words. */
 export function formatKeyTwice(key: string, style: KeyStyle): string {
 	const label = formatKey(key, style);
-	return `${label}${LETTERS.test(label) ? " " : (presetSymbols(style.preset)["key.joiner"] ?? "")}${label}`;
+	return `${label}${LETTERS.test(label) ? " " : glyph(style, "key.joiner")}${label}`;
 }
 
 /** The keycaps of a `kbd` node (`alt+up` → `["alt", "up"]`, `ctrl++` → `["ctrl", "+"]`). */
