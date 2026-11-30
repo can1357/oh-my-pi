@@ -1371,12 +1371,11 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 }
 
 /**
- * omp update sets HOMEBREW_NO_ASK=1 in the brew child's environment, so brew does not stop for confirmation on the
- * upgrade or reinstall. The flag is not passed in argv: Homebrew 5.1.0 defines `--ask` but no `--yes` for upgrade and
- * reinstall, and its option parser rejects unknown options, so an argv `--yes` fails the update before the formula is
- * touched. Current brew (7.0.17) also defines `--yes`, but the environment variable works on both. brew does not prompt
- * on every run: its formula prompt fires only when formulae_ask_prompt_needed? is true (install.rb, 7.0.17: the plan
- * computes dependencies or an upgradeable dependant). Whether that prompt is what hangs #12489 is unverified.
+ * omp update sets HOMEBREW_NO_ASK=1 in the brew child's environment. Homebrew 7.0.17 reads that variable to turn off
+ * its confirmation prompt on upgrade and reinstall. Homebrew 5.1.0 has no HOMEBREW_NO_ASK: it asks only when HOMEBREW_ASK
+ * is set, so the overlay does nothing there. The flag is not passed in argv: 5.1.0 defines `--ask` but no `--yes` for
+ * upgrade and reinstall, and its option parser rejects unknown options. Whether the brew prompt is what hangs #12489 is
+ * unverified.
  */
 export function buildHomebrewUpdateEnv(
 	base: Record<string, string | undefined> = process.env,
