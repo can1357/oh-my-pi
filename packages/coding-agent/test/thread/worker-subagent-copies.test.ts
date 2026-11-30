@@ -3,8 +3,9 @@
  * A real child `AgentSession` homed on a pooled worker (the direct-module entry, wrapped by the heap fixture),
  * watched from main as a focused view watches it, runs bash calls that each print a text of its own, against a
  * scripted OpenAI-compatible server. Near the end of its run a heap snapshot of each thread counts the copies of
- * those texts; once it is parked and its worker has stopped, main's snapshot shows what main keeps of it. Each case
- * has its own timeout, which bounds its waits; the last cases check the test's own setup, teardown and controls.
+ * those texts; once it is parked, its worker still running, a snapshot of each thread shows what each keeps of it,
+ * and once its worker has stopped, main's snapshot shows what main keeps of it. Each case has its own timeout,
+ * which bounds its waits; the last cases check the test's own setup, teardown and controls.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as crypto from "node:crypto";
@@ -633,6 +634,11 @@ function runOptions(): ExecutorOptions {
 
 interface WatchedRun {
 	readonly worker: SubagentWorker;
+	/**
+	 * Let the worker stop once it is idle. The run holds it from the moment its mirror names it, so it outlives the
+	 * child's park until this is called (or teardown runs); a second call does nothing.
+	 */
+	readonly releaseWorker: () => void;
 	readonly output: string;
 	/** The text length of each tool result the model received on its final turn. */
 	readonly resultLengths: readonly number[];
@@ -689,8 +695,9 @@ interface WatchOptions {
  * the final model call in flight), and the run's own end after its final response within `completionMs` when
  * given. Whatever fails, the final response is let go, and a run that fails is aborted. The run is in
  * {@link acquired} from its start, and the release of the watch and the final response is in {@link cleanups}
- * from before the watch starts, for teardown. Its own frame holds the mirror, so nothing here keeps it once it
- * returns.
+ * from before the watch starts, for teardown; the child's worker is held from the moment the mirror names it until
+ * {@link WatchedRun.releaseWorker}, its release in {@link cleanups} too. Its own frame holds the mirror, so nothing
+ * here keeps it once it returns.
  */
 async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promise<WatchedRun> {
 	const server = need("server");
@@ -713,6 +720,8 @@ async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promi
 		const mirror = await mirrorStartup(running);
 		const worker = need("pool").forThread(mirror.home);
 		if (!worker) throw new Error("the child's worker is not in the pool");
+		const releaseWorker = worker.retain();
+		cleanups.add(releaseWorker);
 		unwatch = mirror.subscribe(() => {});
 		// The final turn is held only if the run reaches it: a run that ends or fails first fails the test now.
 		const resultLengths = await finalRequest(server, running);
@@ -735,7 +744,7 @@ async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promi
 		const result = await (completionMs === undefined
 			? running
 			: withTimeout(running, completionMs, `run completion: missed its ${completionMs} ms deadline`));
-		return { worker, output: result.output, resultLengths, copies: [main, inWorker] };
+		return { worker, releaseWorker, output: result.output, resultLengths, copies: [main, inWorker] };
 	} catch (error) {
 		// A run left going keeps its worker and its model call busy into teardown.
 		abort.abort();
@@ -745,22 +754,53 @@ async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promi
 	}
 }
 
+/** The names of the threads in `threads` that hold any copy of the run's printed texts. */
+function heapsHolding(threads: readonly ThreadCopies[]): string[] {
+	return threads.filter(thread => thread.copies > 0).map(thread => thread.thread);
+}
+
+/**
+ * The copies of the run's printed texts in both heaps once the agent parked and its park finished (the park's
+ * dispose of the child's session returned), while `run` still holds the child's worker. Fails, naming the step,
+ * when the worker stopped first, so a heap that is gone never reads as one that holds nothing.
+ */
+async function parkedCopies(run: WatchedRun): Promise<ThreadCopies[]> {
+	await waitFor(
+		"the agent parked and its park finished",
+		() =>
+			AgentRegistry.global().get(AGENT_ID)?.status === "parked" &&
+			!AgentLifecycleManager.global().isParking(AGENT_ID),
+	);
+	if (!run.worker.alive) {
+		throw new Error(`the child's worker stopped before both heaps were read parked: ${run.worker.exitReason}`);
+	}
+	await collectGarbage();
+	const main = payloadCopies("main, parked", new HeapGraph(takeV8HeapSnapshot()));
+	const file = path.join(need("root"), "worker-parked.heapsnapshot");
+	const inWorker = payloadCopies("worker, parked", new HeapGraph(await workerSnapshot(run.worker.threadId, file)));
+	return [main, inWorker];
+}
+
 describe("copies of a worker subagent's context", () => {
 	beforeEach(setUp, SETUP_TIMEOUT_MS);
 	afterEach(tearDown, TEARDOWN_TIMEOUT_MS);
 
 	it(
-		"holds at most five copies of a worker subagent's context across both heaps, and only its registry record once parked and its worker stopped",
+		"holds at most five copies of a worker subagent's context across both heaps, none in either heap once parked with its worker still running, and only its registry record once its worker stopped",
 		async () => {
 			// If this regresses, every worker subagent a session runs holds its tool output many times over across
-			// main and its worker while it runs, or main keeps its run after it parked and its worker stopped.
+			// main and its worker while it runs, or main or a worker that still runs keeps its run after it parked, or
+			// main keeps its run after its worker stopped.
 			const run = await runWatched();
 			expect(run.output).toBe("copied");
 			// Every result reached the model whole, so a copy counted below is a copy of all of them.
 			expect(run.resultLengths.filter(length => length >= LINES * (LINE_CHARS + 1) - 1)).toHaveLength(RESULTS);
 
+			// Parked, its worker still running: the run holds it until the release below.
+			const parkedRunning = await parkedCopies(run);
+
 			// Parked, and its worker stopped.
-			await waitFor("the agent parked", () => AgentRegistry.global().get(AGENT_ID)?.status === "parked");
+			run.releaseWorker();
 			await waitFor("its worker stopped", () => !run.worker.alive);
 			await collectGarbage();
 			const parked = new HeapGraph(takeV8HeapSnapshot());
@@ -775,6 +815,7 @@ describe("copies of a worker subagent's context", () => {
 					`near the end of its run, in both heaps (at most ${MAX_COPIES}, at least ${MIN_HEAP_COPIES} in each)`,
 					run.copies,
 				),
+				copiesReport("parked, its worker still running, in both heaps (none)", parkedRunning),
 				copiesReport("parked and its worker stopped, in main (none)", [left]),
 			].join("\n");
 			// Printed on every run, pass or fail, so a run's record carries the copies it counted.
@@ -785,6 +826,7 @@ describe("copies of a worker subagent's context", () => {
 						.filter(thread => thread.copies < MIN_HEAP_COPIES)
 						.map(thread => `${thread.thread}: ${thread.copies.toFixed(2)}`),
 					runningCopiesAtMostFive: running <= MAX_COPIES,
+					heapsHoldingParkedWorkerRunning: heapsHolding(parkedRunning),
 					parkedCopies: left.copies,
 					records: records.length,
 					recordRunObjects: records.flatMap(record => recordRunObjects(parked, record)),
@@ -793,6 +835,7 @@ describe("copies of a worker subagent's context", () => {
 			).toEqual({
 				runningHeapsUnderOneCopy: [],
 				runningCopiesAtMostFive: true,
+				heapsHoldingParkedWorkerRunning: [],
 				parkedCopies: 0,
 				records: 1,
 				recordRunObjects: [],
@@ -911,6 +954,28 @@ describe("the copies test's setup, teardown and controls", () => {
 				rootExists: false,
 				env: envBefore,
 			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"finds the run's printed texts in both heaps once the agent parked, its worker still running, when the park leaves the child's session open",
+		async () => {
+			// If this regresses, the copies test's check of both heaps once the agent parked, its worker still running,
+			// passes a park that leaves the child's session open on its worker and its mirror open on main.
+			await setUp();
+			// The park's dispose of the child's session does nothing: the session stays open on its worker, and with it
+			// the mirror main keeps of each session open there.
+			const dispose = spyOn(RemoteAgentSession.prototype, "dispose").mockResolvedValue(undefined);
+			cleanups.add(() => dispose.mockRestore());
+			const run = await runWatched();
+			const parked = await parkedCopies(run);
+			const report = copiesReport("parked, its session left open, its worker still running, in both heaps", parked);
+			console.error(`two-heap copies report, park left the session open:\n${report}`);
+			expect(
+				{ output: run.output, disposes: dispose.mock.calls.length, heapsHolding: heapsHolding(parked) },
+				report,
+			).toEqual({ output: "copied", disposes: 1, heapsHolding: ["main, parked", "worker, parked"] });
 		},
 		TEST_TIMEOUT_MS,
 	);
