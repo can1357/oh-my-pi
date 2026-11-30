@@ -3050,7 +3050,7 @@ mod tests {
 			.output()
 			.unwrap()
 			.stdout;
-		assert!(raw.ends_with(b"rewritten\n"));
+		assert!(raw.ends_with(b"rewritten\n"), "commit object: {:?}", String::from_utf8_lossy(&raw));
 	}
 
 	#[cfg(unix)]
