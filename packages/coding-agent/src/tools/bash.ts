@@ -78,7 +78,7 @@ import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
 import { serviceLogs, startService, type ServiceReady } from "../launch/services";
-import { O2CTL_COMMAND, runO2ctlCommand } from "../launch/o2ctl-command";
+import { O2CTL_COMMAND, runO2ctlCommand } from "../o2ctl";
 import { formatArtifactErrorNotice } from "./output-meta-format";
 import { formatOutputNotice } from "./output-meta-format";
 import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
@@ -1100,6 +1100,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			allowCompoundCommands:
 				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
 			hasLaunch: this.#launchEnabled,
+			hasMcpMount: this.#mcpEnabled,
 			hasPty: this.#ptyAvailable || this.#launchEnabled,
 			// The embedded shell's session env is the shell config env (see bash-executor).
 			builtins: shellBuiltins(shellConfig.env),
@@ -1111,6 +1112,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (this.#launchEnabled) return asyncEnabled ? bashSchemaWithAsyncAndService : bashSchemaWithService;
 		if (this.#ptyAvailable) return asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;
 		return asyncEnabled ? bashSchemaWithAsyncNoPty : bashSchemaBaseNoPty;
+	}
+
+	/** Whether `o2ctl mcp` is served: the session has MCP. */
+	get #mcpEnabled(): boolean {
+		return this.session.mcpManager !== undefined && this.session.enableMCP !== false;
 	}
 
 	/** Whether `pty: true` can get a terminal: only an interactive UI hosts one. */
@@ -1146,10 +1152,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 
 	/**
-	 * Session tool commands for one embedded shell run, plus `o2ctl` while services can launch;
-	 * undefined when there are none. The handler lives as long as the run: `signal` is the run's
-	 * own, every tool dispatch runs as a child of `toolCallId` (its `parentToolCallId`), and every
-	 * dispatch lands in `recorder`, after which `onChange` re-emits the run's frame.
+	 * Session tool commands for one embedded shell run, plus `o2ctl` while services can launch or
+	 * the session has MCP; undefined when there are none. The handler lives as long as the run:
+	 * `signal` is the run's own, every tool dispatch runs as a child of `toolCallId` (its
+	 * `parentToolCallId`), and every dispatch lands in `recorder`, after which `onChange` re-emits
+	 * the run's frame.
 	 */
 	#shellCommands(
 		names: readonly string[],
@@ -1162,7 +1169,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		},
 	): ShellCommands | undefined {
 		// A mounted tool of that name keeps it.
-		const o2ctl = this.#launchEnabled && !names.includes(O2CTL_COMMAND);
+		const namespaces = { services: this.#launchEnabled, mcp: this.#mcpEnabled };
+		const o2ctl = (namespaces.services || namespaces.mcp) && !names.includes(O2CTL_COMMAND);
 		if (names.length === 0 && !o2ctl) return undefined;
 		const { recorder, onChange } = options;
 		const tools = createToolCommandHandler({
@@ -1183,7 +1191,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			names: o2ctl ? [...names, O2CTL_COMMAND] : [...names],
 			handler: request =>
 				o2ctl && request.name === O2CTL_COMMAND
-					? runO2ctlCommand(this.session, request, options.signal)
+					? runO2ctlCommand(this.session, request, namespaces, options.signal)
 					: tools(request),
 		};
 	}
