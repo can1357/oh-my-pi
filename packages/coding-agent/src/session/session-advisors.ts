@@ -37,7 +37,13 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	completeSimple,
+	isModelScopedLimitText,
+	isUsageLimitOutcome,
+	resolveModelServiceTier,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -2265,6 +2271,7 @@ export class SessionAdvisors {
 				{
 					retryAfterMs,
 					providerTimed: retryAfterMs !== undefined,
+					modelScoped: isModelScopedLimitText(message),
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
 					signal,

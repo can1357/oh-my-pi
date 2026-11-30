@@ -814,6 +814,13 @@ export type MarkUsageLimitOptions = {
 	 * extending the block counts as provider timing regardless.
 	 */
 	providerTimed?: boolean;
+	/**
+	 * Whether the refusal named only the requested model (Devin "rate limit for
+	 * this model"): block `modelId` on the credential instead of the whole
+	 * account, whose other models still serve, until the provider-stated reset
+	 * rather than any account usage-report window.
+	 */
+	modelScoped?: boolean;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;

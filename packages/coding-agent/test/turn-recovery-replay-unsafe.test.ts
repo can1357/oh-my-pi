@@ -452,6 +452,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(mark).toHaveBeenCalledWith("anthropic", "test-session", {
 				retryAfterMs: expect.any(Number),
 				providerTimed: true,
+				modelScoped: false,
 				baseUrl: model.baseUrl,
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
