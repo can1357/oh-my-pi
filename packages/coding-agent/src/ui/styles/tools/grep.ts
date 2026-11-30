@@ -115,7 +115,8 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	const items: TreeItem[] = [];
 	let used = 0;
 	let shownMatches = 0;
-	for (let i = 0; i < groups.length; i++) {
+	let i = 0;
+	for (; i < groups.length; i++) {
 		const group = groups[i]!;
 		const { lines } = group;
 		const matches = marked ? lines.reduce((n, line) => n + Number(line.match), 0) : lines.length;
@@ -141,13 +142,15 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 		const item = groupItem(cx, term, group, shown);
 		items.push(item);
 		used += item.length;
-		if (take < count) {
-			if (shownMatches === total) items.push(moreItem(theme, count - take, count - take === 1 ? "line" : "lines"));
-			break;
-		}
+		if (take < count) break;
 	}
 	if (shownMatches < total)
 		items.push(moreItem(theme, total - shownMatches, total - shownMatches === 1 ? "match" : "matches"));
+	else if (expanded && i < groups.length) {
+		// All matches fit, but some context (and possibly file headers) did not.
+		const hidden = groups.reduce((n, group) => n + group.lines.length + Number(Boolean(group.path)), 0) - used;
+		items.push(moreItem(theme, hidden, hidden === 1 ? "line" : "lines"));
+	}
 	return { rows: [...rows, ...treeRows(theme, items, cx.width), ...noteRows], heading };
 }
 
