@@ -149,7 +149,7 @@ const EARLY_POSITIONS: Array<[string, string, string]> = [
 	["comma operand", "x, ", ";"],
 	["spread operand", "f(...", ");"],
 	["parenthesized", "(", ");"],
-	["template tag position", "x = y ? ", " : 2;"],
+	["template consequent position", "x = y ? ", " : 2;"],
 ];
 const STATEMENT_FOLLOWERS = [
 	"b",
@@ -171,14 +171,20 @@ const STATEMENT_FOLLOWERS = [
 	"_x",
 	"in_",
 	"inx",
+	"\\u0062",
+	"\\u{62}",
 ];
 
-// A template followed by a continuation the grammar accepts, or by a lexical error. No early close.
+// A template followed by a continuation the grammar accepts, or by a name after a space. No early close.
 const NO_EARLY_CLOSE_TAILS = [
 	" in {}",
 	" instanceof Object",
 	" as const",
 	" satisfies any",
+	"in {}",
+	"instanceof Object",
+	"as const",
+	"satisfies any",
 	".length",
 	"[0]",
 	"(1)",
