@@ -438,4 +438,35 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		await fs.chmod(path.join(dir, "post-checkout"), 0o755);
 		expect(await vcs.findPostCheckoutHook(dir)).toBe(path.join(dir, "post-checkout"));
 	});
+
+	test("a hook with no #! line runs through sh, as git does", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "noshebang");
+		const given = tempDir("pi-natives-hooks-");
+		await Bun.write(path.join(given, "post-checkout"), 'echo plain > "$PWD/ran"\nexit 4\n');
+		await fs.chmod(path.join(given, "post-checkout"), 0o755);
+
+		const result = await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir: given });
+
+		expect(result.exitCode).toBe(4);
+		expect((await Bun.file(path.join(wt.path, "ran")).text()).trim()).toBe("plain");
+	});
+
+	test("a hook run with hooksDir does not see an inherited GIT_DIR", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "gitdir");
+		const given = tempDir("pi-natives-hooks-");
+		await Bun.write(path.join(given, "post-checkout"), '#!/bin/sh\nprintf "%s" "${GIT_DIR-unset}" > "$PWD/gitdir"\n');
+		await fs.chmod(path.join(given, "post-checkout"), 0o755);
+		const previous = process.env.GIT_DIR;
+		process.env.GIT_DIR = path.join(root, ".git");
+		try {
+			await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir: given });
+		} finally {
+			if (previous === undefined) delete process.env.GIT_DIR;
+			else process.env.GIT_DIR = previous;
+		}
+
+		expect(await Bun.file(path.join(wt.path, "gitdir")).text()).toBe("unset");
+	});
 });

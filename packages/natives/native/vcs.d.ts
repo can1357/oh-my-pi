@@ -94,7 +94,10 @@ export declare function findPostCheckoutHook(hooksDir: string): Promise<string |
 /**
  * Run Git's checkout hook in a new linked worktree and return its output and exit status.
  * With `options.hooksDir` (absolute) the `post-checkout` file in exactly that directory runs
- * instead of the configured one.
+ * instead of the configured one. On POSIX the file is executed directly (through `sh` when it
+ * is not directly executable), so config-defined hooks (`hook.<name>.event`) do not run and the
+ * hook's git commands do not inherit a pinned `core.hooksPath`. On Windows Git runs it as
+ * `git -c core.hooksPath=<dir> hook run`, and that pin is visible to the hook's git commands.
  */
 export declare function runPostCheckoutHook(
 	worktreeRoot: string,
