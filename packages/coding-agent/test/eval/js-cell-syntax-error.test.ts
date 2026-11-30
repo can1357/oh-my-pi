@@ -421,6 +421,12 @@ describe("cell syntax error position", () => {
 		expect(message).toContain("The backtick at line 1, column 23 closes the template literal before it");
 	});
 
+	it("gives no early-close hint to a valid follower whose error is on a later line", async () => {
+		const message = (await diagnoseCellSyntaxError("const a = `x`in {};\nconst z = ;\nconst q = `w`;"))?.message;
+		expect(message).toContain("(line 2, column");
+		expect(message).not.toContain("closes the template literal before it");
+	});
+
 	it("leaves valid cells and user-thrown errors unchanged", async () => {
 		expect(await run("const ok = `a$" + "{1 + 1}b`;\nok")).toBe("a2b");
 		expect((await runError('throw new SyntaxError("from user code");')).message).toBe("from user code");
