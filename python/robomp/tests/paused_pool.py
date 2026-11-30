@@ -10,9 +10,10 @@ from robomp.sandbox import SandboxManager
 
 
 class PausedPool:
-    def __init__(self) -> None:
+    def __init__(self, inflight: list[str] | None = None) -> None:
         self.started = False
         self.stopped = False
+        self.inflight = list(inflight or [])
 
     async def start(self) -> None:
         self.started = True
@@ -27,12 +28,13 @@ class PausedPool:
         return False
 
     async def inflight_snapshot(self) -> list[str]:
-        return []
+        return list(self.inflight)
 
 
 class PausedPoolFactory:
-    def __init__(self) -> None:
+    def __init__(self, inflight: list[str] | None = None) -> None:
         self.pools: list[PausedPool] = []
+        self.inflight = list(inflight or [])
 
     def __call__(
         self,
@@ -42,6 +44,6 @@ class PausedPoolFactory:
         sandbox: SandboxManager,
         git_transport: ProxyGitTransport,
     ) -> PausedPool:
-        pool = PausedPool()
+        pool = PausedPool(self.inflight)
         self.pools.append(pool)
         return pool

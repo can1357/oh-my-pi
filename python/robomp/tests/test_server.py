@@ -41,12 +41,11 @@ def test_create_app_runs_injected_pool_lifecycle(settings: Settings) -> None:
     assert pool.stopped is True
 
 
-def test_create_app_runs_the_default_worker_pool_and_reports_its_inflight(settings: Settings) -> None:
+def test_create_app_runs_the_default_worker_pool(settings: Settings) -> None:
     # Every other app test injects a paused pool; this one keeps create_app's
     # default factory, so the real WorkerPool starts and stops in the app's
-    # lifespan and /api/status reads its in-flight snapshot. No event is
-    # seeded, so the pool's dispatch loop has nothing to claim and cannot race
-    # the test.
+    # lifespan. No event is seeded, so the pool's dispatch loop has nothing to
+    # claim and cannot race the test.
     app = create_app(settings)
 
     with TestClient(app) as client:
@@ -56,12 +55,6 @@ def test_create_app_runs_the_default_worker_pool_and_reports_its_inflight(settin
         assert len(dispatch) == 1, "the lifespan did not start the pool"
         assert not dispatch[0].done()
         assert client.get("/api/status").json()["inflight"] == []
-        # An issue key the pool holds in flight shows up in the status payload.
-        pool._inflight.add(issue_key("octo/widget", 7))
-        try:
-            assert client.get("/api/status").json()["inflight"] == [issue_key("octo/widget", 7)]
-        finally:
-            pool._inflight.discard(issue_key("octo/widget", 7))
 
     close_database()
     assert pool._stop.is_set(), "the lifespan did not stop the pool"
@@ -152,7 +145,7 @@ def test_index_substitutes_replay_token(env, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> None:
-    app = _create_app(settings)
+    app = create_app(settings, pool_factory=PausedPoolFactory(inflight=[issue_key("octo/widget", 7)]))
     with TestClient(app) as client:
         _seed_db(settings)
         resp = client.get("/api/status")
@@ -179,9 +172,8 @@ def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> N
     assert running, "expected at least one running event after claim"
     assert all(r["started_at"] for r in running)
 
-    # No worker pool was started in TestClient lifespan? It actually is — verify
-    # the inflight snapshot returns a list even when empty.
-    assert isinstance(body["inflight"], list)
+    # The status payload carries the pool's in-flight snapshot.
+    assert body["inflight"] == [issue_key("octo/widget", 7)]
 
     issues = {i["key"]: i for i in body["issues"]}
     fix_key = issue_key("octo/widget", 3)
