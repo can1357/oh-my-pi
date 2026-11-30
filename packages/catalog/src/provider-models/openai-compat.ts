@@ -2693,7 +2693,6 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 			const rate = (key: string): number => (toNumber(pricing[key]) ?? 0) * 1_000_000;
 			const tags = Array.isArray(entry.tags) ? (entry.tags as string[]) : [];
 			const reportedMaxTokens = typeof entry.max_tokens === "number" ? entry.max_tokens : defaults.maxTokens;
-			const modelId = typeof entry.id === "string" ? entry.id : defaults.id;
 			return {
 				...defaults,
 				baseUrl,
@@ -2706,10 +2705,7 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 					cacheWrite: rate("input_cache_write"),
 				},
 				contextWindow: typeof entry.context_window === "number" ? entry.context_window : defaults.contextWindow,
-				maxTokens:
-					modelId === "meta/muse-spark-1.2-contributor" && typeof reportedMaxTokens === "number"
-						? Math.min(reportedMaxTokens, 131_072)
-						: reportedMaxTokens,
+				maxTokens: reportedMaxTokens,
 			};
 		},
 	});
