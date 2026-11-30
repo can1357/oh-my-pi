@@ -71,8 +71,9 @@ export interface WordRun {
 
 const WORD_EDIT_BUDGET = 128;
 
-/** Bound the native Myers search by an upper estimate of edits outside the identical ends.
- * Counting ASCII words as one and other non-space characters separately is conservative. */
+/** Estimate the changed token count, ignoring identical ends. ASCII word runs are
+ * single native tokens; count other non-space code points separately so scripts
+ * tokenized character by character (e.g. CJK) cannot bypass the budget. */
 function withinWordBudget(a: string, b: string): boolean {
 	if (a.length + b.length <= WORD_EDIT_BUDGET) return true;
 	const end = Math.min(a.length, b.length);
@@ -110,15 +111,18 @@ function exactRuns(text: string, runs: WordRun[]): WordRun[] {
 
 /** Both sides of a one-for-one replacement as runs. Each side's first change leaves its leading whitespace unchanged. */
 export function changedWordRuns(removed: string, added: string): { removed: WordRun[]; added: WordRun[] } {
-	if (!withinWordBudget(removed, added)) return { removed: plainRun(removed), added: plainRun(added) };
+	if (removed === added || !withinWordBudget(removed, added)) {
+		return { removed: plainRun(removed), added: plainRun(added) };
+	}
 	const before: WordRun[] = [];
 	const after: WordRun[] = [];
 	let firstRemoved = true;
 	let firstAdded = true;
 	for (const part of diffWords(removed, added)) {
 		if (!part.added && !part.removed) {
-			before.push({ text: part.value, changed: false });
-			after.push({ text: part.value, changed: false });
+			const keep = { text: part.value, changed: false };
+			before.push(keep);
+			after.push(keep);
 			continue;
 		}
 		const side = part.removed ? before : after;
@@ -135,12 +139,10 @@ export function changedWordRuns(removed: string, added: string): { removed: Word
 	return { removed: exactRuns(removed, before), added: exactRuns(added, after) };
 }
 
-/** Changed words of a one-for-one replacement in inverse (leading whitespace of a change stays plain). */
-function markChangedWords(removed: string, added: string, theme: Theme): { removed: string; added: string } {
-	const runs = changedWordRuns(removed, added);
-	const mark = (side: readonly WordRun[]): string =>
-		side.map(run => (run.changed ? theme.style("inverse", run.text) : run.text)).join("");
-	return { removed: mark(runs.removed), added: mark(runs.added) };
+function renderWordRuns(runs: readonly WordRun[], theme: Theme): string {
+	let text = "";
+	for (const run of runs) text += run.changed ? theme.style("inverse", run.text) : run.text;
+	return showIndent(text);
 }
 
 /** Options for drawing a diff. */
@@ -223,9 +225,9 @@ export function renderDiff(text: string, options: DiffRenderOptions): string[] {
 		const added: DiffRow[] = [];
 		while (i < lines.length && rows[i]?.marker === "+") added.push(rows[i++]!);
 		if (removed.length === 1 && added.length === 1) {
-			const marked = markChangedWords(replaceTabs(removed[0]!.content), replaceTabs(added[0]!.content), theme);
-			out.push(theme.fg("toolDiffRemoved", gutter("-", removed[0]!.number, showIndent(marked.removed))));
-			out.push(theme.fg("toolDiffAdded", gutter("+", added[0]!.number, showIndent(marked.added))));
+			const runs = changedWordRuns(removed[0]!.content, added[0]!.content);
+			out.push(theme.fg("toolDiffRemoved", gutter("-", removed[0]!.number, renderWordRuns(runs.removed, theme))));
+			out.push(theme.fg("toolDiffAdded", gutter("+", added[0]!.number, renderWordRuns(runs.added, theme))));
 			continue;
 		}
 		for (const line of removed)

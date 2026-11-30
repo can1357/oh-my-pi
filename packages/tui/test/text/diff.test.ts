@@ -48,7 +48,9 @@ describe("renderDiff", () => {
 	});
 
 	it("keeps the exact spacing of each side when marking a replacement", () => {
-		expect(strip(renderDiff("-1|f(x)\n+1|f(x && y)", { theme }))).toEqual(["  -1│f(x)", "   +│f(x && y)"]);
+		const rows = renderDiff("-1|\tif (ready)\n+1|\tif (ready && staged)", { theme });
+		expect(strip(rows)).toEqual(["  -1│ → if (ready)", "   +│ → if (ready && staged)"]);
+		expect(rows[1]).toContain(theme.style("inverse", "&& staged"));
 		expect(strip(renderDiff("-1|a +  b\n+1|a  + b", { theme }))).toEqual(["  -1│a +  b", "   +│a  + b"]);
 	});
 
@@ -59,8 +61,9 @@ describe("renderDiff", () => {
 		expect(local[0]).toContain(theme.style("inverse", "old"));
 		expect(local[1]).toContain(theme.style("inverse", "new"));
 
-		const before = "a ".repeat(512);
-		const after = "b ".repeat(512);
+		// Native diffWords treats each CJK ideograph as a token, not the whole row as one word.
+		const before = "山".repeat(256);
+		const after = "川".repeat(256);
 		expect(renderDiff(`-1|${before}\n+1|${after}`, { theme })).toEqual([
 			theme.fg("toolDiffRemoved", `  -1│${before}`),
 			theme.fg("toolDiffAdded", `   +│${after}`),
