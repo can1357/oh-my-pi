@@ -4,13 +4,18 @@
 
 ### Added
 
+- `countTokens` and `MessageCounter` now support Google's Gemma 3 and Gemma 4 E4B text tokenizers offline.
+- `Encoding.Gemini4` counts Gemini 4 Argon, Hydrogen, Carbon and Neon text offline with a vocabulary reconstructed from billed prompt counts (approximate, count-only).
+- `Encoding.Qwen2`, `Encoding.MiniMax` and `Encoding.Llama4` count Qwen 2–3.0 / Xiaomi MiMo, MiniMax (Text-01 through M3.x) and Llama 4 / Meta Muse text offline with the models' published tokenizers.
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, including tool-call arguments as their `JSON.stringify` text.
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
 - Commit creation now accepts `hookSession` to pass the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellRunResult` now reports whether `exit` or `set -e` ended the command (`exited`), naming the termination path rather than claiming what was left, so the tool layer can mark the result ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
 
 ### Fixed
 
 - SQLite lock protection now installs under PRoot instead of warning that the Bun build lacks it ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
+- Word diffs (the highlighted words in one-line edit previews) now treat Cyrillic, Greek, Arabic, Devanagari, and other space-separated scripts as whole words instead of highlighting individual letters ([#21036](https://github.com/can1357/oh-my-pi/issues/21036)).
 - Fixed `PowerAssertion.start()` and desktop application listing and launching on Linux leaving one idle thread per CPU behind the first time they were used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal))
 - Leftover-process reaping no longer fails after every turn on Android/Termux, where `/proc/stat` is unreadable: the kernel boot time now comes from the system clock instead ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
 - On Linux, a PTY command waiting at a prompt is now detected when the shell polls the terminal before reading, as bash's timed `read` and BusyBox `sh` do ([#20219](https://github.com/can1357/oh-my-pi/issues/20219)).
@@ -22,6 +27,8 @@
 - The built-in `xargs`, `find -exec`, and `env` now report directories as non-executable rather than missing, and refuse to run scripts whose shebang interpreter is missing or not executable ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar)).
 - Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
 - On macOS, completions, spelling suggestions, and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words that the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
+- The built-in `grep` now stays in the C locale when any locale category the environment names cannot be loaded, as GNU grep does. On a system that rejects the missing locale, `LANG=C.UTF-8 LC_COLLATE=xx_YY.UTF-8`, for example, no longer makes `[[:alpha:]]`, `.` and `-i` read `é` as a UTF-8 character. Locale-aware built-ins treat a locale value containing `;` as unloadable, so a very long value that names several categories no longer crashes them ([#21027](https://github.com/can1357/oh-my-pi/pull/21027) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `env`, `xargs`, and `find -exec` now report an empty command name as not found rather than permission denied, refuse the name of a shell builtin (such as `.`) that `PATH` has only as a directory or a file that cannot be executed, count a `PATH` entry they cannot search as permission denied, and look up a script's `#!` interpreter as Linux does: from the working directory when it is relative, and ending at a NUL byte or at the end of a short file ([#21025](https://github.com/can1357/oh-my-pi/pull/21025) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 

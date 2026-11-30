@@ -81,6 +81,26 @@ export interface BrowserCaptureResult<T> {
 
 type BrowserCaptureEntry = BrowserConsoleEntry | BrowserErrorEntry;
 
+/** Narrow a mixed capture read to its console messages, the shape `tab.console()` returns on every backend. */
+export function consoleCaptureResult(
+	result: BrowserCaptureResult<BrowserCaptureEntry>,
+): BrowserCaptureResult<BrowserConsoleEntry> {
+	return {
+		...result,
+		entries: result.entries.filter((entry): entry is BrowserConsoleEntry => entry.type === "console"),
+	};
+}
+
+/** Narrow a mixed capture read to its errors and failed requests, the shape `tab.errors()` returns on every backend. */
+export function errorCaptureResult(
+	result: BrowserCaptureResult<BrowserCaptureEntry>,
+): BrowserCaptureResult<BrowserErrorEntry> {
+	return {
+		...result,
+		entries: result.entries.filter((entry): entry is BrowserErrorEntry => entry.type !== "console"),
+	};
+}
+
 const DEFAULT_CAPTURE_LIMIT = 500;
 const MAX_ARG_CHARS = 8_192;
 const MAX_TEXT_CHARS = 16_384;
