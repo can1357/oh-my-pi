@@ -172,8 +172,8 @@ function sourceBody(model: AnnotationReviewModel, width: number, cursor: number,
 	return { lines, rowBySource };
 }
 
-/** The source line resting at the top of the view (or its last line after paging to the end). */
-function viewportSource(
+/** The source line resting at the top of the view (or its last line after paging to the end); the model scrolls by it too. */
+export function viewportSource(
 	rowBySource: readonly number[],
 	top: number,
 	rows: number,

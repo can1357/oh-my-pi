@@ -15,7 +15,7 @@ interface SwiftLintViolation {
 }
 
 export class SwiftLintClient implements LinterClient {
-	#command: string;
+	#config: ServerConfig;
 	#cwd: string;
 
 	static create(config: ServerConfig, cwd: string): LinterClient {
@@ -23,7 +23,7 @@ export class SwiftLintClient implements LinterClient {
 	}
 
 	constructor(config: ServerConfig, cwd: string) {
-		this.#command = config.resolvedCommand ?? "swiftlint";
+		this.#config = config;
 		this.#cwd = cwd;
 	}
 
@@ -35,24 +35,25 @@ export class SwiftLintClient implements LinterClient {
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
 		const args = ["lint", "--quiet", "--reporter", "json", filePath];
 		// swiftlint exits non-zero when violations are found; only empty stdout is a failure.
-		const { stdout } = await runLinterCli(this.#command, args, this.#cwd, signal);
+		const { stdout } = await runLinterCli(this.#config.resolvedCommand ?? "swiftlint", args, this.#cwd, signal);
 		if (!stdout) return [];
-		let violations: SwiftLintViolation[];
+		const diagnostics: Diagnostic[] = [];
 		try {
-			violations = JSON.parse(stdout);
+			const violations: SwiftLintViolation[] = JSON.parse(stdout);
+			for (const v of violations) {
+				// SwiftLint lines/characters are 1-based; LSP is 0-based
+				const pos = { line: Math.max(0, v.line - 1), character: Math.max(0, v.character - 1) };
+				diagnostics.push({
+					range: { start: pos, end: { ...pos } },
+					severity: v.severity === "Error" ? 1 : 2,
+					message: v.reason,
+					source: "swiftlint",
+					code: v.rule_id,
+				});
+			}
 		} catch {
-			return [];
+			// Keep any diagnostics preceding a malformed violation.
 		}
-		return violations.map(v => {
-			// SwiftLint lines/characters are 1-based; LSP is 0-based
-			const pos = { line: Math.max(0, v.line - 1), character: Math.max(0, v.character - 1) };
-			return {
-				range: { start: pos, end: { ...pos } },
-				severity: v.severity === "Error" ? 1 : 2,
-				message: v.reason,
-				source: "swiftlint",
-				code: v.rule_id,
-			};
-		});
+		return diagnostics;
 	}
 }

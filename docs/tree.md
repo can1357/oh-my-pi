@@ -28,10 +28,10 @@ Any of the following opens the same selector:
 - `/tree`
 - configured keybinding for the `app.session.tree` action
 
-Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind calls `navigateTree(..., { summarize: false })` for every target and stays in the current session file. User-request drafts replace the editor text.
+Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) creates a new session from the selected point, leaving the original session file unchanged. Selecting a user request restores its draft in the editor and keeps only the conversation before that request in the new session. If the original session is saved on disk, the rewind status toast offers an **Undo** action to return to it (also restoring the pre-rewind editor draft for user-request targets). Use `/resume` to reopen the original session later.
 
 Rewind opens on the latest ~600 entries, keeping whole user turns (which may exceed the limit). Press `a` for all earlier history without changing the selected point or branch.
-Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip when available. These controls belong to transcript rewind, not the tree selector below.
+Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip within the current session tree when available. These controls belong to transcript rewind, not the tree selector below.
 
 ## Tree UI model
 

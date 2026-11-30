@@ -621,6 +621,34 @@ export function spawnWorkerOrUnavailable<Handle>(
 	}
 }
 
+/** Builds the error {@link listenWorkerErrors} reports for each Worker failure event. */
+export interface WorkerErrorSources {
+	event(event: ErrorEvent): Error;
+	messageError(data: unknown): Error;
+	/** When set, the worker's `close` event is reported as this error. */
+	exit?(): Error;
+}
+
+/** Forwards a Worker's `error`, `messageerror` and (optionally) `close` events to `handler`; returns the unsubscribe. Shared by the in-thread worker handles. */
+export function listenWorkerErrors(
+	worker: Worker,
+	handler: (error: Error) => void,
+	sources: WorkerErrorSources,
+): () => void {
+	const onError = (event: ErrorEvent): void => handler(sources.event(event));
+	const onMessageError = (event: MessageEvent): void => handler(sources.messageError(event.data));
+	const exit = sources.exit;
+	const onClose = exit ? (): void => handler(exit()) : undefined;
+	worker.addEventListener("error", onError);
+	worker.addEventListener("messageerror", onMessageError);
+	if (onClose) worker.addEventListener("close", onClose);
+	return () => {
+		worker.removeEventListener("error", onError);
+		worker.removeEventListener("messageerror", onMessageError);
+		if (onClose) worker.removeEventListener("close", onClose);
+	};
+}
+
 /** Forward a worker's structured `log` message to the matching logger level. */
 export function logWorkerMessage(message: WorkerLogMessage): void {
 	if (message.level === "debug") logger.debug(message.msg, message.meta);

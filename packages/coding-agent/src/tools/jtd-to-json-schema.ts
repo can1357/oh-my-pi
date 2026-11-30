@@ -47,7 +47,9 @@ function convertSchemaForm(schema: unknown): unknown {
 	if (isJTDProperties(schema)) {
 		const properties: Record<string, unknown> = {};
 		const declared: Record<string, unknown> = { ...schema.properties, ...schema.optionalProperties };
-		for (const key in declared) properties[key] = convertSchema(declared[key]);
+		for (const key in declared) {
+			if (Object.hasOwn(declared, key)) properties[key] = convertSchema(declared[key]);
+		}
 		const required = Object.keys(schema.properties ?? {});
 		return { type: "object", properties, additionalProperties: false, ...(required.length > 0 ? { required } : {}) };
 	}
@@ -79,10 +81,8 @@ function everyOwn(record: Record<string, unknown>, test: (value: unknown, key: s
 const isJTDSchemaMap = (map: unknown): boolean => map === undefined || (isRecord(map) && everyOwn(map, isJTDDocument));
 const isString = (value: unknown): boolean => typeof value === "string";
 
-/** Every RFC 8927 keyword with the value it must hold; a key outside this table proves the document is JSON Schema. */
+/** RFC 8927 keywords whose values are constrained; `metadata` alone is opaque. */
 const jtdKeywordValues: Record<string, (value: unknown) => boolean> = {
-	// Opaque: holds arbitrary user data.
-	metadata: () => true,
 	type: value => typeof value === "string" && Object.hasOwn(primitiveMap, value),
 	enum: value => Array.isArray(value) && value.every(isString),
 	ref: isString,
@@ -96,6 +96,7 @@ const jtdKeywordValues: Record<string, (value: unknown) => boolean> = {
 	definitions: isJTDSchemaMap,
 	mapping: isJTDSchemaMap,
 };
+const jtdValueKeys = Object.keys(jtdKeywordValues);
 
 /**
  * Whether `schema` and every sub-schema stay inside the JTD grammar (RFC 8927 §2). Resolves
@@ -103,10 +104,15 @@ const jtdKeywordValues: Record<string, (value: unknown) => boolean> = {
  * or `type` (`"object"`, `"integer"`, …) anywhere rules the whole document out.
  */
 function isJTDDocument(schema: unknown): boolean {
-	return (
-		isRecord(schema) &&
-		everyOwn(schema, (value, key) => Object.hasOwn(jtdKeywordValues, key) && jtdKeywordValues[key](value))
-	);
+	if (!isRecord(schema)) return false;
+	for (const key in schema) {
+		if (Object.hasOwn(schema, key) && key !== "metadata" && !Object.hasOwn(jtdKeywordValues, key)) return false;
+	}
+	// Known keywords constrain the declaration even when supplied by its prototype or non-enumerable.
+	for (const key of jtdValueKeys) {
+		if (key in schema && !jtdKeywordValues[key](schema[key])) return false;
+	}
+	return true;
 }
 
 /** Detect whether a schema is JTD (vs JSON Schema). */

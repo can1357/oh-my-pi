@@ -264,7 +264,7 @@ describe("tray items", () => {
 		]);
 	});
 
-	it("puts settled cards after the live ones, each group in spawn order, so settling moves a card once", () => {
+	it("orders cards by urgency (failed, live, done), each group in spawn order, so a change of state moves a card once", () => {
 		const f = fixture();
 		const memory = new TrayMemory();
 		f.sessions.push(observed("A", "active"), observed("B", "failed"), observed("C", "active"));
@@ -275,23 +275,23 @@ describe("tray items", () => {
 			job("bg_2", { startTime: 30 }),
 		);
 		expect(cards(f, memory)).toEqual([
+			"agent:B:failed",
+			"job:bg_1:failed",
 			"agent:A:running",
 			"agent:C:running",
 			"job:bg_2:running",
-			"agent:B:failed",
-			"job:bg_1:failed",
 		]);
 
-		// A finishes, its result not yet delivered: it joins the settled ones in its spawn place, before B.
+		// A finishes, its result not yet delivered: it joins the done ones, after what is under way.
 		f.sessions[0] = observed("A", "completed");
 		f.refs[0] = ref("A", "idle", 1);
 		settle(f, "A", "completed");
 		expect(cards(f, memory)).toEqual([
+			"agent:B:failed",
+			"job:bg_1:failed",
 			"agent:C:running",
 			"job:bg_2:running",
 			"agent:A:done",
-			"agent:B:failed",
-			"job:bg_1:failed",
 		]);
 	});
 
@@ -302,8 +302,8 @@ describe("tray items", () => {
 		expect(build(f, memory)).toMatchObject({
 			quiet: true,
 			items: [
-				{ ref: "Seen", status: "stopped" },
 				{ ref: "Kept", status: "done" },
+				{ ref: "Seen", status: "stopped" },
 			],
 		});
 		// Opened to view: reopened `parked`, then `running` while it revives, its last activity bumped.
@@ -312,14 +312,14 @@ describe("tray items", () => {
 		expect(build(f, memory)).toMatchObject({
 			quiet: true,
 			items: [
-				{ ref: "Seen", status: "stopped" },
 				{ ref: "Kept", status: "done" },
+				{ ref: "Seen", status: "stopped" },
 			],
 		});
 		// Revived and idle: unchanged still.
 		f.reviving.delete("Seen");
 		f.refs[0] = { ...ref("Seen", "idle", 1), lastActivity: 99_000 };
-		expect(build(f, memory).items.map(item => `${item.ref}:${item.status}`)).toEqual(["Seen:stopped", "Kept:done"]);
+		expect(build(f, memory).items.map(item => `${item.ref}:${item.status}`)).toEqual(["Kept:done", "Seen:stopped"]);
 	});
 
 	it("keeps agents and jobs disjoint: a job that runs an agent is that agent's card, never a job card", () => {
@@ -341,7 +341,7 @@ describe("tray items", () => {
 			job("bg_2", { status: "failed", endTime: 2_000, errorText: "boom" }),
 			job("bg_3", { status: "cancelled", endTime: 2_000 }),
 		);
-		expect(cards(f)).toEqual(["job:bg_1:done", "job:bg_2:failed"]);
+		expect(cards(f)).toEqual(["job:bg_2:failed", "job:bg_1:done"]);
 		f.consumed.add("bg_1");
 		expect(cards(f)).toEqual(["job:bg_2:failed"]);
 	});
@@ -371,7 +371,7 @@ describe("tray items", () => {
 		// A failure alone is worth the room.
 		f.jobs.push(job("bg_2", { status: "failed", endTime: 96_000, errorText: "boom" }));
 		expect(quiet()).toBe(false);
-		expect(cards(f, memory)).toEqual(["agent:Scout:done", "job:bg_2:failed", "done:done:done"]);
+		expect(cards(f, memory)).toEqual(["job:bg_2:failed", "agent:Scout:done", "done:done:done"]);
 		memory.dismissed.add("job:bg_2");
 		expect(quiet()).toBe(true);
 	});
@@ -406,8 +406,8 @@ describe("tray items", () => {
 		});
 
 		expect(build(f).quiet).toBe(true);
-		expect(cards(f)).toEqual(["agent:Restored:done", "agent:Broke:failed", "agent:Fresh:done"]);
-		const [restored, broke, fresh] = build(f).items;
+		expect(cards(f)).toEqual(["agent:Broke:failed", "agent:Restored:done", "agent:Fresh:done"]);
+		const [broke, restored, fresh] = build(f).items;
 		expect(fresh).toMatchObject({
 			acted: 30,
 			text: "Checker: ✓ wrapper passes (exit 0)",
@@ -676,9 +676,16 @@ function host(f: Fixture, main = () => f.main) {
 		input: () => input(f),
 		main,
 		focusAgent: vi.fn(),
+		showAgentHub: vi.fn(),
 		showJobsSheet: vi.fn(),
-		stopAgent: vi.fn(),
+		steer: vi.fn(),
+		stopTurn: vi.fn(),
+		killAgent: vi.fn(),
+		retryAgent: vi.fn(),
+		retryJob: vi.fn(),
 		cancelJob: vi.fn(),
+		openThread: vi.fn((_ref: string) => false),
+		showTape: vi.fn(),
 	} satisfies TrayHost;
 }
 
@@ -736,7 +743,7 @@ describe("TrayFeed", () => {
 		);
 	});
 
-	it("routes each event: open, stop, dismiss and the jobs sheet; the done card and `agents.open` open nothing", () => {
+	it("routes each event: open, stop, dismiss, the jobs sheet and the hub; the done card opens nothing", () => {
 		const { host, tray } = setup(seeded());
 		tray.describe();
 
@@ -756,7 +763,7 @@ describe("TrayFeed", () => {
 		tray.act("tray.peek", "");
 
 		tray.act("tray.stop", "Scout");
-		expect(host.stopAgent).toHaveBeenCalledWith("Scout");
+		expect(host.stopTurn).toHaveBeenCalledWith("Scout");
 		tray.act("tray.stop", "bg_1");
 		expect(host.cancelJob).toHaveBeenCalledWith("bg_1");
 		// A settled item has nothing to stop.
@@ -773,11 +780,9 @@ describe("TrayFeed", () => {
 		expect(refs(after)).toEqual(["Scout", "bg_1", "done"]);
 		expect(JSON.stringify(children(after).find(node => prop(node, "ref") === "done"))).toContain('"2 done"');
 
-		const calls = (): number[] =>
-			[host.focusAgent, host.showJobsSheet, host.stopAgent, host.cancelJob].map(fn => fn.mock.calls.length);
-		const before = calls();
+		// A host that shows no tray (Tern's phone) opens the hub through it.
 		tray.act("agents.open", "");
-		expect(calls()).toEqual(before);
+		expect(host.showAgentHub).toHaveBeenCalledTimes(1);
 		tray.act("jobs.open", "");
 		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
 	});
@@ -897,7 +902,7 @@ describe("TrayFeed", () => {
 		tray.act("tray.stop", "bg_2");
 		expect(host.cancelJob).toHaveBeenCalledWith("bg_2");
 		tray.act("tray.stop", "Woken");
-		expect(host.stopAgent).toHaveBeenCalledWith("Woken");
+		expect(host.stopTurn).toHaveBeenCalledWith("Woken");
 		tray.act("tray.peek", "Scout");
 		expect(tray.describe().p).toMatchObject({ peek: "Scout" });
 	});
@@ -961,7 +966,7 @@ describe("TrayFeed", () => {
 			aria: "Fresh, failed, claude-opus-4-5 · high · 4m12s · 38 tools · $0.120, Tests fail in auth",
 		});
 		expect(children(fresh).map(node => [role(node), prop(node, "text") ?? prop(node, "spans")])).toEqual([
-			["omp.tray.dot", [{ t: "●", s: "error" }]],
+			["omp.tray.dot", [{ t: "▲", s: "error" }]],
 			["omp.tray.name", "Fresh"],
 			["omp.tray.meta", [{ t: "claude-opus-4-5 · high · 4m12s · 38 tools · $0.120", s: "dim" }]],
 			["omp.tray.line", "Tests fail in auth"],
@@ -969,7 +974,7 @@ describe("TrayFeed", () => {
 		// Unknown numbers are left out rather than printed as zeros.
 		expect(children(restored).map(role)).toEqual(["omp.tray.dot", "omp.tray.name", "omp.tray.meta", "omp.tray.line"]);
 		expect(JSON.stringify(children(restored)[2]!.p)).toContain('"4 tools"');
-		expect(children(restored)[0]!.p).toMatchObject({ spans: [{ t: "●", s: "muted" }] });
+		expect(children(restored)[0]!.p).toMatchObject({ spans: [{ t: "■", s: "muted" }] });
 		// A row nothing can open sends no click.
 		expect(prop(old, "actions")).toBeUndefined();
 
@@ -983,7 +988,7 @@ describe("TrayFeed", () => {
 	it("says what the main agent is doing on the tray node while it has cards, and nothing without", () => {
 		const f = fixture();
 		const { tray } = setup(f);
-		expect(tray.describe().p).toEqual({ role: "omp.tray", hidden: true });
+		expect(tray.describe().p).toEqual({ role: "omp.tray", hub: true, hidden: true });
 		f.main = "waiting";
 		expect(tray.feed.syncMain()).toBe(false);
 
@@ -993,6 +998,208 @@ describe("TrayFeed", () => {
 		expect(tray.feed.syncMain()).toBe(true);
 		expect(tray.describe().p).toMatchObject({ main: "idle" });
 		expect(tray.feed.syncMain()).toBe(false);
+	});
+});
+
+describe("fleet", () => {
+	function fleetHost(f: Fixture, now: () => number = () => 60_000) {
+		const spies = { ...host(f), input: () => input(f, now()) };
+		return { host: spies, tray: feedTray(spies) };
+	}
+
+	function card(root: NativeNode, ref: string): NativeNode {
+		return children(root).find(node => role(node) === "omp.tray.card" && node.p?.ref === ref)!;
+	}
+
+	function clicks(node: NativeNode): unknown[] {
+		const acts = children(node).find(child => role(child) === "omp.tray.acts");
+		return children(acts).map(button => [
+			button.p?.text,
+			(button.p?.actions as { click?: string } | undefined)?.click,
+		]);
+	}
+
+	it("puts a failure first, saying why, with Retry and Log; a running agent's acts stay in its menu", () => {
+		const f = fixture();
+		f.sessions.push(observed("Dialogs", "active"), observed("Charts", "failed"));
+		f.refs.push(ref("Dialogs", "running", 1), ref("Charts", "idle", 2));
+		f.agentJobs.set(
+			"Charts",
+			job("Charts", {
+				type: "task",
+				agentId: "Charts",
+				status: "failed",
+				errorText: "error[E0425] cpu.rs:652\n-->",
+			}),
+		);
+		expect(cards(f)).toEqual(["agent:Charts:failed", "agent:Dialogs:running"]);
+
+		const { tray } = fleetHost(f);
+		const root = tray.describe();
+		const charts = card(root, "Charts");
+		expect(children(charts).find(node => role(node) === "omp.tray.why")?.p?.text).toBe("error[E0425] cpu.rs:652");
+		expect(clicks(charts)).toEqual([
+			["Retry", "tray.retry=Charts"],
+			["Log", "tray.thread=Charts"],
+		]);
+		const dialogs = card(root, "Dialogs");
+		expect(clicks(dialogs)).toEqual([]);
+		expect(dialogs.p?.actions).toEqual({
+			menu: [
+				{ id: "agent.steer=Dialogs", label: "Steer…", danger: false },
+				{ id: "tray.stop=Dialogs", label: "Stop turn", danger: false },
+				{ id: "tray.kill=Dialogs", label: "Kill", danger: true },
+			],
+		});
+	});
+
+	it("routes retry, stop, kill and thread by item and state", () => {
+		const f = fixture();
+		f.sessions.push(observed("Live", "active"), observed("Broke", "failed"), observed("Fine", "completed"));
+		f.refs.push(ref("Live", "running", 1), ref("Broke", "idle", 2), ref("Fine", "idle", 3));
+		f.agentJobs.set("Broke", job("Broke", { type: "task", agentId: "Broke", status: "failed", errorText: "boom" }));
+		f.agentJobs.set("Fine", job("Fine", { type: "task", agentId: "Fine", status: "completed" }));
+		f.jobs.push(
+			job("bg_1", { status: "failed", endTime: 2_000, errorText: "exit 1" }),
+			job("bg_2", { progressText: "one\ntwo\nthree" }),
+		);
+		const { host, tray } = fleetHost(f);
+		const root = tray.describe();
+		expect(clicks(card(root, "Fine"))).toEqual([["Result", "tray.thread=Fine"]]);
+		expect(clicks(card(root, "bg_1"))).toEqual([
+			["Re-run", "tray.retry=bg_1"],
+			["Output", "tray.thread=bg_1"],
+		]);
+		expect(clicks(card(root, "bg_2"))).toEqual([["Output", "tray.thread=bg_2"]]);
+
+		tray.act("tray.retry", "Broke");
+		tray.act("tray.retry", "bg_1");
+		// Only a failure is retried.
+		tray.act("tray.retry", "Live");
+		tray.act("tray.retry", "bg_2");
+		expect(host.retryAgent.mock.calls).toEqual([["Broke", "boom"]]);
+		expect(host.retryJob.mock.calls).toEqual([["bg_1"]]);
+
+		// Stop ends the turn; Kill destroys the agent; a job's Kill cancels it while it runs.
+		tray.act("tray.stop", "Live");
+		tray.act("tray.kill", "Live");
+		tray.act("tray.kill", "bg_2");
+		tray.act("tray.kill", "bg_1");
+		expect(host.stopTurn.mock.calls).toEqual([["Live"]]);
+		expect(host.killAgent.mock.calls).toEqual([["Live"]]);
+		expect(host.cancelJob.mock.calls).toEqual([["bg_2"]]);
+		// Steer addresses an agent under way.
+		tray.act("agent.steer", "Live");
+		tray.act("agent.steer", "Broke");
+		expect(host.steer.mock.calls).toEqual([["Live"]]);
+
+		// The thread unfolds where the host can; else the closer look, else the jobs sheet.
+		host.openThread.mockImplementation(ref => ref === "Live");
+		tray.act("tray.thread", "Live");
+		expect(tray.describe().p?.peek).toBeUndefined();
+		tray.act("tray.thread", "bg_2");
+		expect(tray.describe().p?.peek).toBe("bg_2");
+		tray.act("tray.thread", "bg_9");
+		expect(host.showJobsSheet).toHaveBeenCalledWith("bg_9");
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["Live", "bg_2", "bg_9"]);
+	});
+
+	it("records the Tape: each call from start to end, the result, and a job's life", () => {
+		const f = fixture();
+		let now = 10_000;
+		const { host, tray } = fleetHost(f, () => now);
+		// Scout's frames as they arrive at `at`, its run started at 10 s.
+		const step = (at: number, session: ObservableSession): void => {
+			now = at;
+			f.sessions[0] = {
+				...session,
+				lastUpdate: at,
+				progressAt: at,
+				progress: { ...session.progress!, durationMs: at - 10_000 },
+			};
+			tray.feed.refresh();
+		};
+		f.refs.push(ref("Scout", "running", 1));
+		f.jobs.push(job("bg_1", { startTime: 12_000, process: { command: "cargo build", cwd: "/", pids: () => [] } }));
+		step(
+			10_000,
+			observed("Scout", "active", {
+				currentTool: "read",
+				currentToolArgs: "src/a.ts",
+				currentToolArgsKey: "path",
+				currentToolStartMs: 11_000,
+			}),
+		);
+		step(
+			20_000,
+			observed("Scout", "active", {
+				currentTool: "edit",
+				currentToolArgs: "src/a.ts",
+				currentToolArgsKey: "path",
+				currentToolStartMs: 16_000,
+				recentTools: [{ tool: "read", args: "src/a.ts", argsKey: "path", endMs: 15_000 }],
+			}),
+		);
+		step(
+			30_000,
+			observed("Scout", "active", {
+				currentTool: "bash",
+				currentToolArgs: "rm -rf build",
+				currentToolArgsKey: "command",
+				currentToolStartMs: 24_000,
+				recentTools: [
+					// A call that ended between two frames, never seen running.
+					{ tool: "edit", args: "src/a.ts", argsKey: "path", endMs: 22_000, isError: true },
+					{ tool: "read", args: "src/a.ts", argsKey: "path", endMs: 15_000 },
+				],
+			}),
+		);
+
+		tray.act("fleet.tape", "on");
+		expect(host.showTape).toHaveBeenLastCalledWith(true);
+		const open = tray.model.tape.peek()!;
+		expect(open).toMatchObject({ now: 30_000 });
+		expect(open.lanes.map(lane => [lane.kind, lane.ref, lane.status])).toEqual([
+			["agent", "Scout", "running"],
+			["job", "bg_1", "running"],
+		]);
+		expect(open.lanes[0]!.spans).toEqual([
+			{ t0: 11_000, t1: 15_000, state: "ok", label: "Read a.ts", target: { kind: "file", value: "src/a.ts" } },
+			{ t0: 16_000, t1: 22_000, state: "err", label: "Edit a.ts", target: { kind: "file", value: "src/a.ts" } },
+			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined },
+		]);
+		expect(open.lanes[1]!.spans).toEqual([
+			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined },
+		]);
+
+		// Done: the call ends, and the result closes the lane.
+		step(
+			40_000,
+			observed("Scout", "completed", {
+				status: "completed",
+				recentTools: [
+					{ tool: "bash", args: "rm -rf build", argsKey: "command", endMs: 36_000 },
+					{ tool: "edit", args: "src/a.ts", argsKey: "path", endMs: 22_000, isError: true },
+				],
+				recentOutput: ["Cleaned the build"],
+			}),
+		);
+		f.refs[0] = ref("Scout", "idle", 1);
+		f.agentJobs.set("Scout", job("Scout", { type: "task", agentId: "Scout", status: "completed" }));
+		now = 41_000;
+		tray.feed.refresh();
+		const later = tray.model.tape.peek()!;
+		expect(later.now).toBe(41_000);
+		// Done, it moves after what still runs.
+		expect(later.lanes.map(lane => lane.ref)).toEqual(["bg_1", "Scout"]);
+		expect(later.lanes[1]!.spans.slice(2)).toEqual([
+			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined },
+			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined },
+		]);
+
+		tray.act("fleet.tape", "off");
+		expect(host.showTape).toHaveBeenLastCalledWith(false);
+		expect(tray.model.tape.peek()).toBeUndefined();
 	});
 });
 

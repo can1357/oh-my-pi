@@ -2265,6 +2265,7 @@ export class SessionAdvisors {
 				{
 					retryAfterMs,
 					providerTimed: retryAfterMs !== undefined,
+					errorMessage: message,
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
 					signal,

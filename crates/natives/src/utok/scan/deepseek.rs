@@ -46,7 +46,7 @@ pub fn try_for_each_piece_range<U: Unit>(
 	units: &[U],
 	f: &mut impl FnMut(Range<usize>) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-	isolated_until(units, 0, digits_end, &mut |r1| {
+	isolated_until(units, 0, |units, pos| digits_end(units, pos, 3), &mut |r1| {
 		isolated_until(&units[r1.clone()], r1.start, cjk_end, &mut |r2| {
 			isolated_until(&units[r2.clone()], r2.start, main_end, f)
 		})

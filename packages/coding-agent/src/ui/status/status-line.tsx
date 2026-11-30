@@ -26,6 +26,7 @@ import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../s
 import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
 import "../styles/status";
 import type { StatusFacts, StatusPlacement } from "./facts";
+import { keyedItems } from "./keyed-items";
 import type { LookPiece, SegLook } from "./look";
 import { effectiveStatusSettings, type SegMotion, segmentView } from "./segments";
 
@@ -211,10 +212,7 @@ export function createStatusLine(props: StatusLineProps): {
 	preview(attachment: StatusAttachment | undefined): UiNode;
 } {
 	const segs = computed(() => statusSegs(props.settings(), props.facts()));
-	const byKey = computed(() => new Map(segs().map(seg => [seg.key, seg])));
-	const keys = computed(() => segs().map(seg => seg.key), {
-		equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
-	});
+	const { byKey, keys } = keyedItems(segs);
 	const hooks = computed(() =>
 		(props.settings().showHookStatus ?? true) ? props.facts().hooks.filter(text => sanitizeStatusText(text)) : [],
 	);

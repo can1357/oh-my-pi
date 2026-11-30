@@ -14,6 +14,7 @@ import {
 	type MentionQuery,
 	type MentionSource,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
 
 const MAX_SSH_ITEMS = 25;
@@ -139,8 +140,6 @@ export class SshMentionSource implements MentionSource {
 			scored.push({ item: buildSshItem(host, tier), score });
 		}
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.score - b.score);
-		const items = scored.slice(0, MAX_SSH_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return { category: "ssh", items, bestTier, total: scored.length, loading, available: true };
+		return rankedSourceResult("ssh", scored, MAX_SSH_ITEMS, { loading, available: true });
 	}
 }

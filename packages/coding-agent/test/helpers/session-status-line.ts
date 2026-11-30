@@ -32,6 +32,7 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 			cost: 0,
 			subagentCost: 0,
 		}),
+		getForkBaseline: () => undefined,
 		...(overrides.sessionManager as object | undefined),
 	};
 	return {
