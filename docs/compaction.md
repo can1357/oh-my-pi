@@ -275,9 +275,9 @@ The flag never reaches provider wire formats, and flagged pairs are never remove
 `prepareCompaction()` builds one effective message sequence for estimation, cut-point selection, and the history-summary, turn-prefix, and retained-message regions.
 
 1. Find the latest compaction whose summary or provider-native history is reusable by the active model.
-2. Honor the latest `/clear` `reset_boundary`: a newer reset discards the previous summary, and an older reset remains the lower bound for recovering retained messages.
-3. For a local summary, recover the original entries from `firstKeptEntryId` up to the previous compaction record, then append entries after that record.
-4. For reusable provider-native history, start after `providerReplayThroughEntryId` when it identifies an older snapshot, without crossing the latest reset boundary. This recovers the uncovered snapshot-to-commit interval, not the original messages already covered by native replay. A trailing native compaction record does not make that interval already compacted.
+2. Honor the latest `/clear` `reset_boundary`: a newer reset discards the previous summary, and an older reset bounds only an OpenAI remote snapshot-to-commit interval (step 4).
+3. For a local summary, recover the original entries from `firstKeptEntryId` up to the previous compaction record, then append entries after that record. An older reset does not bound these entries: the context sends them from `firstKeptEntryId`, also when that entry precedes the reset.
+4. For reusable provider-native history, start after `providerReplayThroughEntryId` when it identifies an older snapshot, for an OpenAI remote payload, without crossing the latest reset boundary; an Anthropic summary that kept nothing starts after its snapshot, also before the reset, as the context does. This recovers the uncovered snapshot-to-commit interval, not the original messages already covered by native replay. A trailing native compaction record does not make that interval already compacted.
 5. Exclude compaction records and other non-message metadata. Pass the previous summary separately through `previousSummary`; retain message-bearing `custom_message` and `branch_summary` entries.
 6. Adapt `keepRecentTokens` using the measured usage ratio, then run `findCutPoint()` and partition that same sequence into `messagesToSummarize`, `turnPrefixMessages`, and `recentMessages`.
 

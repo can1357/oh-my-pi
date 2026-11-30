@@ -40,20 +40,18 @@ it("indexes the store and sessions the caller names, not the daemon's own", asyn
 	const sessionsRoot = path.join(root, "client-agent", "sessions");
 	const bucket = path.join(sessionsRoot, "--proj--");
 	fs.mkdirSync(bucket, { recursive: true });
+	const entries = [
+		{ type: "session", id: "s1", cwd: "/proj" },
+		{ type: "message", message: { role: "user", content: "index me" } },
+	];
 	fs.writeFileSync(
 		path.join(bucket, "2024-01-01T00-00-00-000Z_s1.jsonl"),
-		`${JSON.stringify({ type: "session", id: "s1", cwd: "/proj" })}\n${JSON.stringify({
-			type: "message",
-			message: { role: "user", content: "index me" },
-		})}\n`,
+		`${entries.map(e => JSON.stringify(e)).join("\n")}\n`,
 	);
 	const dbPath = path.join(root, "client-agent", "transcripts.db");
 
-	expect(await call(TRANSCRIPTS_SYNC_METHOD, { dbPath, sessionsRoot })).toEqual({
-		outcome: "synced",
-		files: 1,
-		messages: 1,
-	});
+	const synced = await call(TRANSCRIPTS_SYNC_METHOD, { dbPath, sessionsRoot });
+	expect(synced).toEqual({ outcome: "synced", files: 1, messages: 1 });
 	const db = new Database(dbPath, { readonly: true });
 	try {
 		expect(db.query("SELECT text FROM messages").all()).toEqual([{ text: "index me" }]);

@@ -166,6 +166,7 @@ export function emptyMirrorState(): SessionMirrorState {
 			aiuNano: 0,
 			aiuUnknownCalls: 0,
 		},
+		forkBaseline: undefined,
 		sessionStats: {
 			sessionFile: undefined,
 			sessionId: "",
@@ -361,6 +362,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getSessionFile: () => this.#state.sessionFile,
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
+			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
