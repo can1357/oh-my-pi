@@ -256,6 +256,15 @@ export class SelectorController {
 	constructor(private ctx: InteractiveModeContext) {}
 
 	/**
+	 * Mount a fullscreen screen (a menu, picker or dashboard on the alternate screen). Its rows and
+	 * controls answer the pointer, so it tracks clicks, hover and the wheel for its lifetime
+	 * whatever `tui.mouse` says for the session underneath.
+	 */
+	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
+		return this.ctx.shell.overlays.show(view, { ...options, mouse: "any" });
+	}
+
+	/**
 	 * Mount `menu`'s screen as a primary fullscreen menu (the one modal path
 	 * shared by Settings, Model Hub, Agent Hub and the dashboards). `focus`
 	 * picks the node holding the keys (default: the screen); `onKey` takes keys
@@ -270,7 +279,7 @@ export class SelectorController {
 	): OverlayHandle {
 		// Tern docks a prefs sheet beside the session when it is a direct layer child.
 		const sheet = kind === "settings" && this.ctx.shell.host?.feature("aside");
-		const handle = this.ctx.shell.overlays.show(
+		const handle = this.#showScreen(
 			sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey),
 			{
 				focus: root => {
@@ -568,7 +577,7 @@ export class SelectorController {
 			onClose: () => this.#closeMenu(menu),
 		});
 		// Keep focus on the stable layer when the dashboard rebuilds its body.
-		menu.handle = this.ctx.shell.overlays.show(
+		menu.handle = this.#showScreen(
 			() =>
 				usageDashboardView(this.ctx.shell.native(), UsageDashboard({ model: dashboard }), key =>
 					dashboard.key(key.id),
@@ -661,7 +670,7 @@ export class SelectorController {
 					return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
 				},
 			};
-			const overlayHandle = this.ctx.shell.overlays.show(
+			const overlayHandle = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"advisor-config",
@@ -722,7 +731,7 @@ export class SelectorController {
 			},
 		});
 		// Fullscreen dashboard on the alternate screen (the /settings idiom): the transcript stays untouched underneath.
-		const overlay = this.ctx.shell.overlays.show(
+		const overlay = this.#showScreen(
 			() => fullscreenMenuView("extensions", ExtensionDashboard({ model: dashboard })),
 			{ focus: layerContent, onClose: () => dashboard.dispose() },
 		);
@@ -1494,7 +1503,7 @@ export class SelectorController {
 			// transcript, and the normal screen stays untouched until the rewind
 			// itself rewrites it.
 			const native = this.ctx.shell.native();
-			const overlay = this.ctx.shell.overlays.show(
+			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"rewind",
@@ -1767,7 +1776,7 @@ export class SelectorController {
 				overlay?.close();
 				this.focusActiveEditorArea();
 			};
-			const overlay = this.ctx.shell.overlays.show(
+			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"copy",
@@ -2174,7 +2183,7 @@ export class SelectorController {
 			this.focusActiveEditorArea();
 		};
 		const locked = signal(false);
-		const overlay = this.ctx.shell.overlays.show(
+		const overlay = this.#showScreen(
 			() =>
 				fullscreenMenuView(
 					"sessions",
@@ -2852,7 +2861,7 @@ export class SelectorController {
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
 					settings: this.ctx.settings,
 				});
-				viewer = this.ctx.shell.overlays.show(
+				viewer = this.#showScreen(
 					() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model })),
 					{
 						focus: transcriptFocus,

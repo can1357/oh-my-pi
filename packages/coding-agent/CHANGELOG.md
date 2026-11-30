@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- Mouse clicks, hover and the wheel work again in `/settings` and the other fullscreen screens (model and agent hubs, `/extensions`, `/usage`, the session, copy and rewind pickers, `/advisor configure`) when `tui.mouse` is off.
 - Large sessions no longer stage a full temporary copy of the transcript for every rewrite that a concurrent writer has already invalidated; the publish-freshness check now runs before staging ([#21102](https://github.com/can1357/oh-my-pi/pull/21102) by [@joshuaswarren](https://github.com/joshuaswarren)).
 - Saving a setting or picking a model no longer strips the comments, quoting, blank lines and indentation from a hand-edited `config.yml`; only the changed keys are rewritten ([#11477](https://github.com/can1357/oh-my-pi/issues/11477), [#21119](https://github.com/can1357/oh-my-pi/pull/21119) by [@XYZ1024-alt](https://github.com/XYZ1024-alt))
 - A resumed session whose Claude request was refused for `reasoning_extraction` keeps leaving other models' reasoning out, instead of resending it once after every restart and paying for the same refusal again ([#21113](https://github.com/can1357/oh-my-pi/pull/21113) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
