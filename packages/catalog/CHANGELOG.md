@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `unresizedImageEdge()` to report the largest square edge an `image-tokenization` rule hands the model unchanged, for callers that draw images at the size the reader will actually see.
+- Added `unresizedImageEdge()` to report the largest square edge an `image-tokenization` rule hands the model unchanged, for callers that draw images at the size the reader will actually see ([#21120](https://github.com/can1357/oh-my-pi/pull/21120) by [@iacore](https://github.com/iacore)).
 
 ## [19.3.0] - 2026-11-28
 

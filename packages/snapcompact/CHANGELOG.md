@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Frames for a model line with no eval-picked shape now render at the largest edge the reader's own image processor keeps, so the drawn glyphs reach the model unresampled instead of being shrunk on arrival. DeepSeek V4.1 Flash frames drop from 1,568px to 1,302px: the same 994-token bill per frame, ~31% fewer cells per frame, and glyphs at the drawn 8px instead of a downscaled 6.6px.
+- Frames for a model line with no eval-picked shape now render at the largest edge the reader's own image processor keeps, so the drawn glyphs reach the model unresampled instead of being shrunk on arrival. DeepSeek V4.1 Flash frames drop from 1,568px to 1,302px: the same 994-token bill per frame, ~31% fewer cells per frame, and glyphs at the drawn 8px instead of a downscaled 6.6px ([#21120](https://github.com/can1357/oh-my-pi/pull/21120) by [@iacore](https://github.com/iacore)).
 
 ## [19.3.0] - 2026-11-28
 
