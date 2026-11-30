@@ -27,6 +27,7 @@ fn session() -> Session {
 		fs: Box::new(crate::sys::StdFs::default()),
 		vfs: None,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -70,9 +71,9 @@ async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
 
+/// Whether `pid` runs: a zombie, killed but not reaped yet, does not.
 fn alive(pid: i32) -> bool {
-	// SAFETY: signal 0 only probes existence.
-	unsafe { libc::kill(pid, 0) == 0 }
+	crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
 }
 
 /// Waits (bounded) for `pid` to be gone; whether it is.
@@ -172,6 +173,55 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	assert!(r.elapsed < Duration::from_secs(2), "took {:?}", r.elapsed);
 	let pid = pid_in(&file).await;
 	assert!(gone(pid, Duration::from_millis(500)).await, "sleep {pid} survived -k");
+}
+
+/// What the command leaves running dies when it ends, unlike under GNU's
+/// `timeout`: a background program of an external that exited, one the
+/// command still runs itself, and one an inner tool's command left.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_kills_what_its_command_leaves_running() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, command) in [
+		"timeout 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		"f(){ /bin/sleep 30 & echo $! > PIDFILE; }; timeout 5 f",
+		"timeout 5 env /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let file = dir.path().join(format!("pid{i}"));
+		let command = command.replace("PIDFILE", &file.display().to_string());
+		let r = run(&mut s, &command).await;
+		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+		let pid = pid_in(&file).await;
+		let _reap = Reap(pid);
+		assert!(gone(pid, Duration::from_secs(2)).await, "{command}: sleep {pid} survived");
+	}
+}
+
+/// `nohup`'s programs and, with `--foreground`, everything the command
+/// leaves outlive `timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_spares_nohup_and_foreground_leftovers() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, command) in [
+		"timeout 5 sh -c 'nohup /bin/sleep 30 >/dev/null 2>&1 & echo $! > PIDFILE'",
+		"timeout --foreground 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let file = dir.path().join(format!("pid{i}"));
+		let command = command.replace("PIDFILE", &file.display().to_string());
+		let r = run(&mut s, &command).await;
+		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+		let pid = pid_in(&file).await;
+		let _reap = Reap(pid);
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		assert!(alive(pid), "{command}: sleep {pid} was killed");
+	}
 }
 
 #[tokio::test(flavor = "multi_thread")]

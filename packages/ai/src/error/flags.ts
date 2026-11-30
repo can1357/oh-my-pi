@@ -241,7 +241,7 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
  * text they replaced.
  */
 export const TRANSIENT_TRANSPORT_PATTERN =
-	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|\bE(?:TIMEOUT|NOTFOUND|NETUNREACH|HOSTUNREACH)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|malformed.?function.?call/i;
+	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|\bE(?:TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|\bUND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|malformed.?function.?call/i;
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
@@ -280,6 +280,24 @@ const IMMUTABLE_LATEST_THINKING_PATTERN =
  */
 export function isImmutableLatestThinkingText(text: string): boolean {
 	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text);
+}
+
+const COMPACTION_CONTENT_MISMATCH_PATTERN = /\bcompaction_content_mismatch\b/i;
+
+/**
+ * An Anthropic 400 rejecting replayed signed content as modified: latest-turn thinking that no longer
+ * verifies, or a server-compaction block (`compaction_content_mismatch`). The same request fails the
+ * same way on any credential or model and whatever its length, so nothing retries, rotates, falls back
+ * or compacts it (#15377). `api` is the API the request went to.
+ */
+export function isSignedContentRejection(
+	api: Api | undefined,
+	message: { readonly errorStatus?: number; readonly errorId?: number; readonly errorMessage?: string },
+): boolean {
+	if (api !== "anthropic-messages") return false;
+	const text = message.errorMessage ?? "";
+	if (message.errorStatus !== 400 && message.errorId !== 400 && !text.startsWith("400 ")) return false;
+	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text) || COMPACTION_CONTENT_MISMATCH_PATTERN.test(text);
 }
 
 const CODEX_CHATGPT_ACCOUNT_MODEL_POLICY_PATTERN =

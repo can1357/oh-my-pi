@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { errorMessage, getTinyModelsCacheDir, logger, setProcessName } from "@oh-my-pi/pi-utils";
 import { claimWorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
+import { lineReader } from "../utils/line-reader";
 import type {
 	ProgressInfo,
 	TextGenerationPipeline,
@@ -283,31 +284,22 @@ export async function startTinyWorkerFromEnvironment(): Promise<void> {
 	};
 	// One model, one queue: generations never overlap.
 	let queue = Promise.resolve();
-	const decoder = new TextDecoder();
-	let buffered = "";
-	for await (const chunk of Bun.stdin.stream()) {
-		buffered += decoder.decode(chunk, { stream: true });
-		let newline = buffered.indexOf("\n");
-		while (newline >= 0) {
-			const line = buffered.slice(0, newline).trim();
-			buffered = buffered.slice(newline + 1);
-			newline = buffered.indexOf("\n");
-			if (!line) continue;
-			let request: TinyWorkerRequest;
-			try {
-				request = JSON.parse(line) as TinyWorkerRequest;
-			} catch (error) {
-				logger.warn("tiny-worker: malformed request line", { error: String(error) });
-				continue;
-			}
-			if (request.type === "ping") {
-				stdoutReply.send({ type: "pong", id: request.id });
-				continue;
-			}
-			const run = (): Promise<void> => handle(request as Extract<TinyWorkerRequest, { type: "load" | "chat" }>);
-			queue = queue.then(run, run);
+	const feed = lineReader(line => {
+		let request: TinyWorkerRequest;
+		try {
+			request = JSON.parse(line) as TinyWorkerRequest;
+		} catch (error) {
+			logger.warn("tiny-worker: malformed request line", { error: String(error) });
+			return;
 		}
-	}
+		if (request.type === "ping") {
+			stdoutReply.send({ type: "pong", id: request.id });
+			return;
+		}
+		const run = (): Promise<void> => handle(request as Extract<TinyWorkerRequest, { type: "load" | "chat" }>);
+		queue = queue.then(run, run);
+	});
+	for await (const chunk of Bun.stdin.stream()) feed(chunk);
 	// The daemon went away: die without running the onnxruntime finalizer.
 	process.kill(process.pid, "SIGKILL");
 }

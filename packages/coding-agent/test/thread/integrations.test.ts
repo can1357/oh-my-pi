@@ -5,14 +5,20 @@ import * as path from "node:path";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
-import type { CustomTool } from "../../src/extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions, importExtensionModule } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
+import { IrcBus } from "../../src/irc/bus";
 import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
-import type { ExecutorOptions } from "../../src/task/executor";
+import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { isMainThread } from "../../src/thread/identity";
+import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import type { ThreadService } from "../../src/thread/services";
+import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import {
 	bridgeIntegrationOptions,
@@ -20,11 +26,20 @@ import {
 	toWorkerCustomTool,
 } from "../../src/thread/services/integrations";
 import { settingsThreadService } from "../../src/thread/services/settings";
+import { findRemoteSession } from "../../src/thread/session-directory";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
+import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
+/** A stdio MCP server whose loader tool adds {@link LOADED_TOOL} while a call to it runs. */
+const LAZY_LOADER_MCP = path.join(FIXTURES, "lazy-loader-mcp.ts");
+/** `server/tool` of the tool each lazy-loader server adds. */
+const ALPHA_LOADED = `alpha/${LOADED_TOOL}`;
+const BETA_LOADED = `beta/${LOADED_TOOL}`;
+/** Bound of each worker-exit case and of its hooks: above a worker's start, its MCP calls and the servers' shutdown. */
+const EXIT_TIMEOUT_MS = 30_000;
 
 interface SeenContext {
 	cwd: string;
@@ -45,6 +60,27 @@ async function untilLogged(logPath: string, frame: string, timeoutMs = 5_000): P
 		if (Date.now() > deadline) throw new Error(`MCP fixture never logged ${frame}`);
 		await Bun.sleep(20);
 	}
+}
+
+/**
+ * The lazy-loader MCP server as server `name`. The variable naming it keeps two servers of one manager apart: equal
+ * configurations share one server process, so a load on one would load on both.
+ */
+function lazyLoader(name: string): MCPStdioServerConfig {
+	return { type: "stdio", command: process.execPath, args: [LAZY_LOADER_MCP], env: { OMP_TEST_MCP_SERVER: name } };
+}
+
+/** Run every release, newest first; one that fails does not skip the others. */
+async function releaseAll(releases: Array<() => unknown>): Promise<void> {
+	const failures: unknown[] = [];
+	for (const release of releases.splice(0).reverse()) {
+		try {
+			await release();
+		} catch (error) {
+			failures.push(error);
+		}
+	}
+	if (failures.length > 0) throw new AggregateError(failures, "a test release failed");
 }
 
 describe("integrations thread service", () => {
@@ -90,6 +126,13 @@ describe("integrations thread service", () => {
 		removeSyncWithRetries(dir);
 	});
 
+	function mainToolNames(): string[] {
+		return manager
+			.getTools()
+			.map(tool => tool.name)
+			.sort();
+	}
+
 	function toolNamed(suffix: string): string {
 		const name = manager.getTools().find(tool => tool.name.endsWith(suffix))?.name;
 		if (!name) throw new Error(`no MCP tool ending in ${suffix}`);
@@ -101,12 +144,7 @@ describe("integrations thread service", () => {
 		expect(global.available).toBe(true);
 		expect(global.remote).toBe(true);
 		expect(global.servers.sort()).toEqual(["cancel", "progress"]);
-		expect(global.tools.sort()).toEqual(
-			manager
-				.getTools()
-				.map(tool => tool.name)
-				.sort(),
-		);
+		expect(global.tools.sort()).toEqual(mainToolNames());
 
 		const outcome = await probe.mcpCall(registry, toolNamed("progress_tool"), { steps: 3 });
 		expect(outcome.error).toBeUndefined();
@@ -128,10 +166,17 @@ describe("integrations thread service", () => {
 		await untilLogged(frameLog, "notifications/cancelled");
 	}, 20_000);
 
-	it("delivers main's tool-change notifications to worker subscribers", async () => {
+	it("delivers main's tool-change notifications to worker subscribers, and the worker's tool list follows", async () => {
+		const before = mainToolNames();
+		expect((await probe.mcpGlobal()).tools.sort()).toEqual(before);
+		// Unchanged set: the worker answers from what it already holds.
+		expect((await probe.mcpGlobal()).tools.sort()).toEqual(before);
 		const { changed } = await probe.watchTools();
 		await manager.disconnectServer("cancel");
 		await changed;
+		const after = mainToolNames();
+		expect(after.length).toBeLessThan(before.length);
+		expect((await probe.mcpGlobal()).tools.sort()).toEqual(after);
 	}, 20_000);
 
 	it("runs a main-defined custom tool with a worker context, streaming updates and abort", async () => {
@@ -253,4 +298,155 @@ describe("integrations thread service", () => {
 		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);
 		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
 	}, 20_000);
+});
+
+describe("MCP tool views a worker opened on main", () => {
+	// If this regresses, a subagent whose worker exits (a crash, say) keeps its MCP tool view in main's manager until
+	// its agent's next revive, and for the rest of the process when the agent is never revived. If the view closes
+	// but its grants miss the agent's record, the agent's revive opens the view from its seed and loses the tools its
+	// own calls loaded.
+	const releases: Array<() => unknown> = [];
+	let dir: string;
+	let registry: ModelRegistry;
+	let manager: MCPManager;
+
+	beforeEach(async () => {
+		const created = path.join(os.tmpdir(), `omp-integrations-exit-${Snowflake.next()}`);
+		fs.mkdirSync(created, { recursive: true });
+		dir = created;
+		releases.push(() => removeSyncWithRetries(created));
+		const auth = createInMemoryAuthStorage();
+		releases.push(() => auth.close());
+		registry = new ModelRegistry(auth, path.join(created, "models.yml"));
+		const mcp = new MCPManager(created, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		manager = mcp;
+		releases.push(() => mcp.disconnectAll());
+		await mcp.connectServers({ alpha: lazyLoader("alpha"), beta: lazyLoader("beta") }, {});
+		expect((await mcp.waitForStartup(0)).failed).toEqual([]);
+		MCPManager.setInstance(mcp);
+		releases.push(() => MCPManager.resetForTests());
+	}, EXIT_TIMEOUT_MS);
+
+	afterEach(() => releaseAll(releases), EXIT_TIMEOUT_MS);
+
+	/** A fixture worker running `services`; teardown stops it unless the case already did. */
+	async function startWorker(services: ThreadService[]): Promise<ServiceWorker<IntegrationsProbe>> {
+		const started = await startServiceWorker<IntegrationsProbe>(
+			new URL("../fixtures/integrations-worker.ts", import.meta.url),
+			services,
+		);
+		let stopping: Promise<void> | undefined;
+		const stop = (): Promise<void> => {
+			stopping ??= started.stop();
+			return stopping;
+		};
+		releases.push(stop);
+		return { ...started, stop };
+	}
+
+	/** `server/tool` of the tools `scope` sees that a server added while a call to it ran ({@link LOADED_TOOL}). */
+	function loadedTools(scope: string): string[] {
+		return manager
+			.getTools(scope)
+			.filter(tool => tool.mcpToolName === LOADED_TOOL)
+			.map(tool => `${tool.mcpServerName}/${tool.mcpToolName}`)
+			.sort();
+	}
+
+	/**
+	 * Call `server`'s loader as the session on main whose view is `scope`, through that session's MCP proxies: a view
+	 * still open then sees the tool the call adds; a closed one gets nothing.
+	 */
+	async function loadInView(scope: string, server: string): Promise<void> {
+		const loader = createMCPProxyTools(manager, scope).find(
+			tool => tool.mcpServerName === server && tool.mcpToolName === LOADER_TOOL,
+		);
+		if (!loader) throw new Error(`expected ${server}/${LOADER_TOOL} in ${scope}`);
+		const result = await loader.execute(`${scope}-load-${server}`, {}, undefined, {} as CustomToolContext);
+		if (result.details?.isError) throw new Error(`${server}/${LOADER_TOOL} failed as ${scope}`);
+	}
+
+	it(
+		"a worker that exits keeps the grants of its session's view on its agent's record",
+		async () => {
+			const agentId = "Exited";
+			AgentRegistry.resetGlobalForTests();
+			AgentLifecycleManager.resetGlobalForTests();
+			IrcBus.resetGlobalForTests();
+			releases.push(() => {
+				AgentLifecycleManager.resetGlobalForTests();
+				AgentRegistry.resetGlobalForTests();
+				IrcBus.resetGlobalForTests();
+			});
+			const worker = await startWorker([
+				settingsThreadService,
+				authService,
+				agentsThreadService,
+				integrationsThreadService,
+			]);
+			// As a subagent's spawn does, the worker opens the session's MCP view on main, then the session.
+			const { key, scope } = await worker.probe.openAgentSession(agentId, registry);
+			const mirror = findRemoteSession(key);
+			if (!(mirror instanceof RemoteAgentSession)) throw new Error(`main holds no mirror of ${agentId}'s session`);
+			// The agent's record holds the mirror and a session file, so the worker's exit parks it.
+			AgentRegistry.global().register({
+				id: agentId,
+				displayName: agentId,
+				kind: "sub",
+				session: mirror,
+				sessionFile: path.join(dir, `${agentId}.jsonl`),
+				status: "idle",
+			});
+			// The session's call loads alpha's tool into its view alone.
+			const loaded = await worker.probe.mcpCallInView(scope, "alpha", LOADER_TOOL);
+			const beforeExit = { error: loaded.error, view: loadedTools(scope) };
+			await worker.stop();
+			const record = AgentRegistry.global().get(agentId);
+			expect({
+				beforeExit,
+				afterExit: { status: record?.status, mcpToolGrants: record?.history?.mcpToolGrants },
+			}).toEqual({
+				beforeExit: { error: undefined, view: [ALPHA_LOADED] },
+				afterExit: {
+					status: "parked",
+					mcpToolGrants: [expect.objectContaining({ server: "alpha", tool: LOADED_TOOL })],
+				},
+			});
+		},
+		EXIT_TIMEOUT_MS,
+	);
+
+	it(
+		"a worker that exits leaves open the MCP tool view of a session it did not open",
+		async () => {
+			// A session on main holds this view. A worker that asks main to open it too (the MCP follower of a launch
+			// refused because a live agent owns its id asks for that agent's view) must not close it when it exits:
+			// the session's later calls would load tools it never sees, and its dispose would keep no grants.
+			const scope = "live-session-view";
+			manager.openToolScope(scope);
+			releases.push(() => manager.closeToolScope(scope));
+			// The session's own call loads alpha's tool into its view alone.
+			await loadInView(scope, "alpha");
+			const beforeWorker = loadedTools(scope);
+			const worker = await startWorker([settingsThreadService, authService, integrationsThreadService]);
+			await worker.probe.mcpOpenView(scope);
+			await worker.stop();
+			const afterExit = loadedTools(scope);
+			// The session's next call loads beta's tool, which only a view still open takes.
+			await loadInView(scope, "beta");
+			const afterNextCall = loadedTools(scope);
+			// The session's dispose closes its view and hands its grants to the agent's record.
+			const grants = manager.closeToolScope(scope);
+			expect({ beforeWorker, afterExit, afterNextCall, grants }).toEqual({
+				beforeWorker: [ALPHA_LOADED],
+				afterExit: [ALPHA_LOADED],
+				afterNextCall: [ALPHA_LOADED, BETA_LOADED],
+				grants: [
+					expect.objectContaining({ server: "alpha", tool: LOADED_TOOL }),
+					expect.objectContaining({ server: "beta", tool: LOADED_TOOL }),
+				],
+			});
+		},
+		EXIT_TIMEOUT_MS,
+	);
 });

@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type * as Zlib from "node:zlib";
@@ -11,6 +12,7 @@ function inflateSync(buf: Zlib.InputType): Buffer {
 import { deliveredImageSize, fitLongEdge, type ImageSize } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../../utils/render-utils";
+import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { CDPSession, ElementHandle, ElementScreenshotOptions, Page } from "puppeteer-core";
 import {
@@ -702,6 +704,52 @@ export function pngPixelChangeRatio(previous: Uint8Array, current: Uint8Array): 
 		}
 	}
 	return width * height === 0 ? 0 : changed / (width * height);
+}
+
+/** Where `tab.diffScreenshot()` reports: the run's session, displays and saved screenshots. */
+export interface ScreenshotDiffRun {
+	session: Pick<SessionSnapshot, "cwd" | "excludeWebP">;
+	output: RunOutput;
+	screenshots: ScreenshotResult[];
+	signal?: AbortSignal;
+}
+
+/**
+ * `tab.diffScreenshot()` for every backend: diff the PNG `capture` returns against the baseline file, store the
+ * highlighted diff (at `opts.output` or a temp file), and show it in the run.
+ */
+export async function emitScreenshotDiff(
+	baselinePath: string,
+	opts: DiffScreenshotOptions,
+	run: ScreenshotDiffRun,
+	capture: () => Promise<Uint8Array>,
+): Promise<DiffScreenshotResult> {
+	const threshold = screenshotThreshold(opts.threshold);
+	const absoluteBaseline = resolveToCwd(baselinePath, run.session.cwd);
+	const baseline = await untilAborted(run.signal, () => fs.readFile(absoluteBaseline));
+	const diff = createPngDiff(baseline, await capture());
+	const changed = diff.pixelChangeRatio > threshold;
+	const diffPath = opts.output
+		? resolveToCwd(opts.output, run.session.cwd)
+		: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
+	await Bun.write(diffPath, diff.png);
+	const resized = await resizeImage(
+		{ bytes: diff.png, mimeType: "image/png" },
+		{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70, excludeWebP: run.session.excludeWebP },
+	);
+	run.screenshots.push({
+		dest: diffPath,
+		mimeType: "image/png",
+		bytes: diff.png.length,
+		width: resized.width,
+		height: resized.height,
+	});
+	run.output.push({
+		type: "text",
+		text: `Screenshot diff: ${diff.pixelChangeRatio.toFixed(6)} changed-pixel ratio (${changed ? "changed" : "unchanged"}); saved to ${diffPath}`,
+	});
+	run.output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
+	return { pixelChangeRatio: diff.pixelChangeRatio, changed, diffPath };
 }
 
 /** Build a PNG that highlights changed pixels in magenta over a dimmed current image. */

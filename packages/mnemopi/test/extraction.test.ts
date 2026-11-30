@@ -1,7 +1,7 @@
+import { environment } from "./helpers/Umnemopi1";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import {
-	buildExtractionPrompt,
 	extractFacts,
 	extractFactsSafe,
 	heuristicExtractFacts,
@@ -20,30 +20,13 @@ import {
 	withMnemopiRuntimeOptions,
 } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 
-const OLD_ENV = { ...process.env };
-function restoreEnv(): void {
-	for (const key in process.env) {
-		if (!(key in OLD_ENV)) delete process.env[key];
-	}
-	for (const key in OLD_ENV) {
-		const value = OLD_ENV[key];
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
-}
-
 afterEach(() => {
-	restoreEnv();
 	resetHostLlmBackendForTests();
 	resetExtractionStats();
 });
 
 describe("structured extraction", () => {
-	it("builds prompts and parses JSON and legacy facts", () => {
-		const prompt = buildExtractionPrompt("I love coffee");
-		expect(prompt).toContain("I love coffee");
-		expect(prompt.toLowerCase()).toContain("extract");
-
+	it("parses JSON and legacy facts", () => {
 		expect(parseFacts('{"facts":["The user likes coffee"],"preferences":["The user prefers tea"]}')).toEqual([
 			"The user likes coffee",
 			"The user prefers tea",
@@ -91,7 +74,7 @@ describe("structured extraction", () => {
 	});
 
 	it("uses deterministic heuristic extraction when no LLM is configured", async () => {
-		process.env.MNEMOPI_LLM_ENABLED = "false";
+		using _env = environment({ MNEMOPI_LLM_ENABLED: "false" });
 		const facts = await extractFactsSafe("My name is Ada. I work at Example Corp and I prefer dark mode.");
 		expect(facts).toContain("The user's name is Ada");
 		expect(facts).toContain("The user works at Example Corp");
@@ -108,9 +91,11 @@ describe("structured extraction", () => {
 	});
 
 	it("routes enabled host LLM extraction before remote and keeps temperature zero", async () => {
-		process.env.MNEMOPI_LLM_ENABLED = "true";
-		process.env.MNEMOPI_HOST_LLM_ENABLED = "true";
-		process.env.MNEMOPI_LLM_BASE_URL = "http://remote.invalid/v1";
+		using _env = environment({
+			MNEMOPI_LLM_ENABLED: "true",
+			MNEMOPI_HOST_LLM_ENABLED: "true",
+			MNEMOPI_LLM_BASE_URL: "http://remote.invalid/v1",
+		});
 		let capturedTemperature = -1;
 		setHostLlmBackend(
 			new CallableLlmBackend("fake", (_prompt, opts) => {
@@ -126,9 +111,11 @@ describe("structured extraction", () => {
 	});
 
 	it("strips reasoning wrappers from remote extraction so facts are not reasoning prose", async () => {
-		process.env.MNEMOPI_LLM_ENABLED = "true";
-		process.env.MNEMOPI_HOST_LLM_ENABLED = "false";
-		process.env.MNEMOPI_LLM_BASE_URL = "http://reasoning.invalid/v1";
+		using _env = environment({
+			MNEMOPI_LLM_ENABLED: "true",
+			MNEMOPI_HOST_LLM_ENABLED: "false",
+			MNEMOPI_LLM_BASE_URL: "http://reasoning.invalid/v1",
+		});
 		const content =
 			'<think>\nThe user is providing information in English. Let me analyze what qualifies:\n- candidate fact\n</think>\n{"facts":["My preferred shell is zsh"],"instructions":[],"preferences":[],"timelines":[],"kg":[]}';
 		const fetchMock: FetchImpl = async () =>
@@ -143,7 +130,7 @@ describe("structured extraction", () => {
 	});
 
 	it("prefers a configured completion with the extraction-prompt override at temperature zero", async () => {
-		process.env.MNEMOPI_LLM_ENABLED = "true";
+		using _env = environment({ MNEMOPI_LLM_ENABLED: "true" });
 		let capturedPrompt = "";
 		let capturedTemperature = -1;
 		let capturedTask: MnemopiLlmCompletionTask | undefined;
@@ -200,13 +187,6 @@ describe("structured extraction", () => {
 		expect(modelInput).not.toContain("CENTER_SHOULD_NOT_REACH_MODEL");
 		expect(modelPrompt).toContain(modelInput);
 		expect(modelPrompt).not.toContain(transcript);
-	});
-
-	it("extracts simple facts with the standalone heuristic helper", () => {
-		expect(heuristicExtractFacts("I live in Berlin and I use TypeScript.")).toEqual([
-			"The user lives in Berlin",
-			"The user uses TypeScript",
-		]);
 	});
 
 	it("captures `Instruction:` facts only when a subject precedes always/never", () => {

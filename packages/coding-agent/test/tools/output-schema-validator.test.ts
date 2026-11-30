@@ -9,23 +9,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 
 describe("buildOutputValidator", () => {
-	it("returns the empty result for an absent schema", () => {
-		const result = buildOutputValidator(undefined);
-		expect(result).toEqual({});
-	});
-
-	it("returns `normalized: true` (no validator) for an unconstrained schema so callers can distinguish from absent", () => {
-		const result = buildOutputValidator(true);
-		expect(result.validator).toBeUndefined();
-		expect(result.jsonSchema).toBeUndefined();
-		expect(result.normalized).toBe(true);
-		expect(result.error).toBeUndefined();
-	});
-
-	it("errors on a boolean false schema (rejects all inputs)", () => {
-		const result = buildOutputValidator(false);
-		expect(result.error).toBe("boolean false schema rejects all outputs");
-		expect(result.validator).toBeUndefined();
+	it("distinguishes absent, unconstrained, and reject-all schemas", () => {
+		expect(buildOutputValidator(undefined)).toEqual({});
+		expect(buildOutputValidator(true)).toEqual({ normalized: true });
+		const rejectAll = buildOutputValidator(false);
+		expect(rejectAll.error).toBe("boolean false schema rejects all outputs");
+		expect(rejectAll.validator).toBeUndefined();
 	});
 
 	it("validates against a reused schema object's current declaration after it is edited", () => {
@@ -59,7 +48,6 @@ describe("buildOutputValidator", () => {
 				},
 			},
 		});
-		expect(validator).toBeDefined();
 		expect(jsonSchema).toBeDefined();
 		expect(validator?.requiredFields).toEqual(["summary", "files"]);
 
@@ -105,19 +93,16 @@ describe("buildOutputValidator", () => {
 				},
 			},
 		});
-		expect(validator).toBeDefined();
 		const sections = validator?.validateSection;
-		expect(sections).toBeDefined();
-		// Scalar enum: per-section validator enforces the enum directly.
-		expect(sections?.get("overall_correctness")?.("correct").success).toBe(true);
-		expect(sections?.get("overall_correctness")?.("Correct").success).toBe(false);
-		// String property: any string passes, non-strings fail.
-		expect(sections?.get("explanation")?.("ok").success).toBe(true);
-		expect(sections?.get("explanation")?.(123).success).toBe(false);
-		// Array property: each section validates ONE item against the items schema, not the whole array.
-		expect(sections?.get("findings")?.({ title: "t", body: "b" }).success).toBe(true);
-		expect(sections?.get("findings")?.([{ title: "t", body: "b" }]).success).toBe(false);
-		// Unknown labels have no validator so user-defined sections stay loose.
+		const item = { title: "t", body: "b" };
+		for (const [label, valid, invalid] of [
+			["overall_correctness", "correct", "Correct"],
+			["explanation", "ok", 123],
+			["findings", item, [item]],
+		] as const) {
+			expect(sections?.get(label)?.(valid).success).toBe(true);
+			expect(sections?.get(label)?.(invalid).success).toBe(false);
+		}
 		expect(sections?.has("scratchpad")).toBe(false);
 	});
 });

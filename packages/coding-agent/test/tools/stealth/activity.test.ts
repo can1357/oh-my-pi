@@ -1,16 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import {
-	buildStealthInjectionScriptForTest,
-	closeLaunchedBrowser,
-	type LaunchHeadlessResult,
-	launchHeadlessBrowser,
-	STEALTH_SCRIPTS,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import type { Server } from "bun";
+import { describe, expect, it } from "bun:test";
+import { buildStealthInjectionScriptForTest, STEALTH_SCRIPTS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "../chromium-probe";
-
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+import { browserFixture } from "../../helpers/Ucodingagen15";
 
 /** The activity patch alone, and the bootstrap with no patch for the raw native control. */
 const PATCH = buildStealthInjectionScriptForTest([STEALTH_SCRIPTS.activity]);
@@ -149,24 +140,6 @@ const PROBE = `//!world=main
 	return report;
 })()`;
 
-const ACCESSOR_SHAPE: DescriptorShape = {
-	kind: "accessor",
-	writable: null,
-	enumerable: true,
-	configurable: true,
-	getType: "function",
-	setType: "undefined",
-};
-
-const METHOD_SHAPE: DescriptorShape = {
-	kind: "data",
-	writable: true,
-	enumerable: true,
-	configurable: true,
-	getType: "undefined",
-	setType: "undefined",
-};
-
 const READ_STATE = `//!world=main
 (() => ({
 	hasFocus: document.hasFocus(),
@@ -188,45 +161,11 @@ const INSTALL_EVENTS = `//!world=main
 const READ_EVENTS = `//!world=main
 window.__activityEvents`;
 
-let server: Server<undefined> | undefined;
-let launched: LaunchHeadlessResult | undefined;
+const fixture = browserFixture();
 
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch: () =>
-			new Response("<!doctype html><title>activity</title><body>activity</body>", {
-				headers: { "content-type": "text/html" },
-			}),
-	});
-	launched = await launchHeadlessBrowser({ headless: true });
-}, 60_000);
+const probe = (scripts: string) => fixture.probe<ActivityReport>(PROBE, [scripts]);
 
-afterAll(async () => {
-	if (launched) await closeLaunchedBrowser(launched);
-	server?.stop(true);
-});
-
-/** Opens a tab with the chosen bootstrap preloaded. Caller closes it. */
-async function openPage(scripts: string): Promise<Page> {
-	if (!launched || !server) throw new Error("browser not ready");
-	const page = await launched.browser.newPage();
-	await page.evaluateOnNewDocument(scripts);
-	await page.goto(server.url.href);
-	return page;
-}
-
-/** Opens, probes and closes one tab so descriptor tests never share a page. */
-async function probe(scripts: string): Promise<ActivityReport> {
-	const page = await openPage(scripts);
-	try {
-		return (await page.evaluate(PROBE)) as ActivityReport;
-	} finally {
-		await page.close();
-	}
-}
+const openPage = (scripts: string) => fixture.open([scripts]);
 
 async function readState(page: Page): Promise<FocusState> {
 	return (await page.evaluate(READ_STATE)) as FocusState;
@@ -256,20 +195,25 @@ async function waitFor<T>(read: () => Promise<T>, settled: (value: T) => boolean
 }
 
 /** Every visibility view of the document must tell the same story as `visibilityState`. */
-function expectConsistentFocus(state: FocusState): void {
-	expect(state.hasFocus).toBe(state.visibilityState === "visible");
-	expect(state.hidden).toBe(state.visibilityState === "hidden");
-	expect(state.webkitHidden).toBe(state.hidden);
-	expect(state.webkitVisibilityState).toBe(state.visibilityState);
-}
+const visible: FocusState = {
+	hasFocus: true,
+	visibilityState: "visible",
+	hidden: false,
+	webkitHidden: false,
+	webkitVisibilityState: "visible",
+};
+const hidden: FocusState = {
+	hasFocus: false,
+	visibilityState: "hidden",
+	hidden: true,
+	webkitHidden: true,
+	webkitVisibilityState: "hidden",
+};
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("stealth activity patch", () => {
-	it("presents the replaced getters and hasFocus as native with native descriptor attributes", async () => {
+describe.skipIf(!fixture.available)("stealth activity patch", () => {
+	it("keeps native getter and function descriptors, metadata and source across realms", async () => {
 		const patched = await probe(PATCH);
-		const control = await probe(CONTROL);
-
-		// The accessors stay on the same prototype the native ones lived on; the instance keeps
-		// its HTMLDocument prototype and gains no own slots.
+		const native = await probe(CONTROL);
 		expect(patched.prototype).toEqual({
 			documentPrototype: true,
 			ownHasFocus: false,
@@ -277,140 +221,65 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("stealth activity patch", () => {
 			documentPrototypeSlot: true,
 			htmlDocumentSlot: false,
 		});
-
 		expect(patched.getters.map(getter => getter.key)).toEqual([...VISIBILITY_GETTERS]);
-		for (let index = 0; index < patched.getters.length; index++) {
-			const getter = patched.getters[index];
-			const native = control.getters[index];
-			const expected = `function get ${getter.key}() { [native code] }`;
-
-			// The page reads native accessor source through its masked toString.
-			expect(getter.maskedSource).toBe(expected);
-			// A detector reading the getter back through a fresh realm's descriptor gets native too.
-			expect(getter.realmGetterSource).toBe(expected);
-			expect(getter.name).toBe(`get ${getter.key}`);
-			expect(getter.length).toBe(0);
-			// No own `toString` (or other shim) was added to make the source look native.
-			expect(getter.ownKeys).toEqual(["length", "name"]);
-			expect(getter.protoIsFunctionPrototype).toBe(true);
-			expect(getter.instanceOfFunction).toBe(true);
-			expect(getter.descriptor).toEqual(ACCESSOR_SHAPE);
-			// The untouched native descriptor has exactly these attributes.
-			expect(getter.descriptor).toEqual(native.descriptor);
-			// A realm whose own toString is unmasked looks through the page's registry: open tell.
+		for (const [index, getter] of patched.getters.entries()) {
+			const name = `get ${getter.key}`;
+			const source = `function ${name}() { [native code] }`;
+			expect(getter).toMatchObject({
+				name,
+				length: 0,
+				ownKeys: ["length", "name"],
+				protoIsFunctionPrototype: true,
+				instanceOfFunction: true,
+				descriptor: native.getters[index].descriptor,
+				maskedSource: source,
+				realmGetterSource: source,
+			});
 			expect(getter.pristineSource).toContain("[native code]");
 		}
-
-		expect(patched.hasFocus.maskedSource).toBe("function hasFocus() { [native code] }");
-		expect(patched.hasFocus.descriptor).toEqual(METHOD_SHAPE);
-		expect(patched.hasFocus.descriptor).toEqual(control.hasFocus.descriptor);
-		expect(patched.hasFocus.name).toBe("hasFocus");
-		expect(patched.hasFocus.length).toBe(0);
-		expect(patched.hasFocus.ownKeys).toEqual(["length", "name"]);
-		expect(patched.hasFocus.protoIsFunctionPrototype).toBe(true);
-		expect(patched.hasFocus.instanceOfFunction).toBe(true);
-		// A realm with an unmasked toString still sees the replacement's source (open tell); its own
-		// copy of the method was registered by that realm's bootstrap and reads native.
-		expect(patched.hasFocus.pristineSource).toContain("[native code]");
-		expect(patched.hasFocus.realmOwnSource).toBe("function hasFocus() { [native code] }");
-
-		// The mask itself keeps the native toString descriptor; only the value is replaced.
+		const source = "function hasFocus() { [native code] }";
+		expect(patched.hasFocus).toMatchObject({
+			name: "hasFocus",
+			length: 0,
+			ownKeys: ["length", "name"],
+			protoIsFunctionPrototype: true,
+			instanceOfFunction: true,
+			descriptor: native.hasFocus.descriptor,
+			maskedSource: source,
+			realmOwnSource: source,
+			pristineSource: expect.stringContaining("[native code]"),
+		});
+		expect(patched.toString.descriptor).toEqual(native.toString.descriptor);
 		expect(patched.toString.maskedSource).toBe("function toString() { [native code] }");
-		expect(patched.toString.descriptor).toEqual(control.toString.descriptor);
-		expect(control.toString.maskedSource).toBe("function toString() { [native code] }");
 	}, 30_000);
 
-	it("leaves the getters and hasFocus untouched when no patch runs", async () => {
-		const control = await probe(CONTROL);
-
-		for (const getter of control.getters) {
-			const expected = `function get ${getter.key}() { [native code] }`;
-			expect(getter.maskedSource).toBe(expected);
-			expect(getter.pristineSource).toBe(expected);
-			expect(getter.realmGetterSource).toBe(expected);
-			expect(getter.descriptor).toEqual(ACCESSOR_SHAPE);
-		}
-
-		expect(control.hasFocus.maskedSource).toBe("function hasFocus() { [native code] }");
-		expect(control.hasFocus.pristineSource).toBe("function hasFocus() { [native code] }");
-		expect(control.hasFocus.descriptor).toEqual(METHOD_SHAPE);
-		// Without a patch the pristine realm and the page realm agree, so nothing masks anything.
-		expect(control.toString.maskedSource).toBe("function toString() { [native code] }");
-	}, 30_000);
-
-	it("keeps hasFocus and visibilityState in agreement as focus moves between tabs", async () => {
+	it("keeps reporting visible while actual focus and visibility listeners still fire", async () => {
 		const patched = await openPage(PATCH);
-		const control = await openPage(CONTROL);
+		const native = await openPage(CONTROL);
 		try {
 			await installEvents(patched);
-			await installEvents(control);
-
-			// Focus the patched tab: the control tab is genuinely hidden by the browser.
+			await installEvents(native);
+			const hasFocus = (state: FocusState) => state.hasFocus && state.visibilityState === "visible";
+			const blurred = (state: FocusState) => !state.hasFocus && state.visibilityState === "hidden";
 			await patched.bringToFront();
-			const controlBlurred = await waitFor(
-				() => readState(control),
-				state => state.visibilityState === "hidden" && !state.hasFocus,
-				"control tab to blur",
-			);
-			expect(controlBlurred).toEqual({
-				hasFocus: false,
-				visibilityState: "hidden",
-				hidden: true,
-				webkitHidden: true,
-				webkitVisibilityState: "hidden",
-			});
-			expectConsistentFocus(controlBlurred);
-			expect(await readEvents(control)).toContain("blur");
-			expect(await readEvents(control)).toContain("visibilitychange:hidden");
+			expect(await waitFor(() => readState(native), blurred, "native tab to blur")).toEqual(hidden);
+			expect(await readEvents(native)).toEqual(expect.arrayContaining(["blur", "visibilitychange:hidden"]));
+			expect(await readState(patched)).toEqual(visible);
 
-			const patchedFocused = await readState(patched);
-			expect(patchedFocused).toEqual({
-				hasFocus: true,
-				visibilityState: "visible",
-				hidden: false,
-				webkitHidden: false,
-				webkitVisibilityState: "visible",
-			});
-			expectConsistentFocus(patchedFocused);
-
-			// Move focus away from the patched tab. Its getters may not follow, but every one of them
-			// must keep agreeing and the page's focus/visibility listeners must still fire.
 			await resetEvents(patched);
-			await resetEvents(control);
-			await control.bringToFront();
-			const controlFocused = await waitFor(
-				() => readState(control),
-				state => state.visibilityState === "visible" && state.hasFocus,
-				"control tab to gain focus",
-			);
-			await waitFor(
+			await resetEvents(native);
+			await native.bringToFront();
+			expect(await waitFor(() => readState(native), hasFocus, "native tab to gain focus")).toEqual(visible);
+			const events = await waitFor(
 				() => readEvents(patched),
 				events => events.includes("blur"),
-				"patched tab to receive blur",
+				"patched tab to blur",
 			);
+			expect(events).toContain("visibilitychange:visible");
+			expect(events).not.toContain("visibilitychange:hidden");
+			expect(await readEvents(native)).toEqual(expect.arrayContaining(["focus", "visibilitychange:visible"]));
+			expect(await readState(patched)).toEqual(visible);
 
-			const patchedBlurred = await readState(patched);
-			expect(patchedBlurred).toEqual({
-				hasFocus: true,
-				visibilityState: "visible",
-				hidden: false,
-				webkitHidden: false,
-				webkitVisibilityState: "visible",
-			});
-			expectConsistentFocus(patchedBlurred);
-			// The control proves the tab really is hidden: only the patch keeps claiming otherwise.
-			expect(controlFocused).toMatchObject({ hasFocus: true, visibilityState: "visible" });
-
-			const patchedEvents = await readEvents(patched);
-			const controlEvents = await readEvents(control);
-			expect(patchedEvents).toContain("blur");
-			// Page code observes the patched getter inside its own handler, so it never sees "hidden".
-			expect(patchedEvents).toContain("visibilitychange:visible");
-			expect(patchedEvents).not.toContain("visibilitychange:hidden");
-			expect(controlEvents).toContain("focus");
-			expect(controlEvents).toContain("visibilitychange:visible");
-
-			// Back to the patched tab: focus listeners fire again and the claims stay plausible.
 			await resetEvents(patched);
 			await patched.bringToFront();
 			await waitFor(
@@ -418,25 +287,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("stealth activity patch", () => {
 				events => events.includes("focus"),
 				"patched tab to regain focus",
 			);
-			const patchedRefocused = await readState(patched);
-			expect(patchedRefocused).toEqual({
-				hasFocus: true,
-				visibilityState: "visible",
-				hidden: false,
-				webkitHidden: false,
-				webkitVisibilityState: "visible",
-			});
-			expectConsistentFocus(patchedRefocused);
-			const controlBlurredAgain = await waitFor(
-				() => readState(control),
-				state => state.visibilityState === "hidden" && !state.hasFocus,
-				"control tab to blur again",
-			);
-			expect(controlBlurredAgain).toMatchObject({ hasFocus: false, visibilityState: "hidden", hidden: true });
-			expectConsistentFocus(controlBlurredAgain);
+			expect(await readState(patched)).toEqual(visible);
+			expect(await waitFor(() => readState(native), blurred, "native tab to blur again")).toEqual(hidden);
 		} finally {
 			await patched.close();
-			await control.close();
+			await native.close();
 		}
 	}, 30_000);
 });

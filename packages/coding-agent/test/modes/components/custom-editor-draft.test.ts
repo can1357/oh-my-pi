@@ -34,14 +34,16 @@ function editor(options: ComposerOptions = {}): Editor {
 			paste(text) {
 				sendPaste(composer.node, composer.field, text);
 			},
-			chips() {
-				return composer.chips().map(chip => ({
-					kind: chip.kind,
-					n: chip.n,
-					...(chip.image ? { image: chip.image as ImageContent } : {}),
-					...(composer.imageLink(chip) ? { link: composer.imageLink(chip) } : {}),
-				}));
-			},
+			chips: () =>
+				composer.chips().map(chip => {
+					const link = composer.imageLink(chip);
+					return {
+						kind: chip.kind,
+						n: chip.n,
+						...(chip.image ? { image: chip.image as ImageContent } : {}),
+						...(link ? { link } : {}),
+					};
+				}),
 		};
 	});
 }
@@ -50,18 +52,16 @@ function editor(options: ComposerOptions = {}): Editor {
 const LONG_PASTE = (label: string) => Array.from({ length: 12 }, (_, i) => `${label} ${i}`).join("\n");
 
 describe("composer draft restore", () => {
-	it("collapses stored image markers into chip tokens that round-trip on expansion", () => {
-		const { composer } = editor();
-		composer.setDraft("look at [Image #1, 800x600] please", [image]);
-		expect(composer.text()).toBe(`look at ${chipLabel("image", 1)} please`);
+	it.each([
 		// The wire format is restored at submit time via the atom table.
-		expect(composer.expandedText()).toBe("look at [Image #1, 800x600] please");
-	});
-
-	it("strips a legacy attachment URI from restored drafts", () => {
+		["look at [Image #1, 800x600] please", "look at [Image #1, 800x600] please"],
+		// A legacy attachment URI is stripped.
+		["see [Image #1] attachment://1 end", "see [Image #1] end"],
+	])("collapses stored image markers in %p into chip tokens", (draft, expanded) => {
 		const { composer } = editor();
-		composer.setDraft("see [Image #1] attachment://1 end", [image]);
-		expect(composer.text()).toBe(`see ${chipLabel("image", 1)} end`);
+		composer.setDraft(draft, [image]);
+		expect(composer.text()).toBe(expanded.replace(/\[Image #1[^\]]*\]/, chipLabel("image", 1)));
+		expect(composer.expandedText()).toBe(expanded);
 	});
 
 	it("resolves image links asynchronously so restored chips are clickable", async () => {
@@ -87,23 +87,17 @@ describe("composer draft restore", () => {
 		expect(ed.composer.pendingImageLinks).toEqual([]);
 	});
 
-	it("clearDraft resets text attachments and their numbering", () => {
+	it("numbers chips without recycling a deleted one's number until clearDraft resets the draft", () => {
 		const ed = editor();
-		ed.composer.insertTextAttachment("a\nb");
-		expect(ed.chips()).toHaveLength(1);
+		ed.composer.insertTextAttachment("first");
+		ed.composer.setText("");
+		ed.composer.insertTextAttachment("second\nline");
+		// Only the surviving token's chip is visible, and it kept counting.
+		expect(ed.chips()).toEqual([{ kind: "paste", n: 2 }]);
 		ed.composer.clearDraft({ recall: false });
 		expect(ed.chips()).toEqual([]);
 		ed.composer.insertTextAttachment("c");
 		expect(ed.chips()[0]?.n).toBe(1);
-	});
-
-	it("never recycles a deleted chip's number within one draft", () => {
-		const ed = editor();
-		ed.composer.insertTextAttachment("first");
-		ed.composer.setText("");
-		ed.composer.insertTextAttachment("second");
-		// Only the surviving token's chip is visible, and it kept counting.
-		expect(ed.chips()).toEqual([{ kind: "paste", n: 2 }]);
 	});
 
 	it("deletes a chip atomically and brings it back with undo", () => {

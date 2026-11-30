@@ -20,7 +20,7 @@ const PROMPT_BY_FAMILY: Record<ConventionalPromptFamily, string> = {
 
 const USER_SEPARATOR = "<!-- USER -->";
 
-/** Render a static system section and Handlebars-templated user section. */
+/** Render a static system section and templated user section. */
 export function renderConventionalPrompt(
 	family: ConventionalPromptFamily,
 	context: prompt.TemplateContext = {},
