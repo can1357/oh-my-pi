@@ -41,6 +41,7 @@ async function writeSubagent(
 	id: string,
 	messages: Message[],
 	agent?: string,
+	parentToolCallId?: string,
 ): Promise<string> {
 	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
 	const manager = await SessionManager.open(file, undefined, undefined, {
@@ -48,14 +49,20 @@ async function writeSubagent(
 		parentSession: mainFile,
 		suppressBreadcrumb: true,
 	});
-	manager.appendSessionInit({ systemPrompt: ["sub prompt"], task: `${id} task`, tools: ["read", "yield"], agent });
+	manager.appendSessionInit({
+		systemPrompt: ["sub prompt"],
+		task: `${id} task`,
+		tools: ["read", "yield"],
+		agent,
+		parentToolCallId,
+	});
 	for (const message of messages) manager.appendMessage(message);
 	await manager.close();
 	return file;
 }
 
 describe("restoreSession (omp --restore)", () => {
-	const ids = ["Cut", "Done", "Killed", "Fresh"];
+	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid"];
 	let root: AgentSession | undefined;
 	let authStorage: AuthStorage | undefined;
 	let tempDir: TempDir | undefined;
@@ -219,6 +226,43 @@ describe("restoreSession (omp --restore)", () => {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual(["Fresh"]);
 		expect(followUp).toHaveBeenCalledTimes(1);
+		await active.close();
+	});
+
+	it("tells each parent which of its spawning calls continue as restored children, so it does not spawn them again", async () => {
+		setSystemTime(new Date("2026-10-12T00:00:00Z"));
+		tempDir = TempDir.createSync("@pi-restore-continuing-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		recordSessionActivation(main);
+		setSystemTime(new Date("2026-10-12T00:01:00Z"));
+		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
+		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+
+		manager = new AsyncJobManager({});
+		const followUp = vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
+		const restoreTurn = vi.fn(async () => true);
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: restoreTurn,
+		} as unknown as AgentSession;
+
+		expect((await restoreSession(session)).subagents).toEqual(["Cut", "Kid"]);
+		expect(restoreTurn).toHaveBeenCalledWith({ call_cut: ["Cut"] });
+		await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Kid")!.promise]);
+		const continuing = Object.fromEntries(followUp.mock.calls.map(([options]) => [options.id, options.continuing]));
+		expect(continuing).toEqual({ Cut: { call_kid: ["Kid"] }, Kid: {} });
 		await active.close();
 	});
 
