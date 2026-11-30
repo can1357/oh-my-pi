@@ -62,7 +62,7 @@ describe("launch reservations", () => {
 		registry.register({ id: "Live", displayName: "task", kind: "sub", session: fakeSession().session, status: "running" });
 		expect(registry.reserveLaunch("Live")).toBeUndefined();
 		// A parked agent with no session may be a dead corpse: the launch's reclaim check decides.
-		registry.register({ id: "Parked", displayName: "task", kind: "sub", session: undefined, status: "parked" });
+		registry.register({ id: "Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
 		expect(registry.reserveLaunch("Parked")).toBeString();
 	});
 

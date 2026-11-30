@@ -13,6 +13,8 @@ import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets"
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
+import type { SessionSpend } from "../../session/session-entries";
+import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
@@ -461,12 +463,13 @@ function statSeg(input: SegInput, value: number, icon: string, color: string): S
 	);
 }
 
-/** The session's own spend and its subagent tree's, as the cost segment bills them. */
-function sessionSpend(facts: SegInput["facts"]): { own: number; subagents: number } {
-	return {
-		own: Math.max(0, facts.usage.cost - (facts.usage.subagentCost ?? 0)),
-		subagents: Math.max(facts.subagentTreeCost ?? 0, facts.usage.subagentCost ?? 0),
-	};
+/** The session's own spend and its subagent tree's since it was forked, as the cost segment bills them. */
+function spend(facts: SegInput["facts"]): SessionSpend {
+	const { usage } = facts;
+	return spendSinceFork(
+		sessionSpend(usage.cost, usage.subagentCost ?? 0, facts.subagentTreeCost ?? 0, usage.aiu),
+		facts.forkBaseline,
+	);
 }
 
 /**
@@ -475,7 +478,7 @@ function sessionSpend(facts: SegInput["facts"]): { own: number; subagents: numbe
  * little room (Tern's phone) show one total from these rather than the cost segment's text.
  */
 export function spendTotals(facts: SegInput["facts"]): { paid: number; subscription: number } {
-	const { own, subagents } = sessionSpend(facts);
+	const { own, subagents } = spend(facts);
 	const totals = { paid: 0, subscription: 0 };
 	totals[facts.usingSubscription ? "subscription" : "paid"] += own + subagents;
 	const advisor = facts.advisorCost;
@@ -485,7 +488,7 @@ export function spendTotals(facts: SegInput["facts"]): { paid: number; subscript
 
 function costSeg(input: SegInput): SegView | null {
 	const { facts, symbols } = input;
-	const { own, subagents } = sessionSpend(facts);
+	const { own, subagents, aiu } = spend(facts);
 	const text = billingSummary(
 		{
 			cost: own,
@@ -495,7 +498,8 @@ function costSeg(input: SegInput): SegView | null {
 			digits: 2,
 			pricingPeriod: facts.pricingPeriod,
 			advisor: facts.advisorCost,
-			aiu: facts.usage.aiu,
+			aiu,
+			forkBaseline: facts.forkBaseline,
 		},
 		symbols,
 	);
