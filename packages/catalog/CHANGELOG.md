@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Novita API key validation now uses DeepSeek V4.1 Flash, so login works after the previous probe model was retired.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
