@@ -146,8 +146,8 @@ async function parseProgram(code: string): Promise<ParsedProgram | null> {
 const FRAME_CONTEXT_LINES = 2;
 const FRAME_MAX_LINE_WIDTH = 120;
 
-// Babel reasons for the first error when a template's early close leaves a name in the source.
-const EARLY_CLOSE_REASONS = new Set(["MissingSemicolon", "UnexpectedToken"]);
+// Babel's reason when the cell ends inside a template literal, so no closing backtick follows.
+const UNTERMINATED_TEMPLATE = "UnterminatedTemplate";
 // A name Babel may read after the backtick, unicode escapes included.
 const IDENTIFIER_NAME =
 	/(?:[\p{ID_Start}$_]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))(?:[\p{ID_Continue}$]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))*/uy;
@@ -168,11 +168,11 @@ async function firstSyntaxError(code: string): Promise<{ index: number; reasonCo
 }
 
 /**
- * Index of the backtick that closes a template literal early, when Babel fails at the name written
- * directly after that backtick. Babel decides which backticks delimit templates, so the cell needs
- * no lexer of its own. Limits: the name must be where Babel first fails (or the cell cut after the
- * name fails there), and a follower Babel accepts, such as `in`, `instanceof`, `as` or `satisfies`,
- * gets no hint.
+ * Index of the backtick that closes a template literal early, when a name is written directly after
+ * it. Babel decides which backticks delimit templates, so the cell needs no lexer of its own. The
+ * backtick before Babel's first error is the early close when escaping it makes the cell parse past
+ * that error, with its template closed by a later backtick. A follower Babel accepts, such as `in`,
+ * `instanceof`, `as` or `satisfies`, gets no hint.
  */
 async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const first = await firstSyntaxError(code);
@@ -180,13 +180,11 @@ async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const at = code.lastIndexOf("`", first.index - 1);
 	if (at < 0 || at >= first.index) return undefined;
 	IDENTIFIER_NAME.lastIndex = at + 1;
-	const name = IDENTIFIER_NAME.exec(code)?.[0];
-	if (name === undefined) return undefined;
-	if (first.index === at + 1) return EARLY_CLOSE_REASONS.has(first.reasonCode) ? at : undefined;
-	// The tokenizer choked inside the name, at an escape it cannot read. The cell cut before that
-	// escape, or after the name when Babel fails past it, must fail at the follower.
-	const cut = await firstSyntaxError(code.slice(0, Math.min(first.index, at + 1 + name.length)));
-	return cut?.index === at + 1 && EARLY_CLOSE_REASONS.has(cut.reasonCode) ? at : undefined;
+	if (IDENTIFIER_NAME.exec(code) === null) return undefined;
+	const repaired = await firstSyntaxError(`${code.slice(0, at)}\\${code.slice(at)}`);
+	if (repaired === undefined) return at;
+	// The inserted backslash moves every later position by one.
+	return repaired.index - 1 > first.index && repaired.reasonCode !== UNTERMINATED_TEMPLATE ? at : undefined;
 }
 
 /**
