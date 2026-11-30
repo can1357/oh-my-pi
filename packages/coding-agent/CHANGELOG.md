@@ -37,6 +37,7 @@
 - Fixed saved bash traces keeping expanded arguments and assignment values ([#18709](https://github.com/can1357/oh-my-pi/issues/18709))
 - Fixed bash runs silently losing their output tail when the native output stream stopped early; the result now carries an `[output incomplete …]` notice ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
 - In a Tern pane, Stencil services (Spotlight, `omp stream`, `omp clip`, `omp skill`) use the Stencil account Tern is signed in to when omp has no Stencil `/login` or `STENCIL_API_KEY`; Tern keeps the refresh token and hands omp short-lived access tokens.
+- A detached unit whose log file cannot be read no longer fails its own refresh, logs, describe, or stop operations: refresh and log reads degrade to a warning, keep the last known snapshot and output offset, and still serve any readable log files ([#19677](https://github.com/can1357/oh-my-pi/issues/19677), [#19772](https://github.com/can1357/oh-my-pi/pull/19772) by [@thekitaev](https://github.com/thekitaev))
 
 ### Fixed
 
@@ -843,7 +844,6 @@
 - Fixed `/loop` iterations and `/goal` continuations firing ~800ms after a turn yields to wait on background subagents or jobs; they now wait until the run finishes ([#19781](https://github.com/can1357/oh-my-pi/issues/19781))
 - Fixed Codex and OpenAI API web search ignoring the `web` role's thinking level (`openai-codex/gpt-6-luna:xhigh`); the level now reaches the request as `reasoning.effort` ([#19793](https://github.com/can1357/oh-my-pi/issues/19793))
 - Fixed plan review measuring "Approve and keep context" against the pre-plan model instead of the tier chosen in the "continue with" slider, so switching to a larger-context tier now enables it ([#19660](https://github.com/can1357/oh-my-pi/issues/19660))
-- A detached unit whose log file cannot be read no longer fails its own refresh, logs, describe, or stop operations: refresh and log reads degrade to a warning, keep the last known snapshot and output offset, and still serve any readable log files ([#19677](https://github.com/can1357/oh-my-pi/issues/19677), [#19772](https://github.com/can1357/oh-my-pi/pull/19772) by [@thekitaev](https://github.com/thekitaev))
 
 ## [19.0.0] - 2026-11-18
 
