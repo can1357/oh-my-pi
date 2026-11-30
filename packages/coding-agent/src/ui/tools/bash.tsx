@@ -20,7 +20,7 @@ import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
 import { EMPTY_SUCCESS_OUTPUT, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
 import { spotlightDetails } from "../../tools/details/spotlight";
-import { extractLeadingCdTarget } from "../../tools/shell-tokenize";
+import { extractFlatShellCommandSegments, extractLeadingCdTarget } from "../../tools/shell-tokenize";
 import { BashRunOutput } from "./bash-output/output";
 import { bashOutputFormat } from "./bash-output/source";
 import { plainShellOutput } from "./bash-output/style";
@@ -107,6 +107,16 @@ function isSoleInvocation(command: string | undefined, tool: string): boolean {
 		else if (COMPOUND_CHARS.has(ch)) return false;
 	}
 	return true;
+}
+
+/** Only direct LSP calls own the combined stdout; dispatch records can also come from pipelines or mixed scripts. */
+function isLspBatch(command: string | undefined, dispatches: readonly ToolCommandDispatch[]): boolean {
+	if (!command || !dispatches.every(d => d.tool === "lsp" && d.mode === "execute" && d.exitCode === 0)) return false;
+	const segments = extractFlatShellCommandSegments(command);
+	return (
+		segments.length === dispatches.length &&
+		segments.every(segment => !segment.pipedStdin && isSoleInvocation(segment.text, "lsp"))
+	);
 }
 
 /** A footer fact of the terminal look: an icon (symbol key) and text, dim unless `color`. */
@@ -577,6 +587,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			});
 			const differencesOnly = runStateValue === "failed" && details?.exitCode === 1;
 			const columnCut = meta?.limits?.columnTruncated !== undefined;
+			const lspBatch = dispatches.length > 1 && isLspBatch(config.command(args), dispatches);
 			const canHighlight =
 				((!isError && (runStateValue === "done" || runStateValue === "running")) || differencesOnly) &&
 				!details?.service &&
@@ -585,13 +596,15 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				!meta?.artifactError &&
 				!meta?.truncation &&
 				!spotlightDetails(details)?.original &&
-				dispatches.length === 0 &&
+				(dispatches.length === 0 || lspBatch) &&
 				!result.content.some(block => block.type === "image") &&
 				output.length > 0 &&
 				output !== EMPTY_SUCCESS_OUTPUT &&
 				plainShellOutput(raw);
 			let outputFormat: BashDisplayFormat | undefined;
-			if (canHighlight) {
+			if (canHighlight && lspBatch) {
+				outputFormat = { kind: "lsp" };
+			} else if (canHighlight) {
 				const recorded = details?.trace;
 				const trace = context?.shellTrace ?? (isShellTrace(recorded) ? recorded : undefined);
 				if (trace) outputFormat = tracedFormat(trace, output, differencesOnly, columnCut);
