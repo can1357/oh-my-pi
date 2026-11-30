@@ -286,7 +286,7 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 	const request = parseMCPNamespaceCall(args);
 	const tool = resolveSessionTool(options, request.tool, request.args);
 	if (!isEvalNamespaceTool(tool)) {
-		recordRefusedCall(options, request.tool, request.args);
+		recordRefusedCall(options, request.tool, request.args, false);
 		throw new ToolError(`${request.label} is not an MCP namespace method`);
 	}
 	const { result } = await runSessionTool(tool, request.args, options);
@@ -310,23 +310,35 @@ export function recordCellToolCall(
 	name: string,
 	args: unknown,
 	result: AgentToolResult | undefined,
+	unresolved = false,
 ): void {
 	options.session.recordCellToolCall?.(
 		{ type: "toolCall", id, name, arguments: wireArguments(args) },
 		result,
 		options.parentToolCallId !== undefined,
+		unresolved,
 	);
 }
 
 /**
- * The arguments as the model's JSON would carry them: a BigInt becomes its decimal string. A value JSON cannot carry
- * (a cycle) is recorded as its string form instead: recording runs after the call succeeded and must not turn that
- * success into an error.
+ * The arguments as the model's JSON would carry them: a BigInt becomes its decimal string. An object seen again (a
+ * cycle, or one shared between keys) is marked where it recurs rather than walked, so the other keys still fingerprint
+ * the call. Recording runs after the
+ * call succeeded and must not turn that success into an error, so any value that still fails to serialize is recorded
+ * as its type tag.
  */
 function wireArguments(args: unknown): ToolCall["arguments"] {
+	const seen = new WeakSet<object>();
 	try {
 		return JSON.parse(
-			JSON.stringify(args ?? null, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
+			JSON.stringify(args ?? null, (_key, value: unknown) => {
+				if (typeof value === "bigint") return value.toString();
+				if (typeof value === "object" && value !== null) {
+					if (seen.has(value)) return "[Circular]";
+					seen.add(value);
+				}
+				return value;
+			}),
 		);
 	} catch {
 		// `Object.prototype.toString` runs no user code and works on an object with no prototype, where `String` throws.
@@ -335,8 +347,8 @@ function wireArguments(args: unknown): ToolCall["arguments"] {
 }
 
 /** Records a call that never reached its tool: the name resolved to nothing, or the tool refused the bridge. */
-function recordRefusedCall(options: ToolBridgeOptions, name: string, args: unknown): void {
-	recordCellToolCall(options, `js-${name}-${crypto.randomUUID()}`, name, args, undefined);
+function recordRefusedCall(options: ToolBridgeOptions, name: string, args: unknown, unresolved: boolean): void {
+	recordCellToolCall(options, `js-${name}-${crypto.randomUUID()}`, name, args, undefined, unresolved);
 }
 
 /** The session tool a cell named; a name that resolves to nothing is still a call the loop guard counts. */
@@ -344,7 +356,7 @@ function resolveSessionTool(options: ToolBridgeOptions, name: string, args: unkn
 	try {
 		return getTool(options.session, name);
 	} catch (error) {
-		recordRefusedCall(options, name, args);
+		recordRefusedCall(options, name, args, true);
 		throw error;
 	}
 }
@@ -362,7 +374,7 @@ async function runSessionTool(
 	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
 	const name = tool.name;
 	if (!isEvalBridgeToolCallable(tool)) {
-		recordRefusedCall(options, name, args);
+		recordRefusedCall(options, name, args, false);
 		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
 	}
 	// FREEFORM tools (e.g. `edit`) take their raw text as `{ input }`, as providers deliver it.
@@ -397,7 +409,7 @@ async function runSessionTool(
 			? validatedArgs.content
 			: undefined;
 	if (reply !== undefined && !options.onReply) {
-		recordRefusedCall(options, name, validatedArgs);
+		recordRefusedCall(options, name, validatedArgs, false);
 		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
 		throw new ToolError(NO_REPLY_SINK);
 	}

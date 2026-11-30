@@ -166,9 +166,16 @@ export class ToolCallLoopGuard {
 		);
 	}
 
-	/** Records one call a script made inside a turn, counted as a turn of its own. */
-	recordCall(call: ToolCall, toolResult: ToolCallResult | undefined): RepeatedToolCallDetection | null {
-		return this.#recordCalls([call], toolResult ? [toolResult] : [], false, undefined, "");
+	/**
+	 * Records one call a script made inside a turn, counted as a turn of its own. `unresolved`: the call named no tool,
+	 * so nothing ran; it counts toward the unresolved streak as a model call that resolved to nothing does.
+	 */
+	recordCall(
+		call: ToolCall,
+		toolResult: ToolCallResult | undefined,
+		unresolved: boolean,
+	): RepeatedToolCallDetection | null {
+		return this.#recordCalls([call], toolResult ? [toolResult] : [], false, unresolved ? [call.id] : undefined, "");
 	}
 
 	#recordCalls(

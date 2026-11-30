@@ -241,17 +241,23 @@ export class LoopGuards {
 	}
 
 	/**
-	 * Counts a tool call a cell made through the eval bridge, as the model's own call would count. A cell with no
-	 * model turn behind it (a user `$` command run while idle) is not counted; a cell the model started is, even when
-	 * it makes calls after its turn ended. A repetition found during a turn is redirected when the turn ends; one
-	 * found after it is redirected at once.
+	 * Counts a tool call a cell made through the eval bridge, as the model's own call would count. Only a cell the model
+	 * started is counted, even when it makes calls after its turn ended; a user `$` command is not, including one run
+	 * while a turn streams. A repetition found during a turn is redirected when the turn ends; one found after it is
+	 * redirected at once. `unresolved`: the call named no tool.
 	 */
-	recordCellCall(call: ToolCall, result: AgentToolResult | undefined, modelStarted: boolean): void {
-		if (!this.#turnActive && !modelStarted) return;
+	recordCellCall(
+		call: ToolCall,
+		result: AgentToolResult | undefined,
+		modelStarted: boolean,
+		unresolved: boolean,
+	): void {
+		if (!modelStarted) return;
 		const detection = this.#cellCallLoopGuard.recordCall(
 			this.#host.settings,
 			call,
 			result && { toolCallId: call.id, content: result.content, useless: result.useless },
+			unresolved,
 		);
 		if (!detection) return;
 		if (this.#turnActive) {

@@ -2871,7 +2871,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
 			commitTodoPhases: phases => session.commitTodoPhases(phases),
-			recordCellToolCall: (call, result, modelStarted) => session.recordCellToolCall(call, result, modelStarted),
+			recordCellToolCall: (call, result, modelStarted, unresolved) =>
+				session.recordCellToolCall(call, result, modelStarted, unresolved),
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),

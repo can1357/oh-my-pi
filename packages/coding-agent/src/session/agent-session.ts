@@ -12317,8 +12317,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Counts a tool call a cell made through the eval bridge in the tool-call loop guard. */
-	recordCellToolCall(call: ToolCall, result: AgentToolResult | undefined, modelStarted: boolean): void {
-		this.#loopGuards.recordCellCall(call, result, modelStarted);
+	recordCellToolCall(
+		call: ToolCall,
+		result: AgentToolResult | undefined,
+		modelStarted: boolean,
+		unresolved: boolean,
+	): void {
+		this.#loopGuards.recordCellCall(call, result, modelStarted, unresolved);
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */

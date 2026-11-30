@@ -61,13 +61,17 @@ export class SettingsToolCallLoopGuard {
 		);
 	}
 
-	/** Records one call a cell made through the eval bridge, under the settings as they stand at this call. */
+	/**
+	 * Records one call a cell made through the eval bridge, under the settings as they stand at this call. `unresolved`:
+	 * the call named no tool.
+	 */
 	recordCall(
 		settings: Settings,
 		call: ToolCall,
 		result: ToolCallResult | undefined,
+		unresolved: boolean,
 	): RepeatedToolCallDetection | null {
-		return this.#active(settings)?.recordCall(call, result) ?? null;
+		return this.#active(settings)?.recordCall(call, result, unresolved) ?? null;
 	}
 
 	#active(settings: Settings): ToolCallLoopGuard | undefined {
