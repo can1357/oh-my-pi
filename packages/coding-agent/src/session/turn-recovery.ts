@@ -947,6 +947,7 @@ export class TurnRecovery {
 							// Provider-stated timing only when the error text parsed;
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
+							errorMessage,
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,
