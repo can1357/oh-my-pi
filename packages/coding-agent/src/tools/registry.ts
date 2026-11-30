@@ -422,6 +422,12 @@ export interface ToolSession {
 	getModelString?: () => string | undefined;
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
+	/**
+	 * Replace configured secrets in `text` with this session's placeholders. Tool
+	 * arguments arrive deobfuscated, so a tool shipping model-written text off the
+	 * machine (`report_issue`) passes it through here first.
+	 */
+	obfuscate?: (text: string) => string;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
