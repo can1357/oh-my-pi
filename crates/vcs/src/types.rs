@@ -267,7 +267,8 @@ pub struct CommitOptions {
 	/// unless HEAD (the commit being amended, for `amend`) resolves to this
 	/// revision.
 	pub expected_head: Option<String>,
-	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`).
+	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`);
+	/// `prepare-commit-msg` still runs, as under Git.
 	pub no_verify:     bool,
 	/// Session identity exported only to the commit hooks.
 	pub hook_session:  Option<CommitHookSession>,
