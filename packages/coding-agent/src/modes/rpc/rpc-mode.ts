@@ -3040,7 +3040,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Paging a transcript that is still moving is racy only when the
 				// source is the live attached session; a named session's file is
 				// guarded by the page cursor's staleness check instead.
-				const liveSource = command.sessionId === undefined || command.sessionId === session.sessionId;
+				const liveSource =
+					command.sessionId === undefined || command.sessionId === session.sessionManager.getSessionId();
 				if (liveSource && (session.isStreaming || session.isCompacting))
 					return error(id, "get_transcript_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
 				try {

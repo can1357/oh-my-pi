@@ -291,6 +291,8 @@ Compaction history is preserved by default (every path entry is replayed, tool r
 
 `get_jobs` lists the session's background jobs — running first, then recent (TUI `/jobs` ordering) — with an optional nested `tree` of `{ depth, job?, agentId? }` rows for subagent nesting.
 
+The transcript messages returned by `get_transcript` / `get_transcript_page` carry `entryId` as an extra key on each message object. Wire message definitions are open records (`x-open`), so decoders pass unknown keys through, but the generated SDK models do not declare `entryId` — hosts reading it should treat it as an opaque string.
+
 ### Login
 
 - `{ id?, type: "get_login_providers" }`

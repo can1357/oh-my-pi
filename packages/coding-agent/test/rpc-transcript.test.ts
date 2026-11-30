@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { loadSessionTranscriptReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { attachRpcTranscriptEntryIds, pageRpcMessages } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
-import { loadRpcTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-transcript";
+import { loadRpcTranscript, type RpcTranscriptSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-transcript";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const header = (id: string, timestamp: string, extra: Record<string, unknown> = {}) => ({
@@ -37,10 +36,23 @@ const toolResult = (timestamp: number): AgentMessage => ({
 });
 
 /** Writes one JSON line per value to `name` in `dir` and returns its path. */
-function writeSession(dir: TempDir, name: string, values: unknown[]): string {
+async function writeSession(dir: TempDir, name: string, values: unknown[]): Promise<string> {
 	const file = path.join(dir.path(), name);
-	Bun.write(file, values.map(value => JSON.stringify(value)).join("\n") + "\n");
+	await Bun.write(file, values.map(value => JSON.stringify(value)).join("\n") + "\n");
 	return file;
+}
+
+/** A live-session double for the disk-resolution tests; the live path is never taken. */
+function fakeSession(dir: TempDir): RpcTranscriptSession {
+	return {
+		sessionManager: {
+			getSessionId: () => "some-current-session",
+			getLeafId: () => null,
+			getCwd: () => dir.path(),
+			getSessionDir: () => dir.path(),
+		},
+		buildTranscriptSessionContext: () => ({ messages: [], models: {}, injectedTtsrRules: [], mode: "none" }),
+	};
 }
 
 /** The persisted entry id `attachRpcTranscriptEntryIds` added to a message. */
@@ -60,7 +72,7 @@ describe("read-only session transcript", () => {
 	});
 
 	it("replays every message with its persisted entry id, tool results included", async () => {
-		const file = writeSession(dir, "session.jsonl", [
+		const file = await writeSession(dir, "session.jsonl", [
 			header("session", "2026-01-01T00:00:00.000Z"),
 			messageEntry("u1", null, "2026-01-01T00:00:01.000Z", user("hello", 1000)),
 			messageEntry("t1", "u1", "2026-01-01T00:00:02.000Z", toolResult(2000)),
@@ -81,26 +93,18 @@ describe("read-only session transcript", () => {
 		const agentDir = TempDir.createSync("@omp-rpc-transcript-agent-");
 		setAgentDir(agentDir.join("agent"));
 		try {
-			writeSession(dir, "orig.jsonl", [
+			await writeSession(dir, "orig.jsonl", [
 				header("orig", "2026-01-01T00:00:00.000Z"),
 				messageEntry("e1", null, "2026-01-01T00:00:01.000Z", user("before", 1000)),
 			]);
 			// A continuation file republishes the whole transcript under a new id.
-			writeSession(dir, "2026-01-02T00-00-00-000Z_cont.jsonl", [
+			await writeSession(dir, "2026-01-02T00-00-00-000Z_cont.jsonl", [
 				header("cont", "2026-01-02T00:00:00.000Z", { continuationOf: "orig" }),
 				messageEntry("e1", null, "2026-01-01T00:00:01.000Z", user("before", 1000)),
 				messageEntry("e2", "e1", "2026-01-02T00:00:01.000Z", user("continued turn", 2000)),
 			]);
 
-			const session = {
-				sessionId: "some-current-session",
-				sessionManager: {
-					getCwd: () => dir.path(),
-					getSessionDir: () => dir.path(),
-				},
-			} as unknown as AgentSession;
-
-			const snapshot = await loadRpcTranscript(session, { sessionId: "orig" });
+			const snapshot = await loadRpcTranscript(fakeSession(dir), { sessionId: "orig" });
 			expect(snapshot).toBeDefined();
 			// The named conversation moved into the continuation copy.
 			expect(snapshot!.sessionId).toBe("cont");
@@ -119,15 +123,7 @@ describe("read-only session transcript", () => {
 		const agentDir = TempDir.createSync("@omp-rpc-transcript-agent-");
 		setAgentDir(agentDir.join("agent"));
 		try {
-			const session = {
-				sessionId: "some-current-session",
-				sessionManager: {
-					getCwd: () => dir.path(),
-					getSessionDir: () => dir.path(),
-				},
-			} as unknown as AgentSession;
-
-			await expect(loadRpcTranscript(session, { sessionId: "no-such-session" })).resolves.toBeUndefined();
+			await expect(loadRpcTranscript(fakeSession(dir), { sessionId: "no-such-session" })).resolves.toBeUndefined();
 		} finally {
 			agentDir.removeSync();
 			__resetDirsFromEnvForTests();

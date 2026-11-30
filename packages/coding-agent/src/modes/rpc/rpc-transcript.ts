@@ -9,9 +9,20 @@
  * persisted entry id, so hosts can render or branch from any entry.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AgentSession } from "../../session/agent-session";
+import type { SessionContext } from "../../session/session-context";
 import { loadSessionTranscriptReadOnly } from "../../session/session-loader";
 import { resolveResumeTarget } from "../../session/session-listing";
+
+/** The slice of the live session the replay resolver needs; `AgentSession` satisfies it. */
+export interface RpcTranscriptSession {
+	sessionManager: {
+		getSessionId(): string;
+		getLeafId(): string | null;
+		getCwd(): string;
+		getSessionDir(): string;
+	};
+	buildTranscriptSessionContext(options?: { collapseCompactedHistory?: boolean }): SessionContext;
+}
 
 export interface RpcTranscriptOptions {
 	/** Session id (or unique prefix) to replay; absent = the attached session. */
@@ -42,14 +53,17 @@ export interface RpcTranscriptSnapshot {
  * newest copy of that conversation.
  */
 export async function loadRpcTranscript(
-	session: AgentSession,
+	session: RpcTranscriptSession,
 	options: RpcTranscriptOptions,
 ): Promise<RpcTranscriptSnapshot | undefined> {
 	const collapseCompactedHistory = options.collapseCompactedHistory ?? false;
-	if (options.sessionId === undefined || options.sessionId === session.sessionId) {
+	// The persisted session id, the same one `get_messages_page` and `get_state`
+	// report — `AgentSession.sessionId` is a provider session id, not this.
+	const sessionId = session.sessionManager.getSessionId();
+	if (options.sessionId === undefined || options.sessionId === sessionId) {
 		const context = session.buildTranscriptSessionContext({ collapseCompactedHistory });
 		return {
-			sessionId: session.sessionId,
+			sessionId,
 			leafId: session.sessionManager.getLeafId(),
 			messages: context.messages,
 			entryIds: context.messageEntryIds ?? [],
