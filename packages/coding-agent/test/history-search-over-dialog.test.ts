@@ -38,8 +38,8 @@ describe("Ctrl+R over an editor-area dialog", () => {
 	});
 
 	afterEach(async () => {
-		await mode?.shell.stop();
 		mode?.stop();
+		await mode?.shell.stop();
 		term?.dispose();
 		mode = undefined;
 		term = undefined;
@@ -119,12 +119,12 @@ describe("Ctrl+R over an editor-area dialog", () => {
 		expect(screenText()).toContain("needle");
 	});
 
-	it("ignores the composer's own history-search hook (Vim / and ?) while a dialog is open", async () => {
+	it("does not open the history search from a non-key caller while a dialog is open", async () => {
 		const result = mode!.showHookInput("Type something");
 		await term!.settle();
 		const before = term!.screen();
 
-		mode!.composer.onHistorySearch?.();
+		mode!.showHistorySearch();
 		await term!.settle();
 		expect(term!.screen()).toEqual(before);
 
