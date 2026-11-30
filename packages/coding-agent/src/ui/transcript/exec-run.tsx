@@ -17,7 +17,9 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
 import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
+import { PREVIEW_WINDOW_ROWS } from "../styles/tools/frame";
 import type { BashOutputFormat } from "../tools/bash-output/classify";
+import { detectJsonRows } from "../tools/bash-output/json";
 import { BashRunOutput } from "../tools/bash-output/output";
 import { bashOutputFormat } from "../tools/bash-output/source";
 import { plainShellOutput } from "../tools/bash-output/style";
@@ -94,6 +96,9 @@ const MAX_LINE_CELLS = 4000;
 const STREAMING_LINE_CAP = 100;
 /** Collapsed output rows of the run box's output node. */
 const OUTPUT_PREVIEW_LINES = 10;
+/** An unclassified Bash run can still print self-describing JSON records. */
+const AUTO_JSON = Symbol("auto-json");
+type RunOutputFormat = BashOutputFormat | typeof AUTO_JSON;
 
 const RUN_STATE: Record<ExecStatus, RunState> = {
 	running: "running",
@@ -124,11 +129,11 @@ export class ExecRun {
 	readonly #completion = signal<ExecCompletion | undefined>(undefined);
 	readonly #expanded = signal(false);
 	readonly #pty = signal(false);
-	readonly #outputFormat: Signal<BashOutputFormat | undefined>;
+	readonly #outputFormat: Signal<RunOutputFormat | undefined>;
 	readonly #cropped = signal(false);
-	readonly #displayFormat: Accessor<BashOutputFormat | undefined>;
+	readonly #displayFormat: Accessor<RunOutputFormat | undefined>;
 	/** The format a trailing CR suspended until the next chunk proves it was CRLF. */
-	#formatBeforeCR: BashOutputFormat | undefined;
+	#formatBeforeCR: RunOutputFormat | undefined;
 	/** The retained prefix and omission count of a still-streaming overlong line. */
 	#clippedLine: { head: string; omitted: number } | undefined;
 	readonly #ptyViewport: { readonly cols: number; readonly rows: number };
@@ -138,7 +143,7 @@ export class ExecRun {
 	constructor(options: ExecRunOptions) {
 		this.kind = options.kind;
 		this.source = options.source;
-		this.#outputFormat = signal(this.kind === "bash" ? bashOutputFormat(this.source) : undefined);
+		this.#outputFormat = signal(this.kind === "bash" ? (bashOutputFormat(this.source) ?? AUTO_JSON) : undefined);
 		this.#displayFormat = computed(() => (this.#cropped() ? undefined : this.#outputFormat()));
 		this.excluded = options.excluded ?? false;
 		this.language = options.language ?? "python";
@@ -173,7 +178,7 @@ export class ExecRun {
 	}
 
 	/** Controls are checked before the PTY replay or completion sanitizer can erase them. */
-	get outputFormat(): Accessor<BashOutputFormat | undefined> {
+	get outputFormat(): Accessor<RunOutputFormat | undefined> {
 		return this.#displayFormat;
 	}
 
@@ -221,12 +226,17 @@ export class ExecRun {
 		const previous = this.#lines.peek();
 		const retained = cut < 0 ? Math.max(0, previous.length - 1) : 0;
 		const dropped = Math.max(0, retained + incoming.length - STREAMING_LINE_CAP);
-		if (cut >= 0 || dropped) this.#cropped.set(true); // The tail no longer has its lexical context.
+		// Dropping whole lines loses a source grammar's context, but not a JSON row's.
+		if ((cut >= 0 || dropped) && (this.#formatBeforeCR ?? this.#outputFormat.peek()) !== AUTO_JSON) {
+			this.#cropped.set(true);
+		}
 		if (cut >= 0) this.#clippedLine = undefined;
 		const lines = previous.slice(dropped, retained);
 		for (let i = 0; i < incoming.length; i++) {
 			const prefix = i === 0 && cut < 0 && !this.#clippedLine ? (previous.at(-1) ?? "") : "";
-			lines.push(this.#clampLine(prefix + incoming[i]!, i === incoming.length - 1));
+			const open = i === incoming.length - 1;
+			const line = prefix + incoming[i]!;
+			lines.push(this.#clampLine(!open && line.endsWith("\r") ? line.slice(0, -1) : line, open));
 		}
 		this.#lines.set(lines);
 	}
@@ -343,14 +353,21 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 	});
 	// Even a plain PTY row carries a replay-generated SGR reset. Strip that only
 	// when the raw bytes proved eligible; otherwise keep the existing replay look.
+	const plainLines = computed(() => (run.pty() ? run.lines().map(sanitizeText) : run.lines()));
+	const plainText = computed(() => plainLines().join("\n"));
+	const format = computed(() => {
+		const hint = run.outputFormat();
+		if (hint !== AUTO_JSON) return hint;
+		const limit = run.expanded() ? undefined : Math.max(OUTPUT_PREVIEW_LINES, PREVIEW_WINDOW_ROWS);
+		return detectJsonRows(plainText(), limit, run.completion()?.columnTruncated);
+	});
 	const lines = computed(() => {
+		if (!run.pty() || format()) return plainLines();
 		const rows = run.lines();
-		if (!run.pty()) return rows;
-		if (run.outputFormat()) return rows.map(sanitizeText);
 		const base = currentTheme().fgSgr("muted");
 		return rows.map(row => (row ? styleReplayedRow(row, base) : ""));
 	});
-	const output = computed(() => lines().join("\n"));
+	const output = computed(() => (run.pty() && !format() ? lines().join("\n") : plainText()));
 	const images = computed(() => {
 		const completion = run.completion();
 		const list = completion?.images ?? [];
@@ -402,7 +419,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 						{text.length > 0 && (
 							<BashRunOutput
 								output={text}
-								format={run.outputFormat()}
+								format={format()}
 								expanded={run.expanded()}
 								columnCut={run.completion()?.columnTruncated}
 								role={shell ? "omp.tool.bash.output" : "omp.tool.eval.output"}

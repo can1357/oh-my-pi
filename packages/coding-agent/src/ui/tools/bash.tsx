@@ -633,6 +633,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 							role="omp.tool.bash.output"
 							previewLines={previewLines}
 							format={outputFormat}
+							detectJson={canHighlight && !differencesOnly}
 							expanded={expanded}
 							columnCut={columnCut}
 						/>

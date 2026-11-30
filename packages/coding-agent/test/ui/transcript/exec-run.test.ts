@@ -146,6 +146,51 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(run.completion()?.output).toBe(source);
 	});
 
+	test("a user command colors a complete leading JSON array, not a partial stream or later prose", () => {
+		const run = new ExecRun({ kind: "bash", source: "my-report" });
+		const { tree, output } = runView(run);
+		run.appendOutput('progress\n["value"');
+		expect(output()?.kind).toBe("ansi");
+		run.appendOutput(", 7] done");
+		const theme = loadThemeSync("dark");
+		const row = paintNode(staticEnvironment(theme), tree, 80).rows.find(r => Bun.stripANSI(r).includes("] done"));
+		expect(row).toContain(theme.fg("syntaxNumber", "7"));
+		run.setComplete(0, false, { output: 'message ["value", 7]' });
+		expect(output()?.kind).toBe("ansi");
+	});
+
+	test("a long live log keeps JSON colors and normalizes split CRLF in native rows", () => {
+		const run = new ExecRun({ kind: "bash", source: "my-report" });
+		const { output } = runView(run);
+		run.appendOutput(`${"progress\r\n".repeat(120)}[42]\r`);
+		expect(output()?.kind).toBe("ansi"); // A bare CR could still be cursor movement.
+		run.appendOutput("\nnext");
+		const node = output()?.props() as { term?: BashOutputTerm } | undefined;
+		const last = node?.term?.rows.slice(-3);
+		expect(last).toEqual([
+			"progress",
+			[
+				{ t: "[", s: "syntaxPunctuation" },
+				{ t: "42", s: "syntaxNumber" },
+				{ t: "]", s: "syntaxPunctuation" },
+			],
+			"next",
+		]);
+	});
+
+	test("an unclassified PTY switches from JSON colors back to the program's own colors", async () => {
+		const run = new ExecRun({ kind: "bash", source: "my-report" });
+		const { output } = runView(run);
+		await run.appendPtyChunk("[true]\r\n");
+		expect(output()?.props()).toMatchObject({
+			text: "[true]",
+			spans: expect.arrayContaining([{ t: "true", s: "syntaxKeyword" }]),
+		});
+		await run.appendPtyChunk("\x1b[31m[false]\x1b[0m");
+		expect(output()?.kind).toBe("ansi");
+		expect(output()?.props()).toMatchObject({ text: expect.stringContaining("\x1b[38;5;1m[false]") });
+	});
+
 	test("a user search keeps only source colored after filtering and clipping numbered matches", () => {
 		const run = new ExecRun({
 			kind: "bash",

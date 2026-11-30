@@ -47,6 +47,40 @@ test("a confirmed leading cd preserves source colors and the shell presentation 
 	});
 });
 
+test("unclassified Bash output colors a leading JSON value only, live and settled", () => {
+	const json = JSON.stringify({ key: ['escaped "}]', true, null, -1.2e-12] });
+	const lines = [`  ${json} suffix`, "[1, 2]", `[info] ${json}`, `log: ${json}`, "[1,]", "null"];
+	createRoot(dispose => {
+		try {
+			const call = new ToolCall({
+				id: "json",
+				name: "bash",
+				args: { command: "my-report" },
+				presenter: bashPresenter,
+			});
+			call.setExecutionStarted();
+			const tree = ToolBlock({ call });
+			if (!isUiNode(tree)) throw new Error("expected a bash card");
+			for (const partial of [true, false]) {
+				call.updateResult({ content: [{ type: "text", text: lines.join("\n") }] }, partial);
+				const props = findChild(tree, "output")?.props() as TspTextProps | undefined;
+				const spans = props?.spans;
+				if (!spans) throw new Error("missing styled Bash output");
+				expect(spans.map(s => s.t).join("")).toBe(lines.join("\n"));
+				expect(spans.filter(s => s.s === "syntaxNumber").map(s => s.t)).toEqual(["-1.2e-12", "1", "2"]);
+				expect(spans.filter(s => s.s === "syntaxKeyword").map(s => s.t)).toEqual(["true", "null"]);
+				expect(spans.filter(s => !s.s).map(s => s.t)).toEqual(
+					expect.arrayContaining([" suffix", ...lines.slice(2)]),
+				);
+			}
+			call.updateResult({ content: [{ type: "text", text: `${json}\x1b[0m` }] }, false);
+			expect(findChild(tree, "output")?.kind).toBe("ansi");
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("a numbered search piped to head colors only source, and only after its leading cd is confirmed", () => {
 	const theme = loadThemeSync("dark");
 	const env = staticEnvironment(theme);

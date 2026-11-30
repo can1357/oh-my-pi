@@ -3,7 +3,7 @@ import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
 import { styleLspRows } from "../lsp-output";
 import { gitBlobFormat, styleGitRows } from "./git";
-import { styleJsonRows } from "./json";
+import { leadingJsonSpans, styleJsonRows } from "./json";
 import { bashListRow } from "./list";
 import { searchedDirectory, styleSearchRows } from "./search";
 import type { BashDisplayFormat, BashRowFormat } from "./trace";
@@ -32,6 +32,7 @@ function styleBashRows(
 	format: BashDisplayFormat,
 	firstStyled: number,
 	columnCut: boolean,
+	detectJson: boolean,
 ): TspText[] {
 	const rows: TspText[] = lines.slice();
 	const style = (first: number, end: number, source: BashRowFormat) => {
@@ -76,7 +77,20 @@ function styleBashRows(
 		style(start, end, source);
 	};
 	if (typeof format === "object" && format.kind === "traced") {
-		for (const range of format.ranges) styleRange(range.first, range.end, range.format);
+		let previousEnd = 0;
+		const styleGap = (end: number) => {
+			if (!detectJson) return;
+			for (let i = Math.max(previousEnd, firstStyled); i < end; i++) {
+				const line = lines[i]!;
+				rows[i] = leadingJsonSpans(line, columnCut) ?? line;
+			}
+		};
+		for (const range of format.ranges) {
+			styleGap(range.first);
+			styleRange(range.first, range.end, range.format);
+			previousEnd = range.end;
+		}
+		styleGap(lines.length);
 	} else {
 		styleRange(0, lines.length, format);
 	}
@@ -94,11 +108,17 @@ export function styledBashOutput(
 	previewLines: number | undefined,
 	styledLines = previewLines,
 	columnCut = false,
+	detectJson = false,
 ): { spans: TspSpan[]; rows: TspText[] } {
 	const lines = text.split(LINE_BREAK);
-	const hidden = previewLines === undefined ? 0 : Math.max(0, lines.length - previewLines);
-	const firstStyled = styledLines === undefined ? 0 : Math.min(hidden, Math.max(0, lines.length - styledLines));
-	const rows = styleBashRows(lines, format, firstStyled, columnCut);
+	const firstStyled =
+		previewLines === undefined ? 0 : Math.max(0, lines.length - Math.max(previewLines, styledLines ?? previewLines));
+	return foldBashRows(styleBashRows(lines, format, firstStyled, columnCut, detectJson), previewLines);
+}
+
+/** Native text spans for the same tail window the terminal draws. */
+export function foldBashRows(rows: TspText[], previewLines?: number): { rows: TspText[]; spans: TspSpan[] } {
+	const hidden = previewLines === undefined ? 0 : Math.max(0, rows.length - previewLines);
 	const spans: TspSpan[] = hidden ? [{ t: earlierLinesLabel(hidden), s: "dim" }] : [];
 	for (let i = hidden; i < rows.length; i++) {
 		const row = rows[i]!;
@@ -106,5 +126,5 @@ export function styledBashOutput(
 		if (typeof row === "string") spans.push({ t: row });
 		else for (const span of row) spans.push(span);
 	}
-	return { spans, rows };
+	return { rows, spans };
 }
