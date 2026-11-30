@@ -6,7 +6,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { paramhubModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { perKeyRosterModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
 const BASE_URL = "https://api.paramhub.com/v1";
@@ -101,7 +101,7 @@ describe("ParamHub provider support", () => {
 		const calls: Array<{ url: string; authorization: string | null }> = [];
 		const { models } = await resolveProviderModels(
 			{
-				...paramhubModelManagerOptions({ apiKey: "sk-key", fetch: rosterFetch(ROSTER, calls) }),
+				...perKeyRosterModelManagerOptions("paramhub", { apiKey: "sk-key", fetch: rosterFetch(ROSTER, calls) }),
 				cacheDbPath: path.join(tempDir, "models.db"),
 			},
 			"online",
@@ -123,7 +123,7 @@ describe("ParamHub provider support", () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paramhub-"));
 		const { models } = await resolveProviderModels(
 			{
-				...paramhubModelManagerOptions({ apiKey: "sk-limited", fetch: rosterFetch(["GLM-5.3"]) }),
+				...perKeyRosterModelManagerOptions("paramhub", { apiKey: "sk-limited", fetch: rosterFetch(["GLM-5.3"]) }),
 				cacheDbPath: path.join(tempDir, "models.db"),
 			},
 			"online",
@@ -135,7 +135,10 @@ describe("ParamHub provider support", () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paramhub-"));
 		const cacheDbPath = path.join(tempDir, "shared.db");
 		const first = await resolveProviderModels(
-			{ ...paramhubModelManagerOptions({ apiKey: "sk-a", fetch: rosterFetch(["GLM-5.3"]) }), cacheDbPath },
+			{
+				...perKeyRosterModelManagerOptions("paramhub", { apiKey: "sk-a", fetch: rosterFetch(["GLM-5.3"]) }),
+				cacheDbPath,
+			},
 			"online",
 		);
 		expect(first.models.map(model => model.id)).toEqual(["GLM-5.3"]);
@@ -143,7 +146,10 @@ describe("ParamHub provider support", () => {
 		const calls: Array<{ url: string; authorization: string | null }> = [];
 		const second = await resolveProviderModels(
 			{
-				...paramhubModelManagerOptions({ apiKey: "sk-b", fetch: rosterFetch(["kimi-k3.1-pro"], calls) }),
+				...perKeyRosterModelManagerOptions("paramhub", {
+					apiKey: "sk-b",
+					fetch: rosterFetch(["kimi-k3.1-pro"], calls),
+				}),
 				cacheDbPath,
 			},
 			"online-if-uncached",
