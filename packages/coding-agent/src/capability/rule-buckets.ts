@@ -36,6 +36,16 @@ export interface BucketRulesOptions {
 	replaceTtsrRules?: boolean;
 }
 
+/** Trimmed, non-blank names from the `disabledRules` setting; shared by rule bucketing and `omp ttsr scan`. */
+export function disabledRuleNames(disabledRules: readonly string[] | undefined): Set<string> {
+	const disabled = new Set<string>();
+	for (const raw of disabledRules ?? []) {
+		const name = raw.trim();
+		if (name.length > 0) disabled.add(name);
+	}
+	return disabled;
+}
+
 /**
  * Filter and bucket rules, registering TTSR rules on `ttsrManager` as a side
  * effect. Disabled rules are dropped before any bucket assignment, so a
@@ -47,11 +57,7 @@ export function bucketRules(
 	options: BucketRulesOptions = {},
 ): RuleBuckets {
 	const includeBuiltin = options.builtinRules !== false;
-	const disabled = new Set<string>();
-	for (const raw of options.disabledRules ?? []) {
-		const name = raw.trim();
-		if (name.length > 0) disabled.add(name);
-	}
+	const disabled = disabledRuleNames(options.disabledRules);
 
 	const includedRules: Rule[] = [];
 	for (const rule of rules) {

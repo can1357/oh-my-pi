@@ -541,6 +541,18 @@ export interface InteractiveModeContext {
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
+	/** Whether a draft may be addressed to agent `id` (a local subagent other than the viewed one). */
+	isAddressable(id: string): boolean;
+	/**
+	 * Send `text` to agent `id` as the user's message without moving the view (a parked agent
+	 * revives; a busy one is steered), and record it as an `omp.fleet.sent` row. Throws a
+	 * user-displayable Error when the agent cannot take it.
+	 */
+	sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void>;
+	/** Whether fleet row `fleetId` (a receipt, a sent row) was drawn live and still shows. */
+	fleetRowShown(fleetId: string): boolean;
+	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
+	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
 	focusParentSession(): Promise<void>;
 	/** Return the view to the main session (delegates to SessionFocusController.unfocus). */
@@ -1118,6 +1130,10 @@ export interface InteractiveModeContext {
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void;
 	/** The jobs sheet (the jobs pill's), on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
+	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
+	openFleetTape(): boolean;
+	/** On a native host with the tray: move the keys into its glance; false elsewhere or with nothing on it. */
+	focusFleet(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
 	/**

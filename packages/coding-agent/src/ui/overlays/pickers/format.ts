@@ -1,4 +1,5 @@
 /** Picker fact formats shared by the screens: compact ages and their absolute times. */
+import { formatCompactAge } from "@oh-my-pi/pi-utils";
 
 /** A short node key for an arbitrary identity (ids with `/`, spaces or any length). */
 export function stableKey(identity: string): string {
@@ -8,16 +9,7 @@ export function stableKey(identity: string): string {
 /** Compact age of `at` (`now`, `5m`, `3h`, `2d`, `1w`, `4mo`, `1y`). */
 export function pickerAge(at: number, now = Date.now()): string {
 	const seconds = Math.max(0, Math.floor((now - at) / 1000));
-	if (seconds < 60) return "now";
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) return `${minutes}m`;
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return `${hours}h`;
-	const days = Math.floor(hours / 24);
-	if (days < 7) return `${days}d`;
-	if (days < 30) return `${Math.floor(days / 7)}w`;
-	if (days < 365) return `${Math.floor(days / 30)}mo`;
-	return `${Math.floor(days / 365)}y`;
+	return seconds < 60 ? "now" : formatCompactAge(seconds);
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

@@ -177,6 +177,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
+import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -2871,6 +2872,7 @@ export class ModelRegistry {
 				found: true,
 			};
 		} else if (status === "not-found") {
+			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2894,6 +2896,7 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
+		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
@@ -4607,6 +4610,11 @@ export class ModelRegistry {
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
 		return this.#models;
+	}
+
+	/** The models.yml this registry reads (its YAML fallback when only that exists). */
+	modelsConfigPath(): string {
+		return this.#modelsConfigFile.path();
 	}
 
 	/**

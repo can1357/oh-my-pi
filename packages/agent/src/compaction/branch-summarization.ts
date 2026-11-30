@@ -6,6 +6,7 @@
  */
 
 import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -24,12 +25,12 @@ import {
 import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text" };
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
 import {
+	addSummaryFileOps,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	stripReadSelector,
-	truncateToolResultForSummary,
+	toolResultSummaryText,
 } from "./utils";
 
 // ============================================================================
@@ -218,15 +219,9 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
 		return tokenizer.countMessage({ ...message, providerPayload: undefined }, { excludeEncryptedReasoning: true });
 	}
 	if (message.role !== "toolResult") return tokenizer.countMessage(message);
-	const text = message.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("");
+	const text = toolResultSummaryText(message.content);
 	if (!text) return 0;
-	return tokenizer.countMessage({
-		...message,
-		content: [{ type: "text", text: truncateToolResultForSummary(text) }],
-	});
+	return tokenizer.countMessage({ ...message, content: [{ type: "text", text }] });
 }
 
 /**
@@ -256,16 +251,7 @@ export function prepareBranchEntries(
 	// Only extract from pi-generated summaries (fromExtension !== true), not extension-generated ones
 	for (const entry of entries) {
 		if (entry.type === "branch_summary" && !entry.fromExtension && entry.details) {
-			const details = entry.details as BranchSummaryDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				// Modified files go into both edited and written for proper deduplication
-				for (const f of details.modifiedFiles) {
-					fileOps.edited.add(f);
-				}
-			}
+			addSummaryFileOps(fileOps, entry.details as BranchSummaryDetails);
 		}
 	}
 
@@ -387,13 +373,8 @@ export async function generateBranchSummary(
 		return { error: incompleteOutputError("Summarization failed") };
 	}
 
-	let summary = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-
 	// Prepend preamble to provide context about the branch summary
-	summary = BRANCH_SUMMARY_PREAMBLE + summary;
+	let summary = BRANCH_SUMMARY_PREAMBLE + joinTextContent(response.content);
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = snapcompact.computeFileLists(fileOps);

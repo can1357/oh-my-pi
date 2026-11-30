@@ -263,10 +263,20 @@ export function restoreOriginStorageInPage(state: StorageStateOrigin): void {
 }
 
 /** Page function: every pair of one storage area, or one key's value. */
-export function readStorageInPage(area: StorageKind, key: string | undefined): Record<string, string> | string | null {
+export function readStorageInPage(
+	area: StorageKind,
+	key: string | undefined | null,
+	options?: { pageBindings?: boolean; keyProvided?: boolean },
+): Record<string, string> | string | null {
 	const scope = globalThis as unknown as { localStorage: BrowserStorageArea; sessionStorage: BrowserStorageArea };
-	const store = area === "local" ? scope.localStorage : scope.sessionStorage;
-	if (key !== undefined) return store.getItem(key);
+	const store = options?.pageBindings
+		? area === "local"
+			? localStorage
+			: sessionStorage
+		: area === "local"
+			? scope.localStorage
+			: scope.sessionStorage;
+	if (key != null || options?.keyProvided) return store.getItem(String(key));
 	const result: Record<string, string> = {};
 	for (let index = 0; index < store.length; index++) {
 		const name = store.key(index);
