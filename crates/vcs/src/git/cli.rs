@@ -53,7 +53,10 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Idle synchronous readers must notice output collection without waiting for
 /// EOF.
 const READER_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const TRUNCATION_MARKER: &str = "\n[git subprocess output truncated at the capture limit]\n";
+/// Appended to capped subprocess output; callers must never treat it as
+/// complete data.
+pub(crate) const TRUNCATION_MARKER: &str =
+	"\n[git subprocess output truncated at the capture limit]\n";
 
 /// Publish each chunk so a bounded drain can return the bytes already captured.
 #[derive(Default)]

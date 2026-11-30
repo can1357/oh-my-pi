@@ -169,6 +169,8 @@ export interface BashResult extends OutputSummary {
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
@@ -1148,6 +1150,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			workingDir: winner.result.workingDir,
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
+			...(winner.result.exited ? { exited: true } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...settleTrace(),
 			...(await settleFork()),

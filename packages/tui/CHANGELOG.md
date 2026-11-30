@@ -5,6 +5,7 @@
 ### Added
 
 - `MarkdownOptions.codeFrame` / `MarkdownLook.codeFrame` (off by default) draw code blocks as dashed hairlines, the top one carrying the language, instead of ``` rows; the code rows are unchanged and the native view ignores it ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
+- The native renderer uploads blobs referenced by picker item and scope marks (`mark.blob`).
 
 ### Fixed
 
