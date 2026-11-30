@@ -12,6 +12,7 @@ import { signal } from "@oh-my-pi/pi-tui";
 import type { InteractiveModeContext } from "../modes/types";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
+import { getBackgroundJobs } from "../modes/view-model/overlays/running-subagent-badge";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
 
@@ -38,11 +39,10 @@ function pauseWorkStatus(root: AgentSession): PauseWorkStatus {
 		if (!ref.session.agent.isPaused) unsettledTurns++;
 		unsettledTurns += advisorUnsettledCount(ref.session);
 	}
-	const unfinishedJobs =
-		root
-			.getAsyncJobTree({ recentLimit: 0 })
-			?.running.filter(job => job.type !== "task" || job.agentId === undefined || !liveSubagentIds.has(job.agentId))
-			.length ?? 0;
+	const unfinishedJobs = getBackgroundJobs(
+		root.getAsyncJobTree({ recentLimit: 0 })?.running ?? [],
+		liveSubagentIds,
+	).length;
 	return { unsettledTurns, unfinishedJobs };
 }
 

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Ctrl+Z now asks for a second press before suspending while a turn, subagents or background jobs are running ([#21139](https://github.com/can1357/oh-my-pi/pull/21139) by [@itskaism](https://github.com/itskaism)).
+- The HUD jobs pill now counts a subagent's job that is queued before the subagent starts, as the status line already did ([#21139](https://github.com/can1357/oh-my-pi/pull/21139) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.4.0] - 2026-11-30
 

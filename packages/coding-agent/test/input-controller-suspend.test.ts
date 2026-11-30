@@ -14,7 +14,7 @@ let sigcontListener: (() => void) | undefined;
 interface Work {
 	streaming?: boolean;
 	subagents?: number;
-	jobs?: Pick<AsyncJobSnapshotItem, "id" | "agentId">[];
+	jobs?: Pick<AsyncJobSnapshotItem, "id" | "type" | "agentId">[];
 }
 
 /**
@@ -124,7 +124,10 @@ describe("InputController.handleCtrlZ", () => {
 			streaming: true,
 			subagents: 2,
 			// The job that runs a subagent counts as that subagent, not as a background job.
-			jobs: [{ id: "bash-1" }, { id: "task-1", agentId: "Sub0" }],
+			jobs: [
+				{ id: "bash-1", type: "bash" },
+				{ id: "task-1", type: "task", agentId: "Sub0" },
+			],
 		});
 		expect(t.ctx.suspend).not.toHaveBeenCalled();
 		expect(t.killSpy).not.toHaveBeenCalled();
@@ -147,7 +150,7 @@ describe("InputController.handleCtrlZ", () => {
 
 	it("asks again when the second press comes after the confirm window", () => {
 		const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
-		const t = setup("linux", () => true, { jobs: [{ id: "bash-1" }] });
+		const t = setup("linux", () => true, { jobs: [{ id: "bash-1", type: "bash" }] });
 		now.mockReturnValue(1_000_000 + 3_000);
 		t.press();
 		expect(t.ctx.suspend).not.toHaveBeenCalled();
@@ -155,5 +158,13 @@ describe("InputController.handleCtrlZ", () => {
 			[expect.stringMatching(/^Still running: 1 background job · /)],
 			[expect.stringMatching(/^Still running: 1 background job · /)],
 		]);
+	});
+
+	it("holds the first press for a task job queued before its subagent runs", () => {
+		// No running subagent stands for this job yet, so it counts as a background job, as in the status line.
+		const t = setup("linux", () => true, { jobs: [{ id: "task-1", type: "task", agentId: "Sub0" }] });
+		expect(t.ctx.suspend).not.toHaveBeenCalled();
+		expect(t.killSpy).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus.mock.calls).toEqual([[expect.stringMatching(/^Still running: 1 background job · /)]]);
 	});
 });

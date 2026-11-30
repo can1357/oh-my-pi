@@ -83,7 +83,7 @@ import {
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
-import { getRunningSubagentBadgeAgentIds } from "../view-model/overlays/running-subagent-badge";
+import { getBackgroundJobs, getRunningSubagentBadgeAgentIds } from "../view-model/overlays/running-subagent-badge";
 import { compactImageMarkers, formatVisionMarker, shiftImageMarkers } from "../view-model/prompt/composer-attachments";
 import { extractImagePastePathsFromText, extractImagePathFromText } from "../view-model/prompt/custom-editor";
 import { formatQueueShorthand, parseQueueShorthand, splitQueuedMessages } from "../view-model/prompt/queue-input";
@@ -1964,11 +1964,11 @@ export class InputController {
 	#runningWork(): string[] {
 		const work: string[] = [];
 		if (this.ctx.session.isStreaming) work.push("a turn");
-		const agents = getRunningSubagentBadgeAgentIds(AgentRegistry.global()).length;
+		// This process's registry, not a collab guest's mirror of the host's: SIGSTOP stops only this process.
+		const agentIds = getRunningSubagentBadgeAgentIds(AgentRegistry.global());
+		const agents = agentIds.length;
 		if (agents > 0) work.push(`${agents} ${agents === 1 ? "subagent" : "subagents"}`);
-		// A job that runs a subagent counts as that subagent, as in the HUD pills.
-		let jobs = 0;
-		for (const job of this.ctx.session.getAsyncJobSnapshot()?.running ?? []) if (job.agentId === undefined) jobs++;
+		const jobs = getBackgroundJobs(this.ctx.session.getAsyncJobSnapshot()?.running ?? [], new Set(agentIds)).length;
 		if (jobs > 0) work.push(`${jobs} background ${jobs === 1 ? "job" : "jobs"}`);
 		return work;
 	}
