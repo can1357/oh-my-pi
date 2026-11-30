@@ -5,6 +5,7 @@ import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
+	acquireFileLockSync,
 	type FileLockHandle,
 	isFileLockHeld,
 	tryAcquireFileLock,
@@ -684,9 +685,27 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 
 /** Serialize draft registration against project moves in this profile. */
 export function tryAcquireProjectMoveLock(): FileLockHandle | null {
+	return tryAcquireFileLock(projectMoveLockPath());
+}
+
+/**
+ * The project-move lock for registering a draft. Another session start holds it
+ * for milliseconds, so concurrent starts take turns; a project move holds it
+ * for its whole run, so a start during one fails.
+ */
+function acquireDraftMoveLock(): FileLockHandle {
+	const lockPath = projectMoveLockPath();
+	try {
+		return acquireFileLockSync(lockPath, { retries: 40, retryDelayMs: 25 });
+	} catch {
+		throw new Error("Cannot start an OMP session during a project move; retry shortly");
+	}
+}
+
+function projectMoveLockPath(): string {
 	const sessions = getSessionsDir();
 	fs.mkdirSync(sessions, { recursive: true });
-	return tryAcquireFileLock(path.join(sessions, ".project-move"));
+	return path.join(sessions, ".project-move");
 }
 
 /** Check draft ownership while the caller holds the project-move lock. */
@@ -1415,8 +1434,7 @@ export class FileSessionStorage implements SessionStorage {
 		if (!held) {
 			let lease: FileLockHandle | null;
 			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
-			const moveLock = draftCwd === undefined ? undefined : tryAcquireProjectMoveLock();
-			if (moveLock === null) throw new Error("Cannot start an OMP session during a project move; retry shortly");
+			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
 			try {
 				lease = tryAcquireSessionLease(sessionId);
 				if (lease && draftCwd !== undefined) {
