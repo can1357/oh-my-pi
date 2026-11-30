@@ -148,7 +148,8 @@ const FRAME_MAX_LINE_WIDTH = 120;
 
 // Babel reasons for the first error when a template's early close leaves a name in the source.
 const EARLY_CLOSE_REASONS = new Set(["MissingSemicolon", "UnexpectedToken"]);
-const IDENTIFIER_NAME = /[\p{ID_Start}$_][\p{ID_Continue}$]*/uy;
+const IDENTIFIER_NAME =
+	/(?:[\p{ID_Start}$_]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))(?:[\p{ID_Continue}$]|\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4}))*/uy;
 
 /**
  * Babel's first syntax error in `code`, without error recovery: its index and reason code.
@@ -166,11 +167,11 @@ async function firstSyntaxError(code: string): Promise<{ index: number; reasonCo
 }
 
 /**
- * Index of the backtick that closes a template literal early, when the cell's first syntax error is
- * the name directly after that backtick. Babel decides which backticks delimit templates, so the
- * cell needs no lexer of its own. Limits: the hint is given only when this close is the cell's first
- * syntax error, and the follower must be a name, so `in`, `as` and `satisfies` after a template stay
- * valid and get no hint.
+ * Index of the backtick that closes a template literal early, when Babel fails at the name written
+ * directly after that backtick. Babel decides which backticks delimit templates, so the cell needs
+ * no lexer of its own. Limits: the name must be where Babel first fails (or the cell cut after the
+ * name fails there), and a follower Babel accepts, such as `in`, `instanceof`, `as` or `satisfies`,
+ * gets no hint.
  */
 async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const first = await firstSyntaxError(code);
