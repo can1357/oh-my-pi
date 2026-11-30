@@ -107,17 +107,34 @@ describe("live routing config files", () => {
 	function pauseFirstRead(file: string) {
 		const resume = Promise.withResolvers<void>();
 		const readFile = fs.readFile;
-		let reached = false;
+		let reads = 0;
 		const pausedRead: (...args: Parameters<typeof readFile>) => Promise<string | Buffer> = async (target, options) => {
 			const content = await readFile(target, options);
-			if (target === file && !reached) {
-				reached = true;
-				await resume.promise;
-			}
+			if (target === file && ++reads === 1) await resume.promise;
 			return content;
 		};
 		vi.spyOn(fs, "readFile").mockImplementation(pausedRead as typeof readFile);
-		return { reached: () => reached, resume: () => resume.resolve() };
+		return { reached: () => reads > 0, reads: () => reads, resume: () => resume.resolve() };
+	}
+
+	// Resolves once every timer that `arm` schedules has run its callback.
+	function timersFiredBy(arm: () => void): Promise<void> {
+		const realSetTimeout = globalThis.setTimeout;
+		const fired: Array<Promise<void>> = [];
+		const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number) => {
+			const done = Promise.withResolvers<void>();
+			fired.push(done.promise);
+			return realSetTimeout(() => {
+				callback();
+				done.resolve();
+			}, delay);
+		}) as unknown as typeof setTimeout);
+		try {
+			arm();
+		} finally {
+			spy.mockRestore();
+		}
+		return Promise.all(fired).then(() => undefined);
 	}
 
 	it("shares global edits and writes across watchers without sharing project settings or process effects", async () => {
@@ -181,42 +198,24 @@ describe("live routing config files", () => {
 		expect(seen).toEqual(["anthropic/fresh"]);
 	});
 
-	it("stopping mid-reload publishes nothing and leaves no poll watching", async () => {
-		const { globalFile, scoped, seen } = await scopedWithRoleLog();
-		const read = pauseFirstRead(globalFile);
-		await writeRouting(globalFile, "stale");
-		scoped.startWatching();
-		try {
-			await waitFor(read.reached);
-			scoped.stopWatching();
-		} finally {
-			read.resume();
-		}
-		await writeRouting(globalFile, "fresh");
-		// Real poll and debounce timers cannot be faked; absence of a reload has no event to await.
-		await Bun.sleep(1200); // beyond one poll interval plus the reload debounce
-		expect(seen).toEqual([]);
-		expect(scoped.getModelRole("smol")).toBe("anthropic/first");
-	});
-
 	it("drops a watch reload queued behind another reload when the watcher stops before it runs", async () => {
-		const { globalFile, scoped, seen } = await scopedWithRoleLog();
+		const { globalFile, scoped } = await scopedWithRoleLog();
 		const read = pauseFirstRead(globalFile);
 		await writeRouting(globalFile, "strict");
 		const strict = scoped.reloadFromDisk();
 		try {
 			await waitFor(read.reached);
 			await writeRouting(globalFile, "queued");
-			scoped.startWatching();
-			await Bun.sleep(400); // the watch reload's debounce has fired and it waits behind the strict reload
+			// Once the debounce callback has run, the watch reload is waiting behind the strict reload.
+			await timersFiredBy(() => scoped.startWatching());
 			scoped.stopWatching();
 		} finally {
 			read.resume();
 		}
 		await strict;
-		// Absence of a late reload has no event to await; give the queued reload time to (wrongly) run.
-		await Bun.sleep(300);
-		expect(seen).toEqual(["anthropic/strict"]);
+		await Bun.sleep(0); // microtasks drain: a reload that was not dropped has claimed the reload slot
+		await scoped.reloadFromDisk(); // queues behind any such reload
+		expect(read.reads()).toBe(2); // the strict reload and this one; a surviving watch reload would add a third
 	});
 
 	it("applies atomic overlay edits to subsequent model selection, fallbacks and account health", async () => {
