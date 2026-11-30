@@ -39,7 +39,7 @@ it("reports per profile whether the unpacked extension is loaded, switched on, a
 it("finds a Linux browser by its executable name, not by its profile directory name", async () => {
 	await using home = await TempDir.create("@omp-chromium-profiles-");
 	await Bun.write(home.join(".config/net.imput.helium/Local State"), "{}");
-	using which = vi
+	using _which = vi
 		.spyOn(Bun, "which")
 		.mockImplementation(command => (command === "helium" ? "/opt/helium/helium" : null));
 
