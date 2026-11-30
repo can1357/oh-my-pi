@@ -128,7 +128,7 @@ Content-addressed file edits: MUST use `{{toolRefs.edit}}`{% if "bash" in tools 
 
 {% if autoQaEnabled %}
 <critical>
-Automated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine.
+Automated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.
 </critical>
 {% endif %}
 
