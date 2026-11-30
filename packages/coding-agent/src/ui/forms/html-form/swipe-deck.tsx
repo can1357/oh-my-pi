@@ -133,10 +133,10 @@ function Deck(props: {
 			<col key="done" role="omp.swipe.done" gap="sm" align="center">
 				<text role="omp.swipe.done.title" text="That's every card" />
 				<text role="omp.swipe.done.tally" spans={tallySpans(model)} />
-				<text
-					role="omp.ask.text"
-					spans={[{ s: "muted", t: `${send} sends your answers · ↺ changes the last one` }]}
-				/>
+				<col role="omp.swipe.done.keys" align="center">
+					<text role="omp.ask.text" spans={[{ s: "muted", t: `${send} sends your answers` }]} />
+					<text role="omp.ask.text" spans={[{ s: "muted", t: "↺ changes the last one" }]} />
+				</col>
 			</col>,
 		);
 	}

@@ -448,6 +448,59 @@ describe("FileSessionStorage.writeTextSync", () => {
 		await expectOnlySession();
 	});
 
+	it("rejects a stale expectedSize before staging the replacement", async () => {
+		storage.writeTextSync(sessionPath, "original\n");
+		// A publish whose freshness token is already wrong can only fail the
+		// locked re-check, so it must not stage the full body first: on a
+		// multi-hundred-MB transcript every contested attempt would otherwise
+		// pay a whole-file temp write.
+		const write = fs.writeFileSync;
+		let staged = 0;
+		vi.spyOn(fs, "writeFileSync").mockImplementation((file, content, options) => {
+			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
+			write(file, content, options);
+		});
+		expect(() => storage.writeTextSync(sessionPath, "replacement\n", { expectedSize: 1 })).toThrow(
+			SessionWriteConflictError,
+		);
+		vi.restoreAllMocks();
+		expect(staged).toBe(0);
+		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
+	it("rejects a stale expectedSize before staging on the atomic path", async () => {
+		storage.writeTextSync(sessionPath, "original\n");
+		const write = fs.promises.writeFile;
+		let staged = 0;
+		vi.spyOn(fs.promises, "writeFile").mockImplementation((file, content, options) => {
+			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
+			return write.call(fs.promises, file, content, options);
+		});
+		await expect(storage.writeTextAtomic(sessionPath, "replacement\n", { expectedSize: 1 })).rejects.toBeInstanceOf(
+			SessionWriteConflictError,
+		);
+		vi.restoreAllMocks();
+		expect(staged).toBe(0);
+		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
+	it("skips staging when the commit guard is already superseded", async () => {
+		storage.writeTextSync(sessionPath, "original\n");
+		const write = fs.promises.writeFile;
+		let staged = 0;
+		vi.spyOn(fs.promises, "writeFile").mockImplementation((file, content, options) => {
+			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
+			return write.call(fs.promises, file, content, options);
+		});
+		await storage.writeTextAtomic(sessionPath, "replacement\n", { commitGuard: () => false });
+		vi.restoreAllMocks();
+		expect(staged).toBe(0);
+		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
 	it("keeps an open writer appending to the replaced file after a rewrite", async () => {
 		storage.writeTextSync(sessionPath, "header\n");
 		const writer = storage.openWriter(sessionPath);
