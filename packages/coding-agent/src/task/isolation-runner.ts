@@ -25,7 +25,12 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
-import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "../registry/agent-lifecycle";
+import {
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	freeAgentIdForSpawn,
+	releaseLaunchAfter,
+} from "../registry/agent-lifecycle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { readSnapshot } from "../commit/selective/journal";
 import type { FileChangeReport, ToolSession } from "../tools";
@@ -759,13 +764,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		} finally {
 			// The id is this launch's until its run's deferred cleanup, and the workspace cleanup this `finally`
 			// hands on after it, have settled.
-			const held = reservation;
-			if (held !== undefined) {
-				const registry = AgentRegistry.global();
-				const release = () => registry.releaseLaunch(opts.agentId, held);
-				const pending = lateCleanup ?? deferredCleanup;
-				if (pending) void pending.then(release, release);
-				else release();
+			if (reservation !== undefined) {
+				releaseLaunchAfter(AgentRegistry.global(), opts.agentId, reservation, lateCleanup ?? deferredCleanup);
 			}
 		}
 	}
