@@ -1,4 +1,5 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { ToolSession } from "../tools";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
@@ -17,6 +18,20 @@ export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
 	if (taskDepth > 0) return true;
 	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
+}
+
+/**
+ * Whether `session` can act on a `write agent://<id>` resume hint: peer messaging is on for it and its
+ * `write` tool is active. A session built without `isToolActive` cannot be shown to have `write`.
+ */
+export function canOfferResume(
+	session: Pick<ToolSession, "enableIrc" | "settings" | "taskDepth" | "isToolActive">,
+): boolean {
+	return (
+		session.enableIrc !== false &&
+		isIrcEnabled(session.settings, session.taskDepth ?? 0) &&
+		session.isToolActive?.("write") === true
+	);
 }
 
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */

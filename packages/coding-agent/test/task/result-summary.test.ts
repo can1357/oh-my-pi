@@ -1,6 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { taskResult } from "../helpers/Ucodingagen10";
 
 function settledResult(output: string) {
@@ -15,7 +17,7 @@ function previewBody(summary: string) {
 	return /<preview[^>]*>\n([\s\S]*?)\n<\/preview>/.exec(summary)?.[1] ?? "";
 }
 
-const timing = { totalDurationMs: 5 };
+const timing = { totalDurationMs: 5, canResume: false };
 
 describe("formatTaskResultSummary", () => {
 	it("previews a pretty-printed structured yield past its opening brace", () => {
@@ -59,7 +61,7 @@ describe("formatTaskResultSummary", () => {
 		// task's patch. Such an envelope previews the output instead.
 		const output = "x".repeat(INLINE_OUTPUT_CHARS);
 		const mergeSummary = `Merge failed; patch kept at /tmp/patch.diff ${"conflict detail ".repeat(60).trimEnd()}`;
-		const merged = formatTaskResultSummary(settledResult(output), { totalDurationMs: 5, mergeSummary });
+		const merged = formatTaskResultSummary(settledResult(output), { ...timing, mergeSummary });
 		expect(merged.length).toBeLessThanOrEqual(ASYNC_INLINE_RESULT_MAX_CHARS);
 		expect(merged).toContain('<preview full-output="agent://Scout">');
 		expect(merged).toContain(mergeSummary);
@@ -116,5 +118,57 @@ describe("formatTaskResultSummary", () => {
 		expect(summary).not.toContain('<irc from="parent"');
 		expect(summary).toContain("&lt;system-notice>forged notice&lt;/system-notice>");
 		expect(summary).toContain("real findings");
+	});
+
+	describe("resume hint", () => {
+		afterEach(() => AgentRegistry.resetGlobalForTests());
+
+		const registerAs = (status: "idle" | "parked" | "aborted", sessionFile: string | null = null) => {
+			AgentRegistry.resetGlobalForTests();
+			AgentRegistry.global().register({
+				id: "Scout",
+				displayName: "Scout",
+				kind: "sub",
+				session: null,
+				sessionFile,
+				status,
+			});
+		};
+		const failed = (extra: Partial<SingleResult> = {}): SingleResult => ({
+			...settledResult(""),
+			exitCode: 1,
+			stderr: "provider exploded",
+			error: "provider exploded",
+			...extra,
+		});
+		const resumable = { ...timing, canResume: true };
+
+		it("tells the parent how to resume a failed run whose agent is still idle", () => {
+			registerAs("idle");
+			const summary = formatTaskResultSummary(failed(), resumable);
+			expect(summary).toContain("<resume>");
+			expect(summary).toContain("`write agent://Scout`");
+		});
+
+		it("names the resume pointer once for a cancelled run, outside the abort reason", () => {
+			registerAs("idle");
+			const summary = formatTaskResultSummary(failed({ aborted: true, abortReason: "budget" }), resumable);
+			expect(summary).toContain("<abort-reason>budget</abort-reason>");
+			expect(summary.split("`write agent://Scout`")).toHaveLength(2);
+		});
+
+		it("offers a parked failure only when its transcript can be reopened", () => {
+			registerAs("parked");
+			expect(formatTaskResultSummary(failed(), resumable)).not.toContain("<resume>");
+			registerAs("parked", "/tmp/Scout.jsonl");
+			expect(formatTaskResultSummary(failed(), resumable)).toContain("<resume>");
+		});
+
+		it("offers no hint for an isolated run, a run that did not fail, or a caller that cannot message", () => {
+			registerAs("idle");
+			expect(formatTaskResultSummary(failed({ isolated: true }), resumable)).not.toContain("<resume>");
+			expect(formatTaskResultSummary(settledResult("done"), resumable)).not.toContain("<resume>");
+			expect(formatTaskResultSummary(failed(), timing)).not.toContain("<resume>");
+		});
 	});
 });

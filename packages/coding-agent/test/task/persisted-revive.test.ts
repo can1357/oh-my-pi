@@ -1490,6 +1490,7 @@ describe("buildWakeRelayBody", () => {
 			abortReason: undefined,
 			finalizeError: undefined,
 			alreadyMessaged: false,
+			canResume: false,
 		});
 
 		expect(body).toContain("Wake turn failed: [some-provider/some-model] 402 usage balance exhausted");

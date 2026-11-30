@@ -34,7 +34,7 @@ import { executeRepoView } from "./gh-view";
 
 import { ToolError } from "./tool-errors";
 
-export { formatRepoRef, parsePositiveDecimalInt, resolveDefaultRepoMemoized } from "./gh-common";
+export { formatRepoRef, resolveDefaultRepoMemoized } from "./gh-common";
 export {
 	getOrFetchPrDiff,
 	getPinnedPrDiff,

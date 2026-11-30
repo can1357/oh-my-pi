@@ -390,6 +390,8 @@ export interface PersistedSessionInit {
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
 	readSummarize?: boolean;
+	/** The agent's `steps` request budget; a revived or restored run keeps it. Absent when the agent set none or on older files. */
+	steps?: number;
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */

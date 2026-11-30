@@ -37,9 +37,9 @@ import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
-import { isIrcEnabled } from "../irc/messaging";
+import { canOfferResume, isIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
-import { formatTaskResultSummary } from "./result-summary";
+import { formatTaskResultSummary, isResumableTaskResult } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
@@ -1307,7 +1307,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId: spawn.agentId,
 					run: spawn.run,
 					progress: spawn.progress,
-					ircEnabled,
+					canResume: canOfferResume(this.session),
 					buildDetails: buildAsyncDetails,
 					onUpdate,
 					onSettled: failed => {
@@ -1493,27 +1493,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
 		progress: AgentProgress;
-		ircEnabled: boolean;
+		/** Whether this session can message the agent (see {@link canOfferResume}). */
+		canResume: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 		onSettled?: (failed: boolean) => void;
 	}): string {
-		const {
-			manager,
-			toolCallId,
-			spawnParams,
-			agentId,
-			run,
-			progress,
-			ircEnabled,
-			buildDetails,
-			onUpdate,
-			onSettled,
-		} = options;
+		const { manager, toolCallId, spawnParams, agentId, run, progress, canResume, buildDetails, onUpdate, onSettled } =
+			options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
-		const buildFollowUpHint = async (aborted: boolean): Promise<string> => {
+		// `summaryHasResume`: the result envelope already tells the parent to message the agent.
+		const buildFollowUpHint = async (aborted: boolean, summaryHasResume: boolean): Promise<string> => {
 			// Isolated runs are parked without a reviver once the run ends
 			// (`finalizeSubagentLifecycle`), so "message it" would point the
 			// caller at a follow-up path that no longer exists. The template says
@@ -1528,7 +1520,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				agentId,
 				aborted,
 				isolated,
-				ircEnabled,
+				ircEnabled: canResume && !summaryHasResume,
 				resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
 				transcriptAvailable,
 			})}`;
@@ -1625,6 +1617,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const result = await activeRun.result;
 					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
 					const singleResult = result.details?.results[0];
+					// Decided where the envelope was rendered, before any await: an idle timer can park the
+					// child while the progress report below is awaited, which must not add a second hint.
+					const summaryHasResume = singleResult !== undefined && isResumableTaskResult(singleResult, canResume);
 					// A missing result means the sync path failed at the tool level
 					// (results: []) — treat it as a failure, not success. A runner
 					// error on a zero exit (changes captured but not landed, or a
@@ -1667,7 +1662,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
-					const deliveryText = `${finalText}${await buildFollowUpHint(singleResult?.aborted === true)}`;
+					const deliveryText = `${finalText}${await buildFollowUpHint(singleResult?.aborted === true, summaryHasResume)}`;
 					const structured = singleResult?.structuredOutput;
 					if (resultFailed) {
 						// Mark the job itself failed; the failed agent stays interrogable.
@@ -1684,7 +1679,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const statusText = `Background task ${agentId} failed.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
-					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
+					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false, false) : "";
 					throw new TaskJobError(`${message}${hint}`);
 				}
 			},
@@ -1971,7 +1966,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		totalDurationMs: number,
 		mergeSummary: string,
 	): AgentToolResult<TaskToolDetails> {
-		const summary = formatTaskResultSummary(result, { totalDurationMs, mergeSummary });
+		const summary = formatTaskResultSummary(result, {
+			totalDurationMs,
+			mergeSummary,
+			canResume: canOfferResume(this.session),
+		});
 		return {
 			content: [{ type: "text", text: summary }],
 			details: {

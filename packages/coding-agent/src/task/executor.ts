@@ -59,6 +59,7 @@ import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
+import { parsePositiveInteger } from "../discovery/helpers";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -206,8 +207,9 @@ const TASK_ABORT_CLEANUP_GRACE_MS = 10_000;
  * Entries are ceilings, not fixed values: the `default` key applies to agents
  * without an explicit entry, and the `task.softRequestBudget` setting can only
  * lower an agent's budget, never raise it above its bundled entry (0 disables
- * the guard entirely). An agent's `task.agentSoftRequestBudget` entry replaces
- * both.
+ * the guard entirely). An agent definition's `steps` is a further ceiling of
+ * the same kind. An agent's `task.agentSoftRequestBudget` entry replaces all
+ * of them.
  */
 export const SOFT_REQUEST_BUDGET: Record<string, number> = {
 	scout: 100,
@@ -218,32 +220,44 @@ export const SOFT_REQUEST_BUDGET: Record<string, number> = {
 /**
  * Resolves the effective soft request budget for an agent. Its exact-name
  * `task.agentSoftRequestBudget` entry wins as given (0 disables its guard).
- * Otherwise the configured `task.softRequestBudget` and the agent's bundled
- * entry are both upper bounds, so the tighter one wins; a configured budget of
- * 0 disables the guard regardless of the bundled entry.
+ * Otherwise the configured `task.softRequestBudget`, the agent's bundled
+ * entry and the definition's `steps` are all upper bounds, so the tightest one
+ * wins; a configured budget of 0 disables the guard regardless of the others.
+ * `agentSteps` counts only as a positive safe integer, so an SDK-supplied
+ * definition with `0`, a fraction or `NaN` behaves like an unset one.
  */
 export function resolveSoftRequestBudget(
 	agentName: string,
 	configuredBudget: number,
 	agentBudgets: Readonly<Record<string, number | null>> = {},
+	agentSteps?: number,
 ): number {
 	const agentBudget = agentBudgets[agentName];
 	if (typeof agentBudget === "number") return agentBudget;
 	const normalized = Math.max(0, Math.trunc(configuredBudget));
 	if (normalized === 0) return 0;
-	return Math.min(normalized, SOFT_REQUEST_BUDGET[agentName] ?? normalized);
+	return Math.min(
+		normalized,
+		SOFT_REQUEST_BUDGET[agentName] ?? normalized,
+		parsePositiveInteger(agentSteps) ?? normalized,
+	);
 }
 
-/** `agentName`'s soft request budget and notice switch from `settings`: every run, wake, revival and workpool turn. */
+/**
+ * `agentName`'s soft request budget and notice switch from `settings`: every run, wake, revival and workpool turn.
+ * `agentSteps` is the agent definition's `steps`, which a persisted run carries in its `session_init`.
+ */
 export function softRequestBudgetFor(
 	agentName: string,
 	settings: Settings,
+	agentSteps?: number,
 ): { softRequestBudget: number; softRequestBudgetNotice: boolean } {
 	return {
 		softRequestBudget: resolveSoftRequestBudget(
 			agentName,
 			Number(cfgTaskSoftRequestBudget.get(settings)) || 0,
 			cfgTaskAgentSoftRequestBudget.get(settings),
+			agentSteps,
 		),
 		softRequestBudgetNotice: cfgTaskSoftRequestBudgetNotice.get(settings),
 	};
@@ -559,6 +573,8 @@ export interface ExecutorOptions {
 	maxRuntimeMs?: number;
 	/** Include IRC only when the invocation policy permits collaboration. */
 	enableIrc?: boolean;
+	/** Whether the spawning owner can act on a `write agent://<id>` resume hint (`canOfferResume` in `irc/messaging`); absent = it cannot. */
+	ownerCanResume?: boolean;
 	enableLsp?: boolean;
 	/**
 	 * Enable MCP capabilities for this child. `false` suppresses both inherited
@@ -3540,6 +3556,8 @@ export interface IrcWakeTurnMonitorOptions {
 	completionProbe?: boolean;
 	softRequestBudget?: number;
 	softRequestBudgetNotice?: boolean;
+	/** Whether the owner that receives wake results can act on a resume hint; absent = it cannot. */
+	ownerCanResume?: boolean;
 	/** Absent = the session has no `yield` tool; see {@link usesYield}. */
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
@@ -3619,7 +3637,8 @@ async function relayWakeTurnOutput(args: {
 		// strands the waker exactly as before — one message later. So the failure
 		// lane always notifies, flavoured to acknowledge the earlier message.
 		if (alreadyMessaged && !failed) continue;
-		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
+		// A peer waker may have no messaging tool (see above), so it is never told to resume.
+		const body = buildWakeRelayBody({ ...args, alreadyMessaged, canResume: false });
 		if (!body) continue;
 		const receipt = await bus.send({
 			from: args.id,
@@ -3664,13 +3683,18 @@ export function buildWakeRelayBody(args: {
 	abortReason: string | undefined;
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
+	/** Whether the receiver can act on a `write agent://<id>` resume hint (`canOfferResume` in `irc/messaging`). */
+	canResume: boolean;
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
 	// artifact before failing must be reported, never contradicted.
 	const summary =
 		args.yielded && args.result?.outputPath
-			? formatTaskResultSummary(args.result, { totalDurationMs: args.result.durationMs })
+			? formatTaskResultSummary(args.result, {
+					totalDurationMs: args.result.durationMs,
+					canResume: args.canResume,
+				})
 			: undefined;
 
 	const headline = args.error
@@ -3781,6 +3805,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
+	const ownerCanResume = options.ownerCanResume === true;
 	session.setIrcWakeTurnObserver(records => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
@@ -3992,7 +4017,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				const messageResult =
 					(userPrompted || ownerPrompted) && !usesYield(options.outputSchema) && result?.outputPath !== undefined;
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
-					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+					const text = formatTaskResultSummary(result, {
+						totalDurationMs: result.durationMs,
+						canResume: ownerCanResume,
+					});
 					try {
 						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
 					} catch (error) {
@@ -4011,7 +4039,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
 				if (wakeJob && (yielded || messageResult) && result) {
-					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+					const text = formatTaskResultSummary(result, {
+						totalDurationMs: result.durationMs,
+						canResume: ownerCanResume,
+					});
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
 						wakeJob.outcome.reject(new AsyncJobError(text, structured));
@@ -4035,6 +4066,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						turnText,
 						abortReason,
 						alreadyMessaged: IrcBus.global().sentSince(id, wakeJob.ownerId, turnStartTime),
+						canResume: ownerCanResume,
 					});
 					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
@@ -4963,7 +4995,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// TTL before an adopted idle subagent is parked by the lifecycle manager.
 	// <= 0 disables parking (the session stays live until process teardown).
 	const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settings)) || 0);
-	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
+	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings, agent.steps);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
 	const restrictToolNames = options.restrictToolNames === true;
@@ -5072,6 +5104,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		maxRuntimeMs,
 		softRequestBudget,
 		softRequestBudgetNotice,
+		ownerCanResume: options.ownerCanResume,
 		outputSchema,
 		outputSchemaMode: options.outputSchemaMode,
 		outputSchemaSource: options.outputSchemaSource,
@@ -5678,6 +5711,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
+				steps: agent.steps,
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,

@@ -48,10 +48,23 @@ function previewHead(output: string): string {
 	return lastNewline >= PREVIEW_CHARS / 2 ? slice.slice(0, lastNewline) : slice;
 }
 
+/**
+ * Whether the parent is told to message `result`'s agent instead of redoing its work: the run was
+ * cancelled or failed (provider error, missing yield) and the agent stays messageable. Isolated runs
+ * are parked without a reviver (their worktree is gone), so they never read as resumable.
+ * `canResume` is whether the receiving session can send that message (peer messaging on and
+ * `write` active): `write agent://<id>` is rejected otherwise, so no hint is offered.
+ */
+export function isResumableTaskResult(result: SingleResult, canResume: boolean): boolean {
+	if (!canResume || result.isolated) return false;
+	if (!result.aborted && result.exitCode === 0) return false;
+	return isResumable(AgentRegistry.global().get(result.id));
+}
+
 /** Render the `<task-result>` envelope for a settled run. */
 export function formatTaskResultSummary(
 	result: SingleResult,
-	options: { totalDurationMs: number; mergeSummary?: string },
+	options: { totalDurationMs: number; mergeSummary?: string; canResume: boolean },
 ): string {
 	const status = result.aborted
 		? "cancelled"
@@ -67,10 +80,7 @@ export function formatTaskResultSummary(
 	// <abort-reason>; an empty output already previews the error itself.
 	const error = result.exitCode !== 0 && !result.aborted && result.output.trim().length > 0 ? result.error : undefined;
 	const outputCharCount = result.outputMeta?.charCount ?? output.length;
-	// A stopped agent stays messageable; tell the parent so it can resume via
-	// irc instead of redoing the work. Isolated runs are parked without a
-	// reviver (their worktree is gone), so they must not read as resumable.
-	const resumable = result.aborted && !result.isolated && isResumable(AgentRegistry.global().get(result.id));
+	const resumable = isResumableTaskResult(result, options.canResume);
 	const render = (truncated: boolean): string =>
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,

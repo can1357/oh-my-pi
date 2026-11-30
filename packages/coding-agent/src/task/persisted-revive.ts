@@ -144,6 +144,7 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 		description: "",
 		systemPrompt: init.systemPrompt.join("\n\n"),
 		source: "user",
+		steps: init.steps,
 	};
 }
 
@@ -531,7 +532,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		id: ref.id,
 		agent: persistedAgentDefinition(ref.displayName, init),
 		completionProbe: isCompletionProbeEnabled(spec.settings, taskDepth - 1),
-		...softRequestBudgetFor(persistedAgentName(ref.displayName, init), spec.settings),
+		...softRequestBudgetFor(persistedAgentName(ref.displayName, init), spec.settings, init.steps),
 		eventBus: spec.eventBus,
 		subagentEventBus: spec.subagentEventBus,
 		sessionFile,

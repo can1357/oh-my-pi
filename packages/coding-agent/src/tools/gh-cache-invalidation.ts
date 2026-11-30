@@ -6,9 +6,9 @@
  */
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, parsePositiveDecimalInt } from "@oh-my-pi/pi-utils";
 import { parseGitUrl } from "../extensibility/plugins/git-url";
-import { formatRepoRef, parsePositiveDecimalInt } from "./gh-common";
+import { formatRepoRef } from "./gh-common";
 import { invalidateAllForNumber, invalidateAllForRepo, invalidatePullRequestsForRepo } from "./github-cache";
 import { isGitlabHostSegment } from "./glab-mr";
 import { tokenizeShellSegments } from "./shell-tokenize";

@@ -13,6 +13,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
+	parsePositiveDecimalInt,
 	pathIsWithin,
 	relativePathWithinNormalizedRoot,
 	tryParseJson,
@@ -85,6 +86,12 @@ export function parseBoolean(value: unknown): boolean | undefined {
 		if (normalized === "false") return false;
 	}
 	return undefined;
+}
+
+/** Parse a positive integer given as a number or numeric string; anything else (0, negatives, fractions, text) is dropped. */
+export function parsePositiveInteger(value: unknown): number | undefined {
+	if (typeof value === "string") return parsePositiveDecimalInt(value.trim());
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 /**
@@ -224,6 +231,8 @@ export interface ParsedAgentFields {
 	prewalk?: boolean | string;
 	/** `true` = advise with the default advisor-role model; string = advise with that model pattern. */
 	advisor?: boolean | string;
+	/** Per-agent soft request budget (assistant requests per run); see `resolveSoftRequestBudget`. */
+	steps?: number;
 }
 
 /**
@@ -293,6 +302,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const blocking = parseBoolean(frontmatter.blocking);
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
+	const steps = parsePositiveInteger(frontmatter.steps);
 	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
 	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
 	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
@@ -322,6 +332,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		readSummarize,
 		prewalk,
 		advisor,
+		steps,
 	};
 }
 

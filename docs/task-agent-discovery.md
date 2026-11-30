@@ -27,7 +27,7 @@ It covers runtime behavior as implemented today, including precedence, invalid-d
 Task agents normalize into `AgentDefinition` (`src/task/types.ts`):
 
 - required `name`, `description`, and `systemPrompt`
-- optional `tools`, `spawns`, prioritized `model` list, `thinkingLevel`, `output`, `blocking`, `structured`, `autoloadSkills`, `readSummarize`, `prewalk`, `advisor`
+- optional `tools`, `spawns`, prioritized `model` list, `thinkingLevel`, `output`, `blocking`, `structured`, `autoloadSkills`, `readSummarize`, `prewalk`, `advisor`, `steps`
 - `source`: `"bundled" | "user" | "project"` (extension agents are tagged with their extension root's project/user level)
 - optional `filePath`
 
@@ -48,6 +48,7 @@ Parsing comes from frontmatter via `parseAgentFields()` (`src/discovery/helpers.
 - `prewalk: true` starts the subagent on its resolved model and hands off to the default prewalk target (the `smol` role) at its first edit/write, exactly like the session-level `--prewalk`; a string value (e.g. `prewalk: "@smol"` or `prewalk: "openai/gpt-5-mini"`) picks a custom target. The `task.agentPrewalk` settings record (agent name → `"on"` / `"off"` / pattern, configured per agent from the `/agents` hub via its prewalk strip) overrides the frontmatter. Resolution happens in `runSubprocess` (`src/task/executor.ts`). An unavailable target is skipped instead of failing the spawn. A resolved target is skipped only when both its model identity and its effective thinking mode/level match the starting selection after model clamping; a same-model effort downgrade is a real hand-off and still arms and switches at the first edit/write.
 - `task.agentPrewalkAuto` is a settings-only record (agent name → `"on"` / `"off"` / pattern; no frontmatter field) that judges per assignment instead of arming unconditionally. For an agent whose frontmatter, `task.prewalk` and `task.agentPrewalk` resolve to nothing, an entry of `"on"` or a pattern sends the assignment text once to the same native judge used by auto-prewalk, at spawn; `"on"` hands off to `prewalk.autoTarget` and any other value is the target model pattern or role. An unconditional prewalk wins and is never judged. See [Subagent prewalk](./prewalk.md#subagent-prewalk).
 - `advisor: true` pairs spawned sessions of the agent with an advisor running the model resolved for the `advisor` role; a string value (e.g. `advisor: "deepseek/deepseek-v4-flash"` or `advisor: "@smol:high"`) sets an explicit advisor model pattern (optional `:level` suffix), applied as the spawned session's `modelRoles.advisor`. The `task.agentAdvisor` settings record (agent name → `"on"` / `"off"` / pattern, configured per agent from the `/agents` hub via its advisor strip) overrides the frontmatter. Resolution happens in `runSubprocess` (`src/task/executor.ts`); subagents default to no advisor, and the effective opt-in is persisted in `session_init` so cold revival restores it.
+- `steps` is a positive integer: the agent's soft request budget (assistant requests per run). At `steps` requests the agent gets a wrap-up notice, and at 1.5× the run is force-stopped and the agent is asked for its final report (a pinned `yield` call for runs with the `yield` tool, a text reply otherwise). It is a further ceiling next to `task.softRequestBudget` and the bundled scout/sonic cap, so it can only tighten them. Anything else (`0`, negatives, fractions, text) is ignored. A `task.agentSoftRequestBudget` entry for the agent replaces it, in either direction. The value is recorded in the child's `session_init`, so revived and restored runs keep it.
 
 ## Role-backed custom agents
 
@@ -301,10 +302,10 @@ Compaction triggers are separate from model and service-tier selection: an exact
 spawns, use the main session's thresholds. See [Settings](./settings.md#context-compaction-and-memory).
 
 Request budgets follow the same exact-name pattern: a `task.agentSoftRequestBudget[agentName]` entry
-(a non-negative integer) is that agent's soft request budget, replacing both `task.softRequestBudget`
-and the bundled scout/sonic ceiling, so it can raise a budget the global setting can only lower; `0`
+(a non-negative integer) is that agent's soft request budget, replacing `task.softRequestBudget`,
+the bundled scout/sonic ceiling and the agent's `steps`, so it can raise a budget the global setting can only lower; `0`
 disables that agent's guard, and `null` clears an entry from a lower settings layer. Agents without an
-entry keep the global setting capped by their bundled ceiling. See [task](./tools/task.md#limits--caps).
+entry keep the global setting capped by their bundled ceiling and `steps`. See [task](./tools/task.md#limits--caps).
 
 Service-tier precedence is independent of model selection: an exact, case-sensitive
 `task.agentServiceTierOverrides[agentName]` entry overrides `tier.subagent`; an absent entry preserves
