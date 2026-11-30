@@ -15842,7 +15842,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// A removed provider with no exact migration key refuses a switch into its
 					// session even where a UI could report a fallback; reloading the current
 					// session keeps the current model, as for any unrestorable saved model.
-					if (switchingToDifferentSession) throw new Error(sessionModelRestoreMessage(restored.selector, true));
+					if (switchingToDifferentSession) {
+						throw new Error(sessionModelRestoreMessage(restored.selector, true, "switch"));
+					}
 				} else if (restored.kind === "restored") {
 					targetModel = restored.model;
 					// Only a migration overrides the session's saved thinking level with its suffix.
@@ -15859,12 +15861,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Like startup resume: never hand the transcript to a model the
 					// session did not choose unless a UI can say so.
 					if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
-						throw new Error(sessionModelRestoreMessage(targetModelStrings[0], false));
+						throw new Error(sessionModelRestoreMessage(targetModelStrings[0], false, "switch"));
 					}
 					const currentModel = this.model;
 					modelFallbackWarning = currentModel
 						? `Could not restore model ${targetModelStrings[0]}. Using ${currentModel.provider}/${currentModel.id}`
-						: sessionModelRestoreMessage(targetModelStrings[0], false);
+						: sessionModelRestoreMessage(targetModelStrings[0], false, "switch");
 				}
 			}
 			// The first build was read by the departing model; rebuild it for the
