@@ -8,6 +8,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createRoot, type Signal, signal, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { WatchdogConfigDoc } from "../../../src/advisor/advisor-config-types";
+import { resolveModelOverride } from "../../../src/config/model-resolver";
 import {
 	AdvisorConfigOverlay,
 	type AdvisorConfigCallbacks,
@@ -102,6 +103,10 @@ const CASES: Record<string, CaseOptions> = {
 	roster: { doc: mainDoc, withData: true },
 	"detail-editors": { doc: mainDoc, withData: true },
 	"model-thinking": { doc: mainDoc, withData: true },
+	"unavailable-model": {
+		doc: () => ({ advisors: [{ name: "Reviewer", model: "missing-provider/missing-model:high" }] }),
+		withData: false,
+	},
 	"native-prefs": { doc: mainDoc, withData: true },
 	"scope-switch-dirty": { doc: mainDoc, withData: false },
 	"empty-seeded": {
@@ -151,6 +156,7 @@ export function buildAdvisorConfig(
 	];
 	const deps: AdvisorConfigDeps = {
 		getAvailableModels: () => models,
+		resolveModel: selector => resolveModelOverride([selector], { getAvailable: () => models }).model,
 		mruOrder: ["anthropic/claude-haiku"],
 		defaultToolNames: new Set(["read", "grep", "glob"]),
 		scopedModels: [],

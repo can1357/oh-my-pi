@@ -309,6 +309,8 @@ export interface PerAdvisorStat {
 	name: string;
 	status: AdvisorRuntimeStatus;
 	model?: Model;
+	/** Explicit WATCHDOG.yml selector that could not be resolved. */
+	unavailableModel?: string;
 	contextWindow: number;
 	contextTokens: number;
 	tokens: AdvisorStats["tokens"];
@@ -627,7 +629,7 @@ export class SessionAdvisors {
 	#advisorConfigs: AdvisorConfig[] | undefined;
 	#advisorConfigWarnings: string[];
 	readonly #advisorConfigDir: string | undefined;
-	#advisorStatuses = new Map<string, { name: string; status: AdvisorRuntimeStatus }>();
+	#advisorStatuses = new Map<string, { name: string; status: AdvisorRuntimeStatus; unavailableModel?: string }>();
 	#advisorProviderSessionIds = new Map<string, string>();
 	#advisorCosts = new Map<string, number>();
 	/**
@@ -1230,7 +1232,7 @@ export class SessionAdvisors {
 				autoThinking = resolved.thinkingLevel === AUTO_THINKING;
 				thinkingLevel = concreteThinkingLevel(resolved.thinkingLevel);
 				if (!model) {
-					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
+					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model", unavailableModel: config.model });
 					if (emitWarnings) {
 						this.#host.emitNotice(
 							"warning",
@@ -3115,6 +3117,7 @@ export class SessionAdvisors {
 				roster.push({
 					name: entry.name,
 					status: entry.status,
+					...(entry.unavailableModel === undefined ? {} : { unavailableModel: entry.unavailableModel }),
 					contextWindow: 0,
 					contextTokens: 0,
 					tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -3215,17 +3218,19 @@ export class SessionAdvisors {
 	 */
 	formatAdvisorStatus(): string {
 		const stats = this.getAdvisorStats();
+		const missingRole = "no model is assigned to the 'advisor' role";
 		if (!stats.active && stats.advisors.length === 0) {
 			return stats.configured
-				? "Advisor setting is enabled, but no model is assigned to the 'advisor' role."
+				? `Advisor setting is enabled, but ${missingRole}.`
 				: "Advisor is disabled.";
 		}
 		if (stats.advisors.length <= 1) {
 			const s = stats.advisors[0];
 			if (s && s.status === "no_model") {
-				return stats.configured
-					? "Advisor setting is enabled, but no model is assigned to the 'advisor' role."
-					: "Advisor is disabled.";
+				if (!stats.configured) return "Advisor is disabled.";
+				return s.unavailableModel === undefined
+					? `Advisor setting is enabled, but ${missingRole}.`
+					: `Advisor "${s.name}": configured model "${s.unavailableModel}" is unavailable.`;
 			}
 			const contextLine =
 				s.contextWindow > 0
@@ -3240,6 +3245,12 @@ export class SessionAdvisors {
 		}
 		const lines = [`Advisors enabled (${stats.advisors.length}):`];
 		for (const s of stats.advisors) {
+			if (s.status === "no_model") {
+				const reason =
+					s.unavailableModel === undefined ? missingRole : `configured model "${s.unavailableModel}" is unavailable`;
+				lines.push(`  • ${s.name} [no_model] — ${reason}`);
+				continue;
+			}
 			const ctx =
 				s.contextWindow > 0
 					? `${s.contextTokens.toLocaleString()} / ${s.contextWindow.toLocaleString()} (${Math.round((s.contextTokens / s.contextWindow) * 100)}%)`
