@@ -43,6 +43,12 @@ test("an LSP batch colors fenced hover and reference context in the result fileâ
 		"```typescript",
 		"const result = 1;",
 		"```",
+		"```typescript",
+		"/* comment",
+		"const continued = 1;",
+		"*/",
+		"```",
+		"```typescript",
 		"Found 1 definition(s):",
 		"  render.rs:5:1",
 		"    5: fn render() {}",
@@ -68,6 +74,7 @@ test("an LSP batch colors fenced hover and reference context in the result fileâ
 	expect(colors(folded, "8: def not_code")[0]).not.toBe(string);
 	expect(new Set(colors(folded, "note: index incomplete")).size).toBe(1);
 	expect(colors(bash(command, true), "const result")[0]).toBe(keyword);
+	expect(colors(bash(command, true), "const continued")[0]).toBe(tokenColor("syntaxComment"));
 	// The presence of LSP dispatches is not enough to attribute mixed stdout to those calls.
 	expect(new Set(colors(bash(`${command}; cat report.txt`), "5: fn render")).size).toBe(1);
 });

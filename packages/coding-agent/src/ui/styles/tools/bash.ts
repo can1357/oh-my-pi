@@ -52,10 +52,12 @@ export function nodeText(node: UiNode | undefined): string {
 
 /** Color the run's own output node; each frame painter supplies its own plain-output treatment. */
 export function styledBashRows(output: UiNode | undefined, theme: Theme, tail?: number): string[] | undefined {
+	// Each painter can request just the retained tail; the grammar still sees the entire file.
 	if (output?.kind === "code") {
 		const { text = "", lang } = output.props() as TspCodeProps;
 		// Tabs are syntax in some grammars (a Makefile recipe): expand them after tokenizing.
-		return highlightCode(text.replaceAll("\r\n", "\n"), lang, theme).map(replaceTabs);
+		const lines = highlightCode(text.replaceAll("\r\n", "\n"), lang, theme);
+		return (tail === undefined ? lines : lines.slice(Math.max(0, lines.length - tail))).map(replaceTabs);
 	}
 	if (output?.kind !== "text") return undefined;
 	// The styled rows are terminal-only metadata, outside the native text wire schema.
@@ -165,12 +167,18 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	const printed = nodeText(outputNode);
 	const drawn = resultPictures(node, cx).length;
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, drawn);
+	const limit = Math.max(0, Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS));
 	let outputLines: string[] = [];
 	if (output.trim().length > 0) {
-		const styled = output === printed ? styledBashRows(outputNode, theme) : undefined;
-		outputLines = styled ?? ansiLines(output).map(line => theme.fg("toolOutput", line));
+		const styled = output === printed ? styledBashRows(outputNode, theme, expanded ? undefined : limit) : undefined;
+		if (!expanded && styled?.length === limit) {
+			// Hidden rows only supply the wrapped-line count; don't render their syntax spans to ANSI.
+			outputLines = output.split(/\r?\n/);
+			for (let i = 0; i < styled.length; i++) outputLines[outputLines.length - styled.length + i] = styled[i]!;
+		} else {
+			outputLines = styled ?? ansiLines(output).map(line => theme.fg("toolOutput", line));
+		}
 	}
-	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
 	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));

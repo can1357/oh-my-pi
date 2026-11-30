@@ -15,10 +15,11 @@ export function styleLspRows(
 	until: number,
 	firstStyled: number,
 ): void {
+	let noClosingFence = false;
 	for (let i = from; i < until; i++) {
 		const line = lines[i]!;
 		const location = LSP_LOCATION.exec(line);
-		const lang = location ? languageFromPath(location[1]!) : HOVER_FENCE.exec(line)?.[1];
+		const lang = location ? languageFromPath(location[1]!) : !noClosingFence && HOVER_FENCE.exec(line)?.[1];
 		if (!lang || !supportsLanguage(lang)) continue;
 
 		const first = i + 1;
@@ -27,7 +28,10 @@ export function styleLspRows(
 			while (end < until && LSP_CONTEXT.test(lines[end]!)) end++;
 		} else {
 			while (end < until && lines[end] !== "```") end++;
-			if (end === until) continue;
+			if (end === until) {
+				noClosingFence = true;
+				continue;
+			}
 		}
 		i = location ? end - 1 : end;
 		if (end <= firstStyled || end === first) continue;

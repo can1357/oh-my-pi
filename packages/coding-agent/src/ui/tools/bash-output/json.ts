@@ -1,4 +1,3 @@
-import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { classifyJsonPrefix, jsonContainerEnd } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
@@ -65,12 +64,11 @@ export function styleJsonRows(
 			if (i < start) continue;
 			const document = lines.slice(begin, i + 1).join("\n");
 			if (!validJson(document)) continue;
-			const visible = Math.max(start, begin);
-			// Tokenize with the root in context so folding cannot change a key or delimiter's style.
-			const colored = highlightSpans(document, "json");
-			for (let j = visible; j <= i; j++) rows[j] = colored[j - begin]!;
+			// Raw newlines are forbidden inside JSON strings, so a validated document's
+			// visible lines can be tokenized independently, even when its root is hidden.
+			for (let j = Math.max(start, begin); j <= i; j++) rows[j] = jsonLineSpans(lines[j]!, "record");
 		} else if (i >= start && recordStart.test(line) && RECORD_END.test(line) && validJson(line)) {
-			rows[i] = highlightSpans(line, "json")[0]!;
+			rows[i] = jsonLineSpans(line, "record");
 		}
 	}
 }
@@ -78,7 +76,30 @@ export function styleJsonRows(
 // Reject prose and bracketed log levels before scanning for a closing delimiter.
 const JSON_START = /^([ \t]*)(?:\{[ \t]*["}]|\[[ \t]*(?:[[{"\]\d-]|true|false|null))/;
 const ANY_JSON_LINE = new RegExp(JSON_START.source, "m");
-const JSON_TOKEN = /"(?:[^"\\]|\\[\s\S])*"|[-+\d.eE]+|true|false|null|[{}[\]:,]+|[ \t]+/g;
+// Once validated, the only gaps between these tokens are punctuation.
+const JSON_TOKEN = /"(?:[^"\\]|\\[\s\S])*"|[-+\d.eE]+|true|false|null|[ \t\r]+/g;
+
+function jsonLineSpans(json: string, mode: "record" | "prefix"): TspSpan[] {
+	const spans: TspSpan[] = [];
+	let cursor = 0;
+	for (let match = JSON_TOKEN.exec(json); match; match = JSON_TOKEN.exec(json)) {
+		const token = match[0];
+		const c = token[0];
+		// The grammar used for known producers styles quote delimiters as punctuation
+		// and all non-string scalar literals as numbers. Keep fallback's distinct palette.
+		const splitQuotes = mode === "record" && c === '"';
+		if (splitQuotes && token.length === 2) continue;
+		const start = match.index + (splitQuotes ? 1 : 0);
+		if (cursor < start) spans.push({ t: json.slice(cursor, start), s: "syntaxPunctuation" });
+		if (c === '"') spans.push({ t: splitQuotes ? token.slice(1, -1) : token, s: "syntaxString" });
+		else if (c === " " || c === "\t" || c === "\r") spans.push({ t: token });
+		else if (mode === "prefix" && (c === "t" || c === "f" || c === "n")) spans.push({ t: token, s: "syntaxKeyword" });
+		else spans.push({ t: token, s: "syntaxNumber" });
+		cursor = JSON_TOKEN.lastIndex - (splitQuotes ? 1 : 0);
+	}
+	if (cursor < json.length) spans.push({ t: json.slice(cursor), s: "syntaxPunctuation" });
+	return spans;
+}
 
 /** Color just the first container. Its suffix is output, not input to the JSON grammar. */
 export function leadingJsonSpans(line: string, columnCut: boolean): TspSpan[] | undefined {
@@ -87,20 +108,10 @@ export function leadingJsonSpans(line: string, columnCut: boolean): TspSpan[] | 
 	const start = opener[1]!.length;
 	const end = jsonContainerEnd(line, start);
 	if (end < 0) return undefined;
-	const json = line.slice(start, end);
+	const json = line.slice(0, end);
 	if (!validJson(json)) return undefined;
 
-	// The strict scanner already validated the tokens. No parsed object or native grammar round trip.
-	const spans: TspSpan[] = start ? [{ t: line.slice(0, start) }] : [];
-	for (let match = JSON_TOKEN.exec(json); match; match = JSON_TOKEN.exec(json)) {
-		const t = match[0];
-		const c = t.charAt(0);
-		if (c === " " || c === "\t") spans.push({ t });
-		else if (c === '"') spans.push({ t, s: "syntaxString" });
-		else if (c === "t" || c === "f" || c === "n") spans.push({ t, s: "syntaxKeyword" });
-		else if (c === "-" || (c >= "0" && c <= "9")) spans.push({ t, s: "syntaxNumber" });
-		else spans.push({ t, s: "syntaxPunctuation" });
-	}
+	const spans = jsonLineSpans(json, "prefix");
 	if (end < line.length) spans.push({ t: line.slice(end) });
 	return spans;
 }
