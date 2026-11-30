@@ -154,6 +154,16 @@ describe("enumeratePythonRuntimes", () => {
 		expect(runtime.pythonPath).toBe(path.join(home, "venvs", "py", "bin", "python"));
 	});
 
+	it("normalizes dot segments in a home-relative explicit interpreter", () => {
+		const home = path.join(path.sep, "home", "tester");
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.spyOn(fs, "existsSync").mockReturnValue(false);
+
+		const runtime = resolveExplicitPythonRuntime("~/missing/../venvs/py", path.join(path.sep, "work"), {});
+
+		expect(runtime.pythonPath).toBe(path.join(home, "venvs", "py"));
+	});
+
 	it("resolves a relative explicit interpreter against cwd", () => {
 		vi.spyOn(fs, "existsSync").mockReturnValue(false);
 
