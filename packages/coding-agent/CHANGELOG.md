@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A model whose request address omp cannot form is no longer offered. A Claude-on-Vertex row carries its address as a template (`https://{location}-aiplatform.googleapis.com/v1/projects/{project}/…`), which only `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT` or `GCLOUD_PROJECT` with `GOOGLE_VERTEX_LOCATION`, `GOOGLE_CLOUD_LOCATION` or `VERTEX_LOCATION` fill; with either unset the request went to the host `{location}-aiplatform.googleapis.com` and failed to resolve. Gemini rows on Vertex, whose api composes its own URL, are unaffected ([#21158](https://github.com/can1357/oh-my-pi/pull/21158) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.0] - 2026-11-30
 
