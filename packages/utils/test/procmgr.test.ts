@@ -96,8 +96,8 @@ describe("refreshShellConfigCache", () => {
 	] as const) {
 		it(`filters the launch project's dotenv values when the project moves before ${name}`, async () => {
 			const launch = tempProject("OMP_MOVE_ONLY_IN_LAUNCH=leak\n");
-			const other = tempProject("OMP_MOVE_ONLY_IN_OTHER=other\n");
-			const result = await probe(launch, { OMP_MOVE_ONLY_IN_LAUNCH: undefined, OMP_MOVE_ONLY_IN_OTHER: undefined }, [
+			const other = tempProject("");
+			const result = await probe(launch, { OMP_MOVE_ONLY_IN_LAUNCH: undefined }, [
 				`setProjectDir(${JSON.stringify(other)});`,
 				...lines,
 				"process.stdout.write(JSON.stringify({",
@@ -109,27 +109,22 @@ describe("refreshShellConfigCache", () => {
 		});
 	}
 
-	// A launch from the home directory moves to a scratch directory before the session
-	// starts, and `~/.env*` values have always reached child shells there.
-	it("keeps the home directory's dotenv values for a launch from home that moves to a scratch directory", async () => {
+	// A launch from the home directory pins the project current at the first build or
+	// refresh, as before the launch directory was recorded.
+	it("a launch from home keeps the lazy pin", async () => {
 		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
 		const scratch = path.join(home, "tmp");
 		fs.mkdirSync(scratch);
+		const other = tempProject("OMP_HOME_DOTENV=from-home\n");
 		const result = await probe(home, { HOME: home, USERPROFILE: home, OMP_HOME_DOTENV: undefined }, [
 			`setProjectDir(${JSON.stringify(scratch)});`,
-			"process.stdout.write(JSON.stringify({ child: getShellConfig().env.OMP_HOME_DOTENV ?? null }));",
-		]);
-		expect(result).toEqual({ child: "from-home" });
-	});
-
-	it("keeps the home directory's dotenv values for a --cwd launch from home", async () => {
-		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
-		const other = tempProject("");
-		const result = await probe(home, { HOME: home, USERPROFILE: home, OMP_HOME_DOTENV: undefined }, [
+			"const first = getShellConfig().env.OMP_HOME_DOTENV ?? null;",
 			`setProjectDir(${JSON.stringify(other)});`,
-			"process.stdout.write(JSON.stringify({ child: getShellConfig().env.OMP_HOME_DOTENV ?? null }));",
+			"refreshShellConfigCache();",
+			"const afterMove = getShellConfig().env.OMP_HOME_DOTENV ?? null;",
+			"process.stdout.write(JSON.stringify({ first, afterMove }));",
 		]);
-		expect(result).toEqual({ child: "from-home" });
+		expect(result).toEqual({ first: "from-home", afterMove: "from-home" });
 	});
 });
 

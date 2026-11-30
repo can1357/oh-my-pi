@@ -243,18 +243,16 @@ function filterChildShellEnvInternal(
 
 /** Project current when this module loads: where `process.env` got its dotenv values (Bun's autoload and the read below). */
 const launchProjectDir = getProjectDir();
+const homeDir = os.homedir();
 let dotenvProjectDir: string | undefined =
-	normalizePathForComparison(launchProjectDir) === normalizePathForComparison(os.homedir())
+	homeDir && normalizePathForComparison(launchProjectDir) === normalizePathForComparison(homeDir)
 		? undefined
 		: launchProjectDir;
 
 /**
  * The project whose dotenv files child shells must not inherit: the launch
- * project, whatever `--cwd`, `/move` or a resume switches to later.
- *
- * A launch from the home directory is the exception and keeps the project
- * current at the first lookup: omp then moves to a scratch directory before
- * the session starts, and `~/.env*` values stay visible to child shells.
+ * directory, whatever the project is switched to later. For a launch from the
+ * home directory it is instead the project current at the first lookup.
  *
  * @internal Read by `procmgr`; not part of the public API.
  */
