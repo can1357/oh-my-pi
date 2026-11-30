@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getLogsDir, getRunDir } from "@oh-my-pi/pi-utils";
 
 const APP_NAME = "omp";
 
@@ -14,14 +15,28 @@ export async function initXdg(): Promise<void> {
 	const stateHome = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state");
 	const cacheHome = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
 
-	const dirs = [path.join(dataHome, APP_NAME), path.join(stateHome, APP_NAME), path.join(cacheHome, APP_NAME)];
+	// Create exactly what the runtime resolvers select — including the
+	// OMP_*/legacy/XDG-fallback branches — so initialization matches runtime.
+	const dirs = [
+		path.join(dataHome, APP_NAME),
+		path.join(stateHome, APP_NAME),
+		path.join(cacheHome, APP_NAME),
+		getRunDir(),
+		getLogsDir(),
+	];
 
-	for (const dir of dirs) {
+	for (const dir of new Set(dirs)) {
 		await fs.mkdir(dir, { recursive: true });
 		console.log(`Created ${dir.replace(os.homedir(), "~")}`);
 	}
 
 	console.log("\nXDG directories initialized.");
+	console.log("Logs resolve to $XDG_STATE_HOME/omp/logs; run state (daemon sockets,");
+	console.log("session leases) resolves to $XDG_RUNTIME_DIR/omp when that is set");
+	console.log("(else $TMPDIR/omp on macOS, else $XDG_STATE_HOME/omp/run).");
+	console.log("OMP_LOGS_DIR and OMP_RUN_DIR override both locations outright.");
+	console.log("Pre-existing <config-root>/logs and <config-root>/run keep working");
+	console.log("(deprecated): when both the legacy and XDG targets exist, the legacy path wins with a warning.");
 	console.log("Ensure XDG_DATA_HOME, XDG_STATE_HOME, and XDG_CACHE_HOME");
 	console.log("are set in your shell profile for omp to use them.");
 }

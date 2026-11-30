@@ -28,7 +28,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { IpcConnection, IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getBaseConfigRoot, isEnoent, isFsError } from "@oh-my-pi/pi-utils";
+import { getRunDir, isEnoent, isFsError } from "@oh-my-pi/pi-utils";
 
 /** Discovery metadata / IPC protocol version. Mixed omp versions fail safely. */
 export const COLLAB_REGISTRY_VERSION = 1;
@@ -155,13 +155,15 @@ export class CollabLinkError extends Error {
 }
 
 /**
- * Discovery metadata directory. Deliberately under the profile-independent
- * config root (`~/.omp/run/collab-hosts`) — unlike the launch broker's
- * profile-scoped runtime dir — so hosts started under any profile are
- * discoverable from any other (issue #6099 user story 18).
+ * Discovery metadata directory. Deliberately shared across profiles (unlike
+ * the launch broker's profile-scoped runtime dir), so hosts started under any
+ * profile are discoverable from any other (issue #6099 user story 18). Resolved through {@link getRunDir}, so publication honors
+ * `OMP_RUN_DIR`/XDG and — critically — never creates a legacy `<config-root>/run`
+ * as a side effect (which would flip all run-state resolution to the legacy
+ * root). When a legacy `run/` directory already exists, discovery stays there.
  */
 export function collabHostsRuntimeDir(): string {
-	return path.join(getBaseConfigRoot(), "run", "collab-hosts");
+	return path.join(getRunDir(), "collab-hosts");
 }
 
 interface DiscoveryMetadata {

@@ -13,6 +13,7 @@
 - Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
 
 - Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Added `OMP_LOGS_DIR` and `OMP_RUN_DIR` overrides and `getRunDir()`. Logs and run state (daemon sockets, session leases) now resolve to XDG-compliant locations with spec defaults on Linux/macOS instead of requiring pre-created `$XDG_*_HOME/omp` roots. Pre-existing `<config-root>/logs` and `<config-root>/run` keep working (deprecated) with a one-time warning naming both paths, and the uninstaller `--purge` removes the union of all locations. Native crash reports follow the same logs precedence. Relative `XDG_*_HOME` values are ignored per the spec, and collab host discovery follows the shared run root.
 
 ### Fixed
 

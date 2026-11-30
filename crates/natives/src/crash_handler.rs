@@ -20,10 +20,13 @@
 //! - Backtraces are captured via [`Backtrace::force_capture`], so they work
 //!   regardless of `RUST_BACKTRACE`.
 //! - The crash log path mirrors the JS side (`packages/utils/src/dirs.ts`):
-//!   `$XDG_STATE_HOME/omp/logs/` on Linux / macOS when the user has migrated to
-//!   XDG (i.e. that directory already exists and `PI_CODING_AGENT_DIR` isn't
-//!   pointed somewhere custom), otherwise `<home>/<PI_CONFIG_DIR>/logs/`
-//!   (defaulting to `~/.omp/logs/`).
+//!   `OMP_LOGS_DIR` when usable — an absolute value needs no home directory and
+//!   is honored even when `HOME` is absent; a `~`-relative value needs home
+//!   expansion — else the deprecated `<home>/<PI_CONFIG_DIR>/logs/` when that
+//!   directory exists on disk, else `$XDG_STATE_HOME/omp/logs/` on Linux /
+//!   macOS (defaulting to `~/.local/state/omp/logs/` when `XDG_STATE_HOME` is
+//!   unset, blank, or relative), else the legacy path. A custom
+//!   `PI_CODING_AGENT_DIR` keeps the legacy path.
 //! - This crate's own unit-test build writes to a per-user temp dir instead
 //!   (see `test_logs_dir`). The release addon a `bun test` process loads is not
 //!   a test build, so its crash reports still go to the path above while that
@@ -561,10 +564,61 @@ fn build_crash_log_path(dir: &Path, kind: CrashKind, pid: u32, now_ms: u128) -> 
 }
 
 fn logs_dir() -> Option<PathBuf> {
+	let override_raw = std::env::var_os("OMP_LOGS_DIR").filter(|s| !s.is_empty());
+	// 1. Explicit override wins. A usable absolute value needs no home
+	// directory, so honor it even when `HOME` is absent; `~` expansion and
+	// the legacy/XDG fallbacks below require one (mirrors the JS
+	// `resolveAbsoluteDir` fallthrough on the JS side).
+	if let Some(ref ov) = override_raw {
+		if let Some(p) = absolutize_absolute(ov) {
+			return Some(p);
+		}
+	}
 	let home = home_dir()?;
+	if let Some(ov) = override_raw {
+		if let Some(p) = absolutize_override(&home, &ov) {
+			return Some(p);
+		}
+	}
 	let config_override = std::env::var_os("PI_CONFIG_DIR");
 	let xdg_logs = xdg_state_logs_from_env(&home, config_override.as_deref());
 	Some(resolve_logs_dir(&home, config_override.as_deref(), xdg_logs))
+}
+
+/// Absolute-only fast path of [`absolutize_override`]: usable without a home
+/// directory. Trims first so whitespace-padded values match the JS side.
+fn absolutize_absolute(raw: &OsStr) -> Option<PathBuf> {
+	let s = raw.to_str()?.trim();
+	if s.is_empty() {
+		return None;
+	}
+	let p = Path::new(s);
+	if p.is_absolute() {
+		return Some(p.into());
+	}
+	None
+}
+
+/// Resolve an explicit dir override (`OMP_LOGS_DIR`): `~`/`~/…` expand
+/// against `home`, absolute paths pass through, anything else (empty,
+/// relative) returns `None` so resolution falls through to the next candidate.
+/// Trims first so whitespace-padded values match the JS side.
+fn absolutize_override(home: &Path, raw: &OsStr) -> Option<PathBuf> {
+	let s = raw.to_str()?.trim();
+	if s.is_empty() {
+		return None;
+	}
+	if s == "~" {
+		return Some(home.into());
+	}
+	if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+		return Some(home.join(rest));
+	}
+	let p = Path::new(s);
+	if p.is_absolute() {
+		return Some(p.into());
+	}
+	None
 }
 
 fn resolve_logs_dir(
@@ -572,33 +626,33 @@ fn resolve_logs_dir(
 	config_dir_override: Option<&OsStr>,
 	xdg_state_logs: Option<PathBuf>,
 ) -> PathBuf {
-	// XDG takes precedence so users who migrated to `$XDG_STATE_HOME/omp/logs/`
-	// see native crash reports in the same directory the JS logger rotates.
-	if let Some(p) = xdg_state_logs {
-		return p;
-	}
 	let config_dir = config_dir_override
 		.filter(|s| !s.is_empty())
 		.unwrap_or_else(|| OsStr::new(DEFAULT_CONFIG_DIR));
-	let base = config_root_dir(home, config_dir);
-	base.join("logs")
+	let legacy = config_root_dir(home, config_dir).join("logs");
+	// Deprecated legacy dir wins when it exists on disk, matching
+	// `resolveLegacyOrXdgDir` in `packages/utils/src/dirs.ts` (no warning here:
+	// this runs on the crash path, where stderr belongs to the report).
+	if legacy.is_dir() {
+		return legacy;
+	}
+	if let Some(p) = xdg_state_logs {
+		return p;
+	}
+	legacy
 }
 
-/// Compute the XDG-state logs dir if the runtime environment matches the
-/// JS-side eligibility rules in `packages/utils/src/dirs.ts`: linux/macos,
-/// `$XDG_STATE_HOME` set, `$XDG_STATE_HOME/omp` exists on disk, and
-/// `PI_CODING_AGENT_DIR` is unset or pointing at the default agent dir.
+/// Compute the XDG-state logs dir when the runtime environment matches the
+/// JS-side eligibility rules in `packages/utils/src/dirs.ts`: linux/macos and
+/// `PI_CODING_AGENT_DIR` unset or pointing at the default agent dir. No
+/// existence check: the XDG target is authoritative for fresh installs, while
+/// a pre-existing legacy dir wins later in `resolve_logs_dir`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn xdg_state_logs_from_env(home: &Path, config_dir_override: Option<&OsStr>) -> Option<PathBuf> {
 	let default_agent_dir = default_agent_dir(home, config_dir_override);
 	let agent_override = std::env::var_os("PI_CODING_AGENT_DIR");
 	let xdg_state_home = std::env::var_os("XDG_STATE_HOME");
-	xdg_state_logs(
-		xdg_state_home.as_deref(),
-		agent_override.as_deref(),
-		&default_agent_dir,
-		Path::exists,
-	)
+	xdg_state_logs(home, xdg_state_home.as_deref(), agent_override.as_deref(), &default_agent_dir)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -608,14 +662,14 @@ fn xdg_state_logs_from_env(_home: &Path, _config_dir_override: Option<&OsStr>) -
 }
 
 /// Pure XDG-eligibility computation extracted for unit testing — no env
-/// reads, no fs reads. `omp_dir_exists` decides whether the candidate
-/// `<xdg_state_home>/omp` actually lives on disk.
+/// reads, no fs reads. `XDG_STATE_HOME` defaults to `~/.local/state`, matching
+/// the JS side; a custom `PI_CODING_AGENT_DIR` still disables XDG.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn xdg_state_logs(
+	home: &Path,
 	xdg_state_home: Option<&OsStr>,
 	agent_dir_override: Option<&OsStr>,
 	default_agent_dir: &Path,
-	omp_dir_exists: impl FnOnce(&Path) -> bool,
 ) -> Option<PathBuf> {
 	if let Some(ov) = agent_dir_override.filter(|s| !s.is_empty()) {
 		// `path.resolve(value)` on the JS side: make absolute against cwd
@@ -626,12 +680,15 @@ fn xdg_state_logs(
 			return None;
 		}
 	}
-	let xdg = xdg_state_home.filter(|s| !s.is_empty())?;
-	let omp_dir = Path::new(xdg).join(APP_NAME);
-	if !omp_dir_exists(&omp_dir) {
-		return None;
-	}
-	Some(omp_dir.join("logs"))
+	let base: PathBuf = xdg_state_home
+		.filter(|s| !s.is_empty())
+		.map(|s| s.to_str().map(str::trim).unwrap_or(""))
+		// The XDG spec requires absolute paths: ignore empty, whitespace-only,
+		// non-UTF8 and relative values so both logging paths agree.
+		.filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+		.map(PathBuf::from)
+		.unwrap_or_else(|| home.join(".local/state"));
+	Some(base.join(APP_NAME).join("logs"))
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_agent_dir(home: &Path, config_dir_override: Option<&OsStr>) -> PathBuf {
@@ -826,10 +883,10 @@ mod tests {
 		// An empty PI_CODING_AGENT_DIR is "unset", not a divergent override; it
 		// must not disable XDG resolution.
 		let dir = xdg_state_logs(
+			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/xdg/state")),
 			Some(OsStr::new("")),
 			Path::new("/tmp/pi-natives-test-home/.omp/agent"),
-			|_p| true,
 		);
 		assert_eq!(dir, Some(PathBuf::from("/xdg/state/omp/logs")));
 	}
@@ -853,34 +910,92 @@ mod tests {
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	#[test]
-	fn xdg_state_logs_resolves_when_dir_exists_and_no_agent_override() {
+	fn xdg_state_logs_resolves_without_needing_an_existing_dir() {
+		// Fresh installs have no `$XDG_STATE_HOME/omp` yet; the XDG target is
+		// still authoritative (a pre-existing legacy dir wins in
+		// `resolve_logs_dir`).
 		let dir = xdg_state_logs(
+			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/xdg/state")),
 			None,
 			Path::new("/tmp/pi-natives-test-home/.omp/agent"),
-			|_p| true,
 		);
 		assert_eq!(dir, Some(PathBuf::from("/xdg/state/omp/logs")));
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	#[test]
-	fn xdg_state_logs_skipped_when_omp_dir_missing() {
-		let dir = xdg_state_logs(
-			Some(OsStr::new("/xdg/state")),
-			None,
-			Path::new("/tmp/pi-natives-test-home/.omp/agent"),
-			|_p| false,
+	fn xdg_state_logs_defaults_to_dot_local_state() {
+		let home = Path::new("/tmp/pi-natives-test-home");
+		let default_agent = Path::new("/tmp/pi-natives-test-home/.omp/agent");
+		let expected = Some(PathBuf::from("/tmp/pi-natives-test-home/.local/state/omp/logs"));
+		assert_eq!(xdg_state_logs(home, None, None, default_agent), expected);
+		assert_eq!(xdg_state_logs(home, Some(OsStr::new("")), None, default_agent), expected);
+		// Whitespace-only values fall back, matching the JS side.
+		assert_eq!(xdg_state_logs(home, Some(OsStr::new("   ")), None, default_agent), expected);
+		// Relative values are ignored per the XDG spec (absolute required).
+		assert_eq!(
+			xdg_state_logs(home, Some(OsStr::new("rel/state")), None, default_agent),
+			expected
 		);
-		assert_eq!(dir, None);
 	}
 
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	#[test]
-	fn xdg_state_logs_skipped_when_xdg_state_home_unset_or_empty() {
-		let default_agent = Path::new("/tmp/pi-natives-test-home/.omp/agent");
-		assert_eq!(xdg_state_logs(None, None, default_agent, |_p| true), None);
-		assert_eq!(xdg_state_logs(Some(OsStr::new("")), None, default_agent, |_p| true), None);
+	fn absolutize_override_accepts_absolute_and_tilde_and_rejects_relative() {
+		let home = Path::new("/tmp/pi-natives-test-home");
+		// `/var/tmp/logs` has no drive prefix, so it is only absolute on Unix;
+		// use a drive-qualified fixture on Windows.
+		#[cfg(unix)]
+		let absolute = "/var/tmp/logs";
+		#[cfg(windows)]
+		let absolute = "C:\\var\\tmp\\logs";
+		assert_eq!(absolutize_override(home, OsStr::new(absolute)), Some(PathBuf::from(absolute)));
+		assert_eq!(
+			absolutize_override(home, OsStr::new("~/logs")),
+			Some(PathBuf::from("/tmp/pi-natives-test-home/logs"))
+		);
+		assert_eq!(
+			absolutize_override(home, OsStr::new("~")),
+			Some(PathBuf::from("/tmp/pi-natives-test-home"))
+		);
+		assert_eq!(absolutize_override(home, OsStr::new("rel/logs")), None);
+		assert_eq!(absolutize_override(home, OsStr::new("")), None);
+	}
+
+	#[test]
+	fn absolutize_trims_whitespace_before_matching() {
+		let home = Path::new("/tmp/pi-natives-test-home");
+		// Whitespace-padded values resolve like the JS side instead of
+		// falling through to a different directory.
+		assert_eq!(
+			absolutize_override(home, OsStr::new("  ~/logs  ")),
+			Some(PathBuf::from("/tmp/pi-natives-test-home/logs"))
+		);
+		// "/var/tmp/logs" is absolute only on Unix (no drive prefix), so
+		// the trimmed fast path accepts it there and rejects it on Windows.
+		assert_eq!(
+			absolutize_absolute(OsStr::new("  /var/tmp/logs  ")),
+			if cfg!(unix) {
+				Some(PathBuf::from("/var/tmp/logs"))
+			} else {
+				None
+			}
+		);
+		// The no-home fast path takes absolute values but never `~`.
+		assert_eq!(absolutize_absolute(OsStr::new("~/logs")), None);
+		assert_eq!(absolutize_absolute(OsStr::new("rel/logs")), None);
+		assert_eq!(absolutize_absolute(OsStr::new("   ")), None);
+	}
+
+	#[test]
+	fn resolve_logs_dir_prefers_existing_legacy_over_xdg() {
+		let tmp = std::env::temp_dir().join("pi-natives-legacy-wins-logs");
+		let home = tmp.join("home");
+		let legacy_logs = home.join(".omp/logs");
+		fs::create_dir_all(&legacy_logs).expect("fixture legacy logs dir");
+		let dir = resolve_logs_dir(&home, None, Some(PathBuf::from("/xdg/state/omp/logs")));
+		assert_eq!(dir, legacy_logs);
+		fs::remove_dir_all(&tmp).ok();
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -889,10 +1004,10 @@ mod tests {
 		// `PI_CODING_AGENT_DIR` pointing elsewhere mirrors the JS `isDefault ===
 		// false` branch in `packages/utils/src/dirs.ts` and must disable XDG.
 		let dir = xdg_state_logs(
+			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/xdg/state")),
 			Some(OsStr::new("/some/custom/agent")),
 			Path::new("/tmp/pi-natives-test-home/.omp/agent"),
-			|_p| true,
 		);
 		assert_eq!(dir, None);
 	}
@@ -902,10 +1017,10 @@ mod tests {
 	fn xdg_state_logs_honored_when_agent_override_matches_default() {
 		let default_agent = std::path::absolute(Path::new("./.omp/agent")).unwrap();
 		let dir = xdg_state_logs(
+			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/xdg/state")),
 			Some(OsStr::new("./.omp/agent")),
 			&default_agent,
-			|_p| true,
 		);
 		assert_eq!(dir, Some(PathBuf::from("/xdg/state/omp/logs")));
 	}

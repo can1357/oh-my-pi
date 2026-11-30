@@ -4,11 +4,14 @@
  * Uses PI_CONFIG_DIR (default ".omp") for the config root and
  * PI_CODING_AGENT_DIR to override the agent directory.
  *
- * On Linux, if XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME environment
- * variables are set, paths are redirected to XDG-compliant locations under
- * $XDG_*_HOME/omp/. This requires running `omp config migrate` first to
- * move data to the new locations. No filesystem existence checks are performed
- * — if the env var is set, omp trusts that the migration has been done.
+ * Logs and run state (daemon sockets, session-owner leases) resolve to
+ * XDG-compliant locations on Linux/macOS — `$XDG_STATE_HOME/omp/logs` and
+ * `$XDG_RUNTIME_DIR/omp` on Linux (`$TMPDIR/omp` on macOS, `$XDG_STATE_HOME/omp/run`
+ * as fallback) — unless overridden by `OMP_LOGS_DIR` / `OMP_RUN_DIR`.
+ * Pre-existing `<config-root>/logs` and `<config-root>/run` directories keep
+ * working (deprecated): when both the legacy and XDG targets exist on disk,
+ * the legacy path wins and a one-time warning names both.
+ * (`OMP_DAEMON_DIR`, honored in coding-agent, still overrides the daemon dir itself.)
  */
 
 import * as fs from "node:fs";
@@ -695,16 +698,20 @@ export function getTestTempDir(prefix: string): string {
 }
 
 /**
- * Get the logs directory (~/.omp/logs). `bun test` processes get
- * `<tmpdir>/omp-test-logs-<uid>` instead, so suites never write into the
+ * Get the logs directory. Resolution: `OMP_LOGS_DIR`, then the deprecated
+ * `<config-root>/logs` when it exists on disk, else `$XDG_STATE_HOME/omp/logs`
+ * on Linux/macOS (default `~/.local/state/omp/logs`). `bun test` processes
+ * get `<tmpdir>/omp-test-logs-<uid>` instead, so suites never write into the
  * developer's real logs; the uid suffix (as for the test session-owners dir)
  * keeps users of a shared `/tmp` from owning each other's directory.
  */
 export function getLogsDir(): string {
+	const override = resolveAbsoluteDir(process.env.OMP_LOGS_DIR);
+	if (override) return override;
 	if (isBunTestRuntime()) {
 		return getTestTempDir("omp-test-logs");
 	}
-	return dirs.rootSubdir("logs", "state");
+	return resolveLegacyOrXdgDir(path.join(getBaseConfigRoot(), "logs"), xdgLogsDir(), "logs");
 }
 
 /**
@@ -779,6 +786,108 @@ function resolveAbsoluteDir(value: string | undefined): string | undefined {
 	if (p === "~") p = os.homedir();
 	else if (p.startsWith("~/") || p.startsWith("~\\")) p = os.homedir() + p.slice(1);
 	return path.isAbsolute(p) ? path.normalize(p) : undefined;
+}
+
+/** True when `p` is an existing directory on disk (symlinks followed). */
+function isExistingDir(p: string): boolean {
+	try {
+		return fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
+	} catch {
+		return false;
+	}
+}
+
+const dirWarnings: string[] = [];
+const warnedDirKeys = new Set<string>();
+
+/**
+ * Record a one-time directory-resolution warning (legacy path shadowing its
+ * XDG successor). Kept in-module because `logger` depends on `dirs`
+ * (importing it here would be circular): the message goes to stderr once so
+ * every process surfaces it, and the recorded copy is drainable via
+ * {@link consumeDirWarnings} (used by tests; embedding hosts may forward it
+ * to their own logger).
+ */
+function warnDirOnce(key: string, message: string): void {
+	if (warnedDirKeys.has(key)) return;
+	warnedDirKeys.add(key);
+	dirWarnings.push(message);
+	if (!isBunTestRuntime()) {
+		try {
+			process.stderr.write(`${message}\n`);
+		} catch {}
+	}
+}
+
+/**
+ * Drain recorded directory-resolution warnings. Tests assert on these instead
+ * of stderr; embedding hosts may forward them to their own logger.
+ */
+export function consumeDirWarnings(): string[] {
+	return dirWarnings.splice(0, dirWarnings.length);
+}
+
+/**
+ * Prefer a deprecated legacy directory when it exists on disk, else its XDG
+ * successor. When both exist, the legacy path wins and a one-time warning
+ * names both so the operator knows which one is live.
+ *
+ * Exported for tests: `getLogsDir()` is pinned to a temp dir under
+ * `bun test`, so its legacy branch is exercised through this helper plus the
+ * `getRunDir()` integration path.
+ */
+export function resolveLegacyOrXdgDir(legacyDir: string, xdgDir: string | undefined, warnKey: string): string {
+	if (isExistingDir(legacyDir)) {
+		if (xdgDir && xdgDir !== legacyDir && isExistingDir(xdgDir)) {
+			warnDirOnce(
+				`${warnKey}:${legacyDir}`,
+				`omp ${warnKey}: using deprecated ${legacyDir} (both legacy and ${xdgDir} exist; set ${warnKey === "logs" ? "OMP_LOGS_DIR" : "OMP_RUN_DIR"} to silence)`,
+			);
+		}
+		return legacyDir;
+	}
+	return xdgDir ?? legacyDir;
+}
+
+/** XDG-correct logs dir on Linux/macOS; undefined elsewhere (caller falls back to the config root). Relative XDG values are ignored per the spec (absolute paths required); only absolute values take effect. */
+function xdgLogsDir(): string | undefined {
+	if (process.platform !== "linux" && process.platform !== "darwin") return undefined;
+	const configured = process.env.XDG_STATE_HOME?.trim();
+	const stateHome = configured && path.isAbsolute(configured) ? configured : path.join(os.homedir(), ".local/state");
+	return path.join(stateHome, APP_NAME, "logs");
+}
+
+/**
+ * XDG-correct run root on Linux/macOS; undefined elsewhere. Sockets and
+ * locks belong on a per-user runtime tmpfs: `$XDG_RUNTIME_DIR/omp` when set,
+ * else `$TMPDIR/omp` on macOS (per-user, cleared on reboot — the closest
+ * macOS equivalent), else `$XDG_STATE_HOME/omp/run`.
+ */
+function xdgRunRoot(): string | undefined {
+	if (process.platform !== "linux" && process.platform !== "darwin") return undefined;
+	const runtime = process.env.XDG_RUNTIME_DIR?.trim();
+	// Relative XDG values are ignored per the spec (absolute paths required).
+	if (runtime && path.isAbsolute(runtime)) return path.join(runtime, APP_NAME);
+	if (process.platform === "darwin") {
+		const tmpdir = process.env.TMPDIR?.trim();
+		return path.join(tmpdir && path.isAbsolute(tmpdir) ? tmpdir : os.tmpdir(), APP_NAME);
+	}
+	const configured = process.env.XDG_STATE_HOME?.trim();
+	const stateHome = configured && path.isAbsolute(configured) ? configured : path.join(os.homedir(), ".local/state");
+	return path.join(stateHome, APP_NAME, "run");
+}
+
+/**
+ * Shared run root for sockets, locks and per-project daemon runtime
+ * (`run/daemon`, `run/session-owners`, `run/daemons/<hash>`). Resolution:
+ * `OMP_RUN_DIR`, then the deprecated `<config-root>/run` when it exists on
+ * disk, else the XDG-correct location. Shared across profiles. (`OMP_DAEMON_DIR`,
+ * honored in coding-agent, still overrides the daemon dir itself.)
+ */
+export function getRunDir(): string {
+	const override = resolveAbsoluteDir(process.env.OMP_RUN_DIR);
+	if (override) return override;
+	return resolveLegacyOrXdgDir(path.join(getBaseConfigRoot(), "run"), xdgRunRoot(), "run");
 }
 
 let worktreesDirOverride: string | undefined;
@@ -1183,24 +1292,35 @@ export function getSecretPlaceholderKeyPath(): string {
 	return keyPath;
 }
 
-/** Runtime directory of the single per-user omp daemon (~/.omp/run/daemon; XDG default: $XDG_STATE_HOME/omp/run/daemon). Shared across profiles; holds its socket, token, sqlite store and unit logs. */
+/**
+ * Runtime directory of the single per-user omp daemon (`<run>/daemon`).
+ * Shared across profiles; holds its socket, token, sqlite store and unit logs.
+ * The run root prefers `OMP_RUN_DIR`, then a deprecated `<config-root>/run`,
+ * else `$XDG_RUNTIME_DIR/omp` on Linux (`$TMPDIR/omp` on macOS,
+ * `$XDG_STATE_HOME/omp/run` as fallback) — see {@link getRunDir}.
+ * (`OMP_DAEMON_DIR`, honored in coding-agent, still overrides this dir itself.)
+ */
 export function getDaemonDir(): string {
-	return dirs.baseRootSubdir(path.join("run", "daemon"), "state");
-}
-
-/** Get the per-project runtime directory (~/.omp/run/daemons/<hash>; XDG default: $XDG_STATE_HOME/omp/run/daemons/<hash>). */
-export function getDaemonRuntimeDir(projectDir: string): string {
-	const key = Bun.hash.wyhash(path.resolve(projectDir)).toString(16).padStart(16, "0");
-	return path.join(dirs.rootSubdir(path.join("run", "daemons"), "state"), key);
+	return path.join(getRunDir(), "daemon");
 }
 
 /**
- * Directory naming session ownership leases (~/.omp/run/session-owners; XDG
- * default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles:
- * every omp process that opens a session must meet the same lease.
+ * Get the per-project runtime directory (`<run>/daemons/<hash>`). Shared
+ * across profiles like the daemon itself, so every omp process on the machine
+ * agrees on one location per project.
+ */
+export function getDaemonRuntimeDir(projectDir: string): string {
+	const key = Bun.hash.wyhash(path.resolve(projectDir)).toString(16).padStart(16, "0");
+	return path.join(getRunDir(), "daemons", key);
+}
+
+/**
+ * Directory naming session ownership leases (`<run>/session-owners`). Shared
+ * across profiles: every omp process that opens a session must meet the same
+ * lease. Run-root resolution follows {@link getRunDir}.
  */
 export function getSessionOwnersDir(): string {
-	return dirs.baseRootSubdir(path.join("run", "session-owners"), "state");
+	return path.join(getRunDir(), "session-owners");
 }
 
 /** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */

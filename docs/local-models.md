@@ -39,16 +39,14 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   inference worker subprocesses only (never for shell/eval/daemon children). The Nix package
   (`nix/package.nix`) sets this by default.
 - **One text worker per model/backend, keep-alive not persistent**: each tiny text model/backend
-  pair is served by one machine-wide worker owning
-  `~/.omp/run/tiny/<model>-<backend>.sock` (Windows: a named pipe).
-  ONNX and MLX workers for the same model can coexist. The first omp process that needs
-  the pair spawns it detached (log next to the socket, `<model>-<backend>.log`);
-  other omp processes connect, so weights are not duplicated per omp instance.
-  Nothing supervises it: the worker exits on its own
-  after 15 minutes without a request (`OMP_TINY_WORKER_IDLE_MS` overrides the window for tests),
-  unlinks its socket, and the next request from any omp process spawns a fresh one. Concurrent
-  spawns race on a `.bind.lock` file lock: the loser sees a live socket and exits while its parent
-  adopts the winner. `ping` returns a launch tag (`<omp version>|onnx|<device>|<dtype>` or
+  pair is served by one machine-wide worker — an `infer` unit of the omp daemon,
+  reached through the daemon endpoint under the run root (run root per `getRunDir`;
+  Windows: a named pipe) over the daemon tunnel. ONNX and MLX workers for the same
+  model can coexist. All omp processes share it, so weights are not duplicated
+  per omp instance. Nothing supervises it beyond the daemon: the worker exits
+  on its own after 15 minutes without a request (`OMP_TINY_WORKER_IDLE_MS`
+  overrides the window for tests), and the next request from any omp process
+  starts a fresh one. `ping` returns a launch tag (`<omp version>|onnx|<device>|<dtype>` or
   `mlx|<mlx-lm version>|<script crc>`), so an omp upgrade or a changed
   `providers.tinyModelDevice`/`providers.tinyModelDtype` replaces a stale ONNX worker;
   MLX replacement follows its runtime version/script tag. Concurrent ONNX clients with

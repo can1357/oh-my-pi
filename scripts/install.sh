@@ -591,8 +591,11 @@ assert_safe_state_root() {
 
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
-# root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
-# `omp config init-xdg` moved state to.
+# root ($HOME/$PI_CONFIG_DIR, default ~/.omp), the explicit OMP_LOGS_DIR /
+# OMP_RUN_DIR locations, every $XDG_*_HOME/omp root (the XDG state default
+# ~/.local/state/omp applies even when XDG_STATE_HOME is unset), and the
+# runtime root ($XDG_RUNTIME_DIR/omp, else $TMPDIR/omp on macOS). The union is
+# purged: no precedence is evaluated here, so nothing active is left behind.
 remove_state() {
     set --
     state_root="$HOME/${PI_CONFIG_DIR:-.omp}"
@@ -600,11 +603,41 @@ remove_state() {
         assert_safe_state_root "$state_root"
         set -- "$state_root"
     fi
-    for xdg_home in "${XDG_DATA_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_CACHE_HOME:-}"; do
-        [ -n "$xdg_home" ] && [ -d "$xdg_home/omp" ] || continue
+    # Sockets and locks live outside the data/state/cache roots, so collect the
+    # runtime candidate (absolute only, per the XDG spec) alongside the
+    # explicit overrides.
+    runtime_dir=""
+    case "${XDG_RUNTIME_DIR:-}" in
+        /*) runtime_dir="${XDG_RUNTIME_DIR%/}/omp" ;;
+    esac
+    if [ -z "$runtime_dir" ] && [ "$(uname -s)" = "Darwin" ]; then
+        case "${TMPDIR:-}" in
+            /*) runtime_dir="${TMPDIR%/}/omp" ;;
+        esac
+    fi
+    for extra in "${OMP_LOGS_DIR:-}" "${OMP_RUN_DIR:-}" "$runtime_dir"; do
+        case "$extra" in
+            "") continue ;;
+            /*) extra_dir="$extra" ;;
+            "~") extra_dir="$HOME" ;;
+            # The backslash keeps `~` literal: an unquoted `~/` pattern would
+            # tilde-expand to $HOME before the strip and miss the real dir.
+            "~/"*) extra_dir="$HOME/${extra#\~/}" ;;
+            *) continue ;; # relative values are ignored by omp
+        esac
+        [ -d "$extra_dir" ] || continue
+        for listed in "$@"; do
+            [ "$listed" = "$extra_dir" ] && continue 2
+        done
+        assert_safe_state_root "$extra_dir"
+        set -- "$@" "$extra_dir"
+    done
+    for xdg_home in "${XDG_DATA_HOME:-$HOME/.local/share}" "${XDG_STATE_HOME:-$HOME/.local/state}" "${XDG_CACHE_HOME:-$HOME/.cache}"; do
+        [ -d "$xdg_home/omp" ] || continue
         for listed in "$@"; do
             [ "$listed" = "$xdg_home/omp" ] && continue 2
         done
+        assert_safe_state_root "$xdg_home/omp"
         set -- "$@" "$xdg_home/omp"
     done
     [ $# -gt 0 ] || return 0

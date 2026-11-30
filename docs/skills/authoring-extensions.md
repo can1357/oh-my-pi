@@ -265,10 +265,10 @@ New authoring should use `ExtensionAPI`. Discovered JS/TS hook factories are loa
 
 ## Debugging
 
-omp writes structured logs under the active state root's `logs/` directory (by default `~/.omp/logs/`; debug level is always on, and nothing is written to the console because that would corrupt the TUI). Records are written in batches, so a debug line can take up to a second to appear while `warn` and `error` lines are written immediately. Each filename includes the process ID, and a process creates its file only when it first logs. Tail today's default-profile logs to see extension load diagnostics:
+omp writes structured logs under the logs directory (`$XDG_STATE_HOME/omp/logs` on Linux/macOS — `~/.local/state/omp/logs` when `XDG_STATE_HOME` is unset; `<config-root>/logs` when that legacy dir exists, which then wins; override with `OMP_LOGS_DIR`. Debug level is always on, and nothing is written to the console because that would corrupt the TUI). Records are written in batches, so a debug line can take up to a second to appear while `warn` and `error` lines are written immediately. Each filename includes the process ID, and a process creates its file only when it first logs. Tail today's default-profile logs to see extension load diagnostics (use the legacy `<config-root>/logs` path instead when that directory exists):
 
 ```
-tail -f ~/.omp/logs/omp.$(date +%F).*.log
+tail -f "${OMP_LOGS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omp/logs}"/omp.$(date +%F).*.log
 ```
 
 Failed extension loads are logged with their path and error. Loaded extensions may also emit their own debug logs via `pi.logger`.
