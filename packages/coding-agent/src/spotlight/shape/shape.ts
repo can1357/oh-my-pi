@@ -526,8 +526,11 @@ async function shapeSubject(
 		: input.tool === "bash" && printsFiles(command) && namesSource(command) && !program;
 	// A sub-agent's report is read in full: cut, it came back as a read of the cut's copy (8 of 9), costing more than
 	// the cut saved. An edit's result came back 5 of 13 times for ~600 tokens saved: even, so it stays whole too. A
-	// pull request or issue under 12k came back 76 of 146 times, for ~1.2k tokens saved per read back.
+	// pull request or issue under 12k came back 76 of 146 times, for ~1.2k tokens saved per read back. An eval cell
+	// that read the session archive printed session text to read: cut, 49 of 121 under 12k came back, for ~2.5k
+	// tokens read back each and 24 turns that did nothing else.
 	const report =
+		(input.tool === "eval" && input.archive === true) ||
 		input.tool === "task" ||
 		input.tool === "wait" ||
 		input.tool === "edit" ||

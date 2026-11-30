@@ -22,6 +22,7 @@
 - New session-title prompt that gives more reliable titles with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
 - The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
 - The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
+- Spotlight now shows an eval cell's output whole up to ~12k characters when the cell read the session archive (`archive.*`), like a sub-agent's report; cut, 4 in 10 of them were read straight back
 
 ### Fixed
 
