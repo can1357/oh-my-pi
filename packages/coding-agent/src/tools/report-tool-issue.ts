@@ -33,12 +33,14 @@
 import { type } from "@oh-my-pi/omptype";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { $env, $flag, getAutoQaDbPath, getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
 import type { Settings } from "..";
+import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
 import type { Tool, ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
 import { BUILTIN_TOOL_NAMES, isMCPToolName } from "./builtin-names";
@@ -106,16 +108,73 @@ function redactUserIdentity(text: string): string {
 }
 
 /**
- * Prepare a grievance for storage and for the collector: redact the user's
- * identity, then clamp to the collector's field limits.
+ * A `-`/`_` segment this long that mixes letters and digits is an opaque ID
+ * (Drive file, CUID, hash, session key), unless it reads as camel-cased words
+ * and numbers the way identifiers like `utf8ToUtf16Converter` do.
+ */
+const MIN_OPAQUE_SEGMENT = 16;
+const CAMEL_WORDS_RE = /^[A-Za-z][a-z]+(?:[A-Z][a-z]+|\d+)*$/;
+
+function isOpaqueSegment(segment: string): boolean {
+	return (
+		segment.length >= MIN_OPAQUE_SEGMENT &&
+		/\d/.test(segment) &&
+		/[A-Za-z]/.test(segment) &&
+		!CAMEL_WORDS_RE.test(segment)
+	);
+}
+
+/** Loopback and unspecified addresses name no machine; reports discuss the ports on them. */
+function isLocalAddress(ip: string): boolean {
+	return ip.startsWith("127.") || ip === "0.0.0.0" || ip === "::" || ip === "::1";
+}
+
+/**
+ * Identifier rewrites, applied in order. `local://` names and credentials go
+ * first so later rules never see them split into pieces.
+ */
+const IDENTIFIER_RULES: ReadonlyArray<readonly [RegExp, (match: string) => string]> = [
+	[/\blocal:\/\/[^\s"'`,;)\]}>]+/g, () => "local://***"],
+	...CREDENTIAL_PATTERNS.map(
+		({ source, flags }) => [new RegExp(source, `${flags ?? ""}g`), () => "<secret>"] as const,
+	),
+	[/(?<=\b[a-z][\w+.-]*:\/\/)[^\s/?#@]+(?=@)/gi, () => "<credentials>"],
+	[/[\w.%+-]+@(?:[a-z\d-]+\.)+[a-z]{2,}\b/gi, () => "<email>"],
+	[/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, () => "<uuid>"],
+	[
+		/(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\w|\.\d)/g,
+		ip => (isLocalAddress(ip) ? ip : "<ip>"),
+	],
+	[
+		/(?<![\w:.])[\da-f]{0,4}(?::[\da-f]{0,4}){2,7}(?![\w:])/gi,
+		ip => (net.isIPv6(ip) && !isLocalAddress(ip) ? "<ip>" : ip),
+	],
+	[/(?<![\w:-])[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}(?![\w:-])/gi, () => "<mac>"],
+	[/[\w-]{16,}/g, run => (run.split(/[-_]/).some(isOpaqueSegment) ? "<id>" : run)],
+];
+
+/**
+ * Replace identifiers that name a person, machine, tenant or credential:
+ * `local://` artifact names, credential shapes, URL credentials, emails,
+ * UUIDs, non-loopback IP and MAC addresses, and long opaque IDs.
+ */
+function redactIdentifiers(text: string): string {
+	let redacted = text;
+	for (const [pattern, replace] of IDENTIFIER_RULES) redacted = redacted.replace(pattern, replace);
+	return redacted;
+}
+
+/**
+ * Prepare a grievance for storage and for the collector: redact identifiers
+ * and the user's identity, then clamp to the collector's field limits.
  *
  * An over-long `tool` is prose the model put on line 1 instead of a tool name,
  * so the original line is kept at the head of the report and only the stored
  * name is truncated: nothing is lost and the row stops being a poison pill.
  */
 function normalizeGrievance(rawTool: string, rawReport: string): { tool: string; report: string } {
-	const tool = redactUserIdentity(rawTool);
-	const report = redactUserIdentity(rawReport);
+	const tool = redactUserIdentity(redactIdentifiers(rawTool));
+	const report = redactUserIdentity(redactIdentifiers(rawReport));
 	if (Buffer.byteLength(tool, "utf8") <= MAX_TOOL_BYTES) return { tool, report };
 	return { tool: truncateHeadBytes(tool, MAX_TOOL_BYTES).text, report: `${tool}\n${report}` };
 }
@@ -689,7 +748,7 @@ const reportIssueSchema = type({
 async function reportToolIssue(session: ToolSession, text: string): Promise<AgentToolResult<unknown>> {
 	try {
 		if (isAutoQaEnabled(session.settings)) {
-			const { tool, report } = parseReportIssueBody(text);
+			const { tool, report } = parseReportIssueBody(session.obfuscate?.(text) ?? text);
 			recordToolIssue(session, tool, report);
 		}
 	} catch (error) {
