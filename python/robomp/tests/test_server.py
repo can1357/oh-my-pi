@@ -15,58 +15,20 @@ from fastapi.testclient import TestClient
 from robomp.config import Settings, reset_settings_cache
 from robomp.dashboard import tail_jsonl
 from robomp.db import Database, close_database, get_database, issue_key
-from robomp.github_backend import GitHubBackend
 from robomp.github_client import GitHubClient
 from robomp.manual_triage import InvalidIssueRef, ManualTriageTimeout, await_terminal_state, parse_issue_ref
-from robomp.proxy_client import ProxyGitTransport
-from robomp.sandbox import LocalGitTransport, SandboxManager
+from robomp.queue import WorkerPool
+from robomp.sandbox import LocalGitTransport
 from robomp.server import create_app
-
-
-class _PausedPool:
-    def __init__(self) -> None:
-        self.started = False
-        self.stopped = False
-
-    async def start(self) -> None:
-        self.started = True
-
-    async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
-        self.stopped = True
-
-    def wake(self) -> None:
-        pass
-
-    async def cancel_event(self, delivery_id: str) -> bool:
-        return False
-
-    async def inflight_snapshot(self) -> list[str]:
-        return []
-
-
-class _PausedPoolFactory:
-    def __init__(self) -> None:
-        self.pools: list[_PausedPool] = []
-
-    def __call__(
-        self,
-        settings: Settings,
-        db: Database,
-        github: GitHubBackend,
-        sandbox: SandboxManager,
-        git_transport: ProxyGitTransport,
-    ) -> _PausedPool:
-        pool = _PausedPool()
-        self.pools.append(pool)
-        return pool
+from tests.paused_pool import PausedPoolFactory
 
 
 def _create_app(settings: Settings | None = None) -> FastAPI:
-    return create_app(settings, pool_factory=_PausedPoolFactory())
+    return create_app(settings, pool_factory=PausedPoolFactory())
 
 
 def test_create_app_runs_injected_pool_lifecycle(settings: Settings) -> None:
-    factory = _PausedPoolFactory()
+    factory = PausedPoolFactory()
     app = create_app(settings, pool_factory=factory)
 
     with TestClient(app):
@@ -77,6 +39,34 @@ def test_create_app_runs_injected_pool_lifecycle(settings: Settings) -> None:
 
     close_database()
     assert pool.stopped is True
+
+
+def test_create_app_runs_the_default_worker_pool_and_reports_its_inflight(settings: Settings) -> None:
+    # Every other app test injects a paused pool; this one keeps create_app's
+    # default factory, so the real WorkerPool starts and stops in the app's
+    # lifespan and /api/status reads its in-flight snapshot. No event is
+    # seeded, so the pool's dispatch loop has nothing to claim and cannot race
+    # the test.
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        pool = app.state.bag["pool"]
+        assert isinstance(pool, WorkerPool)
+        dispatch = [task for task in pool._workers if task.get_name() == "robomp-dispatch"]
+        assert len(dispatch) == 1, "the lifespan did not start the pool"
+        assert not dispatch[0].done()
+        assert client.get("/api/status").json()["inflight"] == []
+        # An issue key the pool holds in flight shows up in the status payload.
+        pool._inflight.add(issue_key("octo/widget", 7))
+        try:
+            assert client.get("/api/status").json()["inflight"] == [issue_key("octo/widget", 7)]
+        finally:
+            pool._inflight.discard(issue_key("octo/widget", 7))
+
+    close_database()
+    assert pool._stop.is_set(), "the lifespan did not stop the pool"
+    assert pool._workers == []
+    assert dispatch[0].done()
 
 
 def _seed_db(settings: Settings) -> None:
