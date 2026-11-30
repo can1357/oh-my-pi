@@ -52,6 +52,7 @@ import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
 import {
 	applyCanonicalLimitFallback,
+	applyCatalogScores,
 	applyGeneratedModelPolicies,
 	applyOllamaCloudOutputCap,
 	applyPricingPeerFallback,
@@ -740,10 +741,22 @@ async function generateModels(selectedProvider?: string) {
 		? {}
 		: { ...prevModelsJson };
 	if (selectedProvider !== undefined) delete MODELS[selectedProvider];
+	const regenerated: Model<Api>[] = [];
 	for (const [provider, models] of Object.entries(modelSpecs)) {
 		if (selectedProvider !== undefined && provider !== selectedProvider) continue;
 		MODELS[provider] = Object.fromEntries(
-			Object.entries(sortObj(models)).map(([id, model]) => [id, buildGeneratedModel(model)]),
+			Object.entries(sortObj(models)).map(([id, spec]) => {
+				const model = buildGeneratedModel(spec);
+				regenerated.push(model);
+				return [id, model];
+			}),
+		);
+	}
+	// Without the catalog (fetch failed) rows keep the scores they came with rather than lose all.
+	if (modelsDevModels.length > 0) {
+		applyCatalogScores(
+			regenerated,
+			modelsDevModels.map(spec => buildModel(spec)),
 		);
 	}
 
