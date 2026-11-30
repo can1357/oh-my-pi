@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use. Like `git worktree prune`, it now keeps a locked registration, such as one for a checkout on a disk mounted only on another machine. It deletes a registration only when its `gitdir` file is missing or empty, or names a path where nothing exists, not even a dangling link; it reads a relative `gitdir` from the registration's own directory, as Git does. A file in `.git/worktrees` no longer stops it from deleting the other registrations ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
