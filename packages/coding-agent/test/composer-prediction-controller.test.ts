@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import {
 	AggregationTemporality,
@@ -77,6 +77,8 @@ interface HarnessOptions {
 	focusedAgentId?: string;
 	/** What `ephemeralMaxTokensPreservesRequest()` reports for the session. */
 	capPreservesRequest?: boolean;
+	model?: Model;
+	thinkingLevel?: ThinkingLevel;
 	deadlineMs?: number;
 	meterProvider?: MeterProvider;
 }
@@ -93,7 +95,8 @@ function harness(options: HarnessOptions = {}) {
 	const firstLeafId = sessionManager.appendMessage(userMessage("fix the bug", 1));
 	const messages: AgentMessage[] = [userMessage("fix the bug", 1)];
 	const session = {
-		model: MODEL,
+		model: options.model ?? MODEL,
+		thinkingLevel: options.thinkingLevel,
 		// Provider-facing id, as after `/fresh` or with an SDK `providerSessionId`: not the journal's.
 		sessionId: "provider-session",
 		isStreaming: false,
@@ -220,16 +223,25 @@ describe("ComposerPredictionController", () => {
 		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0, 0]);
 	});
 
-	it("sends the output cap only when it leaves the side request otherwise unchanged", () => {
-		const capped = harness({ capPreservesRequest: true });
-		capped.controller.request();
-		const uncapped = harness({ capPreservesRequest: false });
-		uncapped.controller.request();
+	const REASONING_MODEL = { ...MODEL, reasoning: true } as Model;
+	const PER_MESSAGE_EFFORT_MODEL = { ...REASONING_MODEL, compat: { supportsPerMessageEffort: true } } as Model;
+	it.each([
+		["a non-reasoning model", { capPreservesRequest: true }, 4096],
+		["a cap that would change the request", { capPreservesRequest: false }, undefined],
+		// Gemini through OpenRouter: it thought through the whole cap and replied with nothing.
+		["reasoning at the session's effort", { model: REASONING_MODEL, thinkingLevel: ThinkingLevel.High }, undefined],
+		["reasoning turned off", { model: REASONING_MODEL, thinkingLevel: ThinkingLevel.Off }, 4096],
+		["effort lowered per message", { model: PER_MESSAGE_EFFORT_MODEL, thinkingLevel: ThinkingLevel.High }, 4096],
+	] as const)(
+		"caps the side turn's output for %s only where reasoning cannot spend the cap",
+		(_label, options, cap) => {
+			const { controller, turns } = harness(options);
+			controller.request();
 
-		expect(capped.turns[0]!.options.maxTokens).toBe(1024);
-		expect(uncapped.turns).toHaveLength(1);
-		expect(uncapped.turns[0]!.options.maxTokens).toBeUndefined();
-	});
+			expect(turns).toHaveLength(1);
+			expect(turns[0]!.options.maxTokens).toBe(cap);
+		},
+	);
 
 	it("aborts a stalled prediction at the deadline", async () => {
 		const { controller, turns } = harness({ deadlineMs: 20 });

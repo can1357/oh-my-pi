@@ -12,6 +12,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { type ComposerChromeContext, type ComposerStatus, caretOverflow, composerShape } from "./shapes";
@@ -34,18 +35,10 @@ export type ComposerTerm = {
 	readonly imeSafeCursor?: boolean;
 };
 
-const MARK = "\u0000";
-
-/** The escapes `styled` wraps around its text. */
-function sgrPair(styled: string): [string, string] {
-	const at = styled.indexOf(MARK);
-	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
-}
-
 /** Background and text color over `text`, reopened after the resets inside it. */
 function surface(cx: PaintContext, text: string): string {
-	const [bg] = sgrPair(cx.theme.bg("userMessageBg", MARK));
-	const [fg] = sgrPair(cx.theme.fgResolved("text", MARK));
+	const [bg] = sgrPair(inner => cx.theme.bg("userMessageBg", inner));
+	const [fg] = sgrPair(inner => cx.theme.fgResolved("text", inner));
 	const body = text.replace(/\x1b\[(0|39|49)?m/g, reset =>
 		reset === "\x1b[39m" ? `${reset}${fg}` : reset === "\x1b[49m" ? `${reset}${bg}` : `${reset}${bg}${fg}`,
 	);

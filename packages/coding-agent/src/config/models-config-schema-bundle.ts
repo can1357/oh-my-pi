@@ -470,6 +470,14 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },
+		/**
+		 * Provider marks in Tern's pickers, by provider id: an icon name (`cpu`,
+		 * `provider:openai` for another provider's logo) or a path to a picture
+		 * (`.png`, `.jpg`, `.ico`, …). Kept out of `providers` so a build that
+		 * predates it, which rejects a provider entry holding nothing it knows,
+		 * still loads the file.
+		 */
+		"providerIcons?": { "[string]": "string" },
 	});
 
 	return {
