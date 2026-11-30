@@ -2896,12 +2896,9 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
-		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providers ?? {});
-		// An entry holding only a picker icon configures nothing: implicit discovery of that provider stays on.
-		const providerEntries = Object.entries(value.providers ?? {}).filter(([, providerConfig]) =>
-			Object.keys(providerConfig).some(key => key !== "icon"),
-		);
-		const configuredProviders = new Set(providerEntries.map(([providerName]) => providerName));
+		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
+		const providerEntries = Object.entries(value.providers ?? {});
+		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
 			const commandConfigs = new Set<string>();
 			this.#collectCommandConfigValues(commandConfigs, providerConfig.apiKey, providerConfig.headers);

@@ -1,5 +1,5 @@
 /**
- * Provider marks set in models.yml (`providers.<id>.icon`) for Tern's pickers:
+ * Provider marks set in models.yml (`providerIcons.<id>`) for Tern's pickers:
  * an icon name the terminal draws (`cpu`, `provider:openai`), or a picture,
  * normalized to a square PNG and sent as a blob.
  */
@@ -179,14 +179,11 @@ export function showProviderIconsFrom(configPath: string): void {
 }
 
 /** Publish the icons of the models.yml at `configPath`; relative picture paths resolve against its directory. */
-export function setConfiguredProviderIcons(
-	configPath: string,
-	providers: Readonly<Record<string, { icon?: string }>>,
-): void {
+export function setConfiguredProviderIcons(configPath: string, icons: Readonly<Record<string, string>>): void {
 	const file = path.resolve(configPath);
 	const next = new Map<string, string>();
-	for (const [provider, config] of Object.entries(providers)) {
-		const value = config.icon?.trim();
+	for (const [provider, icon] of Object.entries(icons)) {
+		const value = icon.trim();
 		if (value) next.set(provider, isImagePath(value) ? resolveUserPath(value, path.dirname(file)) : value);
 	}
 	const current = configuredByFile.get(file) ?? NONE;
@@ -242,13 +239,12 @@ export async function providerIconPng(bytes: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Persist `choice` as `providers.<provider>.icon` in the models.yml at
+ * Persist `choice` as `providerIcons.<provider>` in the models.yml at
  * `configPath`, keeping its comments and layout, and show it at once. A
  * picture is normalized and saved under `provider-icons/` beside the file as
  * `<provider>-<content hash>.png`, which the value then names: a new picture
  * is a new value, so other running sessions pick it up on their next reload.
- * `default` removes the key, and the provider's entry when nothing else is
- * left in it.
+ * `default` removes the key, and `providerIcons` once empty.
  *
  * @throws when the picture cannot be read or decoded, or the file is not valid YAML.
  */
@@ -283,7 +279,7 @@ export async function saveProviderIcon(
 	if (file === shownFile) bump();
 }
 
-/** Set (or with `undefined` remove) `providers.<provider>.icon` in the YAML file at `configPath`. */
+/** Set (or with `undefined` remove) `providerIcons.<provider>` in the YAML file at `configPath`. */
 export async function writeProviderIconValue(
 	configPath: string,
 	provider: string,
@@ -299,19 +295,16 @@ export async function writeProviderIconValue(
 	const [parseError] = doc.errors;
 	if (parseError) throw new Error(`${configPath}: ${parseError.message}`);
 	if (value !== undefined) {
-		// A bare `providers:` or `<provider>:` holds null, which `setIn` cannot descend into.
-		const isNull = (node: unknown): boolean => node === null || (isScalar(node) && node.value === null);
-		if (doc.has("providers") && isNull(doc.get("providers", true))) doc.set("providers", doc.createNode({}));
-		if (doc.hasIn(["providers", provider]) && isNull(doc.getIn(["providers", provider], true)))
-			doc.setIn(["providers", provider], doc.createNode({}));
-		doc.setIn(["providers", provider, "icon"], value);
+		// A bare `providerIcons:` holds null, which `setIn` cannot descend into.
+		const icons = doc.get("providerIcons", true);
+		if (doc.has("providerIcons") && (icons === null || (isScalar(icons) && icons.value === null)))
+			doc.set("providerIcons", doc.createNode({}));
+		doc.setIn(["providerIcons", provider], value);
 	} else {
-		if (!doc.hasIn(["providers", provider, "icon"])) return;
-		doc.deleteIn(["providers", provider, "icon"]);
-		const entry = doc.getIn(["providers", provider]);
-		if (isMap(entry) && entry.items.length === 0) doc.deleteIn(["providers", provider]);
-		const providers = doc.get("providers");
-		if (isMap(providers) && providers.items.length === 0) doc.delete("providers");
+		if (!doc.hasIn(["providerIcons", provider])) return;
+		doc.deleteIn(["providerIcons", provider]);
+		const icons = doc.get("providerIcons");
+		if (isMap(icons) && icons.items.length === 0) doc.delete("providerIcons");
 	}
 	await fs.mkdir(path.dirname(configPath), { recursive: true });
 	await writeFileAtomically(configPath, doc.toString());
