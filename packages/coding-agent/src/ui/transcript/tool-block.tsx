@@ -413,6 +413,8 @@ export class ToolCall {
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
+				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
+				if (result && this.#shellTrace) context.shellTraced = true;
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;
