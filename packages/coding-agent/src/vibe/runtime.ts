@@ -34,6 +34,7 @@ import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
@@ -309,6 +310,7 @@ export class VibeSessionRegistry {
 	}
 
 	readonly #records = new Map<string, VibeRecord>();
+	readonly #blockingWaits = new WeakMap<AgentSessionHandle, Map<string, () => boolean>>();
 	readonly #terminationTails = new Map<string, Promise<void>>();
 	readonly #terminatedScopes = new Set<string>();
 	#teardownGraceMs = VIBE_TEARDOWN_GRACE_MS;
@@ -928,6 +930,18 @@ export class VibeSessionRegistry {
 		return { id: record.id, mode: "turn", jobId };
 	}
 
+	/** Whether the session's only executing tools are waits blocked on pause-gated workers. */
+	isBlockedOnPausedWorkers(session: AgentSessionHandle): boolean {
+		const waits = this.#blockingWaits.get(session);
+		if (!waits?.size) return false;
+		const pending = session.agent.state.pendingToolCalls;
+		if (pending.size === 0) return false;
+		for (const id of pending) {
+			if (!waits.get(id)?.()) return false;
+		}
+		return true;
+	}
+
 	/**
 	 * Block until one watched session's in-flight turn settles, the timeout
 	 * elapses, or `signal` aborts — `hub` wait semantics. Settled turns are
@@ -936,7 +950,13 @@ export class VibeSessionRegistry {
 	 */
 	async wait(
 		session: ToolSession,
-		args: { sessions?: string[]; timeoutMs?: number; signal?: AbortSignal },
+		args: {
+			sessions?: string[];
+			timeoutMs?: number;
+			signal?: AbortSignal;
+			toolCallId?: string;
+			hasActiveSpeculation?: () => boolean;
+		},
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
 		const manager = this.#manager(session);
@@ -973,21 +993,21 @@ export class VibeSessionRegistry {
 			return settled;
 		};
 
-		const runningJobs: AsyncJob[] = [];
-		for (const { jobId } of snapshots) {
+		const runningTurns: Array<{ record: VibeRecord; job: AsyncJob }> = [];
+		for (const { record, jobId } of snapshots) {
 			const job = manager.getJob(jobId);
-			if (job?.status === "running") runningJobs.push(job);
+			if (job?.status === "running") runningTurns.push({ record, job });
 		}
 
 		let waitEndedByTimeout = false;
-		if (runningJobs.length > 0 && collectSettled().length === 0) {
+		if (runningTurns.length > 0 && collectSettled().length === 0) {
 			const timeoutMs = Math.max(1, Math.trunc(args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS));
-			const watchedJobIds = runningJobs.map(job => job.id);
+			const watchedJobIds = runningTurns.map(({ job }) => job.id);
 			manager.watchJobs(watchedJobIds);
 			const { promise: timeoutPromise, resolve: timeoutResolve } = Promise.withResolvers<"timeout">();
 			const timeoutHandle = setTimeout(() => timeoutResolve("timeout"), timeoutMs);
 			const racePromises: Array<Promise<"settled" | "timeout" | "aborted">> = [
-				...runningJobs.map(job => job.promise.then(() => "settled" as const)),
+				...runningTurns.map(({ job }) => job.promise.then(() => "settled" as const)),
 				timeoutPromise,
 			];
 			let abortCleanup: (() => void) | undefined;
@@ -1002,9 +1022,29 @@ export class VibeSessionRegistry {
 				}
 				racePromises.push(abortPromise);
 			}
+			const { toolCallId } = args;
+			let waits: Map<string, () => boolean> | undefined;
 			try {
+				const owner = toolCallId === undefined ? undefined : session.getAgentSession?.();
+				if (owner && toolCallId !== undefined) {
+					waits = this.#blockingWaits.get(owner);
+					if (!waits) this.#blockingWaits.set(owner, (waits = new Map()));
+					waits.set(
+						toolCallId,
+						() =>
+							!args.signal?.aborted &&
+							!args.hasActiveSpeculation?.() &&
+							runningTurns.every(
+								({ record, job }) =>
+									record.turn?.jobId === job.id &&
+									manager.getJob(job.id)?.status === "running" &&
+									this.#registeredAgent(record)?.session?.agent.isPaused === true,
+							),
+					);
+				}
 				waitEndedByTimeout = (await Promise.race(racePromises)) === "timeout";
 			} finally {
+				if (toolCallId !== undefined) waits?.delete(toolCallId);
 				manager.unwatchJobs(watchedJobIds);
 				clearTimeout(timeoutHandle);
 				abortCleanup?.();

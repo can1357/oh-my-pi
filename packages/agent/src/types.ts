@@ -747,6 +747,8 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/** Whether speculative tool work from this batch is still running. */
+	hasActiveSpeculation?: () => boolean;
 	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected
