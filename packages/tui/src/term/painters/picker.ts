@@ -364,7 +364,9 @@ export function actionHintFor(theme: Theme, actions: readonly TspPickerAction[] 
 	const parts: string[] = [];
 	for (const action of actions ?? []) {
 		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
-		parts.push(`${keyCapsFor(theme, action.keys)} ${action.label.toLowerCase()}`);
+		const keycaps = keyCapsFor(theme, action.keys);
+		const label = action.label.toLowerCase();
+		parts.push(keycaps === "" ? label : `${keycaps} ${label}`);
 	}
 	return parts.join(" · ");
 }

@@ -96,21 +96,30 @@ export function formatKey(key: string, style: KeyStyle): string {
 	const mac = style.platform === "darwin";
 	const parts = chordParts(key);
 	const base = parts.pop()!;
+	const label = baseLabel(style, base, parts.length === 0);
+	// A blanked key draws nothing, so its modifiers must not dangle without it (`alt+left` → "").
+	if (label === "") return "";
 	const modifiers = parts.map(part => part.toLowerCase());
 	let out = "";
 	for (const modifier of MODIFIERS) {
 		if (!modifiers.includes(modifier)) continue;
-		const label = glyph(style, modifierSymbol(modifier, mac)) ?? modifier;
-		if (label === "") continue;
-		out += LETTERS.test(label) ? `${label}+` : label + (glyph(style, "key.joiner") ?? "");
+		const modifierLabel = glyph(style, modifierSymbol(modifier, mac)) ?? modifier;
+		if (modifierLabel === "") continue;
+		out += LETTERS.test(modifierLabel)
+			? `${modifierLabel}+`
+			: modifierLabel + (glyph(style, "key.joiner") ?? "");
 	}
+	return out + label;
+}
+
+/** The chord's last part as `style` draws it: a glyph, a word, or a capitalized key; "" when a theme blanked it. */
+function baseLabel(style: KeyStyle, base: string, bare: boolean): string {
 	const lower = base.toLowerCase();
-	if (isModifier(lower)) out += glyph(style, modifierSymbol(lower, mac)) ?? lower;
-	else if (NAMED_KEYS[lower]) out += glyph(style, NAMED_KEYS[lower]) ?? lower;
-	else if (WORD_KEYS[lower]) out += WORD_KEYS[lower];
-	else if (base.length === 1) out += parts.length === 0 ? base : base.toUpperCase();
-	else out += base[0]!.toUpperCase() + base.slice(1);
-	return out;
+	if (isModifier(lower)) return glyph(style, modifierSymbol(lower, style.platform === "darwin")) ?? lower;
+	if (NAMED_KEYS[lower]) return glyph(style, NAMED_KEYS[lower]) ?? lower;
+	if (WORD_KEYS[lower]) return WORD_KEYS[lower];
+	if (base.length === 1) return bare ? base : base.toUpperCase();
+	return base[0]!.toUpperCase() + base.slice(1);
 }
 
 /** Alternative keys slash-separated (`["f5", "alt+r"]` → `F5/⌥R`). */
