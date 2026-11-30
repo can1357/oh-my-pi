@@ -856,6 +856,27 @@ describe("ACP agent", () => {
 		expect(text).not.toMatch(/Plan refinement requested/);
 	});
 
+	it("plan-proposal refusal does not tell the agent to wait for a Default switch", async () => {
+		const { session, writePlan } = await openPlanSession({ clientCapabilities: {} });
+		await writePlan("words-counter-plan.md");
+		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
+
+		// The refusal is the agent's only instruction on this client; it must not send the agent
+		// to ask for a mode switch, which the plan-mode prompt forbids (approval only through propose).
+		expect(text).not.toMatch(/Default mode/);
+	});
+
+	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
+		const { harness, sessionId, session, writePlan } = await openPlanSession({ clientCapabilities: {} });
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		// The handler awaits the plan read before it refuses; the switch lands in that window.
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		await pending;
+
+		expect(session.planModeState?.enabled).toBeFalsy();
+	});
+
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
 		const { harness, session, writePlan } = await openPlanSession(
 			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
