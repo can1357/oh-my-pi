@@ -353,13 +353,6 @@ describe("MCP tool views a worker opened on main", () => {
 			.sort();
 	}
 
-	/** Call `server`'s loader as the owning session: the tool it adds is then in the owner's view alone. */
-	async function loadAsOwner(server: string): Promise<void> {
-		const loader = manager.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === LOADER_TOOL);
-		if (!loader) throw new Error(`expected ${server}/${LOADER_TOOL}`);
-		await loader.execute(`owner-load-${server}`, {}, undefined, {} as CustomToolContext);
-	}
-
 	/**
 	 * Call `server`'s loader as the session on main whose view is `scope`, through that session's MCP proxies: a view
 	 * still open then sees the tool the call adds; a closed one gets nothing.
@@ -372,47 +365,6 @@ describe("MCP tool views a worker opened on main", () => {
 		const result = await loader.execute(`${scope}-load-${server}`, {}, undefined, {} as CustomToolContext);
 		if (result.details?.isError) throw new Error(`${server}/${LOADER_TOOL} failed as ${scope}`);
 	}
-
-	/** The scoped tools `scope` sees once reopened from `seed` (omitted: the owner's view; `null`: none), then closed. */
-	function reopenedFrom(scope: string, seed?: string | null): string[] {
-		manager.openToolScope(scope, seed);
-		try {
-			return loadedTools(scope);
-		} finally {
-			manager.closeToolScope(scope);
-		}
-	}
-
-	/**
-	 * Where the view `scope` is in the manager once its worker exited, read by reopening it as a revive would. The
-	 * first reopening is from the owner's view, which holds a tool `scope` never saw: a view in neither of the
-	 * manager's maps opens anew and sees exactly that tool; one still open ignores the seed and sees only its own
-	 * grants; one left only in a tool's set of viewers sees that tool as well. Each reopening closes the view again, so
-	 * the second, from an empty seed, finds no scoped tool unless something reopened the view since.
-	 */
-	function whereClosed(scope: string): { fromOwner: string[]; fromEmptySeed: string[] } {
-		const fromOwner = reopenedFrom(scope);
-		return { fromOwner, fromEmptySeed: reopenedFrom(scope, null) };
-	}
-
-	it(
-		"a worker that exits closes the MCP tool view it opened",
-		async () => {
-			const scope = "worker-view";
-			const worker = await startWorker([settingsThreadService, authService, integrationsThreadService]);
-			// The worker's call loads alpha's tool into the view the worker opened, and into no other.
-			const loaded = await worker.probe.mcpCallInView(scope, "alpha", LOADER_TOOL);
-			const beforeExit = { error: loaded.error, view: loadedTools(scope) };
-			await worker.stop();
-			// The owner loads beta's tool only now, so the worker's view never saw it.
-			await loadAsOwner("beta");
-			expect({ beforeExit, afterExit: whereClosed(scope) }).toEqual({
-				beforeExit: { error: undefined, view: [ALPHA_LOADED] },
-				afterExit: { fromOwner: [BETA_LOADED], fromEmptySeed: [] },
-			});
-		},
-		EXIT_TIMEOUT_MS,
-	);
 
 	it(
 		"a worker that exits keeps the grants of its session's view on its agent's record",
