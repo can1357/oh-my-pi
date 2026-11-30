@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Chromium browser helpers now report when a field or checkable control does not keep the requested input instead of silently succeeding ([#21141](https://github.com/can1357/oh-my-pi/pull/21141) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
