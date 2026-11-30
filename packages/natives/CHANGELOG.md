@@ -14,6 +14,10 @@
 
 - Mermaid flowcharts and state diagrams with repeated edges render several times faster. Other flowcharts and state diagrams get smaller gains or no measurable change ([#21097](https://github.com/can1357/oh-my-pi/pull/21097) by [@loishi](https://github.com/loishi)).
 
+### Changed
+
+- Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free.
+
 ### Fixed
 
 - Fixed Mermaid flowchart and state diagram edge and label placement. Repeated edges between two nodes no longer move their stems onto a box corner. Long labels entering a box from the left no longer cover the box border or arrowhead. Labels now move to the nearest clear spot along their edge when their default position would overlap other content ([#21092](https://github.com/can1357/oh-my-pi/pull/21092) by [@loishi](https://github.com/loishi), [#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi)).
