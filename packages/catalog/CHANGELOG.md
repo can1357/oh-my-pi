@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Fixed LiteLLM models missing from LiteLLM's cost map (such as a new DeepSeek V4.1 Flash deployment) losing native tool calling: discovery no longer reads the `supports_function_calling: false` default from `/model_group/info` as proof the model has no tools, so `tools.format: auto` keeps sending native `tools` ([#21061](https://github.com/can1357/oh-my-pi/issues/21061))
 - Fixed outdated intelligence scores and missing output speeds in the bundled catalog. Some entries, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway, still had scores from an earlier intelligence index.
 - Fixed LiteLLM discovery offering a generic set of reasoning effort levels. Models now offer only the levels declared in `model_info.reasoning_effort_levels`, and declaring `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
 - Fixed catalog refreshes that briefly hid available models and caused "Unknown model" errors. Codex models now stay available when ChatGPT's model list is slow or fails. Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).

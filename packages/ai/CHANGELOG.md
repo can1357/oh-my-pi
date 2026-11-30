@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Compaction and other one-shot requests now retry relayed socket failures such as `ETIMEDOUT` instead of stopping after a transient network interruption ([#21111](https://github.com/can1357/oh-my-pi/pull/21111) by [@Maziar123](https://github.com/Maziar123)).
+- A Devin rate limit for one model ("You have reached the rate limit for this model … switch to a different model") now blocks only that model on the login until its stated reset, instead of making every Devin model read as usage-depleted while the account still has quota ([#21057](https://github.com/can1357/oh-my-pi/pull/21057) by [@Xytronix](https://github.com/Xytronix)).
+- Externally formatted OAuth credential rows no longer cause refresh timeouts or discarded tokens, and failed saves no longer retry for 60 s when no other process holds the refresh lease ([#20601](https://github.com/can1357/oh-my-pi/issues/20601), [#20602](https://github.com/can1357/oh-my-pi/pull/20602) by [@noahgaertner](https://github.com/noahgaertner))
+- Fixed Devin Gemini models (e.g. `devin/gemini-4-neon`) dropping their thought signatures and replaying tool loops unsigned, a pattern tied to frequent empty stops; the signature, its type and the signing model now go back as the Devin CLI sends them ([#19840](https://github.com/can1357/oh-my-pi/issues/19840))
 - Sessions now recover automatically when the auth broker URL returns an error (e.g. a proxy's 403 during a DNS blip) instead of failing until restart ([#19236](https://github.com/can1357/oh-my-pi/issues/19236)).
 - Text that quotes `<think>` or `</think>` in inline code or code blocks no longer gets misparsed as the start or end of a thinking block.
 - Anthropic inference now honors `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
