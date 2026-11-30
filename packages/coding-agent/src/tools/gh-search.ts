@@ -24,6 +24,7 @@ import type {
 	GhApiUser,
 	GhLabel,
 	GhSearchCodeResult,
+	GhSearchCodeTextMatch,
 	GhSearchCommitResult,
 	GhSearchRepoResult,
 	GhSearchResult,
@@ -215,7 +216,7 @@ export function apiCodeToSearchResult(item: GhApiSearchCodeItem): GhSearchCodeRe
 		path: item.path,
 		repository: { nameWithOwner: item.repository?.full_name },
 		sha: item.sha,
-		textMatches: item.text_matches?.map(match => ({ fragment: match.fragment, property: match.property })),
+		textMatches: item.text_matches?.map(({ fragment, property, matches }) => ({ fragment, property, matches })),
 		url: item.html_url,
 	};
 }
@@ -286,14 +287,25 @@ export async function resolveSearchRepoScope(
 	return tryResolveCurrentRepo(cwd, signal);
 }
 
+/** Whether `query` already carries an unquoted, non-negated `repo:<slug>` token (slugs compare case-insensitively). */
+function hasUnquotedPositiveRepoQualifier(query: string, slug: string): boolean {
+	const target = `repo:${slug.toLowerCase()}`;
+	return query
+		.replaceAll(/"(?:\\.|[^"\\])*"/g, " ")
+		.split(/\s+/)
+		.some(token => token.toLowerCase() === target);
+}
+
 /**
  * Split a resolved scope into the `repo:` qualifier and the host to search.
  * GitHub's search qualifiers take a bare `owner/repo`, so an enterprise host
- * has to travel as a separate `--hostname` instead of inside the query.
+ * has to travel as a separate `--hostname` instead of inside the query. A query
+ * that already names the same repo keeps only the host so the qualifier is not doubled.
  */
-function searchScope(repo: string | undefined): { qualifier?: string; host?: string } {
+function searchScope(repo: string | undefined, query: string): { qualifier?: string; host?: string } {
 	if (!repo) return {};
 	const ref = parseRepoRef(repo);
+	if (hasUnquotedPositiveRepoQualifier(query, ref.slug)) return { host: ref.host };
 	return { qualifier: `repo:${ref.slug}`, host: ref.host };
 }
 
@@ -328,6 +340,25 @@ export function formatSearchResults(
 	return lines.join("\n").trim();
 }
 
+/** The fragment line holding the first reported match, falling back to the first non-blank fragment line. */
+function extractCodeMatchLine(match: GhSearchCodeTextMatch | undefined): string | undefined {
+	const fragment = match?.fragment;
+	if (!fragment) return undefined;
+	const start = match.matches?.[0]?.indices?.[0];
+	if (typeof start === "number" && start >= 0 && start <= fragment.length) {
+		const lineStart = start === 0 ? 0 : fragment.lastIndexOf("\n", start - 1) + 1;
+		const rawEnd = fragment.indexOf("\n", start);
+		const matchedLine = normalizeText(fragment.slice(lineStart, rawEnd === -1 ? fragment.length : rawEnd));
+		if (matchedLine) return matchedLine;
+	}
+	return normalizeText(fragment)
+		.split("\n")
+		.find(line => line.trim().length > 0);
+}
+
+const SEARCH_CODE_OR_PATTERN = /(?:^|\s)OR(?:\s|$)/;
+const SEARCH_CODE_SINGLE_QUOTE_PATTERN = /(?:^|\s)'[^']+'(?:\s|$)/;
+
 export function formatSearchCodeResults(query: string, repo: string | undefined, items: GhSearchCodeResult[]): string {
 	const lines: string[] = [`# GitHub code search`, "", `Query: ${query}`];
 	pushLine(lines, "Repository", repo);
@@ -336,6 +367,11 @@ export function formatSearchCodeResults(query: string, repo: string | undefined,
 	if (items.length === 0) {
 		lines.push("");
 		lines.push("No code matches found.");
+		if (SEARCH_CODE_OR_PATTERN.test(query) || SEARCH_CODE_SINGLE_QUOTE_PATTERN.test(query)) {
+			lines.push(
+				"Note: GitHub REST /search/code treats OR as a literal word (run separate queries) and requires double quotes for phrases.",
+			);
+		}
 		return lines.join("\n").trim();
 	}
 
@@ -345,10 +381,7 @@ export function formatSearchCodeResults(query: string, repo: string | undefined,
 		pushLine(lines, "  Repo", item.repository?.nameWithOwner);
 		pushLine(lines, "  Commit", formatShortSha(item.sha));
 		pushLine(lines, "  URL", item.url);
-		const fragment = item.textMatches?.find(match => match.fragment)?.fragment;
-		if (fragment) {
-			pushLine(lines, "  Match", normalizeText(fragment).split("\n", 1)[0]);
-		}
+		pushLine(lines, "  Match", extractCodeMatchLine(item.textMatches?.find(match => match.fragment)));
 	}
 
 	return lines.join("\n").trim();
@@ -437,7 +470,7 @@ async function resolveDatedSearch(
 	const dateQualifier = buildSearchDateQualifier(dateField, params.since, params.until);
 	const displayQuery = composeSearchQuery([params.query, dateQualifier]);
 	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), displayQuery, signal);
-	return { limit, displayQuery, repo, scope: searchScope(repo) };
+	return { limit, displayQuery, repo, scope: searchScope(repo, displayQuery) };
 }
 
 /** Issue and pull request search share GitHub's `search/issues` endpoint, split by the `is:` qualifier. */
@@ -488,7 +521,7 @@ export async function executeSearchCode(
 	}
 	const limit = resolveSearchLimit(params.limit);
 	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), query, signal);
-	const scope = searchScope(repo);
+	const scope = searchScope(repo, query);
 	const apiQuery = composeSearchQuery([query, scope.qualifier]);
 	const args = buildGhApiSearchArgs("code", apiQuery, limit, {
 		host: scope.host,
