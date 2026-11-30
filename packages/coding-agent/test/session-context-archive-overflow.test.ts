@@ -20,7 +20,13 @@ describe("snapcompact archive overflow", () => {
 		}));
 		sessionManager.appendCompaction("Archived history.", undefined, firstKeptEntryId, 150_000, {
 			preserveData: {
-				[snapcompact.PRESERVE_KEY]: { frames, totalChars: 24, truncatedChars: 0, textHead: "HEAD", textTail: "TAIL" },
+				[snapcompact.PRESERVE_KEY]: {
+					frames,
+					totalChars: 24,
+					truncatedChars: 0,
+					textHead: "HEAD",
+					textTail: "TAIL",
+				},
 			},
 		});
 
