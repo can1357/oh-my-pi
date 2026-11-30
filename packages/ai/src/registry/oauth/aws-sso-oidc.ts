@@ -85,7 +85,7 @@ export function createJsonApi(provider: string, label: string): JsonApi {
 		},
 		requireOk: (response, message) => {
 			if (!response.ok)
-				throw error(`${message}: HTTP ${response.status}`, { kind: "device-auth", status: response.status });
+				throw error(`${message}: HTTP ${response.status}`, { kind: "http", status: response.status });
 			if (!isRecord(response.data)) throw error(`${label} returned an invalid response`);
 			return response.data;
 		},
