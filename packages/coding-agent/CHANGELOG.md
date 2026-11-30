@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
 
 ## [19.4.0] - 2026-11-30
 
