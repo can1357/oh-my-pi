@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+- Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
 ### Fixed
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
+- Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
 
 ## [19.4.0] - 2026-11-30
 
