@@ -87,8 +87,8 @@ describe("refreshShellConfigCache", () => {
 		},
 	);
 
-	// The filter keeps the project the spawn environment was first built or captured
-	// in, so the first refresh can come after a switch without changing it.
+	// The filter targets the launch project, so the first build or capture can come
+	// after a switch without changing it.
 	for (const [first, firstLine] of [
 		["a refresh", "refreshShellConfigCache();"],
 		["a build", "getShellConfig();"],
@@ -108,6 +108,41 @@ describe("refreshShellConfigCache", () => {
 			expect(result).toEqual({ child: null, loaded: "a-secret" });
 		});
 	}
+
+	// `omp --cwd B` launched from A (or a move before the first bash command) changes
+	// the project dir before any spawn environment is built; the values to filter are
+	// still the launch project's, which is where `process.env` got them from.
+	for (const [name, lines] of [
+		["a build", ["const child = getShellConfig().env;"]],
+		["a refresh", ["refreshShellConfigCache();", "const child = getShellConfig().env;"]],
+	] as const) {
+		it(`filters the launch project's dotenv values when the project moves before ${name}`, async () => {
+			const launch = tempProject("OMP_MOVE_ONLY_IN_LAUNCH=leak\n");
+			const other = tempProject("OMP_MOVE_ONLY_IN_OTHER=other\n");
+			const result = await probe(launch, { OMP_MOVE_ONLY_IN_LAUNCH: undefined, OMP_MOVE_ONLY_IN_OTHER: undefined }, [
+				`setProjectDir(${JSON.stringify(other)});`,
+				...lines,
+				"process.stdout.write(JSON.stringify({",
+				"  launch: child.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
+				"  other: child.OMP_MOVE_ONLY_IN_OTHER ?? null,",
+				"  loaded: process.env.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
+				"}));",
+			]);
+			expect(result).toEqual({ launch: null, other: null, loaded: "leak" });
+		});
+	}
+
+	it("keeps the plain-launch child environment: launch dotenv values dropped, parent-exported ones kept", async () => {
+		const launch = tempProject("OMP_PLAIN_DOTENV_ONLY=from-dotenv\n");
+		const result = await probe(launch, { OMP_PLAIN_DOTENV_ONLY: undefined, OMP_PLAIN_PARENT: "parent" }, [
+			"const child = getShellConfig().env;",
+			"process.stdout.write(JSON.stringify({",
+			"  dotenvOnly: child.OMP_PLAIN_DOTENV_ONLY ?? null,",
+			"  parent: child.OMP_PLAIN_PARENT ?? null,",
+			"}));",
+		]);
+		expect(result).toEqual({ dotenvOnly: null, parent: "parent" });
+	});
 });
 
 it.each([
