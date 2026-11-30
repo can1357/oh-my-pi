@@ -452,6 +452,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(mark).toHaveBeenCalledWith("anthropic", "test-session", {
 				retryAfterMs: expect.any(Number),
 				providerTimed: true,
+				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
 				baseUrl: model.baseUrl,
 				modelId: model.id,
 				signal: expect.any(AbortSignal),

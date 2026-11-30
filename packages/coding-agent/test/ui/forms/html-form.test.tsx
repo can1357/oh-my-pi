@@ -15,7 +15,6 @@ import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
-import "../../../src/ui/styles/dock/covering";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
@@ -70,6 +69,7 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 	const skipNotice = options.skipNotice;
 	const dialog = () => (
 		<HtmlFormDialog
+			key="ask"
 			model={model}
 			terminalRows={() => terminalRows}
 			skipNotice={skipNotice === undefined ? undefined : () => skipNotice}
@@ -77,15 +77,14 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 		/>
 	);
 	const widgets = options.widgets;
+	// The ask is a dock node of its own beside other dock rows, as the app mounts it.
 	const term = createTestTerminal(
 		() => ({
 			dock:
 				widgets === undefined
 					? dialog()
 					: [
-							<col key="ask" role="omp.dock.covering">
-								{dialog()}
-							</col>,
+							dialog(),
 							<col key="widgets">
 								{Array.from({ length: widgets }, (_, i) => (
 									<text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />
@@ -95,8 +94,7 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 		}),
 		{ columns, rows, ...(options.dark ? { theme: loadThemeSync("dark") } : {}) },
 	);
-	const top = term.surface.dock()[0]!;
-	term.focus(widgets === undefined ? top : top.children()[0]!);
+	term.focus(term.surface.dock()[0]!);
 	return {
 		term,
 		model,
