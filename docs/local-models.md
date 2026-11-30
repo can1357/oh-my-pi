@@ -42,15 +42,17 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   pair is served by one machine-wide worker — an `infer` unit of the omp daemon,
   reached through the daemon endpoint under the run root (run root per `getRunDir`;
   Windows: a named pipe) over the daemon tunnel. ONNX and MLX workers for the same
-  model can coexist. All omp processes share it, so weights are not duplicated
-  per omp instance. Nothing supervises it beyond the daemon: the worker exits
-  on its own after 15 minutes without a request (`OMP_TINY_WORKER_IDLE_MS`
+  model can coexist. The first omp process that needs the pair opens the unit;
+  all omp processes share it, so weights are not duplicated per omp instance.
+  Nothing supervises it beyond the daemon: after 15 minutes without a request the
+  daemon stops the unit, SIGKILLing its worker (`OMP_TINY_WORKER_IDLE_MS`
   overrides the window for tests), and the next request from any omp process
-  starts a fresh one. `ping` returns a launch tag (`<omp version>|onnx|<device>|<dtype>` or
-  `mlx|<mlx-lm version>|<script crc>`), so an omp upgrade or a changed
-  `providers.tinyModelDevice`/`providers.tinyModelDtype` replaces a stale ONNX worker;
-  MLX replacement follows its runtime version/script tag. Concurrent ONNX clients with
-  conflicting device/dtype settings can replace each other's worker, so agree on those settings.
+  starts a fresh one; worker output goes to the daemon log. Each unit key carries
+  model, backend, device, and dtype, so a changed
+  `providers.tinyModelDevice`/`providers.tinyModelDtype` opens a fresh worker while
+  the stale one idles out; an omp upgrade hands the daemon over to the new version,
+  replacing all units. Concurrent ONNX clients with conflicting device/dtype
+  settings can replace each other's worker, so agree on those settings.
   The protocol is message-level (`load`, `chat` with messages / prefill /
   stop / max tokens); prompt construction and title extraction live in the client so both worker
   kinds are interchangeable.
