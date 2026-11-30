@@ -412,8 +412,15 @@ impl EventSink for SegmentObserver {
 		self.trace.event(event);
 	}
 
-	fn output(&self, tag: Option<crate::bash::ids::CmdTag>, t_ns: u64, fd: i32, bytes: &[u8]) {
-		self.trace.output(tag, t_ns, fd, bytes);
+	fn output(
+		&self,
+		tag: Option<crate::bash::ids::CmdTag>,
+		t_ns: u64,
+		fd: i32,
+		origin_fd: Option<i32>,
+		bytes: &[u8],
+	) {
+		self.trace.output(tag, t_ns, fd, origin_fd, bytes);
 	}
 
 	fn output_end(&self, t_ns: u64, fd: i32) {
@@ -600,7 +607,14 @@ impl EventSink for RunTrace {
 		self.version.store(inner.seq, Ordering::Release);
 	}
 
-	fn output(&self, tag: Option<crate::bash::ids::CmdTag>, t_ns: u64, fd: i32, bytes: &[u8]) {
+	fn output(
+		&self,
+		tag: Option<crate::bash::ids::CmdTag>,
+		t_ns: u64,
+		fd: i32,
+		origin_fd: Option<i32>,
+		bytes: &[u8],
+	) {
 		if bytes.is_empty() {
 			return;
 		}
@@ -613,7 +627,9 @@ impl EventSink for RunTrace {
 		let seq = inner.seq;
 		let t = inner.t_ns;
 		let segment = inner.segment_index();
-		inner.journal.output(seq, t, tag, fd, bytes, segment);
+		inner
+			.journal
+			.output(seq, t, tag, fd, origin_fd, bytes, segment);
 		self.version.store(seq, Ordering::Release);
 	}
 
