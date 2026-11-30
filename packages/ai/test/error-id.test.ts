@@ -106,6 +106,30 @@ describe("error-id classification", () => {
 	});
 
 	it.each([
+		"ETIMEDOUT",
+		"ECONNRESET",
+		"ECONNREFUSED",
+		"ECONNABORTED",
+		"EPIPE",
+		"EAI_AGAIN",
+		"UND_ERR_BODY_TIMEOUT",
+		"UND_ERR_CLOSED",
+		"UND_ERR_CONNECT_TIMEOUT",
+		"UND_ERR_HEADERS_TIMEOUT",
+		"UND_ERR_SOCKET",
+	])("classifies relayed transport code %s as transient, not an operation timeout", code => {
+		const errorMessage = `Upstream stream failed before the response completed. (transport: ${code})`;
+		for (const id of [
+			classifyMessage(errorMessage),
+			AIError.classify(new Error(`Turn prefix summarization failed: ${errorMessage}`), "openai-completions"),
+		]) {
+			expectTransient(id, true);
+			expect(AIError.is(id, AIError.Flag.Timeout)).toBe(false);
+		}
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
+	});
+
+	it.each([
 		"stream error: stream disconnected before completion: stream closed before response.completed",
 		"Upstream response stream was interrupted",
 		"Upstream stream ended before terminal chunk",
