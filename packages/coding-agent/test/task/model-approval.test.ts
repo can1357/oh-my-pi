@@ -309,6 +309,7 @@ describe("per-call model advertisement", () => {
 			memoryBackendSession: () => ({}) as never,
 			clearInheritedProviderPromptCacheKey: () => {},
 			clearMemoryPromotionSnapshot: () => {},
+			setAmbientContextFiles: () => {},
 			captureMemoryPromotionSnapshot: () => {},
 			emitNotice: () => {},
 			mcpStartupMount: () => false,

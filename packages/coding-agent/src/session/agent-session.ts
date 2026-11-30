@@ -263,7 +263,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
-import type { ImageAttachmentEntry, ToolSession } from "../tools";
+import type { ContextFileEntry, ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
@@ -554,6 +554,7 @@ import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime"
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
+import { ContextFileTracker } from "./context-file-tracker";
 import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -1129,6 +1130,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #models: ModelControls;
 	readonly #tools: SessionTools;
+	/** Nested AGENTS.md discovery on `read` and live updates of the loaded context files. */
+	readonly #contextFiles: ContextFileTracker;
 	readonly #prewalk: PrewalkCoordinator;
 
 	readonly #providerBoundary: SessionProviderBoundary;
@@ -2286,6 +2289,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
+		this.#contextFiles = new ContextFileTracker({
+			settings: config.settings,
+			cwd: () => this.sessionManager.getCwd(),
+			additionalDirectories: () => this.sessionManager.getAdditionalDirectories(),
+			messages: () => this.agent.state.messages,
+		});
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.restrictToolNames = config.restrictToolNames === true;
@@ -2798,7 +2807,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
-		this.agent.setAsideMessageProvider(boundary => {
+		this.agent.setAsideMessageProvider(async boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
 			// one: that turn's text is its result.
@@ -2806,6 +2815,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
+			queued.push(...(await this.#contextFiles.takeAsides()));
 			queued.push(...this.yieldQueue.drainLazy());
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
@@ -2856,6 +2866,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryBackendSession: () => this,
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
+			setAmbientContextFiles: files => {
+				this.setAmbientContextFiles(files).catch(error =>
+					logger.warn("Failed to watch context files", { error: String(error) }),
+				);
+			},
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
@@ -4541,6 +4556,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+		}
+		// Before any await: nested discovery must be registered by the time the loop
+		// polls asides after this tool batch.
+		if (event.type === "tool_execution_end" && event.toolName === "read" && !event.isError) {
+			this.#contextFiles.noteReadResult(event.result);
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -7634,6 +7654,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
+		this.#contextFiles.reset();
 		this.#pendingNextTurnMessages = [];
 		this.#pendingExcludedRows = [];
 		this.#experimentalContextNotesReminder = undefined;
@@ -10283,15 +10304,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const previewToolCommandMountNotice = isUserQueuedMessage(message)
 				? this.#tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: baseToolCommandCatalogDelivered })
 				: undefined;
-			const maintenanceMessages = previewToolCommandMountNotice?.notice ? [...messages] : messages;
-			if (maintenanceMessages !== messages && previewToolCommandMountNotice?.notice) {
-				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, previewToolCommandMountNotice.notice);
+			// A changed context file adds up to a read-sized message per file. Build the
+			// update before maintenance (it consumes no state: delivery is read back from
+			// the messages in context) so the size check sees the request's true size.
+			let contextFileUpdate = isUserQueuedMessage(message) ? await this.#contextFiles.takePromptUpdate() : undefined;
+			if (this.#promptGeneration !== generation) {
+				return false;
+			}
+			const previewNotices = [
+				...(previewToolCommandMountNotice?.notice ? [previewToolCommandMountNotice.notice] : []),
+				...(contextFileUpdate ? [contextFileUpdate] : []),
+			];
+			const maintenanceMessages = previewNotices.length > 0 ? [...messages] : messages;
+			if (maintenanceMessages !== messages) {
+				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, ...previewNotices);
 			}
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
 			);
 			if (this.#promptGeneration !== generation) {
 				return false;
+			}
+			// Compaction may have rewritten history and dropped an earlier update that had suppressed this one,
+			// so the pending update is derived again from what is actually in context now.
+			if (isUserQueuedMessage(message)) {
+				contextFileUpdate = await this.#contextFiles.takePromptUpdate();
+				if (this.#promptGeneration !== generation) {
+					return false;
+				}
 			}
 			if (autoParallel) {
 				const plan = await autoParallel;
@@ -10338,7 +10378,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
-			if (toolCommandMountNotice || toolRosterNotice || evalPreludeNotice || sessionAgentNotice || skillNotice) {
+			if (this.#promptGeneration !== generation) {
+				return false;
+			}
+			if (
+				toolCommandMountNotice ||
+				toolRosterNotice ||
+				evalPreludeNotice ||
+				sessionAgentNotice ||
+				skillNotice ||
+				contextFileUpdate
+			) {
 				messages.splice(
 					toolCommandMountNoticeIndex,
 					0,
@@ -10347,6 +10397,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
+					...(contextFileUpdate ? [contextFileUpdate] : []),
 				);
 			}
 
@@ -13130,6 +13181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#irc.clearPending();
 			this.#sessionGeneration++;
+			this.#contextFiles.reset();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -15179,6 +15231,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseTtsrReservations(previousSteeringMessages);
 			this.#releaseTtsrReservations(previousFollowUpMessages);
 			this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
+			// Instructions queued from the old conversation's reads must not reach the new one.
+			this.#contextFiles.reset();
 			if (previousSessionState.sessionId !== this.sessionManager.getSessionId()) {
 				this.#notifySessionChangeCallbacks();
 			}
@@ -17193,6 +17247,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Reload the advisor roster and its imported instructions from disk. */
 	reloadAdvisorConfigs(): Promise<{ count: number; warnings: string[] }> {
 		return this.#advisors.reloadConfigs();
+	}
+
+	/**
+	 * Declare the context files the system prompt was just built with. Edits and
+	 * deletions of these files are announced to the model before its next request.
+	 */
+	async setAmbientContextFiles(
+		files: readonly ContextFileEntry[],
+		options?: { diskBacked?: boolean; virtualPaths?: ReadonlySet<string>; nestedDiscovery?: boolean },
+	): Promise<void> {
+		await this.#contextFiles.setAmbientFiles(files, options);
 	}
 
 	/**

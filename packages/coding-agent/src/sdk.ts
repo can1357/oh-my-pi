@@ -343,6 +343,7 @@ import {
 	BUILTIN_TOOLS,
 	createTools,
 	createToolCommandState,
+	type ContextFileEntry,
 	type DeferredDiagnosticsEntry,
 	HIDDEN_TOOLS,
 	isBuiltinTaskPlanned,
@@ -2601,6 +2602,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigsPromise,
 		]);
 	let contextFiles = initialContextFiles;
+	// What the latest prompt was actually built from: `contextFiles` plus any additional-root files.
+	let promptContextFiles: ReadonlyArray<ContextFileEntry> | undefined;
 
 	let agent: Agent;
 	const effectiveGetApiKey =
@@ -4757,6 +4760,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeRepoContext,
 			});
 
+			promptContextFiles = defaultPrompt.contextFiles ?? contextFiles;
+
 			if (typeof options.systemPrompt !== "function") {
 				return defaultPrompt;
 			}
@@ -4765,6 +4770,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
+				contextFiles: defaultPrompt.contextFiles,
 			};
 		};
 
@@ -5732,6 +5738,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;
+		// A fixed system prompt replaces the project context block, so nothing in it is watchable.
+		const promptIsFixed =
+			(options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") ||
+			$env.NULL_PROMPT === "true";
+		await session.setAmbientContextFiles(promptIsFixed ? [] : (promptContextFiles ?? contextFiles), {
+			// Only entries the caller supplied may lack a file; anything else came from disk discovery.
+			diskBacked: true,
+			virtualPaths: new Set((options.contextFiles ?? []).map(file => path.resolve(file.path))),
+			// An explicit empty list means the caller wants no project context, nested or otherwise.
+			nestedDiscovery: !promptIsFixed && options.contextFiles?.length !== 0,
+		});
 		// Tool state belongs to one conversation: /new and switchSession fire the
 		// change callbacks, so start a fresh one there. Stale hashline tags would
 		// otherwise surface as "issued in this session" in mismatch diagnostics
