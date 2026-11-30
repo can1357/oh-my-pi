@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
@@ -73,28 +77,6 @@
 - Fixed models hub issues: thinking-level chips follow the symbol preset, and fallback chains list only chat-eligible models ([#21016](https://github.com/can1357/oh-my-pi/issues/21016), [#20897](https://github.com/can1357/oh-my-pi/issues/20897), [#20907](https://github.com/can1357/oh-my-pi/pull/20907) by [@koeria](https://github.com/koeria)).
 - Extensions loaded by the compiled binary can now import `autolearn/settings` ([#16454](https://github.com/can1357/oh-my-pi/issues/16454)).
 - The todo reminder no longer automatically continues a turn that ends with a recommendation ([#17253](https://github.com/can1357/oh-my-pi/issues/17253)).
-- On Windows, subagent calls from Python cells that define kernel `tools` now fail with an explanation instead of deadlocking ([#18644](https://github.com/can1357/oh-my-pi/issues/18644)).
-- Opening named browser tabs over `app.cdp_url` attaches only the matching tabs, so one hung tab no longer breaks the others ([#16621](https://github.com/can1357/oh-my-pi/issues/16621)).
-- Hindsight auto-recall limits queries to the server's 500-token limit ([#17787](https://github.com/can1357/oh-my-pi/issues/17787)).
-- Table charts now handle day-first dates and non-ASCII units, and no longer draw comparison charts for incidental "new" or "previous" row names ([#16331](https://github.com/can1357/oh-my-pi/issues/16331)).
-- The bash visualization shows an executed script shim as the command that ran it ([#19627](https://github.com/can1357/oh-my-pi/issues/19627)).
-- `frame.ariaSnapshot({ diff: true })` now returns diffs ([#16622](https://github.com/can1357/oh-my-pi/issues/16622)).
-- Python and JS eval now start even when the session's working directory has been deleted ([#16376](https://github.com/can1357/oh-my-pi/issues/16376)).
-- Composer predictions now work on reasoning models that can't lower effort per message, and resumed sessions show their last prediction again ([#20992](https://github.com/can1357/oh-my-pi/pull/20992) by [@shryu1994](https://github.com/shryu1994)).
-- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Wrapped diff rows in the git app break at word boundaries ([#21020](https://github.com/can1357/oh-my-pi/pull/21020) by [@aleister1102](https://github.com/aleister1102)).
-- Subagent fixes: cost totals include subagents of `--no-session` runs, reusing a live agent's id no longer destroys that agent's workspace, MCP tool views are correct for revived agents, clones and orphaned subagents, and revived pre-rewind subagents stay in the Agent Hub ([#21029](https://github.com/can1357/oh-my-pi/pull/21029) by [@sjawhar](https://github.com/sjawhar), [#21033](https://github.com/can1357/oh-my-pi/pull/21033) by [@sjawhar](https://github.com/sjawhar), [#21031](https://github.com/can1357/oh-my-pi/pull/21031) by [@sjawhar](https://github.com/sjawhar), [#21032](https://github.com/can1357/oh-my-pi/pull/21032) by [@sjawhar](https://github.com/sjawhar)).
-- LiteLLM providers in `models.yml` now offer exactly the reasoning levels their deployments declare, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
-- In Tern, copying a sent prompt also copies its images.
-- Service logs and `notify`/`ready.log` matching now collapse progress-bar redraws into a single line. Large output bursts no longer load the whole log into memory, and logs of detached services omp started are cleared at 25 MiB.
-- CPU profiles now cover the whole capture, show idle time, and no longer stop the event-loop watchdog.
-- `edit` fixes: an empty `*** Replace Block:` deletes the block, a stray final `*** Find` is ignored with a warning, and errors name which `*** Find` failed.
-- Large command outputs with many lines ending in `{` or `[` no longer stall.
-- Background process handling: self-detaching daemons and macOS wrapper-launched services are no longer flagged or killed, reminders no longer push adopting daemons, and `cmd &` servers outlive omp in print, JSON and ACP modes ([#20572](https://github.com/can1357/oh-my-pi/issues/20572), [#20828](https://github.com/can1357/oh-my-pi/pull/20828) by [@koeria](https://github.com/koeria)).
-- `tab.requests({ filter })` in cmux browser tabs now accepts `*` glob patterns ([#21007](https://github.com/can1357/oh-my-pi/pull/21007) by [@H4vC](https://github.com/H4vC)).
-- A `bash` call ended by `exit` or `set -e` now reports how it ended ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
-- llama.cpp discovery makes decision models available to the `judge` role ([#20997](https://github.com/can1357/oh-my-pi/issues/20997)).
-- Sessions with missing images now show placeholders instead of failing every turn ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
 - Fixed eval issues: on Windows, subagent calls that previously deadlocked now fail with an explanation, and eval starts even if the working directory was deleted ([#18644](https://github.com/can1357/oh-my-pi/issues/18644), [#16376](https://github.com/can1357/oh-my-pi/issues/16376)).
 - Hindsight auto-recall now respects the server's 500-token query limit ([#17787](https://github.com/can1357/oh-my-pi/issues/17787)).
 - Fixed table charts with day-first dates and non-ASCII units ([#16331](https://github.com/can1357/oh-my-pi/issues/16331)).
