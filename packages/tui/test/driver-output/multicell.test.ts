@@ -1,7 +1,3 @@
-/**
- * OSC 66 scaled text spans rows below its own; a blank row drawn there must
- * not erase the cells the glyph covers (kitty erases the whole multicell glyph).
- */
 import { describe, expect, it } from "bun:test";
 import { coveredCells, drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { Vt } from "./vt";
@@ -20,22 +16,18 @@ describe("OSC 66 multicell rows", () => {
 		expect(drawRow("  \x1b[0m", 30, 12)).toBe("\r\x1b[0m\x1b[12C\x1b[K");
 	});
 
-	for (const fullscreen of [false, true]) {
-		it(`keeps the scaled glyph on screen (${fullscreen ? "alternate" : "inline"})`, () => {
-			const vt = new Vt({ columns: 30, rows: 8 });
-			const rows = [TITLE, "", "body"];
+	it.each([false, true])("keeps a scaled glyph after repaint (fullscreen=%s)", fullscreen => {
+		const vt = new Vt({ columns: 30, rows: 8 });
+		const paint = (tail: string) => {
+			const rows = [TITLE, "", tail];
 			vt.present(fullscreen ? { viewport: [], cursor: null, fullscreen: rows } : { viewport: rows, cursor: null });
-			const screen = vt.screen();
-			const top = screen.findIndex(row => row.includes("T"));
-			expect(top).toBeGreaterThanOrEqual(0);
-			expect(screen.join("\n")).toContain("body");
-			// Repaint the row below the glyph as a different blank-led frame: the glyph must survive.
-			vt.present(
-				fullscreen
-					? { viewport: [], cursor: null, fullscreen: [TITLE, "", "next"] }
-					: { viewport: [TITLE, "", "next"], cursor: null },
-			);
-			expect(vt.screen()[top]).toBe(screen[top]);
-		});
-	}
+			return vt.screen();
+		};
+		const screen = paint("body");
+		const top = screen.findIndex(row => row.includes("T"));
+		expect(top).toBeGreaterThanOrEqual(0);
+		expect(screen[top + 2]).toBe("body");
+		const repainted = paint("next");
+		expect(repainted.slice(top, top + 3)).toEqual([screen[top], screen[top + 1], "next"]);
+	});
 });

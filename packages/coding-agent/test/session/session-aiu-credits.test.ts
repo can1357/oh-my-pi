@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -51,23 +51,17 @@ function credits(manager: SessionManager): { nano: number; unknownCalls: number 
 	return { nano: stats.aiuNano, unknownCalls: stats.aiuUnknownCalls };
 }
 
-async function writeTranscript(file: string, lines: unknown[]): Promise<void> {
+/** Writes a transcript of one user turn followed by `replies` chained in order. */
+async function writeSession(file: string, cwd: string, replies: AssistantMessage[]): Promise<void> {
+	const timestamp = new Date().toISOString();
+	const user = { role: "user", content: "hi", timestamp: 1 };
+	const lines = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id: Bun.randomUUIDv7(), timestamp, cwd },
+		{ type: "message", id: "e0", parentId: null, timestamp, message: user },
+		...replies.map((message, i) => ({ type: "message", id: `e${i + 1}`, parentId: `e${i}`, timestamp, message })),
+	];
 	await fs.mkdir(path.dirname(file), { recursive: true });
 	await Bun.write(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
-}
-
-const timestamp = new Date().toISOString();
-
-function header(id: string, cwd: string): Record<string, unknown> {
-	return { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd };
-}
-
-function userEntry(id: string): Record<string, unknown> {
-	return { type: "message", id, parentId: null, timestamp, message: { role: "user", content: "hi", timestamp: 1 } };
-}
-
-function replyEntry(id: string, parentId: string, message: AssistantMessage): Record<string, unknown> {
-	return { type: "message", id, parentId, timestamp, message };
 }
 
 describe("session AI-credit accounting", () => {
@@ -109,31 +103,23 @@ describe("session AI-credit accounting", () => {
 		using tempDir = TempDir.createSync("@omp-session-aiu-fork-");
 		const cwd = path.join(tempDir.path(), "project");
 		const sourceFile = path.join(tempDir.path(), "sessions", "source.jsonl");
-		await writeTranscript(sourceFile, [
-			header("aiu-source", cwd),
-			userEntry("u1"),
-			replyEntry("a1", "u1", reply({ aiuNano: 3_000_000_000 })),
-			replyEntry("a2", "a1", reply({ missing: true })),
-		]);
+		await writeSession(sourceFile, cwd, [reply({ aiuNano: 3_000_000_000 }), reply({ missing: true })]);
 
-		const plain = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "plain"), undefined, {
-			suppressBreadcrumb: true,
-		});
+		const fork = (name: string, resetInheritedCost: boolean) =>
+			SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), name), undefined, {
+				suppressBreadcrumb: true,
+				resetInheritedCost,
+			});
+		const plain = await fork("plain", false);
 		expect(credits(plain)).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
 
-		const reset = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "reset"), undefined, {
-			suppressBreadcrumb: true,
-			resetInheritedCost: true,
-		});
+		const reset = await fork("reset", true);
 		// The copies lost their charge on purpose; they must not read as calls with a missing frame.
 		expect(credits(reset)).toEqual({ nano: 0, unknownCalls: 0 });
 		reset.appendMessage(reply({ aiuNano: 1_000_000_000 }));
 		expect(credits(reset)).toEqual({ nano: 1_000_000_000, unknownCalls: 0 });
 		await reset.flush();
-
-		const resetFile = reset.getSessionFile();
-		if (!resetFile) throw new Error("expected reset fork file");
-		const reopened = await SessionManager.open(resetFile);
+		const reopened = await SessionManager.open(reset.getSessionFile()!);
 		expect(credits(reopened)).toEqual({ nano: 1_000_000_000, unknownCalls: 0 });
 		await Promise.all([plain.close(), reset.close(), reopened.close()]);
 	});
@@ -162,71 +148,39 @@ describe("resumed session AI credits", () => {
 		return session;
 	}
 
+	const tempDir = TempDir.createSync("@omp-session-aiu-resume-");
+	afterAll(() => tempDir.removeSync());
+
+	/** A root billed `own` whose subagent `Worker` (an id every root uses) made `worker` calls. */
+	async function writeRoot(name: string, own: AssistantMessage[], worker: AssistantMessage[] = []): Promise<string> {
+		const file = path.join(tempDir.path(), "sessions", `${name}.jsonl`);
+		await writeSession(file, tempDir.path(), own);
+		await writeSession(path.join(tempDir.path(), "sessions", name, "Worker.jsonl"), tempDir.path(), worker);
+		return file;
+	}
+
+	async function hydratedAiu(session: AgentSession): Promise<{ nano: number; unknownCalls: number } | undefined> {
+		await session.hydratePersistedSubagents();
+		return session.getSessionStats().aiu;
+	}
+
 	it("shows no credits for a transcript recorded before the billing frame was read", async () => {
-		using tempDir = TempDir.createSync("@omp-session-aiu-legacy-");
-		const file = path.join(tempDir.path(), "sessions", "legacy.jsonl");
-		await writeTranscript(file, [
-			header("aiu-legacy", tempDir.path()),
-			userEntry("u1"),
-			replyEntry("a1", "u1", reply({})),
-			replyEntry("a2", "a1", reply({})),
-		]);
-
-		const session = await resume(file);
-		await session.hydratePersistedSubagents();
+		const session = await resume(await writeRoot("legacy", [reply({}), reply({})]));
 		// Neither `0.000+ cr` nor two frameless calls: older builds never read the frame.
-		expect(session.getSessionStats().aiu).toBeUndefined();
+		expect(await hydratedAiu(session)).toBeUndefined();
 	});
 
-	it("counts a persisted subagent's credits after a restart", async () => {
-		using tempDir = TempDir.createSync("@omp-session-aiu-tree-");
-		const file = path.join(tempDir.path(), "sessions", "root.jsonl");
-		await writeTranscript(file, [
-			header("aiu-root", tempDir.path()),
-			userEntry("u1"),
-			replyEntry("a1", "u1", reply({ aiuNano: 1_000_000_000 })),
-		]);
-		await writeTranscript(path.join(tempDir.path(), "sessions", "root", "Worker.jsonl"), [
-			header("aiu-worker", tempDir.path()),
-			userEntry("w1"),
-			replyEntry("w2", "w1", reply({ aiuNano: 2_000_000_000 })),
-			replyEntry("w3", "w2", reply({ missing: true })),
-		]);
-
-		const session = await resume(file);
-		await session.hydratePersistedSubagents();
-		expect(session.getSessionStats().aiu).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
-	});
-
-	it("counts a root's persisted subagents again after switching away and back", async () => {
-		using tempDir = TempDir.createSync("@omp-session-aiu-switch-");
-		/** A root billed `own` nano-AIU whose subagent `Worker` (an id both roots use) billed `worker`. */
-		const writeRoot = async (name: string, own: number, worker: number): Promise<string> => {
-			const file = path.join(tempDir.path(), "sessions", `${name}.jsonl`);
-			await writeTranscript(file, [
-				header(`aiu-${name}`, tempDir.path()),
-				userEntry("u1"),
-				replyEntry("a1", "u1", reply({ aiuNano: own })),
-			]);
-			await writeTranscript(path.join(tempDir.path(), "sessions", name, "Worker.jsonl"), [
-				header(`aiu-${name}-worker`, tempDir.path()),
-				userEntry("w1"),
-				replyEntry("w2", "w1", reply({ aiuNano: worker })),
-			]);
-			return file;
-		};
-		const fileA = await writeRoot("a", 1_000_000_000, 2_000_000_000);
-		const fileB = await writeRoot("b", 4_000_000_000, 8_000_000_000);
+	it("counts persisted subagents after a restart and again after switching away and back", async () => {
+		const workerA = [reply({ aiuNano: 2_000_000_000 }), reply({ missing: true })];
+		const fileA = await writeRoot("a", [reply({ aiuNano: 1_000_000_000 })], workerA);
+		const fileB = await writeRoot("b", [reply({ aiuNano: 4_000_000_000 })], [reply({ aiuNano: 8_000_000_000 })]);
 
 		const session = await resume(fileA);
-		await session.hydratePersistedSubagents();
-		expect(session.getSessionStats().aiu?.nano).toBe(3_000_000_000);
+		expect(await hydratedAiu(session)).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
 		// B's scan re-targets the shared `Worker` id at B's transcript.
 		expect(await session.switchSession(fileB)).toBe(true);
-		await session.hydratePersistedSubagents();
-		expect(session.getSessionStats().aiu?.nano).toBe(12_000_000_000);
+		expect(await hydratedAiu(session)).toEqual({ nano: 12_000_000_000, unknownCalls: 0 });
 		expect(await session.switchSession(fileA)).toBe(true);
-		await session.hydratePersistedSubagents();
-		expect(session.getSessionStats().aiu?.nano).toBe(3_000_000_000);
+		expect(await hydratedAiu(session)).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
 	});
 });

@@ -6,7 +6,6 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
-	isNonBlankContext,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
@@ -28,7 +27,11 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
-import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
+import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
+import type { InterceptionResult } from "../../tools/bash-interceptor";
+import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
@@ -335,19 +338,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					this.#agent,
 				)) as ToolCallEventResult | undefined;
 
-				if (callResult?.block) {
-					const reason = callResult.reason || "Tool execution was blocked by an extension";
-					throw new Error(reason);
-				}
-				if (isNonBlankContext(callResult?.additionalContext)) {
-					pendingAdditionalContext = callResult.additionalContext;
-				}
+				const applied = applyToolCallResult(
+					callResult,
+					"Tool execution was blocked by an extension",
+					context?.toolCall?.providerMetadata?.type === "computer",
+				);
+				pendingAdditionalContext = applied.additionalContext;
 				// A non-blocking handler may replace the execution input. The returned object is the raw
-				// input passed to `execute` (handler-owned; not re-normalized). Skipped for `computer`
-				// tool calls, whose event input is a synthetic {actions,pendingSafetyChecks} view
-				// (see toolEventArgs) rather than the real execution params.
-				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
-					effectiveParams = callResult.input as typeof params;
+				// input passed to `execute` (handler-owned; not re-normalized). `computer` calls carry a
+				// synthetic {actions,pendingSafetyChecks} event input (see toolEventArgs), so none applies.
+				if (applied.input !== undefined) {
+					effectiveParams = applied.input as typeof params;
 				}
 			} catch (err) {
 				if (err instanceof Error) {
@@ -372,6 +373,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// policy and prompts on `effectiveParams`, so the user approves exactly what executes. A revised
 		// input that newly resolves to `deny` is caught here even though the original passed the
 		// short-circuit above.
+		// Compare against `acpApprovedArgs` before `resolveApproval` runs: `EditTool.#inspect`
+		// caches a non-wire `Symbol(edit.inspection)` property on `resolvedArgs`, which
+		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
+		const acpBypass =
+			context !== undefined &&
+			Object.hasOwn(context, "acpApprovedArgs") &&
+			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(effectiveParams, context);
 		this.tool.bindApprovalTargets?.(resolvedArgs);
 		const resolved = resolveApproval(
@@ -389,14 +397,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			throw denyError(resolved, this.tool.name);
 		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
-		// ACP approval satisfies prompts only for the input the client approved: it compares
-		// against a deep snapshot because handlers can mutate the original argument object in
-		// place. Denies were enforced above, and provider safety checks remain independently
-		// required.
-		const acpBypass =
-			context !== undefined &&
-			Object.hasOwn(context, "acpApprovedArgs") &&
-			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
 		// checks are per-call, so they never offer a grant of any kind.
 		const grantable =
@@ -414,6 +414,44 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
 			reason: resolved.reason,
 		};
+		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
+		if (interceptorEnabled && approvalSettings && !acpBypass) {
+			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
+				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== this.tool.name,
+			);
+			let interception: InterceptionResult;
+			try {
+				interception = await untilAborted(signal, () =>
+					checkToolInterception(this.tool.name, resolvedArgs, {
+						availableTools: context?.toolNames ?? [],
+						toolAliases: aliases,
+						policy: approvalCheck.required ? "prompt" : "allow",
+						rules: cfgToolInterceptorRules.get(approvalSettings),
+						judge: () => this.runner.getJudge("tool-interceptor", approvalSettings),
+						timeoutMs: cfgJudgmentAttemptTimeoutMs.get(approvalSettings),
+						warnScope: approvalSettings,
+						signal,
+					}),
+				);
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+			if (interception.block) {
+				cancelPreflight();
+				throw denyError(
+					{
+						policy: "deny",
+						tier: resolved.tier,
+						override: true,
+						source: "tool",
+						reason: formatInterceptionDenyReason(interception),
+						...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
+					},
+					this.tool.name,
+				);
+			}
+		}
 
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];

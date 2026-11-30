@@ -1,139 +1,78 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { parseQueryTime, temporalBoost } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { owned } from "./helpers/Umnemopi1";
 
-const beams: BeamMemory[] = [];
-
-function makeBeam(): BeamMemory {
-	const beam = new BeamMemory({ sessionId: "temporal", dbPath: ":memory:" });
-	beams.push(beam);
-	return beam;
-}
-
-afterEach(() => {
-	while (beams.length > 0) beams.pop()?.close();
-});
-
-function iso(date: string): string {
-	return new Date(date).toISOString();
-}
+const QUERY_TIME = "2026-05-30T12:00:00.000Z";
+const makeBeam = () => owned(new BeamMemory({ sessionId: "temporal", dbPath: ":memory:" }));
 
 describe("temporal recall scoring", () => {
-	it("computes temporal boost with decay, invalid timestamps, and future clamping", () => {
-		const queryTime = new Date("2026-04-29T12:00:00.000Z");
-
-		expect(temporalBoost("2026-04-28T12:00:00.000Z", queryTime, 24)).toBeGreaterThan(0.36);
-		expect(temporalBoost("2026-04-28T12:00:00.000Z", queryTime, 24)).toBeLessThan(0.38);
-		expect(temporalBoost("2026-04-26T12:00:00.000Z", queryTime, 24)).toBeLessThan(0.06);
-		expect(temporalBoost("not-a-date", queryTime, 24)).toBe(0);
-		expect(temporalBoost("2026-04-29T15:00:00.000Z", queryTime, 24)).toBe(1);
-		expect(temporalBoost("2026-04-29T09:00:00+00:00", queryTime, 3)).toBeGreaterThan(0.36);
+	it.each([
+		["2026-04-28T12:00:00.000Z", 24, 0.368],
+		["2026-04-26T12:00:00.000Z", 24, 0.05],
+		["not-a-date", 24, 0],
+		["2026-04-29T15:00:00.000Z", 24, 1],
+		["2026-04-29T09:00:00+00:00", 3, 0.368],
+	] as const)("scores timestamp %s at a %i hour halflife", (timestamp, halflife, score) => {
+		expect(temporalBoost(timestamp, new Date("2026-04-29T12:00:00.000Z"), halflife)).toBeCloseTo(score, 3);
 	});
 
-	it("parses query time inputs and rejects invalid values", () => {
-		expect(parseQueryTime("2026-04-29").toISOString()).toBe("2026-04-29T00:00:00.000Z");
-		expect(parseQueryTime("2026-04-29T12:00:00").toISOString()).toBe("2026-04-29T12:00:00.000Z");
-		expect(parseQueryTime("2026-04-29T15:00:00+03:00").toISOString()).toBe("2026-04-29T12:00:00.000Z");
-		expect(parseQueryTime(new Date("2026-04-29T12:00:00.000Z")).toISOString()).toBe("2026-04-29T12:00:00.000Z");
-		expect(() => parseQueryTime("not-a-date")).toThrow();
-		expect(() => parseQueryTime(12345 as never)).toThrow();
+	it.each([
+		["2026-04-29", "2026-04-29T00:00:00.000Z"],
+		["2026-04-29T12:00:00", "2026-04-29T12:00:00.000Z"],
+		["2026-04-29T15:00:00+03:00", "2026-04-29T12:00:00.000Z"],
+		[new Date("2026-04-29T12:00:00.000Z"), "2026-04-29T12:00:00.000Z"],
+	] as const)("parses %s as a UTC instant", (input, expected) => {
+		expect(parseQueryTime(input).toISOString()).toBe(expected);
 	});
 
-	it("boosts recent memories over older matches when temporal scoring is enabled", async () => {
-		const beam = makeBeam();
-		beam.remember("Meeting about project alpha", { source: "test", importance: 0.5 });
-		beam.remember("Meeting about project beta", { source: "test", importance: 0.5 });
-		beam.db
-			.prepare("UPDATE working_memory SET timestamp = ? WHERE content LIKE ?")
-			.run(iso("2026-05-25T12:00:00.000Z"), "%alpha%");
-		beam.db
-			.prepare("UPDATE working_memory SET timestamp = ? WHERE content LIKE ?")
-			.run(iso("2026-05-30T10:00:00.000Z"), "%beta%");
-
-		const noTemporal = await beam.recall("meeting", 5, {
-			temporalWeight: 0,
-			queryTime: "2026-05-30T12:00:00.000Z",
-		});
-		const temporal = await beam.recall("meeting", 5, {
-			temporalWeight: 0.5,
-			temporalHalflife: 24,
-			queryTime: "2026-05-30T12:00:00.000Z",
-		});
-		const beta = temporal.find(result => result.content.includes("beta"));
-		const alpha = temporal.find(result => result.content.includes("alpha"));
-
-		expect(noTemporal.map(result => result.id).sort()).toEqual(temporal.map(result => result.id).sort());
-		expect(beta?.score ?? 0).toBeGreaterThan(alpha?.score ?? 0);
-		expect(beta?.temporal_score ?? 0).toBeGreaterThan(alpha?.temporal_score ?? 0);
+	it("rejects malformed query times", () => {
+		for (const input of ["not-a-date", 12345 as never]) expect(() => parseQueryTime(input)).toThrow();
 	});
 
-	it("leaves ordering stable when temporal weight is zero", async () => {
-		const beam = makeBeam();
-		beam.remember("Test content A", { source: "test", importance: 0.5 });
-		beam.remember("Test content B", { source: "test", importance: 0.5 });
+	it("applies temporal weight and per-call halflife to working memory ranking", async () => {
+		using beam = makeBeam();
+		const older = beam.remember("Meeting about project alpha");
+		const newer = beam.remember("Meeting about project beta");
+		// Compare old event timestamps without also expiring the fixtures.
+		beam.db.run("UPDATE working_memory SET timestamp = CASE WHEN id = ? THEN ? ELSE ? END", [
+			older,
+			"2026-05-25T12:00:00.000Z",
+			"2026-05-30T10:00:00.000Z",
+		]);
+		const queryTime = QUERY_TIME;
+		const unweighted = await beam.recall("meeting", 2, { queryTime });
+		const disabled = await beam.recall("meeting", 2, { queryTime, temporalWeight: 0 });
+		expect(disabled.map(row => [row.id, row.score])).toEqual(unweighted.map(row => [row.id, row.score]));
 
-		const implicit = await beam.recall("test content", 5, { queryTime: "2026-05-30T12:00:00.000Z" });
-		const explicit = await beam.recall("test content", 5, {
-			temporalWeight: 0,
-			queryTime: "2026-05-30T12:00:00.000Z",
-		});
-
-		expect(explicit.map(result => result.id)).toEqual(implicit.map(result => result.id));
-		expect(explicit.map(result => result.score)).toEqual(implicit.map(result => result.score));
+		const options = { queryTime, temporalWeight: 0.5 };
+		const short = await beam.recall("meeting", 2, { ...options, temporalHalflife: 6 });
+		const long = await beam.recall("meeting", 2, { ...options, temporalHalflife: 168 });
+		expect(short.map(row => row.id)).toEqual([newer, older]);
+		expect(short[0]?.score ?? 0).toBeGreaterThan(short[1]?.score ?? 1);
+		expect(short[0]?.temporal_score ?? 0).toBeGreaterThan(short[1]?.temporal_score ?? 1);
+		expect(long[1]?.score ?? 0).toBeGreaterThan(short[1]?.score ?? 1);
 	});
 
-	it("uses per-call temporal halflife overrides", async () => {
-		const beam = makeBeam();
-		beam.remember("Memory from two days ago", { source: "test", importance: 0.5 });
-		beam.db
-			.prepare("UPDATE working_memory SET timestamp = ? WHERE content LIKE ?")
-			.run("2026-05-28T12:00:00.000Z", "%two days ago%");
-
-		const short = await beam.recall("memory", 1, {
-			temporalWeight: 0.5,
-			temporalHalflife: 6,
-			queryTime: "2026-05-30T12:00:00.000Z",
-		});
-		const long = await beam.recall("memory", 1, {
-			temporalWeight: 0.5,
-			temporalHalflife: 168,
-			queryTime: "2026-05-30T12:00:00.000Z",
-		});
-
-		expect(long[0]?.score ?? 0).toBeGreaterThan(short[0]?.score ?? 0);
-	});
-
-	it("infers temporal query targets from natural language", async () => {
-		const beam = makeBeam();
-		beam.db
-			.prepare(
-				"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, scope, veracity, memory_type, event_date) VALUES (?, ?, 'test', ?, ?, 0.5, 'global', 'unknown', 'general', ?)",
-			)
-			.run(
-				"em-old",
-				"incident alpha resolved by rotating credentials",
-				"2026-05-10T09:00:00.000Z",
-				beam.sessionId,
-				"2026-05-10",
+	it.each([
+		["incident alpha on 2026-05-29", undefined, undefined],
+		["incident alpha", "2026-05-29T12:00:00.000Z", 1],
+	] as const)("ranks episodic results by the temporal target for %s", async (query, queryTime, temporalWeight) => {
+		using beam = makeBeam();
+		for (const date of ["2026-05-10", "2026-05-29"]) {
+			beam.db.run(
+				`INSERT INTO episodic_memory (id, content, source, timestamp, session_id, scope, event_date)
+				VALUES (?, 'incident alpha resolved by rotating credentials', 'test', ?, ?, 'global', ?)`,
+				[date, `${date}T09:00:00.000Z`, beam.sessionId, date],
 			);
-		beam.db
-			.prepare(
-				"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, scope, veracity, memory_type, event_date) VALUES (?, ?, 'test', ?, ?, 0.5, 'global', 'unknown', 'general', ?)",
-			)
-			.run(
-				"em-target",
-				"incident alpha resolved by rotating credentials",
-				"2026-05-29T09:00:00.000Z",
-				beam.sessionId,
-				"2026-05-29",
-			);
-
-		const results = await beam.recall("incident alpha on 2026-05-29", 2, {
+		}
+		const hits = await beam.recall(query, 2, {
 			includeWorking: false,
 			temporalHalflife: 12,
+			queryTime,
+			temporalWeight,
 		});
-
-		expect(results[0]?.id).toBe("em-target");
-		expect(results[0]?.temporal_score ?? 0).toBeGreaterThan(results[1]?.temporal_score ?? 0);
+		expect(hits.map(row => row.id)).toEqual(["2026-05-29", "2026-05-10"]);
+		expect(hits[0]?.temporal_score ?? 0).toBeGreaterThan(hits[1]?.temporal_score ?? 1);
 	});
 });

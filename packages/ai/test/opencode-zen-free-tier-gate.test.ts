@@ -6,7 +6,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-sto
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture } from "./helpers/uai9";
 
 // Issue #12306: Zen refuses its free tier to every client but OpenCode's own.
 const MODEL_ID = "muse-spark-1.3-contributor-free";
@@ -19,16 +19,11 @@ const FREE_TIER_BODY = JSON.stringify({
 	},
 });
 
-const model = buildModel({
+const model = modelFixture({
 	id: MODEL_ID,
-	name: MODEL_ID,
 	api: "openai-responses",
 	provider: "opencode-zen",
 	baseUrl: "http://127.0.0.1:1/zen/v1",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 64,
 });
 
