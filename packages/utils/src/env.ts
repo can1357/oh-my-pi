@@ -249,6 +249,18 @@ export function filterChildShellEnv(
 	return filterChildShellEnvInternal(env, cwd);
 }
 
+/**
+ * Project directory at module load: the one whose dotenv files Bun's autoload and
+ * this module read into `process.env`, whatever `--cwd`, `/move` or a resume
+ * switches the project to later.
+ */
+const launchProjectDir = getProjectDir();
+
+/** Project directory this process was launched in. */
+export function getLaunchProjectDir(): string {
+	return launchProjectDir;
+}
+
 /** Return every value defined by `cwd`'s dotenv files, plus environment values that came from them. */
 export function getDotenvEnvValues(
 	cwd: string = getProjectDir(),
