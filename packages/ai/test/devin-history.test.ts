@@ -67,7 +67,7 @@ async function streamReply(context: Context, frames: Partial<GetChatMessageRespo
 	});
 	const fetchImpl = (async (input: string | URL | Request) =>
 		new Response(String(input).includes("GetUserJwt") ? authPayload : new Blob(body))) as typeof fetch;
-	return streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
+	return streamDevin(model, context, { apiKey: "token", fetch: fetchImpl }).result();
 }
 
 describe("streamDevin history handoff", () => {
