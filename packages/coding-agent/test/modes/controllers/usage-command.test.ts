@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { AuthStorage, type OAuthAccountIdentity, type UsageReport } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { UnavailableUsageAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-dashboard";
@@ -344,6 +345,7 @@ describe("interactive /usage account visibility", () => {
 	): CommandController {
 		overlays = shell.overlays;
 		const ctx = {
+			settings: Settings.isolated(),
 			session: {
 				sessionId,
 				model: { provider: "anthropic" },

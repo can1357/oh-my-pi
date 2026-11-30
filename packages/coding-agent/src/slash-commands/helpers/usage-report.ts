@@ -1,8 +1,10 @@
+import { cfgDisplayShowZeroUsageMeters } from "../../modes/settings";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import { collapseSharedUsageReports, summarizeUsageResetCredits } from "../../session/usage-display";
+import { filterUsageReportsForDisplay, resolveUsageModelSelectors } from "../../utils/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
 import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
@@ -163,9 +165,16 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			const activeAccount = currentProvider
 				? runtime.session.modelRegistry.authStorage.oauth.identity(currentProvider, runtime.session.sessionId)
 				: undefined;
-			const usageModelSelectors = provider.getUsageReportingModelSelectors?.(reports) ?? [];
+			const displayReports = filterUsageReportsForDisplay(collapseSharedUsageReports(reports), {
+				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(runtime.settings),
+			});
+			const usageModelSelectors = resolveUsageModelSelectors(
+				displayReports,
+				runtime.settings,
+				next => provider.getUsageReportingModelSelectors?.(next) ?? [],
+			);
 			const report = renderUsageReports(
-				reports,
+				displayReports,
 				Date.now(),
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
 				usageModelSelectors,

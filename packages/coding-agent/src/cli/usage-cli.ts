@@ -67,8 +67,9 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
-
 import { cfgRetryUsageReservePct } from "../session/settings";
+import { cfgDisplayShowZeroUsageMeters } from "../modes/settings";
+import { filterUsageReportsForDisplay, type UsageDisplayOptions } from "../utils/usage-display";
 
 const BAR_WIDTH = 28;
 
@@ -892,15 +893,16 @@ function formatResetExpiryBanner(
  * given; filter it through {@link actionableDisables} first.
  */
 export function formatUsageBreakdown(
-	reports: UsageReport[],
+	inputReports: UsageReport[],
 	accounts: UsageAccountIdentity[],
 	nowMs: number,
 	redaction?: Map<string, string>,
 	disabled: DisabledCredentialSummary[] = [],
 	policyOptions?: UsagePolicyDiagnosticsOptions,
 	resetOptions?: UsageResetExpiryOptions,
+	options: UsageDisplayOptions = {},
 ): string {
-	const displayReports = collapseSharedUsageReports(reports);
+	const displayReports = filterUsageReportsForDisplay(collapseSharedUsageReports(inputReports), options);
 	const reportsByProvider = new Map<string, UsageReport[]>();
 	for (const report of displayReports) {
 		const list = reportsByProvider.get(report.provider) ?? [];
@@ -1889,7 +1891,9 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			accounts: provider => authStorage.oauth.accounts(provider),
 		};
 		const sections = [
-			formatUsageBreakdown(filteredReports, accounts, nowMs, redaction, disabled, policyOptions, resetOptions),
+			formatUsageBreakdown(filteredReports, accounts, nowMs, redaction, disabled, policyOptions, resetOptions, {
+				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(settings),
+			}),
 		];
 		if (orgPolicyRejectedAccounts.length > 0) {
 			sections.push(formatOrgPolicyRejections(orgPolicyRejectedAccounts, nowMs, redaction));
