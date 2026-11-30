@@ -4,15 +4,13 @@
 
 ### Changed
 
-- Context estimates for supported Gemini models now count text with Google's local tokenizer instead of the OpenAI fallback.
-- Gemini 4 Argon, Hydrogen, Carbon and Neon context estimates use a vocabulary reconstructed from billed counts instead of the OpenAI fallback; hard budget checks remain conservative.
-- Context estimates for Xiaomi MiMo, MiniMax, Meta Muse and Llama 4 models now count text with the models' own tokenizers instead of the OpenAI fallback.
+- Improved context size estimates by counting text with model-specific tokenizers instead of the OpenAI fallback. This covers supported Gemini models (Google's local tokenizer), Gemini 4 Argon, Hydrogen, Carbon and Neon (a vocabulary reconstructed from billed counts, with hard budget checks kept conservative), Xiaomi MiMo, MiniMax, Meta Muse and Llama 4.
 
 ### Fixed
 
-- Fixed OpenAI remote compaction failures when reusing conversation history containing images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed Cursor counting tool results twice when sizing the next request, which could reduce the model’s output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
-- Fixed the next compaction dropping turns the model still saw when an earlier compaction kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar))
+- Fixed OpenAI remote compaction failing when reused conversation history contained images (V1 and V2 streaming) or results from an earlier compaction (V2 on OpenAI and Azure) ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria), [#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Cursor counting tool results twice when sizing the next request, which could cut the model's output budget to its minimum ([#20510](https://github.com/can1357/oh-my-pi/issues/20510)).
+- Fixed compaction dropping turns the model could still see when an earlier compaction had kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.3.0] - 2026-11-28
 
