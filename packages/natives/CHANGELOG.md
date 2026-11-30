@@ -4,6 +4,9 @@
 
 ### Added
 
+- `countTokens` and `MessageCounter` now support Google's Gemma 3 and Gemma 4 E4B text tokenizers offline.
+- `Encoding.Gemini4` counts Gemini 4 Argon, Hydrogen, Carbon and Neon text offline with a vocabulary reconstructed from billed prompt counts (approximate, count-only).
+- `Encoding.Qwen2`, `Encoding.MiniMax` and `Encoding.Llama4` count Qwen 2–3.0 / Xiaomi MiMo, MiniMax (Text-01 through M3.x) and Llama 4 / Meta Muse text offline with the models' published tokenizers.
 - Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, including tool-call arguments as their `JSON.stringify` text.
 - Added `EditStore.close()` to clear the store and ignore all subsequent writes ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
 - Commit creation now accepts `hookSession` to pass the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
