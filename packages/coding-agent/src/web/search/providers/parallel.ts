@@ -12,7 +12,7 @@ import {
 	parseParallelJsonResponse,
 	parseParallelSearchPayload,
 } from "../../parallel";
-import { formatQuery, parseSearchQuery, type StructuredQuery } from "../query";
+import { formatQuery, parseSearchQuery, scopeConstraints, type StructuredQuery } from "../query";
 import { clampNumResults, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
@@ -243,9 +243,16 @@ export async function searchParallel(
 			sourcePolicy,
 		);
 
+		// `source_policy` takes bare domains and the request carries no result count, so the
+		// response can lead with results outside a `site:` path or `inurl:`. Keep in-scope results
+		// ahead of the cut; the central scope filter discards the rest regardless.
+		const scope = scopeConstraints(parsed);
+		const ranked = scope
+			? [...result.sources.filter(scope.matches), ...result.sources.filter(source => !scope.matches(source))]
+			: result.sources;
 		return {
 			provider: "parallel",
-			sources: toSearchSources(result.sources, numResults),
+			sources: toSearchSources(ranked, numResults),
 			requestId: result.requestId,
 		};
 	} catch (err) {
