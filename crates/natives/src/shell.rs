@@ -361,6 +361,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
+			extras:        Some(task::filesystem_runtime()),
 		}
 	}
 }
@@ -621,6 +622,9 @@ pub struct ShellRunResult {
 	pub cancelled: bool,
 	/// Whether the command timed out before completion.
 	pub timed_out: bool,
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
+	pub exited:    bool,
 
 	/// When the minimizer rewrote the captured output, this carries the
 	/// original buffer + telemetry so the session layer can persist it as
@@ -643,6 +647,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			exit_code:   value.exit_code,
 			cancelled:   value.cancelled,
 			timed_out:   value.timed_out,
+			exited:      value.exited,
 			minimized:   value.minimized.map(Into::into),
 			working_dir: value.working_dir,
 			moved_cwd:   value.moved_cwd,
@@ -666,7 +671,11 @@ impl Shell {
 	pub fn new(options: Option<ShellOptions>) -> Self {
 		let inner = match options {
 			Some(options) if options.process == Some(true) => CoreShell::for_process(options.into()),
-			options => CoreShell::new(options.map(Into::into)),
+			Some(options) => CoreShell::new(Some(options.into())),
+			None => CoreShell::new(Some(CoreShellOptions {
+				extras: Some(task::filesystem_runtime()),
+				..CoreShellOptions::default()
+			})),
 		};
 		Self { inner: Arc::new(inner) }
 	}
@@ -801,7 +810,11 @@ pub struct HeldProcess {
 /// their defaults for the run and restored after it.
 #[napi]
 pub fn run_shell_main(argv: Vec<String>) -> i32 {
-	let opts = omp_shell::process::ProcessOptions { embedded: true };
+	// On Windows pi's utilities stand in for the Unix tools `PATH` lacks.
+	let opts = omp_shell::process::ProcessOptions {
+		embedded: true,
+		extras:   cfg!(windows).then_some(omp_shell::process::ExtrasOrder::AfterPath),
+	};
 	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| omp_shell::process::main(argv, opts)))
 		.unwrap_or(101)
 }
@@ -828,6 +841,7 @@ pub fn execute_shell<'env>(
 		snapshot_path: options.snapshot_path,
 		minimizer:     options.minimizer.map(Into::into),
 		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
+		extras:        Some(task::filesystem_runtime()),
 	};
 	task::future(env, "shell.execute", async move {
 		let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
@@ -1123,6 +1137,7 @@ mod tests {
 			exit_code:   Some(0),
 			cancelled:   false,
 			timed_out:   false,
+			exited:      false,
 			minimized:   None,
 			working_dir: None,
 			moved_cwd:   false,
@@ -1161,6 +1176,7 @@ mod tests {
 			exit_code:   None,
 			cancelled:   false,
 			timed_out:   true,
+			exited:      false,
 			minimized:   None,
 			working_dir: None,
 			moved_cwd:   false,

@@ -27,12 +27,6 @@ import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
 const SKILL = "upgrade-skill";
 
-/**
- * `omp plugin upgrade` installs a marketplace plugin's new version in a new
- * cache directory (`<marketplace>___<plugin>___<version>`), points the
- * registry at it and deletes the old version's directory. A session that
- * discovered its skills before the upgrade must keep reading them.
- */
 describe("a plugin upgrade that replaces the plugin's version directory under a running session", () => {
 	let tempDir = "";
 	let tempHomeDir = "";
@@ -89,90 +83,55 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		return path.join(tempHomeDir, ".omp", "plugins", "installed_plugins.json");
 	}
 
-	/** The project-scope registry of a session whose cwd is `tempDir`. */
 	function projectRegistryPath(): string {
 		return path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
 	}
 
-	function writePluginVersion(version: string): void {
-		const skillDir = path.join(pluginDir(version), "skills", SKILL);
-		fs.mkdirSync(skillDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(skillDir, "SKILL.md"),
-			`---\nname: ${SKILL}\ndescription: Plugin skill.\n---\n\nBody of version ${version}.\n`,
-		);
+	function writeSkill(dir: string, name: string, body: string): void {
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A skill.\n---\n\n${body}\n`);
+	}
+
+	function writePluginVersion(version: string, name = SKILL): void {
+		const skillDir = path.join(pluginDir(version), "skills", name);
+		writeSkill(skillDir, name, `Body of version ${version}.`);
 		fs.writeFileSync(path.join(skillDir, "notes.md"), `Notes of version ${version}.\n`);
 	}
 
-	function writeRegistry(registryPath: string, version: string, scope: "user" | "project"): void {
-		fs.mkdirSync(path.dirname(registryPath), { recursive: true });
-		fs.writeFileSync(
-			registryPath,
-			JSON.stringify({
-				version: 2,
-				plugins: { "upgrade-plugin@market": [{ scope, installPath: pluginDir(version), version }] },
-			}),
-		);
+	function registryEntry(version: string, scope: "user" | "project" = "user", installPath = pluginDir(version)) {
+		return [{ scope, installPath, version }];
 	}
 
-	/**
-	 * What `omp plugin upgrade` leaves on disk: the new version installed and registered, and the old
-	 * one deleted when `previous` is given. Without it the old directory stays, as when another scope
-	 * still uses it or the installer keeps superseded versions for running sessions.
-	 */
+	function writePlugins(file: string, plugins: Record<string, object>): void {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify({ version: 2, plugins }));
+	}
+
+	function writeRegistry(file: string, version: string, scope: "user" | "project" = "user"): void {
+		writePlugins(file, { "upgrade-plugin@market": registryEntry(version, scope) });
+	}
+
 	function installPluginVersion(version: string, previous?: string): void {
 		writePluginVersion(version);
-		writeRegistry(userRegistryPath(), version, "user");
+		writeRegistry(userRegistryPath(), version);
 		if (previous) removeSyncWithRetries(pluginDir(previous));
-	}
-
-	/** A version of the plugin that renames its skill, so it no longer has {@link SKILL}. */
-	function writePluginVersionWithoutSkill(version: string): void {
-		const renamedDir = path.join(pluginDir(version), "skills", "renamed-skill");
-		fs.mkdirSync(renamedDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(renamedDir, "SKILL.md"),
-			"---\nname: renamed-skill\ndescription: Plugin skill.\n---\n\nBody of the renamed skill.\n",
-		);
 	}
 
 	function otherPluginDir(): string {
 		return path.join(tempHomeDir, ".omp", "plugins", "cache", "plugins", "market___other-plugin___1.0.0");
 	}
 
-	/**
-	 * Registers the plugin at `version` and another plugin with a different skill also named
-	 * {@link SKILL}. The plugin registered first keeps the bare name and the other one's skill is
-	 * namespaced. `upgradedLast` is the order `omp plugin upgrade` leaves: it rewrites the upgraded
-	 * plugin's entry, which moves it after the other plugin.
-	 */
+	// The plugin registered first keeps the bare name; upgrades move their entry to the end.
 	function writeRegistryWithCollidingPlugin(version: string, upgradedLast = false): void {
-		const skillDir = path.join(otherPluginDir(), "skills", SKILL);
-		fs.mkdirSync(skillDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(skillDir, "SKILL.md"),
-			`---\nname: ${SKILL}\ndescription: Another plugin's skill.\n---\n\nBody of the other plugin.\n`,
-		);
-		const upgraded: [string, unknown] = [
-			"upgrade-plugin@market",
-			[{ scope: "user", installPath: pluginDir(version), version }],
-		];
-		const other: [string, unknown] = [
-			"other-plugin@market",
-			[{ scope: "user", installPath: otherPluginDir(), version: "1.0.0" }],
-		];
-		const plugins = Object.fromEntries(upgradedLast ? [other, upgraded] : [upgraded, other]);
-		fs.writeFileSync(userRegistryPath(), JSON.stringify({ version: 2, plugins }));
+		const dir = otherPluginDir();
+		writeSkill(path.join(dir, "skills", SKILL), SKILL, "Body of the other plugin.");
+		const upgraded = { "upgrade-plugin@market": registryEntry(version) };
+		const other = { "other-plugin@market": registryEntry("1.0.0", "user", dir) };
+		writePlugins(userRegistryPath(), upgradedLast ? { ...other, ...upgraded } : { ...upgraded, ...other });
 	}
 
-	/** A project skill at `<cwd>/.omp/skills/<name>/SKILL.md`. */
 	function writeProjectSkill(cwd: string, name: string, body: string): void {
-		const skillDir = path.join(cwd, ".omp", "skills", name);
-		fs.mkdirSync(skillDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(skillDir, "SKILL.md"),
-			`---\nname: ${name}\ndescription: Project skill.\n---\n\n${body}\n`,
-		);
+		writeSkill(path.join(cwd, ".omp", "skills", name), name, body);
 	}
 
 	/** Another directory to run a session in, removed after the test. */
@@ -184,7 +143,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 
 	/** What `omp plugin uninstall` leaves on disk: the plugin unregistered and its directory deleted. */
 	function uninstallPlugin(version: string): void {
-		fs.writeFileSync(userRegistryPath(), JSON.stringify({ version: 2, plugins: {} }));
+		writePlugins(userRegistryPath(), {});
 		removeSyncWithRetries(pluginDir(version));
 	}
 
@@ -210,7 +169,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 	}
 
 	/** The `read` tool's text for `url`, or its error message when the read fails. */
-	async function readText(session: AgentSession, url: string): Promise<string> {
+	async function readText(session: AgentSession, url = `skill://${SKILL}`): Promise<string> {
 		try {
 			const result = await session.getToolByName("read")!.execute(`read-${url}`, { path: url });
 			return result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
@@ -224,32 +183,37 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		return vi.spyOn(discoveryHelpers, "clearPluginRootsAndCaches");
 	}
 
-	it("a session that discovered the skill reads the new version and its skill list follows", async () => {
-		const session = await startSession();
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
+	function skillEntry(session: AgentSession, name = SKILL) {
+		return session.skills.find(entry => entry.name === name)!;
+	}
 
-		installPluginVersion("2.0.0", "1.0.0");
+	function copiedResolver(session: AgentSession) {
+		const skills = session.skills;
+		const toolSession = { skills, skillRediscoveryHost: () => session.skillRediscoveryHost() };
+		const handler = new SkillProtocolHandler();
+		return (url = `skill://${SKILL}`) =>
+			handler.resolve(parseInternalUrl(url), { skills, session: toolSession as unknown as ToolSession });
+	}
 
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
-		expect(await readText(session, `skill://${SKILL}/notes.md`)).toContain("Notes of version 2.0.0.");
-		// The session's own list is healed, so subagents it spawns from now on inherit the new path.
-		const skill = session.skills.find(entry => entry.name === SKILL);
-		expect(skill?.filePath.startsWith(pluginDir("2.0.0"))).toBe(true);
-	});
+	async function expectVersion(session: AgentSession, version: string): Promise<void> {
+		expect(await readText(session)).toContain(`Body of version ${version}.`);
+		expect(await readText(session, `skill://${SKILL}/notes.md`)).toContain(`Notes of version ${version}.`);
+		expect(skillEntry(session)?.filePath.startsWith(pluginDir(version))).toBe(true);
+	}
 
-	it("a session handed a fixed skill list (a subagent's inherited skills) reads the new version and keeps it", async () => {
-		const parent = await startSession();
-		const child = await startSession({ skills: parent.skills });
-
-		installPluginVersion("2.0.0", "1.0.0");
-		const rediscoveries = countRediscoveries();
-
-		expect(await readText(child, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
-		// The re-pointed list is stored, so later reads (and subagents this child spawns) use the new path.
-		expect(child.skills.find(entry => entry.name === SKILL)?.filePath.startsWith(pluginDir("2.0.0"))).toBe(true);
-		expect(await readText(child, `skill://${SKILL}/notes.md`)).toContain("Notes of version 2.0.0.");
-		expect(rediscoveries).toHaveBeenCalledTimes(1);
-	});
+	it.each(["deleted", "retained", "observed elsewhere", "inherited"] as const)(
+		"re-points a running skill list after upgrade (%s)",
+		async scenario => {
+			const parent = await startSession();
+			const session = scenario === "inherited" ? await startSession({ skills: parent.skills }) : parent;
+			expect(await readText(session)).toContain("Body of version 1.0.0.");
+			installPluginVersion("2.0.0", scenario === "deleted" || scenario === "inherited" ? "1.0.0" : undefined);
+			if (scenario === "observed elsewhere") await startSession({ cwd: makeExtraDir("pi-skill-upgrade-other-") });
+			const rediscoveries = countRediscoveries();
+			await expectVersion(session, "2.0.0");
+			if (scenario === "inherited") expect(rediscoveries).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("a fixed list whose plugin was uninstalled rediscovers once, then reports the skill as unknown", async () => {
 		const parent = await startSession();
@@ -259,7 +223,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		const rediscoveries = countRediscoveries();
 
 		for (let attempt = 0; attempt < 3; attempt++) {
-			expect(await readText(child, `skill://${SKILL}`)).toContain(`Unknown skill: ${SKILL}`);
+			expect(await readText(child)).toContain(`Unknown skill: ${SKILL}`);
 		}
 		expect(child.skills.some(entry => entry.name === SKILL)).toBe(false);
 		expect(rediscoveries).toHaveBeenCalledTimes(1);
@@ -276,7 +240,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 
 		installPluginVersion("2.0.0", "1.0.0");
 
-		expect(await readText(child, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
+		expect(await readText(child)).toContain("Body of version 2.0.0.");
 		expect(child.skills.find(entry => entry.name === "kept-skill")?.filePath).toBe(inherited.filePath);
 		expect(await readText(child, "skill://kept-skill")).toContain("Parent's copy.");
 	});
@@ -284,7 +248,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 	it("a fixed list re-points a skill whose file is gone only to an install of the same plugin", async () => {
 		// The plugin is installed for the parent's project only; the worktree subagent's own discovery
 		// cannot see it, but finds a same-named project skill with other instructions.
-		fs.writeFileSync(userRegistryPath(), JSON.stringify({ version: 2, plugins: {} }));
+		writePlugins(userRegistryPath(), {});
 		writeRegistry(projectRegistryPath(), "1.0.0", "project");
 		const worktreeDir = makeExtraDir("pi-skill-upgrade-worktree-");
 		writeProjectSkill(worktreeDir, SKILL, "Worktree's copy.");
@@ -295,7 +259,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		writeRegistry(projectRegistryPath(), "2.0.0", "project");
 		removeSyncWithRetries(pluginDir("1.0.0"));
 
-		const text = await readText(child, `skill://${SKILL}`);
+		const text = await readText(child);
 		expect(text).not.toContain("Worktree's copy.");
 		expect(text).toContain(`Unknown skill: ${SKILL}`);
 		expect(child.skills.some(entry => entry.name === SKILL)).toBe(false);
@@ -320,116 +284,77 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 
 			installPluginVersion("2.0.0", "1.0.0");
 
-			expect(await readText(child, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
+			expect(await readText(child)).toContain("Body of version 2.0.0.");
 			expect(child.skills.some(entry => entry.name === "unchecked-skill")).toBe(true);
 		},
 	);
-
-	it("an upgrade that keeps the old version's directory moves a running session to the new version", async () => {
-		const session = await startSession();
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
-
-		installPluginVersion("2.0.0");
-
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
-		expect(session.skills.find(entry => entry.name === SKILL)?.filePath.startsWith(pluginDir("2.0.0"))).toBe(true);
-	});
-
-	it("an upgrade that keeps the old version's directory still moves a session after a session in another directory read the registry", async () => {
-		const session = await startSession();
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
-
-		installPluginVersion("2.0.0");
-		// Its discovery reads the upgraded registry before the first session's next lookup.
-		await startSession({ cwd: makeExtraDir("pi-skill-upgrade-other-") });
-
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
-	});
 
 	it("a registry path that cannot be checked counts as absent and leaves the other registries' plugins loaded", async () => {
 		// Every stat below a regular file fails with ENOTDIR, so the Claude registry cannot be checked.
 		fs.writeFileSync(path.join(tempHomeDir, ".claude"), "");
 		const session = await startSession();
 
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
+		expect(await readText(session)).toContain("Body of version 1.0.0.");
 	});
 
-	it("a /skill: invocation after an upgrade that keeps the old version's directory sends the new version", async () => {
-		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
-
-		installPluginVersion("2.0.0");
-
-		const built = await session.buildUserSkillPrompt(skill, { args: "" });
-		expect(built.message).toContain("Body of version 2.0.0.");
-		expect(built.details.path.startsWith(pluginDir("2.0.0"))).toBe(true);
-	});
+	it.each([true, false])(
+		"a /skill: invocation loads the upgraded body (old directory retained=%s)",
+		async retained => {
+			const session = await startSession();
+			const skill = skillEntry(session);
+			installPluginVersion("2.0.0", retained ? undefined : "1.0.0");
+			const built = await session.buildUserSkillPrompt(skill, { args: "" });
+			expect(built.message).toContain("Body of version 2.0.0.");
+			expect(built.details.path.startsWith(pluginDir("2.0.0"))).toBe(true);
+		},
+	);
 
 	it("a /skill: invocation of a skill the upgrade dropped fails as unknown instead of reading the old version", async () => {
 		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
+		const skill = skillEntry(session);
 
 		// 2.0.0 renames the skill; the 1.0.0 directory stays (another scope or a retained install).
-		writePluginVersionWithoutSkill("2.0.0");
-		writeRegistry(userRegistryPath(), "2.0.0", "user");
+		writePluginVersion("2.0.0", "renamed-skill");
+		writeRegistry(userRegistryPath(), "2.0.0");
 
 		await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
-		expect(await readText(session, `skill://${SKILL}`)).toContain(`Unknown skill: ${SKILL}`);
+		expect(await readText(session)).toContain(`Unknown skill: ${SKILL}`);
 	});
 
-	it("a skill the upgrade dropped and kept on disk is unknown, not another plugin's same-named skill", async () => {
-		writeRegistryWithCollidingPlugin("1.0.0");
-		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
-		// A tool session copied before the upgrade keeps the old list in `context.skills`.
-		const toolSession = { skills: session.skills, skillRediscoveryHost: () => session.skillRediscoveryHost() };
-		const context = { skills: session.skills, session: toolSession as unknown as ToolSession };
-
-		writePluginVersionWithoutSkill("2.0.0");
-		writeRegistryWithCollidingPlugin("2.0.0");
-
-		await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
-		// That rediscovery gave the other plugin's skill the bare name; the copy's lookup still refuses it.
-		expect(session.skills.find(entry => entry.name === SKILL)?.filePath.startsWith(otherPluginDir())).toBe(true);
-		await expect(new SkillProtocolHandler().resolve(parseInternalUrl(`skill://${SKILL}`), context)).rejects.toThrow(
-			`Unknown skill: ${SKILL}`,
-		);
-	});
-
-	it("a skill the upgrade dropped and deleted is unknown, not another plugin's same-named skill", async () => {
-		writeRegistryWithCollidingPlugin("1.0.0");
-		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
-
-		writePluginVersionWithoutSkill("2.0.0");
-		writeRegistryWithCollidingPlugin("2.0.0");
-		removeSyncWithRetries(pluginDir("1.0.0"));
-
-		const text = await readText(session, `skill://${SKILL}`);
-		expect(text).not.toContain("Body of the other plugin.");
-		expect(text).toContain(`Unknown skill: ${SKILL}`);
-		// The rediscovery that refused the read gave the other plugin's skill the bare name.
-		await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
-	});
+	it.each([true, false])(
+		"a dropped skill does not fall through to a same-named plugin (old directory retained=%s)",
+		async retained => {
+			writeRegistryWithCollidingPlugin("1.0.0");
+			const session = await startSession();
+			const skill = skillEntry(session);
+			const resolve = copiedResolver(session);
+			expect(await readText(session)).toContain("Body of version 1.0.0.");
+			writePluginVersion("2.0.0", "renamed-skill");
+			writeRegistryWithCollidingPlugin("2.0.0");
+			if (!retained) {
+				removeSyncWithRetries(pluginDir("1.0.0"));
+				expect(await readText(session)).toContain(`Unknown skill: ${SKILL}`);
+			}
+			await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
+			expect(skillEntry(session)?.filePath.startsWith(otherPluginDir())).toBe(true);
+			if (retained) await expect(resolve()).rejects.toThrow(`Unknown skill: ${SKILL}`);
+		},
+	);
 
 	it("an upgrade that leaves another plugin's same-named skill the bare name still serves the new version", async () => {
 		writeRegistryWithCollidingPlugin("1.0.0");
 		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
+		const skill = skillEntry(session);
 		const child = await startSession({ skills: session.skills });
 		// A tool session copied before the upgrade keeps the old list in `context.skills`.
-		const toolSession = { skills: session.skills, skillRediscoveryHost: () => session.skillRediscoveryHost() };
-		const context = { skills: session.skills, session: toolSession as unknown as ToolSession };
-		const handler = new SkillProtocolHandler();
+		const resolve = copiedResolver(session);
 
 		installPluginVersion("2.0.0", "1.0.0");
 		writeRegistryWithCollidingPlugin("2.0.0", true);
 
 		// The first lookup rediscovers; the second finds the session's list moved on.
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const resource = await handler.resolve(parseInternalUrl(`skill://${SKILL}/notes.md`), context);
+			const resource = await resolve(`skill://${SKILL}/notes.md`);
 			expect(resource.content).toContain("Notes of version 2.0.0.");
 		}
 		// The rediscovery gave the other plugin's skill the bare name; the upgraded one is namespaced.
@@ -438,27 +363,22 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		expect(built.message).toContain("Body of version 2.0.0.");
 		// A fixed list re-points the entry under the name it already lists, so later reads by that name keep working.
 		for (let attempt = 0; attempt < 2; attempt++) {
-			expect(await readText(child, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
+			expect(await readText(child)).toContain("Body of version 2.0.0.");
 		}
 	});
 
 	it("a new version that gives the skill's name to another folder serves that folder, not the renamed old one", async () => {
 		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
+		const skill = skillEntry(session);
 
 		// 2.0.0 renames the skill in its old folder and gives its name to a skill in a new folder.
 		for (const [folder, name, body] of [
 			[SKILL, "renamed-skill", "Body of the renamed folder."],
 			["moved-skill", SKILL, "Body of the moved skill."],
 		]) {
-			const skillDir = path.join(pluginDir("2.0.0"), "skills", folder);
-			fs.mkdirSync(skillDir, { recursive: true });
-			fs.writeFileSync(
-				path.join(skillDir, "SKILL.md"),
-				`---\nname: ${name}\ndescription: Plugin skill.\n---\n\n${body}\n`,
-			);
+			writeSkill(path.join(pluginDir("2.0.0"), "skills", folder), name, body);
 		}
-		writeRegistry(userRegistryPath(), "2.0.0", "user");
+		writeRegistry(userRegistryPath(), "2.0.0");
 		removeSyncWithRetries(pluginDir("1.0.0"));
 
 		const built = await session.buildUserSkillPrompt(skill, { args: "" });
@@ -470,28 +390,24 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		writeRegistry(projectRegistryPath(), "1.0.0", "project");
 		const projectSession = await startSession();
 		const userSession = await startSession({ cwd: makeExtraDir("pi-skill-upgrade-outside-") });
-		expect(await readText(projectSession, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
-		expect(await readText(userSession, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
+		expect(await readText(projectSession)).toContain("Body of version 1.0.0.");
+		expect(await readText(userSession)).toContain("Body of version 1.0.0.");
 
 		writePluginVersion("2.0.0");
 		writeRegistry(projectRegistryPath(), "2.0.0", "project");
 		const rediscoveries = countRediscoveries();
 
-		expect(await readText(projectSession, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
+		expect(await readText(projectSession)).toContain("Body of version 2.0.0.");
 		for (let attempt = 0; attempt < 2; attempt++) {
-			expect(await readText(userSession, `skill://${SKILL}`)).toContain("Body of version 1.0.0.");
+			expect(await readText(userSession)).toContain("Body of version 1.0.0.");
 		}
 		expect(rediscoveries).toHaveBeenCalledTimes(1);
 	});
 
 	it("a skill:// resolve whose target is deleted by an upgrade after the stale check reads the new version", async () => {
 		const session = await startSession();
-		const toolSession = { skills: session.skills, skillRediscoveryHost: () => session.skillRediscoveryHost() };
-		const context = { skills: session.skills, session: toolSession as unknown as ToolSession };
-		const handler = new SkillProtocolHandler();
-		expect((await handler.resolve(parseInternalUrl(`skill://${SKILL}`), context)).content).toContain(
-			"Body of version 1.0.0.",
-		);
+		const resolve = copiedResolver(session);
+		expect((await resolve()).content).toContain("Body of version 1.0.0.");
 
 		// The first superseded check answers from the registry as it was; the upgrade then publishes
 		// 2.0.0 and deletes 1.0.0 before resolve reads the path that check accepted.
@@ -506,7 +422,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 			return superseded;
 		});
 
-		const resource = await handler.resolve(parseInternalUrl(`skill://${SKILL}`), context);
+		const resource = await resolve();
 		expect(upgraded).toBe(true);
 		expect(resource.content).toContain("Body of version 2.0.0.");
 		expect(resource.sourcePath?.startsWith(pluginDir("2.0.0"))).toBe(true);
@@ -518,7 +434,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		installPluginVersion("2.0.0", "1.0.0");
 		const rediscoveries = countRediscoveries();
 
-		const texts = await Promise.all(Array.from({ length: 5 }, () => readText(session, `skill://${SKILL}`)));
+		const texts = await Promise.all(Array.from({ length: 5 }, () => readText(session)));
 		for (const text of texts) expect(text).toContain("Body of version 2.0.0.");
 		expect(rediscoveries).toHaveBeenCalledTimes(1);
 	});
@@ -531,29 +447,19 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		expect(rediscoveries).not.toHaveBeenCalled();
 	});
 
-	it("a skill created after the session started is readable and joins the session's list", async () => {
-		const session = await startSession();
-		expect(session.skills.some(entry => entry.name === "new-skill")).toBe(false);
-
-		writeProjectSkill(tempDir, "new-skill", "Body of the new skill.");
-
-		expect(await readText(session, "skill://new-skill")).toContain("Body of the new skill.");
-		expect(session.skills.some(entry => entry.name === "new-skill")).toBe(true);
-		expect(getActiveSkills()).toBe(session.skills);
-	});
-
-	it("a skill found for one session leaves another session's process-wide skills published", async () => {
-		const first = await startSession();
-		const otherDir = makeExtraDir("pi-skill-new-other-");
-		writeProjectSkill(otherDir, "other-skill", "Other session's skill.");
-		const second = await startSession({ cwd: otherDir });
-		expect(getActiveSkills()).toBe(second.skills);
-
-		writeProjectSkill(tempDir, "new-skill", "Body of the new skill.");
-
-		expect(await readText(first, "skill://new-skill")).toContain("Body of the new skill.");
-		expect(getActiveSkills()).toBe(second.skills);
-	});
+	it.each([true, false])(
+		"a new skill joins its owner without changing another published list (sole owner=%s)",
+		async soleOwner => {
+			const owner = await startSession();
+			const published = soleOwner ? owner : await startSession({ cwd: makeExtraDir("pi-skill-other-") });
+			expect(owner.skills.some(entry => entry.name === "new-skill")).toBe(false);
+			expect(getActiveSkills()).toBe(published.skills);
+			writeProjectSkill(tempDir, "new-skill", "Body of the new skill.");
+			expect(await readText(owner, "skill://new-skill")).toContain("Body of the new skill.");
+			expect(skillEntry(owner, "new-skill")?.filePath).toContain(path.join("new-skill", "SKILL.md"));
+			expect(getActiveSkills()).toBe(published.skills);
+		},
+	);
 
 	it("a name no skill owns rediscovers at most once per interval", async () => {
 		const session = await startSession();
@@ -613,15 +519,13 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		const session = await startSession();
 		// A tool session copied before the upgrade (as a spread copy of the primary's) keeps the old
 		// list in `context.skills` while its rediscovery host is the live session.
-		const toolSession = { skills: session.skills, skillRediscoveryHost: () => session.skillRediscoveryHost() };
-		const context = { skills: session.skills, session: toolSession as unknown as ToolSession };
-		const handler = new SkillProtocolHandler();
+		const resolve = copiedResolver(session);
 
 		installPluginVersion("2.0.0", "1.0.0");
 		const rediscoveries = countRediscoveries();
 
 		for (let attempt = 0; attempt < 3; attempt++) {
-			const resource = await handler.resolve(parseInternalUrl(`skill://${SKILL}`), context);
+			const resource = await resolve();
 			expect(resource.content).toContain("Body of version 2.0.0.");
 		}
 		expect(rediscoveries).toHaveBeenCalledTimes(1);
@@ -629,26 +533,15 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 
 	it("a skill entry held from before two upgrades is rediscovered, not read from the first upgrade's deleted dir", async () => {
 		const session = await startSession();
-		const original = session.skills.find(entry => entry.name === SKILL)!;
+		const original = skillEntry(session);
 
 		installPluginVersion("2.0.0", "1.0.0");
-		expect(await readText(session, `skill://${SKILL}`)).toContain("Body of version 2.0.0.");
+		expect(await readText(session)).toContain("Body of version 2.0.0.");
 		installPluginVersion("3.0.0", "2.0.0");
 
 		const built = await session.buildUserSkillPrompt(original, { args: "" });
 		expect(built.message).toContain("Body of version 3.0.0.");
 		expect(built.details.path.startsWith(pluginDir("3.0.0"))).toBe(true);
-	});
-
-	it("a /skill: invocation from a running session (TUI, ACP, RPC) sends the new version", async () => {
-		const session = await startSession();
-		const skill = session.skills.find(entry => entry.name === SKILL)!;
-
-		installPluginVersion("2.0.0", "1.0.0");
-
-		const built = await session.buildUserSkillPrompt(skill, { args: "" });
-		expect(built.message).toContain("Body of version 2.0.0.");
-		expect(built.details.path.startsWith(pluginDir("2.0.0"))).toBe(true);
 	});
 
 	it("an RPC prompt command with /skill: after the upgrade sends the new version", async () => {
@@ -688,7 +581,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 
 	it("a subagent spawned with an autoload skill after the upgrade receives the new version", async () => {
 		const parent = await startSession();
-		const skill = parent.skills.find(entry => entry.name === SKILL)!;
+		const skill = skillEntry(parent);
 
 		installPluginVersion("2.0.0", "1.0.0");
 

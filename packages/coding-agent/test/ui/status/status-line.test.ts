@@ -39,8 +39,9 @@ describe("status segment gallery", () => {
 		return (await sample.render(100, false)).map(row => Bun.stripANSI(row).trim());
 	}
 
-	test("draws metered and subscription costs using the active preset", async () => {
-		for (const preset of ["nerd", "unicode", "ascii"] as const) {
+	test.each(["nerd", "unicode", "ascii"] as const)(
+		"draws cost and rewind indicators with the %s preset",
+		async preset => {
 			const { symbols } = loadThemeSync("dark", { symbolPreset: preset });
 			const advisor = symbols.icon("advisor");
 			const advisorCost = preset === "ascii" ? `0.08 ${advisor}` : `${advisor} 0.08`;
@@ -49,15 +50,9 @@ describe("status segment gallery", () => {
 			expect(await rows("cost", 0, preset)).toEqual([`$0.42 ★ 2 + ${advisorCost}`]);
 			expect(await rows("cost", 1, preset)).toEqual([subscription]);
 			expect(await rows("cost", 2, preset)).toEqual([`${subscriptionUnit}0.38 (+1.27)`]);
-		}
-	});
-
-	test("leads with the preset's tree icon after a rewind", async () => {
-		for (const preset of ["nerd", "unicode", "ascii"] as const) {
-			const { symbols } = loadThemeSync("dark", { symbolPreset: preset });
 			expect(await rows("tree", 0, preset)).toEqual([`${symbols.icon("worktree")} 3 ahead /tree`]);
-		}
-	});
+		},
+	);
 
 	test("shows the selected child repository beside the workspace path", async () => {
 		const { symbols } = loadThemeSync("dark", { symbolPreset: "nerd" });

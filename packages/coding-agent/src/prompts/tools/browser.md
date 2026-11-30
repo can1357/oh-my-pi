@@ -19,6 +19,9 @@ inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnaps
 capture: screenshot({selector?, fullPage?, silent?, annotate?, format?, quality?, ifChanged?, threshold?}) diffScreenshot(baselinePath, {threshold?, output?}) pdf({path?, format?, landscape?, scale?, printBackground?, margin?, pageRanges?})
 interaction: click(selector, {button?, count?}) dblclick hover focus check uncheck type(selector, text) fill(selector, text) press(key, {selector?}) keyDown keyUp mouseMove(x, y, {steps?, css?}) mouseDown mouseUp clickAt(x, y, {button?, count?, css?}) wheel scroll(dx, dy) drag(from, to) highlight scrollIntoView select(selector, …values) uploadFile(selector, …paths)
 waiting: waitFor waitForSelector waitForUrl(urlPattern, {timeout?}) waitForText
+{% if act %}
+intent: act(intent, {fill?, select?, threshold?, dryRun?}) → {ref, probability, margin, acted, alternatives, …} expect(condition, {threshold?}) → boolean
+{% endif %}
 frames: frames() → frame tree; frame(selectorOrNameOrUrl) → handle with click fill type press text html value attr count isVisible ariaSnapshot evaluate waitFor waitForSelector screenshot
 dialogs: dialog handleDialog setDialogs
 emulation: emulate(options?) devices()
@@ -38,7 +41,7 @@ close()
 selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… placeholder/… testid/… alt/… title/… role/<role>[name="…"] (append " exact" inside the role name filter for exact matching)
 ```
 
-  - `console({level?, since?, limit?, clear?})` and `errors({since?, limit?, clear?})` return `{entries, nextSeq, dropped}`, not a list: read its `entries` field (`r.entries` in JavaScript, `r["entries"]` in Python), and pass `nextSeq` as `since` to read only later entries.
+  - `console({level?, since?, limit?, clear?})` and `errors({since?, limit?, clear?})` return `{entries, nextSeq, dropped}`, not a list: read its `entries` field (`r.entries` in JavaScript, `r["entries"]` in Python), and pass `nextSeq` as `since` to read only later entries. Local and dev pages (`localhost`, private IPs, `file:`, `data:`) record console messages and uncaught exceptions from load; public sites record them only after the tab's first `console()` or `errors()` call, so the page cannot detect automation, and results then carry `captureStartedAt` (Unix ms): nothing earlier was recorded.
 
 - `targets` resolves the browser like `open` (pass the same `app`, e.g. `"relay"`) and lists pages `target` can adopt:
   - a Tern window's browser blocks (`tab`: the omp tab holding one), or
@@ -50,6 +53,15 @@ selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… pl
 - `clickAt`, `mouseMove`, `drag` `{x, y}` points: the position as read off the tab's latest screenshot.
   - That is viewport CSS pixels, unless the screenshot's line says it is scaled.
   - After a scaled screenshot, pass values measured on the page (`box`, `evaluate`) with `css: true` instead of scaling them: `clickAt(x, y, {css: true})`, `{x, y, css: true}`.
+{% if act %}
+- `act(intent)`: the judge picks the element `intent` describes (`"Order again on the Starbucks card"`, `"Venti size"`) among the page's actionable elements in a few hundred milliseconds, then clicks it, or fills it (`fill`) or chooses an option (`select`).
+  - Use it for tedious navigation through several known steps: a chain of links, menus, filters or wizard pages. Loop over the steps in one cell instead of an observe and a turn per step:
+    `for (const page of ["Italy", "Roman Empire"]) await tab.act("the link to " + page);`.
+  - Name the element and what sets it apart (its card, section or dialog); it reads the text around each element, but does not reason about positions ("the third card") or about which step to take next.
+  - Below `threshold` (default 0.85), or when look-alikes (same label) remain that `intent` does not tell apart, it does nothing and throws with the candidates and their refs: act on one with `tab.ref(ref).click()`. An unsure pick gets a second look with a screenshot of the viewport: when the judge boxes the same element there, it acts from 0.6 (`confirmed: true`), and tells look-alike pictures ("the photo of …") apart. `dryRun` only picks.
+  - A selector you can write without looking (`#checkout`) is faster still; holding a ref already, call `tab.ref(ref).click()`.
+- `expect(condition)`: the judge checks the page's URL, title and viewport screenshot; `true` when P(holds) ≥ `threshold` (default 0.5).
+{% endif %}
 - `waitFor*` resolve as soon as the condition holds: after a click or navigation wait for the expected text, URL, or selector, never a fixed sleep.
 - `waitFor`/`waitForSelector` take a selector, never milliseconds or a function: wait on a page condition with `page.waitForFunction(fn)` inside `tab.run`.
 - The cell's own `wait(handles)` waits for agents and completions, not time; `wait(ms | predicate)` sleeps or polls only inside `tab.run`.
@@ -124,7 +136,7 @@ Relay (`app: "relay"`: the user's Chrome through the omp relay):
 - `target` borrows an existing tab by URL/title substring. Reopening an open name keeps its tab.
 - `app: "auto"` skips the relay however it is enabled; the next default applies.
 - It is the user's real logged-in browser: sites attribute actions to the user. NEVER navigate a borrowed tab without authorization.
-{{{x11Guidance}}}
+{{ x11Guidance ?? "" }}
 
 Tern:
 - Inside a Tern pane a tab opens as a browser picture-in-picture (PiP; native WKWebView, not Chromium) over your own pane,

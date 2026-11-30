@@ -59,6 +59,15 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import { type FleetButton, FleetButtons } from "../fleet/thread";
+
+/** A background job's card unfolded as its thread (`tray.thread`): its actions and reveal counter. */
+export interface ToolThread {
+	/** Bumped each time the thread is asked for: the host scrolls the card into view. */
+	readonly reveal: number;
+	/** Cancel or Re-run, then Fold (`omp.job.acts`). */
+	readonly buttons: readonly FleetButton[];
+}
 
 /** An extension presenter's own compact row: its label and the rows below it (theme-token spans kept). */
 export interface CompactRow {
@@ -172,6 +181,8 @@ export class ToolCall {
 	readonly #presentation = signal<ToolPresentation>("full");
 	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
 	readonly #streamPreview = signal<unknown>(undefined);
+	/** Unfolded as a job's thread. */
+	readonly #thread = signal<ToolThread | undefined>(undefined);
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
@@ -424,6 +435,17 @@ export class ToolCall {
 		this.#renderContext.set(context);
 	}
 
+	/** The job thread the card is unfolded as (reactive). */
+	readonly thread = (): ToolThread | undefined => this.#thread();
+
+	/** Unfold the card as a job's thread (and show it), or fold it back (`undefined`). */
+	setThread(thread: ToolThread | undefined): void {
+		const was = this.#thread.peek();
+		this.#thread.set(thread);
+		if (thread && thread.reveal !== was?.reveal) this.toggle(false);
+		else if (!thread && was) this.toggle(true);
+	}
+
 	/**
 	 * What the call is doing, for compact rows: the presenter's summary, else
 	 * the label with the args' `command`/`path`/`input` (first line); a running
@@ -518,13 +540,13 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 /** `[Image: [image/png] 1x1]`. */
 export function imagePlaceholder(block: { readonly data?: string; readonly mimeType?: string }): string {
 	const mime = block.mimeType ?? "image";
-	const size = block.data ? imageSize(block.data) : undefined;
+	const size = block.data ? imageSize(Buffer.from(block.data, "base64")) : undefined;
 	return `[Image: [${mime}]${size ? ` ${size.w}x${size.h}` : ""}]`;
 }
 
-/** Pixel size of a base64 PNG/GIF/JPEG/WebP, when its header says. */
-export function imageSize(base64: string): { w: number; h: number } | undefined {
-	const size = readImageHeaderDimensions(Buffer.from(base64, "base64"));
+/** Pixel size of decoded PNG/JPEG/GIF/WebP bytes, when the header says. */
+export function imageSize(bytes: Uint8Array): { w: number; h: number } | undefined {
+	const size = readImageHeaderDimensions(bytes);
 	return size ? { w: size.width, h: size.height } : undefined;
 }
 
@@ -746,12 +768,13 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const size = imageSize(image.data);
+		const bytes = Buffer.from(image.data, "base64");
+		const size = imageSize(bytes);
 		return (
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(Buffer.from(image.data, "base64"), image.mimeType ?? "image/png")}
+				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}
@@ -861,9 +884,17 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			tools={prop("tools")}
 			intent={prop("intent")}
 			term={prop("term")}
+			reveal={() => {
+				const reveal = call.thread()?.reveal ?? 0;
+				return reveal > 0 ? { at: "nearest", n: reveal } : undefined;
+			}}
 			onToggle={collapsed => call.toggle(collapsed)}
 		>
 			{() => body()}
+			{() => {
+				const thread = call.thread();
+				return thread && <FleetButtons buttons={thread.buttons} role="omp.job.acts" />;
+			}}
 		</tool>
 	);
 }

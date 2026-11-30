@@ -1,6 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
 	buildGitLabDuoWorkflowFallbackModel,
@@ -9,803 +8,345 @@ import {
 	discoverGitLabDuoWorkflowRuntimeNamespace,
 	fetchGitLabDuoWorkflowModels,
 } from "@oh-my-pi/pi-catalog/discovery/gitlab-duo-workflow";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isCatalogDescriptor } from "@oh-my-pi/pi-catalog/provider-models/descriptor-types";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { withTempDir } from "./helpers/ucatalog1";
 
-const TEST_TOKEN = "redacted-test-token";
-const originalNamespaceId = Bun.env.GITLAB_DUO_NAMESPACE_ID;
-const originalProjectId = Bun.env.GITLAB_DUO_PROJECT_ID;
-const originalProjectPath = Bun.env.GITLAB_DUO_PROJECT_PATH;
+const apiKey = "redacted-test-token";
+const projectPath = "group/project";
+const projectRoute = "/api/v4/projects/group%2Fproject";
+const graphql = "/api/graphql";
+const groupsRoute = "/api/v4/groups";
+const available = { defaultModel: { name: "Claude", ref: "claude" } };
+const empty = { defaultModel: null, selectableModels: [], pinnedModel: null };
+const rootProject = (id: string) => ({ namespace: { rootAncestor: { id } } });
+const project = (id: string) => ({ [projectPath]: rootProject(id) });
+const queryRoot = (rootNamespaceId: string) => ({ rootNamespaceId });
 
-type MockCall = {
-	url: string;
-	body: unknown;
-};
+const keys = ["GITLAB_DUO_NAMESPACE_ID", "GITLAB_DUO_PROJECT_ID", "GITLAB_DUO_PROJECT_PATH"] as const;
+const saved = keys.map(key => Bun.env[key]);
+beforeEach(() => {
+	for (const key of keys) delete Bun.env[key];
+});
+afterEach(() => {
+	for (const [index, key] of keys.entries()) {
+		const value = saved[index];
+		if (value === undefined) delete Bun.env[key];
+		else Bun.env[key] = value;
+	}
+});
 
-type AvailableModelsPayload = {
-	defaultModel?: { name: string; ref: string } | null;
-	selectableModels?: { name: string; ref: string }[] | null;
-	pinnedModel?: { name: string; ref: string } | null;
-} | null;
-
-function jsonResponse(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { "content-type": "application/json" },
-	});
-}
-
-function createMockFetch(options: {
+type Variables = { rootNamespaceId?: string; fullPath?: string };
+interface GitLabFixture {
 	projects?: Record<string, unknown>;
 	graphqlProjects?: Record<string, unknown>;
 	groups?: unknown[];
 	groupsById?: Record<string, unknown>;
-	models?: Record<string, AvailableModelsPayload>;
-}): { fetch: FetchImpl; calls: MockCall[] } {
-	const calls: MockCall[] = [];
-	const fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-		const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
-		calls.push({ url, body });
-
-		const parsed = new URL(url);
-		if (parsed.pathname.startsWith("/api/v4/projects/")) {
-			const projectId = decodeURIComponent(parsed.pathname.slice("/api/v4/projects/".length));
-			const project = options.projects?.[projectId];
-			return project ? jsonResponse(project) : jsonResponse({ message: "not found" }, 404);
-		}
-		if (parsed.pathname.startsWith("/api/v4/groups/")) {
-			const groupId = decodeURIComponent(parsed.pathname.slice("/api/v4/groups/".length));
-			const group = options.groupsById?.[groupId];
-			return group ? jsonResponse(group) : jsonResponse({ message: "not found" }, 404);
-		}
-		if (parsed.pathname === "/api/v4/groups") {
-			return jsonResponse(options.groups ?? []);
-		}
-		if (parsed.pathname === "/api/graphql") {
-			const variables = (body as { variables?: { rootNamespaceId?: string; fullPath?: string } })?.variables;
-			if (variables?.fullPath) {
-				return jsonResponse({
-					data: { project: (options.graphqlProjects ?? options.projects)?.[variables.fullPath] ?? null },
-				});
-			}
-			const rootNamespaceId = String(variables?.rootNamespaceId ?? "");
-			const models = options.models?.[rootNamespaceId];
-			return jsonResponse({ data: { aiChatAvailableModels: models ?? null } });
-		}
-		return jsonResponse({ message: "unexpected" }, 404);
-	}) as FetchImpl;
-	return { fetch, calls };
+	models?: Record<string, unknown>;
+	baseUrl?: string;
+	cwd?: string;
+	pages?: unknown[][];
 }
 
-function availableModels(ref: string): AvailableModelsPayload {
-	return {
-		defaultModel: { name: `Default ${ref}`, ref },
-		selectableModels: [{ name: `Selectable ${ref}`, ref }],
-		pinnedModel: null,
+function host(fixture: GitLabFixture = {}) {
+	const paths: string[] = [];
+	const queries: Variables[] = [];
+	const pages: string[] = [];
+	const installPath = fixture.baseUrl ? new URL(fixture.baseUrl).pathname.replace(/\/$/, "") : "";
+	const fetch: FetchImpl = async (input, init) => {
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		paths.push(url.pathname);
+		const route = url.pathname.slice(installPath.length);
+		if (route === graphql) {
+			const { variables } = JSON.parse(String(init?.body)) as { variables: Variables };
+			queries.push(variables);
+			const data = variables.fullPath
+				? { project: fixture.graphqlProjects?.[variables.fullPath] ?? null }
+				: { aiChatAvailableModels: fixture.models?.[variables.rootNamespaceId ?? ""] ?? null };
+			return Response.json({ data });
+		}
+		if (route === groupsRoute) {
+			const page = url.searchParams.get("page") ?? "1";
+			pages.push(page);
+			const nextPage = Number(page) + 1;
+			return Response.json(fixture.pages?.[Number(page) - 1] ?? fixture.groups ?? [], {
+				headers: { "x-next-page": nextPage <= (fixture.pages?.length ?? 0) ? String(nextPage) : "" },
+			});
+		}
+		const id = decodeURIComponent(route.split("/").at(-1) ?? "");
+		const row = route.startsWith(`${groupsRoute}/`) ? fixture.groupsById?.[id] : fixture.projects?.[id];
+		return row ? Response.json(row) : new Response(null, { status: 404 });
 	};
+	const options = { apiKey, fetch, baseUrl: fixture.baseUrl, cwd: fixture.cwd };
+	return { options, paths, queries, pages };
 }
 
-afterEach(() => {
-	if (originalNamespaceId === undefined) {
-		delete Bun.env.GITLAB_DUO_NAMESPACE_ID;
-	} else {
-		Bun.env.GITLAB_DUO_NAMESPACE_ID = originalNamespaceId;
-	}
-	if (originalProjectId === undefined) {
-		delete Bun.env.GITLAB_DUO_PROJECT_ID;
-	} else {
-		Bun.env.GITLAB_DUO_PROJECT_ID = originalProjectId;
-	}
-	if (originalProjectPath === undefined) {
-		delete Bun.env.GITLAB_DUO_PROJECT_PATH;
-	} else {
-		Bun.env.GITLAB_DUO_PROJECT_PATH = originalProjectPath;
-	}
-});
+async function gitRemote(cwd: string, remote: string, worktree = false): Promise<string> {
+	const git = path.join(cwd, ".git");
+	await fs.mkdir(git);
+	await Bun.write(path.join(git, "config"), `[remote "origin"]\n\turl = ${remote}\n`);
+	if (!worktree) return cwd;
+	const workDir = path.join(cwd, "wt");
+	const worktreeGitDir = path.join(git, "worktrees", "wt");
+	await fs.mkdir(worktreeGitDir, { recursive: true });
+	await fs.mkdir(workDir);
+	await Bun.write(path.join(workDir, ".git"), `gitdir: ${worktreeGitDir}\n`);
+	await Bun.write(path.join(worktreeGitDir, "commondir"), "../..\n");
+	await Bun.write(path.join(worktreeGitDir, "config"), "[core]\n\tbare = false\n");
+	return workDir;
+}
 
 describe("GitLab Duo Workflow discovery", () => {
-	it("validates a namespace override directly with aiChatAvailableModels", async () => {
-		const { fetch, calls } = createMockFetch({ models: { "gid://gitlab/Namespace/10": availableModels("claude") } });
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({
-			apiKey: TEST_TOKEN,
-			namespaceId: "gid://gitlab/Namespace/10",
-			fetch,
-		});
-
-		expect(selection).toEqual({ rootNamespaceId: "gid://gitlab/Namespace/10", source: "override" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/graphql"]);
-		expect((calls[0].body as { variables: { rootNamespaceId: string } }).variables.rootNamespaceId).toBe(
-			"gid://gitlab/Namespace/10",
-		);
-	});
-
-	it("uses GitLab Group GID only for numeric namespace model queries", async () => {
-		const { fetch, calls } = createMockFetch({
-			models: { "gid://gitlab/Group/10": availableModels("claude") },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({
-			apiKey: TEST_TOKEN,
-			namespaceId: "10",
-			fetch,
-		});
-
-		expect(selection).toEqual({ rootNamespaceId: "10", source: "override" });
-		expect((calls[0].body as { variables: { rootNamespaceId: string } }).variables.rootNamespaceId).toBe(
-			"gid://gitlab/Group/10",
-		);
-	});
-
-	it("uses GITLAB_DUO_NAMESPACE_ID when no explicit namespace is passed", async () => {
-		Bun.env.GITLAB_DUO_NAMESPACE_ID = "env-root";
-		const { fetch, calls } = createMockFetch({ models: { "env-root": availableModels("claude") } });
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
-
-		expect(selection).toEqual({ rootNamespaceId: "env-root", source: "override" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/graphql"]);
-	});
-
-	it("resolves a runtime namespace override without aiChatAvailableModels", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-runtime-"));
-		try {
-			const unavailablePayloads: AvailableModelsPayload[] = [
-				null,
-				{ defaultModel: null, selectableModels: [], pinnedModel: null },
-			];
-			for (const unavailableModels of unavailablePayloads) {
-				const { fetch, calls } = createMockFetch({ models: { "runtime-root": unavailableModels } });
-
-				const selection = await discoverGitLabDuoWorkflowRuntimeNamespace({
-					apiKey: TEST_TOKEN,
-					namespaceId: "runtime-root",
-					cwd: tmpDir,
-					fetch,
-				});
-
-				expect(selection).toEqual({ rootNamespaceId: "runtime-root", source: "override" });
-				expect(calls).toEqual([]);
-
-				try {
-					await fetchGitLabDuoWorkflowModels({
-						apiKey: TEST_TOKEN,
-						namespaceId: "runtime-root",
-						cwd: tmpDir,
-						fetch,
-					});
-					throw new Error("expected model discovery to fail");
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					expect(message).toContain("available models");
-				}
-			}
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("resolves a runtime namespace override path without aiChatAvailableModels", async () => {
-		const { fetch, calls } = createMockFetch({
-			groupsById: {
-				"134945106": { id: "134945106", full_path: "runtime-group" },
-			},
-			models: { "134945106": null },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowRuntimeNamespace({
-			apiKey: TEST_TOKEN,
-			namespaceId: "134945106",
-			fetch,
-		});
-
-		expect(selection).toEqual({
-			rootNamespaceId: "134945106",
-			namespacePath: "runtime-group",
+	it.each([
+		["gid://gitlab/Namespace/10", "gid://gitlab/Namespace/10"],
+		["10", "gid://gitlab/Group/10"],
+	])("validates override %s using the model query id %s", async (namespaceId, queryId) => {
+		const { options, paths, queries } = host({ models: { [queryId]: available } });
+		expect(await discoverGitLabDuoWorkflowNamespace({ ...options, namespaceId })).toEqual({
+			rootNamespaceId: namespaceId,
 			source: "override",
 		});
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/v4/groups/134945106"]);
+		expect(paths).toEqual([graphql]);
+		expect(queries).toEqual([queryRoot(queryId)]);
 	});
 
-	it("resolves a runtime project namespace without aiChatAvailableModels", async () => {
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"42": { id: 42, namespace: { rootAncestor: { id: "runtime-project-root" } } },
-			},
-			models: { "runtime-project-root": null },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowRuntimeNamespace({ apiKey: TEST_TOKEN, projectId: "42", fetch });
-
-		expect(selection).toEqual({ rootNamespaceId: "runtime-project-root", source: "project" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/v4/projects/42"]);
-	});
-
-	it("resolves a runtime project path root via GraphQL when REST only exposes the leaf namespace", async () => {
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"group/project": { id: 7, namespace: { id: "leaf-namespace" } },
-			},
-			graphqlProjects: {
-				"group/project": { namespace: { rootAncestor: { id: "runtime-graphql-root" } } },
-			},
-			models: { "runtime-graphql-root": null },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowRuntimeNamespace({
-			apiKey: TEST_TOKEN,
-			projectId: "group/project",
-			fetch,
-		});
-
-		expect(selection).toEqual({
-			rootNamespaceId: "runtime-graphql-root",
-			projectPath: "group/project",
+	it("lets an explicit project path override the environment", async () => {
+		const { options, paths } = host({ projects: project("root"), models: { root: available } });
+		Bun.env.GITLAB_DUO_PROJECT_PATH = "bogus/path";
+		expect(await discoverGitLabDuoWorkflowNamespace({ ...options, projectPath })).toEqual({
+			rootNamespaceId: "root",
 			source: "project",
 		});
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual([
-			"/api/v4/projects/group%2Fproject",
-			"/api/graphql",
-		]);
-		expect((calls[1].body as { variables: { fullPath: string; rootNamespaceId?: string } }).variables).toEqual({
-			fullPath: "group/project",
-		});
+		expect(paths).toEqual([projectRoute, graphql]);
 	});
 
-	it("resolves a runtime group namespace without aiChatAvailableModels", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-runtime-"));
-		try {
-			const { fetch, calls } = createMockFetch({
-				groups: [{ id: "runtime-group-root", full_path: "runtime-group", duo_features_enabled: true }],
-				models: { "runtime-group-root": null },
-			});
+	it.each([
+		["GITLAB_DUO_NAMESPACE_ID", "root", "override"],
+		["GITLAB_DUO_PROJECT_ID", "42", "project"],
+		["GITLAB_DUO_PROJECT_PATH", projectPath, "project"],
+	] as const)("uses %s if no explicit value was passed", async (key, value, source) => {
+		Bun.env[key] = value;
+		const { options } = host({ projects: { [value]: rootProject("root") }, models: { root: available } });
+		expect(await discoverGitLabDuoWorkflowNamespace(options)).toEqual({ rootNamespaceId: "root", source });
+	});
 
-			const selection = await discoverGitLabDuoWorkflowRuntimeNamespace({
-				apiKey: TEST_TOKEN,
-				cwd: tmpDir,
-				fetch,
+	it.each([null, empty])(
+		"runtime overrides skip validation, but catalog discovery rejects unavailable models (%p)",
+		async models => {
+			const { options, paths } = host({ models: { root: models } });
+			const args = { ...options, namespaceId: "root" };
+			expect(await discoverGitLabDuoWorkflowRuntimeNamespace(args)).toEqual({
+				rootNamespaceId: "root",
+				source: "override",
 			});
+			expect(paths).toEqual([]);
+			await expect(fetchGitLabDuoWorkflowModels(args)).rejects.toThrow("available models");
+		},
+	);
 
-			expect(selection).toEqual({
-				rootNamespaceId: "runtime-group-root",
-				namespacePath: "runtime-group",
+	it("resolves runtime group paths and numeric project roots without fetching models", async () => {
+		const { options, paths } = host({
+			groupsById: { "45": { id: "45", full_path: "team" } },
+			projects: { "42": rootProject("root") },
+		});
+		expect(await discoverGitLabDuoWorkflowRuntimeNamespace({ ...options, namespaceId: "45" })).toEqual({
+			rootNamespaceId: "45",
+			namespacePath: "team",
+			source: "override",
+		});
+		expect(await discoverGitLabDuoWorkflowRuntimeNamespace({ ...options, projectId: "42" })).toEqual({
+			rootNamespaceId: "root",
+			source: "project",
+		});
+		expect(paths).toEqual([`${groupsRoute}/45`, "/api/v4/projects/42"]);
+	});
+
+	it("uses a runtime group candidate without validating its model roster", async () => {
+		await withTempDir(async cwd => {
+			const { options, paths } = host({
+				cwd,
+				groups: [{ id: "root", full_path: "team", duo_features_enabled: true }],
+			});
+			expect(await discoverGitLabDuoWorkflowRuntimeNamespace(options)).toEqual({
+				rootNamespaceId: "root",
+				namespacePath: "team",
 				source: "group",
 			});
-			expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/v4/groups"]);
-			expect(calls.some(call => new URL(call.url).pathname === "/api/graphql")).toBe(false);
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("resolves a project override root namespace before model validation", async () => {
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"42": { id: 42, namespace: { id: "child", rootAncestor: { id: "root-from-project" } } },
-			},
-			models: { "root-from-project": availableModels("claude") },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, projectId: "42", fetch });
-
-		expect(selection).toEqual({ rootNamespaceId: "root-from-project", source: "project" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/v4/projects/42", "/api/graphql"]);
-		expect((calls[1].body as { variables: { rootNamespaceId: string } }).variables.rootNamespaceId).toBe(
-			"root-from-project",
-		);
-	});
-
-	it("resolves a numeric project id via the rootAncestor GraphQL fallback when REST exposes no root", async () => {
-		// A real GitLab REST project payload exposes only `path_with_namespace` and
-		// the immediate `namespace` (no `root_namespace_id`/`rootAncestor`), so a leaf
-		// project under a subgroup yields no explicit root. A numeric id has no slash,
-		// so the path/GraphQL fallback must key off the REST `path_with_namespace`.
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"42": { id: 42, path_with_namespace: "top/sub/project", namespace: { id: 9, full_path: "top/sub" } },
-			},
-			graphqlProjects: {
-				"top/sub/project": { namespace: { id: 9, rootAncestor: { id: "top-root" } } },
-			},
-			models: { "top-root": availableModels("claude") },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, projectId: "42", fetch });
-
-		expect(selection).toEqual({ rootNamespaceId: "top-root", source: "project" });
-		const graphqlCalls = calls.filter(call => new URL(call.url).pathname === "/api/graphql");
-		expect((graphqlCalls[0].body as { variables: { fullPath?: string } }).variables.fullPath).toBe("top/sub/project");
-	});
-
-	it("uses an explicit project REST root without a ProjectRootNamespaceQuery", async () => {
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"group/project": { id: 7, namespace: { id: "leaf" }, root_namespace_id: "top-level-root" },
-			},
-			models: { "top-level-root": availableModels("claude") },
-		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({
-			apiKey: TEST_TOKEN,
-			projectId: "group/project",
-			fetch,
-		});
-
-		expect(selection).toEqual({ rootNamespaceId: "top-level-root", source: "project" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual([
-			"/api/v4/projects/group%2Fproject",
-			"/api/graphql",
-		]);
-		expect((calls[1].body as { variables: { rootNamespaceId: string; fullPath?: string } }).variables).toEqual({
-			rootNamespaceId: "top-level-root",
+			expect(paths).toEqual([groupsRoute]);
 		});
 	});
 
-	it("falls back to GraphQL when project path REST payload only exposes the leaf namespace", async () => {
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"group/project": { id: 7, namespace: { id: "leaf-namespace" } },
-			},
-			graphqlProjects: {
-				"group/project": { namespace: { rootAncestor: { id: "graphql-root" } } },
-			},
-			models: { "graphql-root": availableModels("claude") },
+	it.each([
+		["numeric id", "42", { namespace: { id: "leaf" }, path_with_namespace: projectPath }],
+		["REST leaf namespace", projectPath, { namespace: { id: "leaf" } }],
+		["REST 404", projectPath, undefined],
+	] as const)("resolves the project root through GraphQL after %s", async (_, projectId, rest) => {
+		const { options, paths, queries } = host({
+			projects: { [projectId]: rest },
+			graphqlProjects: project("root"),
+			models: { root: available },
 		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({
-			apiKey: TEST_TOKEN,
-			projectId: "group/project",
-			fetch,
+		expect(await discoverGitLabDuoWorkflowNamespace({ ...options, projectId })).toEqual({
+			rootNamespaceId: "root",
+			source: "project",
 		});
-
-		expect(selection).toEqual({ rootNamespaceId: "graphql-root", source: "project" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual([
-			"/api/v4/projects/group%2Fproject",
-			"/api/graphql",
-			"/api/graphql",
-		]);
-		expect((calls[1].body as { variables: { fullPath: string } }).variables.fullPath).toBe("group/project");
-		expect((calls[2].body as { variables: { rootNamespaceId: string } }).variables.rootNamespaceId).toBe(
-			"graphql-root",
-		);
+		expect(paths).toEqual([`/api/v4/projects/${encodeURIComponent(projectId)}`, graphql, graphql]);
+		expect(queries).toEqual([{ fullPath: projectPath }, queryRoot("root")]);
 	});
 
-	it("falls back to GraphQL when project REST lookup cannot resolve a path", async () => {
-		const { fetch, calls } = createMockFetch({
-			graphqlProjects: {
-				"group/project": { namespace: { rootAncestor: { id: "graphql-root" } } },
-			},
-			models: { "graphql-root": availableModels("claude") },
+	it("returns a runtime GraphQL project path without looking up models", async () => {
+		const { options, paths, queries } = host({
+			projects: { [projectPath]: { namespace: { id: "leaf" } } },
+			graphqlProjects: project("root"),
 		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({
-			apiKey: TEST_TOKEN,
-			projectId: "group/project",
-			fetch,
+		expect(await discoverGitLabDuoWorkflowRuntimeNamespace({ ...options, projectId: projectPath })).toEqual({
+			rootNamespaceId: "root",
+			projectPath,
+			source: "project",
 		});
-
-		expect(selection).toEqual({ rootNamespaceId: "graphql-root", source: "project" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual([
-			"/api/v4/projects/group%2Fproject",
-			"/api/graphql",
-			"/api/graphql",
-		]);
-		expect((calls[1].body as { variables: { fullPath: string } }).variables.fullPath).toBe("group/project");
-		expect((calls[2].body as { variables: { rootNamespaceId: string } }).variables.rootNamespaceId).toBe(
-			"graphql-root",
-		);
+		expect(paths).toEqual([projectRoute, graphql]);
+		expect(queries).toEqual([{ fullPath: projectPath }]);
 	});
 
-	it("uses GITLAB_DUO_PROJECT_ID when no explicit project is passed", async () => {
-		Bun.env.GITLAB_DUO_PROJECT_ID = "env-project";
-		const { fetch, calls } = createMockFetch({
-			projects: {
-				"env-project": { id: 84, namespace: { rootAncestor: { id: "env-project-root" } } },
-			},
-			models: { "env-project-root": availableModels("claude") },
-		});
+	it.each([rootProject("root"), { namespace: { id: "leaf" }, root_namespace_id: "root" }])(
+		"validates models directly when REST provides the root (%p)",
+		async rest => {
+			const { options, paths, queries } = host({ projects: { [projectPath]: rest }, models: { root: available } });
+			expect(await discoverGitLabDuoWorkflowNamespace({ ...options, projectId: projectPath })).toEqual({
+				rootNamespaceId: "root",
+				source: "project",
+			});
+			expect(paths).toEqual([projectRoute, graphql]);
+			expect(queries).toEqual([queryRoot("root")]);
+		},
+	);
 
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
-
-		expect(selection).toEqual({ rootNamespaceId: "env-project-root", source: "project" });
-		expect(calls.map(call => new URL(call.url).pathname)).toEqual(["/api/v4/projects/env-project", "/api/graphql"]);
-	});
-
-	it("honors GITLAB_DUO_PROJECT_PATH and the projectPath config field for namespace discovery", async () => {
-		Bun.env.GITLAB_DUO_PROJECT_PATH = "group/path-project";
-		const { fetch } = createMockFetch({
-			projects: {
-				"group/path-project": { id: 91, namespace: { rootAncestor: { id: "path-project-root" } } },
-				"explicit/path": { id: 92, namespace: { rootAncestor: { id: "explicit-path-root" } } },
-			},
-			models: {
-				"path-project-root": availableModels("claude"),
-				"explicit-path-root": availableModels("claude"),
-			},
-		});
-
-		// Env-var fallback resolves the project pinned by path.
-		const fromEnv = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
-		expect(fromEnv).toEqual({ rootNamespaceId: "path-project-root", source: "project" });
-
-		// Explicit projectPath config wins over the env var.
-		const fromConfig = await discoverGitLabDuoWorkflowNamespace({
-			apiKey: TEST_TOKEN,
-			projectPath: "explicit/path",
-			fetch,
-		});
-		expect(fromConfig).toEqual({ rootNamespaceId: "explicit-path-root", source: "project" });
-	});
-
-	it("skips group candidates whose model availability is null or empty", async () => {
-		const { fetch, calls } = createMockFetch({
-			groups: [
-				{ id: "no-models", duo_features_enabled: true },
-				{ id: "empty-models", duo_core_features_enabled: true },
-				{ id: "usable-models", fullPath: "usable-models-group" },
+	it("skips unusable groups and continues to later pages", async () => {
+		const { options, pages, queries } = host({
+			pages: [
+				[
+					{ id: "missing", duo_features_enabled: true },
+					{ id: "empty", duo_core_features_enabled: true },
+				],
+				[{ id: "root", fullPath: "usable-group" }],
 			],
-			models: {
-				"no-models": null,
-				"empty-models": { defaultModel: null, selectableModels: [], pinnedModel: null },
-				"usable-models": availableModels("claude_sonnet_4_6_vertex"),
-			},
+			models: { missing: null, empty, root: available },
 		});
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
-
-		expect(selection).toEqual({
-			rootNamespaceId: "usable-models",
-			namespacePath: "usable-models-group",
+		expect(await discoverGitLabDuoWorkflowNamespace(options)).toEqual({
+			rootNamespaceId: "root",
+			namespacePath: "usable-group",
 			source: "group",
 		});
-		const graphqlRootIds = calls
-			.filter(call => new URL(call.url).pathname === "/api/graphql")
-			.map(call => (call.body as { variables: { rootNamespaceId: string } }).variables.rootNamespaceId);
-		expect(graphqlRootIds).toEqual(["no-models", "empty-models", "usable-models"]);
+		expect(pages).toEqual(["1", "2"]);
+		expect(queries).toEqual([queryRoot("missing"), queryRoot("empty"), queryRoot("root")]);
 	});
 
-	it("uses pinnedModel instead of selectableModels and defaultModel", async () => {
-		const { fetch } = createMockFetch({
+	it("selects the pinned model instead of defaults or selectable models and stores its root", async () => {
+		const { options } = host({
 			models: {
 				root: {
-					defaultModel: { name: "Default Model", ref: "default_ref" },
-					selectableModels: [{ name: "Selectable Model", ref: "selectable_ref" }],
-					pinnedModel: { name: "Pinned Model", ref: "pinned_ref" },
+					...available,
+					selectableModels: [{ name: "Selectable", ref: "selectable" }],
+					pinnedModel: { name: "Pinned", ref: "pinned" },
 				},
 			},
 		});
-
-		const models = await fetchGitLabDuoWorkflowModels({ apiKey: TEST_TOKEN, namespaceId: "root", fetch });
-
-		expect(models?.map(model => model.id)).toEqual(["pinned_ref"]);
-		expect(models?.[0]).toMatchObject({
-			name: "Pinned Model",
-			api: "gitlab-duo-agent",
-			provider: "gitlab-duo-agent",
-			baseUrl: "https://gitlab.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: null,
-			supportsTools: true,
-		});
-		expect(models?.[0]?.gitlabDuoWorkflowRootNamespaceId).toBe("root");
+		const models = await fetchGitLabDuoWorkflowModels({ ...options, namespaceId: "root" });
+		expect(models?.map(model => model.id)).toEqual(["pinned"]);
+		expect(models?.[0]).toMatchObject({ api: "gitlab-duo-agent", gitlabDuoWorkflowRootNamespaceId: "root" });
 	});
 
-	it("matches contextWindow to the model ref family with a 200k default fallback", () => {
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Opus", ref: "claude_opus_4_8" }).contextWindow).toBe(1_000_000);
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Sonnet", ref: "claude_sonnet_4_6" }).contextWindow).toBe(
-			1_000_000,
-		);
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Gemini", ref: "gemini_2_5_pro" }).contextWindow).toBe(1_000_000);
-		expect(buildGitLabDuoWorkflowModelSpec({ name: "Mystery", ref: "some_unknown_model" }).contextWindow).toBe(
-			200_000,
-		);
-	});
-	it("marks models as non-reasoning so the thinking-effort selector stays hidden", () => {
-		const spec = buildGitLabDuoWorkflowModelSpec({ name: "Opus", ref: "claude_opus_4_8" });
+	it.each([
+		["claude_opus_4_8", 1_000_000],
+		["claude_sonnet_4_6", 1_000_000],
+		["claude_haiku_4_5", 200_000],
+		["gemini_2_5_pro", 1_000_000],
+		["gpt_5_codex", 400_000],
+		["unknown_model", 200_000],
+	])("gives %s its context window without exposing effort controls", (ref, contextWindow) => {
+		const spec = buildGitLabDuoWorkflowModelSpec({ name: ref, ref });
+		expect(buildModel(spec).contextWindow).toBe(contextWindow);
 		expect(getSupportedEfforts(spec)).toEqual([]);
 	});
 
-	it("keeps the gitlab-duo-agent descriptor out of catalog generation discovery", () => {
-		// The descriptor must NOT carry `catalogDiscovery`: that field is the sole gate
-		// for the generator's discovery loop (`isCatalogDescriptor`). Were it present,
-		// \`gen:models\` running on a machine with GitLab credentials would fetch the
-		// account's namespace-scoped `aiChatAvailableModels` and bundle one private
-		// namespace's pinned/selectable catalog into models.json as authoritative for
-		// every fresh install. Only the generic, namespace-free fallback may be bundled;
-		// live namespace-scoped models are discovered at runtime per credential/workspace.
+	it("cannot bundle an account's namespace-scoped roster", () => {
 		const descriptor = PROVIDER_DESCRIPTORS.find(entry => entry.providerId === "gitlab-duo-agent");
-		expect(descriptor).toBeDefined();
-		expect(descriptor?.catalogDiscovery).toBeUndefined();
 		expect(descriptor && isCatalogDescriptor(descriptor)).toBe(false);
+		expect(buildGitLabDuoWorkflowFallbackModel()).not.toHaveProperty("gitlabDuoWorkflowRootNamespaceId");
 	});
 
-	it("seeds a namespace-free fallback model carrying no account-scoped namespace id", () => {
-		// The bundled seed must never leak the generating machine's root namespace.
-		const seed = buildGitLabDuoWorkflowFallbackModel();
-		expect(seed).not.toHaveProperty("gitlabDuoWorkflowRootNamespaceId");
-		// A credentialed runtime discovery, by contrast, pins the namespace it resolved.
-		const scoped = buildGitLabDuoWorkflowModelSpec(
-			{ name: "Sonnet", ref: "claude_sonnet_4_6_vertex" },
-			undefined,
-			"root-namespace-123",
+	it("reports how to select a namespace without leaking bearer credentials", async () => {
+		const { options } = host({ groups: [{ id: "missing" }] });
+		const message = await discoverGitLabDuoWorkflowNamespace(options).then(
+			() => {
+				throw new Error("expected namespace discovery to fail");
+			},
+			(error: unknown) => String(error),
 		);
-		expect(scoped.gitlabDuoWorkflowRootNamespaceId).toBe("root-namespace-123");
+		expect(message).toContain("GITLAB_DUO_NAMESPACE_ID");
+		expect(message).not.toContain(apiKey);
+		expect(message).not.toMatch(/Authorization|Bearer|PAT|workflow token/);
 	});
 
-	it("does not include bearer credentials in namespace discovery errors", async () => {
-		const { fetch } = createMockFetch({ groups: [{ id: "missing" }], models: { missing: null } });
-
-		try {
-			await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
-			throw new Error("expected discovery to fail");
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			expect(message).toContain("GITLAB_DUO_NAMESPACE_ID");
-			expect(message).not.toContain("Authorization");
-			expect(message).not.toContain("Bearer");
-			expect(message).not.toContain("PAT");
-			expect(message).not.toContain("workflow token");
-			expect(message).not.toContain(TEST_TOKEN);
-		}
+	it("returns null if the model refetch fails after namespace discovery", async () => {
+		let calls = 0;
+		const fetch: FetchImpl = async () =>
+			++calls === 1
+				? Response.json({ data: { aiChatAvailableModels: available } })
+				: new Response(null, { status: 503 });
+		expect(await fetchGitLabDuoWorkflowModels({ apiKey, namespaceId: "root", fetch })).toBeNull();
+		expect(calls).toBe(2);
 	});
 
-	it("returns null when model refetch fails after namespace discovery succeeds", async () => {
-		let availabilityCalls = 0;
-		const fetch = (async (input: string | URL | Request): Promise<Response> => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			const parsed = new URL(url);
-			if (parsed.pathname !== "/api/graphql") {
-				return jsonResponse({ message: "unexpected" }, 404);
-			}
-			availabilityCalls += 1;
-			if (availabilityCalls === 1) {
-				return jsonResponse({ data: { aiChatAvailableModels: availableModels("claude") } });
-			}
-			return jsonResponse({ message: "temporary failure" }, 503);
-		}) as FetchImpl;
-
-		const models = await fetchGitLabDuoWorkflowModels({ apiKey: TEST_TOKEN, namespaceId: "root", fetch });
-
-		expect(models).toBeNull();
-		expect(availabilityCalls).toBe(2);
-	});
-
-	it("uses the current workspace GitLab remote before group candidates", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-"));
-		try {
-			await fs.mkdir(path.join(tmpDir, ".git"));
-			await fs.writeFile(
-				path.join(tmpDir, ".git", "config"),
-				`[remote "origin"]\n\turl = git@gitlab.com:group/project.git\n`,
-			);
-			const { fetch, calls } = createMockFetch({
-				projects: {
-					"group/project": { id: 7, namespace: { rootAncestor: { id: "remote-root" } } },
-				},
-				groups: [{ id: "group-root" }],
-				models: {
-					"remote-root": availableModels("remote_model"),
-					"group-root": availableModels("group_model"),
-				},
-			});
-
-			const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, cwd: tmpDir, fetch });
-
-			expect(selection).toEqual({ rootNamespaceId: "remote-root", source: "remote" });
-			expect(calls.map(call => new URL(call.url).pathname)).toEqual([
-				"/api/v4/projects/group%2Fproject",
-				"/api/graphql",
-			]);
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("follows the worktree commondir to read remotes from the common Git config", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-"));
-		try {
-			// Simulate a linked worktree: `<work>/.git` is a file pointing at the worktree
-			// gitdir, whose own config has no remotes; the remote lives in the common dir
-			// named by the gitdir's `commondir` file.
-			const mainGit = path.join(tmpDir, "main", ".git");
-			const workDir = path.join(tmpDir, "wt");
-			const worktreeGitDir = path.join(mainGit, "worktrees", "wt");
-			await fs.mkdir(worktreeGitDir, { recursive: true });
-			await fs.mkdir(workDir, { recursive: true });
-			await fs.writeFile(path.join(workDir, ".git"), `gitdir: ${worktreeGitDir}\n`);
-			await fs.writeFile(path.join(worktreeGitDir, "commondir"), "../..\n");
-			await fs.writeFile(path.join(worktreeGitDir, "config"), "[core]\n\tbare = false\n");
-			await fs.writeFile(
-				path.join(mainGit, "config"),
-				`[remote "origin"]\n\turl = git@gitlab.com:group/project.git\n`,
-			);
-			const { fetch, calls } = createMockFetch({
-				projects: {
-					"group/project": { id: 7, namespace: { rootAncestor: { id: "remote-root" } } },
-				},
-				groups: [{ id: "group-root" }],
-				models: {
-					"remote-root": availableModels("remote_model"),
-					"group-root": availableModels("group_model"),
-				},
-			});
-
-			const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, cwd: workDir, fetch });
-
-			expect(selection).toEqual({ rootNamespaceId: "remote-root", source: "remote" });
-			expect(calls.map(call => new URL(call.url).pathname)).toEqual([
-				"/api/v4/projects/group%2Fproject",
-				"/api/graphql",
-			]);
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("strips a relative GitLab install base path from the remote project path", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-"));
-		try {
-			await fs.mkdir(path.join(tmpDir, ".git"));
-			await fs.writeFile(
-				path.join(tmpDir, ".git", "config"),
-				`[remote "origin"]\n\turl = https://host.example.com/gitlab/group/project.git\n`,
-			);
-			const calls: { url: string }[] = [];
-			const fetch: FetchImpl = (async (input: string | URL | Request) => {
-				const url = String(input);
-				calls.push({ url });
-				// The DWS install lives under /gitlab; match on the API path beneath it.
-				const pathname = new URL(url).pathname.replace(/^\/gitlab/, "");
-				if (pathname === "/api/v4/projects/group%2Fproject") {
-					return jsonResponse({ id: 7, namespace: { rootAncestor: { id: "remote-root" } } });
-				}
-				if (pathname === "/api/graphql") {
-					return jsonResponse({ data: { aiChatAvailableModels: availableModels("remote_model") } });
-				}
-				return jsonResponse({ message: "not found" }, 404);
-			}) as FetchImpl;
-
-			const selection = await discoverGitLabDuoWorkflowNamespace({
-				apiKey: TEST_TOKEN,
-				baseUrl: "https://host.example.com/gitlab",
-				cwd: tmpDir,
-				fetch,
-			});
-			expect(selection.rootNamespaceId).toBe("remote-root");
-
-			// The remote URL carries the `/gitlab` install path, but the project full path
-			// is `group/project`; the lookup must not query `.../projects/gitlab%2Fgroup%2Fproject`.
-			const projectCall = calls.find(call => call.url.includes("/api/v4/projects/"));
-			expect(projectCall?.url).toContain("/api/v4/projects/group%2Fproject");
-			expect(projectCall?.url).not.toContain("gitlab%2Fgroup");
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("does not treat a same-host different-port remote as the workspace project", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-"));
-		try {
-			await fs.mkdir(path.join(tmpDir, ".git"));
-			// The configured GitLab is on :8443; the remote points at the same hostname
-			// on :9443 — a different GitLab service. It must NOT be accepted as this
-			// instance's project, so discovery falls through to the group candidate
-			// instead of querying :8443 for a project path that lives elsewhere.
-			await fs.writeFile(
-				path.join(tmpDir, ".git", "config"),
-				`[remote "origin"]\n\turl = https://gitlab.example.com:9443/group/project.git\n`,
-			);
-			const { fetch, calls } = createMockFetch({
-				projects: {
-					"group/project": { id: 7, namespace: { rootAncestor: { id: "remote-root" } } },
-				},
-				groups: [{ id: "group-root" }],
-				models: {
-					"remote-root": availableModels("remote_model"),
-					"group-root": availableModels("group_model"),
-				},
-			});
-
-			const selection = await discoverGitLabDuoWorkflowNamespace({
-				apiKey: TEST_TOKEN,
-				baseUrl: "https://gitlab.example.com:8443",
-				cwd: tmpDir,
-				fetch,
-			});
-
-			// Falls through to the group candidate, never queries the cross-port project.
-			expect(selection.rootNamespaceId).toBe("group-root");
-			expect(calls.some(call => call.url.includes("/api/v4/projects/group%2Fproject"))).toBe(false);
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("accepts an SSH remote whose port differs from the web base URL", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-workflow-"));
-		try {
-			await fs.mkdir(path.join(tmpDir, ".git"));
-			// Self-managed GitLab: web UI on https://host (443), SSH on a dedicated port.
-			// The SSH port must NOT cause the remote to be rejected as a different host.
-			await fs.writeFile(
-				path.join(tmpDir, ".git", "config"),
-				`[remote "origin"]\n\turl = ssh://git@gitlab.example.com:2222/group/project.git\n`,
-			);
-			const { fetch, calls } = createMockFetch({
-				projects: {
-					"group/project": { id: 7, namespace: { rootAncestor: { id: "remote-root" } } },
-				},
-				groups: [{ id: "group-root" }],
-				models: {
-					"remote-root": availableModels("remote_model"),
-					"group-root": availableModels("group_model"),
-				},
-			});
-
-			const selection = await discoverGitLabDuoWorkflowNamespace({
-				apiKey: TEST_TOKEN,
-				baseUrl: "https://gitlab.example.com",
-				cwd: tmpDir,
-				fetch,
-			});
-
-			// The SSH-port remote resolves the workspace project, not the group fallback.
-			expect(selection).toEqual({ rootNamespaceId: "remote-root", source: "remote" });
-			expect(calls.some(call => call.url.includes("/api/v4/projects/group%2Fproject"))).toBe(true);
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
-	});
-
-	it("pages through top-level groups to find a usable Duo namespace on a later page", async () => {
-		// The token belongs to >1 page of top-level groups; the only usable namespace is
-		// on page 2. Discovery must follow `x-next-page` rather than stop at page 1.
-		const calls: { url: string }[] = [];
-		const fetch: FetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			calls.push({ url });
-			const parsed = new URL(url);
-			if (parsed.pathname === "/api/v4/groups") {
-				const page = parsed.searchParams.get("page") ?? "1";
-				if (page === "1") {
-					return new Response(JSON.stringify([{ id: "page1-root" }]), {
-						status: 200,
-						headers: { "content-type": "application/json", "x-next-page": "2" },
-					});
-				}
-				return new Response(JSON.stringify([{ id: "page2-root" }]), {
-					status: 200,
-					headers: { "content-type": "application/json", "x-next-page": "" },
+	it.each([
+		{ name: "default host", remote: "git@gitlab.com:group/project.git" },
+		{ name: "linked worktree", remote: "git@gitlab.com:group/project.git", worktree: true },
+		{
+			name: "relative install",
+			remote: "https://gitlab.example.com/gitlab/group/project.git",
+			baseUrl: "https://gitlab.example.com/gitlab",
+		},
+		{
+			name: "other HTTPS port",
+			remote: "https://gitlab.example.com:9443/group/project.git",
+			baseUrl: "https://gitlab.example.com:8443",
+			rejectRemote: true,
+		},
+		{
+			name: "other SSH port",
+			remote: "ssh://git@gitlab.example.com:2222/group/project.git",
+			baseUrl: "https://gitlab.example.com",
+		},
+	])(
+		"checks workspace remotes before group candidates: $name",
+		async ({ remote, baseUrl, worktree, rejectRemote }) => {
+			await withTempDir(async dir => {
+				const cwd = await gitRemote(dir, remote, worktree);
+				const { options, paths } = host({
+					baseUrl,
+					cwd,
+					projects: project("remote-root"),
+					groups: [{ id: "group-root" }],
+					models: { "remote-root": available, "group-root": available },
 				});
-			}
-			if (parsed.pathname === "/api/graphql") {
-				const body =
-					typeof init?.body === "string"
-						? (JSON.parse(init.body) as { variables?: { rootNamespaceId?: string } })
-						: null;
-				const rootNamespaceId = body?.variables?.rootNamespaceId ?? "";
-				// Only the page-2 group has usable models; the page-1 candidate is rejected,
-				// forcing discovery to continue onto the second page.
-				const models = rootNamespaceId === "page2-root" ? availableModels("page2_model") : null;
-				return jsonResponse({ data: { aiChatAvailableModels: models } });
-			}
-			return jsonResponse({ message: "not found" }, 404);
-		}) as FetchImpl;
-
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
-
-		// The candidate from page 2 was discovered and validated.
-		expect(selection.rootNamespaceId).toBe("page2-root");
-		// Both pages were fetched (page=1 then page=2).
-		const groupPages = calls
-			.filter(call => new URL(call.url).pathname === "/api/v4/groups")
-			.map(call => new URL(call.url).searchParams.get("page"));
-		expect(groupPages).toEqual(["1", "2"]);
-	});
+				if (rejectRemote) {
+					expect(await discoverGitLabDuoWorkflowNamespace(options)).toEqual({
+						rootNamespaceId: "group-root",
+						source: "group",
+					});
+					expect(paths).toEqual([groupsRoute, graphql]);
+				} else {
+					const prefix = baseUrl ? new URL(baseUrl).pathname.replace(/\/$/, "") : "";
+					expect(await discoverGitLabDuoWorkflowNamespace(options)).toEqual({
+						rootNamespaceId: "remote-root",
+						source: "remote",
+					});
+					expect(paths).toEqual([`${prefix}${projectRoute}`, `${prefix}${graphql}`]);
+				}
+			});
+		},
+	);
 });

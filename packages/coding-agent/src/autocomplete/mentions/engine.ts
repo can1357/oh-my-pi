@@ -8,17 +8,16 @@ import { AUTO_THINKING } from "../../thinking/levels";
 import { subsequenceMatch } from "../tokens";
 import { arbitrateMentions, type ArbitratedMentions } from "./arbiter";
 import { parseMentionQuery } from "./parse";
-import { AgentsMentionSource, type AgentsMentionHost } from "./sources/agents";
+import { ChatMentionSource } from "./sources/chat";
 import { FilesMentionSource } from "./sources/files";
-import { ForgeMentionSource } from "./sources/forge";
+import { GitMentionSource } from "./sources/git";
 import { McpMentionSource } from "./sources/mcp";
 import { ModelsMentionSource, type ModelsMentionHost } from "./sources/models";
-import { SessionsMentionSource } from "./sources/sessions";
 import { SshMentionSource } from "./sources/ssh";
-import { VcsMentionSource } from "./sources/vcs";
+import { GitRefsMentionPart } from "./sources/vcs";
 import {
+	bestMatchTier,
 	MATCH_TIER,
-	type MatchTier,
 	type MentionCategoryId,
 	type MentionItem,
 	type MentionPaletteView,
@@ -42,7 +41,6 @@ export interface UnifiedMentionEngineOptions {
 	readonly getBasePath: () => string;
 	readonly getCurrentSessionId?: () => string | undefined;
 	readonly models?: ModelsMentionHost;
-	readonly agents?: AgentsMentionHost;
 	readonly recentFiles?: () => readonly string[];
 	/** Custom sources for testing; overrides default built-in sources when supplied. */
 	readonly sources?: readonly MentionSource[];
@@ -69,28 +67,25 @@ export class UnifiedMentionEngine {
 			this.#sourceMetas = options.sources.map(s => ({ id: s.id, label: s.label }));
 			return;
 		}
-		const vcsSource = new VcsMentionSource(options.getBasePath);
+		const gitRefs = new GitRefsMentionPart(options.getBasePath);
 		const filesSource = new FilesMentionSource({
 			getBasePath: options.getBasePath,
-			dirtyFiles: () => vcsSource.dirtyFiles(),
+			dirtyFiles: () => gitRefs.dirtyFiles(),
 			recentFiles: options.recentFiles,
 		});
-		const agentsSource = new AgentsMentionSource(options.agents);
-		const sessionsSource = new SessionsMentionSource({
+		const chatSource = new ChatMentionSource({
 			getCwd: options.getBasePath,
 			getCurrentSessionId: options.getCurrentSessionId,
 		});
-		const forgeSource = new ForgeMentionSource(options.getBasePath);
+		const gitSource = new GitMentionSource(options.getBasePath, gitRefs);
 		const sources: MentionSource[] = [filesSource];
 		if (options.models) {
 			this.#modelsSource = new ModelsMentionSource(options.models);
 			sources.push(this.#modelsSource);
 		}
 		sources.push(
-			agentsSource,
-			sessionsSource,
-			vcsSource,
-			forgeSource,
+			chatSource,
+			gitSource,
 			new McpMentionSource(),
 			new SshMentionSource({ getCwd: options.getBasePath }),
 		);
@@ -106,7 +101,7 @@ export class UnifiedMentionEngine {
 
 	/**
 	 * Parse the live mention token before the caret using live provider/dir hints. `lock` holds an
-	 * `@` token its syntax leaves open to one category (the Files tile chosen on a bare `@`).
+	 * `@` token its syntax leaves open to one category (the Files scope, which has no token).
 	 */
 	parse(textBeforeCursor: string, lock?: MentionCategoryId): MentionQuery | null {
 		const query = parseMentionQuery(textBeforeCursor, {
@@ -288,11 +283,12 @@ export class UnifiedMentionEngine {
 		const results = new Map<MentionCategoryId, MentionSourceResult>();
 		const asyncSources: MentionSource[] = [];
 		const explicitLock = query.syntaxLock;
-		const canNarrowPrevious =
-			this.#lastPrefix !== undefined &&
+		const last = this.#lastPrefix;
+		// The same query counts: `queryAsync` collects again right after `querySync` painted.
+		const continues =
+			last !== undefined &&
 			this.#lastResults !== undefined &&
-			query.prefix.length > this.#lastPrefix.length &&
-			query.prefix.startsWith(this.#lastPrefix);
+			(query.prefix.startsWith(last) || last.startsWith(query.prefix));
 
 		for (const source of this.#sources) {
 			let res: MentionSourceResult;
@@ -302,10 +298,12 @@ export class UnifiedMentionEngine {
 				res = { category: source.id, items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 			}
 
-			// Prefix-narrowing continuity: if sync returned empty while async is loading
-			// (e.g. deep file from fuzzyFind), filter previous snapshot's hits synchronously
-			// so keystrokes never flash a blank frame.
-			if (canNarrowPrevious && res.loading && res.items.length === 0) {
+			// Continuity while async refines: a query extending or trimming the last one shows the
+			// last hits that still match, in their order, rather than what the sync tier finds alone
+			// (dirty files matching anywhere in their paths, or nothing): the rows narrow and widen as
+			// you type instead of being replaced twice per keystroke.
+			// Chat already ranks cached history and a fresh peer roster for this exact query.
+			if (continues && res.loading && source.id !== "chat") {
 				const prev = this.#lastResults!.get(source.id);
 				if (prev && prev.items.length > 0) {
 					const qLower = query.query.toLowerCase();
@@ -318,7 +316,7 @@ export class UnifiedMentionEngine {
 						res = {
 							...res,
 							items: narrowed,
-							bestTier: narrowed.reduce<MatchTier>((b, i) => (i.tier < b ? i.tier : b), MATCH_TIER.None),
+							bestTier: bestMatchTier(narrowed),
 							total: narrowed.length,
 						};
 					}

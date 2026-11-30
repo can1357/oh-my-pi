@@ -1,6 +1,5 @@
 import type { OAuthRefreshReason } from "../../auth/types";
 import type { FetchImpl } from "../../types";
-import type { OAuthProviderUnion } from "../registry";
 import type { DpopPrivateJwk } from "./dpop";
 
 export type OAuthCredentials = {
@@ -78,9 +77,8 @@ export type OAuthCredentials = {
 	scope?: string;
 };
 
-export type OAuthProvider = OAuthProviderUnion;
-
-export type OAuthProviderId = OAuthProvider | (string & {});
+/** Id of a provider whose auth policy declares a `login` flow, or of a `registerOAuthProvider` custom provider. */
+export type OAuthProviderId = string;
 
 export type OAuthPrompt = {
 	message: string;
@@ -118,6 +116,7 @@ export interface OAuthProviderInfo {
 	id: OAuthProviderId;
 	name: string;
 	available: boolean;
+	loginGroup?: { title: string; label: string; order: number };
 	/**
 	 * Provider id the login stores credentials under, when it differs from `id`
 	 * (e.g. `openai-codex-device` ⇒ `openai-codex`). Lets callers map a login

@@ -1,30 +1,57 @@
-import { getEnvApiKey, type Api, type KeysApi, type Model } from "@oh-my-pi/pi-ai";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { mapOpenAIReasoningEffort } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { concreteThinkingLevel, toReasoningEffort } from "../../../thinking/levels";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { debug } from "@oh-my-pi/pi-utils/logger";
+import type { AgentStorageApi } from "../../../session/agent-storage";
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, SearchProviderError } from "../../../web/search/types";
 import { SEARCH_PROVIDER_LABELS, type SearchProviderId, type SearchSource } from "../types";
 import { decodeBody } from "../../response-body";
 import { formatQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { dateToAgeSeconds } from "../utils";
 
-/** Web readers prefer the caller's environment key, then ask the session's credential owner. */
+/**
+ * Search for an API credential by checking an env-derived key first,
+ * then falling back to agent.db stored credentials for the given providers.
+ *
+ * The caller MUST supply an open {@link AgentStorage} handle so the helper
+ * never reaches out to global filesystem state; both the unified web_search
+ * chain and one-shot CLI calls open storage exactly once and thread it
+ * through every provider.
+ *
+ * @param storage - Open agent storage handle
+ * @param envKey - Pre-resolved environment variable value (or null)
+ * @param storageProviders - Provider names to look up in AgentStorage
+ */
 export async function findCredential(
-	keys: Pick<KeysApi, "get"> | undefined,
-	provider: string,
-	signal?: AbortSignal,
+	storage: AgentStorageApi | null | undefined,
+	envKey: string | null | undefined,
+	...storageProviders: string[]
 ): Promise<string | null> {
-	const envKey = getEnvApiKey(provider);
 	if (envKey) return envKey;
+	if (!storage) return null;
+
 	try {
-		const key = await keys?.get(provider, undefined, { signal });
-		return key?.trim() ? key : null;
+		for (const provider of storageProviders) {
+			const records = await storage.listAuthCredentials(provider);
+			for (const record of records) {
+				const credential = record.credential;
+				if (credential.type === "api_key" && credential.key.trim().length > 0) {
+					return credential.key;
+				}
+				if (credential.type === "oauth" && credential.access.trim().length > 0) {
+					return credential.access;
+				}
+			}
+		}
 	} catch {
-		signal?.throwIfAborted();
-		throw new Error(`Failed to read stored credentials for ${provider}.`);
+		debug("Could not read stored credentials for web provider", { providers: storageProviders });
+		return null;
 	}
+
+	return null;
 }
 
 /**
@@ -91,6 +118,39 @@ export function toSearchSources(
 		publishedDate: source.publishedDate,
 		ageSeconds: dateToAgeSeconds(source.publishedDate),
 	}));
+}
+
+/** Parsed scraper results as sources: first occurrence of each URL, at most `numResults`. */
+export function uniqueResultSources(
+	results: Iterable<{ title: string; url: string; snippet?: string }>,
+	numResults: number,
+): SearchSource[] {
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const result of results) {
+		if (seen.has(result.url)) continue;
+		seen.add(result.url);
+		sources.push({ title: result.title, url: result.url, snippet: result.snippet });
+		if (sources.length >= numResults) break;
+	}
+	return sources;
+}
+
+/**
+ * The error to throw when a scraper page load fails: provider errors and caller aborts pass through,
+ * the hard timeout becomes a 504, anything else a 503 naming `label` (e.g. "Mojeek search").
+ */
+export function scraperFetchError(
+	provider: SearchProviderId,
+	label: string,
+	error: unknown,
+	signal: AbortSignal,
+	callerSignal: AbortSignal | undefined,
+): unknown {
+	if (error instanceof SearchProviderError || callerSignal?.aborted) return error;
+	if (signal.aborted) return new SearchProviderError(provider, `${label} timed out.`, 504);
+	const message = error instanceof Error ? error.message : String(error);
+	return new SearchProviderError(provider, `${label} failed: ${message}`, 503);
 }
 
 /**

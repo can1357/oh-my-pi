@@ -241,6 +241,17 @@ function walkNodes(root: unknown, visit: (node: BabelNode) => void): void {
 	}
 }
 
+const IMPORT_KEYWORD = "import";
+
+/**
+ * Source range of the `import` keyword of a dynamic `import(...)`. Babel parses it as an
+ * `ImportExpression` spanning the whole call, which always opens with the keyword.
+ */
+function dynamicImportKeywordRange(node: BabelNode): { start: number; end: number } | undefined {
+	if (node.type !== "ImportExpression") return undefined;
+	return { start: node.start, end: node.start + IMPORT_KEYWORD.length };
+}
+
 function buildOptionsLiteral(node: BabelImportDeclaration): string | undefined {
 	const attrs = node.attributes;
 	if (!attrs || attrs.length === 0) return undefined;
@@ -285,6 +296,35 @@ function rewriteImportNode(node: BabelImportDeclaration): string {
 	return `await ${importCall};`;
 }
 
+/** A source replacement: `[start, end)` becomes `text`. */
+interface SourceEdit {
+	start: number;
+	end: number;
+	text: string;
+}
+
+/** `code` with every edit applied, spliced from the back so earlier offsets stay valid. */
+function applySourceEdits(code: string, edits: SourceEdit[]): string {
+	edits.sort((a, b) => b.start - a.start);
+	let result = code;
+	for (const edit of edits) {
+		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
+	}
+	return result;
+}
+
+/** `text` on its own line after the program's leading directives (`"use strict"`), which must stay first to take effect. */
+function insertAfterDirectives(code: string, body: ReadonlyArray<BabelProgramNode>, text: string): string {
+	let directiveEnd = 0;
+	for (const node of body) {
+		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
+			break;
+		directiveEnd = (node as BabelExpressionStatement).end;
+	}
+	const separator = directiveEnd > 0 ? "\n" : "";
+	return `${code.slice(0, directiveEnd)}${separator}${text}\n${code.slice(directiveEnd)}`;
+}
+
 export async function rewriteImports(code: string): Promise<string> {
 	if (!code.includes("import")) return code;
 
@@ -294,8 +334,7 @@ export async function rewriteImports(code: string): Promise<string> {
 		return code;
 	}
 
-	type Edit = { start: number; end: number; text: string };
-	const edits: Edit[] = [];
+	const edits: SourceEdit[] = [];
 
 	// Top-level static `import` declarations become `await __omp_import__(...)` calls.
 	for (const node of ast.program.body) {
@@ -304,25 +343,15 @@ export async function rewriteImports(code: string): Promise<string> {
 		edits.push({ start: decl.start, end: decl.end, text: rewriteImportNode(decl) });
 	}
 
-	// Dynamic `import(...)` expressions (anywhere) get their callee swapped for `__omp_import__`
-	// so the specifier resolves against the session cwd instead of the worker module's URL.
+	// Dynamic `import(...)` expressions (anywhere) get their `import` keyword swapped for
+	// `__omp_import__` so the specifier resolves against the session cwd instead of the worker
+	// module's URL.
 	walkNodes(ast, node => {
-		if (node.type !== "CallExpression") return;
-		const call = node as unknown as { callee?: { type?: string; start?: number; end?: number } };
-		const callee = call.callee;
-		if (callee?.type !== "Import" || typeof callee.start !== "number" || typeof callee.end !== "number") return;
-		edits.push({ start: callee.start, end: callee.end, text: DYNAMIC_IMPORT_CALLEE });
+		const keyword = dynamicImportKeywordRange(node);
+		if (keyword) edits.push({ ...keyword, text: DYNAMIC_IMPORT_CALLEE });
 	});
 
-	if (edits.length === 0) return code;
-
-	// Splice from the back so earlier offsets stay valid.
-	edits.sort((a, b) => b.start - a.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-	}
-	return result;
+	return applySourceEdits(code, edits);
 }
 export async function collectModuleSourceSpecifiers(code: string): Promise<string[]> {
 	const ast = await parseProgram(code);
@@ -348,8 +377,7 @@ export async function rewriteModuleSourceSpecifiers(
 	const ast = await parseProgram(code);
 	if (!ast) return code;
 
-	type Edit = { start: number; end: number; text: string };
-	const edits: Edit[] = [];
+	const edits: SourceEdit[] = [];
 
 	for (const node of ast.program.body) {
 		if (
@@ -366,13 +394,7 @@ export async function rewriteModuleSourceSpecifiers(
 		edits.push({ start: source.start, end: source.end, text: JSON.stringify(next) });
 	}
 
-	if (edits.length === 0) return code;
-	edits.sort((a, b) => b.start - a.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-	}
-	return result;
+	return applySourceEdits(code, edits);
 }
 
 export async function rewriteDynamicImports(code: string, callee = "__omp_import__"): Promise<string> {
@@ -380,25 +402,13 @@ export async function rewriteDynamicImports(code: string, callee = "__omp_import
 	const ast = await parseProgram(code);
 	if (!ast) return code;
 
-	type Edit = { start: number; end: number; text: string };
-	const edits: Edit[] = [];
+	const edits: SourceEdit[] = [];
 	walkNodes(ast, node => {
-		if (node.type !== "CallExpression") return;
-		const call = node as unknown as { callee?: { type?: string; start?: number; end?: number } };
-		const callCallee = call.callee;
-		if (callCallee?.type !== "Import" || typeof callCallee.start !== "number" || typeof callCallee.end !== "number") {
-			return;
-		}
-		edits.push({ start: callCallee.start, end: callCallee.end, text: callee });
+		const keyword = dynamicImportKeywordRange(node);
+		if (keyword) edits.push({ ...keyword, text: callee });
 	});
 
-	if (edits.length === 0) return code;
-	edits.sort((a, b) => b.start - a.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
-	}
-	return result;
+	return applySourceEdits(code, edits);
 }
 
 function collectBindingNames(pattern: unknown, names: string[]): void {
@@ -541,11 +551,11 @@ function globalizeTopLevelDeclarations(
 		name => `if (!(${JSON.stringify(name)} in this)) this[${JSON.stringify(name)}] = undefined;`,
 	);
 	const functions: string[] = [];
-	const edits: Array<{ start: number; end: number; replacement: string }> = [];
+	const edits: SourceEdit[] = [];
 	for (const { node } of targets) {
 		const segment = code.slice(node.start, node.end);
 		if (node.type === "VariableDeclaration") {
-			edits.push({ start: node.start, end: node.end, replacement: renderGlobalVariableDeclaration(code, node) });
+			edits.push({ start: node.start, end: node.end, text: renderGlobalVariableDeclaration(code, node) });
 			continue;
 		}
 		if (!node.id) continue;
@@ -554,39 +564,26 @@ function globalizeTopLevelDeclarations(
 			const idEnd = node.id.end - node.start;
 			const expression = segment.slice(0, idStart) + segment.slice(idEnd);
 			functions.push(`this[${JSON.stringify(node.id.name)}] = (${expression});`);
-			edits.push({ start: node.start, end: node.end, replacement: "" });
+			edits.push({ start: node.start, end: node.end, text: "" });
 			continue;
 		}
 		edits.push({
 			start: node.start,
 			end: node.end,
-			replacement: `this[${JSON.stringify(node.id.name)}] = (${segment});`,
+			text: `this[${JSON.stringify(node.id.name)}] = (${segment});`,
 		});
 	}
 	for (const nested of nestedVars) {
 		edits.push({
 			start: nested.node.start,
 			end: nested.node.end,
-			replacement: renderNestedVarDeclaration(code, nested),
+			text: renderNestedVarDeclaration(code, nested),
 		});
 	}
 
-	edits.sort((left, right) => right.start - left.start);
-	let result = code;
-	for (const edit of edits) {
-		result = result.slice(0, edit.start) + edit.replacement + result.slice(edit.end);
-	}
-
-	let directiveEnd = 0;
-	for (const node of ast.program.body) {
-		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
-			break;
-		directiveEnd = (node as BabelExpressionStatement).end;
-	}
+	const result = applySourceEdits(code, edits);
 	const initialization = [...prelude, ...functions].join("\n");
-	if (!initialization) return result;
-	const separator = directiveEnd > 0 ? "\n" : "";
-	return `${result.slice(0, directiveEnd)}${separator}${initialization}\n${result.slice(directiveEnd)}`;
+	return initialization ? insertAfterDirectives(result, ast.program.body, initialization) : result;
 }
 
 function addBindingNames(pattern: unknown, names: Set<string>): void {
@@ -808,22 +805,15 @@ function instrumentBindingAssignments(
 	const used = new Set<string>();
 	const valueName = uniqueInternalName(ast, "__omp_assignment_value__", used);
 	const globalName = uniqueInternalName(ast, "__omp_assignment_global__", used);
-	edits.sort((left, right) => right.start - left.start);
-	let result = code;
-	for (const assignment of edits) {
-		const replacement = renderBindingAssignmentEdit(code, assignment, valueName, globalName);
-		result = result.slice(0, assignment.start) + replacement + result.slice(assignment.end);
-	}
-
-	let directiveEnd = 0;
-	for (const node of ast.program.body) {
-		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
-			break;
-		directiveEnd = (node as BabelExpressionStatement).end;
-	}
-	const declaration = `var ${valueName}, ${globalName} = this;`;
-	const separator = directiveEnd > 0 ? "\n" : "";
-	return `${result.slice(0, directiveEnd)}${separator}${declaration}\n${result.slice(directiveEnd)}`;
+	const result = applySourceEdits(
+		code,
+		edits.map(assignment => ({
+			start: assignment.start,
+			end: assignment.end,
+			text: renderBindingAssignmentEdit(code, assignment, valueName, globalName),
+		})),
+	);
+	return insertAfterDirectives(result, ast.program.body, `var ${valueName}, ${globalName} = this;`);
 }
 
 /**

@@ -13,11 +13,6 @@ import { type Driver, pickerSuite } from "./harness";
 
 /** The capture's clock: sessions are aged from it. */
 const NOW = Date.parse("2026-11-23T12:00:00Z");
-/**
- * The capture grouped by the pinned calendar day of its harness
- * (2023-11-14), so every session fell in "Today"; the day groups follow it.
- */
-const DAY_START = Date.UTC(2023, 10, 14);
 
 const mk = (
 	i: number,
@@ -49,10 +44,10 @@ const sessions = (): SessionSelectorEntry[] => [
 const tick = (): Promise<void> => Bun.sleep(5);
 const noop = (): void => {};
 
-test("terminal rename accepts typed input and returns to the picker after cancel and save", async () => {
+test("terminal rename preserves the query on cancel and updates search matches on save", async () => {
 	const term = memoryTerminal({ columns: 100, rows: 30 });
 	const shell = new Shell();
-	const selected = mk(1, "Alpha", "first message");
+	const selected = mk(1, "Quartz", "first message");
 	const picked = vi.fn();
 	const renamed = vi.fn(async (_session: SessionSelectorEntry, title: string) => title);
 	await shell.start({ theme: currentTheme, driver: term.options, role: "omp.session" });
@@ -65,12 +60,15 @@ test("terminal rename accepts typed input and returns to the picker after cancel
 				),
 			{ focus: sessionSelectorFocus },
 		);
+		term.feed("Quartz");
 		term.feed("\x1bOQ Draft\x03");
-		term.feed("\x1bOQ Saved\x1b[13u");
+		term.feed("\x1bOQ\x15Zebra\x1b[13u");
 		await Promise.resolve();
-		expect(renamed.mock.calls).toEqual([[selected, "Alpha Saved"]]);
+		expect(renamed.mock.calls).toEqual([[selected, "Zebra"]]);
 		term.feed("\x1b[13u");
-		expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: selected.path, title: "Alpha Saved" }));
+		expect(picked).not.toHaveBeenCalled();
+		term.feed("\x15Zebra\x1b[13u");
+		expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: selected.path, title: "Zebra" }));
 	} finally {
 		shell.overlays.closeAll();
 		await shell.stop();
@@ -112,6 +110,67 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
 });
 
+test("Tab nests the same highlighted search results by project; Enter follows their displayed order", async () => {
+	await using ui = await nativeShell();
+	const docs = mk(1, "Design notes", "an unrelated opening prompt");
+	const elsewhere = mk(2, "Apple experiments", "old prompt", "/w/b");
+	const themes = mk(3, "Apple themes", "old prompt");
+	const picked = vi.fn();
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[docs, themes]}
+					loadAllSessions={async () => ({ sessions: [docs, elsewhere, themes] })}
+					historyMatcher={() => new Map([[docs.id, "Review the Apple design guidelines."]])}
+					onSelect={picked}
+					onCancel={noop}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	vi.useFakeTimers();
+	try {
+		ui.type("apple");
+		vi.advanceTimersByTime(300);
+		expect(shown().order).toEqual([docs.path, themes.path]);
+		expect(shown().layout).toBe("cards");
+		const hit = shown().items?.find(row => row.id === docs.path);
+		expect(hit?.detail).toEqual([
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
+		expect(hit?.dot).toBeUndefined();
+		ui.type("\t");
+		await Promise.resolve();
+		const projects = shown();
+		expect(projects.query).toBe("apple");
+		expect(projects.order?.map(row => (typeof row === "string" ? row : row.label))).toEqual([
+			"/w/a",
+			docs.path,
+			themes.path,
+			"/w/b",
+			elsewhere.path,
+		]);
+		expect(projects.items?.find(row => row.id === themes.path)?.depth).toBe(1);
+		ui.type("\x1b[B");
+		ui.type("\r");
+		expect(picked).toHaveBeenCalledWith(themes);
+		ui.type("\t");
+		expect(shown().query).toBe("apple");
+		expect(shown().order).toEqual([docs.path, themes.path]);
+		expect(shown().selected).toBe(themes.path);
+		ui.type("\x15");
+		expect(shown().layout).toBe("cards");
+		expect(shown().items?.find(row => row.id === docs.path)?.detail).toBeUndefined();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 pickerSuite({
 	dir: "overlays/session-selector",
 	mount(caseName) {
@@ -122,16 +181,7 @@ pickerSuite({
 		};
 		const view =
 			caseName === "empty"
-				? () => (
-						<SessionSelector
-							sessions={[]}
-							onSelect={noop}
-							onCancel={noop}
-							projectName="ui"
-							now={() => NOW}
-							dayStart={() => DAY_START}
-						/>
-					)
+				? () => <SessionSelector sessions={[]} onSelect={noop} onCancel={noop} projectName="ui" now={() => NOW} />
 				: () => (
 						<SessionSelector
 							sessions={sessions()}
@@ -154,7 +204,6 @@ pickerSuite({
 							fillHeight={caseName === "fill"}
 							locked={locked}
 							now={() => NOW}
-							dayStart={() => DAY_START}
 						/>
 					);
 		const action = (act: string) => async (d: Driver) => {
