@@ -728,16 +728,6 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 }
 
 /**
- * Bounded summary recovery across a routine network reconnect. With the retry helper's 8s backoff ceiling,
- * three retries finish between 15.75s and 21s, instead of exhausting a short blip budget while the route is down.
- */
-export const COMPACTION_SUMMARY_RETRY_DEFAULTS = {
-	maxAttempts: 4,
-	baseDelayMs: 5_000,
-	maxDelayMs: 30_000,
-} as const satisfies OneshotRetryOptions;
-
-/**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
  */
@@ -838,13 +828,8 @@ export interface SummaryOptions {
 	 * Transient-failure retry for the summarization oneshots (`generateSummary`,
 	 * `generateShortSummary`, `generateTurnPrefixSummary`).
 	 *
-	 * Defaults to {@link COMPACTION_SUMMARY_RETRY_DEFAULTS}, so a manual `/compact`
-	 * survives both a single provider blip and a routine network reconnect.
-	 *
-	 * Pass `false` only when the CALLER retries the whole compaction attempt.
-	 * Automatic soft compaction instead supplies its bounded policy here and
-	 * suppresses its outer retry for the same provider failure, so the budgets
-	 * do not multiply and a successful split-summary sibling is not repeated.
+	 * Defaults to the one-shot helper's short blip budget. Pass `false` when
+	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
 }
@@ -893,7 +878,7 @@ function remoteCompactionUsageMessage(
 function summaryOneshotRetry(options: SummaryOptions | undefined): OneshotRetryOptions | undefined {
 	const configured = options?.oneshotRetry;
 	if (configured === false) return undefined;
-	return configured ?? COMPACTION_SUMMARY_RETRY_DEFAULTS;
+	return configured ?? {};
 }
 
 function localCodexCompaction(options: SummaryOptions | undefined) {

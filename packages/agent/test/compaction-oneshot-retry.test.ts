@@ -1,5 +1,5 @@
-import { describe, expect, it } from "bun:test";
-import { generateSummary, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { compact, generateSummary, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	HISTORY_TEXT,
@@ -11,8 +11,8 @@ import {
 	userMessage,
 } from "./helpers/tagent2";
 
-// `SummaryOptions.oneshotRetry`: manual /compact and each automatic soft-compaction summary
-// own bounded retries; an explicit `false` leaves the whole attempt to the caller.
+// `SummaryOptions.oneshotRetry`: manual /compact retries a transient blip itself; a caller
+// can supply a longer policy or pass `false` when it owns the whole-attempt retry loop.
 // A transient failure arrives as a resolved `stopReason: "error"` message, not a throw.
 
 const overloaded = (): AssistantMessage => ({
@@ -47,8 +47,9 @@ afterEach(() => {
 });
 
 describe("SummaryOptions.oneshotRetry", () => {
-	it("retries a transient failure with the caller's bounded policy", async () => {
-		const { outcome, calls } = await summarizeAfterBlip({ oneshotRetry: { baseDelayMs: 1 } });
+	it("retries a transient failure by default, so manual /compact survives a blip", async () => {
+		// Asserting the default costs one real backoff wait.
+		const { outcome, calls } = await summarizeAfterBlip({});
 		expect(calls).toBe(2);
 		expect(outcome).toContain("recovered summary");
 	});
@@ -66,6 +67,7 @@ describe("SummaryOptions.oneshotRetry", () => {
 		const startedAt = Date.now();
 		const started = { history: 0, prefix: 0, short: 0 };
 		const outcome = compact(makePreparation(SPLIT_TURN), sonnet(), "key", undefined, undefined, {
+			oneshotRetry: { maxAttempts: 4, baseDelayMs: 5_000, maxDelayMs: 30_000 },
 			completeImpl: async (_model, ctx) => {
 				const messages = JSON.stringify(ctx.messages);
 				const kind = messages.includes(TURN_PREFIX_TEXT)

@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { Message } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { assistantMsg } from "./utilities";
 
 const UNRENDERABLE = "\u{378}".repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
@@ -85,10 +88,70 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 		session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
 	};
 
-	return { session, sessionManager, compact, notices, failures, triggerThreshold, ended: () => end.promise };
+	/** Routes soft summaries through the session's actual retry option while keeping snapcompact local. */
+	const stubSoftSummarizer = (failureFor: (request: number) => string | undefined) => {
+		const requests: string[] = [];
+		const policies: unknown[] = [];
+		const retries: OneshotRetryInfo[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			requests.push(`${model.provider}/${model.id}`);
+			const errorMessage = failureFor(requests.length);
+			return errorMessage === undefined
+				? assistantMsg("soft summary")
+				: { ...assistantMsg(""), stopReason: "error" as const, errorMessage };
+		});
+		compact.mockImplementation(async (preparation, model, _apiKey, _instructions, _signal, options) => {
+			const complete = options?.completeImpl;
+			if (!complete) {
+				return {
+					summary: "compacted",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: 123,
+					details: {},
+				};
+			}
+			const retry = options.oneshotRetry;
+			policies.push(retry);
+			const retryWithJournal: OneshotRetryOptions | undefined =
+				retry && typeof retry === "object"
+					? {
+							...retry,
+							onRetry: (info: OneshotRetryInfo) => {
+								retries.push(info);
+								retry.onRetry?.(info);
+							},
+						}
+					: undefined;
+			const context: Context = { messages: [] };
+			const run = () => complete(model, context, {});
+			const message = retry === false ? await run() : await ai.retryTransientCompletion(run, retryWithJournal);
+			if (message.stopReason === "error") throw new Error(message.errorMessage);
+			return {
+				summary: "soft summary",
+				shortSummary: "soft summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: 42,
+				details: {},
+			};
+		});
+		return { policies, requests, retries };
+	};
+
+	return {
+		session,
+		sessionManager,
+		registry,
+		compact,
+		notices,
+		failures,
+		triggerThreshold,
+		stubSoftSummarizer,
+		ended: () => end.promise,
+	};
 }
 
 afterEach(async () => {
+	vi.useRealTimers();
 	await disposeTestSessions();
 	vi.restoreAllMocks();
 });
@@ -143,6 +206,7 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		harness.triggerThreshold();
 
 		const result = await harness.ended();
+		await harness.session.waitForIdle();
 		expect(harness.compact).toHaveBeenCalledTimes(2);
 		if (waited === undefined) {
 			expect(result.action).toBe("context-full");
@@ -177,5 +241,130 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		expect((await harness.session.compact()).summary).toBe("compacted");
 		expect(harness.compact).toHaveBeenCalledTimes(1);
 		expect(harness.notices.some(m => m.includes("no installed font covers the whole transcript"))).toBe(true);
+	});
+});
+
+describe("automatic soft-compaction summary retry ownership", () => {
+	const LONG_RATE_LIMIT = "429 rate_limit_error retry-after-ms=60144000";
+
+	it("advances a long usage-limit failure to the next candidate without an inner retry", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["soft"],
+			settings: { "models.offline": true, "retry.maxDelayMs": 100 },
+		});
+		const current = harness.session.model!;
+		const fallback = getBundledModel("anthropic", "claude-opus-4-6")!;
+		vi.spyOn(harness.registry.modelRegistry, "getAvailable").mockReturnValue([current, fallback]);
+		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([current, fallback]);
+		const wait = mockSchedulerWaitWithClock();
+		const soft = harness.stubSoftSummarizer(request => (request === 1 ? LONG_RATE_LIMIT : undefined));
+		harness.triggerThreshold();
+
+		const result = await harness.ended();
+		await harness.session.waitForIdle();
+		expect(result.errorMessage).toBeUndefined();
+		expect(soft.requests).toEqual([`${current.provider}/${current.id}`, `${fallback.provider}/${fallback.id}`]);
+		expect(soft.policies).toHaveLength(2);
+		expect(soft.policies[0]).toBe(false);
+		expect(wait).not.toHaveBeenCalled();
+	});
+
+	it("advances a long usage-limit failure to the next method without an inner retry", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["soft", "snapcompact"],
+			settings: { "models.offline": true, "retry.maxDelayMs": 100 },
+		});
+		vi.spyOn(harness.registry.modelRegistry, "getAvailable").mockReturnValue([harness.session.model!]);
+		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+			harness.session.model!,
+		]);
+		const wait = mockSchedulerWaitWithClock();
+		const soft = harness.stubSoftSummarizer(() => LONG_RATE_LIMIT);
+		harness.triggerThreshold();
+
+		const result = await harness.ended();
+		await harness.session.waitForIdle();
+		expect(result.action).toBe("snapcompact");
+		expect(soft.requests).toHaveLength(1);
+		expect(soft.policies).toEqual([false]);
+		expect(wait).not.toHaveBeenCalled();
+	});
+
+	it("leaves an over-cap usage reset to the outer wait policy", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["soft"],
+			settings: {
+				"models.offline": true,
+				"retry.maxRetries": 3,
+				"retry.maxDelayMs": 100,
+				"retry.waitForUsageReset": true,
+			},
+		});
+		vi.spyOn(harness.registry.modelRegistry, "getAvailable").mockReturnValue([harness.session.model!]);
+		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+			harness.session.model!,
+		]);
+		const wait = mockSchedulerWaitWithClock();
+		const soft = harness.stubSoftSummarizer(request =>
+			request === 1 ? "429 usage limit reached; quota exceeded retry-after-ms=120000" : undefined,
+		);
+		harness.triggerThreshold();
+
+		const result = await harness.ended();
+		await harness.session.waitForIdle();
+		expect(result.errorMessage).toBeUndefined();
+		expect(soft.requests).toHaveLength(2);
+		expect(harness.compact).toHaveBeenCalledTimes(2);
+		expect(soft.retries).toHaveLength(0);
+		expect(wait).toHaveBeenCalledWith(120_000, expect.anything());
+	});
+
+	it("recovers a final soft summary through a 12-second outage with the configured retry budget", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["soft"],
+			settings: {
+				"models.offline": true,
+				"retry.maxRetries": 3,
+				"retry.baseDelayMs": 5_000,
+				"retry.maxDelayMs": 300_000,
+			},
+		});
+		vi.spyOn(harness.registry.modelRegistry, "getAvailable").mockReturnValue([harness.session.model!]);
+		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+			harness.session.model!,
+		]);
+		vi.useFakeTimers();
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const startedAt = performance.now();
+		const soft = harness.stubSoftSummarizer(() =>
+			performance.now() - startedAt < 12_000 ? "overloaded_error: temporary transport failure" : undefined,
+		);
+		const ended = harness.ended();
+		harness.triggerThreshold();
+		const flush = async () => {
+			for (let turn = 0; turn < 100; turn++) await Promise.resolve();
+		};
+		await flush();
+		for (const delayMs of [3_750, 6_000, 6_000, 6_000]) {
+			vi.advanceTimersByTime(delayMs);
+			await flush();
+		}
+
+		const result = await ended;
+		await harness.session.waitForIdle();
+		expect(result.errorMessage).toBeUndefined();
+		expect(soft.requests).toHaveLength(4);
+		expect(harness.compact).toHaveBeenCalledTimes(1);
+		expect(soft.policies[0]).toMatchObject({ maxAttempts: 4, baseDelayMs: 5_000, maxDelayMs: 300_000 });
+		expect(soft.retries.map(retry => retry.delayMs)).toEqual([3_750, 6_000, 6_000]);
+		expect(performance.now() - startedAt).toBeGreaterThanOrEqual(12_000);
 	});
 });
