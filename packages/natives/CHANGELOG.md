@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.
+- `highlightCode` now uses bat's set of about 220 grammars plus Stencil's (adding Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly, among others).
+
+### Removed
+
+- Removed the `PI_NATIVE_VARIANT` environment variable, which chose between the AVX2 and baseline x64 addons.
+
+### Fixed
+
+- Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
