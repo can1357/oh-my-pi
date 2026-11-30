@@ -98,18 +98,18 @@ function loopbackRelayPort(cdpUrl: string): number | null {
 }
 
 /**
- * Whether `cdpUrl` names a relay an open can pick by URL: the configured `browser.relayUrl`, or a live local host
- * (each Chrome profile running the omp extension serves one). `localhost` and `127.0.0.1` for the same port are the
- * same relay. Any other URL is a browser to attach to.
+ * The relay `cdpUrl` names, spelled as discovery lists it: the configured `browser.relayUrl`, or a live local host
+ * (each Chrome profile running the omp extension serves one), where `localhost` and `127.0.0.1` for the same port
+ * are the same relay. Undefined for any other URL, a browser to attach to.
  */
-export async function isRelayEndpointUrl(cdpUrl: string, configuredUrl?: string): Promise<boolean> {
+export async function relayEndpointFor(cdpUrl: string, configuredUrl?: string): Promise<string | undefined> {
 	const url = trimRelayUrl(cdpUrl);
-	if (!url) return false;
+	if (!url) return undefined;
 	const configured = configuredUrl?.trim();
-	if (configured && trimRelayUrl(configured) === url) return true;
+	if (configured && trimRelayUrl(configured) === url) return url;
 	const port = loopbackRelayPort(url);
-	if (port === null) return false;
-	return (await discoverRelayEndpoints()).some(endpoint => loopbackRelayPort(endpoint) === port);
+	if (port === null) return undefined;
+	return (await discoverRelayEndpoints()).find(endpoint => loopbackRelayPort(endpoint) === port);
 }
 
 /**

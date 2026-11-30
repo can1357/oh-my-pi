@@ -496,11 +496,11 @@ describe("browser targets with a relay per Chrome profile", () => {
 				kind: "relay",
 				cdpUrl: relays.newer,
 			});
-			// `localhost` and `127.0.0.1` name the same live relay.
+			// `localhost` and `127.0.0.1` name the same live relay: the same browser as discovery's spelling.
 			const localhost = relays.newer.replace("127.0.0.1", "localhost");
 			expect(await resolveBrowserKind({ action: "open", app: localhost }, session())).toEqual({
 				kind: "relay",
-				cdpUrl: localhost,
+				cdpUrl: relays.newer,
 			});
 			expect(await resolveBrowserKind({ action: "open", app: "http://127.0.0.1:9222" }, session())).toEqual({
 				kind: "connected",
