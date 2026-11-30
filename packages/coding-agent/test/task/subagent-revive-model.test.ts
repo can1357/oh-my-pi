@@ -6,7 +6,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import type { RevivedModels } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { chooseColdReviveModel, choosePerCallModel } from "@oh-my-pi/pi-coding-agent/task/revive-model";
-import { mayReviveUseParentModel, readSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
+import { mayReviveUseParentModel } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { logger } from "@oh-my-pi/pi-utils";
 
 /** A model that thinks at `efforts` only. */
@@ -28,9 +28,9 @@ const thinkingModel = (id: string, efforts: Effort[]) =>
 const saved = { provider: "mock", id: "saved" } as Model;
 const parent = thinkingModel("parent", [Effort.Low, Effort.High]);
 
-/** A record's model part; a later held-model setting writes `parentFallbackHeld` when it records the spawn. */
-function storedModel(parentFallbackHeld?: boolean, perCallModel = false) {
-	return readSpawnSpec({ spawnSpec: { v: 1, model: "mock/saved", perCallModel, parentFallbackHeld } });
+/** A record's `session_init`; a spawn held to its named models writes `retryFallback.exclusive`. */
+function storedInit(exclusive?: true) {
+	return { retryFallback: { primary: "mock/saved", chain: [], exclusive } };
 }
 
 interface ModelInputs {
@@ -90,10 +90,10 @@ afterEach(() => {
 });
 
 describe("stored subagent model fallback", () => {
-	it("uses the live parent model unless the spawn spec holds its named model", () => {
-		expect(mayReviveUseParentModel(storedModel())).toBe(true);
-		expect(mayReviveUseParentModel(storedModel(false))).toBe(true);
-		expect(mayReviveUseParentModel(storedModel(true))).toBe(false);
+	it("uses the live parent model unless session_init holds its named model", () => {
+		expect(mayReviveUseParentModel({})).toBe(true);
+		expect(mayReviveUseParentModel(storedInit())).toBe(true);
+		expect(mayReviveUseParentModel(storedInit(true))).toBe(false);
 	});
 
 	it("falls back to the parent's model for a gone stored model, with one warning naming both", async () => {
@@ -103,7 +103,7 @@ describe("stored subagent model fallback", () => {
 	});
 
 	it("refuses a held cold revive whose stored model is gone rather than use the parent's model", async () => {
-		await expect(cold(modelInputs(undefined), mayReviveUseParentModel(storedModel(true)))).rejects.toThrow(
+		await expect(cold(modelInputs(undefined), mayReviveUseParentModel(storedInit(true)))).rejects.toThrow(
 			"its spawn holds it to that model",
 		);
 	});
@@ -114,14 +114,10 @@ describe("stored subagent model fallback", () => {
 			approved.push(model);
 		};
 		await expect(
-			perCall(modelInputs(undefined), mayReviveUseParentModel(storedModel(true, true)), approve),
+			perCall(modelInputs(undefined), mayReviveUseParentModel(storedInit(true)), approve),
 		).rejects.toBeInstanceOf(PerCallModelError);
 		expect(approved).toEqual([]);
-		const unheld = await perCall(
-			modelInputs(undefined),
-			mayReviveUseParentModel(storedModel(undefined, true)),
-			approve,
-		);
+		const unheld = await perCall(modelInputs(undefined), mayReviveUseParentModel(storedInit()), approve);
 		expect(unheld.model).toBe(parent);
 		// The parent's model is held to the same grant check.
 		expect(approved).toEqual([parent]);

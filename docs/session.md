@@ -546,7 +546,7 @@ the parent's model cannot run at or below that ceiling either, the subagent stil
 parent's model at its lowest effort, and its session records a visible
 `effort-ceiling-not-honoured` message that names both models and the ceiling. A per-call worker's
 fallback is held to the same ceiling and the current grants, and that revive is refused where the
-parent's model fails them. A spec whose model part holds `parentFallbackHeld: true` refuses the
+parent's model fails them. A `session_init` whose `retryFallback.exclusive` is true refuses the
 revive instead of falling back. An effort set on the live subagent since its spawn
 (`agent://<id>/effort`) is restored, but not a level a retry-fallback hop wrote; a per-call worker
 keeps its stored selector.

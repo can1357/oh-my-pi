@@ -14,6 +14,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions } from "../sdk";
 import { CACHE_WARMING_MODES } from "../session/cache-warmer";
+import type { PersistedSessionInit } from "../session/session-entries";
 import { parseConfiguredThinkingLevel, parseEffort } from "../thinking/levels";
 import { isProviderToolName } from "../tools/tool-name-rule";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -174,11 +175,6 @@ export interface SubagentSpawnSpec {
 	thinkingLevelCeiling?: Effort;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
-	/**
-	 * A later held-model feature writes this when its named model must not
-	 * fall back to the live parent on revival.
-	 */
-	parentFallbackHeld?: boolean;
 	/** Absent when the spawn armed no prewalk. */
 	prewalk?: SpawnSpecPrewalk;
 	settings: SpawnSpecSettings;
@@ -359,7 +355,7 @@ export interface SpawnSpecWakeOptions extends Omit<SpawnSpecWake, "agent"> {
 export interface SpawnSpecParts {
 	/** The record holds a spec of {@link SPAWN_SPEC_VERSION}; a spec of another version reads as none. */
 	stored: boolean;
-	model?: { model: string | null; perCallModel: boolean; parentFallbackHeld?: boolean };
+	model?: { model: string | null; perCallModel: boolean };
 	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
 	prewalk?: SpawnSpecPrewalk;
@@ -588,26 +584,11 @@ function isLiveInputName(name: string): name is SpawnLiveInputName {
 export function readSpawnSpec(init: { spawnSpec?: unknown }): SpawnSpecParts {
 	const spec: unknown = init.spawnSpec;
 	if (!isRecord(spec) || spec.v !== SPAWN_SPEC_VERSION) return { stored: false };
-	const {
-		model,
-		perCallModel,
-		parentFallbackHeld,
-		thinkingLevel,
-		thinkingLevelCeiling,
-		prewalk,
-		prompt,
-		wake,
-		liveInputs,
-	} = spec;
+	const { model, perCallModel, thinkingLevel, thinkingLevelCeiling, prewalk, prompt, wake, liveInputs } = spec;
 	const agentSystemPrompt = isRecord(prompt) ? prompt.agentSystemPrompt : undefined;
 	return {
 		stored: true,
-		model:
-			(model === null || isString(model)) &&
-			isBoolean(perCallModel) &&
-			(parentFallbackHeld === undefined || isBoolean(parentFallbackHeld))
-				? definedMembers({ model, perCallModel, parentFallbackHeld })
-				: undefined,
+		model: (model === null || isString(model)) && isBoolean(perCallModel) ? { model, perCallModel } : undefined,
 		thinking:
 			(thinkingLevel === null || isThinkingLevel(thinkingLevel)) &&
 			(thinkingLevelCeiling === undefined || isEffort(thinkingLevelCeiling))
@@ -628,7 +609,10 @@ export function readSpawnSpec(init: { spawnSpec?: unknown }): SpawnSpecParts {
 	};
 }
 
-/** Whether a cold revive may use the live parent's model after its stored model is unavailable. */
-export function mayReviveUseParentModel(parts: Pick<SpawnSpecParts, "model">): boolean {
-	return parts.model?.parentFallbackHeld !== true;
+/**
+ * Whether a cold revive may use the live parent's model after its stored model is unavailable: not where the spawn
+ * held the subagent to its named models (`retryFallback.exclusive`).
+ */
+export function mayReviveUseParentModel(init: Pick<PersistedSessionInit, "retryFallback">): boolean {
+	return init.retryFallback?.exclusive !== true;
 }

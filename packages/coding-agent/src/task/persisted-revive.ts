@@ -355,7 +355,7 @@ export async function prepareColdRevive(
 			approve: perCallApproval(target, grants, settingsParent, modelRegistry),
 			ceiling,
 			fallback: parentModel,
-			mayUseParent: mayReviveUseParentModel(parts),
+			mayUseParent: mayReviveUseParentModel(init),
 			guard,
 		});
 	} else if (parts.model) {
@@ -367,7 +367,7 @@ export async function prepareColdRevive(
 			modelRegistry,
 			ceiling,
 			fallback: parentModel,
-			mayUseParent: mayReviveUseParentModel(parts),
+			mayUseParent: mayReviveUseParentModel(init),
 			guard,
 		});
 		model = choice.model;

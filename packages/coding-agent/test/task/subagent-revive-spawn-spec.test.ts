@@ -44,6 +44,15 @@ async function spawnAndPark(id: string, settings: Readonly<Record<string, unknow
 	return { env: opened, spawned };
 }
 
+/** Writes into each `session_init` of `sessionFile` the role a spawn held to its named model `primary` records. */
+function holdNamedModel(sessionFile: string, primary: string): Promise<number> {
+	return editSessionRecords(sessionFile, record => {
+		if (record.type !== "session_init") return false;
+		record.retryFallback = { primary, chain: [], exclusive: true };
+		return true;
+	});
+}
+
 it("revives a record with no spawn spec on its record's model and tools, with the live wake limit", async () => {
 	const { env, spawned } = await spawnAndPark("OlderRecord", { "task.maxRuntimeMs": 60_000 });
 	const [record] = await sessionInitRecords(spawned.sessionFile);
@@ -110,10 +119,7 @@ it("revives a subagent whose stored model is gone on the parent's model, unless 
 	const held = await opened.spawn(opened.taskSpawn(root, "HeldNamed", { model: "mock/mock-named" }));
 	const free = await opened.spawn(opened.taskSpawn(root, "FreeNamed", { model: "mock/mock-named" }));
 	for (const spawned of [held, free]) await opened.park(spawned.id);
-	// The hook a held named-model setting writes at the spawn.
-	await editStoredSpawnSpecs(held.sessionFile, spec => {
-		spec.parentFallbackHeld = true;
-	});
+	await holdNamedModel(held.sessionFile, "mock/mock-named");
 	opened.removeModel("mock/mock-named");
 	for (const spawned of [held, free]) opened.dropWarmReviver(spawned.id);
 	const warn = vi.spyOn(logger, "warn");
@@ -403,9 +409,7 @@ it("revives an offline subagent on the parent's provider where its stored model 
 	const free = await env.spawn(env.taskSpawn(root, "OfflineFree", { model: "remote/remote-model" }));
 	const held = await env.spawn(env.taskSpawn(root, "OfflineHeld", { model: "remote/remote-model" }));
 	for (const spawned of [free, held]) await env.park(spawned.id);
-	await editStoredSpawnSpecs(held.sessionFile, spec => {
-		spec.parentFallbackHeld = true;
-	});
+	await holdNamedModel(held.sessionFile, "remote/remote-model");
 	// Offline mode now holds every subagent request to the parent's provider, `mock`.
 	cfgOffline.override(env.settings, true);
 	for (const spawned of [free, held]) env.dropWarmReviver(spawned.id);
