@@ -179,7 +179,7 @@ class PeerWire {
 			this.kind = "http";
 			const gone = Promise.withResolvers<McpUpstreamExit>();
 			this.closed = gone.promise;
-			// A handshake-era stream that ends on its own took the session with it.
+			// The upstream closed: the server no longer knows the session (404), or teardown.
 			upstream.onClose = () => {
 				gone.resolve({ stderr: "" });
 				void upstream.close().catch(() => {});

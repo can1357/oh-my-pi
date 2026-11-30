@@ -1265,3 +1265,25 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		expect(seen.map(entry => entry.headers.get("Last-Event-ID"))).toEqual([null, "poll-1"]);
 	});
 });
+
+describe("handshake-era Streamable HTTP GET listener", () => {
+	it.each<[string, () => Response]>([
+		// Not spec-compliant (a server without a listener should answer 405), but other clients tolerate it.
+		["answers 200 with a JSON body", () => Response.json({ name: "asp", status: "ok" })],
+		// The spec lets a server close its GET stream at any time; without an event id there is nothing to resume.
+		["closes its stream without an event id", () => sse([{ jsonrpc: "2.0", method: "notifications/first" }])],
+	])("keeps the session when the server %s", async (_label, listener) => {
+		const { url } = serve(entry => (entry.method === "GET" ? listener() : json(entry.body.id, { tools: [] })));
+		const upstream = await legacyUpstream(url);
+		let closes = 0;
+		upstream.onClose = () => closes++;
+
+		await upstream.startSSEListener();
+		// A full round trip outlasts reading the already-delivered GET body to its end.
+		expect(await upstream.request<unknown>("tools/list")).toEqual({ resultType: "complete", tools: [] });
+		expect(await upstream.request<unknown>("tools/list")).toEqual({ resultType: "complete", tools: [] });
+
+		expect(closes).toBe(0);
+		expect(upstream.connected).toBe(true);
+	});
+});
