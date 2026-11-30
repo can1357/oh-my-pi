@@ -15,7 +15,7 @@
     },
     "packages/agent": {
       "name": "@oh-my-pi/pi-agent-core",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "dependencies": {
         "@oh-my-pi/pi-ai": "catalog:",
         "@oh-my-pi/pi-catalog": "catalog:",
@@ -34,7 +34,7 @@
     },
     "packages/ai": {
       "name": "@oh-my-pi/pi-ai",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-catalog": "catalog:",
@@ -68,7 +68,7 @@
     },
     "packages/catalog": {
       "name": "@oh-my-pi/pi-catalog",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-utils": "catalog:",
@@ -81,7 +81,7 @@
     },
     "packages/coding-agent": {
       "name": "@oh-my-pi/pi-coding-agent",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "bin": {
         "omp": "src/cli.ts",
       },
@@ -109,6 +109,7 @@
         "@opentelemetry/sdk-trace": "catalog:",
         "axe-core": "4.14.1",
         "puppeteer-core": "catalog:",
+        "yaml": "catalog:",
       },
       "devDependencies": {
         "@types/bun": "catalog:",
@@ -158,7 +159,7 @@
     },
     "packages/mnemopi": {
       "name": "@oh-my-pi/pi-mnemopi",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "bin": {
         "mnemopi": "src/cli.ts",
       },
@@ -184,7 +185,7 @@
     },
     "packages/natives": {
       "name": "@oh-my-pi/pi-natives",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "devDependencies": {
         "@napi-rs/cli": "catalog:",
         "@types/bun": "catalog:",
@@ -198,7 +199,7 @@
     },
     "packages/omptype": {
       "name": "@oh-my-pi/omptype",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "devDependencies": {
         "@sinclair/typebox": "^0.34.0",
         "@types/bun": "catalog:",
@@ -206,7 +207,7 @@
     },
     "packages/snapcompact": {
       "name": "@oh-my-pi/snapcompact",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-ai": "catalog:",
@@ -221,7 +222,7 @@
     },
     "packages/stats": {
       "name": "@oh-my-pi/omp-stats",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "bin": {
         "omp-stats": "./src/index.ts",
       },
@@ -241,7 +242,7 @@
     },
     "packages/tui": {
       "name": "@oh-my-pi/pi-tui",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "dependencies": {
         "@oh-my-pi/pi-natives": "catalog:",
         "@oh-my-pi/pi-utils": "catalog:",
@@ -273,7 +274,7 @@
     },
     "packages/utils": {
       "name": "@oh-my-pi/pi-utils",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-natives": "catalog:",
@@ -284,7 +285,7 @@
     },
     "packages/wire": {
       "name": "@oh-my-pi/pi-wire",
-      "version": "19.3.0",
+      "version": "19.4.0",
       "devDependencies": {
         "@types/bun": "catalog:",
       },
@@ -313,18 +314,18 @@
     "@babel/traverse": "^8.1.3",
     "@babel/types": "^8.1.3",
     "@napi-rs/cli": "3.11.1",
-    "@oh-my-pi/omp-stats": "19.3.0",
-    "@oh-my-pi/omptype": "19.3.0",
-    "@oh-my-pi/pi-agent-core": "19.3.0",
-    "@oh-my-pi/pi-ai": "19.3.0",
-    "@oh-my-pi/pi-catalog": "19.3.0",
-    "@oh-my-pi/pi-coding-agent": "19.3.0",
-    "@oh-my-pi/pi-mnemopi": "19.3.0",
-    "@oh-my-pi/pi-natives": "19.3.0",
-    "@oh-my-pi/pi-tui": "19.3.0",
-    "@oh-my-pi/pi-utils": "19.3.0",
-    "@oh-my-pi/pi-wire": "19.3.0",
-    "@oh-my-pi/snapcompact": "19.3.0",
+    "@oh-my-pi/omp-stats": "19.4.0",
+    "@oh-my-pi/omptype": "19.4.0",
+    "@oh-my-pi/pi-agent-core": "19.4.0",
+    "@oh-my-pi/pi-ai": "19.4.0",
+    "@oh-my-pi/pi-catalog": "19.4.0",
+    "@oh-my-pi/pi-coding-agent": "19.4.0",
+    "@oh-my-pi/pi-mnemopi": "19.4.0",
+    "@oh-my-pi/pi-natives": "19.4.0",
+    "@oh-my-pi/pi-tui": "19.4.0",
+    "@oh-my-pi/pi-utils": "19.4.0",
+    "@oh-my-pi/pi-wire": "19.4.0",
+    "@oh-my-pi/snapcompact": "19.4.0",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/context-async-hooks": "3.1.1",
     "@opentelemetry/exporter-logs-otlp-proto": "^0.301.2",
@@ -357,6 +358,7 @@
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
     "vite-plugin-solid": "^2.11.17",
+    "yaml": "^2.9.1",
   },
   "packages": {
     "@anush008/tokenizers": ["@anush008/tokenizers@0.0.0", "", { "optionalDependencies": { "@anush008/tokenizers-darwin-universal": "0.0.0", "@anush008/tokenizers-linux-x64-gnu": "0.0.0", "@anush008/tokenizers-win32-x64-msvc": "0.0.0" } }, "sha512-IQD9wkVReKAhsEAbDjh/0KrBGTEXelqZLpOBRDaIRvlzZ9sjmUP+gKbpvzyJnei2JHQiE8JAgj7YcNloINbGBw=="],
