@@ -31,6 +31,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { decodeFoundationModelsArguments, toFoundationModelsSchema, toolWireSchema } from "../utils/schema";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 /** Options for the `apple-foundation-models` API. */
 export interface AppleFoundationModelsOptions extends StreamOptions {
@@ -258,23 +259,7 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 	options = {},
 ) => {
 	const stream = new AssistantMessageEventStream();
-	const output: AssistantMessage = {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
+	const output = createInitialAssistantMessage(model.api, model.provider, model.id);
 	void (async () => {
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
@@ -399,10 +384,7 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 					? "toolUse"
 					: (finishReason ??
 						(options.maxTokens !== undefined && output.usage.output >= options.maxTokens ? "length" : "stop"));
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			for (const block of output.content) {
 				if (block.type === "toolCall") clearStreamingPartialJson(block);
@@ -412,14 +394,7 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 				provider: model.provider,
 				signal: options.signal,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 	return stream;

@@ -56,6 +56,18 @@ function compareAstFindMatch(left: AstFindMatch, right: AstFindMatch): number {
 	);
 }
 
+function retainAstFindMatch(matches: AstFindMatch[], capacity: number, candidate: AstFindMatch): void {
+	if (matches.length < capacity) {
+		matches.push(candidate);
+		return;
+	}
+	let worstIndex = 0;
+	for (let index = 1; index < matches.length; index++) {
+		if (compareAstFindMatch(matches[index]!, matches[worstIndex]!) > 0) worstIndex = index;
+	}
+	if (compareAstFindMatch(candidate, matches[worstIndex]!) < 0) matches[worstIndex] = candidate;
+}
+
 /** Searches each target with `base`, then pages the merged, re-sorted matches as one search would. */
 async function runMultiTargetAstGrep(
 	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }>,
@@ -87,7 +99,7 @@ async function runMultiTargetAstGrep(
 		for (const language of targetResult.missingGrammars ?? []) missingGrammars.add(language);
 		for (const match of targetResult.matches) {
 			const rebased = relativeSearchResultPath(commonBasePath, resolveTargetResultPath(target, match.path));
-			collected.push({ ...match, path: rebased });
+			retainAstFindMatch(collected, capacity, { ...match, path: rebased });
 		}
 	}
 	const visible = collected.sort(compareAstFindMatch).slice(skip);

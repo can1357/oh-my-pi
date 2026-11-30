@@ -23,8 +23,9 @@ import { sliceCells, spaces, truncate, visibleWidth, wrap } from "../../text/wid
 import { type Block, definePainter, type Hit, type PaintContext } from "../paint";
 import { type WidgetAction, widgetKeys } from "../keymap";
 import "../widgets/prefs";
-import { nodeState } from "./state";
+import { nodeState } from "../widgets";
 import {
+	findPrefsRow,
 	isSearching,
 	menuOptions,
 	PREFS_HOVER,
@@ -717,7 +718,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const contentTop = 1 + strip.rows.length + 1 + (searching ? 1 : 0);
 	let content: string[];
 	const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined)();
-	const editingRow = editing ? findRow(props, editing.row) : undefined;
+	const editingRow = editing ? findPrefsRow(props, editing.row) : undefined;
 	if (editorNode) {
 		content = [...cx.paint(editorNode, inner).rows];
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "editor" });
@@ -810,11 +811,6 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	rows.push(frameRow(theme, theme.fg("dim", footerHint(theme, props, term, runs)), width));
 	rows.push(frameRule(theme, width, theme.symbols.box.bottomLeft, theme.symbols.box.bottomRight));
 	return { rows, hits };
-}
-
-function findRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
-	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
-	return undefined;
 }
 
 /** While searching, the strip highlights the page of the selected result. */

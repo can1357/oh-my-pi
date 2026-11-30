@@ -3,7 +3,7 @@
  */
 
 import { formatDuration, formatPercent, truncate } from "@oh-my-pi/pi-utils";
-import { type BenchmarkResult, EDIT_FAILURE_CATEGORIES, type TaskResult } from "./runner";
+import { type BenchmarkResult, EDIT_FAILURE_CATEGORIES, type TaskResult, type TaskRunResult } from "./runner";
 
 function formatBestStatus(task: TaskResult, runsPerTask: number): { status: string; label: string } {
 	const completed = task.runs.filter(run => !isCompletedGhost(run)).length;
@@ -412,9 +412,34 @@ export function generateJsonReport(result: BenchmarkResult): string {
 	return JSON.stringify(result, null, 2);
 }
 
+/** Run outcome counts of one report row. */
+interface RunTally {
+	runs: number;
+	verified: number;
+	editUsed: number;
+	success: number;
+}
+
+function emptyTally(): RunTally {
+	return { runs: 0, verified: 0, editUsed: 0, success: 0 };
+}
+
+/** Add `run`'s outcome to `tally`. */
+function countRun(tally: RunTally, run: TaskRunResult): void {
+	tally.runs += 1;
+	if (run.verificationPassed) tally.verified += 1;
+	if (run.patchApplied) tally.editUsed += 1;
+	if (run.success) tally.success += 1;
+}
+
+/** The `Runs | Verified | Edit Used | Success` table cells of `tally`. */
+function tallyCells(tally: RunTally): string {
+	return `${tally.runs} | ${formatRate(tally.verified, tally.runs)} | ${formatRate(tally.editUsed, tally.runs)} | ${formatRate(tally.success, tally.runs)}`;
+}
+
 function appendCategorySummary(lines: string[], tasks: TaskResult[]): void {
 	const runs = tasks.flatMap(task => task.runs);
-	const categoryStats = new Map<string, { runs: number; verified: number; editUsed: number; success: number }>();
+	const categoryStats = new Map<string, RunTally>();
 	const difficultyByCategory = new Map<string, number[]>();
 
 	for (const task of tasks) {
@@ -429,11 +454,8 @@ function appendCategorySummary(lines: string[], tasks: TaskResult[]): void {
 
 	for (const run of runs) {
 		const category = run.mutationCategory ?? "unknown";
-		const entry = categoryStats.get(category) ?? { runs: 0, verified: 0, editUsed: 0, success: 0 };
-		entry.runs += 1;
-		if (run.verificationPassed) entry.verified += 1;
-		if (run.patchApplied) entry.editUsed += 1;
-		if (run.success) entry.success += 1;
+		const entry = categoryStats.get(category) ?? emptyTally();
+		countRun(entry, run);
 		categoryStats.set(category, entry);
 	}
 
@@ -447,7 +469,7 @@ function appendCategorySummary(lines: string[], tasks: TaskResult[]): void {
 		const entry = categoryStats.get(category)!;
 		const scores = difficultyByCategory.get(category) ?? [];
 		lines.push(
-			`| ${escapeMarkdown(category)} | ${entry.runs} | ${formatRate(entry.verified, entry.runs)} | ${formatRate(entry.editUsed, entry.runs)} | ${formatRate(entry.success, entry.runs)} | ${formatDifficultyStats(scores)} |`,
+			`| ${escapeMarkdown(category)} | ${tallyCells(entry)} | ${formatDifficultyStats(scores)} |`,
 		);
 	}
 	lines.push("");
@@ -457,23 +479,14 @@ function appendMutationSummary(lines: string[], tasks: TaskResult[]): void {
 	const runs = tasks.flatMap(task => task.runs);
 	const mutationStats = new Map<
 		string,
-		{ category: string; runs: number; verified: number; editUsed: number; success: number }
+		RunTally & { category: string }
 	>();
 
 	for (const run of runs) {
 		const mutation = run.mutationType ?? "unknown";
 		const category = run.mutationCategory ?? "unknown";
-		const entry = mutationStats.get(mutation) ?? {
-			category,
-			runs: 0,
-			verified: 0,
-			editUsed: 0,
-			success: 0,
-		};
-		entry.runs += 1;
-		if (run.verificationPassed) entry.verified += 1;
-		if (run.patchApplied) entry.editUsed += 1;
-		if (run.success) entry.success += 1;
+		const entry = mutationStats.get(mutation) ?? { category, ...emptyTally() };
+		countRun(entry, run);
 		mutationStats.set(mutation, entry);
 	}
 
@@ -486,7 +499,7 @@ function appendMutationSummary(lines: string[], tasks: TaskResult[]): void {
 	for (const mutation of mutations) {
 		const entry = mutationStats.get(mutation)!;
 		lines.push(
-			`| ${escapeMarkdown(mutation)} | ${escapeMarkdown(entry.category)} | ${entry.runs} | ${formatRate(entry.verified, entry.runs)} | ${formatRate(entry.editUsed, entry.runs)} | ${formatRate(entry.success, entry.runs)} |`,
+			`| ${escapeMarkdown(mutation)} | ${escapeMarkdown(entry.category)} | ${tallyCells(entry)} |`,
 		);
 	}
 	lines.push("");
@@ -500,25 +513,19 @@ function appendDifficultySummary(lines: string[], tasks: TaskResult[]): void {
 		{ label: "6-8", min: 6, max: 8 },
 		{ label: "9+", min: 9, max: Number.POSITIVE_INFINITY },
 	];
-	const bucketStats = new Map<string, { runs: number; verified: number; editUsed: number; success: number }>();
-	const unknown = { runs: 0, verified: 0, editUsed: 0, success: 0 };
+	const bucketStats = new Map<string, RunTally>();
+	const unknown = emptyTally();
 
 	for (const run of runs) {
 		const score = run.difficultyScore;
 		if (typeof score !== "number") {
-			unknown.runs += 1;
-			if (run.verificationPassed) unknown.verified += 1;
-			if (run.patchApplied) unknown.editUsed += 1;
-			if (run.success) unknown.success += 1;
+			countRun(unknown, run);
 			continue;
 		}
 		const bucket = buckets.find(entry => score >= entry.min && score <= entry.max);
 		const label = bucket?.label ?? "unknown";
-		const entry = bucketStats.get(label) ?? { runs: 0, verified: 0, editUsed: 0, success: 0 };
-		entry.runs += 1;
-		if (run.verificationPassed) entry.verified += 1;
-		if (run.patchApplied) entry.editUsed += 1;
-		if (run.success) entry.success += 1;
+		const entry = bucketStats.get(label) ?? emptyTally();
+		countRun(entry, run);
 		bucketStats.set(label, entry);
 	}
 
@@ -528,14 +535,14 @@ function appendDifficultySummary(lines: string[], tasks: TaskResult[]): void {
 	lines.push("|------------------|------|----------|-----------|---------|");
 
 	for (const bucket of buckets) {
-		const entry = bucketStats.get(bucket.label) ?? { runs: 0, verified: 0, editUsed: 0, success: 0 };
+		const entry = bucketStats.get(bucket.label) ?? emptyTally();
 		lines.push(
-			`| ${bucket.label} | ${entry.runs} | ${formatRate(entry.verified, entry.runs)} | ${formatRate(entry.editUsed, entry.runs)} | ${formatRate(entry.success, entry.runs)} |`,
+			`| ${bucket.label} | ${tallyCells(entry)} |`,
 		);
 	}
 	if (unknown.runs > 0) {
 		lines.push(
-			`| unknown | ${unknown.runs} | ${formatRate(unknown.verified, unknown.runs)} | ${formatRate(unknown.editUsed, unknown.runs)} | ${formatRate(unknown.success, unknown.runs)} |`,
+			`| unknown | ${tallyCells(unknown)} |`,
 		);
 	}
 	lines.push("");
