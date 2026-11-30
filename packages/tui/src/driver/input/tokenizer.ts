@@ -252,7 +252,7 @@ export class InputTokenizer {
 	}
 
 	get inPaste(): boolean {
-		return this.#paste !== null;
+		return this.#paste !== null || this.#pasteDrop;
 	}
 
 	process(chunk: string | Uint8Array): void {
@@ -775,21 +775,57 @@ export class InputTokenizer {
 	/** Drops a capped paste's body up to its end marker, then delivers the input after the marker as usual. */
 	#feedPasteDrop(data: string): void {
 		const text = this.#dropTail + data;
-		const end = text.indexOf(PASTE_END);
-		if (end >= 0) {
-			this.#pasteDrop = false;
-			this.#dropTail = "";
-			this.#cancelPasteWatchdog?.();
-			this.#cancelPasteWatchdog = null;
-			const rest = text.slice(end + PASTE_END.length);
-			if (rest) this.#append(rest);
-			return;
+		this.#dropTail = "";
+		let body = false;
+		let i = 0;
+		while (i < text.length) {
+			const k = text.indexOf(ESC, i);
+			if (k < 0) {
+				body = true;
+				break;
+			}
+			if (k > i) body = true;
+			if (text.startsWith(PASTE_END, k)) {
+				this.#endDrop(text.slice(k + PASTE_END.length));
+				return;
+			}
+			const opener = TSP_OPENERS.find(prefix => text.startsWith(prefix, k));
+			if (opener) {
+				// A terminal message keeps flowing during a drop; an end marker inside it still ends the paste.
+				const stringEnd = this.#stringEnd(text, k + opener.length);
+				const marker = text.indexOf(PASTE_END, k);
+				if (marker >= 0 && (stringEnd < 0 || marker < stringEnd)) {
+					this.#endDrop(text.slice(marker + PASTE_END.length));
+					return;
+				}
+				if (stringEnd < 0) {
+					this.#dropTail = text.slice(k);
+					break;
+				}
+				this.#emitSequence(text.slice(k, stringEnd));
+				i = stringEnd;
+				continue;
+			}
+			// Hold a partial end marker or terminal-message opener until the next read decides it.
+			const tail = text.slice(k);
+			if (PASTE_END.startsWith(tail) || TSP_OPENERS.some(prefix => prefix.startsWith(tail))) {
+				this.#dropTail = tail;
+				break;
+			}
+			body = true;
+			i = k + 1;
 		}
-		// Keep the longest tail that could still complete the end marker in the next read.
-		let keep = Math.min(PASTE_END.length - 1, text.length);
-		while (keep > 0 && !PASTE_END.startsWith(text.slice(text.length - keep))) keep--;
-		this.#dropTail = text.slice(text.length - keep);
-		this.#armPasteWatchdog();
+		// Only discarded body bytes extend the lost-marker watchdog; terminal messages do not.
+		if (body) this.#armPasteWatchdog();
+	}
+
+	/** Ends a capped paste's drop at its end marker and delivers the input after the marker. */
+	#endDrop(rest: string): void {
+		this.#pasteDrop = false;
+		this.#dropTail = "";
+		this.#cancelPasteWatchdog?.();
+		this.#cancelPasteWatchdog = null;
+		if (rest) this.#append(rest);
 	}
 
 	#feedPaste(data: string): void {
@@ -823,6 +859,12 @@ export class InputTokenizer {
 			if (opener) {
 				// Terminal messages keep flowing while a paste is open; route them out of its content.
 				const end = this.#stringEnd(text, k + opener.length);
+				// An end marker inside a terminal message still ends the paste, as it does in a drop.
+				const marker = text.indexOf(PASTE_END, k);
+				if (marker >= 0 && (end < 0 || marker < end)) {
+					this.#endPaste(text.slice(marker + PASTE_END.length));
+					return;
+				}
 				if (end < 0) {
 					paste.pending = text.slice(k);
 					break;
@@ -856,8 +898,11 @@ export class InputTokenizer {
 			// What the paste held open at the cap (a partial end marker or TSP head) is searched by the drop.
 			const open = paste.pending;
 			paste.pending = "";
-			this.#endPaste("");
 			this.#pasteDrop = true;
+			// The paste sink may call clear(), which ends the drop; then nothing more of this read is delivered.
+			this.#endPaste("");
+			if (!this.#pasteDrop) return;
+			this.#armPasteWatchdog();
 			this.#feedPasteDrop(open);
 			return;
 		}

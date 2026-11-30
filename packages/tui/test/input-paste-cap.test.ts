@@ -41,12 +41,12 @@ describe("bracketed paste over its byte cap", () => {
 		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
 	});
 
-	it("drops a TSP message open at the cap up to the end marker", () => {
+	it("routes a TSP message open at the cap out of the paste, then drops to the end marker", () => {
 		const { log, tokenizer } = setup(16);
 		tokenizer.process("\x1b[200~");
 		tokenizer.process("A".repeat(17) + "\x1b_tsp;pay");
 		tokenizer.process("load\x1b\\\x1b[201~x");
-		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "\x1b_tsp;payload\x1b\\", "x"]);
 	});
 
 	it("finds an end marker inside a TSP head open at the cap", () => {
@@ -71,5 +71,71 @@ describe("bracketed paste over its byte cap", () => {
 		tokenizer.process("\x1b[201~");
 		tokenizer.process("x");
 		expect(log).toEqual(["<paste:short>", "x"]);
+	});
+
+	it("delivers keys after an end marker that sits inside a TSP head open at the cap", () => {
+		const { log, tokenizer } = setup(16);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17) + "\x1b_tsp;x\x1b[201~y\x1b\\");
+		tokenizer.process("z");
+		expect(log[0]).toBe(`<paste:${"A".repeat(17)}>`);
+		expect(log.at(-1)).toBe("z");
+	});
+
+	it("routes a terminal message that arrives after the cap out of the drop", () => {
+		const { log, tokenizer } = setup(16);
+		const ack = "\x1b_tsp;e;{\"ev\":\"ack\"}\x1b\\";
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		tokenizer.process(ack);
+		tokenizer.process("\x1b[201~x");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, ack, "x"]);
+	});
+
+	it("does not let terminal messages after the cap keep a lost paste alive", () => {
+		const clock = new FakeClock();
+		const log: string[] = [];
+		const tokenizer = new InputTokenizer(
+			{ sequence: seq => log.push(seq), paste: text => log.push(`<paste:${text}>`) },
+			{ clock, pasteByteLimit: 16, pasteTimeout: 500 },
+		);
+		const ack = "\x1b_tsp;e;{\"ev\":\"ack\"}\x1b\\";
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		clock.advance(200);
+		tokenizer.process(ack);
+		clock.advance(200);
+		tokenizer.process(ack);
+		clock.advance(200);
+		tokenizer.process("x");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, ack, ack, "x"]);
+	});
+
+	it("keeps keys typed after the cap when the paste sink clears the tokenizer", () => {
+		const log: string[] = [];
+		let tokenizer: InputTokenizer | undefined;
+		tokenizer = new InputTokenizer(
+			{
+				sequence: seq => log.push(seq),
+				paste: text => {
+					log.push(`<paste:${text}>`);
+					tokenizer?.clear();
+				},
+			},
+			{ clock: new FakeClock(), pasteByteLimit: 16 },
+		);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		tokenizer.process("x");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "x"]);
+	});
+
+	it("reports a paste open while its capped body is dropped", () => {
+		const { tokenizer } = setup(16);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		expect(tokenizer.inPaste).toBe(true);
+		tokenizer.process("\x1b[201~");
+		expect(tokenizer.inPaste).toBe(false);
 	});
 });
