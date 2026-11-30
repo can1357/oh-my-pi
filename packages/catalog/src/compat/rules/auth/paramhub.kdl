@@ -1,0 +1,10 @@
+auth "paramhub" {
+	name "ParamHub"
+	login "api-key" {
+		auth-url "https://paramhub.com/dashboard/keys"
+		instructions "Create an API key in the ParamHub console (API Keys) and paste it here"
+		prompt "Paste your ParamHub API key" placeholder="sk-..."
+		// `/v1/models` rejects a wrong key with 401, so validation spends no tokens.
+		validate "models-endpoint" label="ParamHub" url="https://api.paramhub.com/v1/models"
+	}
+}
