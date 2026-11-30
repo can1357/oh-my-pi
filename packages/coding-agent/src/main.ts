@@ -2518,7 +2518,7 @@ export async function runRootCommand(
 		}
 
 		if (isRpcMode(mode) || isInteractive) {
-			// Long-lived hosts apply on-disk config edits live (no-op unless this is the persisting global instance).
+			// Long-lived hosts apply on-disk config edits live.
 			settingsInstance.startWatching();
 			postmortem.register("settings-file-watcher", () => settingsInstance.stopWatching(), { exitOnly: true });
 		}

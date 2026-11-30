@@ -104,6 +104,8 @@ Saves through a symlinked main config preserve the link and update its resolved 
 
 Interactive sessions and RPC/RPC-UI hosts watch the main global file, project settings sources, and config overlays. Changes are reloaded after a short debounce, preserving runtime overrides. A layer that fails to parse or validate keeps its last good values and logs a warning; other valid layers can still refresh. Live reload does not move the invalid file to a `.broken-*` backup.
 
+SDK hosts can call `settings.startWatching()` on a persistent `Settings` instance, including one returned by `cloneForCwd()`. Call `settings.stopWatching()` when the host no longer needs that instance's watcher. Both calls are idempotent. Watching does not change which instance drives [process-wide effects](sdk.md#subagent-oriented-options).
+
 Symlinked configs follow edits to their target and replacement of any intermediate file or directory symlink, including profile links. After a link switches targets, subsequent edits to the new target are watched too.
 
 Reloading changes the settings values available to consumers; startup-only work is not rerun. Provider-source switches take effect on the next discovery pass. Task/eval dispatch also reloads persisted settings before resolving a subagent's policy.

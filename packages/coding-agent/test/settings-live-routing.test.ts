@@ -1,18 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
+import * as nodeFs from "node:fs";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { resolveAgentModelSelection } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { effect } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createAuthStorageSettingsSync } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { getRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import { cfgRetryUsageReservePct } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgRetryUsageReservePct, cfgTemperature } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskAgentModelOverrides } from "@oh-my-pi/pi-coding-agent/task/settings";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+
+const fs = nodeFs.promises;
 
 const routing = (model: string, reservePct = 10, priority = 1) => ({
 	modelRoles: { smol: `anthropic/${model}`, slow: "anthropic/strong" },
@@ -77,6 +81,94 @@ describe("live routing config files", () => {
 		settings = await Settings.init({ cwd: tempDir.path(), agentDir: tempDir.join("agent"), configFiles: [file] });
 		if (watch) settings.startWatching();
 	}
+
+	async function cloneProject(name: string): Promise<Settings> {
+		const cwd = tempDir.join(name);
+		await fs.mkdir(cwd);
+		const scoped = await settings.cloneForCwd(cwd);
+		cleanups.push(() => scoped.cancelPendingSaves());
+		return scoped;
+	}
+
+	it("shares global edits and writes across watchers without sharing project settings or process effects", async () => {
+		const globalFile = tempDir.join("agent", "config.yml");
+		const overlayFile = tempDir.join("overlay.yml");
+		await writeRouting(globalFile, "first");
+		await Bun.write(overlayFile, "{}\n");
+		await start(overlayFile, false);
+		const a = await cloneProject("a");
+		const b = await cloneProject("b");
+		let processReserve: number | undefined;
+		cleanups.push(effect(cfgRetryUsageReservePct, value => void (processReserve = value)));
+		cfgTaskAgentModelOverrides.override(a, { worker: "anthropic/session" });
+		a.startWatching();
+		a.startWatching();
+		b.startWatching();
+
+		const bothSee = (role: string) =>
+			waitFor(() => [a, b].every(scope => scope.getModelRole("smol") === `anthropic/${role}`));
+		await writeRouting(globalFile, "second");
+		await bothSee("second");
+		const projectFile = path.join(getProjectAgentDir(a.getCwd()), "config.yml");
+		await Bun.write(projectFile, "modelRoles: { review: anthropic/project }\n");
+		await waitFor(() => a.getModelRole("review") === "anthropic/project");
+
+		cfgRetryUsageReservePct.set(a, 20);
+		cfgTemperature.set(b, 0.7);
+		await Promise.all([a.flush(), b.flush()]);
+		await waitFor(() => cfgRetryUsageReservePct.get(b) === 20 && cfgTemperature.get(a) === 0.7);
+		expect(processReserve).toBe(10);
+
+		await Bun.write(globalFile, "modelRoles: [\n");
+		await Bun.write(overlayFile, "retry: { usageReservePct: 30 }\n");
+		await waitFor(() => [a, b].every(scope => cfgRetryUsageReservePct.get(scope) === 30));
+		expect(a.getModelRole("smol")).toBe("anthropic/second");
+		expect(b.getModelRole("smol")).toBe("anthropic/second");
+		expect(b.getModelRole("review")).toBeUndefined();
+		expect(selection(a).patterns).toEqual(["anthropic/session"]);
+
+		a.stopWatching();
+		a.stopWatching();
+		await writeRouting(globalFile, "third");
+		await waitFor(() => b.getModelRole("smol") === "anthropic/third");
+		expect(a.getModelRole("smol")).toBe("anthropic/second");
+	});
+
+	it("never publishes a stopped watcher's in-flight reload after restarting it", async () => {
+		const globalFile = tempDir.join("agent", "config.yml");
+		const overlayFile = tempDir.join("overlay.yml");
+		await writeRouting(globalFile, "first");
+		await Bun.write(overlayFile, "{}\n");
+		await start(overlayFile, false);
+		const scoped = await cloneProject("scoped");
+		const seen: Array<string | undefined> = [];
+		cleanups.push(cfgModelRoles.listen(scoped, roles => void seen.push(roles.smol)));
+
+		const resume = Promise.withResolvers<void>();
+		const readFile = fs.readFile;
+		let paused = false;
+		const pauseRead: (...args: Parameters<typeof readFile>) => Promise<string | Buffer> = async (file, options) => {
+			const content = await readFile(file, options);
+			if (file === globalFile && !paused) {
+				paused = true;
+				await resume.promise;
+			}
+			return content;
+		};
+		vi.spyOn(fs, "readFile").mockImplementation(pauseRead as typeof readFile);
+		await writeRouting(globalFile, "stale");
+		scoped.startWatching();
+		try {
+			await waitFor(() => paused);
+			scoped.stopWatching();
+			await writeRouting(globalFile, "fresh");
+			scoped.startWatching();
+		} finally {
+			resume.resolve();
+		}
+		await waitFor(() => scoped.getModelRole("smol") === "anthropic/fresh");
+		expect(seen).toEqual(["anthropic/fresh"]);
+	});
 
 	it("applies atomic overlay edits to subsequent model selection, fallbacks and account health", async () => {
 		const file = tempDir.join("routing.yml");
