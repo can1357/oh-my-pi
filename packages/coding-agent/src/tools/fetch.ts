@@ -18,7 +18,7 @@ import {
 	parseArchivePathCandidates,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
-import type { ModelRegistry } from "../config/model-registry";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
@@ -238,9 +238,7 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 	const siteSettings: { key: string; value: string }[] = [
 		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];
-	const x = session.modelRegistry
-		? await resolveXReader(url, session.settings, session.modelRegistry, signal)
-		: undefined;
+	const x = await resolveXReader(url, session, signal);
 	if (x) {
 		siteCredentials.push({ site: "x", token: x.token });
 		siteSettings.push(
@@ -256,19 +254,20 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 /**
  * The Grok model, bearer, base URL and extra headers for reading an X URL: the first model of
  * {@link xaiModelChain} whose credential resolves (an API key or a refreshed OAuth access token),
- * never sending official xAI OAuth credentials to a custom endpoint. `undefined` for other URLs and
- * without usable xAI credentials.
+ * never sending official xAI OAuth credentials to a custom endpoint. Under `--offline` only models on
+ * the session model's provider qualify. `undefined` for other URLs, without a model registry, without
+ * usable xAI credentials, and offline when no candidate is on the session model's provider.
  */
-async function resolveXReader(
-	url: string,
-	settings: Settings,
-	modelRegistry: ModelRegistry,
-	signal: AbortSignal | undefined,
-) {
+async function resolveXReader(url: string, session: ToolSession, signal: AbortSignal | undefined) {
+	const { settings, modelRegistry } = session;
+	if (!modelRegistry) return undefined;
 	const target = parseXUrl(url);
 	if (!target || target.kind === "unsupported") return undefined;
+	const offline = cfgOffline.get(settings);
+	const sessionProvider = session.getActiveModel?.()?.provider;
 	for (const model of xaiModelChain(modelRegistry, settings)) {
 		if (model.provider !== "xai" && model.provider !== "xai-oauth") continue;
+		if (offline && model.provider !== sessionProvider) continue;
 		const customEndpoint = model.baseUrl.replace(/\/+$/, "") !== XAI_DEFAULT_BASE_URL;
 		const origin = modelRegistry.authStorage.keys.source(model.provider)?.kind;
 		const officialOAuthCredential =
