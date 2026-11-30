@@ -1049,7 +1049,7 @@ describe("fleet", () => {
 			menu: [
 				{ id: "agent.steer=Dialogs", label: "Steer…", danger: false },
 				{ id: "tray.stop=Dialogs", label: "Stop turn", danger: false },
-				{ id: "tray.kill=Dialogs", label: "Kill…", danger: true },
+				{ id: "tray.kill=Dialogs", label: "Kill", danger: true },
 			],
 		});
 	});

@@ -219,7 +219,7 @@ export interface TrayAct {
 
 /**
  * The actions a card offers in its state: a failure's Retry and Log, a finished agent's Result, a
- * job's Output and Re-run; the menu adds Steer…, Stop turn and Kill… while an agent is under way, Cancel for a live job.
+ * job's Output and Re-run; the menu adds Steer…, Stop turn and Kill while an agent is under way, Cancel for a live job.
  */
 export function cardActs(item: TrayItem): readonly TrayAct[] {
 	const ref = item.ref;
@@ -244,7 +244,7 @@ export function cardActs(item: TrayItem): readonly TrayAct[] {
 	const under: TrayAct[] = [
 		{ key: "steer", text: "Steer…", act: `agent.steer=${ref}`, menu: true },
 		{ key: "stop", text: "Stop turn", act: `tray.stop=${ref}`, menu: true },
-		{ key: "kill", text: "Kill…", act: `tray.kill=${ref}`, tone: "error", menu: true },
+		{ key: "kill", text: "Kill", act: `tray.kill=${ref}`, tone: "error", menu: true },
 	];
 	switch (item.status) {
 		case "failed":
