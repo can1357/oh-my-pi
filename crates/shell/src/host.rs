@@ -617,6 +617,12 @@ impl crate::bash::Host for PiHost {
 		if crate::sys::shebang::is_self_shell(name) {
 			return loopback::needs_program(argv, self.launcher.streams.on_terminal());
 		}
+		if name == "git"
+			&& !self.tools.git.any()
+			&& !argv.iter().any(|arg| arg.as_slice() == b"worktree")
+		{
+			return true;
+		}
 		crate::extras::defers_to_path(name, argv)
 			|| (!cfg!(windows) && crate::tools::lacks_option(name, argv))
 	}

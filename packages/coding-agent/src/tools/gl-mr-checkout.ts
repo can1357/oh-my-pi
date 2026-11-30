@@ -182,6 +182,7 @@ async function checkoutMergeRequest(
 	signal: AbortSignal | undefined,
 	options: { mrRef: string | undefined; repo: string | undefined; force: boolean },
 ): Promise<MrCheckoutOutcome> {
+	const trustGeneration = session.bashCdTrust?.generation;
 	const { mrRef, repo, force } = options;
 	if (mrRef?.startsWith("-")) {
 		throw new ToolError(`Invalid MR identifier '${mrRef}'. Pass an MR IID, URL, or branch name.`);
@@ -235,6 +236,13 @@ async function checkoutMergeRequest(
 		}
 	}
 
+	const initialSessionRemotes = await listRemoteUrls(vcs.requireGit(repoRoot), signal);
+	const sessionOriginUrl = initialSessionRemotes.get("origin");
+	const sessionUpstreamUrl = initialSessionRemotes.get("upstream");
+	const targetMatchesSessionRepo = Boolean(
+		(sessionOriginUrl && remoteMatchesProject(sessionOriginUrl, ref.full, undefined)) ||
+		(sessionUpstreamUrl && remoteMatchesProject(sessionUpstreamUrl, ref.full, undefined)),
+	);
 	const projectKey = ref.full.toLowerCase();
 	const localBranch = mrLocalBranchName(projectKey, mrIid);
 	const worktreePath = getWorktreeDir(`${localBranch}-${hashPath(primaryRepoRoot)}`);
@@ -325,6 +333,18 @@ async function checkoutMergeRequest(
 				existingWorktree,
 				signal,
 			);
+			const isSameRepository =
+				targetMatchesSessionRepo &&
+				mr.source_project_id != null &&
+				mr.target_project_id != null &&
+				mr.source_project_id === mr.target_project_id;
+			if (session.bashCdTrust?.generation === trustGeneration) {
+				if (isSameRepository) {
+					if (!existingWorktree) session.bashCdTrust?.registerSessionWorktree(resolvedWorktreePath);
+				} else {
+					session.bashCdTrust?.registerUntrustedWorktree(resolvedWorktreePath);
+				}
+			}
 
 			return {
 				mr: { ...mr, iid: mrIid, web_url: mrWebUrl },

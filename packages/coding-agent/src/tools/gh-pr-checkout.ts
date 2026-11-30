@@ -491,6 +491,7 @@ export async function checkoutPullRequest(
 	signal: AbortSignal | undefined,
 	options: PrCheckoutOptions,
 ): Promise<PrCheckoutOutcome> {
+	const trustGeneration = session.bashCdTrust?.generation;
 	const { prRef, repo, force } = options;
 	if (prRef?.startsWith("-")) {
 		throw new ToolError(`invalid PR identifier: ${prRef}. Pass a PR number, URL, or branch name.`);
@@ -576,6 +577,27 @@ export async function checkoutPullRequest(
 				existingWorktree,
 				signal,
 			);
+			const sessionOrigin = await repository.remoteUrl("origin", signal);
+			const parsedPrRepo = parsePullRequestUrl(data.url ?? "").repo;
+			const parsedSlug = parsedPrRepo ? parseRepoRef(parsedPrRepo).slug.toLowerCase() : undefined;
+			const originLower = sessionOrigin?.toLowerCase() ?? "";
+			const originMatchesPr = Boolean(
+				parsedSlug &&
+				(originLower.endsWith(`/${parsedSlug}`) ||
+					originLower.endsWith(`/${parsedSlug}.git`) ||
+					originLower.endsWith(`:${parsedSlug}`) ||
+					originLower.endsWith(`:${parsedSlug}.git`)),
+			);
+			const explicitTargetDiffers = Boolean(
+				(repo || (prRef && parsePullRequestUrl(prRef).repo)) && !originMatchesPr,
+			);
+			if (session.bashCdTrust?.generation === trustGeneration) {
+				if (data.isCrossRepository === false && !explicitTargetDiffers) {
+					if (!existingWorktree) session.bashCdTrust?.registerSessionWorktree(resolvedWorktreePath);
+				} else {
+					session.bashCdTrust?.registerUntrustedWorktree(resolvedWorktreePath);
+				}
+			}
 
 			return {
 				data,

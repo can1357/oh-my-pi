@@ -125,6 +125,7 @@ export interface BashExecutorOptions {
 	 * once more after the run settles. The PTY path never calls it.
 	 */
 	onTrace?: (trace: ShellTrace) => void;
+	onCreatedWorktrees?: (paths: string[]) => void;
 	/**
 	 * Invoked once the embedded shell starts the command, with a probe of the
 	 * live pids it spawned (empty once the run ends). Not called on the
@@ -1161,6 +1162,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}
 
 		// Normal completion
+		if (winner.result.createdWorktrees?.length) {
+			options?.onCreatedWorktrees?.(winner.result.createdWorktrees);
+		}
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,

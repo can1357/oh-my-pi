@@ -71,6 +71,12 @@ type ApprovalSubject = Pick<
 	 * (`allow` is deliberately not inherited — see resolveApproval).
 	 */
 	readonly legacyName?: string;
+	/**
+	 * Optional narrower session-scoped approval action (e.g. trusting a `cd` directory for this
+	 * session instead of blanket-approving the entire tool). Invoked only when the prompt is
+	 * otherwise eligible for a session grant (`resolved.source === "mode"`).
+	 */
+	readonly sessionApprovalOverride?: (args: unknown) => { label: string; onApprove: () => void } | undefined;
 };
 
 /** Whether a runtime value names a supported approval mode. */
@@ -894,14 +900,16 @@ export async function requestApproval(
 		reason?: string;
 		appendix?: readonly string[];
 		sessionSubject?: string;
+		sessionLabel?: string;
 		grants?: boolean;
 		signal?: AbortSignal;
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
-	const { reason, appendix = [], sessionSubject, signal } = options;
+	const { reason, appendix = [], sessionSubject, sessionLabel, signal } = options;
 	const header = approvalHeader(tool, reason);
 	const details = approvalDetails(tool, args);
-	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
+	const session =
+		sessionLabel ?? (sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`);
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
 	const grants = options.grants ? approvalGrantChoices(tool, args, folder) : [];
 	// A directory answer names what it covers: the folder's own entries, listed in the prompt.
@@ -971,4 +979,12 @@ export function approvalAnswerForChoice(
 		if (choice === grant.alwaysLabel) return { grant: grant.scope, always: true };
 	}
 	return "deny";
+}
+
+/** Narrower session-scoped approval action declared by `tool`, if any. */
+export function sessionApprovalOverrideFor(
+	tool: ApprovalSubject,
+	args: unknown,
+): { label: string; onApprove: () => void } | undefined {
+	return tool.sessionApprovalOverride?.(args);
 }

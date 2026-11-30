@@ -15,7 +15,7 @@ import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { cfgBashGitGuard } from "../exec/settings";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -105,7 +105,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 						},
 					}),
 				};
-	const result = await executeBash(command, {
+	const trustGeneration = session.bashCdTrust?.generation ?? 0;
+	const result: BashResult = await executeBash(command, {
 		cwd: session.cwd,
 		env: sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 		// 0 disables the executor deadline: the cell's own deadline governs.
@@ -139,6 +140,9 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			}
 			chunks.push(chunk);
 			length += chunk.length;
+		},
+		onCreatedWorktrees: paths => {
+			session.bashCdTrust?.registerCreatedWorktrees(session.cwd, paths, trustGeneration);
 		},
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
