@@ -14,7 +14,7 @@
 //
 // Run: bun tools/pack-qwen.ts
 
-import { writeUtok1 } from "./utok1";
+import { byteLevelBytes, writeUtok1 } from "./utok1";
 
 const SRC = new URL("cache/qwen3.8.tokenizer.json", import.meta.url).pathname;
 const OUT = new URL("../data/qwen3.bin.zst", import.meta.url).pathname;
@@ -31,25 +31,6 @@ if (tj.normalizer?.type !== "NFC") throw new Error("expected NFC normalizer");
 const vocab: Record<string, number> = model.vocab;
 const merges: (string | [string, string])[] = model.merges;
 
-// GPT-2 byte-level alphabet: unicode char -> original byte.
-const u2b: Record<string, number> = {};
-{
-	const bs: number[] = [];
-	for (let b = 0x21; b <= 0x7e; b++) bs.push(b);
-	for (let b = 0xa1; b <= 0xac; b++) bs.push(b);
-	for (let b = 0xae; b <= 0xff; b++) bs.push(b);
-	const seen = new Set(bs);
-	const cs = bs.slice();
-	let n = 0;
-	for (let b = 0; b < 256; b++) {
-		if (!seen.has(b)) {
-			bs.push(b);
-			cs.push(256 + n++);
-		}
-	}
-	for (let i = 0; i < bs.length; i++) u2b[String.fromCodePoint(cs[i])] = bs[i];
-}
-
 // Merge-reachable token strings.
 const reachable = new Set<string>();
 for (const m of merges) {
@@ -63,18 +44,13 @@ let dead = 0;
 for (const tok in vocab) {
 	const rank = vocab[tok];
 	if (entries[rank] !== null) throw new Error(`duplicate rank ${rank}`);
-	const chars = [...tok];
-	if (chars.length > 1 && !reachable.has(tok)) {
+	if ([...tok].length > 1 && !reachable.has(tok)) {
 		dead++;
 		entries[rank] = new Uint8Array(0);
 		continue;
 	}
-	const bytes = new Uint8Array(chars.length);
-	for (let i = 0; i < chars.length; i++) {
-		const b = u2b[chars[i]];
-		if (b === undefined) throw new Error(`non-alphabet char in vocab entry ${rank}: ${tok}`);
-		bytes[i] = b;
-	}
+	const bytes = byteLevelBytes(tok);
+	if (bytes === undefined) throw new Error(`non-alphabet char in vocab entry ${rank}: ${tok}`);
 	entries[rank] = bytes;
 }
 
