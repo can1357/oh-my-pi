@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `RepeatedPerCallMessages` and `AgentLoopConfig.repeatedPerCallMessages`: an `Agent` marks a per-call message repeated when the last main request the provider answered sent the same bytes at the same place ([#20798](https://github.com/can1357/oh-my-pi/pull/20798) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Changed

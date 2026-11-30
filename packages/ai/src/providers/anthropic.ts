@@ -83,6 +83,7 @@ import {
 	isConversationalUser,
 	isDemotedThinking,
 	isPerCallContextMessage,
+	isRepeatedPerCallContextMessage,
 	isSyntheticUser,
 	kConversationalUser,
 	kStreamingBlockIndex,
@@ -1667,7 +1668,7 @@ const streamAnthropicOnce = (
 				return created;
 			};
 			let { client, isOAuthToken } = resolveClient();
-			// Message threads: own client and session only; per-call context messages forbid one.
+			// Message threads: own client and session only; per-call context messages (repeated ones too) forbid one.
 			const threadSessionId = options?.sessionId;
 			const threadTurn =
 				!transport &&
@@ -3266,6 +3267,11 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	for (let index = messageEnd; index >= 0; index--) {
 		const message = params.messages[index];
 		if (!message) continue;
+		// A per-call message rebuilt with the bytes the previous request sent at its
+		// place is history to the cache, so it does not cut the prefix; but its next
+		// copy may differ, so it is never a breakpoint and counts no conversational
+		// turn (no checkpoint lands on it). A turn-scoped message still cuts.
+		if (message.clear_at !== "next_user_message" && isRepeatedPerCallContextMessage(message)) continue;
 		if (message.clear_at === "next_user_message" || isPerCallContextMessage(message)) {
 			markIndex = index;
 			stableUserTurns = 0;
@@ -3274,7 +3280,14 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 		if (trailingCandidates.length < 2 && !isToolControlMessage(message)) trailingCandidates.push(index);
 		if (isConversationalUser(message)) stableUserTurns++;
 	}
-	const stableMessageEnd = markIndex === -1 ? messageEnd : markIndex - 1;
+	let stableMessageEnd = messageEnd;
+	if (markIndex !== -1) {
+		stableMessageEnd = markIndex - 1;
+		// The anchor behind the mark skips repeated per-call messages too.
+		while (stableMessageEnd >= 0 && isRepeatedPerCallContextMessage(params.messages[stableMessageEnd])) {
+			stableMessageEnd--;
+		}
+	}
 
 	let appliedCount = 0;
 	const decorate = (index: number): void => {
@@ -3289,7 +3302,7 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;
 		for (let index = stableMessageEnd; index >= 0 && appliedCount < messageBudget; index--) {
 			const message = params.messages[index];
-			if (!message || !isConversationalUser(message)) continue;
+			if (!message || !isConversationalUser(message) || isRepeatedPerCallContextMessage(message)) continue;
 			if (turnsSinceCheckpoint > 0) {
 				turnsSinceCheckpoint--;
 				continue;

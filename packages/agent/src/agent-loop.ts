@@ -2047,6 +2047,23 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/**
+	 * Records this call's per-call messages as the previous main request's; called as the provider reports its
+	 * response to the request (its `onResponse`), so a request stopped before it reached the provider is no record.
+	 * `rewritten`: a payload hook changed the payload the provider built, so the request records none.
+	 */
+	perCallMessagesSent?: (rewritten: boolean) => void;
+	/** Whether this call has per-call messages to record, so whether a payload hook's change matters to the record. */
+	perCallMessagesRecorded?: boolean;
+}
+
+/** `payload` as JSON, to see whether a payload hook edited it; `undefined` if it does not serialize. */
+function payloadJson(payload: unknown): string | undefined {
+	try {
+		return JSON.stringify(payload);
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -2161,6 +2178,16 @@ async function prepareProviderCall(
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
+	// After the provider-context transform, so the comparison reads the bytes the request sends: a host rewrites
+	// message content there (image descriptions, a secret obfuscator, a blob store's references).
+	let perCallMessagesSent: ((rewritten: boolean) => void) | undefined;
+	let perCallMessagesRecorded = false;
+	if (config.repeatedPerCallMessages) {
+		const settled = config.repeatedPerCallMessages.settle(llmContext.messages);
+		if (settled.messages !== llmContext.messages) llmContext = { ...llmContext, messages: settled.messages };
+		perCallMessagesSent = settled.sent;
+		perCallMessagesRecorded = settled.recorded;
+	}
 
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
@@ -2179,7 +2206,14 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return {
+		model,
+		context: llmContext,
+		promptToolWireTools,
+		ownedDialect,
+		perCallMessagesSent,
+		perCallMessagesRecorded,
+	};
 }
 
 /**
@@ -2284,11 +2318,42 @@ async function streamAssistantResponse(
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
-	// stealing them from the configured hook.
+	// stealing them from the configured hook. A response also makes this request
+	// the one the next request compares its per-call messages with: only a request
+	// the provider answered can have left them in its cache. One stopped before it
+	// reached the provider sends nothing: a stream function's own gate (a spend cap
+	// as the request goes out), or an abort while the provider still builds the
+	// request (its payload hook, image preparation), after the dispatch hook ran.
 	let capturedHeaders: Readonly<Record<string, string>> | undefined;
 	const userOnResponse = config.onResponse;
+	const perCallMessagesSent = providerCall.perCallMessagesSent;
+	// The payload hook (an extension's `before_provider_request`) runs after placement has read the repeated marks,
+	// and can rewrite a note the comparison called repeated: by returning a replacement, or by editing the payload it
+	// was given. A request whose hook did either records no per-call message, so the next one compares with nothing.
+	// Only a request with per-call messages to record pays for the check, its payload's JSON before and after.
+	let payloadRewritten = false;
+	const userOnPayload = config.onPayload;
+	const captureOnPayload: AgentLoopConfig["onPayload"] =
+		perCallMessagesSent && providerCall.perCallMessagesRecorded && userOnPayload
+			? async (payload, payloadModel, payloadSignal) => {
+					const before = payloadJson(payload);
+					const replacement = await userOnPayload(payload, payloadModel, payloadSignal);
+					if (
+						(replacement !== undefined && replacement !== payload) ||
+						before === undefined ||
+						payloadJson(payload) !== before
+					) {
+						payloadRewritten = true;
+					}
+					return replacement;
+				}
+			: userOnPayload;
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
+		// A WebSocket's one-time upgrade answers the connection, not this request: it is reported before the request is
+		// sent, and the next requests on the connection report none. So it records nothing.
+		const handshake = response.metadata?.transport === "websocket" && response.metadata.phase === "handshake";
+		if (!handshake) perCallMessagesSent?.(payloadRewritten);
 		return userOnResponse?.(response, modelInfo);
 	};
 
@@ -2363,6 +2428,7 @@ async function streamAssistantResponse(
 				serviceTier: effectiveServiceTier,
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
+				onPayload: captureOnPayload,
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,

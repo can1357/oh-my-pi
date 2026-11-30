@@ -38,7 +38,13 @@ import {
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	isRepeatedPerCallContextMessage,
+	kCursorExecResolved,
+	markPerCallContextMessage,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -2594,6 +2600,49 @@ describe("agentLoop pre-model-call gate", () => {
 			provider: "openai-codex",
 			responses: [{ content: ["Some prose. analysis to=functions.edit code"] }],
 		});
+
+	it("compares a per-call message with the last request sent, not with one the gate stopped", async () => {
+		const contexts: Context[] = [];
+		// As a provider does, each reply reports its response (`onResponse`), which takes the per-call record.
+		const mock = createMockModel({
+			responses: [
+				context => {
+					contexts.push(context);
+					return { content: ["first"], responseHeaders: {} };
+				},
+				context => {
+					contexts.push(context);
+					return { content: ["third"], responseHeaders: {} };
+				},
+			],
+		});
+		// A context hook's note ahead of the history, rebuilt for every request.
+		let note = "status: idle";
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: (model, context, options) => mock.stream(model, context, options),
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+		let gateCalls = 0;
+		agent.setBeforeModelCall(() => (++gateCalls === 2 ? { stop: true, reason: "over budget" } : undefined));
+
+		await agent.prompt("first");
+		note = "status: busy";
+		// The gate stops this request: the provider never sees the new note.
+		await agent.prompt("second");
+		await agent.prompt("third");
+
+		expect(contexts).toHaveLength(2);
+		const [, third] = contexts;
+		// The note changed since the last request sent, so it is no history the cache holds: it is not repeated.
+		expect(third?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(third?.messages[0])).toBe(true);
+		expect(isRepeatedPerCallContextMessage(third?.messages[0])).toBe(false);
+	});
 
 	it("closes an open Harmony retry turn when the gate stops the retry", async () => {
 		const retryModel = { ...harmonyMitigationModel, id: "retry-model" };

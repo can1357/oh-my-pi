@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A message an extension's `context` hook adds with the same bytes on every request no longer makes Anthropic re-write the history behind it to the prompt cache on every turn: from its second request it is cached as history ([#20798](https://github.com/can1357/oh-my-pi/pull/20798) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

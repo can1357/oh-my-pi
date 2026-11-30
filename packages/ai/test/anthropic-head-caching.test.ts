@@ -9,7 +9,7 @@ import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
-import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { markPerCallContextMessage, markRepeatedPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { assistantMessage, toolResult } from "./helpers/tai8";
@@ -165,6 +165,68 @@ describe("anthropic head caching (general API-key path)", () => {
 	it("bounds the stable prefix at the oldest of several per-call marks", async () => {
 		const messages = [...turns(32), perCall(), ...turns(36, undefined, 33), perCall(), ...turns(40, undefined, 37)];
 		expect(cachedMessages(await capture({ systemPrompt: [], tools: [], messages }))).toEqual([28, 58, 63, 81]);
+	});
+
+	// A per-call message the previous request sent with the same bytes at the same place (the agent marks it
+	// repeated) is cached history: it must not cut the prefix as a per-call message does, and since its next copy
+	// may differ, no breakpoint may land on it either.
+	it("reads a repeated per-call message as history but never puts a breakpoint on it", async () => {
+		const repeatedNote = (): Message => {
+			const message = user("repeated note");
+			markPerCallContextMessage(message);
+			markRepeatedPerCallContextMessage(message);
+			return message;
+		};
+		const breakpoints = async (messages: Message[]) =>
+			cachedMessages(await capture({ systemPrompt: [], tools: [], messages }));
+
+		// Before user 30 (index 58): 32 turns stay countable, so the checkpoints are user 15 (28) and user 30 (59),
+		// with the rolling anchors on user 32 (63) and assistant 32 (64). As a mark it would leave the checkpoint on
+		// user 15 and anchor 57; counted as a turn, the newer checkpoint would land on the note itself.
+		expect(await breakpoints([...turns(29), repeatedNote(), ...turns(32, undefined, 30)])).toEqual([28, 59, 63, 64]);
+		// Right before a per-call message that changed (after assistant 20, index 39): the anchor behind the mark
+		// goes back past the note to assistant 20.
+		const changed = [repeatedNote(), perCall("changed note")];
+		expect(await breakpoints([...turns(20), ...changed, ...turns(32, undefined, 21)])).toEqual([28, 39, 64, 65]);
+		// The newest message: the rolling anchors go on the two messages before it.
+		expect(await breakpoints([...turns(1), user("user 2"), repeatedNote()])).toEqual([1, 2]);
+	});
+
+	// Consecutive tool results go out as one parameter. One changed per-call result makes it volatile, in either
+	// order, so it cuts the prefix as a per-call message does; only all-repeated results leave it history.
+	it("cuts at tool results merged into one parameter unless every one of them repeated", async () => {
+		const result = (id: string, repeated: boolean): Message => {
+			const message = toolResult(id, `result ${id}`, { toolName: "lookup" });
+			markPerCallContextMessage(message);
+			if (repeated) markRepeatedPerCallContextMessage(message);
+			return message;
+		};
+		const toolCalls = assistantMessage(
+			[
+				{ type: "toolCall", id: "a", name: "lookup", arguments: {} },
+				{ type: "toolCall", id: "b", name: "lookup", arguments: {} },
+			],
+			anthropic,
+		);
+		// Between assistant 20 and user 21: the tool calls, their two results (one parameter on the wire) and an
+		// answer.
+		const breakpoints = async (a: boolean, b: boolean) => {
+			const messages = [
+				...turns(20),
+				toolCalls,
+				result("a", a),
+				result("b", b),
+				reply("answer"),
+				...turns(32, undefined, 21),
+			];
+			return cachedMessages(await capture({ systemPrompt: [], tools: [], messages }));
+		};
+
+		// The tool-call message before the results takes the breakpoint behind the cut (41).
+		expect(await breakpoints(true, false)).toEqual([28, 41, 66, 67]);
+		expect(await breakpoints(false, true)).toEqual([28, 41, 66, 67]);
+		// Both repeated: the parameter is history, nothing cuts, and the checkpoints count all 32 turns.
+		expect(await breakpoints(true, true)).toEqual([28, 62, 66, 67]);
 	});
 
 	it.each<[string, Message[], Partial<Context>, number[]]>([

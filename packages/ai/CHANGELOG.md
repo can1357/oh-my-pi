@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `markRepeatedPerCallContextMessage`, so Anthropic prompt-cache placement reads a per-call message marked repeated as history: it does not end the reusable prefix and never carries a breakpoint ([#20798](https://github.com/can1357/oh-my-pi/pull/20798) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
