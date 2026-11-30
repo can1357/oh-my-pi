@@ -28,4 +28,24 @@ describe("agent identity slots", () => {
 		// Drawn later, the released agent arrives then, after every agent still recorded.
 		expect(agentSlot("IdentityReleased")).toBeGreaterThan(late);
 	}, 5_000);
+
+	it("hands out slots by creation time across every registry that registered a subagent", () => {
+		// The collab guest mirrors the host's agents in a registry of its own, beside the process-global one.
+		const first = new AgentRegistry();
+		const second = new AgentRegistry();
+		const arrivals = [
+			[first, "IdentityOne", 1_000],
+			[first, "IdentityThree", 3_000],
+			[second, "IdentityTwo", 2_000],
+			[second, "IdentityFour", 4_000],
+		] as const;
+		for (const [registry, id, createdAt] of arrivals) {
+			registry.register({ id, displayName: id, kind: "sub", session: null, status: "parked", createdAt });
+		}
+
+		// One colour drawn, for the agent created last, hands out every slot.
+		const four = agentSlot("IdentityFour");
+		const drawn = [...["IdentityOne", "IdentityTwo", "IdentityThree"].map(agentSlot), four];
+		expect(drawn).toEqual([...drawn].sort((a, b) => a - b));
+	}, 5_000);
 });
