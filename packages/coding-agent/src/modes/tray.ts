@@ -227,6 +227,14 @@ export class TrayMemory {
 		for (const [key, entry] of this.#derived) if (entry.build !== this.#build) this.#derived.delete(key);
 		this.#build++;
 	}
+
+	/**
+	 * The tray is no longer shown, so no build sweeps what the last one derived: forget it now. Each
+	 * derivation (`outcome:`, `model:`, `task:`, `done:`) keeps the agent's progress frame among its
+	 * dependencies, which would keep a run that ends meanwhile, with its run data, reachable from here;
+	 * the next build derives the text again from the rows it reads then.
+	 */
+	release(): void {}
 }
 
 /** What an agent did over time, as the Tape shows it; see {@link recordAgent}. */
@@ -1535,6 +1543,17 @@ export class TrayFeed {
 		clearInterval(this.#tapeTimer);
 		this.#tapeTimer = undefined;
 		this.#model.onAction = undefined;
+	}
+
+	/**
+	 * The host stopped drawing the tray. Close the Tape and stop the closer look's timer, the feed's own
+	 * rebuilds, so nothing builds the tray until it shows again; then let go of what the last build
+	 * derived from the agents' progress frames (see {@link TrayMemory.release}) and of its input, whose
+	 * rows a session switch can leave holding a frame the registry no longer has. A Tape opened before
+	 * the next build reads the host's input then.
+	 */
+	release(): void {
+		this.#memory.release();
 	}
 
 	/** Whether the Tape is open. */
