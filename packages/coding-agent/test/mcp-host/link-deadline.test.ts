@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { encodeHostError } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import type { MCPTimeoutConfig } from "@oh-my-pi/pi-coding-agent/mcp/timeout";
 import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { FakeHost, type Message, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
@@ -33,8 +34,8 @@ describe("HostLink request deadlines and cancellation", () => {
 		else Bun.env[TIMEOUT_ENV] = savedTimeout;
 	});
 
-	/** A connected link; `timeout` is the server's configured request timeout, absent for the defaults. */
-	async function connected(timeout?: number): Promise<HostLink> {
+	/** A connected link; `timeout` is the server's configured timeouts, absent for the defaults. */
+	async function connected(timeout?: MCPTimeoutConfig): Promise<HostLink> {
 		const link = new HostLink({
 			name: "fixture",
 			spec: REMOTE_SPEC,
@@ -82,7 +83,7 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(error).toMatchObject({
 			stage: "receive",
 			failure: "timeout",
-			message: "Request timeout after 150ms",
+			message: "Request timeout after 150ms (execution timeout, tools/call)",
 			retryable: false,
 		});
 		expect(cancellations()).toEqual([{ requestId: request.id, reason: "Request timed out after 150ms" }]);
@@ -173,7 +174,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		vi.advanceTimersByTime(100);
 		host.tunnel.acknowledge(kept);
 		vi.advanceTimersByTime(50);
-		expect(await unacknowledged).toMatchObject({ failure: "timeout", message: "Request timeout after 150ms" });
+		expect(await unacknowledged).toMatchObject({
+			failure: "timeout",
+			message: "Request timeout after 150ms (execution timeout, subscriptions/listen)",
+		});
 		expect(cancellations()).toEqual([{ requestId: dropped.id, reason: "Request timed out after 150ms" }]);
 
 		vi.advanceTimersByTime(3_600_000);
@@ -200,7 +204,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		caller.abort(new Error("cancelled while reconnecting"));
 		expect(await cancelled).toEqual(new Error("cancelled while reconnecting"));
 		vi.advanceTimersByTime(150);
-		expect(await late).toMatchObject({ failure: "timeout", message: "Request timeout after 150ms" });
+		expect(await late).toMatchObject({
+			failure: "timeout",
+			message: "Request timeout after 150ms (catalog timeout, tools/list)",
+		});
 
 		// The re-attach itself goes on for whoever asks next, and neither abandoned request reaches the new unit.
 		vi.useRealTimers();
@@ -284,7 +291,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		vi.advanceTimersByTime(40);
 		progress(request, 5);
 
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 1000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "Request timeout after 1000ms (execution timeout, tools/call)",
+		});
 		expect(updates).toEqual([{ progress: 1 }, { progress: 2 }, { progress: 3 }, { progress: 4 }]);
 		expect(cancellations()).toEqual([{ requestId: request.id, reason: "Request timed out after 1000ms" }]);
 	});
@@ -308,7 +318,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(settled).toBe(false);
 
 		vi.advanceTimersByTime(1_000);
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 600000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "Request timeout after 600000ms (execution timeout, tools/call)",
+		});
 	});
 
 	it("ends a default tool call after an hour even when progress never stops", async () => {
@@ -323,7 +336,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		}
 		vi.advanceTimersByTime(300_000);
 
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 3600000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "Request timeout after 3600000ms (execution timeout, tools/call)",
+		});
 	});
 
 	it("gives a listing the short default deadline, which progress does not restart", async () => {
@@ -336,7 +352,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		progress(request, 1);
 		vi.advanceTimersByTime(1_000);
 
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 30000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "Request timeout after 30000ms (catalog timeout, tools/list)",
+		});
 	});
 
 	it("contains a throwing progress callback: its request and a sibling's progress carry on", async () => {

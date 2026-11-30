@@ -172,7 +172,7 @@ describe("headless MCP readiness", () => {
 			expect(run.code).toBe(strict ? 1 : 0);
 			expect(run.prompted).toEqual(strict ? undefined : expectedTools.slice(0, 2));
 			expect(run.disposed).toBe(true);
-			expect(run.stderr).toContain('Warning: MCP server "slowstart" not ready after 100ms');
+			expect(run.stderr).toContain('Warning: MCP server "slowstart" not ready after 200ms');
 			if (strict) expect(run.stderr).toContain("Error: MCP servers not ready: slowstart");
 		},
 		4_000,

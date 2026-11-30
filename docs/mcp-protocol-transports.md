@@ -45,7 +45,7 @@ A server's JSON-RPC error passes through both hops with its code, message and da
 
 ### Deadlines, progress, abort
 
-`HostLink.request` applies the deadline: `OMP_MCP_TIMEOUT_MS`, else the server's `timeout`, else 10 minutes for `tools/call` (raised to a tool's own timeout argument plus 30 s) and 30 s otherwise; `0` disables. Without a configured timeout each progress notification restarts a tool call's deadline, up to one hour. `onProgress` adds `_meta.progressToken`; progress reaches only that request's callback. On abort or deadline the link rejects at once and sends `notifications/cancelled`; a pre-aborted request is never written. A subscription has a deadline only until it is acknowledged.
+`HostLink.request` applies the deadline of the method's phase (`connect` for `server/discover`, `catalog` for the list methods, `execution` for the rest): `OMP_MCP_TIMEOUT_MS`, else the server's `timeout` (a number, or the phase's key), else the matching `mcp.timeout.*Ms` setting, else 10 minutes for `tools/call` (raised to a tool's own timeout argument plus 30 s) and 30 s otherwise; `0` disables. A timeout error names the phase and method, for example `Request timeout after 60ms (catalog timeout, tools/list)`. Without a configured timeout each progress notification restarts a tool call's deadline, up to one hour. `onProgress` adds `_meta.progressToken`; progress reaches only that request's callback. On abort or deadline the link rejects at once and sends `notifications/cancelled`; a pre-aborted request is never written. A subscription has a deadline only until it is acknowledged.
 
 Requests issued while the link is re-attaching wait for it. When the tunnel is lost, in-flight requests fail as non-retryable (`failure: "closed"`): they may have run.
 

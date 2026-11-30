@@ -26,7 +26,8 @@ Config sources (.omp/.claude/.codex/opencode.json, mcp.json, etc.)
 - shared fields: `enabled`, `timeout`, `requestIdFormat` (`"number"` or `"string"`), `instructions` (`boolean`, default `true`), `auth`, `oauth`
 
 `timeout` is in milliseconds, defaults to 30,000, and accepts `0` to disable
-client-side timeouts. A valid `OMP_MCP_TIMEOUT_MS` environment value overrides
+client-side timeouts. It is a number for every phase, or an object with
+`connect`, `catalog` and `execution` keys (see `mcp-config.md`, Timeouts). A valid `OMP_MCP_TIMEOUT_MS` environment value overrides
 the per-server timeout. `requestIdFormat` and `instructions` are OMP-specific;
 native configs, standalone MCP JSON, and OMP plugins parse them, while foreign
 tool-format providers generally do not.

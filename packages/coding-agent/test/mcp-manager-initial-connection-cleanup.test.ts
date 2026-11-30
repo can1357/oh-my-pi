@@ -172,7 +172,9 @@ describe("MCPManager initial connection ownership", () => {
 				},
 				0,
 			);
-			expect(result.errors.get("server")).toBe('Connection to MCP server "server" timed out after 1000ms');
+			expect(result.errors.get("server")).toBe(
+				'Connection to MCP server "server" timed out after 1000ms (connect timeout)',
+			);
 			await Promise.all([rebound.promise, connected.promise]);
 			expect(manager.getConnectionStatus("server")).toBe("connected");
 			expect(manager.getTools().map(tool => tool.name)).toEqual([toolName]);

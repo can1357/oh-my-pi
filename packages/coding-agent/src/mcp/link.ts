@@ -27,7 +27,13 @@ import {
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
 import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPErrorCode, subscriptionIdOf, withRequestMeta } from "./protocol";
-import { isMCPTimeoutEnabled, type MCPRequestDeadline, resolveMCPRequestDeadline } from "./timeout";
+import {
+	isMCPTimeoutEnabled,
+	type MCPRequestDeadline,
+	type MCPTimeoutConfig,
+	type MCPTimeoutPhase,
+	resolveMCPRequestDeadline,
+} from "./timeout";
 import {
 	type JsonRpcError,
 	MCPNotificationMethods,
@@ -58,8 +64,8 @@ export interface HostLinkOptions {
 	roots: () => MCPRoot[];
 	/** Linger of an unleased modern unit, in milliseconds. */
 	idleMs: number;
-	/** The server's configured request timeout in milliseconds; absent selects the default deadlines. */
-	timeout?: number;
+	/** The server's configured timeouts, one per phase or one for all; absent selects the default deadlines. */
+	timeout?: MCPTimeoutConfig;
 	/** Where the units live; the process-wide host by default. */
 	access?: McpHostAccess;
 }
@@ -113,7 +119,7 @@ export class HostLink implements MCPTransport {
 	readonly #instance: string;
 	readonly #roots: () => MCPRoot[];
 	readonly #idleMs: number;
-	readonly #timeout: number | undefined;
+	readonly #timeout: MCPTimeoutConfig | undefined;
 	readonly #injectedAccess: McpHostAccess | undefined;
 	readonly #pending = new Map<string | number, PendingRequest>();
 	#spec: McpServerSpec;
@@ -225,7 +231,8 @@ export class HostLink implements MCPTransport {
 			const refreshed = await this.#awaitShared(
 				this.#refreshAuth(ran.generation),
 				options?.signal,
-				deadline.timeoutMs,
+				deadline,
+				method,
 				Date.now(),
 			);
 			if (!refreshed) throw error;
@@ -314,12 +321,13 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
-	#timeoutError(limitMs: number): MCPTransportError {
+	/** `limitMs` names the bound that expired; the phase and method tell the user which `timeout` key to raise. */
+	#timeoutError(limitMs: number, phase: MCPTimeoutPhase, method: string): MCPTransportError {
 		return new MCPTransportError({
 			transport: this.#kind,
 			stage: "receive",
 			failure: "timeout",
-			message: `Request timeout after ${limitMs}ms`,
+			message: `Request timeout after ${limitMs}ms (${phase} timeout, ${method})`,
 			retryable: false,
 		});
 	}
@@ -667,9 +675,11 @@ export class HostLink implements MCPTransport {
 	async #awaitShared<T>(
 		shared: Promise<T>,
 		signal: AbortSignal | undefined,
-		timeoutMs: number,
+		deadline: MCPRequestDeadline,
+		method: string,
 		startedAt: number,
 	): Promise<T> {
+		const { timeoutMs, phase } = deadline;
 		if (signal?.aborted) throw abortReason(signal);
 		const { promise: gaveUp, reject } = Promise.withResolvers<never>();
 		const onAbort = (): void => {
@@ -678,8 +688,8 @@ export class HostLink implements MCPTransport {
 		let timer: NodeJS.Timeout | undefined;
 		if (isMCPTimeoutEnabled(timeoutMs)) {
 			const remaining = startedAt + timeoutMs - Date.now();
-			if (remaining <= 0) throw this.#timeoutError(timeoutMs);
-			timer = setTimeout(() => reject(this.#timeoutError(timeoutMs)), remaining);
+			if (remaining <= 0) throw this.#timeoutError(timeoutMs, phase, method);
+			timer = setTimeout(() => reject(this.#timeoutError(timeoutMs, phase, method)), remaining);
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -700,7 +710,7 @@ export class HostLink implements MCPTransport {
 		const signal = options?.signal;
 		const startedAt = Date.now();
 		// A newer attachment may start being taken while this one is awaited.
-		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline, method, startedAt);
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
@@ -774,7 +784,8 @@ export class HostLink implements MCPTransport {
 			const limit = delay < deadline.timeoutMs ? deadline.maxTotalMs : deadline.timeoutMs;
 			clearTimeout(timer);
 			timer = setTimeout(() => {
-				if (settle(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
+				if (settle(this.#timeoutError(limit, deadline.phase, method)))
+					sendCancellation(`Request timed out after ${limit}ms`);
 			}, delay);
 		};
 
@@ -835,7 +846,13 @@ export class HostLink implements MCPTransport {
 			const remaining = expiresAt - Date.now();
 			if (remaining > 0) {
 				try {
-					await this.#awaitShared(recovery, signal, Number.isFinite(remaining) ? remaining : 0, Date.now());
+					await this.#awaitShared(
+						recovery,
+						signal,
+						{ ...deadline, timeoutMs: Number.isFinite(remaining) ? remaining : 0 },
+						method,
+						Date.now(),
+					);
 				} catch {
 					// Out of time: the server's own answer below is still what this request came to.
 				}
