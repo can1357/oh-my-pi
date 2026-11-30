@@ -5893,6 +5893,7 @@ dependencies = [
 name = "omp-natives"
 version = "19.3.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arboard",
  "ashpd 0.13.13",
@@ -5939,6 +5940,7 @@ dependencies = [
  "pdf-inspector",
  "phf",
  "png",
+ "prost",
  "ptts",
  "rayon",
  "regex",
@@ -5951,6 +5953,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "tiktoken-rs",
+ "tokenizers",
  "tokio",
  "tokio-util",
  "ttf-parser",

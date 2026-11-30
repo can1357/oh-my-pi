@@ -198,7 +198,6 @@ export class BrowserEmulationController {
 
 	/** Write clipboard text through the page, retaining a worker shim only when Chromium blocks it. */
 	async clipboardWrite(text: string): Promise<ClipboardActionResult> {
-		this.#clipboardShim = text;
 		try {
 			await this.#grantPermissions(CLIPBOARD_PERMISSIONS);
 			await this.#page.evaluate(
@@ -206,11 +205,11 @@ export class BrowserEmulationController {
 				text,
 			);
 			this.#shimOnly = false;
-			return { source: "page" };
 		} catch {
 			this.#shimOnly = true;
-			return { source: "shim" };
 		}
+		this.#clipboardShim = text;
+		return { source: this.#shimOnly ? "shim" : "page" };
 	}
 
 	/** Copy the page's current selection using the platform keyboard shortcut. */
