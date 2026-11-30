@@ -10,493 +10,283 @@ import {
 	runToolCli,
 	type ToolCliDefinition,
 	type ToolCliHost,
+	type ToolCliParseOptions,
+	type ToolCliResult,
 } from "../src/exec/tool-cli";
 
-const schema = {
+const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
 	type: "object",
-	properties: {
+	properties,
+	required,
+});
+const parse = (schema: unknown, argv: string[], options?: Partial<ToolCliParseOptions>) =>
+	parseToolArgs(schema, argv, { cwd: "/", stdin: "", ...options });
+
+const bool = { type: "boolean" };
+const str = { type: "string" };
+const enumArray = { type: "array", items: { type: "string", enum: ["one", "two"] } };
+const schema = obj(
+	{
 		mode: { type: "string", enum: ["fast", "safe"], description: "Execution mode." },
 		count: { type: "integer", description: "Number of passes." },
-		settings: {
-			type: "object",
-			properties: {
-				label: { type: "string", description: "Nested label." },
-				enabled: { type: "boolean" },
-			},
-			required: ["label"],
-		},
-		tags: { type: "array", items: { type: "string", enum: ["one", "two"] } },
+		settings: obj({ label: { type: "string", description: "Nested label." }, enabled: bool }, ["label"]),
+		tags: enumArray,
 	},
-	required: ["mode", "settings"],
+	["mode", "settings"],
+);
+const ratio = obj({ ratio: { type: "number" } });
+const negation = obj({ cache: bool, no_cache: bool });
+const noCache = obj({ no_cache: bool });
+const cache = obj({ cache: bool });
+const reserved = obj({ help: bool, json: bool, nested: obj({ help: bool, json: bool }) }, ["help", "json"]);
+const collidingProps = { foo_bar: str, "foo-bar": str, "a.b": str, a: obj({ b: str }, ["b"]) };
+const colliding = obj(collidingProps, Object.keys(collidingProps));
+const text = obj({ text: str }, ["text"]);
+const query = obj({ query: { type: "object" }, limit: { type: "integer" } }, ["query"]);
+const intent = (description: string) => obj({ i: { type: "string", description }, text: str }, ["i", "text"]);
+const HARNESS_INTENT = "Short present-participle intent for this call.";
+const composed = {
+	...obj(
+		{
+			action: { $ref: "#/$defs/Action" },
+			app: { anyOf: [{ $ref: "#/$defs/App" }, { type: "null" }] },
+			enabled: { oneOf: [bool, { type: "null" }] },
+		},
+		["action"],
+	),
+	$defs: {
+		Action: { oneOf: ["open", "run"].map(value => ({ const: value, type: "string" })) },
+		App: { type: "object", allOf: [{ properties: { cdp_url: str } }, { properties: { relay: bool } }] },
+	},
 };
 
-const parse = (argv: string[], stdin = "") => parseToolArgs(schema, argv, { cwd: "/", stdin });
-
-const intentSchema = {
-	type: "object",
-	properties: {
-		i: { type: "string", description: "Short present-participle intent for this call." },
-		text: { type: "string" },
-	},
-	required: ["i", "text"],
-};
-
-function createRunnerHost(): { host: ToolCliHost; calls: Record<string, unknown>[]; definition: ToolCliDefinition } {
-	const calls: Record<string, unknown>[] = [];
-	const definition: ToolCliDefinition = { name: "fixture", description: "Run fixture.", schema: intentSchema };
-	const host: ToolCliHost = {
-		async definition(name) {
-			if (name !== definition.name) throw new Error("unknown command");
-			return definition;
-		},
-		async call(_name, args) {
-			calls.push(args);
-			return { stdout: `${JSON.stringify(args)}\n`, stderr: "", exitCode: 0 };
-		},
-	};
-	return { host, calls, definition };
-}
-
-describe("schema-derived tool command argument binding", () => {
-	it("binds required scalar positionals, flags, booleans, arrays, and dotted keys", async () => {
-		expect(
-			await parse([
-				"safe",
-				"--count",
-				"4",
-				"--settings.label=fixture",
-				"--settings.enabled",
-				"--tags",
-				"one",
-				"--tags=two",
-			]),
-		).toEqual({
-			mode: "safe",
-			count: 4,
-			settings: { label: "fixture", enabled: true },
-			tags: ["one", "two"],
-		});
-		expect(await parse(["safe", "--settings.label", "fixture", "--no-settings.enabled"])).toEqual({
-			mode: "safe",
-			settings: { label: "fixture", enabled: false },
-		});
-	});
-
-	it("rejects malformed scalars and enum members", async () => {
-		await expect(parse(["bogus"])).rejects.toBeInstanceOf(ToolCliUsageError);
-		await expect(parse(["--count", "1.5"])).rejects.toBeInstanceOf(ToolCliUsageError);
-		await expect(parse(["--count=abc"])).rejects.toBeInstanceOf(ToolCliUsageError);
-		await expect(parse(["safe", "--settings.enabled=maybe", "--settings.label", "ok"])).rejects.toBeInstanceOf(
-			ToolCliUsageError,
-		);
-		const numberSchema = { type: "object", properties: { ratio: { type: "number" } } };
-		await expect(parseToolArgs(numberSchema, ["--ratio", "x"], { cwd: "/", stdin: "" })).rejects.toBeInstanceOf(
-			ToolCliUsageError,
-		);
-		expect(await parseToolArgs(numberSchema, ["--ratio", "0.5"], { cwd: "/", stdin: "" })).toEqual({ ratio: 0.5 });
-	});
-
-	it("resolves no-prefixed booleans and keeps negation collisions JSON-only", async () => {
-		const collisionSchema = {
-			type: "object",
-			properties: {
-				cache: { type: "boolean" },
-				no_cache: { type: "boolean" },
-			},
-		};
-		await expect(parseToolArgs(collisionSchema, ["--no-cache"], { cwd: "/", stdin: "" })).rejects.toBeInstanceOf(
-			ToolCliUsageError,
-		);
-		expect(
-			await parseToolArgs(collisionSchema, ["--json", '{"cache":false,"no_cache":true}'], {
-				cwd: "/",
-				stdin: "",
-			}),
-		).toEqual({ cache: false, no_cache: true });
-
-		const noPrefixedSchema = { type: "object", properties: { no_cache: { type: "boolean" } } };
-		expect(await parseToolArgs(noPrefixedSchema, ["--no-cache"], { cwd: "/", stdin: "" })).toEqual({
-			no_cache: true,
-		});
-		expect(await parseToolArgs(noPrefixedSchema, ["--no-no-cache"], { cwd: "/", stdin: "" })).toEqual({
-			no_cache: false,
-		});
-		const ordinarySchema = { type: "object", properties: { cache: { type: "boolean" } } };
-		expect(await parseToolArgs(ordinarySchema, ["--no-cache"], { cwd: "/", stdin: "" })).toEqual({
-			cache: false,
-		});
-		expect(await parseToolArgs(ordinarySchema, ["--cache=false"], { cwd: "/", stdin: "" })).toEqual({
-			cache: false,
-		});
-	});
-
-	it("reserves root help/json names for CLI metadata while nested names remain flags", async () => {
-		const reservedSchema = {
-			type: "object",
-			properties: {
-				help: { type: "boolean" },
-				json: { type: "boolean" },
-				nested: {
-					type: "object",
-					properties: { help: { type: "boolean" }, json: { type: "boolean" } },
-				},
-			},
-			required: ["help", "json"],
-		};
-		expect(
-			await parseToolArgs(
-				reservedSchema,
-				["--json", '{"help":true,"json":false}', "--nested.help", "--nested.json=false"],
-				{ cwd: "/", stdin: "" },
-			),
-		).toEqual({ help: true, json: false, nested: { help: true, json: false } });
-	});
-
-	it("makes colliding schema-derived flag names JSON-only", async () => {
-		const collisionSchema = {
-			type: "object",
-			properties: {
-				foo_bar: { type: "string" },
-				"foo-bar": { type: "string" },
-				"a.b": { type: "string" },
-				a: { type: "object", properties: { b: { type: "string" } }, required: ["b"] },
-			},
-			required: ["foo_bar", "foo-bar", "a.b", "a"],
-		};
-		await expect(
-			parseToolArgs(collisionSchema, ["--foo-bar", "wrong"], { cwd: "/", stdin: "" }),
-		).rejects.toBeInstanceOf(ToolCliUsageError);
-		expect(
-			await parseToolArgs(
-				collisionSchema,
-				["--json", '{"foo_bar":"one","foo-bar":"two","a.b":"root","a":{"b":"nested"}}'],
-				{ cwd: "/", stdin: "" },
-			),
-		).toEqual({ foo_bar: "one", "foo-bar": "two", "a.b": "root", a: { b: "nested" } });
-	});
-
-	it("reserves positionals already populated by a flag and rejects surplus literals", async () => {
-		expect(await parse(["--mode", "fast", "--settings.label", "ok"])).toEqual({
-			mode: "fast",
-			settings: { label: "ok" },
-		});
-		await expect(parse(["fast", "extra", "--settings.label", "ok"])).rejects.toBeInstanceOf(ToolCliUsageError);
-		const textSchema = {
-			type: "object",
-			properties: { text: { type: "string" } },
-			required: ["text"],
-		};
-		expect(await parseToolArgs(textSchema, ["--", "--not-a-flag"], { cwd: "/", stdin: "" })).toEqual({
-			text: "--not-a-flag",
-		});
-	});
-
-	it("deep-merges raw JSON while flags win regardless of ordering", async () => {
-		expect(
-			await parse([
-				"--settings.enabled",
+describe("parseToolArgs", () => {
+	const settings = { label: "x" };
+	it.each<[string[], unknown, Record<string, unknown>, string?]>([
+		[
+			["safe", "--count", "4", "--settings.label=x", "--settings.enabled", "--tags", "one", "--tags=two"],
+			schema,
+			{ mode: "safe", count: 4, settings: { label: "x", enabled: true }, tags: ["one", "two"] },
+		],
+		[["--ratio", "0.5"], ratio, { ratio: 0.5 }],
+		[["--json", '{"cache":false,"no_cache":true}'], negation, { cache: false, no_cache: true }],
+		[["--no-cache"], noCache, { no_cache: true }],
+		[["--no-no-cache"], noCache, { no_cache: false }],
+		[["--no-cache"], cache, { cache: false }],
+		[["--cache=false"], cache, { cache: false }],
+		// Root help/json are CLI metadata (JSON-only); nested ones stay flags.
+		[
+			["--json", '{"help":true,"json":false}', "--nested.help", "--nested.json=false"],
+			reserved,
+			{ help: true, json: false, nested: { help: true, json: false } },
+		],
+		// Colliding flag names are JSON-only.
+		[
+			["--json", '{"foo_bar":"1","foo-bar":"2","a.b":"3","a":{"b":"4"}}'],
+			colliding,
+			{ foo_bar: "1", "foo-bar": "2", "a.b": "3", a: { b: "4" } },
+		],
+		[["--mode", "fast", "--settings.label", "x"], schema, { mode: "fast", settings }],
+		// An array flag takes every word up to the next flag, as its `<STRING>...` usage says (#20271).
+		[
+			["safe", "--tags", "one", "two", "one", "--settings.label=x"],
+			schema,
+			{ mode: "safe", tags: ["one", "two", "one"], settings },
+		],
+		[
+			["safe", "--tags", "one", "--count", "2", "--settings.label=x"],
+			schema,
+			{ mode: "safe", tags: ["one"], count: 2, settings },
+		],
+		[["--", "--not-a-flag"], text, { text: "--not-a-flag" }],
+		// Raw JSON deep-merges; flags win regardless of order.
+		[
+			[
+				"--no-settings.enabled",
 				"--json",
-				'{"mode":"safe","count":2,"settings":{"label":"json","enabled":false}}',
+				'{"mode":"safe","count":2,"settings":{"label":"x","enabled":true}}',
 				"--count=7",
-			]),
-		).toEqual({ mode: "safe", count: 7, settings: { label: "json", enabled: true } });
-		await expect(parse(["--json", "[]"])).rejects.toBeInstanceOf(ToolCliUsageError);
+			],
+			schema,
+			{ mode: "safe", count: 7, settings: { label: "x", enabled: false } },
+		],
+		[["-", "--settings.label", "x"], schema, { mode: "fast", settings }, "fast\n"],
+		// A JSON source binds to the sole required free-form object unless already keyed.
+		[["-", "--limit", "5"], query, { query: { where: { id: 1 } }, limit: 5 }, '{"where":{"id":1}}'],
+		[["-"], query, { query: { id: 1 } }, '{"query":{"id":1}}'],
+		[
+			["run", "--app.cdp-url", "u", "--app.relay", "--enabled"],
+			composed,
+			{ action: "run", app: { cdp_url: "u", relay: true }, enabled: true },
+		],
+		// Only the exact harness intent description is harness-owned.
+		[["one", "two"], intent("Short present-participating intent for this call."), { i: "one", text: "two" }],
+		[["hello"], intent(HARNESS_INTENT), { text: "hello" }],
+	])("binds %j", async (argv, target, expected, stdin = "") => {
+		expect(await parse(target, argv, { stdin })).toEqual(expected);
+	});
+
+	it.each<[string, unknown, string[]]>([
+		["an enum miss", schema, ["bogus"]],
+		["a fractional integer", schema, ["--count", "1.5"]],
+		["a non-numeric integer", schema, ["--count=abc"]],
+		["a non-boolean", schema, ["safe", "--settings.enabled=maybe", "--settings.label", "ok"]],
+		["a non-numeric number", ratio, ["--ratio", "x"]],
+		["an ambiguous negation", negation, ["--no-cache"]],
+		["a colliding flag name", colliding, ["--foo-bar", "wrong"]],
+		["surplus positionals", schema, ["fast", "extra", "--settings.label", "ok"]],
+		["non-object JSON", schema, ["--json", "[]"]],
+	])("rejects %s", async (_label, target, argv) => {
+		await expect(parse(target, argv)).rejects.toBeInstanceOf(ToolCliUsageError);
 	});
 
 	it("preserves prototype-like JSON and dotted keys without mutating object prototypes", async () => {
-		const jsonPollutionKey = "toolCliJsonPolluted";
-		const rejectedPollutionKey = "toolCliRejectedPolluted";
-		const dottedPollutionKey = "toolCliDottedPolluted";
-		const constructorPollutionKey = "toolCliConstructorPolluted";
-		const freeFormSchema = { type: "object", additionalProperties: true };
-		const jsonArgs = await parseToolArgs(freeFormSchema, ["--json", `{"__proto__":{"${jsonPollutionKey}":true}}`], {
-			cwd: "/",
-			stdin: "",
-		});
+		const freeForm = { type: "object", additionalProperties: true };
+		const jsonArgs = await parse(freeForm, ["--json", '{"__proto__":{"viaJson":true}}']);
 		expect(Object.getPrototypeOf(jsonArgs)).toBe(Object.prototype);
 		expect(Object.hasOwn(jsonArgs, "__proto__")).toBe(true);
-		expect(jsonArgs["__proto__"]).toEqual({ [jsonPollutionKey]: true });
-		expect(Object.hasOwn(Object.prototype, jsonPollutionKey)).toBe(false);
+		expect(jsonArgs["__proto__"]).toEqual({ viaJson: true });
 
-		const requiredSchema = {
-			type: "object",
-			properties: { text: { type: "string" } },
-			required: ["text"],
-		};
-		await expect(
-			parseToolArgs(requiredSchema, ["--json", `{"__proto__":{"${rejectedPollutionKey}":true}}`], {
-				cwd: "/",
-				stdin: "",
-			}),
-		).rejects.toBeInstanceOf(ToolCliUsageError);
-		expect(Object.hasOwn(Object.prototype, rejectedPollutionKey)).toBe(false);
+		const rejected = parse(text, ["--json", '{"__proto__":{"viaRejected":true}}']);
+		await expect(rejected).rejects.toBeInstanceOf(ToolCliUsageError);
 
-		const dottedSchema: unknown = JSON.parse(`{
-			"type":"object",
-			"properties":{
-				"__proto__":{"type":"object","properties":{"${dottedPollutionKey}":{"type":"boolean"}}},
-				"constructor":{"type":"object","properties":{"prototype":{"type":"object","properties":{"${constructorPollutionKey}":{"type":"boolean"}}}}}
-			}
-		}`);
-		const dottedArgs = await parseToolArgs(
-			dottedSchema,
-			[`----proto--.${dottedPollutionKey}`, `--constructor.prototype.${constructorPollutionKey}`],
-			{ cwd: "/", stdin: "" },
+		const dotted: unknown = JSON.parse(
+			'{"type":"object","properties":{"__proto__":{"type":"object","properties":{"viaDotted":{"type":"boolean"}}},' +
+				'"constructor":{"type":"object","properties":{"prototype":{"type":"object","properties":{"viaCtor":{"type":"boolean"}}}}}}}',
 		);
+		const dottedArgs = await parse(dotted, ["----proto--.viaDotted", "--constructor.prototype.viaCtor"]);
 		expect(Object.getPrototypeOf(dottedArgs)).toBe(Object.prototype);
 		expect(Object.hasOwn(dottedArgs, "__proto__")).toBe(true);
 		expect(Object.hasOwn(dottedArgs, "constructor")).toBe(true);
-		expect(Object.hasOwn(Object.prototype, dottedPollutionKey)).toBe(false);
-		expect(Object.hasOwn(Object.prototype, constructorPollutionKey)).toBe(false);
+		for (const key of ["viaJson", "viaRejected", "viaDotted", "viaCtor"]) {
+			expect(Object.hasOwn(Object.prototype, key)).toBe(false);
+		}
 	});
 
-	it("uses stdin and @file as JSON or literal sources", async () => {
+	it("reads @file as JSON or a literal and enforces the input limit", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "tool-cli-"));
 		try {
-			await fs.writeFile(path.join(root, "args.json"), '{"mode":"fast","settings":{"label":"file"}}');
-			await fs.writeFile(path.join(root, "mode.txt"), "safe\r\n");
-			await fs.writeFile(path.join(root, "huge.txt"), Buffer.alloc(TOOL_CLI_INPUT_LIMIT_BYTES + 1, 0x61));
-			expect(await parseToolArgs(schema, ["@args.json", "--count", "3"], { cwd: root, stdin: "" })).toEqual({
-				mode: "fast",
-				count: 3,
-				settings: { label: "file" },
-			});
-			expect(
-				await parseToolArgs(schema, ["@mode.txt", "--settings.label", "text"], { cwd: root, stdin: "" }),
-			).toEqual({ mode: "safe", settings: { label: "text" } });
-			expect(await parse(["-", "--settings.label", "stdin"], "fast\n")).toEqual({
-				mode: "fast",
-				settings: { label: "stdin" },
-			});
-			await expect(parseToolArgs(schema, ["@huge.txt"], { cwd: root, stdin: "" })).rejects.toBeInstanceOf(
-				ToolCliUsageError,
-			);
+			await Bun.write(path.join(root, "args.json"), '{"mode":"fast","settings":{"label":"f"}}');
+			await Bun.write(path.join(root, "mode.txt"), "safe\r\n");
+			await Bun.write(path.join(root, "huge.txt"), Buffer.alloc(TOOL_CLI_INPUT_LIMIT_BYTES + 1, 0x61));
+			const at = (argv: string[]) => parse(schema, argv, { cwd: root });
+			expect(await at(["@args.json", "--count", "3"])).toEqual({ mode: "fast", count: 3, settings: { label: "f" } });
+			expect(await at(["@mode.txt", "--settings.label", "x"])).toEqual({ mode: "safe", settings: { label: "x" } });
+			await expect(at(["@huge.txt"])).rejects.toBeInstanceOf(ToolCliUsageError);
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 
-	it("cancels an in-flight argument reader without invoking a tool", async () => {
+	it("cancels an in-flight argument reader", async () => {
 		const started = Promise.withResolvers<void>();
 		const controller = new AbortController();
-		const pending = parseToolArgs(
-			{ type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-			["@endless"],
-			{
-				cwd: "/",
-				stdin: "",
-				signal: controller.signal,
-				readSource: async (_absolutePath, signal) => {
-					started.resolve();
-					const blocked = Promise.withResolvers<string>();
-					signal?.addEventListener("abort", () => blocked.reject(signal.reason), { once: true });
-					return blocked.promise;
-				},
+		const pending = parse(text, ["@endless"], {
+			signal: controller.signal,
+			readSource: async (_absolutePath, signal) => {
+				started.resolve();
+				const blocked = Promise.withResolvers<string>();
+				signal?.addEventListener("abort", () => blocked.reject(signal.reason), { once: true });
+				return blocked.promise;
 			},
-		);
+		});
 		await started.promise;
 		controller.abort(new DOMException("tool argument read aborted", "AbortError"));
-		await expect(pending).rejects.toMatchObject({
-			name: "AbortError",
-			message: "tool argument read aborted",
-		});
-	});
-
-	it("binds a JSON source to the sole required free-form object", async () => {
-		const objectSchema = {
-			type: "object",
-			properties: { query: { type: "object" }, limit: { type: "integer" } },
-			required: ["query"],
-		};
-		expect(
-			await parseToolArgs(objectSchema, ["-", "--limit", "5"], {
-				cwd: "/",
-				stdin: '{"where":{"id":1}}',
-			}),
-		).toEqual({ query: { where: { id: 1 } }, limit: 5 });
-		expect(await parseToolArgs(objectSchema, ["-"], { cwd: "/", stdin: '{"query":{"id":1}}' })).toEqual({
-			query: { id: 1 },
-		});
-	});
-
-	it("normalizes local refs, nullable combinators, and allOf objects", async () => {
-		const composed = {
-			type: "object",
-			properties: {
-				action: { $ref: "#/$defs/Action" },
-				app: { anyOf: [{ $ref: "#/$defs/App" }, { type: "null" }] },
-				enabled: { oneOf: [{ type: "boolean" }, { type: "null" }] },
-			},
-			required: ["action"],
-			$defs: {
-				Action: {
-					oneOf: [
-						{ const: "open", type: "string" },
-						{ const: "run", type: "string" },
-					],
-				},
-				App: {
-					type: "object",
-					allOf: [{ properties: { cdp_url: { type: "string" } } }, { properties: { relay: { type: "boolean" } } }],
-				},
-			},
-		};
-		expect(
-			await parseToolArgs(composed, ["run", "--app.cdp-url", "http://localhost", "--app.relay", "--enabled"], {
-				cwd: "/",
-				stdin: "",
-			}),
-		).toEqual({ action: "run", app: { cdp_url: "http://localhost", relay: true }, enabled: true });
-	});
-
-	it("treats only the exact harness intent description as harness-owned", async () => {
-		const nearMiss = {
-			type: "object",
-			properties: {
-				i: { type: "string", description: "Short present-participating intent for this call." },
-				text: { type: "string" },
-			},
-			required: ["i", "text"],
-		};
-		expect(await parseToolArgs(nearMiss, ["one", "two"], { cwd: "/", stdin: "" })).toEqual({
-			i: "one",
-			text: "two",
-		});
-		const exact = {
-			type: "object",
-			properties: {
-				i: { type: "string", description: "Short present-participle intent for this call." },
-				text: { type: "string" },
-			},
-			required: ["i", "text"],
-		};
-		expect(await parseToolArgs(exact, ["hello"], { cwd: "/", stdin: "" })).toEqual({ text: "hello" });
+		await expect(pending).rejects.toMatchObject({ name: "AbortError", message: "tool argument read aborted" });
 	});
 });
 
 describe("tool command help and runner", () => {
+	const fixture: ToolCliDefinition = { name: "fixture", description: "Run fixture.", schema: intent(HARNESS_INTENT) };
+	const run = (argv: string[], host: ToolCliHost) => runToolCli({ name: "fixture", argv, cwd: "/", stdin: "" }, host);
+
 	it("renders the usage line, positional, boolean, and repeatable array from the schema", () => {
 		const help = renderToolHelp({
 			name: "fixture",
-			schema: {
-				type: "object",
-				properties: {
-					text: { type: "string", description: "Text to handle." },
-					force: { type: "boolean" },
-					tags: { type: "array", items: { type: "string", enum: ["one", "two"] } },
-				},
-				required: ["text"],
+			schema: obj({ text: { type: "string", description: "Text." }, force: bool, tags: enumArray }, ["text"]),
+		});
+		for (const line of [
+			"Usage:\n  fixture <text> [OPTIONS] [@FILE] [-]",
+			"  <text> <STRING>  Text.",
+			"--force / --no-force",
+			"--tags {one|two}...",
+		]) {
+			expect(help).toContain(line);
+		}
+	});
+
+	it("lists the fields of array items, which no flag spells out (#21045)", () => {
+		const item = obj(
+			{
+				name: { type: "string", description: "Item name." },
+				weight: { type: "number" },
+				meta: obj({ tag: { type: "string", enum: ["a", "b"] } }, ["tag"]),
+				parts: { type: "array", items: obj({ id: { type: "integer" } }, ["id"]) },
 			},
+			["name", "meta"],
+		);
+		const help = renderToolHelp({
+			name: "fixture",
+			schema: obj({ items: { type: "array", items: item, description: "Items." } }, ["items"]),
 		});
-		expect(help).toContain("Usage:\n  fixture <text> [OPTIONS] [@FILE] [-]");
-		expect(help).toContain("  <text> <STRING>  Text to handle.");
-		expect(help).toContain("--force / --no-force");
-		expect(help).toContain("--tags {one|two}...");
+		expect(help).toContain(
+			[
+				"  --items <JSON_OBJECT>...  Items.  (required)  (repeatable)",
+				"      .name <STRING>  Item name.  (required)",
+				"      .weight <NUMBER>",
+				"      .meta.tag {a|b}  (required)",
+				"      .parts <JSON_OBJECT>[]",
+				"      .parts[].id <INTEGER>  (required)",
+				"",
+			].join("\n"),
+		);
 	});
 
-	it("renders help from the live definition without invoking the command", async () => {
-		const { host, calls, definition } = createRunnerHost();
-		expect(await runToolCli({ name: "fixture", argv: ["--help"], cwd: "/", stdin: "" }, host)).toEqual({
-			stdout: renderToolHelp(definition),
-			stderr: "",
-			exitCode: 0,
-		});
-		expect(await runToolCli({ name: "fixture", argv: ["-h"], cwd: "/", stdin: "" }, host)).toEqual({
-			stdout: renderToolHelp(definition),
-			stderr: "",
-			exitCode: 0,
-		});
-		expect(calls).toEqual([]);
-	});
-
-	it("executes with parsed arguments and the injected protocol intent", async () => {
-		const { host, calls } = createRunnerHost();
-		const result = await runToolCli({ name: "fixture", argv: ["hello"], cwd: "/", stdin: "" }, host);
-		expect(result).toMatchObject({ exitCode: 0, stderr: "" });
-		expect(calls).toEqual([{ text: "hello", i: "Invoking fixture" }]);
-	});
-
-	it("reports missing required arguments with the command help hint", async () => {
-		const { host, calls } = createRunnerHost();
-		expect(await runToolCli({ name: "fixture", argv: [], cwd: "/", stdin: "" }, host)).toEqual({
-			stdout: "",
-			stderr: "fixture: missing required argument `text`\nfixture: run `fixture --help`\n",
-			exitCode: 2,
-		});
-		expect(calls).toEqual([]);
-	});
-
-	it("maps unknown flags to usage errors naming the command", async () => {
-		const { host, calls } = createRunnerHost();
-		expect(await runToolCli({ name: "fixture", argv: ["--bogus"], cwd: "/", stdin: "" }, host)).toEqual({
-			stdout: "",
-			stderr: "fixture: unknown flag `--bogus`\nfixture: run `fixture --help`\n",
-			exitCode: 2,
-		});
-		expect(calls).toEqual([]);
-	});
-
-	it("rejects help combined with invocation arguments", async () => {
-		const { host, calls } = createRunnerHost();
-		expect(await runToolCli({ name: "fixture", argv: ["hello", "--help"], cwd: "/", stdin: "" }, host)).toEqual({
-			stdout: "",
-			stderr: "fixture: --help cannot be combined with invocation arguments\n",
-			exitCode: 2,
-		});
-		expect(calls).toEqual([]);
-	});
-
-	it("maps lookup and execution failures to exit code 1", async () => {
-		const unknownHost: ToolCliHost = {
-			async definition() {
-				throw new Error("unknown command");
-			},
-			async call() {
-				return { stdout: "", stderr: "", exitCode: 0 };
+	const usage = (message: string) => ({ stdout: "", stderr: `fixture: ${message}\n`, exitCode: 2 });
+	const help = { stdout: renderToolHelp(fixture), stderr: "", exitCode: 0 };
+	it.each<[string[], ToolCliResult, Record<string, unknown>[]]>([
+		[["--help"], help, []],
+		[["-h"], help, []],
+		[[], usage("missing required argument `text`\nfixture: run `fixture --help`"), []],
+		[["--bogus"], usage("unknown flag `--bogus`\nfixture: run `fixture --help`"), []],
+		[["hello", "--help"], usage("--help cannot be combined with invocation arguments"), []],
+		// Executes with parsed arguments and the injected protocol intent.
+		[["hello"], { stdout: "ok\n", stderr: "", exitCode: 0 }, [{ text: "hello", i: "Invoking fixture" }]],
+	])("answers %j from the live definition", async (argv, expected, expectedCalls) => {
+		const calls: Record<string, unknown>[] = [];
+		const host: ToolCliHost = {
+			definition: async () => fixture,
+			call: async (_name, args) => {
+				calls.push(args);
+				return { stdout: "ok\n", stderr: "", exitCode: 0 };
 			},
 		};
-		expect(await runToolCli({ name: "fixture", argv: [], cwd: "/", stdin: "" }, unknownHost)).toEqual({
+		expect(await run(argv, host)).toEqual(expected);
+		expect(calls).toEqual(expectedCalls);
+	});
+
+	const failing = (stage: "definition" | "call", error: Error): ToolCliHost => ({
+		definition: async () => {
+			if (stage === "definition") throw error;
+			return { name: "fixture", schema: obj({}) };
+		},
+		call: async () => {
+			throw error;
+		},
+	});
+
+	it.each(["definition", "call"] as const)("maps a %s failure to exit code 1", async stage => {
+		expect(await run([], failing(stage, new Error("boom")))).toEqual({
 			stdout: "",
-			stderr: "fixture: unknown command\n",
-			exitCode: 1,
-		});
-		const failingHost: ToolCliHost = {
-			async definition(name) {
-				return { name, schema: { type: "object", properties: {} } };
-			},
-			async call() {
-				throw new Error("tool exploded");
-			},
-		};
-		expect(await runToolCli({ name: "fixture", argv: [], cwd: "/", stdin: "" }, failingHost)).toEqual({
-			stdout: "",
-			stderr: "fixture: tool exploded\n",
+			stderr: "fixture: boom\n",
 			exitCode: 1,
 		});
 	});
 
-	it("rethrows abort errors instead of reporting them", async () => {
-		const aborted = new DOMException("stopped", "AbortError");
-		const abortedHost: ToolCliHost = {
-			async definition() {
-				throw aborted;
-			},
-			async call() {
-				return { stdout: "", stderr: "", exitCode: 0 };
-			},
-		};
-		await expect(runToolCli({ name: "fixture", argv: [], cwd: "/", stdin: "" }, abortedHost)).rejects.toBe(aborted);
-
-		const toolAbort = new Error("interrupted");
-		toolAbort.name = "ToolAbortError";
-		const runningHost: ToolCliHost = {
-			async definition(name) {
-				return { name, schema: { type: "object", properties: {} } };
-			},
-			async call() {
-				throw toolAbort;
-			},
-		};
-		await expect(runToolCli({ name: "fixture", argv: [], cwd: "/", stdin: "" }, runningHost)).rejects.toBe(toolAbort);
+	it.each([
+		["definition", new DOMException("stopped", "AbortError")],
+		["call", Object.assign(new Error("interrupted"), { name: "ToolAbortError" })],
+	] as const)("rethrows an abort from %s", async (stage, error) => {
+		await expect(run([], failing(stage, error))).rejects.toBe(error);
 	});
 });

@@ -1,12 +1,8 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { browserHost, disposeBrowsers, serveHtml } from "../helpers/Ucodingagen6";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -87,126 +83,64 @@ zone.addEventListener("drop", event => {
 });
 </script>`;
 
-let tempDir = "";
-let site: Bun.Server<undefined> | undefined;
-let url = "";
-
-function makeSession(): ToolSession {
-	return {
-		cwd: tempDir,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-}
-
-beforeAll(async () => {
-	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-upload-"));
-	await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
-	site = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch: request =>
-			new Response(new URL(request.url).pathname === "/navigating" ? navigatingHtml : html, {
-				headers: { "content-type": "text/html" },
-			}),
-	});
-	url = `http://127.0.0.1:${site.port}/`;
-});
+const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-upload-"));
+await Bun.write(path.join(tempDir, "alpha.txt"), "alpha");
+const { server, url } = serveHtml({ "/navigating": navigatingHtml, "*": html });
 
 afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
-	site?.stop(true);
-	if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
+	await disposeBrowsers();
+	server.stop(true);
+	await fs.rm(tempDir, { recursive: true, force: true });
 });
+
+/** Opens a fresh tab on `pageUrl`, runs `code` in it, and returns the run's value. */
+async function runOnPage(pageUrl: string, code: string): Promise<unknown> {
+	const { invoke, run } = browserHost(tempDir);
+	const name = `upload-${crypto.randomUUID()}`;
+	await invoke({ action: "open", name, url: pageUrl });
+	try {
+		return await run(name, code, { timeout: 15 });
+	} finally {
+		await invoke({ action: "close", name, kill: true }).catch(() => undefined);
+	}
+}
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile", () => {
 	test("fails when the target neither opens a chooser nor accepts a drop", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-upload-inert" };
-		const name = `upload-${crypto.randomUUID()}`;
-		await prelude.invoke({ action: "open", name, url }, context);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name,
-					timeout: 15,
-					code: `const errors = [];
+		const { errors, log } = (await runOnPage(
+			url,
+			`const errors = [];
 for (const selector of ["#drop", "#items", "#awaited", "#delegated", "#rerendered", "#captured", "#inert"]) {
 	try { await tab.uploadFile(selector, "alpha.txt"); errors.push(null); }
 	catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
 }
 return { errors, log: await tab.evaluate(() => window.log) };`,
-				},
-				context,
-			);
-			const details = result.details;
-			if (!details || typeof details !== "object" || !("value" in details)) throw new Error("run returned no value");
-			// `run` details carry the cell's return value untyped.
-			const { errors, log } = details.value as { errors: (string | null)[]; log: unknown[] };
-			expect(errors).toEqual([
-				null,
-				null,
-				null,
-				null,
-				null,
-				null,
-				expect.stringContaining("nothing on the page took the dropped files"),
-			]);
-			// The inert element and the document saw the drag events but did not take the drop's files; the inert
-			// element's deferred dragover read settles before the drop.
-			expect(log).toEqual([
-				{ id: "drop", names: ["alpha.txt"] },
-				{ id: "items", names: ["alpha.txt"] },
-				{ id: "awaited", names: ["alpha.txt"] },
-				{ id: "delegated", names: ["alpha.txt"] },
-				{ id: "rerendered", names: ["alpha.txt"] },
-				{ id: "captured", names: ["alpha.txt"] },
-				{ id: "inert-dragenter", items: 1 },
-				{ id: "inert-dragover", items: 1 },
-				{ id: "inert", names: [] },
-			]);
-		} finally {
-			await prelude.invoke({ action: "close", name, kill: true }, context).catch(() => undefined);
-		}
+		)) as { errors: (string | null)[]; log: unknown[] };
+		expect(errors).toEqual([
+			...Array(6).fill(null),
+			expect.stringContaining("nothing on the page took the dropped files"),
+		]);
+		// The inert element and the document saw the drag events but did not take the drop's files; the inert
+		// element's deferred dragover read settles before the drop.
+		expect(log).toEqual([
+			...["drop", "items", "awaited", "delegated", "rerendered", "captured"].map(id => ({
+				id,
+				names: ["alpha.txt"],
+			})),
+			{ id: "inert-dragenter", items: 1 },
+			{ id: "inert-dragover", items: 1 },
+			{ id: "inert", names: [] },
+		]);
 	}, 60_000);
 
 	test("succeeds when the drop zone reads the files and navigates before the drop settles", async () => {
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
-		const context = { session, toolCallId: "browser-upload-navigating" };
-		const name = `upload-${crypto.randomUUID()}`;
-		await prelude.invoke({ action: "open", name, url: `${url}navigating` }, context);
-		try {
-			const result = await prelude.invoke(
-				{
-					action: "run",
-					name,
-					timeout: 15,
-					code: `let error = null;
+		const result = await runOnPage(
+			`${url}navigating`,
+			`let error = null;
 try { await tab.uploadFile("#zone", "alpha.txt"); } catch (caught) { error = caught instanceof Error ? caught.message : String(caught); }
 await tab.page.waitForFunction(() => location.href === "about:blank", { timeout: 5000 });
 return { error };`,
-				},
-				context,
-			);
-			const details = result.details;
-			if (!details || typeof details !== "object" || !("value" in details)) throw new Error("run returned no value");
-			expect(details.value).toEqual({ error: null });
-		} finally {
-			await prelude.invoke({ action: "close", name, kill: true }, context).catch(() => undefined);
-		}
+		);
+		expect(result).toEqual({ error: null });
 	}, 60_000);
 });

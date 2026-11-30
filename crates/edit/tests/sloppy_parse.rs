@@ -380,18 +380,35 @@ async fn a_plain_find_without_an_action_rejects_the_whole_call_before_writes() {
 	workspace.write("a.ts", content);
 	workspace.write("b.ts", "one();\n");
 	let writer = DiskWriter::default();
-	for input in [
+	for (input, culprit) in [
 		// Exact context, a plausible near-match, and purported old/new text.
-		"*** Edit File: a.ts\n*** Find\nconst result = computeValue();\nreport(result);",
-		"*** Edit File: a.ts\n*** Find all\nconst result = computeValues();",
-		"*** Edit File: a.ts\n*** Find\nreport(result);\nreport(other);",
+		("*** Edit File: a.ts\n*** Find\nconst result = computeValue();\nreport(result);", "1 of 1"),
+		("*** Edit File: a.ts\n*** Find all\nconst result = computeValues();", "1 of 1"),
+		("*** Edit File: a.ts\n*** Find\nreport(result);\nreport(other);", "1 of 1"),
 		// Earlier completed work (including another file) cannot be staged.
-		"*** Edit File: b.ts\n*** Find\none();\n*** Replace\ntwo();\n*** Edit File: a.ts\n*** \
-		 Find\nconst result = computeValue();",
-		// The next Find cannot stand in for a missing action, even if empty.
-		"*** Edit File: a.ts\n*** Find\n*** Find\nreport(result);\n*** Replace\nlog(result);",
-		"*** Edit File: a.ts\n*** Find\nreport(result);\n*** Edit File: b.ts\n*** Find\none();\n*** \
-		 Replace\ntwo();",
+		(
+			"*** Edit File: b.ts\n*** Find\none();\n*** Replace\ntwo();\n*** Edit File: a.ts\n*** \
+			 Find\nconst result = computeValue();",
+			"2 of 2",
+		),
+		(
+			"*** Edit File: a.ts\n*** Find\nreport(result);\n*** Edit File: b.ts\n*** \
+			 Find\none();\n*** Replace\ntwo();",
+			"1 of 2",
+		),
+		// `*** End Patch` only excuses a stray Find in a file with other
+		// operations.
+		(
+			"*** Edit File: b.ts\n*** Find\none();\n*** Replace\ntwo();\n*** Edit File: a.ts\n*** \
+			 Find\nreport(result);\n*** End Patch",
+			"2 of 2",
+		),
+		// An end marker before the action does not close the Find.
+		(
+			"*** Edit File: a.ts\n*** Find\nreport(result);\n*** End Patch\n*** \
+			 Replace\nlog(result);\n*** End Patch",
+			"1 of 1",
+		),
 	] {
 		let error = workspace
 			.apply_raw(input, &writer)
@@ -399,6 +416,7 @@ async fn a_plain_find_without_an_action_rejects_the_whole_call_before_writes() {
 			.unwrap_err()
 			.to_string();
 		assert!(error.contains("Send one complete pair"), "{error}");
+		assert!(error.contains(&format!("*** Find {culprit} in this edit")), "{error}");
 		assert!(!error.contains("computeValue") && !error.contains("report("), "{error}");
 		assert!(writer.requests.lock().is_empty());
 		assert_eq!(workspace.read("a.ts").as_deref(), Some(content));
@@ -406,10 +424,76 @@ async fn a_plain_find_without_an_action_rejects_the_whole_call_before_writes() {
 	}
 }
 
+#[tokio::test]
+async fn a_stray_find_closed_by_end_patch_is_ignored_with_a_warning() {
+	for header in ["*** Edit File: a.ts", "*** Begin Patch\n*** Update File: a.ts"] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", "const result = computeValue();\nreport(result);\n");
+		let input = format!(
+			"{header}\n*** Find\nreport(result);\n*** Replace\nlog(result);\n*** \
+			 Find\nreport(other);\n*** End Patch"
+		);
+		let outcome = workspace
+			.apply_raw(&input, &DiskWriter::default())
+			.await
+			.unwrap();
+		assert_eq!(
+			workspace.read("a.ts").as_deref(),
+			Some("const result = computeValue();\nlog(result);\n")
+		);
+		assert!(
+			outcome
+				.text
+				.contains("Warnings:\nIgnored the last *** Find"),
+			"{}",
+			outcome.text
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_find_without_an_action_is_dropped_alone_when_its_file_has_other_operations() {
+	for (input, culprit) in [
+		(
+			"*** Edit File: a.ts\n*** Find\nreport(other);\n*** Find\nreport(result);\n*** \
+			 Replace\nlog(result);",
+			"1 of 2",
+		),
+		(
+			"*** Edit File: a.ts\n*** Find\n*** Find\nreport(result);\n*** Replace\nlog(result);",
+			"1 of 2",
+		),
+		(
+			"*** Edit File: a.ts\n*** Find\nreport(result);\n*** Replace\nlog(result);\n*** \
+			 Find\nreport(other);",
+			"2 of 2",
+		),
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", "const result = computeValue();\nreport(result);\n");
+		let outcome = workspace
+			.apply_raw(input, &DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{input}: {error}"));
+		assert_eq!(
+			workspace.read("a.ts").as_deref(),
+			Some("const result = computeValue();\nlog(result);\n")
+		);
+		assert!(
+			outcome
+				.text
+				.contains(&format!("Ignored *** Find {culprit}: it has no *** Replace")),
+			"{}",
+			outcome.text
+		);
+	}
+}
+
 #[test]
-fn an_incomplete_find_is_reported_by_both_normalization_and_inline_extraction() {
+fn an_incomplete_find_is_dropped_by_normalization_and_kept_by_inline_extraction() {
 	let input = "*** Edit File: a.ts\n*** Find\nold\n*** Replace\nnew\n*** Find\ncontext";
-	assert!(message(input, "old\ncontext\n").contains("Send one complete pair"));
+	let sections = split_sloppy_sections(input).unwrap();
+	assert!(sections[0].warnings[0].starts_with("Ignored *** Find 2 of 2"), "{sections:?}");
 	let regions = extract_inline_sloppy_regions(input);
 	assert_eq!(regions.len(), 1);
 	assert_eq!(regions[0].payload, input);
@@ -488,7 +572,6 @@ fn a_structural_header_requires_a_supported_action_and_one_literal_selector() {
 		("*** Insert Before Block: first\nnew", "for insertion use *** Find"),
 		("*** Insert Block: first\nnew", "for insertion use *** Find"),
 		("*** Replace Block: first\nnew\n*** Insert After\nnew", "already names its action"),
-		("*** Replace Block: first\n*** Find\nx\n*** Replace\ny", "nonempty replacement body"),
 	] {
 		let input = format!("*** Edit File: a.ts\n{body}");
 		assert!(message(&input, "").contains(diagnostic), "{input}");

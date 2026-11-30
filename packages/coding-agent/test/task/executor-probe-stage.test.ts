@@ -8,44 +8,24 @@
  * widget source).
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as probeModule from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 import { runSubprocess, type SubagentToolResult } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import { childSessionDefaults, executorOptions, mockCreateAgentSession, sessionEvents } from "../helpers/Ucodingagen10";
 
 const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 
 /** A session double that replays `script` from `prompt()`; the executor reads only this subset. */
 function scriptedSession(script: (emit: (event: AgentSessionEvent) => void) => Promise<void>): AgentSession {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
-	const emit = (event: AgentSessionEvent) => {
-		for (const listener of listeners.slice()) listener(event);
-	};
+	const { emit, subscribe } = sessionEvents();
 	let aborted = false;
 	const session = {
-		...createSessionDefaults(),
-		state: { messages: [] },
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
-		getActiveToolNames: () => ["bash", "yield"],
-		getEnabledToolNames: () => ["bash", "yield"],
-		getToolByName: () => undefined,
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
+		...childSessionDefaults(["bash", "yield"]),
+		subscribe,
 		prompt: async () => {
 			await script(emit);
 			return true;
@@ -105,22 +85,19 @@ describe("executor completion-probe stage and tool results", () => {
 			// A probe that was in flight when the yield landed.
 			onEstimate?.({ percent: 55, stage: "stale step", watch: "tok_s in bg_1 pipe:1" }, 0.02);
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({ session } as CreateAgentSessionResult);
+		mockCreateAgentSession(session);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: "bench the decoder",
-			description: "probe stage",
-			index: 0,
-			id: `probe-stage-${Math.random().toString(36).slice(2)}`,
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as ModelRegistry,
-			enableLsp: false,
-			eventBus: new EventBus(),
-			onProgress: progress => snapshots.push({ ...progress, recentTools: progress.recentTools.slice() }),
-			onToolResult: entry => toolResults.push(entry),
-		});
+		const result = await runSubprocess(
+			executorOptions("probe-stage", {
+				agent,
+				task: "bench the decoder",
+				description: "probe stage",
+				settings: Settings.isolated(),
+				eventBus: new EventBus(),
+				onProgress: progress => snapshots.push({ ...progress, recentTools: progress.recentTools.slice() }),
+				onToolResult: entry => toolResults.push(entry),
+			}),
+		);
 
 		expect(result.exitCode).toBe(0);
 		const probed = snapshots.find(progress => progress.stage !== undefined);

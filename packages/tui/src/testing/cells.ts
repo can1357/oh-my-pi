@@ -293,7 +293,9 @@ function inkless(cell: Cell): boolean {
 	return cell.ch === " " && cell.underline === 0 && !cell.strike && !cell.overline && !cell.inverse;
 }
 
-function sameCell(a: Cell, b: Cell): boolean {
+/** Whether two cells look the same on screen (inkless cells compare only background and link); a missing cell matches only another missing one. Shared by the parity checks and the deviation report. */
+export function sameCell(a: Cell | undefined, b: Cell | undefined): boolean {
+	if (!a || !b) return a === b;
 	if (inkless(a) && inkless(b)) return a.bg === b.bg && a.link === b.link;
 	return (
 		a.ch === b.ch &&
@@ -337,7 +339,7 @@ export function firstCellDiff(expectedRows: readonly string[], actualRows: reado
 		for (let col = 0; col < cols; col++) {
 			const a = want[col];
 			const b = got[col];
-			if (a && b && sameCell(a, b)) continue;
+			if (sameCell(a, b)) continue;
 			const describe = (cell: Cell | undefined): string =>
 				cell ? `${JSON.stringify(cell.ch)} ${describeStyle(cell)}` : "nothing";
 			return [
