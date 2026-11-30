@@ -411,7 +411,25 @@ describe("retry fallback kind-role validation", () => {
 		expect(fullCatalogReads).toBe(1);
 	});
 
-	it("accepts a retired selector key when every migration step resolves", () => {
+	it("accepts a retired selector key when every migration step resolves to its model", () => {
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(
+			Settings.isolated({
+				"retry.fallbackChains": {
+					"retired-provider/openai/gpt-4o-mini": ["openai/gpt-4o-mini"],
+				},
+			}),
+			registry,
+			warning => warnings.push(warning),
+		);
+
+		expect(warnings).toEqual([]);
+	});
+
+	it("warns on a retired selector key whose entry names a different model", () => {
+		// Resume migrates only to the same model, so this key restores nothing; the
+		// unknown-model warning stays, as it read before migration keys existed.
 		const warnings: string[] = [];
 
 		validateRetryFallbackChains(
@@ -424,7 +442,7 @@ describe("retry fallback kind-role validation", () => {
 			warning => warnings.push(warning),
 		);
 
-		expect(warnings).toEqual([]);
+		expect(warnings).toContain("retry.fallbackChains key references unknown model: retired-provider/retired-model");
 	});
 
 	it("accepts a retired selector key whose provider-wildcard entry names its model", () => {

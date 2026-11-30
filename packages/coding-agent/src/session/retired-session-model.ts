@@ -5,14 +5,15 @@ import {
 	sessionModelDiscoveryProviders,
 } from "../config/model-resolver";
 import type { ModelRegistry } from "../config/model-registry";
-import { splitUpstreamRouting } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	findRetryFallbackCandidates,
+	isMigrationToSameModel,
 	isRetryFallbackModelKey,
 	isRetryFallbackWildcardKey,
-	parseRetryFallbackSelector,
+	type MigrationSource,
+	parseMigrationSource,
 	type RetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 } from "./retry-fallback-chains";
@@ -44,8 +45,8 @@ function retiredSelectorChain(
 	modelRegistry: ModelRegistry,
 	settings: Settings,
 	selector: string,
-): { saved: SavedModel; entries: RetryFallbackSelector[] } | undefined {
-	const saved = parseSavedModel(selector, modelRegistry);
+): { saved: MigrationSource; entries: RetryFallbackSelector[] } | undefined {
+	const saved = parseMigrationSource(selector, modelRegistry);
 	if (!saved || modelRegistry.isKnownProvider(saved.provider)) return undefined;
 	const context = {
 		chains: cfgRetryFallbackChains.get(settings),
@@ -60,41 +61,6 @@ function retiredSelectorChain(
 		saved,
 		entries: findRetryFallbackCandidates(context, chainKey, selector, undefined, { allowMissingPrimary: true }),
 	};
-}
-
-/** A saved selector as the model it names. */
-interface SavedModel {
-	provider: string;
-	/** The ids it may name its model by: as written, and with a routing pin read off. */
-	ids: readonly string[];
-	thinkingLevel: ConfiguredThinkingLevel | undefined;
-}
-
-/**
- * A routing pin (`z-ai/glm-4.7@cerebras`, before or after a thinking suffix) picks
- * the model's upstream, not another model, so the saved selector also names its
- * model by the id it has with the pin read off, as the session-model resolver reads
- * one. A literal id that holds an `@` keeps its id as written.
- */
-function parseSavedModel(selector: string, modelRegistry: ModelRegistry): SavedModel | undefined {
-	const saved = parseRetryFallbackSelector(selector, modelRegistry);
-	if (!saved) return undefined;
-	const routing = splitUpstreamRouting(selector.trim());
-	const unpinned = routing && parseRetryFallbackSelector(routing.base, modelRegistry);
-	return {
-		provider: saved.provider,
-		ids: unpinned ? [saved.id, unpinned.id] : [saved.id],
-		thinkingLevel: saved.thinkingLevel ?? unpinned?.thinkingLevel,
-	};
-}
-
-/**
- * Whether `model` is the saved selector's model under another provider. A saved
- * id matches the model's own id, or names the model's provider ahead of it, as a
- * gateway that listed `openai/gpt-4o-mini` does for `openai`'s `gpt-4o-mini`.
- */
-function isSameModel(saved: SavedModel, model: Model): boolean {
-	return saved.ids.some(id => id === model.id || id === `${model.provider}/${model.id}`);
 }
 
 /**
@@ -150,7 +116,7 @@ export async function resolveSavedSessionModel(
 		if (!chain) continue;
 		for (const entry of chain.entries) {
 			const restored = resolveSessionModelSelector(modelRegistry, entry.raw);
-			if (!restored || !isSameModel(chain.saved, restored.model)) continue;
+			if (!restored || !isMigrationToSameModel(chain.saved, restored.model)) continue;
 			return {
 				kind: "restored",
 				index,

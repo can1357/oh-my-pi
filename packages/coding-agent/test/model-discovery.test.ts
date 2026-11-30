@@ -421,7 +421,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 		await registry.refreshProvider("anthropic", "online");
 		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
-		expect(registry.find("anthropic", "anthropic/claude-proxy-model")).toBeUndefined();
+		expect(registry.find("anthropic", "anthropic/claude-proxy-model")?.id).toBe("claude-proxy-model");
 		expect(providerIds(registry, "anthropic").filter(id => id.startsWith("anthropic/"))).toEqual([]);
 	});
 
@@ -455,7 +455,29 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(model?.input).toEqual(bundled?.input);
 		// Requests still carry the id the gateway listed.
 		expect(model?.requestModelId).toBe("anthropic/claude-sonnet-4-5");
-		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")).toBeUndefined();
+		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")?.id).toBe("claude-sonnet-4-5");
+	});
+
+	test("resolves a selector saved doubled under the old behaviour to the model the gateway lists", async () => {
+		// Before the own-prefix rule, a gateway's `anthropic/claude-sonnet-4-5` listing was the
+		// row `anthropic/claude-sonnet-4-5`, saved as `anthropic/anthropic/claude-sonnet-4-5`.
+		// That saved selector still names the model, sent under the id the gateway lists.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: "anthropic/claude-sonnet-4-5" }] });
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const saved = registry.find("anthropic", "anthropic/claude-sonnet-4-5");
+		expect(saved?.requestModelId ?? saved?.id).toBe("anthropic/claude-sonnet-4-5");
 	});
 
 	test.each([
@@ -579,7 +601,8 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(model?.input).toEqual(["text"]);
 		expect(model?.reasoning).toBe(false);
 		expect(model?.name).toBe(bundled?.name);
-		expect(registry.find("coralbricks", "coralbricks/deepseek-v4.1-flash-fast")).toBeUndefined();
+		const doubled = registry.find("coralbricks", "coralbricks/deepseek-v4.1-flash-fast");
+		expect(doubled?.id).toBe("deepseek-v4.1-flash-fast");
 	});
 
 	test.each([
@@ -626,7 +649,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const model = prefixed.find(provider, id);
 		if (input) expect(model?.input.join(",")).toBe(input);
 		expect(model?.requestModelId).toBe(listed);
-		expect(prefixed.find(provider, listed)).toBeUndefined();
+		expect(prefixed.find(provider, listed)?.id).toBe(id);
 
 		// Control: the bare listing at the same gateway maps to the same row.
 		const bare = roster(id);
@@ -823,7 +846,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 			await registry.refreshProvider("google", "online");
 			expect(registry.find("google", "gemini-2.5-pro")?.requestModelId).toBe(wire);
-			expect(registry.find("google", "google/gemini-2.5-pro")).toBeUndefined();
+			expect(registry.find("google", "google/gemini-2.5-pro")?.id).toBe("gemini-2.5-pro");
 		},
 	);
 
@@ -855,7 +878,7 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.refreshProvider("anthropic", "online");
 		const model = registry.find("anthropic", "claude-opus-5-5");
 		expect(model?.input).toContain("image");
-		expect(registry.find("anthropic", "anthropic/claude-opus-5-5")).toBeUndefined();
+		expect(registry.find("anthropic", "anthropic/claude-opus-5-5")?.id).toBe("claude-opus-5-5");
 	});
 
 	test("a polluted bare-id cache does not load when the built-in provider is redirected", async () => {

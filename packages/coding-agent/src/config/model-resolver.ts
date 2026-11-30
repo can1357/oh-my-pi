@@ -599,6 +599,15 @@ export function resolveProviderModelReference(
 		return exact;
 	}
 
+	// Kept for selectors saved while discovery doubled a gateway's listing under the
+	// provider's own prefix (`anthropic/anthropic/claude-x`): discovery now lists that
+	// model under its bare id and sends the listed id, so the doubled selector names it.
+	const ownPrefix = `${normalizedProvider}/`;
+	if (normalizedModelId.startsWith(ownPrefix)) {
+		const undoubled = index.get(`${normalizedProvider}\u0000${normalizedModelId.slice(ownPrefix.length)}`);
+		if (undoubled) return undoubled;
+	}
+
 	// Retired effort-tier variant ids resolve to their collapsed logical
 	// model: hand-table aliases first, then the `X-thinking` → `X` grammar
 	// for auto-derived pairs. Exact lookup above always wins while raw is live.
