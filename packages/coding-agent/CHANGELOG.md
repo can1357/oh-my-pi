@@ -12,6 +12,7 @@
   including faithful native and in-band tool guidance, MCP server instructions,
   opaque secret-token guidance, and cold-revival behavior
   ([#6548](https://github.com/can1357/oh-my-pi/pull/6548) by [@dexhunter](https://github.com/dexhunter)).
+- `/schedule <when> <prompt>` sends a prompt later: after a duration (`2h30m`), at a clock time (`14:05`), or once your provider's usage limit resets (`reset`). `/schedule` lists scheduled prompts, `/schedule cancel <id>|all` cancels them, and the status line counts down to the next one. Scheduled prompts survive quitting and resuming the session.
 - `omp mv <source> <destination>` moves a folder on the same filesystem together with its OMP sessions, saved prompts, and recaps. Close sessions in the folder before moving it.
 - `omp toks` now shows Gemma 3 and Gemma 4 E4B text counts for comparison with supported Gemini models.
 - `omp toks` now reports an offline Gemini 4 text count.
@@ -46,11 +47,14 @@
 
 ### Fixed
 
+- In Tern on a phone, which shows no tray, All agents opens the agent hub again.
 - The model picker's chart places each model at the Int and speed of the row its point selects, so another provider's stale score no longer shows a higher Int than that row.
 - The `browser.freezeOnTurnEnd` description and the browser docs no longer claim idle WebKit tabs draw nothing: they keep animating until closed or reaped by `browser.idleCloseSec` ([#21098](https://github.com/can1357/oh-my-pi/issues/21098)).
 - Moving the selection in `/extensions` no longer lags on the ALL tab when the project has tool files ([#21101](https://github.com/can1357/oh-my-pi/issues/21101))
+- `web_search` on Parallel no longer drops results inside a `site:` path (such as `site:openai.com/index`) when results from elsewhere on the domain come first, and an engine whose results all fall outside the `site:`/`inurl:` scope is now named in the fallback note and `details.failures` when a later engine answers ([#21082](https://github.com/can1357/oh-my-pi/issues/21082)).
 - Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session ([#21030](https://github.com/can1357/oh-my-pi/pull/21030) by [@sjawhar](https://github.com/sjawhar)).
 - The status line's `time`/`time_spent` segments tick from startup under a saved built-in preset, and switching to a preset that shows `pr` fills the pull request segment right away instead of leaving it empty until the next git event ([#20911](https://github.com/can1357/oh-my-pi/issues/20911), [#21014](https://github.com/can1357/oh-my-pi/pull/21014) by [@hyeonggyu](https://github.com/hyeonggyu)).
+- A handshake-era Streamable HTTP MCP server whose GET listener answers `200` without an SSE body, or closes its SSE stream, no longer fails with `Transport not connected` ([#21079](https://github.com/can1357/oh-my-pi/issues/21079))
 - The shell's `fd` no longer holds memory for every file it walks past while searching a large tree ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
 - A long `fd`, `grep` or other in-process shell utility no longer stalls later bash calls and other native tools, and `fd … | head` ends as soon as `head` has its lines ([#21050](https://github.com/can1357/oh-my-pi/issues/21050))
 - Extension `tool_call` and `tool_result` events for a tool run as a command inside `bash` now carry the `bash` call's id as `parentToolCallId` ([#21045](https://github.com/can1357/oh-my-pi/issues/21045))
@@ -82,6 +86,7 @@
 - In Tern, Copy message on a sent prompt copies its images too: pasted into another omp composer, they attach again instead of leaving `[Image #1, …]` markers.
 - Service logs (`o2ctl services logs`, `read proc://<name>`, `omp ps logs`), `notify` lines and `ready.log` matches now read a line the service redrew in place (progress bars, spinners) once, in its last state, instead of piling every redraw and escape sequence onto one line.
 - CPU profiles in `/debug` performance reports and `omp debug profile` now cover the whole capture and show idle time as `(idle)`. Before, they kept only the last fraction of a second, charged idle gaps to whichever function ran next, and stopped the event-loop watchdog's sampler for the rest of the session.
+- After a rewind, a subagent from before the rewind that is revived (for example by an IRC message) stays in the Agent Hub, running or killed, and its transcript can be opened again.
 - Two-row tables whose row names only mention words like "new" or "previous" in passing (commit summaries, for example) no longer get an auto-drawn comparison chart.
 - `edit`: a `*** Replace Block:` with no body, followed by another operation or `*** End Patch`, now deletes the block instead of failing the whole edit.
 - Large command outputs full of lines ending in `{` or `[` (code, logs, unbalanced text) no longer stall while their JSON blocks are compacted.
