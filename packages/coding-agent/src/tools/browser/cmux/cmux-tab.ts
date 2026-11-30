@@ -52,7 +52,7 @@ import type {
 	NetworkRouteDescription,
 	NetworkRouteOptions,
 } from "../network";
-import { matchesRequest, normalizeLimit, urlMatcher } from "../network";
+import { matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
 import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
 import { normalizeSelectOptions, type SelectOptionInput } from "../select-options";
 import { readStorageInPage } from "../storage-state";
@@ -2496,8 +2496,8 @@ function cmuxRequestRecord(record: CmuxResponseRecord): NetworkRequestRecord {
 		status: record.status,
 		ok: record.status >= 200 && record.status < 300,
 		durationMs: record.durationMs,
-		requestHeaders: { ...record.requestHeaders },
-		responseHeaders: { ...record.headers },
+		requestHeaders: redactCredentialHeaders(record.requestHeaders),
+		responseHeaders: redactCredentialHeaders(record.headers),
 		sizes: { requestBody: 0, responseBody: Buffer.byteLength(record.body) },
 	};
 }
