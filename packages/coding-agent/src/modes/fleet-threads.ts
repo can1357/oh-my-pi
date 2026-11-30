@@ -29,7 +29,7 @@ import {
 	type FleetView,
 } from "../ui/fleet/types";
 import type { ToolCall } from "../ui/transcript/tool-block";
-import { trayAgentDetail } from "./tray";
+import { plainLine, trayAgentDetail } from "./tray";
 
 /** Output lines an unfolded agent shows. */
 const THREAD_OUT_LINES = 4;
@@ -85,13 +85,25 @@ function settledStatus(job: AsyncJob): FleetReceiptDetails["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 }
 
-/** The last non-blank line of `text`, as one plain line. */
-function lastLine(text: string | undefined): string {
-	const lines = sanitizeText(text ?? "")
-		.split("\n")
-		.map(line => line.trim())
-		.filter(Boolean);
-	return lines.at(-1) ?? "";
+/** A markdown heading (`## Files changed`): a section's name, not what was done. */
+const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
+
+/**
+ * The lines inside the first of `tags` that holds text in a task result's
+ * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
+ * `text` is no envelope.
+ */
+function envelope(text: string, tags: readonly string[]): string[] {
+	for (const tag of tags) {
+		const body = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`).exec(text)?.[1];
+		if (body?.trim()) return body.split("\n");
+	}
+	return [];
+}
+
+/** What a receipt says of `lines` (an agent's report): its first line that says something and is no heading, plainly. */
+function summaryLine(lines: readonly string[]): string {
+	return plainLine(lines.filter(line => !HEADING_LINE.test(line))) || plainLine(lines);
 }
 
 /** Whether `details` (a task call's result) spawned agent `id` at its top level. */
@@ -381,11 +393,13 @@ export class FleetThreads implements FleetView {
 		else if (session?.status === "aborted") status = "stopped";
 		const tally = this.#tallyEdits(agent);
 		const why = this.#agentItem(agent)?.why ?? "";
-		const output = session?.progress?.recentOutput.at(-1);
+		// Its report leads with what it did; the newest output lines (newest first) stand in without one.
+		const text = sanitizeText(job.resultText ?? job.errorText ?? "");
+		const report = envelope(text, ["output", "preview"]);
 		const summary =
 			status === "failed"
-				? why || lastLine(job.errorText) || lastLine(job.resultText)
-				: lastLine(output) || lastLine(job.resultText) || lastLine(job.errorText);
+				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
+				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
 		const details: FleetReceiptDetails = {
 			fleetId: `receipt:${job.id}:${++this.#seq}`,
 			ref: agent,
@@ -397,6 +411,11 @@ export class FleetThreads implements FleetView {
 			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
 			summary: summary.length > 240 ? `${summary.slice(0, 239)}…` : summary,
 		};
+		// The next run's receipt counts its own edits.
+		if (tally) {
+			tally.added = 0;
+			tally.removed = 0;
+		}
 		this.#host.record({ customType: FLEET_RECEIPT_MESSAGE_TYPE, content: receiptText(details), details });
 	}
 }

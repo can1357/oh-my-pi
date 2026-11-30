@@ -130,10 +130,10 @@ pub(crate) fn contraction_end<U: Unit>(units: &[U], pos: usize) -> usize {
 	}
 }
 
-/// `\p{N}{1,3}` at `pos`.
-pub(crate) fn digits_end<U: Unit>(units: &[U], pos: usize) -> Option<usize> {
+/// `\p{N}{1,max}` at `pos`.
+pub(crate) fn digits_end<U: Unit>(units: &[U], pos: usize, max: usize) -> Option<usize> {
 	let mut i = pos;
-	for _ in 0..3 {
+	for _ in 0..max {
 		match decode_at(units, i) {
 			Some((c, n)) if cls::is_number(c) => i += n,
 			_ => break,
