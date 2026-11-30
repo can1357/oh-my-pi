@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Custom themes without the `btwMode` color load again; it now falls back to `accent`.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
