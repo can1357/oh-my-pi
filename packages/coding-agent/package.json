@@ -569,7 +569,8 @@
 		"@opentelemetry/sdk-metrics": "catalog:",
 		"@opentelemetry/sdk-trace": "catalog:",
 		"axe-core": "4.14.1",
-		"puppeteer-core": "catalog:"
+		"puppeteer-core": "catalog:",
+		"yaml": "catalog:"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:"
