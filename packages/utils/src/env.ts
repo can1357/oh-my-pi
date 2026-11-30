@@ -113,6 +113,9 @@ function expandDotenvValues(values: Record<string, string>, env: Record<string, 
 	return expanded;
 }
 
+/** Mode and mode-local dotenv file names Bun loads when `NODE_ENV` is unset. */
+const [, fallbackModeName, , fallbackModeLocalName] = dotenvFileNames(undefined);
+
 function filterChildShellEnvInternal(
 	env: Record<string, string | undefined>,
 	cwd: string,
@@ -135,7 +138,6 @@ function filterChildShellEnvInternal(
 	};
 	let fallbackLaunchEnv: Record<string, string> | undefined;
 	let expandedFallbackLaunchEnv: Record<string, string> | undefined;
-	const [, fallbackModeName, , fallbackModeLocalName] = dotenvFileNames(undefined);
 	if (!runtimeLaunchEnvValues && nodeEnvName !== fallbackModeName) {
 		const fallbackModeEnv = parseEnvFile(path.join(cwd, fallbackModeName));
 		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, fallbackModeLocalName));

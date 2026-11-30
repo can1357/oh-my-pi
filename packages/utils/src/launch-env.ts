@@ -93,10 +93,18 @@ export function dotenvFileNames(
  * launch snapshot `NODE_ENV` may itself come from dotenv, so the default
  * `development` mode files are checked as well.
  */
-export function dotenvDefinesKey(cwd: string, key: string, nodeEnv: string | undefined): boolean {
+export function dotenvDefinesKey(
+	cwd: string,
+	key: string,
+	nodeEnv: string | undefined,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	// Windows environment names are case-insensitive, so `omp_resume_prefix` in a dotenv file sets `OMP_RESUME_PREFIX`.
+	const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+	const wanted = fold(key);
 	const names = new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
 	for (const name of names) {
-		if (key in parseEnvFile(path.join(cwd, name))) return true;
+		if (Object.keys(parseEnvFile(path.join(cwd, name))).some(k => fold(k) === wanted)) return true;
 	}
 	return false;
 }

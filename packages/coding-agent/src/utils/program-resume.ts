@@ -153,7 +153,7 @@ export function initProgramResume(source: ProgramResumeSource): void {
 	captureProgramResumeToken();
 	// No-op after the CLI's startup capture. A host that never ran cli.ts has already had pi-utils/env load dotenv
 	// files into process.env, so only the exec-time procfs snapshot (Linux) can tell the launcher's value apart.
-	captureProgramResumePrefix(() => readLaunchEnv({ snapshot: false }), { requireLaunchEnv: true });
+	captureProgramResumePrefix(() => readLaunchEnv({ snapshot: false }) ?? new Map());
 	runtime.source = source;
 	runtime.disposed = false;
 	runtime.reportedKey = undefined;

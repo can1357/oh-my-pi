@@ -205,6 +205,11 @@ describe("InteractiveMode restart", () => {
 		}
 	});
 
+	it("passes no explicit env to the spawn fallback when nothing was captured", async () => {
+		const { spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
+		expect(spawn.mock.calls[0]?.[1]).not.toHaveProperty("env");
+	});
+
 	it("forwards the captured OSC 7577 token to the replacement process", async () => {
 		const token = "dummy-token-replace-me";
 		process.env[OSC_7577_TOKEN_ENV] = token;

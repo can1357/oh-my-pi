@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { dotenvDefinesKey, dotenvFileNames } from "@oh-my-pi/pi-utils/launch-env";
+import { dotenvDefinesKey, dotenvFileNames, readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
 
 describe("dotenvFileNames", () => {
 	it("lists the project, mode, local and mode-local files, defaulting the mode to development", () => {
@@ -39,5 +39,17 @@ describe("dotenvDefinesKey", () => {
 		await Bun.write(path.join(dir.path(), ".env.staging.local"), "WANTED=2\n");
 		expect(dotenvDefinesKey(dir.path(), "WANTED", "staging")).toBe(true);
 		expect(dotenvDefinesKey(dir.path(), "WANTED", "production")).toBe(false);
+	});
+
+	it("matches dotenv keys case-insensitively on Windows only", async () => {
+		await Bun.write(path.join(dir.path(), ".env"), "wanted=2\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "win32")).toBe(true);
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux")).toBe(false);
+	});
+});
+
+describe("readLaunchEnv", () => {
+	it("has no launch environment without procfs or a --no-env-file snapshot", () => {
+		expect(readLaunchEnv({ procfs: false, snapshot: false, execArgv: ["--no-env-file"] })).toBeUndefined();
 	});
 });

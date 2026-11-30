@@ -394,6 +394,17 @@ console.log(JSON.stringify({ loaded, prefix: getProgramResumePrefix() ?? null, l
 				});
 			});
 
+			it("lets a host that never ran cli.ts capture the launcher's prefix from procfs (Linux only)", async () => {
+				const script = `import { initProgramResume } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/utils/program-resume.ts"))};
+import { getProgramResumePrefix } from ${JSON.stringify(tokenModule)};
+initProgramResume({ sessionFile: () => undefined, cwd: () => "/tmp" });
+console.log(JSON.stringify(getProgramResumePrefix() ?? null));
+`;
+				expect(await run(script, { [RESUME_PREFIX_ENV]: value })).toEqual(
+					process.platform === "linux" ? ["tern-kata", "--"] : null,
+				);
+			});
+
 			it("does not load pi-utils/env, whose dotenv loading must wait for --profile", async () => {
 				const agentDir = path.join(dir.path(), "agent");
 				await Bun.write(path.join(agentDir, ".env"), "RESUME_PREFIX_SENTINEL=1\n");
