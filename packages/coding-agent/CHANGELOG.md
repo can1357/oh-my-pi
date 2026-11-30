@@ -36,7 +36,7 @@
 
 ### Fixed
 
-- An interactive session whose parent shell and terminal went away without the hangup ending it no longer stays alive as an orphan: once its parent has exited and its terminal is gone it runs its hangup teardown, and it is killed if that teardown has not ended 150 s later. A session whose terminal is still open keeps running after its parent exits.
+- An interactive session whose parent shell and terminal went away without the hangup ending it no longer stays alive as an orphan: once its parent has exited and its terminal is gone it runs its hangup teardown, and it is killed if that teardown has not ended 150 s later. A session whose terminal is still open keeps running after its parent exits ([#21135](https://github.com/can1357/oh-my-pi/pull/21135) by [@itskaism](https://github.com/itskaism)).
 - Mouse clicks, hover and the wheel work again in `/settings` and the other fullscreen screens (model and agent hubs, `/extensions`, `/usage`, the session, copy and rewind pickers, `/advisor configure`) when `tui.mouse` is off.
 - Large sessions no longer stage a full temporary copy of the transcript for every rewrite that a concurrent writer has already invalidated; the publish-freshness check now runs before staging ([#21102](https://github.com/can1357/oh-my-pi/pull/21102) by [@joshuaswarren](https://github.com/joshuaswarren)).
 - Saving a setting or picking a model no longer strips the comments, quoting, blank lines and indentation from a hand-edited `config.yml`; only the changed keys are rewritten ([#11477](https://github.com/can1357/oh-my-pi/issues/11477), [#21119](https://github.com/can1357/oh-my-pi/pull/21119) by [@XYZ1024-alt](https://github.com/XYZ1024-alt))
