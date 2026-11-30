@@ -182,7 +182,7 @@ describe("copy selector", () => {
 		expect(sources).toEqual([{ entry: entries[1] }, { entry: entries[0] }]);
 	});
 
-	it("opens on the cancelled prompt, not the reply its abort left with only thinking", () => {
+	it("lists no row for an assistant turn with nothing to copy, such as a cancelled reply with only thinking", () => {
 		const prompt = "refactor the parser";
 		const entries = [
 			...bashTurn(),
