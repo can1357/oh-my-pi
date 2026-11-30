@@ -22,11 +22,13 @@
 //! - The crash log path mirrors the JS side (`packages/utils/src/dirs.ts`):
 //!   `OMP_LOGS_DIR` when usable — an absolute value needs no home directory and
 //!   is honored even when `HOME` is absent; a `~`-relative value needs home
-//!   expansion — else the deprecated `<home>/<PI_CONFIG_DIR>/logs/` when that
-//!   directory exists on disk, else `$XDG_STATE_HOME/omp/logs/` on Linux /
-//!   macOS (defaulting to `~/.local/state/omp/logs/` when `XDG_STATE_HOME` is
-//!   unset, blank, or relative), else the legacy path. A custom
-//!   `PI_CODING_AGENT_DIR` keeps the legacy path.
+//!   expansion — else the deprecated `<PI_CONFIG_DIR>/logs/` (an absolute
+//!   `PI_CONFIG_DIR` is honored as-is, otherwise it joins onto the home
+//!   directory) when that directory exists on disk, else
+//!   `$XDG_STATE_HOME/omp/logs/` on Linux / macOS (defaulting to
+//!   `~/.local/state/omp/logs/` when `XDG_STATE_HOME` is unset, blank, or
+//!   relative), else the legacy path. A custom `PI_CODING_AGENT_DIR` keeps the
+//!   legacy path.
 //! - This crate's own unit-test build writes to a per-user temp dir instead
 //!   (see `test_logs_dir`). The release addon a `bun test` process loads is not
 //!   a test build, so its crash reports still go to the path above while that
@@ -700,6 +702,12 @@ fn default_agent_dir(home: &Path, config_dir_override: Option<&OsStr>) -> PathBu
 }
 
 fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
+	// An absolute `PI_CONFIG_DIR` points anywhere and is honored as-is via
+	// the `OMP_LOGS_DIR` fast path. `~` expansion for `PI_CONFIG_DIR` stays
+	// with in-flight #21001, matching the JS side.
+	if let Some(p) = absolutize_absolute(config_dir) {
+		return p;
+	}
 	let mut base = PathBuf::from(home);
 	for component in Path::new(config_dir).components() {
 		match component {
@@ -854,17 +862,18 @@ mod tests {
 	}
 
 	#[test]
-	fn resolve_logs_dir_reroots_absolute_pi_config_dir_under_home() {
-		// JS resolves the config root via `path.join(os.homedir(),
-		// getConfigDirName())`, which never honors an absolute PI_CONFIG_DIR — it
-		// is always re-rooted under `$HOME` (and `..` components are normalized
-		// away).
-		let dir = resolve_logs_dir(
-			Path::new("/tmp/pi-natives-test-home"),
-			Some(OsStr::new("/var/tmp/pi-natives-state")),
-			None,
-		);
-		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/var/tmp/pi-natives-state/logs"));
+	fn resolve_logs_dir_honors_absolute_pi_config_dir() {
+		// An absolute `PI_CONFIG_DIR` points anywhere and is honored as-is
+		// (no re-rooting under `$HOME`). `/var/tmp/…` has no drive prefix,
+		// so it is only absolute on Unix; use a drive-qualified fixture on
+		// Windows.
+		#[cfg(unix)]
+		let config = "/var/tmp/pi-natives-state";
+		#[cfg(windows)]
+		let config = "C:\\var\\tmp\\pi-natives-state";
+		let dir =
+			resolve_logs_dir(Path::new("/tmp/pi-natives-test-home"), Some(OsStr::new(config)), None);
+		assert_eq!(dir, PathBuf::from(config).join("logs"));
 	}
 
 	#[test]
@@ -1037,6 +1046,15 @@ mod tests {
 		let dir =
 			default_agent_dir(Path::new("/tmp/pi-natives-test-home"), Some(OsStr::new(".omp-dev")));
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/.omp-dev/agent"));
+	}
+	#[test]
+	fn default_agent_dir_honors_absolute_pi_config_dir() {
+		#[cfg(unix)]
+		let config = "/var/tmp/pi-natives-state";
+		#[cfg(windows)]
+		let config = "C:\\var\\tmp\\pi-natives-state";
+		let dir = default_agent_dir(Path::new("/tmp/pi-natives-test-home"), Some(OsStr::new(config)));
+		assert_eq!(dir, PathBuf::from(config).join("agent"));
 	}
 
 	#[test]
