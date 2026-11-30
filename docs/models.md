@@ -535,7 +535,7 @@ ModelRegistry composition order:
 
 1. Load `models.yml` / `models.yaml` to establish provider overrides, custom models, model overrides, and discovery configuration.
 2. Load built-in models from `@oh-my-pi/pi-catalog` (`getBundledProviders` / `getBundledModels`), applying provider overrides and context policies.
-3. Merge cached and runtime-discovered rows. Authoritative provider catalogs can replace their bundled chat roster.
+3. Merge cached and runtime-discovered rows. Authoritative provider catalogs can replace their bundled chat roster, as can a [redirected provider](#a-built-in-provider-at-your-own-endpoint).
 4. Merge configured custom `models`, then extension-registered models:
    - a matching `provider + id` replaces transport metadata and patches defined model fields
    - otherwise append a model, filling omitted metadata from a bundled reference or local defaults
@@ -544,6 +544,34 @@ ModelRegistry composition order:
 
 Background discovery repeats the merge with custom definitions and model overrides applied after
 the discovered rows, so explicit user configuration remains effective.
+
+### A built-in provider at your own endpoint
+
+A `baseUrl` on a built-in provider (`openai`, `anthropic`, `google`, …) that is not one of that
+provider's own endpoints points it at an endpoint of yours: a gateway, a proxy, a mirror. That
+endpoint serves what it serves, which is rarely the vendor's whole catalog, so the bundled slice
+stops being the provider's roster. Its chat roster becomes what the endpoint lists, through that
+provider's own discovery, plus the models you declared under `models:`. A bundled row that is
+neither is dropped: it is not offered by `omp models`, not resolvable as a selector, not available
+to a role, and not a candidate for the widest-context model a compaction falls back onto. A
+bundled row whose id the endpoint lists, or that you declared, stays as the metadata that row
+inherits.
+
+The bundled slice stays where nothing contradicts it:
+
+- a provider at one of its own catalog endpoints, including an explicitly configured one;
+- a redirect whose discovery failed or ran offline with nothing cached from that endpoint, and
+  under which you declared no models — nothing has said what the endpoint serves;
+- a row the redirect does not move: a provider `baseUrl` scoped by `api` (its own `api`, or the
+  apis of the models you declared) leaves every other row at the vendor's address, where the
+  bundled catalog still describes it;
+- rows of other kinds (image, speech, transcription), which an endpoint's chat list does not speak
+  for;
+- a provider id this install does not generate, a `transport: "pi-native"` gateway, and a provider
+  whose manager publishes one roster at any endpoint (an aggregator, a local server).
+
+A redirected provider caches under a namespace of its endpoint and your declaration, so changing
+either re-reads the endpoint rather than serving the previous roster.
 
 ### Provider-model cache and static fingerprint
 
