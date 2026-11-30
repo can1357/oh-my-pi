@@ -56,10 +56,12 @@ impl Spec<'_> {
 
 /// What one run of `mapfile` stores, as `(line number, line)` with lines
 /// numbered from 1 after the skipped ones, and the line whose callback is
-/// due: the next run stores it.
+/// due: the next run stores it. `too_large`: the input went past
+/// `probe::INPUT_LIMIT`, with the message; nothing more is read.
 struct Batch {
-	lines:    Vec<(u64, BString)>,
-	callback: Option<(u64, BString)>,
+	lines:     Vec<(u64, BString)>,
+	callback:  Option<(u64, BString)>,
+	too_large: Option<BString>,
 }
 
 /// `mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd]
@@ -153,9 +155,13 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			None => return done(1),
 		}
 	}
-	let Batch { lines, callback } = read_run(ctx, &spec, run)?;
+	let Batch { lines, callback, too_large } = read_run(ctx, &spec, run)?;
 	if strip {
 		super::vars::strip_nameref(ctx, name)?;
+	}
+	if let Some(msg) = too_large {
+		ctx.err(Diag::Usage { msg: msg.to_string().into() });
+		return done(1);
 	}
 	let items = lines
 		.into_iter()
@@ -193,7 +199,7 @@ fn unsigned(arg: &[u8]) -> Option<u64> {
 /// its callback's or the count, and nothing past them: a run after a
 /// callback first stores that callback's line, the previous run's last.
 fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super::Need> {
-	let mut batch = Batch { lines: Vec::new(), callback: None };
+	let mut batch = Batch { lines: Vec::new(), callback: None, too_large: None };
 	if spec.count == 0 && spec.callback.is_none() {
 		let probe = Probe::Input {
 			fd:          spec.fd,
@@ -205,14 +211,19 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			squeeze_nul: false,
 			span_parts:  false,
 		};
-		if let ProbeResult::Input { data, .. } = ctx.probe(probe)? {
-			let skip = usize::try_from(spec.skip).unwrap_or(usize::MAX);
-			let lines = data.split_inclusive(|&b| b == spec.delim).skip(skip);
-			batch.lines = (1..).zip(lines.map(|l| spec.stored(l))).collect();
+		match ctx.probe(probe)? {
+			ProbeResult::Input { data, .. } => {
+				let skip = usize::try_from(spec.skip).unwrap_or(usize::MAX);
+				let lines = data.split_inclusive(|&b| b == spec.delim).skip(skip);
+				batch.lines = (1..).zip(lines.map(|l| spec.stored(l))).collect();
+			},
+			ProbeResult::Bytes(Err(msg)) => batch.too_large = Some(msg),
+			_ => {},
 		}
 		return Ok(batch);
 	}
 	// Up to `lines` lines as part `part`, and whether the input ended.
+	let too_large = std::cell::Cell::new(None);
 	let read = |part: u64, lines: u64| -> Result<(BString, bool), super::Need> {
 		let (Ok(part), Ok(lines)) = (u32::try_from(part), u32::try_from(lines)) else {
 			return Ok((BString::default(), true));
@@ -229,6 +240,10 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 		};
 		Ok(match ctx.probe(probe)? {
 			ProbeResult::Input { data, eof, .. } => (data, eof),
+			ProbeResult::Bytes(Err(msg)) => {
+				too_large.set(Some(msg));
+				(BString::default(), true)
+			},
 			_ => (BString::default(), true),
 		})
 	};
@@ -259,6 +274,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 	};
 	let wanted = want(run);
 	if ended || wanted == 0 {
+		batch.too_large = too_large.take();
 		return Ok(batch);
 	}
 	let (data, _) = read(run + 1, wanted)?;
@@ -271,6 +287,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 		batch.callback = lines.pop().map(|line| (before + quantum, line));
 	}
 	batch.lines.extend((before + 1..).zip(lines));
+	batch.too_large = too_large.take();
 	Ok(batch)
 }
 

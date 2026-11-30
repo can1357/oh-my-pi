@@ -37,6 +37,17 @@ fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
 	key
 }
 
+/// The most bytes one read keeps (`$(<file)`, `. /dev/stdin`, `read`,
+/// `mapfile`): input that never ends (`$(</dev/zero)`) fails here with
+/// [`input_too_large`] instead of filling memory until the run is cancelled.
+pub const INPUT_LIMIT: usize = 256 << 20;
+
+/// The error of a read past [`INPUT_LIMIT`]; the bytes kept so far are freed.
+fn input_too_large(input: &mut Vec<u8>) -> BString {
+	drop(std::mem::take(input));
+	BString::from(format!("input exceeds {} MiB, the most a read keeps", INPUT_LIMIT >> 20))
+}
+
 /// The cached answer to `p`.
 pub fn cached<'s>(sc: &'s Scratch, p: &Probe) -> Option<&'s ProbeResult> {
 	sc.probes().iter().find(|(q, _)| q == p).map(|(_, r)| r)
@@ -264,6 +275,9 @@ pub fn perform(
 						Poll::Ready(Ok(0)) => {
 							break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
 						},
+						Poll::Ready(Ok(n)) if input.len() + n > INPUT_LIMIT => {
+							break ProbeResult::Bytes(Err(input_too_large(input)));
+						},
 						Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
 						Poll::Ready(Err(e)) => {
 							break ProbeResult::Bytes(Err(BString::from(diag::strerror(&e).as_bytes())));
@@ -470,6 +484,9 @@ pub fn perform(
 						if squeeze_nul {
 							squeeze_nul_runs(input, start);
 						}
+						if input.len() > INPUT_LIMIT {
+							break ProbeResult::Bytes(Err(input_too_large(input)));
+						}
 					},
 					Poll::Pending => {
 						if let Some(at) = at {
@@ -657,6 +674,9 @@ fn read_file(
 				match f.poll_read(tcx, &mut buf[..cap]) {
 					Poll::Ready(Ok(0)) => {
 						return Poll::Ready(Ok(BString::from(std::mem::take(input))));
+					},
+					Poll::Ready(Ok(n)) if input.len() + n > INPUT_LIMIT => {
+						return Poll::Ready(Err(input_too_large(input)));
 					},
 					Poll::Ready(Ok(n)) => {
 						input.extend_from_slice(&buf[..n]);
