@@ -283,16 +283,22 @@ function headerLanguage(header: string): string | undefined {
 	return fileLanguage(path.endsWith('"') ? path.slice(0, -1) : path);
 }
 
-/** A changed row of a one-for-one replacement: the diff color throughout, the words that differ in inverse too. */
-function markedRow(mark: string, runs: readonly WordRun[], color: string): TspSpan[] {
-	const spans: TspSpan[] = [{ t: mark, s: color }];
-	const changed = `${color} inverse`;
-	for (const run of runs) {
-		const s = run.changed ? changed : color;
-		const last = spans[spans.length - 1]!;
-		if (last.s === s) spans[spans.length - 1] = { t: last.t + run.text, s };
-		else spans.push({ t: run.text, s });
+/** Overlay inverse runs on the original patch row. Word matching can normalize the unchanged whitespace. */
+function markedRow(line: string, runs: readonly WordRun[], color: string): TspSpan[] {
+	const spans: TspSpan[] = [];
+	const inverse = `${color} inverse`;
+	let start = 0;
+	let offset = 1; // Skip the patch marker.
+	for (const { text, changed } of runs) {
+		if (changed) {
+			if (!line.startsWith(text, offset)) return [{ t: line, s: color }];
+			if (start < offset) spans.push({ t: line.slice(start, offset), s: color });
+			spans.push({ t: text, s: inverse });
+			start = offset + text.length;
+		}
+		offset += text.length;
 	}
+	if (start < line.length) spans.push({ t: line.slice(start), s: color });
 	return spans;
 }
 
@@ -357,8 +363,8 @@ function styleHunk(
 		const added = body[split]!;
 		if (split - start === 1 && k - split === 1 && added >= firstStyled && !cut(removed) && !cut(added)) {
 			const runs = changedWordRuns(lines[removed]!.slice(1), lines[added]!.slice(1));
-			if (removed >= firstStyled) rows[removed] = markedRow("-", runs.removed, "toolDiffRemoved");
-			rows[added] = markedRow("+", runs.added, "toolDiffAdded");
+			if (removed >= firstStyled) rows[removed] = markedRow(lines[removed]!, runs.removed, "toolDiffRemoved");
+			rows[added] = markedRow(lines[added]!, runs.added, "toolDiffAdded");
 			continue;
 		}
 		for (let j = start; j < k; j++) {

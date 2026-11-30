@@ -64,14 +64,14 @@ test("CR and LF from the same writer may arrive separately, even around empty ou
 	}
 });
 
-test("a column-cut row aligns with its whole traced row and stays plain, so what it opened ends there", () => {
+test.each(["\n", "\r\n"])("a column-cut row stays plain without losing source colors after its %j newline", lf => {
 	const first = "const a = 1;";
 	const long = "const c = 3; /* a note whose closing the cap cut */";
 	const last = "const b = 2;";
 	// The cut falls inside the second chunk; the first one ends mid-row.
 	const trace = journal([`${first}\n${long.slice(0, 18)}`, `${long.slice(18)}\n${last}\n`], true);
 	const cut = `${long.slice(0, 20)}…`;
-	const text = [first, cut, last].join("\n");
+	const text = [first, cut, last].join(lf);
 	expect(tracedBashOutput(trace, text)).toBeUndefined();
 	const format = tracedBashOutput(trace, text, false, true);
 	expect(format).toBe("typescript");
