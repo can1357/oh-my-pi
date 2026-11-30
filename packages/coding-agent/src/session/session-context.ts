@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -242,19 +243,16 @@ function snapcompactHistoryBlocksForContext(
  * User-written text from the summarized span `[start, end)`, kept as plain text
  * beside a snapcompact archive. The archive's frames can drop chronological middle
  * content, so these messages are read back from the session path, newest first,
- * under the V2 retained-message token budget (~4 characters per token). Messages
- * the archive's text edges already carry verbatim are skipped, so none appear twice.
+ * under the V2 retained-message token budget (~4 characters per token). A prompt
+ * that the archive's text edges also show verbatim can appear twice: matching it
+ * against the serialized edges would need the serializer's exact section bounds.
  */
 function retainedUserTextBlocks(
-	archive: snapcompact.Archive,
 	path: readonly SessionEntry[],
 	start: number,
 	end: number,
 	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 ): TextContent[] {
-	const edges = [archive.textHead, archive.textTail]
-		.filter((edge): edge is string => !!edge)
-		.map(edge => snapcompact.normalize(edge));
 	const kept: string[] = [];
 	let remaining = maxTokens;
 	for (let i = end - 1; i >= start && remaining > 0; i--) {
@@ -267,8 +265,6 @@ function retainedUserTextBlocks(
 					: undefined;
 		const text = message ? userWrittenText(message)?.trim() : undefined;
 		if (!text) continue;
-		const normalized = snapcompact.normalize(text);
-		if (edges.some(edge => edge.includes(normalized))) continue;
 		const tokens = Math.ceil(text.length / 4);
 		if (tokens <= remaining) {
 			kept.push(text);
@@ -293,7 +289,8 @@ function userWrittenText(message: AgentMessage): string | undefined {
 		return textContent(message.content, "\n");
 	}
 	if (message.role !== "custom" || message.excludeFromContext) return undefined;
-	return textContent(message.content, "\n");
+	// A `/skill:` prompt keeps the user's arguments, not the expanded SKILL.md body.
+	return titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n");
 }
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
@@ -690,7 +687,6 @@ export function buildSessionContext(
 		const userBlocks =
 			snapcompactArchive && snapcompactBlocks
 				? retainedUserTextBlocks(
-						snapcompactArchive,
 						path,
 						resetBoundaryIdx + 1,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
