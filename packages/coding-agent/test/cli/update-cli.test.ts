@@ -281,4 +281,9 @@ describe("update-cli package manager commands", () => {
 	it("tells brew not to ask for confirmation on the upgrade and reinstall child", () => {
 		expect(updateCli.buildHomebrewUpdateEnv({ PATH: "/bin" })).toEqual({ PATH: "/bin", HOMEBREW_NO_ASK: "1" });
 	});
+
+	it("never passes --yes in brew argv, which brew 5.1.x rejects", () => {
+		expect(updateCli.buildHomebrewUpdateArgs(false)).not.toContain("--yes");
+		expect(updateCli.buildHomebrewUpdateArgs(true)).not.toContain("--yes");
+	});
 });
