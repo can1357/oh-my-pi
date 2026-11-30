@@ -9,7 +9,6 @@ import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
 	createSetupHost,
-	markSetupWizardComplete,
 	runSetupWizard,
 	type SetupScene,
 	selectSetupScenes,
@@ -17,8 +16,9 @@ import {
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
-import type { SceneContext, SceneResult, SceneView, SetupHost } from "../src/ui/setup/types";
+import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
+import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 function fakeContextWithConfiguredModel(): InteractiveModeContext {
@@ -42,28 +42,23 @@ function testScene(id: string, minVersion: number, mount?: SetupScene["mount"]):
 	};
 }
 
-/** A scene context over `host` whose `finish` resolves `finished`. */
-function sceneContext(host: SetupHost): {
-	context: SceneContext;
-	finished: Promise<SceneResult>;
-} {
+async function withScene<T>(
+	id: string,
+	host: SetupHost,
+	run: (term: LayerTerminal, finished: Promise<SceneResult>, mount: () => void) => Promise<T>,
+): Promise<T> {
 	const { promise, resolve } = Promise.withResolvers<SceneResult>();
-	return {
-		context: {
-			host,
-			finish: resolve,
-			maxLines: signal<number | undefined>(undefined),
-		},
-		finished: promise,
-	};
-}
-
-/** `view`'s body on a scripted terminal, focused where the wizard focuses it. */
-function mountScene(view: SceneView): LayerTerminal {
+	const scene = ALL_SCENES.find(candidate => candidate.id === id)!;
+	const view = scene.mount({ host, finish: resolve, maxLines: signal<number | undefined>(undefined) });
 	const term = mountLayer(() => view.body);
-	const root = term.term.surface.layer()[0];
-	if (root) term.term.focus(view.focusTarget?.(root) ?? root);
-	return term;
+	try {
+		const root = term.term.surface.layer()[0];
+		if (root) term.term.focus(view.focusTarget?.(root) ?? root);
+		return await run(term, promise, () => view.onMount?.());
+	} finally {
+		term.dispose();
+		view.dispose?.();
+	}
 }
 
 describe("setup wizard scene selection", () => {
@@ -76,77 +71,37 @@ describe("setup wizard scene selection", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("runs all v1 scenes for a new user", async () => {
-		const scenes = await selectSetupScenes(0, ALL_SCENES, fakeContextWithConfiguredModel(), { isTTY: true });
-		expect(scenes.map(scene => scene.id)).toEqual(ALL_SCENES.map(scene => scene.id));
-	});
+	const ctx = fakeContextWithConfiguredModel();
+	const mounted = (version: number, gates: SetupSceneSelectionOptions) =>
+		selectSetupScenes(version, ALL_SCENES, ctx, gates);
 
-	it("keeps CURRENT_SETUP_VERSION in sync with the highest scene minVersion", () => {
-		// main.ts's cold-launch gate sources CURRENT_SETUP_VERSION from the tiny
-		// `setup-version` module to decide whether to load the wizard at all. If a
-		// new scene raises the bar but the constant is not bumped, stale installs
-		// would never see the scene. Guard the invariant the gate relies on.
-		const highestMinVersion = Math.max(...ALL_SCENES.map(scene => scene.minVersion));
-		expect(CURRENT_SETUP_VERSION).toBe(highestMinVersion);
-	});
-
-	it("runs only scenes newer than the stored setup version", async () => {
-		const scenes = [testScene("v1-a", 1), testScene("v1-b", 1), testScene("v2", 2)];
-		const selected = await selectSetupScenes(1, scenes, fakeContextWithConfiguredModel(), { isTTY: true });
+	it("runs only scenes newer than the stored version and stops at the current version", async () => {
+		const scenes = [testScene("v1", 1), testScene("v2", 2)];
+		const selected = await selectSetupScenes(1, scenes, ctx, { isTTY: true });
 		expect(selected.map(scene => scene.id)).toEqual(["v2"]);
+		expect(CURRENT_SETUP_VERSION).toBe(Math.max(...ALL_SCENES.map(scene => scene.minVersion)));
+		expect(await mounted(CURRENT_SETUP_VERSION, { isTTY: true })).toEqual([]);
+		expect(await mounted(0, { isTTY: true })).toEqual([...ALL_SCENES]);
 	});
 
-	it("runs no scenes at the current setup version", async () => {
-		const scenes = await selectSetupScenes(CURRENT_SETUP_VERSION, ALL_SCENES, fakeContextWithConfiguredModel(), {
-			isTTY: true,
-		});
-		expect(scenes).toEqual([]);
+	it.each([
+		{ isTTY: false },
+		{ isTTY: true, resuming: true },
+		{ isTTY: true, skipEnv: "1" },
+		{ isTTY: true, setupWizardEnabled: false },
+	])("does not start setup when gated: %j", async gates => {
+		expect(await mounted(0, gates)).toEqual([]);
 	});
 
-	it("honors hard environment gates", async () => {
-		const ctx = fakeContextWithConfiguredModel();
-		expect(await selectSetupScenes(0, ALL_SCENES, ctx, { isTTY: false })).toEqual([]);
-		expect(
-			await selectSetupScenes(0, ALL_SCENES, ctx, {
-				isTTY: true,
-				resuming: true,
-			}),
-		).toEqual([]);
-		expect(
-			await selectSetupScenes(0, ALL_SCENES, ctx, {
-				isTTY: true,
-				skipEnv: "1",
-			}),
-		).toEqual([]);
-		expect(
-			await selectSetupScenes(0, ALL_SCENES, ctx, {
-				isTTY: true,
-				setupWizardEnabled: false,
-			}),
-		).toEqual([]);
-	});
-
-	it("force mode ignores version and user skip gates but still requires a TTY", async () => {
-		const ctx = fakeContextWithConfiguredModel();
-		const selected = await selectSetupScenes(CURRENT_SETUP_VERSION, ALL_SCENES, ctx, {
-			isTTY: true,
-			setupWizardEnabled: false,
-			skipEnv: "1",
-			resuming: true,
-			force: true,
-		});
-		expect(selected.map(scene => scene.id)).toEqual(ALL_SCENES.map(scene => scene.id));
-		expect(
-			await selectSetupScenes(0, ALL_SCENES, ctx, {
-				isTTY: false,
-				force: true,
-			}),
-		).toEqual([]);
+	it("force bypasses version and user skip gates, not the TTY requirement", async () => {
+		const gates = { setupWizardEnabled: false, skipEnv: "1", resuming: true, force: true };
+		expect(await mounted(CURRENT_SETUP_VERSION, { ...gates, isTTY: true })).toEqual([...ALL_SCENES]);
+		expect(await mounted(0, { ...gates, isTTY: false })).toEqual([]);
 	});
 
 	it("skips the auto-update question where omp cannot update itself (Tern, Nix, a source checkout)", async () => {
 		vi.spyOn(updateCli, "canSelfUpdate").mockResolvedValue(false);
-		const scenes = await selectSetupScenes(0, ALL_SCENES, fakeContextWithConfiguredModel(), { isTTY: true });
+		const scenes = await mounted(0, { isTTY: true });
 		expect(scenes.map(scene => scene.id)).toEqual(
 			ALL_SCENES.map(scene => scene.id).filter(id => id !== "auto-update"),
 		);
@@ -158,7 +113,7 @@ describe("setup wizard scene selection", () => {
 			...identity,
 			glyphs: true,
 		});
-		const scenes = await selectSetupScenes(0, ALL_SCENES, fakeContextWithConfiguredModel(), { isTTY: true });
+		const scenes = await mounted(0, { isTTY: true });
 		expect(scenes.map(scene => scene.id)).toEqual(
 			ALL_SCENES.map(scene => scene.id).filter(id => id !== "glyph-mode"),
 		);
@@ -210,86 +165,35 @@ describe("setup wizard model selection", () => {
 				effectiveServiceTier: () => undefined,
 			},
 		} as unknown as InteractiveModeContext);
-		const scene = ALL_SCENES.find(candidate => candidate.id === "model");
-		expect(scene).toBeDefined();
-
-		const { context, finished } = sceneContext(host);
-		const view = scene!.mount(context);
-		const term = mountScene(view);
-		try {
+		return withScene("model", host, async (term, finished, mount) => {
 			expect(term.text()).not.toContain("minimax-m3");
-			view.onMount?.();
+			mount();
 			await refreshed.promise;
 			await Promise.resolve();
 			expect(term.text()).toContain("minimax-m3");
 			term.handleInput("\r");
-			return await finished;
-		} finally {
-			term.dispose();
-			view.dispose?.();
-		}
+			return finished;
+		});
 	}
 
-	it("discovers and saves an uncached custom model as the global default", async () => {
-		const settings = Settings.isolated();
-
-		const result = await pickModelDuringSetup(settings);
-
-		expect(result).toBe("done");
-		expect(settings.getGlobalModelRole("default")).toBe("spark/minimax-m3");
-		expect(settings.getProjectModelRole("default")).toBeUndefined();
-	});
-
-	it("saves to the project layer under project role storage", async () => {
-		const settings = Settings.isolated({ modelRoleStorage: "project" });
-
-		const result = await pickModelDuringSetup(settings);
-
-		expect(result).toBe("done");
-		expect(settings.getProjectModelRole("default")).toBe("spark/minimax-m3");
-		expect(settings.getGlobalModelRole("default")).toBeUndefined();
+	it.each(["global", "project"] as const)("discovers an uncached model and saves it to %s storage", async storage => {
+		const settings = Settings.isolated({ modelRoleStorage: storage });
+		expect(await pickModelDuringSetup(settings)).toBe("done");
+		const selected = "spark/minimax-m3";
+		expect(settings.getGlobalModelRole("default")).toBe(storage === "global" ? selected : undefined);
+		expect(settings.getProjectModelRole("default")).toBe(storage === "project" ? selected : undefined);
 	});
 });
 
 describe("setup wizard persistence", () => {
-	it("marks the current setup version complete", async () => {
-		const settings = Settings.isolated();
-		await markSetupWizardComplete(settings);
-		expect(cfgSetupVersion.get(settings)).toBe(CURRENT_SETUP_VERSION);
-	});
-
-	function nativeShellCtx(settings: Settings, playWelcomeIntro: () => void): InteractiveModeContext {
-		// Tern draws its own look, so the terminal-look `theme` scene is not shown there.
-		return {
-			settings,
-			playWelcomeIntro,
-			shell: { native: () => true },
-		} as unknown as InteractiveModeContext;
-	}
-
-	it("can run a targeted scene without setup-version or welcome-intro side effects", async () => {
-		const settings = Settings.isolated({ setupVersion: 0 });
-		const playWelcomeIntro = mock(() => {});
-		const theme = ALL_SCENES.find(scene => scene.id === "theme")!;
-
-		await runSetupWizard(nativeShellCtx(settings, playWelcomeIntro), [theme], {
-			markComplete: false,
-			playWelcomeIntro: false,
-		});
-
-		expect(cfgSetupVersion.get(settings)).toBe(0);
-		expect(playWelcomeIntro).not.toHaveBeenCalled();
-	});
-
-	it("persists completion and plays the welcome intro by default", async () => {
+	it.each([false, true])("records completion and plays the intro only when requested: %s", async complete => {
 		const settings = Settings.isolated();
 		const playWelcomeIntro = mock(() => {});
 		const theme = ALL_SCENES.find(scene => scene.id === "theme")!;
-
-		await runSetupWizard(nativeShellCtx(settings, playWelcomeIntro), [theme]);
-
-		expect(cfgSetupVersion.get(settings)).toBe(CURRENT_SETUP_VERSION);
-		expect(playWelcomeIntro).toHaveBeenCalledTimes(1);
+		const ctx = { settings, playWelcomeIntro, shell: { native: () => true } } as unknown as InteractiveModeContext;
+		await runSetupWizard(ctx, [theme], complete ? undefined : { markComplete: false, playWelcomeIntro: false });
+		expect(cfgSetupVersion.get(settings)).toBe(complete ? CURRENT_SETUP_VERSION : 0);
+		expect(playWelcomeIntro).toHaveBeenCalledTimes(complete ? 1 : 0);
 	});
 });
 
@@ -323,48 +227,26 @@ describe("setup wizard mouse wheel", () => {
 		return { model, term };
 	}
 
-	it("sends arrow keys to scenes without their own wheel handling", () => {
-		const received: string[] = [];
-		const { model, term } = mountWizard(
-			testScene("scrollable", 1, () => ({
-				body: jsx("col", {
-					onKey: (key: { id: string }) => {
-						received.push(key.id);
-						return true;
-					},
-					children: jsx("text", { spans: [{ t: "scrollable" }] }),
-				}),
-			})),
-		);
-		try {
-			model.wheel(-1);
-			model.wheel(1);
-			expect(received).toEqual(["up", "down"]);
-		} finally {
-			term.dispose();
-		}
-	});
-
-	it("hands the wheel to scenes that scroll themselves, without synthesized keys", () => {
+	it.each([false, true])("only synthesizes arrow keys when the scene does not handle the wheel: %s", handlesWheel => {
 		const wheel: number[] = [];
 		const keys: string[] = [];
 		const { model, term } = mountWizard(
-			testScene("mouse", 1, () => ({
+			testScene("scrollable", 1, () => ({
 				body: jsx("col", {
 					onKey: (key: { id: string }) => {
 						keys.push(key.id);
 						return true;
 					},
-					children: jsx("text", { spans: [{ t: "MARKER-ROW" }] }),
+					children: jsx("text", { spans: [{ t: "scrollable" }] }),
 				}),
-				wheel: delta => void wheel.push(delta),
+				wheel: handlesWheel ? delta => void wheel.push(delta) : undefined,
 			})),
 		);
 		try {
 			model.wheel(-1);
 			model.wheel(1);
-			expect(wheel).toEqual([-1, 1]);
-			expect(keys).toEqual([]);
+			expect(wheel).toEqual(handlesWheel ? [-1, 1] : []);
+			expect(keys).toEqual(handlesWheel ? [] : ["up", "down"]);
 		} finally {
 			term.dispose();
 		}
@@ -374,33 +256,17 @@ describe("setup wizard mouse wheel", () => {
 describe("setup wizard glyph scene", () => {
 	it("lists Nerd Font first and commits the chosen preset", async () => {
 		const settings = Settings.isolated();
-		const scene = ALL_SCENES.find(s => s.id === "glyph-mode");
-		expect(scene).toBeDefined();
-
-		const host = createSetupHost({
-			settings,
-		} as unknown as InteractiveModeContext);
-		// The preview restyles the whole UI; record it instead of switching the shared theme.
+		const host = createSetupHost({ settings } as InteractiveModeContext);
+		// The preview restyles the whole UI; record it without switching the shared theme.
 		const preview = vi.fn();
-		const { context, finished } = sceneContext(
-			Object.assign(Object.create(host) as SetupHost, {
-				previewSymbolPreset: preview,
-			}),
-		);
-		const view = scene!.mount(context);
-		const term = mountScene(view);
-		try {
-			// Row "1" is Nerd Font (it must lead the list) and previews across the UI.
+		const fixture = Object.assign(Object.create(host) as SetupHost, { previewSymbolPreset: preview });
+		await withScene("glyph-mode", fixture, async (term, finished) => {
 			term.handleInput("1");
 			expect(preview).toHaveBeenLastCalledWith("nerd");
-
 			term.handleInput("\r");
 			expect(await finished).toBe("done");
 			expect(cfgSymbolPreset.get(settings)).toBe("nerd");
-		} finally {
-			term.dispose();
-			view.dispose?.();
-		}
+		});
 	});
 });
 

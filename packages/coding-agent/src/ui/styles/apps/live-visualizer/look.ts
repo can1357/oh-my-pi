@@ -1,12 +1,4 @@
-/**
- * `omp.app.live`: the call panel in the terminal. A rounded border box (sharp
- * below four cells) around two spectrum rows and the transcript row (cut from
- * its start, in `accent`); the bottom edge carries the status and key hints
- * (` ● listening · ␣ mute · ⎋ end `, just the status when that does not fit)
- * in the phase's color. The spectrum is two rows of eighth-blocks whose
- * heights follow the call energy, a carrier and a shimmer wave advanced by
- * the frame counter; the working phase's spinner also steps with the frame.
- */
+/** `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, status and hints on its bottom edge. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";

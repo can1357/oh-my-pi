@@ -20,7 +20,7 @@ import { isRecord } from "../utils";
 import { waitForRetry } from "../utils/retry-wait";
 import { buildClaudeOAuthHeaders, claudeApiUrl, claudeOAuthBaseUrls } from "./claude-api";
 import { listClaudeResetCredits, parseClaudeResetCreditsFromUsagePayload } from "./claude-reset";
-import { HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
+import { HOUR_MS, parseIsoTimestamp, percentUsageAmount, usageStatus, WEEK_MS } from "./shared";
 
 const MAX_ATTEMPTS = 3;
 const BASE_RETRY_DELAY_MS = 500;
@@ -526,20 +526,6 @@ async function fetchProfile(
 	}
 }
 
-function buildUsageAmount(utilization: number | undefined): UsageAmount | undefined {
-	if (utilization === undefined) return undefined;
-	const clamped = Math.min(Math.max(utilization, 0), 100);
-	const usedFraction = clamped / 100;
-	return {
-		used: clamped,
-		limit: 100,
-		remaining: Math.max(0, 100 - clamped),
-		usedFraction,
-		remainingFraction: Math.max(0, 1 - usedFraction),
-		unit: "percent",
-	};
-}
-
 function parseDollarAmount(
 	amountMinor: unknown,
 	exponent: unknown,
@@ -647,9 +633,8 @@ function buildUsageLimit(args: {
 	tier?: string;
 	shared?: boolean;
 }): UsageLimit | null {
-	if (!args.bucket) return null;
-	const amount = buildUsageAmount(args.bucket.utilization);
-	if (!amount) return null;
+	if (args.bucket?.utilization === undefined) return null;
+	const amount = percentUsageAmount(args.bucket.utilization);
 	const window: UsageWindow = {
 		id: args.windowId,
 		label: args.windowLabel,
@@ -671,42 +656,12 @@ function buildUsageLimit(args: {
 	};
 }
 
-/**
- * Scoped weekly rows are not account-wide windows. They deliberately leave
- * `scope.shared` unset so credential-wide exhaustion gating only considers the
- * shared umbrella windows; a scoped cap must not block Opus or Sonnet requests
- * on the same credential. Fable and Mythos are the exception: one such row
- * meters both families (see `isScopedWeeklyRow`), so their requests judge
- * themselves by it.
- */
-function buildScopedWeeklyUsageLimits(entries: readonly ParsedApiLimitEntry[]): UsageLimit[] {
-	const seenSlugs = new Set<string>();
-	const limits: UsageLimit[] = [];
-	for (const entry of entries) {
-		if (entry.kind !== "weekly_scoped" || !entry.displayName) continue;
-		const slug = slugify(entry.displayName);
-		if (!slug || seenSlugs.has(slug)) continue;
-		seenSlugs.add(slug);
-		const limit = buildUsageLimit({
-			id: `anthropic:7d:${slug}`,
-			label: `Claude 7 Day (${entry.displayName})`,
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: entry.bucket,
-			provider: "anthropic",
-			tier: slug,
-		});
-		if (limit) limits.push(limit);
-	}
-	return limits;
-}
-
-export function parseClaudeRateLimitHeaders(headers: Record<string, string>, now = Date.now()): UsageReport | null {
-	const fiveHour = parseUnifiedWindow(headers, "5h");
-	const sevenDay = parseUnifiedWindow(headers, "7d");
-	const modelScopedSevenDay = parseUnifiedWindow(headers, "7d_oi");
-	const limits = [
+/** The account-wide Claude 5-hour and 7-day windows; the usage endpoint and the rate-limit headers report the same pair. */
+function buildSharedClaudeLimits(
+	fiveHour: ParsedUsageBucket | undefined,
+	sevenDay: ParsedUsageBucket | undefined,
+): (UsageLimit | null)[] {
+	return [
 		buildUsageLimit({
 			id: "anthropic:5h",
 			label: "Claude 5 Hour",
@@ -727,16 +682,56 @@ export function parseClaudeRateLimitHeaders(headers: Record<string, string>, now
 			provider: "anthropic",
 			shared: true,
 		}),
-		buildUsageLimit({
-			id: "anthropic:7d:fable",
-			label: "Claude 7 Day (Fable)",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: modelScopedSevenDay,
-			provider: "anthropic",
-			tier: "fable",
-		}),
+	];
+}
+
+/** A model-scoped Claude 7-day window (`anthropic:7d:<tier>`), left unshared so it only gates its own tier. */
+function buildClaudeWeeklyTierLimit(
+	tier: string,
+	displayName: string,
+	bucket: ParsedUsageBucket | undefined,
+): UsageLimit | null {
+	return buildUsageLimit({
+		id: `anthropic:7d:${tier}`,
+		label: `Claude 7 Day (${displayName})`,
+		windowId: "7d",
+		windowLabel: "7 Day",
+		durationMs: WEEK_MS,
+		bucket,
+		provider: "anthropic",
+		tier,
+	});
+}
+
+/**
+ * Scoped weekly rows are not account-wide windows. They deliberately leave
+ * `scope.shared` unset so credential-wide exhaustion gating only considers the
+ * shared umbrella windows; a scoped cap must not block Opus or Sonnet requests
+ * on the same credential. Fable and Mythos are the exception: one such row
+ * meters both families (see `isScopedWeeklyRow`), so their requests judge
+ * themselves by it.
+ */
+function buildScopedWeeklyUsageLimits(entries: readonly ParsedApiLimitEntry[]): UsageLimit[] {
+	const seenSlugs = new Set<string>();
+	const limits: UsageLimit[] = [];
+	for (const entry of entries) {
+		if (entry.kind !== "weekly_scoped" || !entry.displayName) continue;
+		const slug = slugify(entry.displayName);
+		if (!slug || seenSlugs.has(slug)) continue;
+		seenSlugs.add(slug);
+		const limit = buildClaudeWeeklyTierLimit(slug, entry.displayName, entry.bucket);
+		if (limit) limits.push(limit);
+	}
+	return limits;
+}
+
+export function parseClaudeRateLimitHeaders(headers: Record<string, string>, now = Date.now()): UsageReport | null {
+	const fiveHour = parseUnifiedWindow(headers, "5h");
+	const sevenDay = parseUnifiedWindow(headers, "7d");
+	const modelScopedSevenDay = parseUnifiedWindow(headers, "7d_oi");
+	const limits = [
+		...buildSharedClaudeLimits(fiveHour, sevenDay),
+		buildClaudeWeeklyTierLimit("fable", "Fable", modelScopedSevenDay),
 	].filter((limit): limit is UsageLimit => limit !== null);
 
 	if (limits.length === 0) return null;
@@ -864,46 +859,9 @@ export function parseClaudeUsagePayload(
 	const sevenDaySonnet = parseBucket(payload.seven_day_sonnet);
 
 	const limits = [
-		buildUsageLimit({
-			id: "anthropic:5h",
-			label: "Claude 5 Hour",
-			windowId: "5h",
-			windowLabel: "5 Hour",
-			durationMs: 5 * HOUR_MS,
-			bucket: fiveHour,
-			provider: "anthropic",
-			shared: true,
-		}),
-		buildUsageLimit({
-			id: "anthropic:7d",
-			label: "Claude 7 Day",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: sevenDay,
-			provider: "anthropic",
-			shared: true,
-		}),
-		buildUsageLimit({
-			id: "anthropic:7d:opus",
-			label: "Claude 7 Day (Opus)",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: sevenDayOpus,
-			provider: "anthropic",
-			tier: "opus",
-		}),
-		buildUsageLimit({
-			id: "anthropic:7d:sonnet",
-			label: "Claude 7 Day (Sonnet)",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: sevenDaySonnet,
-			provider: "anthropic",
-			tier: "sonnet",
-		}),
+		...buildSharedClaudeLimits(fiveHour, sevenDay),
+		buildClaudeWeeklyTierLimit("opus", "Opus", sevenDayOpus),
+		buildClaudeWeeklyTierLimit("sonnet", "Sonnet", sevenDaySonnet),
 		...buildScopedWeeklyUsageLimits(apiLimitEntries),
 		buildClaudeExtraUsageLimit(payload),
 	].filter((limit): limit is UsageLimit => limit !== null);
@@ -995,15 +953,21 @@ function scopedWeeklyGates(report: UsageReport, kind: ClaudeModelKind | undefine
  * preventing a scoped cap from suppressing unrelated traffic. Feeds ranking
  * pressure and the opt-in reserve-health scope (`scopeLimitsForReserve`);
  * credential-wide hard blocks use {@link scopeClaudeLimitsForModelHardBlock}.
+ * `trustGate`, when given, keeps only the scoped weekly gates it accepts.
  */
-function scopeClaudeLimitsForModel(report: UsageReport, context: CredentialRankingContext | undefined): UsageLimit[] {
+function scopeClaudeLimitsForModel(
+	report: UsageReport,
+	context: CredentialRankingContext | undefined,
+	trustGate?: (limit: UsageLimit) => boolean,
+): UsageLimit[] {
 	const kind = getClaudeModelKind(context);
 	if (!isScopedWeeklyKind(kind)) {
 		return report.limits.filter(
 			limit => limit.scope.shared === true || (kind !== undefined && limit.scope.tier === kind),
 		);
 	}
-	const gates = new Set(scopedWeeklyGates(report, kind));
+	const gateRows = scopedWeeklyGates(report, kind);
+	const gates = new Set(trustGate ? gateRows.filter(trustGate) : gateRows);
 	return report.limits.filter(limit => limit.scope.shared === true || gates.has(limit));
 }
 
@@ -1036,15 +1000,8 @@ function scopeClaudeLimitsForModelHardBlock(
 	report: UsageReport,
 	context: CredentialRankingContext | undefined,
 ): UsageLimit[] {
-	const kind = getClaudeModelKind(context);
-	if (!isScopedWeeklyKind(kind)) {
-		return report.limits.filter(
-			limit => limit.scope.shared === true || (kind !== undefined && limit.scope.tier === kind),
-		);
-	}
 	const nowMs = Date.now();
-	const gates = new Set(scopedWeeklyGates(report, kind).filter(limit => isConfirmedExhaustedTierRow(limit, nowMs)));
-	return report.limits.filter(limit => limit.scope.shared === true || gates.has(limit));
+	return scopeClaudeLimitsForModel(report, context, limit => isConfirmedExhaustedTierRow(limit, nowMs));
 }
 
 function rankingUsedFraction(limit: UsageLimit): number {

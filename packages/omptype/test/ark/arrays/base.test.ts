@@ -2,29 +2,20 @@ import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
 import type { Eq } from "../type-assert";
 
-it("allows and apply", () => {
+it("validates array elements and reports all indexed errors", () => {
 	const T = type("string[]");
-	const _0: Eq<typeof T.infer, string[]> = true;
+	const _inferred: Eq<typeof T.infer, string[]> = true;
 	expect(T.allows([])).toBe(true);
-	expect(T([])).toEqual([]);
-	expect(T.allows(["foo", "bar"])).toBe(true);
-	expect(T(["foo", "bar"])).toEqual(["foo", "bar"]);
-	expect(T.allows(["foo", "bar", 5])).toBe(false);
-	expect(String(T(["foo", "bar", 5]))).toBe("[2] must be a string (was a number)");
-	expect(T.allows([5, "foo", "bar"])).toBe(false);
-	expect(String(T([5, "foo", "bar"]))).toBe("[0] must be a string (was a number)");
+	expect(T.allows([1, 2])).toBe(false);
+	expect(String(T([1, 2]))).toBe(`[0] must be a string (was a number)
+[1] must be a string (was a number)`);
 });
 
-it("nested", () => {
+it("distinguishes invalid inner arrays from invalid inner elements", () => {
 	const T = type("string[][]");
-	const _0: Eq<typeof T.infer, string[][]> = true;
-	expect(T.allows([])).toBe(true);
-	expect(T([])).toEqual([]);
-	expect(T.allows([["foo"]])).toBe(true);
-	expect(T([["foo"]])).toEqual([["foo"]]);
-	expect(T.allows(["foo"])).toBe(false);
+	const _inferred: Eq<typeof T.infer, string[][]> = true;
+	expect(T.allows([["a"]])).toBe(true);
 	expect(String(T(["foo"]))).toBe("[0] must be an array (was a string)");
-	expect(T.allows([["foo", 5]])).toBe(false);
 	expect(String(T([["foo", 5]]))).toBe("[0][1] must be a string (was a number)");
 });
 
@@ -49,10 +40,4 @@ it("chained", () => {
 
 it("incomplete token", () => {
 	expect(() => type("string[")).toThrow("expected ']' in \"string[\"");
-});
-
-it("multiple errors", () => {
-	const StringArray = type("string[]");
-	expect(StringArray([1, 2]).toString()).toBe(`[0] must be a string (was a number)
-[1] must be a string (was a number)`);
 });

@@ -197,6 +197,16 @@ describe("worker model registry mirror", () => {
 		await Promise.resolve();
 	}
 
+	/** Builds the worker mirror first, then registers the main-only runtime provider and flushes it across. */
+	async function registerRuntimeAfterMirror(
+		calls: StreamCalls = { apiKeys: [], aborted: false },
+	): Promise<StreamCalls> {
+		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
+		registry.registerProvider(PROVIDER, runtimeConfig(calls), SOURCE);
+		await flushToMirrors();
+		return calls;
+	}
+
 	it("re-runs a worker-cached `!command` header after main's credential refresh", async () => {
 		const tokenFile = path.join(dir, "header-token.txt");
 		fs.writeFileSync(tokenFile, "stale-header");
@@ -259,11 +269,7 @@ describe("worker model registry mirror", () => {
 	}
 
 	it("mirrors a provider main registers after the mirror was built, with identical models and its runtime key", async () => {
-		// Build the mirror before main registers anything.
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-
-		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
-		await flushToMirrors();
+		await registerRuntimeAfterMirror();
 
 		const mirrored = await probe.providerModels(registry, PROVIDER);
 		expect(JSON.parse(mirrored)).toHaveLength(6);
@@ -276,10 +282,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("streams a custom API defined only on main from the worker, including abort and failure", async () => {
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-		const calls: StreamCalls = { apiKeys: [], aborted: false };
-		registry.registerProvider(PROVIDER, runtimeConfig(calls), SOURCE);
-		await flushToMirrors();
+		const calls = await registerRuntimeAfterMirror();
 
 		const inProcess = await streamOnMain("runtime-model");
 		expect(inProcess).toMatchObject({ stopReason: "stop", text: "hello" });
@@ -306,10 +309,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("streams a worker request whose tools carry class instances, handing main only their tool definitions", async () => {
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-		const calls: StreamCalls = { apiKeys: [], aborted: false, tools: [] };
-		registry.registerProvider(PROVIDER, runtimeConfig(calls), SOURCE);
-		await flushToMirrors();
+		const calls = await registerRuntimeAfterMirror({ apiKeys: [], aborted: false, tools: [] });
 
 		expect(await probe.streamWithTools(registry, PROVIDER, "runtime-model")).toMatchObject({
 			stopReason: "stop",
@@ -328,9 +328,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("runs the worker's fetch override for a main-side custom API, streaming the response body back", async () => {
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
-		await flushToMirrors();
+		await registerRuntimeAfterMirror();
 		const request: FetchSeen = {
 			url: "https://fetch.example.invalid/ok",
 			method: "POST",

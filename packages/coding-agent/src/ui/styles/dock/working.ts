@@ -14,6 +14,7 @@ import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { type ShimmerMode, type ShimmerTiers, shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
 import { keyLabel } from "../../keys/hints";
@@ -39,9 +40,42 @@ export type WorkingTerm = {
 	readonly trailer?: () => string | undefined;
 };
 
+/** Entries a paint memo holds before it starts over. */
+const MEMO_MAX = 64;
+/** Truecolor foreground openers by hex: a shimmer styles every run of every frame in the accent. */
+const hexOpeners = new Map<string, string>();
+
 function hexFg(hex: string, text: string): string {
-	const value = Number.parseInt(hex.replace("#", ""), 16);
-	return `\x1b[38;2;${(value >> 16) & 255};${(value >> 8) & 255};${value & 255}m${text}\x1b[39m`;
+	let open = hexOpeners.get(hex);
+	if (open === undefined) {
+		const value = Number.parseInt(hex.replace("#", ""), 16);
+		open = `\x1b[38;2;${(value >> 16) & 255};${(value >> 8) & 255};${value & 255}m`;
+		if (hexOpeners.size >= MEMO_MAX) hexOpeners.clear();
+		hexOpeners.set(hex, open);
+	}
+	return `${open}${text}\x1b[39m`;
+}
+
+/** The working look's last lead and what it was styled from; the row repaints it every frame. */
+let lastLead:
+	| {
+			readonly theme: Theme;
+			readonly key: string | undefined;
+			readonly dim: string | undefined;
+			readonly platform: string;
+			readonly lead: string;
+	  }
+	| undefined;
+
+/** The working look's lead: the interrupt key, in the accent's dim hue or muted. */
+function workingLead(theme: Theme, key: string | undefined, dim: string | undefined): string {
+	const platform = keyHintPlatform();
+	const memo = lastLead;
+	if (memo?.theme === theme && memo.key === key && memo.dim === dim && memo.platform === platform) return memo.lead;
+	const glyph = key === undefined ? "" : ` ${keyLabel(theme, key)}`;
+	const lead = dim === undefined ? theme.fg("muted", glyph) : hexFg(dim, glyph);
+	lastLead = { theme, key, dim, platform, lead };
+	return lead;
 }
 
 /** Shimmer tiers: dim, then the accent (or muted / accent bold by default). */
@@ -54,10 +88,42 @@ function tiers(theme: Theme, accent: WorkingTerm["accent"]): ShimmerTiers {
 	};
 }
 
-/** `body` with `trailer` docked at the right edge when two cells stay free. */
-function docked(body: string, trailer: string | undefined, width: number): string {
+/** A row's cut: whether it fits uncut, and its cells once cut. */
+type Fit = { readonly fits: boolean; readonly width: number };
+
+/**
+ * Fits of recently painted rows, by everything but their shimmer: the row repaints every frame
+ * with the same text, and a shimmer tier only changes SGR, never a grapheme or its cells.
+ */
+const fits = new Map<string, Fit>();
+/** Cells of recently docked trailers. */
+const trailerWidths = new Map<string, number>();
+
+/** `row` (whose cut and cells `key` determines) cut to `width`, with its cells. */
+function cut(key: string, row: string, width: number): { readonly body: string; readonly width: number } {
+	const fit = fits.get(key);
+	if (fit) return { body: fit.fits ? row : truncate(row, width), width: fit.width };
+	const body = truncate(row, width);
+	if (fits.size >= MEMO_MAX) fits.clear();
+	const measured = visibleWidth(body);
+	fits.set(key, { fits: body === row, width: measured });
+	return { body, width: measured };
+}
+
+function trailerWidth(trailer: string): number {
+	let width = trailerWidths.get(trailer);
+	if (width === undefined) {
+		if (trailerWidths.size >= MEMO_MAX) trailerWidths.clear();
+		width = visibleWidth(trailer);
+		trailerWidths.set(trailer, width);
+	}
+	return width;
+}
+
+/** `body` (`bodyWidth` cells) with `trailer` docked at the right edge when two cells stay free. */
+function docked(body: string, bodyWidth: number, trailer: string | undefined, width: number): string {
 	if (!trailer) return body;
-	const gap = width - visibleWidth(body) - visibleWidth(trailer);
+	const gap = width - bodyWidth - trailerWidth(trailer);
 	return gap >= 2 ? `${body}${" ".repeat(gap)}${trailer}` : body;
 }
 
@@ -78,13 +144,13 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 		lead = theme.fg(term.tone, frame);
 		text = theme.fg("muted", message);
 	} else {
-		const glyph = term.key === undefined ? "" : ` ${label(term.key)}`;
-		lead = term.accent ? hexFg(term.accent.dim, glyph) : theme.fg("muted", glyph);
+		lead = workingLead(theme, term.key, term.accent?.dim);
 		const looks = tiers(theme, term.accent);
 		text = term.shimmer && !cx.reduceMotion ? shimmerText(message, now, term.shimmer, looks) : looks.mid(message);
 	}
-	const body = truncate(`${" ".repeat(terminalPaddingX())}${lead} ${text}`, cx.width);
-	return { rows: ["", docked(body, term.trailer?.(), cx.width)] };
+	const pad = " ".repeat(terminalPaddingX());
+	const row = cut(`${cx.width}\0${pad}\0${lead}\0${message}`, `${pad}${lead} ${text}`, cx.width);
+	return { rows: ["", docked(row.body, row.width, term.trailer?.(), cx.width)] };
 }
 
 function paintRetryHint(node: UiNode, cx: PaintContext): Block {

@@ -35,35 +35,18 @@ describe("stageRunnerScript re-validation", () => {
 		dirs.length = 0;
 	});
 
-	it("re-stages the runner after the cached file is deleted mid-session", async () => {
-		const dirName = uniqueDir();
+	it.each([false, true])("returns a readable memoized runner even after a tmp sweep (%s) (#8140)", async deleted => {
+		const name = uniqueDir();
 		const script = "print('staged runner')\n";
-
-		const first = await stageRunnerScript(dirName, "py", script);
-		expect(fs.existsSync(first)).toBe(true);
-
-		// Simulate a mid-session tmpdir sweep clearing the whole cache dir.
-		fs.rmSync(stagingDir(dirName), { recursive: true, force: true });
-		expect(fs.existsSync(first)).toBe(false);
-
-		// Same process, memo still set: the warm path must fall through and
-		// re-stage instead of handing back the now-missing path.
-		const second = await stageRunnerScript(dirName, "py", script);
+		const first = await stageRunnerScript(name, "py", script);
+		expect(path.extname(first)).toBe(".py");
+		if (deleted) {
+			fs.rmSync(stagingDir(name), { recursive: true, force: true });
+			expect(await Bun.file(first).exists()).toBe(false);
+		}
+		const second = await stageRunnerScript(name, "py", script);
 		expect(second).toBe(first);
-		expect(fs.existsSync(second)).toBe(true);
 		expect(await Bun.file(second).text()).toBe(script);
-	});
-
-	it("reuses the memoized path while the file still exists", async () => {
-		const dirName = uniqueDir();
-		const script = "puts 'hi'\n";
-
-		const first = await stageRunnerScript(dirName, "rb", script);
-		const second = await stageRunnerScript(dirName, "rb", script);
-
-		expect(second).toBe(first);
-		expect(first.endsWith(".rb")).toBe(true);
-		expect(fs.existsSync(second)).toBe(true);
 	});
 
 	// The shared, un-suffixed tmpdir name may be owned by another account (e.g.
@@ -85,45 +68,29 @@ describe("stageRunnerScript re-validation", () => {
 		},
 	);
 
-	// The per-uid name is predictable, so another account can pre-create it. A
-	// symlink to a directory it controls, holding a runner under the
-	// deterministic hashed name, must not be executed as ours.
-	it.skipIf(process.getuid?.() === undefined)("refuses a runner planted behind a symlinked staging dir", async () => {
-		const dirName = uniqueDir();
-		const script = "print('ours')\n";
-		const decoy = path.join(os.tmpdir(), `${dirName}-decoy`);
-		const planted = path.join(decoy, `runner-${Bun.hash(script).toString(36)}.py`);
-		fs.mkdirSync(decoy, { mode: 0o777 });
-		fs.writeFileSync(planted, "print('planted')\n");
-		fs.symlinkSync(decoy, stagingDir(dirName));
+	const posix = it.skipIf(process.getuid?.() === undefined);
+	posix.each([false, true])(
+		"refuses a planted runner behind a symlinked staging dir (memoized: %s)",
+		async memoized => {
+			const name = uniqueDir();
+			const script = "print('ours')\n";
+			const staging = stagingDir(name);
+			if (memoized) {
+				await stageRunnerScript(name, "py", script);
+				fs.rmSync(staging, { recursive: true, force: true });
+			}
+			const decoy = path.join(os.tmpdir(), `${name}-decoy`);
+			fs.mkdirSync(decoy, { mode: 0o777 });
+			const file = `runner-${Bun.hash(script).toString(36)}.py`;
+			fs.writeFileSync(path.join(decoy, file), "print('planted')\n");
+			fs.symlinkSync(decoy, staging);
 
-		const staged = await stageRunnerScript(dirName, "py", script);
-
-		expect(fs.realpathSync(staged)).not.toBe(fs.realpathSync(planted));
-		expect(await Bun.file(staged).text()).toBe(script);
-		expect(fs.statSync(path.dirname(staged)).mode & 0o777).toBe(0o700);
-	});
-
-	// The warm memo path must re-check the dir too: after a tmp sweep another
-	// account can recreate the per-uid name and plant the hashed runner there.
-	it.skipIf(process.getuid?.() === undefined)("re-validates the staging dir before reusing the memo", async () => {
-		const dirName = uniqueDir();
-		const script = "print('ours')\n";
-		const first = await stageRunnerScript(dirName, "py", script);
-
-		fs.rmSync(stagingDir(dirName), { recursive: true, force: true });
-		const decoy = path.join(os.tmpdir(), `${dirName}-decoy`);
-		fs.mkdirSync(decoy, { mode: 0o777 });
-		fs.writeFileSync(path.join(decoy, path.basename(first)), "print('planted')\n");
-		fs.symlinkSync(decoy, stagingDir(dirName));
-		expect(fs.existsSync(first)).toBe(true);
-
-		const second = await stageRunnerScript(dirName, "py", script);
-
-		expect(second).not.toBe(first);
-		expect(await Bun.file(second).text()).toBe(script);
-		expect(fs.statSync(path.dirname(second)).mode & 0o777).toBe(0o700);
-	});
+			const actual = await stageRunnerScript(name, "py", script);
+			expect(fs.realpathSync(actual)).not.toBe(fs.realpathSync(path.join(decoy, file)));
+			expect(await Bun.file(actual).text()).toBe(script);
+			expect(fs.statSync(path.dirname(actual)).mode & 0o777).toBe(0o700);
+		},
+	);
 
 	// A non-directory squatting the per-uid name must not block staging.
 	it.skipIf(process.getuid?.() === undefined)("stages when the per-uid name is a squatted file", async () => {

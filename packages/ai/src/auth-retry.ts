@@ -387,6 +387,12 @@ async function runOAuthAttempt<T>(
 	}
 }
 
+export type WithAuthOptions = {
+	isAuthError?: (error: unknown) => boolean;
+	signal?: AbortSignal;
+	missingKeyMessage?: string;
+};
+
 /**
  * Runs an auth-protected operation through the central a/b/c retry policy.
  *
@@ -410,7 +416,7 @@ async function runOAuthAttempt<T>(
 export async function withAuth<T>(
 	key: ApiKey | undefined,
 	attempt: (key: string) => Promise<T>,
-	opts?: { isAuthError?: (error: unknown) => boolean; signal?: AbortSignal; missingKeyMessage?: string },
+	opts?: WithAuthOptions,
 ): Promise<T> {
 	const isAuthError = opts?.isAuthError ?? isAuthRetryableError;
 	const missingKey = (): Error => new AIError.MissingApiKeyError(undefined, opts?.missingKeyMessage);
