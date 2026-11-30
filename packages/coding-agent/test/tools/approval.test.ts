@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
+	buildApprovalPrompt,
 	type ApprovalMode,
 	canToolAllowAvoidPrompt,
 	denyError,
@@ -1023,5 +1024,20 @@ describe("canToolAllowAvoidPrompt", () => {
 		[{ "tools.approvalMode": "write", "tools.approval": { bash: "deny" } }, false],
 	] satisfies [Overrides, boolean][])("settings %j → %p", (overrides, expected) => {
 		expect(canToolAllowAvoidPrompt("bash", "exec", { settings: Settings.isolated(overrides) })).toBe(expected);
+	});
+});
+
+describe("buildApprovalPrompt", () => {
+	it("sanitizes sessionLabel via sanitizeText", async () => {
+		const prompt = await buildApprovalPrompt(
+			tool("bash", "exec"),
+			{ command: "cd /tmp/dir && pwd" },
+			{
+				reason: "test",
+				sessionLabel: "Trust /tmp/SECRET_TOKEN/dir for this session",
+				sanitizeText: text => text.replace("SECRET_TOKEN", "[REDACTED]"),
+			},
+		);
+		expect(prompt.session).toBe("Trust /tmp/[REDACTED]/dir for this session");
 	});
 });
