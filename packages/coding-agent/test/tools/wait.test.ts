@@ -1119,15 +1119,20 @@ describe("wait", () => {
 		});
 	});
 
-	test("wait.maxMs bounds a wait on still-running work", async () => {
+	test("wait.maxMs caps the top ladder window of a job wait", async () => {
 		vi.useFakeTimers();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const id = manager.register("bash", "long", async () => new Promise<string>(() => {}), { ownerId: "Main" });
-		const waiting = new WaitTool(session(manager, "Main", false, waitMaxMs(60_000))).execute("wait-capped", {});
-		vi.advanceTimersByTime(60_000);
-		const result = await waiting;
-		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "running" });
-		manager.cancel(id);
+		const { manager, job } = idleJob();
+		const tool = new WaitTool(session(manager, "Main", false, { tuiTranscript: true, ...waitMaxMs(60_000) }));
+		const result = await elapse(tool, 60_000);
+		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
+		expect(report(result)).toContain("No job finished within 1m");
+	});
+
+	test("the default wait.maxMs leaves an explicit wait.idleTimeout longer than 30 minutes alone", async () => {
+		vi.useFakeTimers();
+		const { manager, job } = idleJob();
+		const result = await elapse(new WaitTool(session(manager, "Main", false, idleTimeout("1h"))), 3_600_000);
+		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
 	});
 
 	test("the default wait.maxMs still caps a wait at 30 minutes", async () => {
@@ -1147,9 +1152,11 @@ describe("wait", () => {
 		const { promise, resolve } = Promise.withResolvers<string>();
 		const id = manager.register("bash", "long", async () => promise, { ownerId: "Main" });
 		let settled = false;
-		const waiting = new WaitTool(session(manager, "Main", false, waitMaxMs(0))).execute("wait-uncapped", {}).finally(() => {
-			settled = true;
-		});
+		const waiting = new WaitTool(session(manager, "Main", false, waitMaxMs(0)))
+			.execute("wait-uncapped", {})
+			.finally(() => {
+				settled = true;
+			});
 		vi.advanceTimersByTime(2 * 60 * 60_000);
 		await Promise.resolve();
 		expect(settled).toBe(false);

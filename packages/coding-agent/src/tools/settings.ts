@@ -1336,7 +1336,7 @@ export const cfgWaitMaxMs = register({
 		group: "Execution",
 		label: "Wait Safety Cap",
 		description:
-			"Longest a `wait` call blocks on still-running background work before it returns a snapshot, in milliseconds. Set to 0 to wait until a result, a message, or a steering interrupt.",
+			"Longest a `wait` under the ladder idle timeout blocks on still-running background jobs or services before it returns a snapshot, in milliseconds. Set to 0 to wait until a result, a message, or a steering interrupt. An explicit `wait.idleTimeout` duration and waits for a reply are not capped.",
 		options: [
 			{ value: "0", label: "No cap" },
 			{ value: "1800000", label: "30 minutes" },
