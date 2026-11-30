@@ -150,6 +150,17 @@ interface RuntimePackageJson {
 	omp?: PluginManifest;
 	pi?: PluginManifest;
 }
+
+/** The plugins dir `bun.lock` before a change, or null when absent: a failed install restores or removes it. */
+async function readPluginsBunLock(): Promise<string | null> {
+	try {
+		return await Bun.file(path.join(getPluginsDir(), "bun.lock")).text();
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+		return null;
+	}
+}
+
 // =============================================================================
 // Plugin Manager
 // =============================================================================
@@ -531,14 +542,7 @@ export class PluginManager {
 		// runtime-config save — must either complete entirely or leave the
 		// lockfile pointing at its pre-install state. Absent before install means
 		// "remove on rollback".
-		const bunLockPath = path.join(getPluginsDir(), "bun.lock");
-		let bunLockBefore: string | null;
-		try {
-			bunLockBefore = await Bun.file(bunLockPath).text();
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-			bunLockBefore = null;
-		}
+		const bunLockBefore = await readPluginsBunLock();
 		const depsBefore = await this.#readDeps(pkgJsonPath);
 		const packageInstallSpec = gitSource ? gitInstallSpec(spec.packageName, gitSource) : spec.packageName;
 		const existingActualName = gitSource
@@ -1252,14 +1256,7 @@ export class PluginManager {
 	 */
 	async #reconcileVersionDrift(name: string, expected: string): Promise<boolean> {
 		const packageJsonBefore = await Bun.file(getPluginsPackageJson()).text();
-		const bunLockPath = path.join(getPluginsDir(), "bun.lock");
-		let bunLockBefore: string | null;
-		try {
-			bunLockBefore = await Bun.file(bunLockPath).text();
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-			bunLockBefore = null;
-		}
+		const bunLockBefore = await readPluginsBunLock();
 		const snapshot = await this.#snapshotInstalledPackage(name);
 		let fixed = false;
 		try {

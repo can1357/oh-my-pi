@@ -34,10 +34,19 @@ import {
 
 export type { ExtensionInspectorSource, LiveToolRecord };
 
+/**
+ * Canonical tool paths, kept on the live source. Canonicalizing is a `realpath` (slow on Windows)
+ * and every selection move redraws every tool row, so each path resolves once per source: one
+ * `/extensions` session.
+ */
+const kCanonicalPaths = Symbol("extensions.canonicalPaths");
+
 /** The session's live tools, joined with discovered tool files. */
 export interface ToolRuntimeSource {
 	getLiveTool(name: string): LiveToolRecord | undefined;
 	listLiveTools?(): LiveToolRecord[];
+	/** Memo of {@link snapshotTools}' path canonicalization. */
+	[kCanonicalPaths]?: Map<string, string>;
 }
 
 /** Lines of prose/content shown before an expand. */
@@ -126,12 +135,33 @@ export function withDisabledIds(
 
 // ─── Live sources ───────────────────────────────────────────────────────────
 
+/** One draw's view of the live tools (see {@link snapshotTools}). */
+export interface ToolSnapshot extends ToolRuntimeSource {
+	/** `normalizePathForComparison`, memoized for the lifetime of the snapshotted source. */
+	canonicalPath(filePath: string): string;
+}
+
+/** `normalizePathForComparison`, memoized for the lifetime of the snapshotted source. */
+function memoizedCanonicalPath(source: ToolRuntimeSource): (filePath: string) => string {
+	const paths = (source[kCanonicalPaths] ??= new Map());
+	return filePath => {
+		let canonical = paths.get(filePath);
+		if (canonical === undefined) {
+			canonical = normalizePathForComparison(filePath);
+			paths.set(filePath, canonical);
+		}
+		return canonical;
+	};
+}
+
 /** One listing of the live tools for a draw (the session is asked once). */
-export function snapshotTools(source: ToolRuntimeSource | undefined): ToolRuntimeSource | undefined {
-	if (!source?.listLiveTools) return source;
+export function snapshotTools(source: ToolRuntimeSource | undefined): ToolSnapshot | undefined {
+	if (!source) return undefined;
+	const canonicalPath = memoizedCanonicalPath(source);
+	if (!source.listLiveTools) return { getLiveTool: name => source.getLiveTool(name), canonicalPath };
 	const listed = source.listLiveTools();
 	const byName = new Map(listed.map(entry => [entry.name, entry]));
-	return { getLiveTool: name => byName.get(name), listLiveTools: () => listed };
+	return { getLiveTool: name => byName.get(name), listLiveTools: () => listed, canonicalPath };
 }
 
 export function isDiscoveredMcpServer(raw: unknown): raw is MCPServerDisplay {
@@ -144,7 +174,7 @@ function isFilesystemPath(value: string): boolean {
 }
 
 /** The live tools a discovered tool file registered (a factory may register several). */
-export function liveToolsFor(ext: Extension, source: ToolRuntimeSource | undefined): LiveToolRecord[] {
+export function liveToolsFor(ext: Extension, source: ToolSnapshot | undefined): LiveToolRecord[] {
 	if (!source || isShadowedExtension(ext)) return [];
 	const listed = source.listLiveTools?.();
 	const exact =
@@ -160,7 +190,7 @@ export function liveToolsFor(ext: Extension, source: ToolRuntimeSource | undefin
 		tool =>
 			tool.sourcePath &&
 			isFilesystemPath(tool.sourcePath) &&
-			normalizePathForComparison(tool.sourcePath) === normalizePathForComparison(ext.path),
+			source.canonicalPath(tool.sourcePath) === source.canonicalPath(ext.path),
 	);
 	if (fromFile.length > 0) return fromFile;
 	if (candidates.some(tool => tool.sourcePath && isFilesystemPath(tool.sourcePath))) return [];
@@ -211,7 +241,7 @@ function mcpListHint(snapshot: MCPRuntimeSnapshot): string {
 export function rowHint(
 	ext: Extension,
 	mcp: MCPRuntimeSnapshot | undefined,
-	tools: ToolRuntimeSource | undefined,
+	tools: ToolSnapshot | undefined,
 ): string | undefined {
 	if (mcp) return joinHints(mcpListHint(mcp), projectHint(ext));
 	let detail: string | undefined;
