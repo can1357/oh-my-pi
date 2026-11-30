@@ -185,7 +185,7 @@ Adjacent but related lifecycle hooks:
 
 - `branch()` cannot target `null`; use `resetLeaf()` for root-before-first-entry state.
 - `branchWithSummary()` supports `null` target and records `fromId: "root"`.
-- Selecting the current leaf in `/tree` is normally a UI no-op, except interactive `ask` re-answer. Direct `navigateTree()` and transcript rewind can still rewind past a current-leaf user message.
+- Selecting the current leaf in `/tree` is normally a UI no-op, except interactive `ask` re-answer. Direct `navigateTree()` calls can still rewind past a current-leaf user message within the same session; transcript rewind can rewind past that request into a new session via `AgentSession.branch()`.
 - Requested summarization requires an active model. Built-in summary generation also requires a provider credential; hook-supplied summaries and navigation with no abandoned entries do not invoke that credential check.
 - If summarization is aborted, navigation is cancelled and leaf is unchanged.
 - In-memory sessions never return a branch file path from `createBranchedSession`, though their in-memory entries are replaced.
