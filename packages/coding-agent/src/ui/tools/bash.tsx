@@ -381,6 +381,8 @@ function shellHead(
 /** The shell engine's presentation the transcript threads in (`bash` with shell visualization). */
 interface ShellContext {
 	readonly shellPresentation?: ShellVizPresentation;
+	/** The presentation is of the run's trace: the script after any hoisted leading `cd`, not the raw command. */
+	readonly shellTraced?: boolean;
 	readonly shellReplayEpoch?: number;
 	readonly shellStep?: { readonly focus: readonly string[] };
 	/** Takes the `shell` node's events (its view toggle and menu: layers, split, inspect). */
@@ -483,6 +485,11 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
+			// The traced script is the command after the executor hoisted any leading `cd`,
+			// so its directory comes from the result; untraced, the raw command still carries it.
+			const traced = shell?.shellTraced === true;
+			const scriptCwd = traced ? (details?.cwd ?? config.cwd?.(args)) : config.cwd?.(args);
+			const prefix = traced ? line(args, details).prefix : cmd.prefix;
 			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
 			const elapsedMs = isPartial
 				? state.elapsedMs
@@ -517,7 +524,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 							context={shell!}
 							presentation={presentation}
 							liveOrigin={state.executionStarted}
-							cwd={displayWorkdir(config.cwd?.(args))}
+							cwd={displayWorkdir(scriptCwd)}
 						/>
 					) : (
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
@@ -547,7 +554,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				inline: true,
 				term: {
 					look: "bash",
-					prefix: cmd.prefix,
+					prefix,
 					header: config.header,
 					...(callIntent(args) ? { intent: callIntent(args) } : {}),
 					result: true,
