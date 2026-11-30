@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A subagent no longer reports a woken turn to its parent as finished when another message arrives while its own background job runs
+- A subagent no longer reports a woken turn to its parent as finished when another message arrives while its own background job runs ([#21148](https://github.com/can1357/oh-my-pi/pull/21148) by [@itskaism](https://github.com/itskaism))
 
 ## [19.4.0] - 2026-11-30
 
