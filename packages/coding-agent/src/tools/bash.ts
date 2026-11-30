@@ -2130,10 +2130,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
+		// A positive `tools.maxTimeout` bounds every deadline, so there `0` resolves to the cap.
 		const requestedTimeoutSec = rawTimeout ?? 300;
-		const timeoutDisabled = requestedTimeoutSec === 0;
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
-		const timeoutSec = timeoutDisabled ? undefined : clampTimeout("bash", requestedTimeoutSec, maxTimeout);
+		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
+		const timeoutSec = timeoutDisabled
+			? undefined
+			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
 		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
 			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));

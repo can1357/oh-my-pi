@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A positive `tools.maxTimeout` now caps bash and eval calls that pass `timeout: 0` instead of letting them run with no deadline ([#21164](https://github.com/can1357/oh-my-pi/issues/21164))
 
 ## [19.4.0] - 2026-11-30
 
