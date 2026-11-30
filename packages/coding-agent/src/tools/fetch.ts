@@ -19,7 +19,6 @@ import {
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
@@ -256,7 +255,8 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
  * The Grok model, bearer, base URL and extra headers for reading an X URL: the first model of
  * {@link xaiModelChain} whose credential resolves (an API key or a refreshed OAuth access token),
  * never sending official xAI OAuth credentials to a custom endpoint. Under `--offline` only models on
- * the session model's provider qualify. `undefined` for other URLs and without usable xAI credentials.
+ * the session model's provider qualify. `undefined` for other URLs, without a model registry, without
+ * usable xAI credentials, and offline when no candidate is on the session model's provider.
  */
 async function resolveXReader(url: string, session: ToolSession, signal: AbortSignal | undefined) {
 	const { settings, modelRegistry } = session;

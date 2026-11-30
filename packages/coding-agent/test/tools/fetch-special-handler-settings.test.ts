@@ -125,7 +125,7 @@ describe("URL site handlers use their session settings", () => {
 			expect(readUrl.mock.calls[0]?.[1]?.siteCredentials).toContainEqual({ site: "x", token: "test-xai-key" });
 		});
 
-		it("skips a higher-ranked xai-oauth model and reads through the session's xai provider", async () => {
+		it("skips an xai-oauth model earlier in the web role chain and reads through the session's xai provider", async () => {
 			const readUrl = stubReader();
 			const settings = Settings.isolated({ "models.offline": true });
 			const modelRegistry = xaiRegistry(settings);
