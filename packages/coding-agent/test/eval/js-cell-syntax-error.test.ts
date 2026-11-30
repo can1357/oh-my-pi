@@ -258,6 +258,21 @@ function noEarlyRows(): Row[] {
 	return rows;
 }
 
+// Each accepted follower, then each space before its operand, then a lone backtick line: the early close is the backtick after `x`, at index 12.
+function followerSpaceRows(): Row[] {
+	const rows: Row[] = [];
+	for (const follower of ["in", "instanceof", "as", "satisfies"]) {
+		for (const space of ["", " ", "  ", "\n"]) {
+			rows.push({
+				label: `accepted follower ${follower} then ${JSON.stringify(space)} before its operand`,
+				cell: `const a = \`x\`${follower}${space};\n\`;`,
+				early: { at: 12, repaired: `const a = \`x\\\`${follower}${space};\n\`;` },
+			});
+		}
+	}
+	return rows;
+}
+
 function unescapeRows(): Row[] {
 	const rows: Row[] = [];
 	const wrappers: Array<[string, string]> = [
@@ -339,6 +354,10 @@ describe("early template close matrix", () => {
 
 	it("cells without an early close get no hint", async () => {
 		expect(await failingLabels(noEarlyRows())).toEqual([]);
+	});
+
+	it("accepted followers keep the hint whatever space precedes their operand", async () => {
+		expect(await failingLabels(followerSpaceRows())).toEqual([]);
 	});
 
 	it("unescaping one backtick of a valid cell moves the hint to that backtick", async () => {
