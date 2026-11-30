@@ -4612,10 +4612,10 @@ function mapCopilotModel(
 		defaultContextMax !== undefined && defaultContextMax > 0 && contextWindow !== null && maxTokens !== null
 			? Math.min(contextWindow, defaultContextMax + maxTokens)
 			: contextWindow;
+	// Effort support is rule-owned (`providers/github-copilot.kdl`); pinning it here would
+	// override a model's reviewed opt-in.
 	const completionsCompat =
-		api === "openai-completions"
-			? { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false }
-			: undefined;
+		api === "openai-completions" ? { supportsStore: false, supportsDeveloperRole: false } : undefined;
 	const served = { api, baseUrl: requestBaseUrl, name, input, contextWindow: defaultTierWindow, maxTokens };
 	const unreferencedIdentity =
 		reference === undefined && api === "anthropic-messages"

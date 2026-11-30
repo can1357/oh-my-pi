@@ -509,6 +509,16 @@ describe("Gemini 4", () => {
 			expect(getSupportedEfforts(model)).toEqual(efforts("low medium high"));
 		}
 	});
+
+	it("offers Neon the ladder GitHub Copilot validates, on its 1M tier too", () => {
+		// Copilot chat completions answer 400 to `reasoning_effort: "minimal"` for Neon.
+		for (const id of ["gemini-4-neon", "gemini-4-neon-1m"]) {
+			const model = completions(id, "github-copilot", "https://api.githubcopilot.com", {
+				compat: { supportsStore: false, supportsDeveloperRole: false },
+			});
+			expect(getSupportedEfforts(model)).toEqual(efforts("low medium high xhigh"));
+		}
+	});
 });
 
 describe("Claude Haiku 5.5 discovery", () => {

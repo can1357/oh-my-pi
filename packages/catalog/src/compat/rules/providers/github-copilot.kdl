@@ -55,8 +55,11 @@ provider "github-copilot" {
 		additive-session-header "x-client-session-id"
 	}
 	// Replaces the provider check that disabled reasoning params on chat completions.
+	// Effort support is rule-owned rather than pinned by discovery, so a model
+	// with live evidence can opt back in.
 	on-api "openai-completions" {
 		supports-reasoning-params #false
+		supports-reasoning-effort #false
 	}
 	// Copilot caps GPT-5.4 below the lineage's 1M window (model-limits in
 	// runtime/behavior.kdl), so the class-wide window patch and uncapped
@@ -124,11 +127,18 @@ provider "github-copilot" {
 	models "grok-4.6" "grok-4.6-1m" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
-	// Copilot lists `xhigh` among Gemini 4 Neon's reasoning efforts, but the
-	// gemini class only attaches an effort ladder to revisions `>=2.5 <3.7`.
-	// residue: taxonomy ranks and exact globs do not isolate this model.
-	models "gemini-4-neon" {
-		thinking-mode "effort"
+	// Live probe 2026-11-30: `/chat/completions` checks `reasoning_effort`
+	// against the model's `/models` `capabilities.supports.reasoning_effort`.
+	// gemini-4-neon lists low|medium|high|xhigh; `minimal` answers `400
+	// reasoning_effort "minimal" is not supported by model gemini-4-neon`, and
+	// one prompt spent 1,479 completion tokens at `low` against 3,910
+	// (`usage.reasoning_tokens` 3,907) at `xhigh`. Other chat-completions rows
+	// stay off the wire until probed (gemini-4-argon answers 400 to `xhigh`).
+	// residue: the probed model plus its synthesized `-1m` long-context row
+	// (same wire model); taxonomy ranks would also take other Gemini 4 rows.
+	models "gemini-4-neon" "gemini-4-neon-1m" {
+		supports-reasoning-params #true
+		supports-reasoning-effort #true
 		thinking-efforts "low" "medium" "high" "xhigh"
 	}
 	// Copilot bills these OpenAI flagships in two tiers: the default tier ends

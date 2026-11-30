@@ -1,9 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 
 const testContext: Context = { messages: [{ role: "user", content: "hello", timestamp: Date.now() }] };
 
@@ -35,5 +38,37 @@ describe("GitHub Copilot reasoning request construction", () => {
 		expect(payload.output_config).toEqual({ effort: "high" });
 		// The Copilot proxy strips betas and demotes thinking to text, so `context_management` must not be sent (#3288).
 		expect(payload.context_management).toBeUndefined();
+	});
+
+	it("sends Gemini 4 Neon every reasoning_effort Copilot lists, xhigh included (#21084)", async () => {
+		// Built the way the runtime does: Copilot `/models` discovery, then `buildModel`.
+		const data = ["gemini-4-neon", "gemini-4-argon"].map(id => ({
+			id,
+			name: id,
+			capabilities: {
+				type: "chat",
+				supports: { vision: true },
+				limits: { max_context_window_tokens: 1_048_576, max_output_tokens: 65_536, max_prompt_tokens: 983_040 },
+			},
+		}));
+		const discovery = githubCopilotModelManagerOptions({
+			apiKey: options.apiKey,
+			fetch: async () => Response.json({ data }),
+		});
+		const specs = (await discovery.fetchDynamicModels?.()) ?? [];
+		const sent = async (id: string, reasoning: Effort) => {
+			const spec = specs.find(row => row.id === id);
+			if (!spec) throw new Error(`discovery returned no ${id} row`);
+			const model = buildModel(spec) as Model<"openai-completions">;
+			const payload = await capturePayload((onPayload, signal) =>
+				streamOpenAICompletions(model, testContext, { ...options, reasoning, signal, onPayload }),
+			);
+			return payload.reasoning_effort;
+		};
+		for (const effort of [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]) {
+			expect(await sent("gemini-4-neon", effort)).toBe(effort);
+		}
+		// Copilot answers 400 to an effort a model does not list; unprobed Gemini rows stay off the wire.
+		expect(await sent("gemini-4-argon", Effort.High)).toBeUndefined();
 	});
 });
