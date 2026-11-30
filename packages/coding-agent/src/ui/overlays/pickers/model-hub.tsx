@@ -252,7 +252,7 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 	return present([
 		pickerAction(
 			"assign",
-			"Assign role",
+			hub.quickPick ? "Set default" : "Assign role",
 			"enter",
 			hub.browser.pickerSelected ? { primary: true } : { primary: true, disabled: "No model selected" },
 		),

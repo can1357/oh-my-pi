@@ -173,7 +173,12 @@ import {
 
 import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
-import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
+import {
+	cfgCycleOrder,
+	cfgDisabledProviders,
+	cfgModelHubQuickPick,
+	cfgModelRoleStorage,
+} from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import { cfgTreeFilterMode } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
@@ -1325,6 +1330,7 @@ export class SelectorController {
 						currentSelector: this.ctx.session.model
 							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
 							: undefined,
+						quickPick: cfgModelHubQuickPick.get(this.ctx.settings),
 					},
 					terminalRows: () => size().rows,
 					onState: state => {
