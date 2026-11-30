@@ -5347,14 +5347,15 @@ export class ModelRegistry {
 
 	/**
 	 * Whether this install still names `providerId`, whether or not it holds rows
-	 * yet: a provider `hasProvider` sees, a built-in model manager, a generated
-	 * catalog provider, or a configured or runtime override. A built-in provider
-	 * with a cold cache (a key rotation, a cache-namespace bump, a new machine)
-	 * has no rows until it is fetched, but it has not been removed.
+	 * yet: a provider `hasProvider` sees, one the settings disable, a built-in model
+	 * manager, a generated catalog provider, or a configured or runtime override. A
+	 * built-in provider with a cold cache (a key rotation, a cache-namespace bump, a new
+	 * machine) has no rows until it is fetched, but it has not been removed.
 	 */
 	isKnownProvider(providerId: string): boolean {
 		return (
 			this.hasProvider(providerId) ||
+			getDisabledProviderIdsFromSettings(this.#settings).has(providerId) ||
 			BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerId] === true ||
 			isGeneratedProvider(providerId) ||
 			this.#providerOverrides.has(providerId) ||
