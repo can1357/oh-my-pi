@@ -2,7 +2,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
+import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
@@ -126,6 +126,44 @@ export function parseRetryFallbackSelector(
 		id,
 		thinkingLevel: parsed.thinkingLevel,
 	};
+}
+
+/** A retired selector as the model it names, for a migration key. */
+export interface MigrationSource {
+	provider: string;
+	/** The ids it may name its model by: as written, and with a routing pin read off. */
+	ids: readonly string[];
+	thinkingLevel: ConfiguredThinkingLevel | undefined;
+}
+
+/**
+ * A routing pin (`z-ai/glm-4.7@cerebras`, before or after a thinking suffix) picks
+ * the model's upstream, not another model, so the selector also names its model by
+ * the id it has with the pin read off, as the session-model resolver reads one. A
+ * literal id that holds an `@` keeps its id as written.
+ */
+export function parseMigrationSource(
+	selector: string,
+	modelLookup?: Pick<RetryFallbackModelLookup, "find">,
+): MigrationSource | undefined {
+	const saved = parseRetryFallbackSelector(selector, modelLookup);
+	if (!saved) return undefined;
+	const routing = splitUpstreamRouting(selector.trim());
+	const unpinned = routing && parseRetryFallbackSelector(routing.base, modelLookup);
+	return {
+		provider: saved.provider,
+		ids: unpinned ? [saved.id, unpinned.id] : [saved.id],
+		thinkingLevel: saved.thinkingLevel ?? unpinned?.thinkingLevel,
+	};
+}
+
+/**
+ * Whether `model` is the migration source's model under another provider. An id
+ * matches the model's own id, or names the model's provider ahead of it, as a
+ * gateway that listed `openai/gpt-4o-mini` does for `openai`'s `gpt-4o-mini`.
+ */
+export function isMigrationToSameModel(source: MigrationSource, model: Model): boolean {
+	return source.ids.some(id => id === model.id || id === `${model.provider}/${model.id}`);
 }
 
 /** Whether a fallback-chain key is a model selector rather than a role. */
@@ -292,16 +330,20 @@ export function validateRetryFallbackChains(
 				}
 			} else {
 				const parsedKey = parseRetryFallbackSelector(key, modelRegistry);
-				// An entry resolves as resume expands it for this key: a `provider/*`
-				// entry names the key's model under that provider.
+				const savedKey = parseMigrationSource(key, modelRegistry);
+				// An entry resolves as resume expands it for this key (a `provider/*` entry
+				// names the key's model under that provider), and resume migrates only to the
+				// same model, so an entry naming another model does not make a migration key.
 				const resolvesMigrationTarget =
 					parsedKey !== undefined &&
+					savedKey !== undefined &&
 					Array.isArray(chain) &&
 					chain.length > 0 &&
 					chain.every(selectorStr => {
 						if (typeof selectorStr !== "string") return false;
 						const parsed = parseRetryFallbackChainEntry(modelRegistry, selectorStr, parsedKey);
-						return parsed !== undefined && resolveRoutedModelSelector(modelRegistry, parsed.raw) !== undefined;
+						const target = parsed && resolveRoutedModelSelector(modelRegistry, parsed.raw);
+						return target !== undefined && isMigrationToSameModel(savedKey, target.model);
 					});
 				if (!parsedKey) {
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
