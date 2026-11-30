@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Edit diffs preserve each line’s original spacing when highlighting changed words. Long replacements with many differing words skip word highlighting to keep rendering responsive ([#21201](https://github.com/can1357/oh-my-pi/pull/21201) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
