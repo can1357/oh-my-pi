@@ -676,6 +676,7 @@ function host(f: Fixture, main = () => f.main) {
 		input: () => input(f),
 		main,
 		focusAgent: vi.fn(),
+		showAgentHub: vi.fn(),
 		showJobsSheet: vi.fn(),
 		steer: vi.fn(),
 		stopTurn: vi.fn(),
@@ -742,7 +743,7 @@ describe("TrayFeed", () => {
 		);
 	});
 
-	it("routes each event: open, stop, dismiss and the jobs sheet; the done card and `agents.open` open nothing", () => {
+	it("routes each event: open, stop, dismiss, the jobs sheet and the hub; the done card opens nothing", () => {
 		const { host, tray } = setup(seeded());
 		tray.describe();
 
@@ -779,11 +780,9 @@ describe("TrayFeed", () => {
 		expect(refs(after)).toEqual(["Scout", "bg_1", "done"]);
 		expect(JSON.stringify(children(after).find(node => prop(node, "ref") === "done"))).toContain('"2 done"');
 
-		const calls = (): number[] =>
-			[host.focusAgent, host.showJobsSheet, host.stopTurn, host.cancelJob].map(fn => fn.mock.calls.length);
-		const before = calls();
+		// A host that shows no tray (Tern's phone) opens the hub through it.
 		tray.act("agents.open", "");
-		expect(calls()).toEqual(before);
+		expect(host.showAgentHub).toHaveBeenCalledTimes(1);
 		tray.act("jobs.open", "");
 		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
 	});
@@ -989,7 +988,7 @@ describe("TrayFeed", () => {
 	it("says what the main agent is doing on the tray node while it has cards, and nothing without", () => {
 		const f = fixture();
 		const { tray } = setup(f);
-		expect(tray.describe().p).toEqual({ role: "omp.tray", hidden: true });
+		expect(tray.describe().p).toEqual({ role: "omp.tray", hub: true, hidden: true });
 		f.main = "waiting";
 		expect(tray.feed.syncMain()).toBe(false);
 
@@ -1049,7 +1048,7 @@ describe("fleet", () => {
 			menu: [
 				{ id: "agent.steer=Dialogs", label: "Steer…", danger: false },
 				{ id: "tray.stop=Dialogs", label: "Stop turn", danger: false },
-				{ id: "tray.kill=Dialogs", label: "Kill…", danger: true },
+				{ id: "tray.kill=Dialogs", label: "Kill", danger: true },
 			],
 		});
 	});
