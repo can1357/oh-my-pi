@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `highlightCode` now uses bat's set of about 220 grammars plus Stencil's (adding Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly, among others).
+### Fixed
+
+- Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
