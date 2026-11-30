@@ -4,7 +4,7 @@
 
 ### Added
 
-- `HighlightStream.preview()` highlights an unfinished line without advancing the stream.
+- `HighlightStream.preview()` highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Changed
 

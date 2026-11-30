@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Syntax highlighting reuses completed lines when streamed source changes at the end, and reuses individual lines shown repeatedly in search results.
+- Syntax highlighting reuses completed lines when streamed source changes at the end, and reuses individual lines shown repeatedly in search results ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ## [19.4.0] - 2026-11-30
 
