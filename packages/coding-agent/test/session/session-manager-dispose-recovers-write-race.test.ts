@@ -9,6 +9,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageFullRead,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -22,11 +23,12 @@ class FakeIndexedBackend implements SessionStorageBackend {
 	async loadIndex(): Promise<[]> {
 		return [];
 	}
-	async readFull(path: string): Promise<string | null> {
-		return this.files.get(path) ?? null;
+	async readFull(path: string): Promise<SessionStorageFullRead | null> {
+		const text = this.files.get(path);
+		return text === undefined ? null : { text, title: undefined };
 	}
-	async readSlices(path: string): Promise<[string, string]> {
-		return [this.files.get(path) ?? "", ""];
+	async readSlices(path: string): Promise<[string, string, undefined]> {
+		return [this.files.get(path) ?? "", "", undefined];
 	}
 	async append(path: string, line: string): Promise<void> {
 		this.files.set(path, (this.files.get(path) ?? "") + line);

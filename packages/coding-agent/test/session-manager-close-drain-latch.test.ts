@@ -17,7 +17,7 @@ describe("SessionManager persistence latch on drain-only failures", () => {
 				init: resolved,
 				loadIndex: () => Promise.resolve([]),
 				readFull: () => Promise.resolve(null),
-				readSlices: () => Promise.resolve(["", ""]),
+				readSlices: () => Promise.resolve(["", "", undefined]),
 				writeFull: () => Promise.reject(failure),
 				append: resolved,
 				updateSessionTitle: resolved,

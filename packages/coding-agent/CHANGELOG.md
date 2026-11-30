@@ -5,6 +5,8 @@
 ### Breaking Changes
 
 - System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
+- `SessionStorageBackend` reads (the backend an `IndexedSessionStorage` wraps) now return a session's title metadata with its bytes: `readFull` returns `{ text, title }` (or `null`) and `readSlices` returns `[prefix, suffix, title]`, with `title` `undefined` when the session has none; `loadIndex` rows (`SessionStorageIndexEntry`) carry only `path`, `size` and `mtimeMs` ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
+- Redis session storage's account now also needs `HGET` on the `title` and `meta` hashes under its prefix: reads take a session's title with its bytes, and a full write, title update, move or removal reads the hashes it writes before its first write, so it fails with nothing changed when one holds another type ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Added
 
@@ -79,6 +81,7 @@
 - Daemons that bash commands launch and that detach themselves (such as `ovnfs serve` started by `ovnfs start`) are no longer reported as leftover background processes or killed when the session ends.
 - Large bursts of output from detached or adopted services no longer require loading the entire unread log into memory.
 - Detached services started by omp have their logs cleared at 25 MiB while the daemon is running. Adopted services' own log files are left untouched.
+- SQL and Redis session storage show a title another process renamed, cleared or rewrote at once, with the transcript it belongs to ([#20883](https://github.com/can1357/oh-my-pi/pull/20883) by [@sjawhar](https://github.com/sjawhar)).
 - An edit rejected for a `*** Find` without a `*** Replace` or other action now says which `*** Find` it was (`*** Find 6 of 6`), so the agent fixes that one instead of guessing.
 - A stray last `*** Find` closed directly by `*** End Patch` no longer fails the whole edit: the other operations on its file apply and the result warns that it was ignored.
 - Background-process reminders no longer tell the agent to adopt self-managed daemons or register `nohup` jobs just to keep them alive.

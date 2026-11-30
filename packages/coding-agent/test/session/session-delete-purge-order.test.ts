@@ -66,8 +66,9 @@ function failOnceRemoveBackend(sessionPath: string, initial: string): SessionSto
 	return {
 		init: () => Promise.resolve(),
 		loadIndex: () => Promise.resolve([{ path: sessionPath, size: Buffer.byteLength(content), mtimeMs: 1 }]),
-		readFull: target => Promise.resolve(target === sessionPath && content !== "" ? content : null),
-		readSlices: () => Promise.resolve(["", ""]),
+		readFull: target =>
+			Promise.resolve(target === sessionPath && content !== "" ? { text: content, title: undefined } : null),
+		readSlices: () => Promise.resolve(["", "", undefined]),
 		writeFull: unexpected,
 		append: unexpected,
 		updateSessionTitle: unexpected,
