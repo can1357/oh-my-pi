@@ -2737,6 +2737,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// sessions inherit stored affinity into the child's own provider session.
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
+			obfuscate: text => obfuscator?.obfuscate(text) ?? text,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -4415,6 +4416,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// this session did not start on Cursor.
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(),
+				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
