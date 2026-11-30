@@ -1,12 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-	detectCompiledBinary,
-	getAddonFilenames,
-	resolveLoaderCandidates,
-	resolveRuntimeCandidates,
-} from "../native/loader-state.js";
+import { detectCompiledBinary, resolveLoaderCandidates, resolveRuntimeCandidates } from "../native/loader-state.js";
 import { useTempDirs } from "./helpers/tnatives1";
 
 const VERSION = "19.0.1";
@@ -25,15 +20,12 @@ describe("native loader candidate resolution", () => {
 				embeddedAddon: {
 					platformTag: "linux-x64",
 					version: "14.5.2",
-					files: [
-						{
-							variant: "modern" as const,
-							filename: "pi_natives.linux-x64-modern.node",
-							size: 1,
-							hash: "0000000000000001",
-							zstdPath: "/$bunfs/root/pi_natives.linux-x64-modern-a1b2c3d4.node.zst",
-						},
-					],
+					file: {
+						filename: "pi_natives.linux-x64.node",
+						size: 1,
+						hash: "0000000000000001",
+						zstdPath: "/$bunfs/root/pi_natives.linux-x64-a1b2c3d4.node.zst",
+					},
 				},
 				env: {},
 				importMetaUrl: "/home/u/build-host/packages/natives/native/index.js",
@@ -60,20 +52,16 @@ describe("native loader candidate resolution", () => {
 		const userDataDir = "/home/u/.local/bin";
 		const nativeDir = "/build-host/packages/natives/native";
 		const candidates = resolveLoaderCandidates({
-			addonFilenames: getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "modern" }),
+			addonFilename: "pi_natives.linux-x64.node",
 			isCompiledBinary: true,
 			nativeDir,
 			execDir: userDataDir,
 			versionedDir,
 			userDataDir,
 		});
-		const versionedModern = path.join(versionedDir, "pi_natives.linux-x64-modern.node");
 		// Extraction lands in ~/.omp/natives/<v>; `omp update` writes the binary to ~/.local/bin on linux.
-		expect(candidates).toContain(versionedModern);
-		expect(candidates).toContain(path.join(versionedDir, "pi_natives.linux-x64-baseline.node"));
-		expect(candidates).toContain(path.join(userDataDir, "pi_natives.linux-x64-modern.node"));
-		expect(candidates.indexOf(versionedModern)).toBeLessThan(
-			candidates.indexOf(path.join(nativeDir, "pi_natives.linux-x64-modern.node")),
+		expect(candidates).toEqual(
+			[versionedDir, userDataDir, nativeDir].map(dir => path.join(dir, "pi_natives.linux-x64.node")),
 		);
 	});
 
@@ -81,10 +69,10 @@ describe("native loader candidate resolution", () => {
 		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-linux-x64";
 		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
 		const execDir = "/app/node_modules/.bin";
-		const addonFilenames = getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "baseline" });
+		const addonFilename = "pi_natives.linux-x64.node";
 		const resolve = (leaf?: string) =>
 			resolveLoaderCandidates({
-				addonFilenames,
+				addonFilename,
 				isCompiledBinary: false,
 				leafPackageDir: leaf,
 				nativeDir,
@@ -93,34 +81,26 @@ describe("native loader candidate resolution", () => {
 				userDataDir: "/home/u/.local/bin",
 			});
 
-		const candidates = resolve(leafPackageDir);
-		const leafBaseline = path.join(leafPackageDir, "pi_natives.linux-x64-baseline.node");
-		expect(candidates).toContain(leafBaseline);
-		expect(candidates.indexOf(leafBaseline)).toBeLessThan(
-			candidates.indexOf(path.join(nativeDir, "pi_natives.linux-x64-baseline.node")),
+		expect(resolve(leafPackageDir)).toEqual(
+			[leafPackageDir, nativeDir, execDir].map(dir => path.join(dir, addonFilename)),
 		);
-		expect(resolve()).toEqual(
-			addonFilenames.flatMap(filename => [path.join(nativeDir, filename), path.join(execDir, filename)]),
-		);
+		expect(resolve()).toEqual([nativeDir, execDir].map(dir => path.join(dir, addonFilename)));
 	});
 
 	it("never probes the shared version-directory paths when the binary embeds its own addon", () => {
 		// A file there may come from any build of this version and passes the release-version check.
 		const versionedDir = "/home/u/.omp/natives/18.20.2";
-		const userData = "/home/u/.local/bin/pi_natives.linux-x64-modern.node";
-		const candidates = [path.join(versionedDir, "pi_natives.linux-x64-modern.node"), userData];
-		const own = [
-			path.join(versionedDir, "embedded-aaaa", "pi_natives.linux-x64-modern.node"),
-			path.join(versionedDir, "embedded-bbbb", "pi_natives.linux-x64-baseline.node"),
-		];
-		const resolve = (hasEmbedded: boolean, embedded: string[]) =>
+		const userData = "/home/u/.local/bin/pi_natives.linux-x64.node";
+		const candidates = [path.join(versionedDir, "pi_natives.linux-x64.node"), userData];
+		const own = path.join(versionedDir, "embedded-aaaa", "pi_natives.linux-x64.node");
+		const resolve = (hasEmbedded: boolean, embedded: string | null) =>
 			resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded, embedded, staged: null });
 
-		expect(resolve(true, own)).toEqual([...own, userData]);
+		expect(resolve(true, own)).toEqual([own, userData]);
 		// Extraction failed: only non-cache locations remain.
-		expect(resolve(true, [])).toEqual([userData]);
+		expect(resolve(true, null)).toEqual([userData]);
 		// Without an embedded addon the version directory is still a valid source.
-		expect(resolve(false, [])).toEqual(candidates);
+		expect(resolve(false, null)).toEqual(candidates);
 	});
 });
 

@@ -486,6 +486,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpManager,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
+						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 					}),
 		}));
 	} catch (error) {

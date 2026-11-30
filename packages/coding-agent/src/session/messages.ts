@@ -462,6 +462,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
 
+/** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
+export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
+
 /** Custom message type for the transient checkpoint-active reminder. */
 export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
 
@@ -1131,6 +1134,16 @@ const convertArrayCache = new WeakMap<AgentMessage[], ConvertArrayMemo>();
 /** Drop the outer-array shortcut when an owner replaces a live history in place. */
 export function invalidateConvertToLlmArrayCache(messages: AgentMessage[]): void {
 	convertArrayCache.delete(messages);
+}
+
+/**
+ * Swap a running loop's live history for `replacement` in place. The loop reads
+ * this array (not `Agent.state.messages`) before its next model call, so a
+ * mid-run rewrite of the agent state alone would still send the old history.
+ */
+export function replaceLiveMessages(live: AgentMessage[], replacement: AgentMessage[]): void {
+	live.splice(0, live.length, ...replacement);
+	invalidateConvertToLlmArrayCache(live);
 }
 
 registerMessageCacheInvalidator(message => {

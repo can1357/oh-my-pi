@@ -81,6 +81,11 @@ interface MarkdownToken {
 	items?: MarkdownToken[];
 }
 
+/**
+ * The turns of `entries`, tool results folded into their call's turn. An assistant message with
+ * neither prose nor tool calls (e.g. a cancelled reply, or one with only thinking) has nothing to
+ * copy, so it is not a target.
+ */
 function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 	const targets: Target[] = [];
 	for (const entry of entries) {
@@ -91,6 +96,12 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 			targets[targets.length - 1] = { ...previous, entries: [...previous.entries, entry] };
 			continue;
 		}
+		if (
+			message.role === "assistant" &&
+			!assistantText(entry) &&
+			!message.content.some(part => part.type === "toolCall")
+		)
+			continue;
 		targets.push({ turnId: entry.id, isUserTurn: isUserRequestEntry(entry), entries: [entry] });
 	}
 	return targets;
@@ -332,13 +343,13 @@ function timelineItem(target: Target): TspPickerItem {
 		return { id, label: label || "(empty)", node: "user", ...(at ? { facts: { at } } : {}) };
 	}
 	if (message?.role === "assistant") {
+		const prose = assistantText(entry);
+		if (prose) return { id, label: firstLine(prose), node: "assistant" };
+		// Targets keep only assistant messages with prose or tool calls, so this one has calls.
 		const calls = message.content.filter(part => part.type === "toolCall") as {
 			name: string;
 			arguments: Record<string, unknown>;
 		}[];
-		const prose = assistantText(entry);
-		if (prose || calls.length === 0)
-			return { id, label: firstLine(prose) || calls.map(c => c.name).join(", ") || "thinking", node: "assistant" };
 		return {
 			id,
 			label: calls.map(call => toolCallLabel(call.name, call.arguments)).join(" · "),
