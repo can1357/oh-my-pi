@@ -183,6 +183,32 @@ async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
 }
 
 /**
+ * `input` scaled to fit a `side`×`side` square without distorting it, centered on
+ * transparency, as PNG (avatars and logos): a 300×100 banner becomes 64×21 in the
+ * middle of a 64×64 canvas.
+ *
+ * @throws when the image cannot be decoded.
+ */
+export async function squareImagePng(input: Uint8Array, side: number): Promise<Uint8Array> {
+	const { width, height } = await new Bun.Image(input).metadata();
+	const scale = side / Math.max(width, height);
+	const scaledWidth = Math.max(1, Math.min(side, Math.round(width * scale)));
+	const scaledHeight = Math.max(1, Math.min(side, Math.round(height * scale)));
+	const premultiplied = mayHaveAlpha(input) ? await premultipliedPng(input) : undefined;
+	const resized = await readRgba(new Bun.Image(premultiplied ?? input).resize(scaledWidth, scaledHeight));
+	if (!resized) throw new Error("squareImagePng: the resized image did not read back as RGB(A)");
+	if (premultiplied) unpremultiply(resized.pixels);
+	const canvas = new Uint8Array(side * side * 4);
+	const left = (side - resized.width) >> 1;
+	const top = (side - resized.height) >> 1;
+	const stride = resized.width * 4;
+	for (let y = 0; y < resized.height; y++) {
+		canvas.set(resized.pixels.subarray(y * stride, (y + 1) * stride), ((top + y) * side + left) * 4);
+	}
+	return encodeRawPng(canvas, side, side, 4);
+}
+
+/**
  * The pixels of an encoded image (any format `Bun.Image` reads) fitted inside `maxSide` px, never enlarged,
  * for callers that draw it themselves (the swipe deck's terminal cards). Rejects when the bytes do not
  * decode; undefined for a pixel layout other than 8-bit RGB(A).

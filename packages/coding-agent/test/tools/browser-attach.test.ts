@@ -146,10 +146,19 @@ function fakePage(url: string | (() => string), title = ""): Page {
 	} as unknown as Page;
 }
 
-/** A target whose `page()` is a spy; the page's `target()` points back at it. */
-function makeTarget(id: string, page: Page | null = null, type = "page") {
+/**
+ * A target whose `page()` is a spy; the page's `target()` points back at it. `info` is what Chromium reports
+ * for the target without attaching to its page.
+ */
+function makeTarget(id: string, page: Page | null = null, type = "page", info = { url: "", title: "" }) {
 	const pageSpy = vi.fn(async (): Promise<Page | null> => page);
-	const target = { _targetId: id, type: () => type, page: pageSpy } as unknown as Target;
+	const target = {
+		_targetId: id,
+		type: () => type,
+		url: () => info.url,
+		_getTargetInfo: () => info,
+		page: pageSpy,
+	} as unknown as Target;
 	if (page) Object.assign(page, { target: () => target });
 	return { target, pageSpy };
 }
@@ -180,14 +189,19 @@ const CART = relayTab("PAGE11", "Whole Foods Market Shopping Cart", "https://www
 const OLD_CART = relayTab("PAGE12", "Old cart", "https://www.amazon.com/cart", { discarded: true });
 const RELAY_ENTRIES = [DOCS, CART, OLD_CART];
 
-/** Puppeteer pages and targets for tabs; the tab named `unreadable` has a page whose frame never serves. */
-function fakeTabs(tabs: RelayTab[], unreadable?: string) {
+/**
+ * Puppeteer pages and targets for tabs; the tab named `unreadable` has a page whose frame never serves, and the
+ * tab named `hung` has a page that never resolves.
+ */
+function fakeTabs(tabs: RelayTab[], unreadable?: string, hung?: string) {
 	return tabs.map(tab => {
 		const unavailable = () => {
 			throw new Error("Page frame unavailable");
 		};
 		const page = fakePage(tab.id === unreadable ? unavailable : tab.url, tab.title);
-		return { id: tab.id, page, ...makeTarget(tab.id, page) };
+		const made = makeTarget(tab.id, page, "page", { url: tab.url, title: tab.title });
+		if (tab.id === hung) made.pageSpy.mockImplementation(() => Promise.withResolvers<Page | null>().promise);
+		return { id: tab.id, page, ...made };
 	});
 }
 
@@ -927,6 +941,7 @@ describe("pickElectronTarget relay path", () => {
 		/** Tabs Puppeteer sees; defaults to `entries`. */
 		targets?: RelayTab[];
 		unreadable?: string;
+		hung?: string;
 		matcher?: string;
 		/** Without the relay: a plain connected browser. */
 		direct?: boolean;
@@ -936,7 +951,7 @@ describe("pickElectronTarget relay path", () => {
 	const pick = async (row: RelayCase) => {
 		const { entries = RELAY_ENTRIES } = row;
 		respond = () => (entries ? Response.json(entries) : new Response("unavailable", { status: 503 }));
-		const tabs = fakeTabs(row.targets ?? entries ?? [], row.unreadable);
+		const tabs = fakeTabs(row.targets ?? entries ?? [], row.unreadable, row.hung);
 		const relayOptions = row.direct ? {} : { relayJson };
 		const picked = pickElectronTarget(makeBrowser(tabs.map(t => t.target)), {
 			...relayOptions,
@@ -1016,6 +1031,25 @@ describe("pickElectronTarget relay path", () => {
 			targets: BLANKS,
 			matcher: "PAGE_2",
 			picked: "PAGE_2",
+		},
+		// #16621: every page was attached first, so a hung unrelated tab vetoed the match after 10 s.
+		{
+			name: "direct: a matcher attaches only the tabs it names, so a hung unrelated tab cannot block it",
+			direct: true,
+			targets: [DOCS, CART],
+			hung: "PAGE10",
+			matcher: "cart",
+			picked: "PAGE11",
+			untouched: ["PAGE10"],
+		},
+		{
+			name: "direct: an exact id attaches only its tab, not a hung tab whose URL contains it",
+			direct: true,
+			targets: ID_IN_URL,
+			hung: "PAGE_1",
+			matcher: "PAGE_2",
+			picked: "PAGE_2",
+			untouched: ["PAGE_1"],
 		},
 		{
 			name: "direct: prefers an exact id over a URL substring",
