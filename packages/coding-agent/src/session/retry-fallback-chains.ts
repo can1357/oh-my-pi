@@ -282,14 +282,6 @@ export function validateRetryFallbackChains(
 	for (const key in configuredChains) {
 		const chain = configuredChains[key];
 		const keyKind = isRetryFallbackModelKey(key) ? "model" : "role";
-		const resolvesMigrationTarget =
-			Array.isArray(chain) &&
-			chain.length > 0 &&
-			chain.every(selectorStr => {
-				if (typeof selectorStr !== "string") return false;
-				const parsed = parseRetryFallbackSelector(selectorStr, modelRegistry);
-				return parsed !== undefined && resolveRoutedModelSelector(modelRegistry, parsed.raw) !== undefined;
-			});
 		if (keyKind === "model") {
 			if (isRetryFallbackWildcardKey(key)) {
 				const { provider } = parseRetryFallbackWildcard(key, candidate =>
@@ -300,6 +292,17 @@ export function validateRetryFallbackChains(
 				}
 			} else {
 				const parsedKey = parseRetryFallbackSelector(key, modelRegistry);
+				// An entry resolves as resume expands it for this key: a `provider/*`
+				// entry names the key's model under that provider.
+				const resolvesMigrationTarget =
+					parsedKey !== undefined &&
+					Array.isArray(chain) &&
+					chain.length > 0 &&
+					chain.every(selectorStr => {
+						if (typeof selectorStr !== "string") return false;
+						const parsed = parseRetryFallbackChainEntry(modelRegistry, selectorStr, parsedKey);
+						return parsed !== undefined && resolveRoutedModelSelector(modelRegistry, parsed.raw) !== undefined;
+					});
 				if (!parsedKey) {
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
@@ -567,24 +570,18 @@ export function resolveRetryFallbackChainKey(
  * candidate loop's registry lookup.
  */
 function parseRetryFallbackChainEntry(
-	context: RetryFallbackResolutionContext,
+	modelLookup: RetryFallbackModelLookup,
 	entry: string,
 	current: RetryFallbackSelector | undefined,
 ): RetryFallbackSelector | undefined {
-	if (!isRetryFallbackWildcardKey(entry)) return parseRetryFallbackSelector(entry, context.modelLookup);
+	if (!isRetryFallbackWildcardKey(entry)) return parseRetryFallbackSelector(entry, modelLookup);
 	if (!current) return undefined;
-	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, candidate =>
-		context.modelLookup.hasProvider(candidate),
-	);
+	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, candidate => modelLookup.hasProvider(candidate));
 	const bareId = current.id.slice(current.id.lastIndexOf("/") + 1);
 	let id: string;
 	if (idPrefix !== undefined) {
 		id = `${idPrefix}/${bareId}`;
-	} else if (
-		bareId !== current.id &&
-		!context.modelLookup.find(provider, current.id) &&
-		context.modelLookup.find(provider, bareId)
-	) {
+	} else if (bareId !== current.id && !modelLookup.find(provider, current.id) && modelLookup.find(provider, bareId)) {
 		// Aggregator → direct: the failing id carries a vendor prefix the
 		// target provider does not use (openrouter/google/x → google-vertex/x).
 		id = bareId;
@@ -636,7 +633,7 @@ function getRetryFallbackEffectiveChain(
 		}
 	}
 	for (const selector of context.chains[chainKey] ?? []) {
-		const parsed = parseRetryFallbackChainEntry(context, selector, parsedCurrent);
+		const parsed = parseRetryFallbackChainEntry(context.modelLookup, selector, parsedCurrent);
 		if (!parsed || seen.has(identity(parsed))) continue;
 		seen.add(identity(parsed));
 		chain.push(parsed);
