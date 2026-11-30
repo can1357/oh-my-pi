@@ -4506,6 +4506,9 @@ export class SessionManager {
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			// Keep the source's cache affinity, as full forks do; a Task sibling candidate is
+			// discarded on partial sessions (see the catalog rules README).
+			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			inheritedThroughEntryId: inheritedMarkerWithin(
 				entriesToKeep,
@@ -5141,6 +5144,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
+			...(entry.parentToolCallId !== undefined ? { parentToolCallId: entry.parentToolCallId } : undefined),
 		};
 	}
 	return init;

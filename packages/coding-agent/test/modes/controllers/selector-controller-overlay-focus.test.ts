@@ -46,6 +46,7 @@ describe("SelectorController.showHistorySearch", () => {
 		let dialog: { close: Mock<() => void> } | undefined;
 		const ctx = {
 			historyStorage: storage,
+			editorAreaDialogOpen: () => false,
 			composer,
 			promptPasteTarget: prompt,
 			shell: { focused: () => (focusedPrompt ? promptNode : null) },
