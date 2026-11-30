@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { SecurityFinding, SecurityScanBundle } from "../../src/security/contracts";
+import type { SecurityFinding, SecurityFindingFingerprintInput } from "../../src/security/contracts";
 import {
 	createSecurityFindingFingerprint,
 	createSecurityFindingId,
@@ -8,6 +8,7 @@ import {
 	parseSecurityFinding,
 	parseSecurityScanBundle,
 } from "../../src/security/contracts";
+import { importedScanBundle } from "../helpers/tcodingagen37";
 
 const LOCATION = { path: "src/archive.ts", startLine: 10, endLine: 12, role: "sink" } as const;
 
@@ -44,47 +45,28 @@ function fixtureFinding(): SecurityFinding {
 }
 
 describe("security contracts", () => {
-	test("stable finding fingerprints ignore location order and path separators", () => {
-		const first = createSecurityFindingFingerprint({
-			ruleId: "SSRF",
-			category: "Network",
-			locations: [
-				{ path: "src\\b.ts", startLine: 9 },
-				{ path: "./src/a.ts", startLine: 2 },
-			],
-		});
-		const second = createSecurityFindingFingerprint({
-			ruleId: "ssrf",
-			category: "network",
-			locations: [
-				{ path: "src/a.ts", startLine: 2 },
-				{ path: "src/b.ts", startLine: 9 },
-			],
-		});
+	test("stable finding fingerprints ignore rule/category case, path separators, and every location ordering", () => {
+		const fingerprint = (ruleId: string, category: string, locations: SecurityFindingFingerprintInput["locations"]) =>
+			createSecurityFindingFingerprint({ ruleId, category, locations });
+		const first = fingerprint("SSRF", "Network", [
+			{ path: "src\\b.ts", startLine: 9 },
+			{ path: "./src/a.ts", startLine: 2 },
+		]);
+		const second = fingerprint("ssrf", "network", [
+			{ path: "src/a.ts", startLine: 2 },
+			{ path: "src/b.ts", startLine: 9 },
+		]);
 		expect(first).toBe(second);
 		expect(createSecurityFindingId(first)).toBe(createSecurityFindingId(second));
-	});
-
-	test("finding fingerprints are stable across every location ordering", () => {
 		const locations = [
 			{ path: "src/entry.ts", startLine: 4, endLine: 8, startColumn: 2, endColumn: 4, role: "source" },
 			{ path: "src/entry.ts", startLine: 4, endLine: 8, startColumn: 2, endColumn: 4, role: "sink" },
 			{ path: "src/entry.ts", startLine: 4, endLine: 9, startColumn: 1, endColumn: 3, role: "propagation" },
 			{ path: "src/entry.ts", startLine: 4, endLine: 10, startColumn: 1, endColumn: 3, role: "source" },
 		] as const;
-		const baseline = createSecurityFindingFingerprint({
-			ruleId: "fixture.rule",
-			category: "fixture",
-			locations,
-		});
+		const baseline = fingerprint("fixture.rule", "fixture", locations);
 		for (const ordered of [locations.toReversed(), [locations[2], locations[0], locations[3], locations[1]]]) {
-			expect(
-				createSecurityFindingFingerprint({
-					ruleId: "fixture.rule",
-					category: "fixture",
-					locations: ordered,
-				}),
-			).toBe(baseline);
+			expect(fingerprint("fixture.rule", "fixture", ordered)).toBe(baseline);
 		}
 	});
 
@@ -94,50 +76,20 @@ describe("security contracts", () => {
 		);
 	});
 
-	test("finding validation accepts canonical objects", () => {
-		expect(parseSecurityFinding(fixtureFinding()).id).toStartWith("secf_");
-	});
-
-	test("finding validation rejects missing occurrences", () => {
+	test("finding validation accepts canonical objects and rejects missing occurrences", () => {
 		const finding = fixtureFinding();
+		expect(parseSecurityFinding(finding).id).toStartWith("secf_");
 		expect(() => parseSecurityFinding({ ...finding, occurrences: [] })).toThrow();
 	});
 
 	test("bundle validation enforces scan/finding lineage", () => {
 		const finding = fixtureFinding();
-		const bundle: SecurityScanBundle = {
-			scan: {
-				documentType: "omp-security.scan",
-				schemaVersion: "1.0",
-				id: finding.scanId,
-				projectKey: "fixture-project",
-				status: "completed",
-				createdAt: "2026-07-29T00:00:00.000Z",
-				completedAt: "2026-07-29T00:01:00.000Z",
-				target: {
-					kind: "imported",
-					repositoryRoot: "/fixture",
-					displayName: "fixture",
-					includePaths: [],
-					excludePaths: [],
-					treeDigest: Bun.SHA256.hash("fixture", "hex"),
-				},
-				producer: { kind: "sarif-import", name: "FixtureScanner", version: "1.2.3" },
-				provenance: finding.provenance,
-				findingIds: [finding.id],
-				coverage: {
-					mode: "imported",
-					completeness: "unknown",
-					inventoryStrategy: "imported",
-					includePaths: [],
-					excludePaths: [],
-					surfaces: [],
-					explicitExclusions: [],
-					deferred: [],
-				},
-			},
-			findings: [finding],
-		};
+		const bundle = importedScanBundle(finding.scanId, [finding], {
+			projectKey: "fixture-project",
+			completedAt: "2026-07-29T00:01:00.000Z",
+			producer: { kind: "sarif-import", name: "FixtureScanner", version: "1.2.3" },
+			provenance: finding.provenance,
+		});
 		expect(parseSecurityScanBundle(bundle).findings).toHaveLength(1);
 		expect(() => parseSecurityScanBundle({ ...bundle, findings: [{ ...finding, scanId: "other" }] })).toThrow();
 		expect(() => parseSecurityScanBundle({ ...bundle, findings: [finding, finding] })).toThrow(

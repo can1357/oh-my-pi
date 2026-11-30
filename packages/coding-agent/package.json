@@ -64,6 +64,10 @@
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
 		},
+		"./autolearn/settings": {
+			"types": "./src/autolearn/settings.ts",
+			"import": "./src/autolearn/settings.ts"
+		},
 		"./autoresearch": {
 			"types": "./src/autoresearch/index.ts",
 			"import": "./src/autoresearch/index.ts"
@@ -565,7 +569,8 @@
 		"@opentelemetry/sdk-metrics": "catalog:",
 		"@opentelemetry/sdk-trace": "catalog:",
 		"axe-core": "4.14.1",
-		"puppeteer-core": "catalog:"
+		"puppeteer-core": "catalog:",
+		"yaml": "catalog:"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:"

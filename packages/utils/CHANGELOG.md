@@ -2,13 +2,20 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine supporting `{% if %}`, `{% for %}` and `{{ value | filter }}`. `prompt.registerHelper`, partials and `{{{ }}}` have been removed. Rendering an `undefined` value now throws unless the render is lenient, and interpolated values are no longer reformatted.
+
 ### Added
 
-- Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- Added prompt composition tools: `prompt.fragment`, `prompt.doc`, named `{% block %}` anchors, `{% slot name %}` empty anchors, and `prompt.filter` for custom template filters.
+- Added template syntax for separators between loop items (`sep`) and missing-value fallbacks (`??`). The `??` fallback keeps `0`, `false` and `""` as values.
+- Added the xterm-style `convertEol` option to the `vterm` terminal, which makes each `\n` also return the cursor to column 0. Also added `discardScrollback()` for readers that copy rows out as they scroll off the screen.
+- Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It takes a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
-- Fixed `readSalvageableRows()` so recovery from a damaged store preserves readable input history, session titles, and recaps even when those records lie between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
+- Fixed recovery from a damaged store so that readable input history, session titles and recaps are kept, including records that sit between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.3.0] - 2026-11-28
 

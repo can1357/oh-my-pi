@@ -1,31 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 import { cfgTtsrDisabledRules, cfgTtsrEnabled } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
-
-function buildLocalModel(): Model<Api> {
-	return buildModel({
-		id: "ttsr-live-model",
-		name: "TTSR Live Model",
-		api: `ttsr-live-${Bun.nanoseconds().toString(36)}`,
-		provider: "managed-primary",
-		baseUrl: "http://127.0.0.1:8080/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 4096,
-		maxTokens: 1024,
-	} as ModelSpec<Api>) as Model<Api>;
-}
 
 const guard: Rule = {
 	name: "live-guard",
@@ -43,33 +22,14 @@ async function settleSettingWatchers(session: AgentSession): Promise<void> {
 }
 
 async function withGuardedSession(run: (session: AgentSession, settings: Settings) => Promise<void>): Promise<void> {
-	using tempDir = TempDir.createSync("@pi-ttsr-live-");
-	const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-	authStorage.keys.setRuntime("managed-primary", "test-key");
+	await using kit = new LeanSessionKit("@omp-ttsr-live-", { keys: ["openai"] });
 	const settings = Settings.isolated({ "compaction.enabled": false });
-	const { session } = await createAgentSession({
-		cwd: tempDir.path(),
-		agentDir: tempDir.path(),
-		sessionManager: SessionManager.inMemory(tempDir.path()),
-		authStorage,
-		modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+	const session = await kit.start({
 		settings,
-		model: buildLocalModel(),
-		disableExtensionDiscovery: true,
-		skills: [],
 		rules: [guard],
-		promptTemplates: [],
-		slashCommands: [],
-		enableMCP: false,
-		enableLsp: false,
-		skipPythonPreflight: true,
+		systemPromptTemplate: "Rulebook:\n{% for rule in rules %}\n{{ rule.description }}\n{% endfor %}",
 	});
-	try {
-		await run(session, settings);
-	} finally {
-		await session.dispose();
-		authStorage.close();
-	}
+	await run(session, settings);
 }
 
 describe("TTSR settings changed mid-session", () => {

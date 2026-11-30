@@ -5,11 +5,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { type FetchImpl, getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
-import { $env, errorMessage, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage, formatBytes, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	formatArchiveEntryLines,
@@ -21,7 +21,6 @@ import {
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
-import type { AgentStorageApi } from "../session/agent-storage";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
@@ -38,28 +37,21 @@ import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
 import { applyListLimit } from "./list-limit";
 import { parseTailCount } from "./path-utils";
-import { type LineRange, parseLineRanges } from "./line-ranges";
+import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { executeJsonQuery } from "./read-json";
 import type { ParsedSelector } from "./read-selector";
-import { formatBytes } from "@oh-my-pi/pi-utils";
 import { listTables, looksLikeSqlite, openSqliteReadConnection, renderTableList } from "./sqlite-reader";
-import { ToolAbortError } from "./tool-errors";
-import { ToolError } from "./tool-errors";
+import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
 
 import { cfgFetchEnabled, cfgToolsMaxTimeout } from "./settings";
 import { cfgProvidersFetch, cfgProvidersWebKeyless } from "../session/settings";
 
-// =============================================================================
-// Types and Constants
-// =============================================================================
-
 const FETCH_DEFAULT_MAX_LINES = 300;
-// MIME types markit can convert — one per registered converter (pdf, docx,
-// pptx, xlsx, epub). Legacy `application/msword`, `application/vnd.ms-*`, and
-// `application/rtf` are intentionally absent: markit has no converter for them.
+// One MIME per markit converter (pdf, docx, pptx, xlsx, epub). Legacy `application/msword`,
+// `application/vnd.ms-*`, and `application/rtf` are intentionally absent: markit has no converter for them.
 const CONVERTIBLE_MIMES = new Set([
 	"application/pdf",
 	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -67,10 +59,6 @@ const CONVERTIBLE_MIMES = new Set([
 	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 	"application/epub+zip",
 ]);
-
-const NOTEBOOK_MIMES = new Set(["application/x-ipynb+json"]);
-const NOTEBOOK_EXTENSIONS = new Set([".ipynb"]);
-
 const SQLITE_MIMES = new Set([
 	"application/vnd.sqlite3",
 	"application/x-sqlite3",
@@ -78,41 +66,54 @@ const SQLITE_MIMES = new Set([
 	"application/sqlite",
 ]);
 const SQLITE_EXTENSIONS = new Set([".sqlite", ".sqlite3", ".db", ".db3"]);
-
-const ARCHIVE_MIMES = new Set([
-	"application/zip",
-	"application/x-zip-compressed",
-	"application/x-tar",
-	"application/tar",
-	"application/gzip",
-	"application/x-gzip",
-]);
-const ARCHIVE_EXTENSIONS = new Set([".zip", ".tar", ".tar.gz", ".tgz", ".gz"]);
-
-const IMAGE_MIME_BY_EXTENSION = new Map<string, string>([
+/** Archive formats by the MIME types and extensions that hint them, in match priority. */
+const ARCHIVE_FORMAT_HINTS: [ArchiveFormat, string[]][] = [
+	["zip", [".zip", "application/zip", "application/x-zip-compressed"]],
+	["tar", [".tar", "application/x-tar", "application/tar"]],
+	["tar.gz", [".tar.gz", ".tgz", ".gz", "application/gzip", "application/x-gzip"]],
+];
+const IMAGE_MIME_BY_EXTENSION = new Map([
 	[".png", "image/png"],
 	[".jpg", "image/jpeg"],
 	[".jpeg", "image/jpeg"],
 	[".gif", "image/gif"],
 	[".webp", "image/webp"],
 ]);
-const SUPPORTED_INLINE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
+const BINARY_SAMPLE_CHARS = 4096;
+const URL_LIST_LIMIT = 500;
 
-// =============================================================================
-// Utilities
-// =============================================================================
+interface FetchImagePayload {
+	data: string;
+	mimeType: string;
+}
 
-/**
- * Normalize URL (repair a collapsed scheme, then add a scheme if one is missing).
- */
-function normalizeUrl(url: string): string {
-	url = repairCollapsedScheme(url);
-	if (!url.match(/^https?:\/\//i)) {
-		return `https://${url}`;
-	}
-	return url;
+type FetchRenderResult = RenderResult & { image?: FetchImagePayload };
+
+/** The request identity every rendered result carries. */
+type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
+
+interface RenderContext {
+	session: ToolSession;
+	raw: boolean;
+	timeout: number;
+	signal: AbortSignal | undefined;
+}
+
+function result(
+	base: ResultBase,
+	contentType: string,
+	method: string,
+	content: string,
+	truncated = false,
+): FetchRenderResult {
+	return { ...base, contentType, method, content, truncated };
+}
+
+function binaryResult(base: ResultBase, mime: string, method: string, content: string): FetchRenderResult {
+	return result(base, mime || "application/octet-stream", method, finalizeOutput(content));
 }
 
 // URL line selectors mirror the file form: `:50`, `:50-100`, `:50+150`, `:5-10,20-30`, `:-60`,
@@ -130,98 +131,57 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 	const repaired = repairCollapsedScheme(readPath);
 	const embedded = tryExtractEmbeddedUrlSelector(repaired);
 	const urlPath = embedded?.path ?? repaired;
-	if (!isReadableUrlPath(urlPath)) {
-		return null;
-	}
+	if (!isReadableUrlPath(urlPath)) return null;
 
 	const tokens = embedded?.sels ?? [];
 	const raw = tokens.some(token => token.toLowerCase() === "raw");
-	let ranges: [LineRange, ...LineRange[]] | undefined;
-	let tail: number | undefined;
-	for (const token of tokens) {
-		if (token.toLowerCase() === "raw") continue;
-		if (ranges !== undefined || tail !== undefined) {
-			// Two range groups on the same URL (`…:5-10:20-30`) — combine with commas instead.
-			throw new ToolError(
-				`URL selector has multiple range groups; combine them with commas (e.g. \`:5-10,20-30\`).`,
-			);
-		}
-		ranges = parseLineRanges(token) ?? undefined;
-		if (ranges !== undefined) continue;
-		const count = parseTailCount(token);
-		if (count === null) {
-			// Shouldn't happen — isUrlSelectorToken vetted it. Belt-and-suspenders.
-			throw new ToolError(`Invalid URL line selector: ${token}`);
-		}
-		tail = count;
+	const [token, extra] = tokens.filter(token => token.toLowerCase() !== "raw");
+	if (extra !== undefined) {
+		throw new ToolError(`URL selector has multiple range groups; combine them with commas (e.g. \`:5-10,20-30\`).`);
 	}
-
-	const sel: ParsedSelector = ranges
-		? { kind: "lines", ranges, raw }
-		: tail !== undefined
-			? { kind: "tail", count: tail, raw }
-			: raw
-				? { kind: "raw" }
-				: { kind: "none" };
-	return { path: urlPath, sel };
+	if (token === undefined) return { path: urlPath, sel: raw ? { kind: "raw" } : { kind: "none" } };
+	const ranges = parseLineRanges(token);
+	if (ranges) return { path: urlPath, sel: { kind: "lines", ranges, raw } };
+	const count = parseTailCount(token);
+	if (count === null) throw new ToolError(`Invalid URL line selector: ${token}`);
+	return { path: urlPath, sel: { kind: "tail", count, raw } };
 }
 
-/**
- * Normalize MIME type (lowercase, strip charset/params)
- */
+/** Normalize MIME type (lowercase, strip charset/params). */
 function normalizeMime(contentType: string): string {
 	return contentType.split(";")[0].trim().toLowerCase();
 }
 
 function getFilenameExtensionHint(filename: string): string {
 	const lower = filename.toLowerCase();
-	if (lower.endsWith(".tar.gz")) return ".tar.gz";
-	return path.extname(filename).toLowerCase();
+	return lower.endsWith(".tar.gz") ? ".tar.gz" : path.extname(lower);
 }
 
-/**
- * Get extension from URL or Content-Disposition
- */
+/** Extension from the Content-Disposition filename, else from the URL path. */
 function getExtensionHint(url: string, contentDisposition?: string): string {
-	// Try Content-Disposition filename first
-	if (contentDisposition) {
-		const match = contentDisposition.match(/filename[*]?=["']?([^"';\n]+)/i);
-		if (match) {
-			const ext = getFilenameExtensionHint(match[1]);
-			if (ext) return ext;
-		}
-	}
-
-	// Fall back to URL path
+	const filename = contentDisposition?.match(/filename[*]?=["']?([^"';\n]+)/i)?.[1];
+	const ext = filename ? getFilenameExtensionHint(filename) : "";
+	if (ext) return ext;
 	try {
-		const pathname = new URL(url).pathname;
-		const ext = getFilenameExtensionHint(pathname);
-		if (ext) return ext;
-	} catch {}
-
-	return "";
+		return getFilenameExtensionHint(new URL(url).pathname);
+	} catch {
+		return "";
+	}
 }
 
-/**
- * Check if content type is convertible via markit.
- */
 function isConvertible(mime: string, extensionHint: string): boolean {
-	if (CONVERTIBLE_MIMES.has(mime)) return true;
-	if (mime === "application/octet-stream" && CONVERTIBLE_EXTENSIONS.has(extensionHint)) return true;
-	if (CONVERTIBLE_EXTENSIONS.has(extensionHint)) return true;
-	return false;
+	return CONVERTIBLE_MIMES.has(mime) || CONVERTIBLE_EXTENSIONS.has(extensionHint);
 }
 
 function resolveImageMimeType(mime: string, extensionHint: string): string | null {
 	if (mime.startsWith("image/")) return mime;
-	const shouldUseExtensionHint =
+	const generic =
 		mime.length === 0 || mime === "application/octet-stream" || mime === "binary/octet-stream" || mime === "unknown";
-	if (!shouldUseExtensionHint) return null;
-	return IMAGE_MIME_BY_EXTENSION.get(extensionHint) ?? null;
+	return generic ? (IMAGE_MIME_BY_EXTENSION.get(extensionHint) ?? null) : null;
 }
 
-function isInlineImageMimeTypeSupported(mimeType: string): boolean {
-	return SUPPORTED_INLINE_IMAGE_MIME_TYPES.has(mimeType);
+function archiveFormatHint(mime: string, extensionHint: string): ArchiveFormat | undefined {
+	return ARCHIVE_FORMAT_HINTS.find(([, hints]) => hints.includes(extensionHint) || hints.includes(mime))?.[0];
 }
 
 /** Audio and video have no converter; report their MIME without downloading the body. */
@@ -230,13 +190,26 @@ function shouldSkipBodyDownload(contentType: string): boolean {
 	return mime.startsWith("audio/") || mime.startsWith("video/");
 }
 
-async function remoteReaderOptions(
-	settings: Settings,
-	storage: AgentStorageApi | null,
-): Promise<{
-	remote: ReaderRemoteBackend[];
-	preferRemote: boolean;
-}> {
+function sampleLooksBinary(text: string): boolean {
+	const limit = Math.min(text.length, BINARY_SAMPLE_CHARS);
+	let replacementCount = 0;
+	for (let index = 0; index < limit; index++) {
+		const code = text.charCodeAt(index);
+		if (code === 0) return true;
+		if (code === 0xfffd) replacementCount++;
+	}
+	return replacementCount >= 3 && replacementCount / limit > 0.01;
+}
+
+function buildBinaryNotice(finalUrl: string, mime: string, byteLength?: number, notes?: readonly string[]): string {
+	const size = byteLength === undefined ? "unknown size" : formatBytes(byteLength);
+	// Why no text came out (a refused download, a failed conversion) belongs with the notice: a ranged read shows no notes.
+	const failure = notes?.filter(note => /failed|no usable output/i.test(note)).at(-1);
+	return `[Binary content: ${mime || "application/octet-stream"}, ${size}${failure ? `; ${failure}` : ""}] ${finalUrl}`;
+}
+
+async function remoteReaderOptions(settings: Settings) {
+	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
 	const [parallelKey, firecrawlKey, jinaCredential] = await Promise.all([
@@ -245,39 +218,29 @@ async function remoteReaderOptions(
 		findCredential(storage, getEnvApiKey("jina"), "jina"),
 	]);
 	if (parallelKey) remote.push({ kind: "parallel", apiKey: parallelKey });
-	if (firecrawlKey) {
-		remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
-	}
+	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
-	if (jinaKey || cfgProvidersWebKeyless.get(settings)) {
-		remote.push({ kind: "jina", apiKey: jinaKey });
-	}
+	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
 }
 
 /**
- * Settings and credentials the site handlers of the native reader read: the
- * GitHub token, the `providers.fetch` preference (YouTube prefers Parallel
- * under `auto`/`parallel`), and for X URLs the resolved Grok request target.
+ * Settings and credentials the native reader's site handlers read: the GitHub token, the
+ * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
+ * the resolved Grok request target.
  */
-async function siteReaderOptions(
-	url: string,
-	settings: Settings,
-	modelRegistry: ModelRegistry | undefined,
-	signal: AbortSignal | undefined,
-): Promise<{
-	siteCredentials: { site: string; token: string }[];
-	siteSettings: { key: string; value: string }[];
-}> {
+async function siteReaderOptions(url: string, { session, signal }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
 	const siteSettings: { key: string; value: string }[] = [
-		{ key: "providers.fetch", value: cfgProvidersFetch.get(settings) },
+		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];
-	const x = modelRegistry ? await resolveXReader(url, settings, modelRegistry, signal) : undefined;
+	const x = session.modelRegistry
+		? await resolveXReader(url, session.settings, session.modelRegistry, signal)
+		: undefined;
 	if (x) {
 		siteCredentials.push({ site: "x", token: x.token });
 		siteSettings.push(
@@ -291,20 +254,17 @@ async function siteReaderOptions(
 }
 
 /**
- * The Grok model, bearer, base URL and extra headers for reading an X URL:
- * the first model of {@link xaiModelChain} whose credential resolves (an API
- * key or a refreshed OAuth access token), never sending official xAI OAuth
- * credentials to a custom endpoint. `undefined` for other URLs and without
- * usable xAI credentials.
+ * The Grok model, bearer, base URL and extra headers for reading an X URL: the first model of
+ * {@link xaiModelChain} whose credential resolves (an API key or a refreshed OAuth access token),
+ * never sending official xAI OAuth credentials to a custom endpoint. `undefined` for other URLs and
+ * without usable xAI credentials.
  */
 async function resolveXReader(
 	url: string,
 	settings: Settings,
 	modelRegistry: ModelRegistry,
 	signal: AbortSignal | undefined,
-): Promise<
-	{ token: string; model: string; provider: string; baseUrl: string; headers: Record<string, string> } | undefined
-> {
+) {
 	const target = parseXUrl(url);
 	if (!target || target.kind === "unsupported") return undefined;
 	for (const model of xaiModelChain(modelRegistry, settings)) {
@@ -331,267 +291,78 @@ async function resolveXReader(
 	return undefined;
 }
 
-interface FetchImagePayload {
-	data: string;
-	mimeType: string;
-}
-
-type FetchRenderResult = RenderResult & {
-	image?: FetchImagePayload;
-};
-
-const BINARY_SAMPLE_CHARS = 4096;
-const URL_ARCHIVE_LIST_LIMIT = 500;
-const URL_SQLITE_LIST_LIMIT = 500;
-
-function sampleLooksBinary(text: string): boolean {
-	const limit = Math.min(text.length, BINARY_SAMPLE_CHARS);
-	if (limit === 0) return false;
-
-	let replacementCount = 0;
-	for (let index = 0; index < limit; index++) {
-		const code = text.charCodeAt(index);
-		if (code === 0) return true;
-		if (code === 0xfffd) replacementCount++;
-	}
-
-	return replacementCount >= 3 && replacementCount / limit > 0.01;
-}
-
-function isNotebookHint(mime: string, extensionHint: string): boolean {
-	return NOTEBOOK_MIMES.has(mime) || NOTEBOOK_EXTENSIONS.has(extensionHint);
-}
-
-function isSqliteHint(mime: string, extensionHint: string): boolean {
-	return SQLITE_MIMES.has(mime) || SQLITE_EXTENSIONS.has(extensionHint);
-}
-
-function isArchiveHint(mime: string, extensionHint: string): boolean {
-	return ARCHIVE_MIMES.has(mime) || ARCHIVE_EXTENSIONS.has(extensionHint);
-}
-
-function getArchiveFormatHint(mime: string, extensionHint: string): ArchiveFormat | undefined {
-	if (extensionHint === ".zip" || mime === "application/zip" || mime === "application/x-zip-compressed") {
-		return "zip";
-	}
-	if (extensionHint === ".tar" || mime === "application/x-tar" || mime === "application/tar") {
-		return "tar";
-	}
-	if (
-		extensionHint === ".tar.gz" ||
-		extensionHint === ".tgz" ||
-		extensionHint === ".gz" ||
-		mime === "application/gzip" ||
-		mime === "application/x-gzip"
-	) {
-		return "tar.gz";
-	}
-	return undefined;
-}
-
-function binaryContentType(mime: string): string {
-	return mime || "application/octet-stream";
-}
-
-function buildBinaryNotice(finalUrl: string, mime: string, byteLength?: number, notes?: readonly string[]): string {
-	const size = byteLength === undefined ? "unknown size" : formatBytes(byteLength);
-	// Why no text came out (a refused download, a failed conversion) belongs with the notice: a ranged read shows no notes.
-	const failure = notes?.filter(note => /failed|no usable output/i.test(note)).at(-1);
-	return `[Binary content: ${binaryContentType(mime)}, ${size}${failure ? `; ${failure}` : ""}] ${finalUrl}`;
-}
-
-function buildBinaryPayloadResult(
-	url: string,
-	finalUrl: string,
-	mime: string,
-	method: string,
-	content: string,
-	fetchedAt: string,
-	notes: string[],
-): FetchRenderResult {
-	return {
-		url,
-		finalUrl,
-		contentType: binaryContentType(mime),
-		method,
-		content: finalizeOutput(content),
-		fetchedAt,
-		truncated: false,
-		notes,
-	};
-}
-
-async function withTempBinaryFile<T>(
-	prefix: string,
-	extension: string,
-	bytes: Uint8Array,
-	readTempFile: (tempPath: string) => Promise<T>,
-): Promise<T> {
-	const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-	const tempPath = path.join(tempDir, `payload${extension}`);
+async function renderSqlitePayload(bytes: Uint8Array): Promise<string> {
+	const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-url-sqlite-"));
+	let db: Database | null = null;
 	try {
+		const tempPath = path.join(tempDir, "payload.sqlite");
 		await Bun.write(tempPath, bytes);
-		return await readTempFile(tempPath);
+		db = await openSqliteReadConnection(tempPath);
+		return renderTableList(applyListLimit(listTables(db), { limit: URL_LIST_LIMIT }).items);
 	} finally {
+		db?.close();
 		await fs.rm(tempDir, { recursive: true, force: true });
 	}
 }
 
-async function renderNotebookPayload(bytes: Uint8Array, displayUrl: string): Promise<string> {
-	return withTempBinaryFile("omp-url-notebook-", ".ipynb", bytes, async tempPath =>
-		notebookToEditableText(await Bun.file(tempPath).text(), displayUrl),
-	);
-}
-
-async function renderSqlitePayload(bytes: Uint8Array): Promise<string> {
-	return withTempBinaryFile("omp-url-sqlite-", ".sqlite", bytes, async tempPath => {
-		let db: Database | null = null;
-		try {
-			db = await openSqliteReadConnection(tempPath);
-			const listLimit = applyListLimit(listTables(db), { limit: URL_SQLITE_LIST_LIMIT });
-			return renderTableList(listLimit.items);
-		} finally {
-			db?.close();
-		}
-	});
-}
-
-async function tryRenderBinaryPayload(
-	url: string,
-	finalUrl: string,
+/** Render a binary body as a notebook, SQLite table list or archive listing, else a binary notice. */
+async function renderBinaryPayload(
+	base: ResultBase,
 	mime: string,
 	extHint: string,
 	bytes: Uint8Array,
-	fetchedAt: string,
-	notes: string[],
 ): Promise<FetchRenderResult> {
-	if (isNotebookHint(mime, extHint)) {
-		try {
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"notebook",
-				await renderNotebookPayload(bytes, finalUrl),
-				fetchedAt,
-				notes,
-			);
-		} catch (error) {
-			notes.push(`Notebook rendering failed: ${errorMessage(error)}`);
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"binary",
-				buildBinaryNotice(finalUrl, mime, bytes.byteLength, notes),
-				fetchedAt,
-				notes,
-			);
+	let renderer: { method: string; label: string; render: () => Promise<string> } | undefined;
+	if (mime === "application/x-ipynb+json" || extHint === ".ipynb") {
+		renderer = {
+			method: "notebook",
+			label: "Notebook",
+			render: async () => {
+				// Match Bun.file().text(): a UTF-16LE BOM overrides the default UTF-8 encoding.
+				const text =
+					bytes[0] === 0xff && bytes[1] === 0xfe
+						? Buffer.from(bytes.buffer, bytes.byteOffset + 2, bytes.byteLength - 2).toString("utf16le")
+						: new TextDecoder().decode(bytes);
+				return notebookToEditableText(text, base.finalUrl);
+			},
+		};
+	} else if (SQLITE_MIMES.has(mime) || SQLITE_EXTENSIONS.has(extHint) || looksLikeSqlite(bytes)) {
+		renderer = { method: "sqlite", label: "SQLite", render: () => renderSqlitePayload(bytes) };
+	} else {
+		const format =
+			archiveFormatHint(mime, extHint) ?? (isConvertible(mime, extHint) ? undefined : sniffArchiveFormat(bytes));
+		if (format) {
+			renderer = {
+				method: "archive",
+				label: "Archive",
+				render: () => listArchiveRoot(bytes, format, { limit: URL_LIST_LIMIT }),
+			};
 		}
 	}
-
-	if (isSqliteHint(mime, extHint) || looksLikeSqlite(bytes)) {
+	if (renderer) {
 		try {
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"sqlite",
-				await renderSqlitePayload(bytes),
-				fetchedAt,
-				notes,
-			);
+			return binaryResult(base, mime, renderer.method, await renderer.render());
 		} catch (error) {
-			notes.push(`SQLite rendering failed: ${errorMessage(error)}`);
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"binary",
-				buildBinaryNotice(finalUrl, mime, bytes.byteLength, notes),
-				fetchedAt,
-				notes,
-			);
+			base.notes.push(`${renderer.label} rendering failed: ${errorMessage(error)}`);
 		}
 	}
-
-	const hintedArchiveFormat = getArchiveFormatHint(mime, extHint);
-	const shouldArchiveSniff = hintedArchiveFormat !== undefined || !isConvertible(mime, extHint);
-	const archiveFormat = hintedArchiveFormat ?? (shouldArchiveSniff ? sniffArchiveFormat(bytes) : undefined);
-	if (archiveFormat) {
-		try {
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"archive",
-				await listArchiveRoot(bytes, archiveFormat, { limit: URL_ARCHIVE_LIST_LIMIT }),
-				fetchedAt,
-				notes,
-			);
-		} catch (error) {
-			notes.push(`Archive rendering failed: ${errorMessage(error)}`);
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"binary",
-				buildBinaryNotice(finalUrl, mime, bytes.byteLength, notes),
-				fetchedAt,
-				notes,
-			);
-		}
-	}
-
-	return buildBinaryPayloadResult(
-		url,
-		finalUrl,
-		mime,
-		"binary",
-		buildBinaryNotice(finalUrl, mime, bytes.byteLength, notes),
-		fetchedAt,
-		notes,
-	);
+	return binaryResult(base, mime, "binary", buildBinaryNotice(base.finalUrl, mime, bytes.byteLength, base.notes));
 }
 
-// =============================================================================
-// Main Render Function
-// =============================================================================
-
-/**
- * Main render function implementing the full pipeline
- */
-async function renderUrl(
-	url: string,
-	timeout: number,
-	raw: boolean,
-	settings: Settings,
-	signal: AbortSignal | undefined,
-	storage: AgentStorageApi | null,
-	modelRegistry: ModelRegistry | undefined,
-	fetchOverride?: FetchImpl,
-	excludeWebP?: true,
-): Promise<FetchRenderResult> {
+/** Fetch a URL through the native reader and render it to text (or an inline image). */
+async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderResult> {
+	const { session, raw, timeout, signal } = ctx;
+	const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 	const fetchedAt = new Date().toISOString();
-	if (signal?.aborted) {
-		throw new ToolAbortError();
-	}
+	if (signal?.aborted) throw new ToolAbortError();
 
-	// Handle internal protocol URLs (e.g., pi-internal://) - return empty
 	if (url.startsWith("pi-internal://")) {
-		return {
-			url,
-			finalUrl: url,
-			contentType: "text/plain",
-			method: "internal",
-			content: "",
-			fetchedAt,
-			truncated: false,
-			notes: ["Internal protocol URL - no external content"],
-		};
+		const notes = ["Internal protocol URL - no external content"];
+		return result({ url, finalUrl: url, fetchedAt, notes }, "text/plain", "internal", "");
 	}
 
-	url = normalizeUrl(url);
+	url = repairCollapsedScheme(url);
+	if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
 
 	const output = await readUrl(url, {
 		raw,
@@ -600,103 +371,56 @@ async function renderUrl(
 		sites: !raw,
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
-		...(!raw && (await siteReaderOptions(url, settings, modelRegistry, signal))),
-		...(!raw && (await remoteReaderOptions(settings, storage))),
+		...(!raw && (await siteReaderOptions(url, ctx))),
+		...(!raw && (await remoteReaderOptions(session.settings))),
 		timeoutMs: timeout * 1000,
 		signal,
-		fetch: fetchOverride,
+		fetch: session.fetch,
 		skipBody: shouldSkipBodyDownload,
 	});
-	const finalUrl = output.url || url;
-	const notes = output.notes;
+	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
 	const contentType = output.responseHeaders.find(({ name }) => name.toLowerCase() === "content-type")?.value;
 	const mime = normalizeMime(output.contentType ?? contentType ?? "") || "unknown";
 	if (output.status === 204) {
-		return {
-			url,
-			finalUrl,
-			contentType: mime,
-			method: "no-content",
-			content: "",
-			fetchedAt,
-			truncated: false,
-			notes: [...notes, "HTTP 204 No Content"],
-		};
+		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
 	}
-	if (output.kind === "blob") {
-		return renderBlob(url, finalUrl, output, timeout, signal, fetchedAt, excludeWebP);
-	}
+	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
-	const challenge = wall && (output.status ?? 0) >= 200 && (output.status ?? 0) < 300;
 	if (output.kind === "failed" || (wall && !raw)) {
-		return {
-			url,
-			finalUrl,
-			contentType: mime,
-			method: challenge ? "blocked" : "failed",
-			content: "",
-			fetchedAt,
-			truncated: false,
-			notes: [
-				output.status ? `Failed to fetch URL (HTTP ${output.status})` : "Failed to fetch URL",
-				...notes,
-				...(output.error ? [`Cause: ${output.error}`] : []),
-			],
-		};
+		const status = output.status ?? 0;
+		const notes = [
+			output.status ? `Failed to fetch URL (HTTP ${output.status})` : "Failed to fetch URL",
+			...base.notes,
+			...(output.error ? [`Cause: ${output.error}`] : []),
+		];
+		const challenge = wall && status >= 200 && status < 300;
+		return result({ ...base, notes }, mime, challenge ? "blocked" : "failed", "");
 	}
-	return {
-		url,
-		finalUrl,
-		contentType: mime,
-		method: output.strategy ?? (raw ? "raw" : "local"),
-		content: raw ? (output.content ?? "") : finalizeOutput(output.content ?? ""),
-		fetchedAt,
-		truncated: output.truncated ?? false,
-		notes,
-	};
+	const content = raw ? (output.content ?? "") : finalizeOutput(output.content ?? "");
+	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
 }
 
 async function renderBlob(
-	url: string,
-	finalUrl: string,
+	base: ResultBase,
 	output: ReadOutput,
-	timeout: number,
-	signal: AbortSignal | undefined,
-	fetchedAt: string,
-	excludeWebP?: true,
+	ctx: RenderContext,
+	{ excludeWebP }: { excludeWebP?: true },
 ): Promise<FetchRenderResult> {
+	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");
-	const notes = [...output.notes];
 	const bytes = output.bytes;
 	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime))) {
-		return {
-			...buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				mime,
-				"binary",
-				buildBinaryNotice(finalUrl, mime),
-				fetchedAt,
-				notes,
-			),
-			truncated: output.truncated ?? false,
-		};
+		const notice = binaryResult(base, mime, "binary", buildBinaryNotice(finalUrl, mime));
+		return { ...notice, truncated: output.truncated ?? false };
 	}
 	const disposition = output.responseHeaders.find(header => header.name.toLowerCase() === "content-disposition");
 	const extHint = getExtensionHint(finalUrl, disposition?.value) || output.extension || "";
 	const imageMimeType = resolveImageMimeType(mime, extHint);
-	if (imageMimeType && isInlineImageMimeTypeSupported(imageMimeType)) {
+	if (imageMimeType && INLINE_IMAGE_MIMES.has(imageMimeType)) {
 		const oversized = (note: string) => {
 			notes.push(note);
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				imageMimeType,
-				"image-too-large",
-				`Fetched image content (${imageMimeType}), but it is too large to inline render.`,
-				fetchedAt,
-				notes,
-			);
+			const content = `Fetched image content (${imageMimeType}), but it is too large to inline render.`;
+			return binaryResult(base, imageMimeType, "image-too-large", content);
 		};
 		if (bytes.byteLength > MAX_INLINE_IMAGE_SOURCE_BYTES) {
 			return oversized(
@@ -709,19 +433,15 @@ async function renderBlob(
 				data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toBase64(),
 				mimeType: imageMimeType,
 			},
-			{ maxBytes: MAX_INLINE_IMAGE_OUTPUT_BYTES, excludeWebP },
+			{
+				maxBytes: MAX_INLINE_IMAGE_OUTPUT_BYTES,
+				excludeWebP,
+			},
 		);
 		if (!(resized.originalWidth > 0 && resized.originalHeight > 0 && resized.width > 0 && resized.height > 0)) {
 			notes.push(`Fetched payload could not be decoded as ${imageMimeType}; returning text metadata only`);
-			return buildBinaryPayloadResult(
-				url,
-				finalUrl,
-				imageMimeType,
-				"image-invalid",
-				`Fetched payload was labeled ${imageMimeType}, but bytes were not a valid image.`,
-				fetchedAt,
-				notes,
-			);
+			const content = `Fetched payload was labeled ${imageMimeType}, but bytes were not a valid image.`;
+			return binaryResult(base, imageMimeType, "image-invalid", content);
 		}
 		if (resized.buffer.length > MAX_INLINE_IMAGE_OUTPUT_BYTES) {
 			return oversized(
@@ -731,7 +451,7 @@ async function renderBlob(
 		const dimensions = formatDimensionNote(resized);
 		const content = `Fetched image content (${resized.mimeType}).${dimensions ? `\n${dimensions}` : ""}`;
 		return {
-			...buildBinaryPayloadResult(url, finalUrl, resized.mimeType, "image", content, fetchedAt, notes),
+			...binaryResult(base, resized.mimeType, "image", content),
 			image: { data: resized.data, mimeType: resized.mimeType },
 		};
 	}
@@ -740,10 +460,10 @@ async function renderBlob(
 			`Image MIME type ${imageMimeType} is unsupported for inline model serialization; returning text metadata only`,
 		);
 	} else if (isConvertible(mime, extHint)) {
-		const converted = await convertWithMarkit(bytes, extHint, timeout, signal);
+		const converted = await convertWithMarkit(bytes, extHint, ctx.timeout, ctx.signal);
 		if (converted.ok && converted.content.trim().length > 50) {
 			notes.push("Converted with markit");
-			return buildBinaryPayloadResult(url, finalUrl, mime, "markit", converted.content, fetchedAt, notes);
+			return binaryResult(base, mime, "markit", converted.content);
 		}
 		notes.push(
 			converted.ok
@@ -753,12 +473,8 @@ async function renderBlob(
 					: "markit conversion failed",
 		);
 	}
-	return tryRenderBinaryPayload(url, finalUrl, mime, extHint, bytes, fetchedAt, notes);
+	return renderBinaryPayload(base, mime, extHint, bytes);
 }
-
-// =============================================================================
-// Tool Definition
-// =============================================================================
 
 export interface ReadUrlEntry {
 	artifactId?: string;
@@ -767,19 +483,6 @@ export interface ReadUrlEntry {
 	image?: FetchImagePayload;
 	output: string;
 	content: string;
-}
-
-async function findArtifactPath(session: ToolSession, artifactId: string): Promise<string | null> {
-	const artifactsDir = session.getArtifactsDir?.();
-	if (!artifactsDir) return null;
-
-	try {
-		const files = await fs.readdir(artifactsDir);
-		const match = files.find(file => file.startsWith(`${artifactId}.`));
-		return match ? path.join(artifactsDir, match) : null;
-	} catch {
-		return null;
-	}
 }
 
 async function persistReadUrlArtifact(
@@ -792,36 +495,6 @@ async function persistReadUrlArtifact(
 	return artifact;
 }
 
-async function ensureReadUrlArtifact(session: ToolSession, entry: ReadUrlEntry): Promise<ReadUrlEntry> {
-	if (entry.artifactId && entry.artifactPath) return entry;
-	if (entry.artifactId) {
-		const artifactPath = await findArtifactPath(session, entry.artifactId);
-		if (artifactPath) return { ...entry, artifactPath };
-	}
-	const artifact = await persistReadUrlArtifact(session, entry.output);
-	return artifact?.id ? { ...entry, artifactId: artifact.id, artifactPath: artifact.path } : entry;
-}
-
-function readUrlContentExtension(finalUrl: string): string {
-	try {
-		const ext = getFilenameExtensionHint(new URL(finalUrl).pathname);
-		return ext && /^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt";
-	} catch {
-		return ".txt";
-	}
-}
-
-async function materializeReadUrlContent(session: ToolSession, entry: ReadUrlEntry, raw: boolean): Promise<string> {
-	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
-	const root = session.getArtifactsDir?.();
-	const dir = root ? path.join(root, "url-search") : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
-	await fs.mkdir(dir, { recursive: true });
-	const hash = Bun.hash(`${raw ? "raw" : "rendered"}:${entry.details.finalUrl}`).toString(36);
-	const contentPath = path.join(dir, `${hash}${readUrlContentExtension(entry.details.finalUrl)}`);
-	await Bun.write(contentPath, entry.content);
-	return contentPath;
-}
-
 /** Fetch and render a URL for a read or search operation. */
 export async function fetchReadUrl(
 	session: ToolSession,
@@ -830,35 +503,21 @@ export async function fetchReadUrl(
 	options?: { ensureArtifact?: boolean },
 ): Promise<ReadUrlEntry> {
 	const { path: url, raw = false } = params;
+	const timeout = clampTimeout("fetch", 30, cfgToolsMaxTimeout.get(session.settings));
+	if (signal?.aborted) throw new ToolAbortError();
 
-	const effectiveTimeout = clampTimeout("fetch", 30, cfgToolsMaxTimeout.get(session.settings));
-
-	if (signal?.aborted) {
-		throw new ToolAbortError();
-	}
-
-	const storage = session.settings.getStorage();
-	const render = (target: string) =>
-		renderUrl(
-			target,
-			effectiveTimeout,
-			raw,
-			session.settings,
-			signal,
-			storage,
-			session.modelRegistry,
-			session.fetch,
-			webpExclusionForModel(session.getActiveModel?.()),
-		);
+	const ctx: RenderContext = { session, raw, timeout, signal };
 	let result =
-		(raw ? null : await renderUrlArchiveMember(url, effectiveTimeout, signal)) ??
-		(raw ? null : await renderUrlJsonQuery(url, render, signal)) ??
-		(await render(url));
+		(raw ? null : ((await renderUrlArchiveMember(url, ctx)) ?? (await renderUrlJsonQuery(url, ctx)))) ??
+		(await renderUrl(url, ctx));
 	if (result.truncated) {
 		const cutNote = `Response body exceeded ${formatBytes(MAX_BYTES)} and was cut mid-stream; content is incomplete`;
 		result = { ...result, notes: [...result.notes, cutNote] };
 	}
-	const output = buildUrlReadOutput(result, result.content, raw);
+	const notes = result.notes.length > 0 ? `Notes: ${result.notes.join("; ")}\n` : "";
+	const output = raw
+		? result.content
+		: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
 	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
 
 	return {
@@ -871,7 +530,7 @@ export async function fetchReadUrl(
 			contentType: result.contentType,
 			method: result.method,
 			raw: raw || undefined,
-			truncated: Boolean(result.truncated),
+			truncated: result.truncated,
 			notes: result.notes,
 		},
 		image: result.image,
@@ -889,11 +548,7 @@ const JQ_FILTER_RE =
  * the JSON the URL without it returns, as `?q=` does on local files. Null when `q` is no filter or the response is
  * no JSON, so the URL is fetched as written, `q` and all.
  */
-async function renderUrlJsonQuery(
-	url: string,
-	render: (target: string) => Promise<FetchRenderResult>,
-	signal: AbortSignal | undefined,
-): Promise<FetchRenderResult | null> {
+async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<FetchRenderResult | null> {
 	let parsed: URL;
 	try {
 		parsed = new URL(url);
@@ -913,12 +568,12 @@ async function renderUrlJsonQuery(
 	if (!JQ_FILTER_RE.test(query)) return null;
 	pairs.splice(index, 1);
 	parsed.search = pairs.length > 0 ? `?${pairs.join("&")}` : "";
-	const result = await render(parsed.href);
+	const result = await renderUrl(parsed.href, ctx);
 	if (!result.contentType.includes("json")) return null;
 	const scratch = path.join(os.tmpdir(), `omp-url-json-${crypto.randomUUID()}.json`);
 	await Bun.write(scratch, result.content);
 	try {
-		const content = await executeJsonQuery(scratch, { query, raw: false, compact: false }, signal);
+		const content = await executeJsonQuery(scratch, { query, raw: false, compact: false }, ctx.signal);
 		return { ...result, url, content, notes: [...result.notes, `Applied jq filter ${query} to ${parsed.href}`] };
 	} finally {
 		await fs.rm(scratch, { force: true });
@@ -930,57 +585,39 @@ async function renderUrlJsonQuery(
  * archive as local archives are: a file's text, or a directory's listing. Null when the URL names no member or the
  * download is no archive, so the URL is fetched as written.
  */
-async function renderUrlArchiveMember(
-	url: string,
-	timeout: number,
-	signal: AbortSignal | undefined,
-): Promise<FetchRenderResult | null> {
+async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<FetchRenderResult | null> {
 	const candidate = parseArchivePathCandidates(url).find(
 		entry => entry.subPath !== "" && isReadableUrlPath(entry.archivePath),
 	);
 	if (!candidate) return null;
-	const archiveUrl = candidate.archivePath;
-	const binary = await fetchBinary(archiveUrl, timeout, signal);
+	const { archivePath: archiveUrl, subPath } = candidate;
+	const binary = await fetchBinary(archiveUrl, ctx.timeout, ctx.signal);
 	if (!binary.ok) return null;
-	const mime = normalizeMime(binary.contentType ?? "");
 	const format =
 		sniffArchiveFormat(binary.buffer) ??
-		getArchiveFormatHint(mime, getExtensionHint(archiveUrl, binary.contentDisposition));
+		archiveFormatHint(
+			normalizeMime(binary.contentType ?? ""),
+			getExtensionHint(archiveUrl, binary.contentDisposition),
+		);
 	if (!format) return null;
 	const archive = await openArchive({ bytes: binary.buffer, format });
-	const node = archive.getNode(candidate.subPath);
-	if (!node) {
-		throw new ToolError(`${archiveUrl} has no member ${JSON.stringify(candidate.subPath)}.`);
-	}
-	const fetchedAt = new Date().toISOString();
-	const notes = [`Read archive member ${candidate.subPath} of ${archiveUrl}`];
-	if (node.isDirectory) {
-		const lines = formatArchiveEntryLines(archive.listDirectory(candidate.subPath));
-		return {
-			url,
-			finalUrl: url,
-			contentType: "text/plain",
-			method: "archive",
-			content: lines.length > 0 ? lines.join("\n") : "(empty archive directory)",
-			fetchedAt,
-			truncated: false,
-			notes,
-		};
-	}
-	const file = await archive.readFile(candidate.subPath);
-	const bytes = Buffer.from(file.bytes.buffer, file.bytes.byteOffset, file.bytes.byteLength);
-	const text = decodeBody(bytes, "text/plain");
-	const binaryMember = sampleLooksBinary(text);
-	return {
+	const node = archive.getNode(subPath);
+	if (!node) throw new ToolError(`${archiveUrl} has no member ${JSON.stringify(subPath)}.`);
+	const base: ResultBase = {
 		url,
 		finalUrl: url,
-		contentType: binaryMember ? "application/octet-stream" : "text/plain",
-		method: "archive",
-		content: binaryMember ? buildBinaryNotice(url, "application/octet-stream", file.size) : text,
-		fetchedAt,
-		truncated: false,
-		notes,
+		fetchedAt: new Date().toISOString(),
+		notes: [`Read archive member ${subPath} of ${archiveUrl}`],
 	};
+	if (node.isDirectory) {
+		const lines = formatArchiveEntryLines(archive.listDirectory(subPath));
+		return result(base, "text/plain", "archive", lines.length > 0 ? lines.join("\n") : "(empty archive directory)");
+	}
+	const file = await archive.readFile(subPath);
+	const text = decodeBody(Buffer.from(file.bytes.buffer, file.bytes.byteOffset, file.bytes.byteLength), "text/plain");
+	if (!sampleLooksBinary(text)) return result(base, "text/plain", "archive", text);
+	const octet = "application/octet-stream";
+	return result(base, octet, "archive", buildBinaryNotice(url, octet, file.size));
 }
 
 /** Materialize rendered URL body text to a local file for tools that require filesystem paths. */
@@ -989,26 +626,17 @@ export async function materializeReadUrlToFile(
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
 ): Promise<{ path: string; details: ReadUrlToolDetails }> {
-	if (!cfgFetchEnabled.get(session.settings)) {
-		throw new ToolError("URL reads are disabled by settings.");
-	}
-	const entry = await fetchReadUrl(session, params, signal);
-	const contentPath = await materializeReadUrlContent(session, entry, params.raw ?? false);
-	return { path: contentPath, details: entry.details };
-}
-
-function buildUrlReadOutput(result: FetchRenderResult, content: string, raw: boolean): string {
-	if (raw) return content;
-	let output = "";
-	output += `URL: ${result.finalUrl}\n`;
-	output += `Content-Type: ${result.contentType}\n`;
-	output += `Method: ${result.method}\n`;
-	if (result.notes.length > 0) {
-		output += `Notes: ${result.notes.join("; ")}\n`;
-	}
-	output += `\n---\n\n`;
-	output += content;
-	return output;
+	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
+	const { content, details } = await fetchReadUrl(session, params, signal);
+	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
+	const root = session.getArtifactsDir?.();
+	const dir = root ? path.join(root, "url-search") : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
+	await fs.mkdir(dir, { recursive: true });
+	const hash = Bun.hash(`${params.raw ? "raw" : "rendered"}:${details.finalUrl}`).toString(36);
+	const ext = getExtensionHint(details.finalUrl);
+	const contentPath = path.join(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
+	await Bun.write(contentPath, content);
+	return { path: contentPath, details };
 }
 
 export async function executeReadUrl(
@@ -1016,11 +644,8 @@ export async function executeReadUrl(
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	let entry = await fetchReadUrl(session, params, signal);
-	let truncation = truncateHead(entry.output, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		maxLines: FETCH_DEFAULT_MAX_LINES,
-	});
+	const entry = await fetchReadUrl(session, params, signal);
+	let truncation = truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
 	if (truncation.firstLineExceedsLimit) {
 		// `truncateHead` keeps whole lines only, so a minified page's first line left the body empty.
 		// Show that line's head instead, as file reads do; the budget's bytes all lie inside it.
@@ -1035,24 +660,17 @@ export async function executeReadUrl(
 		};
 	}
 	const needsArtifact = truncation.truncated;
-	if (needsArtifact && !entry.artifactId) {
-		entry = await ensureReadUrlArtifact(session, entry);
-	}
-	const output = needsArtifact ? truncation.content : entry.output;
+	const artifactId = needsArtifact ? (await persistReadUrlArtifact(session, entry.output))?.id : undefined;
 	const details: ReadUrlToolDetails = {
 		...entry.details,
 		truncated: Boolean(entry.details.truncated || needsArtifact),
 	};
+	const content: Array<TextContent | ImageContent> = [
+		{ type: "text", text: needsArtifact ? truncation.content : entry.output },
+	];
+	if (entry.image) content.push({ type: "image", data: entry.image.data, mimeType: entry.image.mimeType });
 
-	const contentBlocks: Array<TextContent | ImageContent> = [{ type: "text", text: output }];
-	if (entry.image) {
-		contentBlocks.push({ type: "image", data: entry.image.data, mimeType: entry.image.mimeType });
-	}
-
-	const resultBuilder = toolResult(details).content(contentBlocks).sourceUrl(details.finalUrl);
-	if (needsArtifact) {
-		resultBuilder.truncation(truncation, { direction: "head", artifactId: entry.artifactId });
-	}
-
-	return resultBuilder.done();
+	const builder = toolResult(details).content(content).sourceUrl(details.finalUrl);
+	if (needsArtifact) builder.truncation(truncation, { direction: "head", artifactId });
+	return builder.done();
 }

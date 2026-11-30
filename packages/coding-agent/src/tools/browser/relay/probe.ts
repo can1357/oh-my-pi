@@ -1,10 +1,6 @@
 /**
- * Client side of the browser relay: waiting for it to drive a browser, and asking an outdated one to restart.
- *
- * The relay is served by the omp extension's native host for as long as Chrome runs with the extension
- * (`native-relay.ts`). Nothing on the port therefore means no such browser is running, except right after a
- * restart, while Chrome starts the next host. A 503 means a relay is up and its browser has not said hello yet,
- * which takes moments.
+ * Client side of the browser relay: waiting for it to drive a browser, and asking an outdated one to restart. Nothing
+ * on the port means no browser with the extension runs (or its next host is starting); a 503 means no hello yet.
  */
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
@@ -16,34 +12,25 @@ import { discoverWindowsRelay } from "./windows-discovery";
 
 /** How long a relay that is up may go without its browser's hello. */
 const HELLO_WINDOW_MS = 10_000;
-/**
- * How long a restarted relay may take to come back: the extension's reconnect backoff, Chrome starting the next
- * native host, its bind and the hello.
- */
+/** How long a restarted relay may take to come back: extension backoff, Chrome starting the host, bind, hello. */
 const RESTART_WINDOW_MS = 20_000;
 const PROBE_TIMEOUT_MS = 2_000;
 const WSL_RELAY_PROBE_TIMEOUT_MS = 500;
 const POLL_INTERVAL_MS = 150;
 
-/** Outcome of {@link waitForRelayExtension}. */
+/**
+ * Outcome of {@link waitForRelayExtension}: `unreachable` when no relay serves, `no-extension` when its browser sent no
+ * hello in the window, `idle-older-relay` for a ready relay of an older omp without CDP clients.
+ */
 export type RelayWaitOutcome =
-	/** `/json/version` has the required relay and extension capabilities. */
 	| "ready"
-	/** Nothing (or something that is not a relay) is serving the endpoint. */
 	| "unreachable"
-	/** The relay is serving but its browser did not say hello within the hello window. */
 	| "no-extension"
-	/** An older relay server is still running. */
 	| "outdated-relay"
-	/** A compatible relay from an older OMP is ready and reports no CDP client connected to it. */
 	| "idle-older-relay"
-	/** The relay extension is older than the running server. */
 	| "outdated-extension";
 
-/** The OMP version a parsed `/json/version` body (ready or waiting) reports; empty when it reports none. */
-export function relayVersionOf(parsed: object): string {
-	return "ompRelayVersion" in parsed && typeof parsed.ompRelayVersion === "string" ? parsed.ompRelayVersion : "";
-}
+type VersionBody = Record<string, unknown>;
 
 /** CDP clients a parsed `/json/version` body (ready or waiting) reports; null for a relay too old to report them. */
 export function relayCdpClientsOf(parsed: object): number | null {
@@ -52,20 +39,30 @@ export function relayCdpClientsOf(parsed: object): number | null {
 		: null;
 }
 
-/** A `/json/version` body (ready or waiting) as an object; null when it is not one. */
-function parseVersionBody(body: string): object | null {
-	try {
-		const parsed: unknown = JSON.parse(body);
-		return typeof parsed === "object" && parsed !== null ? parsed : null;
-	} catch {
-		return null;
-	}
+function relayVersionOf(parsed: VersionBody): string {
+	return typeof parsed.ompRelayVersion === "string" ? parsed.ompRelayVersion : "";
 }
 
-function reportedRelayInstance(info: object | null): string | undefined {
-	if (info && relayVersionOf(info) && "ompRelayInstance" in info && typeof info.ompRelayInstance === "string") {
-		return info.ompRelayInstance;
-	}
+function reportedRelayInstance(info: VersionBody | null): string | undefined {
+	if (info && relayVersionOf(info) && typeof info.ompRelayInstance === "string") return info.ompRelayInstance;
+}
+
+/** The `/json/version` status and body (null when not an object) at `cdpUrl`; null when nothing answers. */
+async function probeVersion(
+	cdpUrl: string,
+	signal?: AbortSignal,
+	timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<{ status: number; body: VersionBody | null } | null> {
+	const response = await probeCdpResponse(`${cdpUrl}/json/version`, { timeoutMs, signal });
+	if (response === null) return null;
+	let parsed: unknown = null;
+	try {
+		parsed = JSON.parse(response.body);
+	} catch {}
+	return {
+		status: response.status,
+		body: typeof parsed === "object" && parsed !== null ? (parsed as VersionBody) : null,
+	};
 }
 
 /** The Windows relay discovery last verified; reused only after its identity answers again. */
@@ -94,14 +91,14 @@ async function probeRelayIdentity(
 ): Promise<string | undefined> {
 	// The raw probe bounds its response but still awaits the TCP connect.
 	const reply = await withTimeout(
-		probeCdpResponse(`${cdpUrl}/json/version`, { timeoutMs: WSL_RELAY_PROBE_TIMEOUT_MS, signal }),
+		probeVersion(cdpUrl, signal, WSL_RELAY_PROBE_TIMEOUT_MS),
 		WSL_RELAY_PROBE_TIMEOUT_MS,
 		"Relay identity probe timed out",
 		signal,
 	).catch(() => null);
 	throwIfAborted(signal);
 	if (reply && (reply.status === 200 || (!readyOnly && reply.status === 503)))
-		return reportedRelayInstance(parseVersionBody(reply.body));
+		return reportedRelayInstance(reply.body);
 }
 
 /** A stale local record can outlive its relay even when the PID and port are both reused. */
@@ -133,26 +130,16 @@ export async function resolveWslRelay(local: RelayKind, signal?: AbortSignal, bo
 
 /** The id of the relay server answering at `cdpUrl`, ready or waiting; null when none answers. */
 async function relayInstanceAt(cdpUrl: string, signal?: AbortSignal): Promise<string | null> {
-	const response = await probeCdpResponse(`${cdpUrl}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS, signal });
+	const response = await probeVersion(cdpUrl, signal);
 	if (response === null) return null;
-	const parsed = parseVersionBody(response.body);
-	return parsed !== null && "ompRelayInstance" in parsed && typeof parsed.ompRelayInstance === "string"
-		? parsed.ompRelayInstance
-		: "";
+	const instance = response.body?.ompRelayInstance;
+	return typeof instance === "string" ? instance : "";
 }
 
-function readyOutcome(parsed: object | null, windowsRelay: boolean): RelayWaitOutcome {
-	if (
-		parsed === null ||
-		!("ompRelayDiscardedTabsProtocol" in parsed) ||
-		parsed.ompRelayDiscardedTabsProtocol !== String(DISCARDED_TABS_PROTOCOL_VERSION)
-	) {
-		return "outdated-relay";
-	}
-	if (
-		!("ompExtensionDiscardedTabsProtocol" in parsed) ||
-		parsed.ompExtensionDiscardedTabsProtocol !== String(DISCARDED_TABS_PROTOCOL_VERSION)
-	) {
+function readyOutcome(parsed: VersionBody | null, windowsRelay: boolean): RelayWaitOutcome {
+	const protocol = String(DISCARDED_TABS_PROTOCOL_VERSION);
+	if (parsed?.ompRelayDiscardedTabsProtocol !== protocol) return "outdated-relay";
+	if (parsed.ompExtensionDiscardedTabsProtocol !== protocol) {
 		// A local relay from another OMP version is the likelier culprit than the extension.
 		return !windowsRelay && relayVersionOf(parsed) !== VERSION ? "outdated-relay" : "outdated-extension";
 	}
@@ -161,27 +148,23 @@ function readyOutcome(parsed: object | null, windowsRelay: boolean): RelayWaitOu
 	return "ready";
 }
 
-/**
- * Poll the relay at `cdpUrl` until its browser said hello. Gives up at once when nothing serves the endpoint, unless
- * `restarted` (then it waits for the next host), and after the hello window when a relay serves without a browser.
- */
+/** Poll until the relay's browser said hello; `restarted` waits for the next host instead of giving up when unreachable. */
 export async function waitForRelayExtension(
 	cdpUrl: string,
 	signal?: AbortSignal,
 	options?: { restarted?: boolean; windowsInstance?: string },
 ): Promise<RelayWaitOutcome> {
-	const probeUrl = `${cdpUrl}/json/version`;
 	const reachableBy = Date.now() + (options?.restarted ? RESTART_WINDOW_MS : 0);
 	const windowsInstance = options?.windowsInstance;
 	let helloBy: number | null = null;
 	for (;;) {
 		throwIfAborted(signal);
-		const response = await probeCdpResponse(probeUrl, { timeoutMs: PROBE_TIMEOUT_MS, signal });
+		const response = await probeVersion(cdpUrl, signal);
 		throwIfAborted(signal);
 		if (response === null) {
 			if (Date.now() >= reachableBy) return "unreachable";
 		} else {
-			const parsed = parseVersionBody(response.body);
+			const parsed = response.body;
 			if (windowsInstance !== undefined && reportedRelayInstance(parsed) !== windowsInstance) return "unreachable";
 			if (response.status >= 200 && response.status < 300)
 				return readyOutcome(parsed, windowsInstance !== undefined);
@@ -198,11 +181,7 @@ export async function waitForRelayExtension(
 	}
 }
 
-/**
- * Ask the native host serving the relay at `cdpUrl` to exit, so Chrome starts the next one from the installed omp;
- * with `idleOnly`, only while no CDP client uses it. Resolves true once the old server stopped answering (the caller
- * then waits with `restarted`). False when it declined (it is not older than this omp, or it is busy) or stayed.
- */
+/** Ask an older relay's native host to exit (`idleOnly`: only without CDP clients); true once the old server is gone. */
 export async function requestRelayRestart(
 	cdpUrl: string,
 	options: { idleOnly: boolean; signal?: AbortSignal },
@@ -231,24 +210,11 @@ export async function requestRelayRestart(
 /** The steps that replace an out-of-date relay extension. */
 export const UPDATE_RELAY_EXTENSION = "Run `omp browser-relay install` and reload the omp extension in Chrome.";
 
-/**
- * Notice for an open through a ready relay where a connected extension was
- * installed by an older omp, or null. The extension still speaks the relay
- * protocol, so the open goes ahead; relay fixes shipped since that install
- * stay inactive until the user reinstalls it. A relay too old to report the
- * extension's version gets no notice: it cannot tell.
- */
+/** Notice for an open through a ready relay whose extension an older omp installed (relay fixes stay inactive), or null. */
 export async function relayExtensionNotice(cdpUrl: string, signal?: AbortSignal): Promise<string | null> {
-	const response = await probeCdpResponse(`${cdpUrl}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS, signal });
+	const response = await probeVersion(cdpUrl, signal);
 	if (response === null || response.status < 200 || response.status >= 300) return null;
-	let installedBy: unknown;
-	try {
-		const parsed: unknown = JSON.parse(response.body);
-		if (typeof parsed !== "object" || parsed === null || !("ompExtensionVersion" in parsed)) return null;
-		installedBy = parsed.ompExtensionVersion;
-	} catch {
-		return null;
-	}
+	const installedBy = response.body?.ompExtensionVersion;
 	if (typeof installedBy !== "string" || !isOlderOmpVersion(installedBy, VERSION)) return null;
 	const origin = installedBy === "" ? "an older omp" : `omp ${installedBy}; this is omp ${VERSION}`;
 	return `The omp extension is out of date (installed by ${origin}). ${UPDATE_RELAY_EXTENSION}`;

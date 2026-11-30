@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a session switcher to the side panel that lists your previous chats so you can pick one and continue it.
+
+### Fixed
+
+- Fixed starting a new chat showing "omp is working in another tab" for the chat you just left. The new chat now takes over the tab, and a tab already used by another chat offers "New chat here" as well as "Open chat".
+- Fixed the side panel repeating a running step's label in the working row below it.
+
 ## [19.2.0] - 2026-11-25
 
 ### Fixed

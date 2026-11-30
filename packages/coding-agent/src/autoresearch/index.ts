@@ -7,7 +7,7 @@ import type { ExtensionContext, ExtensionFactory } from "../extensibility/extens
 import { shouldShowDashboard } from "../ui/apps/autoresearch/model";
 import commandResumeTemplate from "./command-resume.md" with { type: "text" };
 import { createDashboardController } from "./dashboard";
-import { currentResults, findBaselineMetric, findBaselineRunNumber } from "./results-data";
+import { currentResults, findBaselineMetric } from "./results-data";
 import { ensureAutoresearchBranch } from "./git";
 import { formatNum } from "./tool-details";
 import promptTemplate from "./prompt.md" with { type: "text" };
@@ -29,6 +29,7 @@ import type { AutoresearchRuntime, PendingRunSummary } from "./types";
 import type { ExperimentResult } from "./tool-details";
 
 const EXPERIMENT_TOOL_NAMES = ["init_experiment", "run_experiment", "log_experiment", "update_notes"];
+const EXPERIMENT_TOOLS = new Set(EXPERIMENT_TOOL_NAMES);
 
 export const createAutoresearchExtension: ExtensionFactory = api => {
 	const runtimeStore = createRuntimeStore();
@@ -92,16 +93,19 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		dashboard.updateWidget(ctx, runtime);
 
 		const activeTools = api.getActiveTools();
-		const experimentTools = new Set(EXPERIMENT_TOOL_NAMES);
 		const nextActiveTools = runtime.autoresearchMode
 			? [...new Set([...activeTools, ...EXPERIMENT_TOOL_NAMES])]
-			: activeTools.filter(name => !experimentTools.has(name));
+			: activeTools.filter(name => !EXPERIMENT_TOOLS.has(name));
 		const toolsChanged =
 			nextActiveTools.length !== activeTools.length ||
 			nextActiveTools.some((name, index) => name !== activeTools[index]);
 		if (toolsChanged) {
 			await api.setActiveTools(nextActiveTools);
 		}
+	};
+
+	const detachExperimentTools = async (): Promise<void> => {
+		await api.setActiveTools(api.getActiveTools().filter(name => !EXPERIMENT_TOOLS.has(name)));
 	};
 
 	const setMode = (
@@ -144,20 +148,10 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			const trimmed = args.trim();
 			const runtime = getRuntime(ctx);
 
-			if (trimmed === "" && runtime.autoresearchMode) {
+			if ((trimmed === "" && runtime.autoresearchMode) || trimmed === "off") {
 				setMode(ctx, false, runtime.goal, "off");
 				dashboard.updateWidget(ctx, runtime);
-				const experimentTools = new Set(EXPERIMENT_TOOL_NAMES);
-				await api.setActiveTools(api.getActiveTools().filter(name => !experimentTools.has(name)));
-				ctx.ui.notify("Autoresearch mode disabled", "info");
-				return;
-			}
-
-			if (trimmed === "off") {
-				setMode(ctx, false, runtime.goal, "off");
-				dashboard.updateWidget(ctx, runtime);
-				const experimentTools = new Set(EXPERIMENT_TOOL_NAMES);
-				await api.setActiveTools(api.getActiveTools().filter(name => !experimentTools.has(name)));
+				await detachExperimentTools();
 				ctx.ui.notify("Autoresearch mode disabled", "info");
 				return;
 			}
@@ -264,10 +258,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		const { session } = await loadActiveSession(ctx);
 		const storage = session ? await openAutoresearchStorageIfExists(ctx.cwd) : null;
 		const pendingRow = session && storage ? storage.getPendingRun(session.id) : null;
-		const pendingRun = pendingRunSummaryFromRow(pendingRow);
-		runtime.lastRunSummary = pendingRun;
-		runtime.lastRunDuration = pendingRun?.durationSeconds ?? runtime.lastRunDuration;
-		runtime.lastRunAsi = pendingRun?.parsedAsi ?? runtime.lastRunAsi;
+		const pendingRun = notePendingRun(runtime, pendingRow);
 		const shouldResumePendingRun =
 			pendingRun !== null && runtime.lastAutoResumePendingRunNumber !== pendingRun.runNumber;
 		if (!shouldResumePendingRun && !runtime.autoResumeArmed) {
@@ -303,8 +294,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			runtime.lastRunSummary = null;
 			runtime.runningExperiment = null;
 			dashboard.updateWidget(ctx, runtime);
-			const experimentTools = new Set(EXPERIMENT_TOOL_NAMES);
-			await api.setActiveTools(api.getActiveTools().filter(name => !experimentTools.has(name)));
+			await detachExperimentTools();
 			return;
 		}
 		const storage = await openAutoresearchStorageIfExists(ctx.cwd);
@@ -312,10 +302,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			runtime.state = buildExperimentState(session, storage.listLoggedRuns(session.id));
 		}
 		const pendingRow = session && storage ? storage.getPendingRun(session.id) : null;
-		const pendingRun = pendingRunSummaryFromRow(pendingRow);
-		runtime.lastRunSummary = pendingRun;
-		runtime.lastRunDuration = pendingRun?.durationSeconds ?? runtime.lastRunDuration;
-		runtime.lastRunAsi = pendingRun?.parsedAsi ?? runtime.lastRunAsi;
+		const pendingRun = notePendingRun(runtime, pendingRow);
 		const state = runtime.state;
 		// `event.systemPrompt` is typed `string[]`, but upstream code paths can leave
 		// it unset (issue #3665). Coerce defensively so the autoresearch block still
@@ -324,7 +311,6 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		const basePrompt = Array.isArray(event.systemPrompt) ? event.systemPrompt.join("\n\n") : "";
 		const currentSegmentResults = currentResults(state.results, state.currentSegment);
 		const baselineMetric = findBaselineMetric(state.results, state.currentSegment);
-		const baselineRunNumber = findBaselineRunNumber(state.results, state.currentSegment);
 		const bestMetric = findBestKeptMetric(state.results, state.currentSegment, state.bestDirection);
 		const bestResult = bestKeptResult(state.results, state.currentSegment, state.bestDirection);
 		const goal = runtime.goal ?? state.goal ?? state.name ?? "";
@@ -333,11 +319,11 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			return {
 				asi_summary: asiSummary,
 				description: result.description,
-				has_asi_summary: Boolean(asiSummary),
+
 				metric_display: formatNum(result.metric, state.metricUnit),
 				run_number: result.runNumber ?? state.results.indexOf(result) + 1,
 				status: result.status,
-				has_deviations: result.scopeDeviations.length > 0,
+
 				deviations: result.scopeDeviations.join(", "),
 				justified: Boolean(result.justification),
 				flagged: result.flagged,
@@ -361,12 +347,12 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 				systemPrompt: [
 					prompt.render(setupPromptTemplate, {
 						base_system_prompt: basePrompt,
-						has_goal: goal.trim().length > 0,
+
 						goal,
 						working_dir: ctx.cwd,
-						has_branch: Boolean(currentBranch),
+
 						branch: currentBranch ?? "",
-						has_baseline_warning: baselineWarning !== null,
+
 						baseline_warning: baselineWarning ?? "",
 					}),
 				],
@@ -376,34 +362,31 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			systemPrompt: [
 				prompt.render(promptTemplate, {
 					base_system_prompt: basePrompt,
-					has_goal: goal.trim().length > 0,
+
 					goal,
 					working_dir: ctx.cwd,
-					default_metric_name: state.metricName,
 					metric_name: state.metricName,
-					has_branch: Boolean(state.branch),
 					branch: state.branch,
-					has_baseline_commit: Boolean(state.baselineCommit),
 					baseline_commit: state.baselineCommit ? state.baselineCommit.slice(0, 12) : "",
-					has_notes: state.notes.trim().length > 0,
+
 					notes: state.notes,
 					current_segment: state.currentSegment + 1,
 					current_segment_run_count: currentSegmentResults.length,
-					has_baseline_metric: baselineMetric !== null,
-					baseline_metric_display: formatNum(baselineMetric, state.metricUnit),
-					baseline_run_number: baselineRunNumber,
-					has_best_result: bestResult !== null && bestMetric !== null,
-					best_metric_display: bestMetric !== null ? formatNum(bestMetric, state.metricUnit) : "-",
+
+					baseline_metric_display: baselineMetric === null ? null : formatNum(baselineMetric, state.metricUnit),
+
+					best_metric_display:
+						bestResult !== null && bestMetric !== null ? formatNum(bestMetric, state.metricUnit) : null,
 					best_run_number: bestResult ? (bestResult.runNumber ?? state.results.indexOf(bestResult) + 1) : null,
-					has_recent_results: recentResults.length > 0,
+
 					recent_results: recentResults,
-					has_unjustified_runs: unjustifiedRuns.length > 0,
+
 					unjustified_runs: unjustifiedRuns,
-					has_pending_run: Boolean(pendingRun),
+
 					pending_run_number: pendingRun?.runNumber,
 					pending_run_command: pendingRun?.command,
 					pending_run_passed: pendingRun?.passed ?? false,
-					has_pending_run_metric: pendingRun?.parsedPrimary !== null && pendingRun?.parsedPrimary !== undefined,
+
 					pending_run_metric_display:
 						pendingRun?.parsedPrimary !== null && pendingRun?.parsedPrimary !== undefined
 							? formatNum(pendingRun.parsedPrimary, state.metricUnit)
@@ -453,8 +436,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		runtime.lastRunSummary = null;
 		setMode(ctx, false, null, "clear");
 		dashboard.updateWidget(ctx, runtime);
-		const experimentTools = new Set(EXPERIMENT_TOOL_NAMES);
-		await api.setActiveTools(api.getActiveTools().filter(name => !experimentTools.has(name)));
+		await detachExperimentTools();
 		ctx.ui.notify("Autoresearch session cleared.", "info");
 	}
 };
@@ -482,6 +464,15 @@ function removeLegacyArtifacts(workDir: string): void {
 			});
 		}
 	}
+}
+
+/** Put the pending run's summary on `runtime`, keeping the last duration and ASI when it has none; returns it. */
+function notePendingRun(runtime: AutoresearchRuntime, row: RunRow | null): PendingRunSummary | null {
+	const pendingRun = pendingRunSummaryFromRow(row);
+	runtime.lastRunSummary = pendingRun;
+	runtime.lastRunDuration = pendingRun?.durationSeconds ?? runtime.lastRunDuration;
+	runtime.lastRunAsi = pendingRun?.parsedAsi ?? runtime.lastRunAsi;
+	return pendingRun;
 }
 
 function pendingRunSummaryFromRow(row: RunRow | null): PendingRunSummary | null {

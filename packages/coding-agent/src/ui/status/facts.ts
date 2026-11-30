@@ -10,6 +10,7 @@ import type { JobWidgetView } from "../../tools/details/job-widget";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-model/status-line/loop";
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
 import type { AiuTotals } from "../../session/aiu-billing";
+import type { SessionSpend } from "../../session/session-entries";
 
 export type { StatusLineSettings };
 
@@ -107,6 +108,8 @@ export interface StatusFacts {
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
+	/** Spend the session held when it was forked: the cost segment counts from zero above it. */
+	readonly forkBaseline?: SessionSpend;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };
 	readonly pricingPeriod?: "peak" | "off-peak";
 	readonly tokensPerSecond?: number | null;

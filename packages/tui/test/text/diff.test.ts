@@ -58,6 +58,26 @@ describe("renderDiff", () => {
 		const [plain] = renderDiff(" 1|const x = 1;", { theme, path: "a.unknownext" });
 		expect(plain).toBe(theme.fg("toolDiffContext", "   1│const x = 1;"));
 	});
+
+	it("lexes each context run on its own, keeping rows aligned across runs", () => {
+		const rows = renderDiff(" 1|/* open\n 2|const a = 1;\n-3|x\n+3|y\n 4|const b = 2;\n…\n 9|let c;", {
+			theme,
+			path: "a.ts",
+		});
+		expect(strip(rows)).toEqual([
+			"   1│/* open",
+			"   2│const a = 1;",
+			"  -3│x",
+			"   +│y",
+			"   4│const b = 2;",
+			"…",
+			"   9│let c;",
+		]);
+		// Run 1 is all comment; the comment does not reach run 2 or 3.
+		expect(rows[1]).toContain(theme.fg("syntaxComment", "const a = 1;"));
+		expect(rows[4]).toContain(theme.fg("syntaxKeyword", "const"));
+		expect(rows[6]).toContain(theme.fg("syntaxKeyword", "let"));
+	});
 });
 
 describe("wrapDiffRow", () => {
@@ -132,13 +152,15 @@ function firstLookDiff(expected: readonly Cell[][], actual: readonly Cell[][]): 
 	return "";
 }
 
-/**
- * Edit tool cards (tools/edit) draw their diff text with these helpers inside
- * a one-cell border. Every stage that shows the diff's first row must show
- * the rendered, card-width-wrapped rows cell for cell (glyph, colors and
- * attributes, inverse word emphasis included); only the card's background
- * is left out.
- */
+async function editCase(name: string) {
+	const capture = await loadCase(`tools/edit/${name}.dark`);
+	const { args, result } = capture.inputs as {
+		args: { path?: string; file_path?: string; previewDiff?: string };
+		result?: { details?: { diff?: string } };
+	};
+	return { capture, path: args.path ?? args.file_path, text: args.previewDiff ?? result?.details?.diff ?? "" };
+}
+
 describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
 	for (const name of [
 		"call-replace-leading-blank-preview",
@@ -152,15 +174,9 @@ describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
 		"result-update-with-diagnostics",
 	]) {
 		it(name, async () => {
-			const corpusCase = await loadCase(`tools/edit/${name}.dark`);
-			const inputs = corpusCase.inputs as {
-				args: { path?: string; file_path?: string; previewDiff?: string };
-				result?: { details?: { diff?: string } };
-			};
-			const text = inputs.args.previewDiff ?? inputs.result?.details?.diff ?? "";
-			const path = inputs.args.path ?? inputs.args.file_path;
+			const { capture, path, text } = await editCase(name);
 			const lines = renderDiff(text, { theme, path });
-			for (const width of corpusCase.widths) {
+			for (const width of capture.widths) {
 				const mine = cellGrid(lines.flatMap(line => wrapDiffRow(line, width - 2)));
 				const plain = (cells: readonly Cell[]): string =>
 					cells
@@ -168,7 +184,7 @@ describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
 						.join("")
 						.trimEnd();
 				let shown = 0;
-				for (const stage of corpusCase.stages) {
+				for (const stage of capture.stages) {
 					const rows = stage.rows[String(width)];
 					if (!Array.isArray(rows)) continue;
 					const inner = cellGrid(rows).map(row => row.slice(1, width - 1));
@@ -192,12 +208,7 @@ describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
 			"result-unicode-tabs-diff",
 			"result-update-clean",
 		]) {
-			const corpusCase = await loadCase(`tools/edit/${name}.dark`);
-			const inputs = corpusCase.inputs as {
-				args: { previewDiff?: string };
-				result?: { details?: { diff?: string } };
-			};
-			const text = inputs.args.previewDiff ?? inputs.result?.details?.diff ?? "";
+			const { capture, text } = await editCase(name);
 			const diffNodes: unknown[] = [];
 			const visit = (node: unknown): void => {
 				if (node === null || typeof node !== "object") return;
@@ -205,7 +216,7 @@ describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
 				if (k === "diff") diffNodes.push(p?.hunks);
 				for (const child of c ?? []) visit(child);
 			};
-			for (let i = 0; i < corpusCase.stages.length; i++) visit(stageNative(corpusCase, i));
+			for (let i = 0; i < capture.stages.length; i++) visit(stageNative(capture, i));
 			expect(diffNodes.length).toBeGreaterThan(0);
 			expect(parseCompactDiff(text)).toEqual(diffNodes.at(-1) as never);
 		}

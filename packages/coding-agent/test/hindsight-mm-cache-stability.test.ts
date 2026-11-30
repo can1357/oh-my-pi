@@ -10,44 +10,20 @@ import type {
 	MentalModelListResponse,
 	MentalModelSummary,
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { renderMentalModelsBlock } from "@oh-my-pi/pi-coding-agent/hindsight/mental-models";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { SessionMemory, type SessionMemoryHost } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 
-function makeConfig(overrides: Partial<HindsightConfig> = {}): HindsightConfig {
+function makeConfig() {
 	return {
-		hindsightApiUrl: "http://localhost:8888",
-		hindsightApiToken: null,
-		bankId: null,
-		bankIdPrefix: "",
-		scoping: "global",
-		globalScope: false,
-		bankMission: "",
-		retainMission: null,
+		...loadHindsightConfig(Settings.isolated()),
 		autoRecall: false,
 		autoRetain: false,
-		retainMode: "full-session",
-		retainEveryNTurns: 3,
-		retainOverlapTurns: 2,
-		retainContext: "omp",
-		recallBudget: "mid",
-		recallMaxTokens: 1024,
-		recallTypes: [],
-		recallContextTurns: 1,
-		recallMaxQueryChars: 800,
-		recallPromptPreamble: "preamble",
-		debug: false,
-		requestTimeoutMs: 30_000,
-		reflectTimeoutMs: 120_000,
-		recallTimeoutMs: 30_000,
-		retainTimeoutMs: 60_000,
 		mentalModelsEnabled: true,
 		mentalModelAutoSeed: false,
-		mentalModelMaxRenderChars: 16_000,
-		...overrides,
 	};
 }
 
@@ -104,6 +80,11 @@ describe("HindsightSessionState mental-model freeze", () => {
 	});
 });
 
+const OLD = "<mental_models>old</mental_models>";
+const responseWith = (content: string): MentalModelListResponse => ({
+	items: [{ id: "u", bank_id: "b", name: "User Preferences", content }],
+});
+
 describe("SessionMemory mental-model boundary reload", () => {
 	function makeBoundaryHarness(response: Promise<MentalModelListResponse>, publicationGate?: Promise<void>) {
 		const published: Array<string | undefined> = [];
@@ -133,7 +114,7 @@ describe("SessionMemory mental-model boundary reload", () => {
 			published.push(state.mentalModelsSnippet);
 		};
 		stateSession.refreshBaseSystemPrompt = publishBoundary;
-		state.mentalModelsSnippet = "<mental_models>old</mental_models>";
+		state.mentalModelsSnippet = OLD;
 		state.mentalModelsLoadedAt = Date.now();
 		const host = {
 			agent: { sessionId: "next-session" },
@@ -157,85 +138,51 @@ describe("SessionMemory mental-model boundary reload", () => {
 		const { memory, published, state } = makeBoundaryHarness(response.promise);
 
 		await memory.resetContextForNewTranscript();
-		expect(published).toEqual(["<mental_models>old</mental_models>"]);
+		expect(published).toEqual([OLD]);
 
-		response.resolve({
-			items: [{ id: "u", bank_id: "b", name: "User Preferences", content: "updated preference" }],
-		});
+		response.resolve(responseWith("updated preference"));
 		await state.mentalModelsLoadPromise;
 
 		expect(published).toHaveLength(2);
 		expect(published[1]).toContain("updated preference");
 	});
 
-	it("preserves the previous snapshot when the boundary fetch rejects", async () => {
+	it.each(["failure", "empty"] as const)("handles a boundary fetch with %s", async outcome => {
 		const response = Promise.withResolvers<MentalModelListResponse>();
 		const { memory, published, state } = makeBoundaryHarness(response.promise);
-
 		await memory.resetContextForNewTranscript();
-		response.reject(new Error("Hindsight unavailable"));
+		if (outcome === "empty") response.resolve({ items: [] });
+		else response.reject(new Error("Hindsight unavailable"));
 		await state.mentalModelsLoadPromise;
-
-		expect(state.mentalModelsSnippet).toBe("<mental_models>old</mental_models>");
-		expect(published).toEqual(["<mental_models>old</mental_models>"]);
+		expect(state.mentalModelsSnippet).toBe(outcome === "empty" ? undefined : OLD);
+		expect(published).toEqual(outcome === "empty" ? [OLD, undefined] : [OLD]);
 	});
 
-	it("clears the previous snapshot after a successful empty response", async () => {
-		const response = Promise.withResolvers<MentalModelListResponse>();
-		const { memory, published, state } = makeBoundaryHarness(response.promise);
-
-		await memory.resetContextForNewTranscript();
-		response.resolve({ items: [] });
-		await state.mentalModelsLoadPromise;
-
-		expect(state.mentalModelsSnippet).toBeUndefined();
-		expect(published).toEqual(["<mental_models>old</mental_models>", undefined]);
-	});
-
-	it("preserves the previous snapshot when the reload misses the deadline", async () => {
-		vi.useFakeTimers();
-		try {
-			const response = Promise.withResolvers<MentalModelListResponse>();
-			const { memory, published, state } = makeBoundaryHarness(response.promise);
-
-			await memory.resetContextForNewTranscript();
-			vi.advanceTimersByTime(1_500);
-			await state.mentalModelsLoadPromise;
-
-			response.resolve({
-				items: [{ id: "u", bank_id: "b", name: "User Preferences", content: "late preference" }],
-			});
-			await Promise.resolve();
-
-			expect(state.mentalModelsSnippet).toBe("<mental_models>old</mental_models>");
-			expect(published).toEqual(["<mental_models>old</mental_models>"]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("discards a snapshot whose prompt publication misses the deadline", async () => {
-		vi.useFakeTimers();
-		try {
-			const publication = Promise.withResolvers<void>();
-			const response = Promise.resolve<MentalModelListResponse>({
-				items: [{ id: "u", bank_id: "b", name: "User Preferences", content: "unpublished preference" }],
-			});
-			const { memory, published, state } = makeBoundaryHarness(response, publication.promise);
-
-			await memory.resetContextForNewTranscript();
-			await Promise.resolve();
-			vi.advanceTimersByTime(1_500);
-			await state.mentalModelsLoadPromise;
-
-			expect(state.mentalModelsSnippet).toBe("<mental_models>old</mental_models>");
-			publication.resolve();
-			await Promise.resolve();
-			expect(published).toEqual(["<mental_models>old</mental_models>"]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+	it.each(["fetch", "publication"] as const)(
+		"does not publish a snapshot when %s misses the deadline",
+		async phase => {
+			vi.useFakeTimers();
+			try {
+				const pending = Promise.withResolvers<void>();
+				const refreshed = responseWith("updated preference");
+				const response = phase === "fetch" ? pending.promise.then(() => refreshed) : Promise.resolve(refreshed);
+				const { memory, published, state } = makeBoundaryHarness(
+					response,
+					phase === "publication" ? pending.promise : undefined,
+				);
+				await memory.resetContextForNewTranscript();
+				await Promise.resolve();
+				vi.advanceTimersByTime(1_500);
+				await state.mentalModelsLoadPromise;
+				expect(state.mentalModelsSnippet).toBe(OLD);
+				pending.resolve();
+				await Promise.resolve();
+				expect(published).toEqual([OLD]);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it("discards a pending bootstrap write after a transcript boundary reload", async () => {
 		const bootstrapResponse = Promise.withResolvers<MentalModelListResponse>();

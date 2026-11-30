@@ -1,10 +1,3 @@
-/**
- * `mr://` protocol handler tests.
- *
- * Every test isolates `OMP_GITHUB_CACHE_DB` to a temp file and resets the
- * cache, router, and default-project singletons. `gitlab.json` / `gitlab.text`
- * are spied per-test and restored in `afterEach`.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -88,28 +81,18 @@ describe("mr:// diff family", () => {
 		expect(args.slice(0, 5)).toEqual(["mr", "diff", "7", "-R", "https://gitlab.example.com/acme/platform/api"]);
 	});
 
-	it("slices one file, returns the full diff, and rejects an out-of-range index", async () => {
-		stubMrRevision();
-		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
-		const router = InternalUrlRouter.instance();
-
-		const slice = await router.resolve("mr://gitlab.com/g/p/7/diff/2");
-		expect(slice.content).toBe(secondSection);
-		const all = await router.resolve("mr://gitlab.com/g/p/7/diff/all");
-		expect(all.content).toBe(diffText);
-		await expect(router.resolve("mr://gitlab.com/g/p/7/diff/3")).rejects.toThrow(/MR has 2 files/);
-	});
-
-	it("reuses the patch when the live refs have not changed", async () => {
+	it("serves full and sliced views from a shared patch and rejects out-of-range indices", async () => {
 		stubMrRevision();
 		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 		const router = InternalUrlRouter.instance();
-
-		const first = await router.resolve("mr://gitlab.com/g/p/7/diff/1");
-		const second = await router.resolve("mr://gitlab.com/g/p/7/diff/1");
-
-		expect(first.notes?.[0]).toBe("Fetched live");
-		expect(second.notes?.[0]).toMatch(/^Cached:/);
+		const base = "mr://gitlab.com/g/p/7/diff";
+		const slice = await router.resolve(`${base}/2`);
+		expect(slice.content).toBe(secondSection);
+		expect(slice.notes?.[0]).toBe("Fetched live");
+		const all = await router.resolve(`${base}/all`);
+		expect(all.content).toBe(diffText);
+		expect(all.notes?.[0]).toMatch(/^Cached:/);
+		await expect(router.resolve(`${base}/3`)).rejects.toThrow(/MR has 2 files/);
 		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 
@@ -156,10 +139,14 @@ describe("mr:// diff family", () => {
 		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 		const router = InternalUrlRouter.instance();
 
-		await expect(router.resolve("mr://gitlab.com")).rejects.toThrow(/Invalid mr:\/\/ URL/);
-		await expect(router.resolve("mr://gitlab.com/g/7/diff")).rejects.toThrow(/Invalid mr:\/\/ URL/);
-		await expect(router.resolve("mr://gitlab.com@evil.example/g/p/7/diff")).rejects.toThrow(/Invalid mr:\/\/ URL/);
-		await expect(router.resolve("mr://evil%1B%5D8%3B%3B.example/g/p/7/diff")).rejects.toThrow(/Invalid mr:\/\/ URL/);
+		for (const suffix of [
+			"gitlab.com",
+			"gitlab.com/g/7/diff",
+			"gitlab.com@evil.example/g/p/7/diff",
+			"evil%1B%5D8%3B%3B.example/g/p/7/diff",
+		]) {
+			await expect(router.resolve(`mr://${suffix}`)).rejects.toThrow(/Invalid mr:\/\/ URL/);
+		}
 		expect(textSpy).not.toHaveBeenCalled();
 	});
 

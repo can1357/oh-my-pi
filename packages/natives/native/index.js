@@ -39,6 +39,7 @@ export const LineMatcher = nativeBindings.LineMatcher ?? missingNativeClass("Lin
 export const LiveWebRtcPeer = nativeBindings.LiveWebRtcPeer ?? missingNativeClass("LiveWebRtcPeer");
 export const MacAppearanceObserver = nativeBindings.MacAppearanceObserver ?? missingNativeClass("MacAppearanceObserver");
 export const MacOSFrontApp = nativeBindings.MacOSFrontApp ?? missingNativeClass("MacOSFrontApp");
+export const MessageCounter = nativeBindings.MessageCounter ?? missingNativeClass("MessageCounter");
 export const NativeOAuthCallback = nativeBindings.NativeOAuthCallback ?? missingNativeClass("NativeOAuthCallback");
 export const PhononTts = nativeBindings.PhononTts ?? missingNativeClass("PhononTts");
 export const PipeStreams = nativeBindings.PipeStreams ?? missingNativeClass("PipeStreams");
@@ -233,6 +234,12 @@ export const Encoding = {
 	DeepSeekV3: "DeepSeekV3",
 	KimiK2: "KimiK2",
 	Glm5: "Glm5",
+	Qwen2: "Qwen2",
+	MiniMax: "MiniMax",
+	Llama4: "Llama4",
+	Gemma3: "Gemma3",
+	Gemma4: "Gemma4",
+	Gemini4: "Gemini4",
 	Jev: "Jev",
 };
 export const FileType = {
@@ -337,6 +344,13 @@ export const ShellSpeechOp = {
 	Voices: "voices",
 	Speak: "speak",
 	Cancel: "cancel",
+};
+export const ThinkingReplay = {
+	Native: 0,
+	Text: 1,
+	Dropped: 2,
+	Demoted: 3,
+	SignatureGated: 4,
 };
 export const TranscriptRecordKind = {
 	User: "user",
