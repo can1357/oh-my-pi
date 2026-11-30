@@ -11,6 +11,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- A finished subagent's row keeps one copy of its task text in memory instead of two. The Agent Hub's terminal look and the Agent Activity line now show a row's task as it was written, so a row without a description no longer starts with "Complete assignment thoroughly:", and a stepped spawn's row shows its brief over every stage instead of the first stage's prompt.
 
 ## [19.4.0] - 2026-11-30
 
