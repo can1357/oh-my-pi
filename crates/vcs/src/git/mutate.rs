@@ -384,6 +384,13 @@ impl GitRepo {
 		// Hooks that read `.git/COMMIT_EDITMSG` instead of `$1` still see this
 		// message, as under `git commit`; only the private copy is read back.
 		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message);
+		// `git commit -m/-F` runs `prepare-commit-msg` even under `--no-verify`.
+		run_commit_hook(
+			self,
+			"prepare-commit-msg",
+			&[message_file.path.as_os_str(), OsStr::new("message")],
+			options,
+		)?;
 		if !options.no_verify {
 			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
 		}
@@ -1248,6 +1255,12 @@ impl Drop for CommitMessageFile {
 	}
 }
 
+/// Agent-identity variables the shell tool sets for the commands it runs;
+/// mirrors `buildSpawnEnv` in `packages/utils/src/procmgr.ts`. Commit hooks run
+/// for an agent session get them too, so a helper commit looks like
+/// `git commit` from the shell tool.
+const AGENT_ENV_MARKERS: [(&str, &str); 2] = [("OMPCODE", "1"), ("CLAUDECODE", "1")];
+
 /// Run a commit hook; `index_path` is exported as `GIT_INDEX_FILE` when the
 /// commit is built from an alternate index, as `git commit --only` does.
 ///
@@ -1290,7 +1303,8 @@ fn run_commit_hook(
 		command
 			.env("PI_SESSION_ID", &session.session_id)
 			.env("PI_SESSION_FILE", &session.session_file)
-			.env("PI_TOOL_CALL_ID", &session.tool_call_id);
+			.env("PI_TOOL_CALL_ID", &session.tool_call_id)
+			.envs(AGENT_ENV_MARKERS);
 	}
 	let (mut reader, writer) = io::pipe().map_err(io_failed)?;
 	let stderr = writer.try_clone().map_err(io_failed)?;
@@ -2684,7 +2698,7 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
-	use crate::types::CommitAuthor;
+	use crate::types::{CommitAuthor, CommitHookSession};
 
 	fn git(dir: &Path, args: &[&str]) -> String {
 		let output = Command::new("git")
@@ -2882,6 +2896,94 @@ mod tests {
 			.commit_create("unverified", &CommitOptions { no_verify: true, ..options })
 			.unwrap();
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), id);
+	}
+
+	#[cfg(unix)]
+	fn write_named_hook(temp: &TempDir, name: &str, body: &str) {
+		use std::os::unix::fs::PermissionsExt;
+		let hooks = temp.path().join(".git").join("hooks");
+		fs::create_dir_all(&hooks).unwrap();
+		let hook = hooks.join(name);
+		fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
+		fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	/// `prepare-commit-msg` runs after `pre-commit` and before `commit-msg`
+	/// with `<file> message`, its edit reaches the commit, and `--no-verify`
+	/// skips the other two but not this one, as under `git commit -m`.
+	#[cfg(unix)]
+	#[test]
+	fn commit_runs_prepare_commit_msg_like_git_commit() {
+		let (temp, repo) = fixture();
+		let log = temp.path().join(".git").join("order");
+		for name in ["pre-commit", "commit-msg"] {
+			write_named_hook(&temp, name, &format!("echo {name} >> '{}'", log.display()));
+		}
+		write_named_hook(
+			&temp,
+			"prepare-commit-msg",
+			&format!(
+				"echo \"prepare-commit-msg $2\" >> '{}'\nprintf 'Trailer: yes\\n' >> \"$1\"",
+				log.display()
+			),
+		);
+		let options = CommitOptions { allow_empty: true, ..Default::default() };
+		repo.commit_create("subject\n\n", &options).unwrap();
+		assert_eq!(
+			fs::read_to_string(&log).unwrap(),
+			"pre-commit\nprepare-commit-msg message\ncommit-msg\n"
+		);
+		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nTrailer: yes");
+
+		fs::remove_file(&log).unwrap();
+		repo
+			.commit_create("again\n\n", &CommitOptions { no_verify: true, ..options })
+			.unwrap();
+		assert_eq!(fs::read_to_string(&log).unwrap(), "prepare-commit-msg message\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn rejecting_prepare_commit_msg_aborts_the_commit() {
+		let (temp, repo) = fixture();
+		write_named_hook(&temp, "prepare-commit-msg", "exit 1");
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		repo
+			.commit_create("rejected", &CommitOptions { allow_empty: true, ..Default::default() })
+			.unwrap_err();
+		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), head);
+	}
+
+	/// A hook session reaches every commit hook, with the agent markers. Run
+	/// with `OMPCODE=parent CLAUDECODE=parent` to prove the hook sees the
+	/// markers, not the inherited values.
+	#[cfg(unix)]
+	#[test]
+	fn commit_hooks_see_hook_session_env() {
+		let (temp, repo) = fixture();
+		let log = temp.path().join(".git").join("env");
+		for name in ["prepare-commit-msg", "commit-msg"] {
+			write_named_hook(
+				&temp,
+				name,
+				&format!("echo \"{name} $PI_SESSION_ID $OMPCODE $CLAUDECODE\" >> '{}'", log.display()),
+			);
+		}
+		repo
+			.commit_create("hooked", &CommitOptions {
+				allow_empty: true,
+				hook_session: Some(CommitHookSession {
+					session_id:   "sess".into(),
+					session_file: "/tmp/sess.jsonl".into(),
+					tool_call_id: "call".into(),
+				}),
+				..Default::default()
+			})
+			.unwrap();
+		assert_eq!(
+			fs::read_to_string(&log).unwrap(),
+			"prepare-commit-msg sess 1 1\ncommit-msg sess 1 1\n"
+		);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when

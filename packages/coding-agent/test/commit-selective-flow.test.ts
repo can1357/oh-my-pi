@@ -285,6 +285,29 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:sample.txt")).toBe("after\n");
 	});
 
+	posixOnly("runs prepare-commit-msg and gives hooks the agent markers of the shell tool", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "sample.txt": "before\n" });
+		for (const name of ["prepare-commit-msg", "commit-msg"]) {
+			await installHook(repo.root, name, [
+				`printf '%s|%s|%s\\n' "$0" "$OMPCODE" "$CLAUDECODE" >> "$GIT_DIR/hook-log"`,
+			]);
+		}
+		await repo.edit({ "sample.txt": "after\n" });
+		const session = preludeSession(repo);
+		const commit = createCommitPrelude(session);
+		const call = (parameters: object) => commit.invoke(parameters, { session, toolCallId: "markers" });
+		const { id } = type({ id: "string" }).assert((await call({ action: "draft" })).details);
+
+		await call({ action: "commit", draft: id, subject: "test: hook markers" });
+
+		const lines = (await Bun.file(repo.at(".git/hook-log")).text()).trim().split("\n");
+		expect(lines.map(line => `${path.basename(line.split("|")[0])}|${line.split("|").slice(1).join("|")}`)).toEqual([
+			"prepare-commit-msg|1|1",
+			"commit-msg|1|1",
+		]);
+	});
+
 	describe("gitlinks", () => {
 		it("explicitly selects a gitlink SHA with ordinary edits without committing child dirt or other staged work", async () => {
 			const repo = await gitlinkWorkspace();
