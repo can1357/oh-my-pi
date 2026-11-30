@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- `resolveEquivalentPath` now expands Windows 8.3 short-name aliases, so short and long spellings of the same path compare as one identity ([#18305](https://github.com/can1357/oh-my-pi/issues/18305)).
 - Fixed recovery from a damaged store so that readable input history, session titles and recaps are kept, including records that sit between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.3.0] - 2026-11-28

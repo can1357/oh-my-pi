@@ -172,19 +172,19 @@ export interface EquivalentPathOptions {
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
 	const resolvedPath = path.resolve(inputPath);
 	try {
-		return fs.realpathSync(resolvedPath);
+		return standardizeProjectPath(fs.realpathSync(resolvedPath));
 	} catch {
-		if (!options?.throughMissing) return resolvedPath;
+		if (!options?.throughMissing) return standardizeProjectPath(resolvedPath);
 	}
 	const missing: string[] = [];
 	let current = resolvedPath;
 	for (;;) {
 		const parent = path.dirname(current);
-		if (parent === current) return resolvedPath;
+		if (parent === current) return standardizeProjectPath(resolvedPath);
 		missing.unshift(path.basename(current));
 		current = parent;
 		try {
-			return path.join(fs.realpathSync(current), ...missing);
+			return standardizeProjectPath(path.join(fs.realpathSync(current), ...missing));
 		} catch {
 			// Keep walking: a higher ancestor may exist.
 		}
