@@ -524,6 +524,8 @@ export interface SessionMaintenanceHost {
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
+	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
+	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
@@ -740,9 +742,22 @@ export class SessionMaintenance {
 		return this.#host.model();
 	}
 
-	/** Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied). */
+	/**
+	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
+	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
+	 * compaction, the remote method is left out (soft summarization when it was the only one): the
+	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
+	 * everything after it.
+	 */
 	get #compactionSettings(): CompactionSettings {
-		return resolveModelCompactionSettings(this.#host.settings, this.#model);
+		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
+		const order = resolveCompactionMethodOrder(settings.methodOrder);
+		const model = this.#model;
+		if (!model || !order.includes("remote")) return settings;
+		const primary = this.#host.retryFallbackPrimary?.();
+		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
+		const methodOrder = order.filter(method => method !== "remote");
+		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
 	}
 
 	get #tokenizer() {
