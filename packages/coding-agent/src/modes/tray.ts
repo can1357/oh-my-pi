@@ -234,7 +234,9 @@ export class TrayMemory {
 	 * dependencies, which would keep a run that ends meanwhile, with its run data, reachable from here;
 	 * the next build derives the text again from the rows it reads then.
 	 */
-	release(): void {}
+	release(): void {
+		this.#derived.clear();
+	}
 }
 
 /** What an agent did over time, as the Tape shows it; see {@link recordAgent}. */
@@ -247,8 +249,11 @@ interface TapeLog {
 		| undefined;
 	/** When the newest recorded call ended (a call seen only once it ended began no earlier). */
 	lastEnd: number;
-	/** The progress frame last read, so an unchanged one is not read again. */
-	progress: AgentProgress | undefined;
+	/**
+	 * The progress frame last read, so an unchanged one is not read again. Weak: the observer's row holds
+	 * the frame while it is current, and an ended run's frame (with its run data) must not outlive it here.
+	 */
+	progress: WeakRef<AgentProgress> | undefined;
 	/** How it ended, once recorded; cleared when it runs again. */
 	settled: TspTrayStatus | undefined;
 }
@@ -662,8 +667,8 @@ function recordAgent(
 		memory.tape.set(key, log);
 	}
 	const progress = session?.progress;
-	if (progress && progress !== log.progress) {
-		log.progress = progress;
+	if (progress && progress !== log.progress?.deref()) {
+		log.progress = new WeakRef(progress);
 		// The observer keeps finished calls newest first.
 		for (let i = progress.recentTools.length - 1; i >= 0; i--) {
 			const call = progress.recentTools[i]!;
@@ -1472,7 +1477,7 @@ export class TrayFeed {
 	readonly #memory = new TrayMemory();
 	#peekTimer: NodeJS.Timeout | undefined;
 	#tapeTimer: NodeJS.Timeout | undefined;
-	/** The last build's input, for a Tape opened between builds. */
+	/** The last build's input, for a Tape opened between builds; dropped when the tray is released. */
 	#input: TrayInput | undefined;
 
 	constructor(host: TrayHost, model: TrayModel) {
@@ -1553,7 +1558,10 @@ export class TrayFeed {
 	 * the next build reads the host's input then.
 	 */
 	release(): void {
+		this.#setTape(false);
+		this.#clearPeekTimer();
 		this.#memory.release();
+		this.#input = undefined;
 	}
 
 	/** Whether the Tape is open. */
