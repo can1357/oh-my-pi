@@ -4,6 +4,7 @@
  * Uses the embedded bash engine through native bindings for shell
  * execution.
  */
+import * as fs from "node:fs";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	hasSeccompTracking,
@@ -79,6 +80,8 @@ export function sessionShellEnv(session: { id?: string | null; file?: string | n
 
 export interface BashExecutorOptions {
 	cwd?: string;
+	/** Canonical identity (`realpathSync` + `statSync`) the caller verified for `cwd` before launch. */
+	expectedCwdIdentity?: { realPath: string; dev: number; ino: number };
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
 	/**
@@ -812,6 +815,27 @@ async function executeUserShellPty(run: {
 	};
 }
 
+function verifyExpectedCwdIdentity(
+	cwd: string | undefined,
+	expected: { realPath: string; dev: number; ino: number } | undefined,
+): void {
+	if (!cwd || !expected) return;
+	let actualReal: string;
+	let actualStat: fs.Stats;
+	try {
+		actualReal = fs.realpathSync(cwd);
+		actualStat = fs.statSync(cwd);
+	} catch (err) {
+		throw new Error(`Working directory ${cwd} is unavailable: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	if (!actualStat.isDirectory()) {
+		throw new Error(`Working directory is not a directory: ${cwd}`);
+	}
+	if (actualReal !== expected.realPath || actualStat.dev !== expected.dev || actualStat.ino !== expected.ino) {
+		throw new Error(`Working directory changed before execution: ${cwd}`);
+	}
+}
+
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
 	const baseShellConfig = settings.getShellConfig();
@@ -925,6 +949,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	if (usePty && ptyRequest) {
 		const requestedMs = options?.timeout;
 		try {
+			verifyExpectedCwdIdentity(commandCwd, options?.expectedCwdIdentity);
 			return await executeUserShellPty({
 				shell,
 				args,
@@ -1101,6 +1126,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (controller && launch) {
 			admission = controller.admit(executionShell, launch);
 		}
+		verifyExpectedCwdIdentity(commandCwd, options?.expectedCwdIdentity);
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,

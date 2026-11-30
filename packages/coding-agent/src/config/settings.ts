@@ -461,8 +461,16 @@ function normalizePathPrefix(prefix: string): string {
 	return path.resolve(expandTilde(prefix));
 }
 
-function pathMatchesPrefix(cwd: string, prefix: string): boolean {
-	return pathIsWithinLexical(normalizePathPrefix(prefix), path.resolve(cwd));
+function pathMatchesPrefix(cwd: string, prefix: string, canonicalizePrefix = false): boolean {
+	const normalized = normalizePathPrefix(prefix);
+	if (!canonicalizePrefix) return pathIsWithinLexical(normalized, path.resolve(cwd));
+	let canonicalPrefix = normalized;
+	try {
+		canonicalPrefix = fs.realpathSync(normalized);
+	} catch {
+		// Nonexistent configured prefix falls back to its normalized path.
+	}
+	return pathIsWithinLexical(canonicalPrefix, path.resolve(cwd));
 }
 
 /**
@@ -669,16 +677,17 @@ function resolvePathScopedObjects(
 	valuesKey: string,
 	cwd: string,
 	resolved: unknown[],
+	onlyScoped = false,
+	canonicalizePrefixes = onlyScoped,
 ): void {
 	for (const entry of entries) {
 		if (!isRecord(entry)) continue;
 		const prefixes = pathScopePrefixes(entry);
 		if (prefixes.length === 0) {
-			resolved.push(entry);
+			if (!onlyScoped) resolved.push(entry);
 			continue;
 		}
-		if (!prefixes.some(prefix => pathMatchesPrefix(cwd, prefix))) continue;
-
+		if (!prefixes.some(prefix => pathMatchesPrefix(cwd, prefix, canonicalizePrefixes))) continue;
 		const {
 			path: _path,
 			paths: _paths,
@@ -691,25 +700,32 @@ function resolvePathScopedObjects(
 		} = entry;
 		if (Object.keys(inlineRule).length > 0) resolved.push(inlineRule);
 		for (const list of [values, items, nested]) {
-			if (Array.isArray(list)) resolvePathScopedObjects(list, valuesKey, cwd, resolved);
+			if (Array.isArray(list)) {
+				resolvePathScopedObjects(list, valuesKey, cwd, resolved, false, canonicalizePrefixes);
+			}
 		}
 	}
 }
 
 /** Value `setting` has in the `merged` layers, path-scoped entries resolved for `cwd`; `null` counts as unset. */
-function configuredValue(merged: RawSettings, setting: AnySetting, cwd: string): unknown {
+function configuredValue(merged: RawSettings, setting: AnySetting, cwd: string, canonicalizePrefixes = false): unknown {
 	const value = getByPath(merged, setting.segments);
 	if (value === undefined || value === null) return undefined;
-	return resolvePathScopedArray(setting, value, cwd) ?? value;
+	return resolvePathScopedArray(setting, value, cwd, canonicalizePrefixes) ?? value;
 }
 
-function resolvePathScopedArray(setting: AnySetting, value: unknown, cwd: string): unknown[] | undefined {
+function resolvePathScopedArray(
+	setting: AnySetting,
+	value: unknown,
+	cwd: string,
+	canonicalizePrefixes = false,
+): unknown[] | undefined {
 	const scope = setting.definition.pathScoped;
 	if (!scope || !Array.isArray(value)) return undefined;
 
 	const resolved: unknown[] = [];
 	if (scope.itemType === "object") {
-		resolvePathScopedObjects(value, scope.valuesKey, cwd, resolved);
+		resolvePathScopedObjects(value, scope.valuesKey, cwd, resolved, false, canonicalizePrefixes);
 		resolved.push(...scopedListDefault(setting, value));
 		return resolved;
 	}
@@ -1275,6 +1291,29 @@ export class Settings {
 	 */
 	rawValue(setting: AnySetting): unknown {
 		return configuredValue(this.#mergedView(), setting, this.#cwd);
+	}
+
+	/**
+	 * Path-scoped object entries of `setting` whose explicit `path`/`pathPrefix` covers `cwd`,
+	 * omitting unscoped entries. Used when checking whether an operator's path-scoped rules
+	 * authorize an external `cd <target>` directory without letting unscoped workspace rules apply there.
+	 */
+	rawPathScopedValueForCwd(setting: AnySetting, cwd: string): unknown[] {
+		const scope = setting.definition.pathScoped;
+		if (!scope || scope.itemType !== "object") return [];
+		const value = getByPath(this.#mergedView(), setting.segments);
+		if (!Array.isArray(value)) return [];
+		const resolved: unknown[] = [];
+		resolvePathScopedObjects(value, scope.valuesKey, cwd, resolved, true);
+		return resolved;
+	}
+
+	/**
+	 * Resolve `setting` for an explicit `cwd` (including unscoped entries and path-scoped entries
+	 * matching `cwd`), optionally canonicalizing configured prefixes so symlinks cannot escape.
+	 */
+	rawValueForCwd(setting: AnySetting, cwd: string, canonicalizePrefixes = false): unknown {
+		return configuredValue(this.#mergedView(), setting, cwd, canonicalizePrefixes);
 	}
 
 	/**

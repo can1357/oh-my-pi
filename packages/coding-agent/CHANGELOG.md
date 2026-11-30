@@ -6,6 +6,7 @@
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 
+- `bash.patterns` allow rules now auto-approve commands prefixed with `cd <path> &&` when `<path>` is inside the workspace, an operator `path`-scoped rule, or a directory approved via the new `Trust <dir> for this session` prompt option; `tools.restrictedFolders` also checks leading `cd` targets ([#22284](https://github.com/can1357/oh-my-pi/pull/22284) by [@asuffield](https://github.com/asuffield)).
 ### Changed
 
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
