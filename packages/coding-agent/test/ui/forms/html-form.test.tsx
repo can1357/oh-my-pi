@@ -200,6 +200,27 @@ test("terminal: a table cell's <mark> sits on the measured column width", () => 
 	expect(painted.map(row => stripEscapes(row).trimEnd()).join("\n")).toContain("Review stale x  a");
 });
 
+test("terminal: a table wider than the dialog wraps each cell in its column, keeping <br> breaks", () => {
+	const option = "A. A long option description that runs well past the width of the dialog";
+	const risk = "Low, because the existing rule already covers it";
+	const painted = rows(
+		`<form><table><tr><th>Option</th><th>Risk</th><th>Gap left</th></tr><tr><td>${option}</td><td>${risk}<br>Second line</td><td>None</td></tr></table></form>`,
+		60,
+	).map(row => stripEscapes(row).replace(/^│ | │$/g, ""));
+	const header = painted.findIndex(row => row.startsWith("Option"));
+	const [risks, gaps] = [painted[header]!.indexOf("Risk"), painted[header]!.indexOf("Gap")];
+	const start = painted.findIndex(row => row.startsWith("─")) + 1;
+	const body = painted.slice(start, painted.findIndex((row, i) => i > start && row.trim() === ""));
+	const column = (from: number, to?: number) =>
+		body.map(row => row.slice(from, to).trim()).filter(line => line !== "");
+	expect(body.length).toBeGreaterThan(1);
+	expect(column(0, risks).join(" ")).toBe(option);
+	const riskLines = column(risks, gaps);
+	expect(riskLines.slice(0, -1).join(" ")).toBe(risk);
+	expect(riskLines.at(-1)).toBe("Second line");
+	expect(column(gaps)).toEqual(["None"]);
+});
+
 test.each([
 	["a paragraph", `<p><mark>${WORDS}</mark></p>`],
 	["an option row", choice("radio", "r", "fix", `<mark>${WORDS}</mark>`, true)],

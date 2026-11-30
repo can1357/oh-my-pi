@@ -17,6 +17,7 @@ import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
+import { cellLines, fitColumns, lineWidths, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import {
@@ -263,25 +264,28 @@ export function blockLines(
 		case "mermaid":
 			return mermaidRows(block.source, width, theme) ?? codeLines(theme, block.source, width);
 		case "table": {
+			// Columns fit the width (shrinking toward their longest word); a row is as tall as its tallest cell.
 			const cols = Math.max(0, ...block.rows.map(row => row.length));
-			const widths = Array.from({ length: cols }, (_, j) =>
-				Math.max(0, ...block.rows.map(row => visibleWidth(spansText(row[j] ?? [])))),
+			const texts = block.rows.map(row => Array.from({ length: cols }, (_, j) => spansText(row[j] ?? [])));
+			const natural = Array.from({ length: cols }, (_, j) =>
+				Math.max(0, ...texts.flatMap(row => lineWidths(row[j]!))),
 			);
-			const line = (row: readonly FormSpan[][], head: boolean): string =>
-				truncate(
-					row
-						.map((cell, j) => {
-							const pad = j === cols - 1 ? "" : " ".repeat(widths[j]! - visibleWidth(spansText(cell)) + 2);
-							const text = styled(theme, cell, head ? "text" : "muted");
-							return `${head ? theme.style("strong", text) : text}${pad}`;
-						})
-						.join(""),
-					width,
-					"…",
-				);
+			const words = Array.from({ length: cols }, (_, j) => Math.max(1, ...texts.map(row => longestWord(row[j]!))));
+			const widths = fitColumns(natural, words, width - TABLE_GAP.length * (cols - 1));
 			const out: string[] = [];
 			block.rows.forEach((row, r) => {
-				out.push(line(row, r < block.headerRows));
+				const head = r < block.headerRows;
+				const cells = widths.map((w, j) => {
+					const text = styled(theme, row[j] ?? [], head ? "text" : "muted");
+					return cellLines(head ? theme.style("strong", text) : text, w);
+				});
+				const height = Math.max(...cells.map(lines => lines.length));
+				for (let k = 0; k < height; k++) {
+					const parts = cells.map((lines, j) =>
+						j === cols - 1 ? (lines[k] ?? "") : padTo(lines[k] ?? "", widths[j]!),
+					);
+					out.push(truncate(parts.join(TABLE_GAP), width, "…"));
+				}
 				if (r === block.headerRows - 1) out.push(theme.fg("dim", "─".repeat(width)));
 			});
 			return out;
@@ -316,6 +320,9 @@ export function blockLines(
 			return [];
 	}
 }
+
+/** Space between form table columns. */
+const TABLE_GAP = "  ";
 
 /** Preformatted text indented two cells, each line cut to `width`. */
 function codeLines(theme: Theme, text: string, width: number): string[] {

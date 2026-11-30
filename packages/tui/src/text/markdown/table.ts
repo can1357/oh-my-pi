@@ -33,17 +33,24 @@ export interface TableEnvironment {
 	};
 }
 
-function longestWord(text: string): number {
+/** Widest whitespace-separated word of `text`, capped at `MAX_WORD`: the width a wrapping column should not go under. */
+export function longestWord(text: string): number {
 	let longest = 0;
 	for (const word of text.split(/\s+/)) if (word) longest = Math.max(longest, visibleWidth(word));
 	return Math.min(longest, MAX_WORD);
 }
 
-function lineWidths(text: string): number[] {
+/** Cell width of each `\n`-separated line of `text`. */
+export function lineWidths(text: string): number[] {
 	return text.split("\n").map(visibleWidth);
 }
 
-function cellLines(text: string, width: number, clamp = true): string[] {
+/**
+ * `text` wrapped to a `width`-cell column, trailing blank lines dropped and each line closing its
+ * bold, italic and color so it cannot leak into what follows it on the row. `clamp` cuts a line
+ * still wider than the column (a grapheme wider than it).
+ */
+export function cellLines(text: string, width: number, clamp = true): string[] {
 	const cellWidth = Math.max(1, width);
 	const lines = wrap(text, cellWidth);
 	while (lines.length > 1 && lines.at(-1) === "") lines.pop();
@@ -79,8 +86,13 @@ function aligned(text: string, width: number, align: Align): string {
 	return text + spaces(gap);
 }
 
-/** Shrink columns to `available` cells: proportional to their longest word, then to what they can still grow. */
-function fitColumns(natural: readonly number[], words: readonly number[], available: number): number[] {
+/**
+ * Column widths summing to at most `available` cells: each column's `natural` width when they all
+ * fit (at least its longest `words` entry), else shrunk proportionally toward its longest word,
+ * then to what each can still grow, so cells wrap. Below one cell per column they overflow.
+ */
+export function fitColumns(natural: readonly number[], words: readonly number[], available: number): number[] {
+	if (natural.reduce((a, b) => a + b, 0) <= available) return natural.map((w, i) => Math.max(w, words[i]!));
 	const count = natural.length;
 	let min = [...words];
 	let minTotal = min.reduce((a, b) => a + b, 0);
@@ -144,9 +156,7 @@ export function renderTable(env: TableEnvironment, token: Tokens.Table, width: n
 			words[i] = Math.max(words[i] ?? 1, longestWord(text));
 		});
 	}
-	const naturalTotal = natural.reduce((a, b) => a + b, 0) + overhead;
-	const widths =
-		naturalTotal <= width ? natural.map((w, i) => Math.max(w, words[i]!)) : fitColumns(natural, words, available);
+	const widths = fitColumns(natural, words, available);
 
 	const { box } = env;
 	const h = box.horizontal;

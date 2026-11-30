@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- `ask` form tables wider than the dialog wrap each cell in its column (keeping `<br>` breaks) instead of cutting rows off with `…` ([#21176](https://github.com/can1357/oh-my-pi/issues/21176))
 
 ## [19.4.0] - 2026-11-30
 
