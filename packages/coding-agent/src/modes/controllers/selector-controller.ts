@@ -1352,7 +1352,7 @@ export class SelectorController {
 
 	/**
 	 * The icon sheet over the model hub (Tern): saves the pick to models.yml as
-	 * `providers.<id>.icon`; every picker shows the new mark at once.
+	 * `providerIcons.<id>`; every picker shows the new mark at once.
 	 */
 	#showProviderIconSelector(providerId: string): void {
 		const registry = this.ctx.session.modelRegistry;

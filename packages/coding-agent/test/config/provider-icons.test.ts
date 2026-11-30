@@ -87,7 +87,7 @@ describe("writeProviderIconValue", () => {
 		dir = undefined;
 	});
 
-	test("sets and clears the key, keeping comments and other entries", async () => {
+	test("sets and clears `providerIcons`, leaving `providers` and comments untouched", async () => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
 		const file = path.join(dir, "models.yml");
 		fs.writeFileSync(file, "# my providers\nproviders:\n  local:\n    baseUrl: http://localhost:1234 # lan box\n");
@@ -95,10 +95,8 @@ describe("writeProviderIconValue", () => {
 		await writeProviderIconValue(file, "local", "cpu");
 		await writeProviderIconValue(file, "openai", "provider-icons/openai.png");
 		expect(Bun.YAML.parse(fs.readFileSync(file, "utf8"))).toEqual({
-			providers: {
-				local: { baseUrl: "http://localhost:1234", icon: "cpu" },
-				openai: { icon: "provider-icons/openai.png" },
-			},
+			providers: { local: { baseUrl: "http://localhost:1234" } },
+			providerIcons: { local: "cpu", openai: "provider-icons/openai.png" },
 		});
 
 		await writeProviderIconValue(file, "local", undefined);
@@ -109,18 +107,18 @@ describe("writeProviderIconValue", () => {
 		expect(Bun.YAML.parse(text)).toEqual({ providers: { local: { baseUrl: "http://localhost:1234" } } });
 	});
 
-	test("fills a bare `providers:` key", async () => {
+	test("fills a bare `providerIcons:` key", async () => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
 		const file = path.join(dir, "models.yml");
-		fs.writeFileSync(file, "providers:\n");
+		fs.writeFileSync(file, "providerIcons:\n");
 		await writeProviderIconValue(file, "local", "cpu");
-		expect(Bun.YAML.parse(fs.readFileSync(file, "utf8"))).toEqual({ providers: { local: { icon: "cpu" } } });
+		expect(Bun.YAML.parse(fs.readFileSync(file, "utf8"))).toEqual({ providerIcons: { local: "cpu" } });
 	});
 
-	test("an icon-only entry shows the icon and leaves implicit discovery of that provider on", async () => {
+	test("a provider's icon alone loads, shows, and leaves implicit discovery of that provider on", async () => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
 		const file = path.join(dir, "models.yml");
-		fs.writeFileSync(file, "providers:\n  ollama:\n    icon: cpu\n");
+		fs.writeFileSync(file, "providerIcons:\n  ollama: cpu\n");
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const registry = new ModelRegistry(authStorage, file);
@@ -139,9 +137,9 @@ describe("writeProviderIconValue", () => {
 		const shown = path.join(dir, "models.yml");
 		const other = path.join(dir, "other", "models.yml");
 		try {
-			setConfiguredProviderIcons(shown, { local: { icon: "cpu" } });
+			setConfiguredProviderIcons(shown, { local: "cpu" });
 			showProviderIconsFrom(shown);
-			setConfiguredProviderIcons(other, { local: { icon: "bug" } });
+			setConfiguredProviderIcons(other, { local: "bug" });
 			setConfiguredProviderIcons(path.join(dir, "missing", "models.yml"), {});
 			expect(configuredProviderIconValue("local")).toBe("cpu");
 		} finally {
@@ -154,7 +152,7 @@ describe("writeProviderIconValue", () => {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
 		const file = path.join(dir, "models.yml");
 		const picture = path.join(dir, "pic.png");
-		const iconOf = (): string => /icon: (\S+)/.exec(fs.readFileSync(file, "utf8"))?.[1] ?? "";
+		const iconOf = (): string => /local: (\S+)/.exec(fs.readFileSync(file, "utf8"))?.[1] ?? "";
 		try {
 			fs.writeFileSync(picture, encodeRawPng(new Uint8Array([255, 0, 0]), 1, 1, 3));
 			await saveProviderIcon(file, "local", { kind: "image", path: picture });
