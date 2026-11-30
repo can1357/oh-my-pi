@@ -3421,6 +3421,8 @@ export class ModelRegistry {
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
+			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
 			// read from per-deployment `model_info`.
 			// rich-v8 invalidates rosters the `/v1/models` fallback cached before the
@@ -3431,7 +3433,7 @@ export class ModelRegistry {
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v9`;
+			return `${providerConfig.provider}:litellm-rich-v10`;
 		}
 		return providerConfig.provider;
 	}
