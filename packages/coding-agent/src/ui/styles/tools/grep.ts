@@ -19,6 +19,8 @@ import { moreItem, pathText, type SearchHead, searchHeadRows, type TreeItem, tre
 /** Rows of output (tree rows, notes, the summary) shown collapsed / expanded. */
 const COLLAPSED_ROWS = 6;
 const EXPANDED_ROWS = 24;
+/** Context rows kept above the first match when an oversized expanded file starts at it. */
+const MATCH_LEAD_ROWS = 2;
 
 /** Paint admitted rows. Hidden predecessors in the same source run still set lexer state. */
 function groupItem(cx: PaintContext, term: GrepTerm, group: GrepGroup, shown: readonly number[]): string[] {
@@ -115,6 +117,7 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	const items: TreeItem[] = [];
 	let used = 0;
 	let shownMatches = 0;
+	let shownLines = 0;
 	let i = 0;
 	for (; i < groups.length; i++) {
 		const group = groups[i]!;
@@ -131,7 +134,10 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 			take = room - 1;
 			// Long leading context must not crowd the first match out of the preview.
 			const firstMatch = lines.findIndex(line => line.match);
-			if (firstMatch >= take) start = Math.min(firstMatch, count - take);
+			if (firstMatch >= take) {
+				const lead = Math.min(MATCH_LEAD_ROWS, take - 1);
+				start = Math.max(0, Math.min(firstMatch - lead, count - take));
+			}
 		}
 		const shown: number[] = [];
 		for (let j = start; j < lines.length && shown.length < take; j++) {
@@ -139,6 +145,7 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 			shown.push(j);
 			if (!marked || lines[j]!.match) shownMatches++;
 		}
+		shownLines += shown.length;
 		const item = groupItem(cx, term, group, shown);
 		items.push(item);
 		used += item.length;
@@ -147,8 +154,8 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	if (shownMatches < total)
 		items.push(moreItem(theme, total - shownMatches, total - shownMatches === 1 ? "match" : "matches"));
 	else if (expanded && i < groups.length) {
-		// All matches fit, but some context (and possibly file headers) did not.
-		const hidden = groups.reduce((n, group) => n + group.lines.length + Number(Boolean(group.path)), 0) - used;
+		// All matches fit, but some context did not; file headers are not source lines.
+		const hidden = groups.reduce((n, group) => n + group.lines.length, 0) - shownLines;
 		items.push(moreItem(theme, hidden, hidden === 1 ? "line" : "lines"));
 	}
 	return { rows: [...rows, ...treeRows(theme, items, cx.width), ...noteRows], heading };
