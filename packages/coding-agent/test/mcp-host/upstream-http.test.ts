@@ -569,7 +569,7 @@ describe("era probe of a remote server", () => {
 	it("falls back to initialize when a 32022 lists a compatible legacy revision, whatever status carries it", async () => {
 		// Not one of the statuses a handshake-era endpoint gives an unknown POST: the advertised revision decides.
 		const { url, seen } = serveLegacy(
-			({ body }) => rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: ["2025-06-18"] }),
+			({ body }) => rpcError(409, body.id, -32022, "Unsupported protocol version", { supported: ["2025-06-18"] }),
 			OLD_HTTP,
 		);
 
@@ -618,6 +618,30 @@ describe("era probe of a remote server", () => {
 			"initialize",
 			"notifications/initialized",
 		]);
+	});
+
+	it("connects to a legacy server that answers discovery with a plain 422", async () => {
+		const { url, seen } = serveLegacy(
+			() => new Response("Unexpected message, expect initialize request", { status: 422 }),
+		);
+
+		const result = await mcpUpstreams.probe(httpSpec(url), realDeps());
+
+		expect(result.era).toBe("legacy");
+		expect(seen.filter(entry => entry.method === "POST").map(entry => entry.body.method)).toEqual([
+			"server/discover",
+			"initialize",
+			"notifications/initialized",
+		]);
+	});
+
+	it("keeps a recognized modern protocol error on 422 in the modern era", async () => {
+		const { url, seen } = serve(({ body }) =>
+			rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: [MCP_PROTOCOL_VERSION] }),
+		);
+
+		expect(await mcpUpstreams.probe(httpSpec(url), realDeps())).toEqual({ era: "modern" });
+		expect(seen.map(entry => entry.body.method)).toEqual(["server/discover"]);
 	});
 
 	it("passes an auth challenge through instead of guessing an era", async () => {
