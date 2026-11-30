@@ -16,8 +16,8 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
-- Fixed `context_notes` refusing a write with "session branch changed" when a journal entry landed on the same branch during the save ([#19802](https://github.com/can1357/oh-my-pi/issues/19802), [#20386](https://github.com/can1357/oh-my-pi/pull/20386) by [@JamieJ5926](https://github.com/JamieJ5926))
 - A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
+- Fixed `context_notes` refusing a write with "session branch changed" when a journal entry landed on the same branch during the save ([#19802](https://github.com/can1357/oh-my-pi/issues/19802), [#20386](https://github.com/can1357/oh-my-pi/pull/20386) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
