@@ -108,7 +108,10 @@ describe("live routing config files", () => {
 		const resume = Promise.withResolvers<void>();
 		const readFile = fs.readFile;
 		let reads = 0;
-		const pausedRead: (...args: Parameters<typeof readFile>) => Promise<string | Buffer> = async (target, options) => {
+		const pausedRead: (...args: Parameters<typeof readFile>) => Promise<string | Buffer> = async (
+			target,
+			options,
+		) => {
 			const content = await readFile(target, options);
 			if (target === file && ++reads === 1) await resume.promise;
 			return content;
