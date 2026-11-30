@@ -1,5 +1,6 @@
 import type { AgentMetricsSummary, AgentRecordLike } from "../../../registry/agent-hub-types";
 import type { ObservableSession } from "../../../task/session-observer-registry";
+import type { AgentProgress } from "../../../task/task-details";
 import { type AiuTotals, addCallAiu, callAiu } from "../../../session/aiu-billing";
 
 export type AgentMetrics = AgentMetricsSummary;
@@ -82,9 +83,8 @@ function fallbackReadCurrent(entry: object, session: NonNullable<AgentRecordLike
 	);
 }
 
-/** Exact observer usage for one roster entry. */
-export function progressMetrics(observed: ObservableSession | undefined): AgentMetrics | undefined {
-	const progress = observed?.progress;
+/** Exact usage of a run from its executor progress (an observed row's, or the progress its run ended with). */
+export function progressMetrics(progress: AgentProgress | undefined): AgentMetrics | undefined {
 	if (!progress) return undefined;
 	const { tokens, requests, toolCount: tools, cost, durationMs } = progress;
 	if (
@@ -237,7 +237,7 @@ function projectRowMetrics<TMetrics extends AgentCostSnapshot>(
 ): TMetrics | AgentMetrics | undefined {
 	const cost = live?.cost ?? ref.history?.directCost ?? retained?.cost;
 	const metrics = observed?.progress
-		? progressMetrics(observed)
+		? progressMetrics(observed.progress)
 		: (ref.history?.metrics ?? (!hasLiveSession ? retained : undefined) ?? live);
 	return metrics && cost !== undefined ? { ...metrics, cost } : metrics;
 }

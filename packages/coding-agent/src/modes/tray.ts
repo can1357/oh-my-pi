@@ -29,7 +29,7 @@ import {
 } from "../ui/dock";
 import { formatCost } from "./view-model/overlays/agent-hub-renderer";
 import { type AgentRecordLike, MAIN_AGENT_ID } from "../registry/agent-hub-types";
-import { stripInlineMarkdown } from "../plan-mode/plan-toc";
+import { plainTextLine } from "../task/run-record";
 import type { ObservableSession } from "../task/session-observer-registry";
 import {
 	HomeTextMemo,
@@ -265,29 +265,10 @@ function firstLine(value: string): string {
 	return value.split("\n").find(part => part.trim().length > 0) ?? "";
 }
 
-/** A code fence's opening or closing line. */
-const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
-/** A thematic break (`---`, `***`, `___`). */
-const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-
-/**
- * The first line of model-written markdown that says something, as plain
- * text: fences and rules skipped, quote, heading and list markers dropped,
- * inline markup stripped. Empty when no line has text.
- */
+/** {@link plainTextLine} of model-written markdown, sanitised for a card. */
 function plainLine(lines: readonly string[]): string {
-	for (const raw of lines) {
-		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
-		const text = raw
-			.trim()
-			.replace(/^(>\s?)+/, "")
-			.replace(/^#{1,6}(\s+|$)/, "")
-			.replace(/^([-*+]|\d+[.)])(\s+|$)/, "")
-			.replace(/^\[[ xX]\](\s+|$)/, "");
-		const plain = stripInlineMarkdown(text, { keepIntrawordUnderscores: true });
-		if (plain) return line(plain);
-	}
-	return "";
+	const plain = plainTextLine(lines);
+	return plain ? line(plain) : "";
 }
 
 /** {@link plainLine} of multi-line `text`, memoised by it. */
@@ -295,19 +276,21 @@ const plainTexts = new HomeTextMemo(text => plainLine(text.split("\n")));
 
 /**
  * What a finished agent last said: its newest output line (the observer keeps
- * them newest first), else, for one restored from disk, its saved summary
- * (while an agent runs the registry's `activity` is its latest gist, not a
- * summary), else what it was asked to do.
+ * them newest first), else, with no observer row, its saved summary (one
+ * restored from disk; while an agent runs the registry's `activity` is its
+ * latest gist, not a summary) or its record's last output line (one whose row
+ * left at park, already plain text), else what it was asked to do.
  */
 function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
 	const progress = session?.progress;
+	const outcome = ref?.history?.outcome;
 	const said = progress?.recentOutput.length
 		? plainLine(progress.recentOutput)
-		: session || !ref?.activity
+		: session
 			? ""
-			: plainTexts.get(ref.activity);
+			: (ref?.activity ? plainTexts.get(ref.activity) : "") || (outcome ? line(outcome) : "");
 	if (said) return said;
-	const asked = session?.description ?? progress?.description ?? progress?.assignment;
+	const asked = session?.description ?? progress?.description ?? progress?.assignment ?? ref?.history?.description;
 	return asked ? plainTexts.get(asked) : "";
 }
 
@@ -320,7 +303,14 @@ function agentOutcome(
 ): string {
 	return memory.derive(
 		`outcome:${id}`,
-		[session !== undefined, session?.progress, session?.description, ref?.activity],
+		[
+			session !== undefined,
+			session?.progress,
+			session?.description,
+			ref?.activity,
+			ref?.history?.outcome,
+			ref?.history?.description,
+		],
 		() => outcomeLine(session, ref),
 	);
 }
@@ -573,6 +563,20 @@ function agentResultReached(job: AsyncJob | undefined, consumed: (jobId: string)
 	return job.status === "cancelled" || consumed(job.id);
 }
 
+/**
+ * Whether a finished agent with no observer row keeps its own settled card: the tray saw it in its last build (by its
+ * row, or running), and the result of the background job that ran it is not delivered yet, as when its row left at
+ * park first. The card reads how it ended from {@link TrayMemory.settled} and the rest from its registry record; the
+ * agent's {@link TrayMemory.agents} entry lasts only while the card does.
+ */
+function keepsSettledCard(input: TrayInput, memory: TrayMemory, id: string): boolean {
+	return (
+		memory.agents.has(id) &&
+		!memory.dismissed.has(`agent:${id}`) &&
+		!agentResultReached(input.agentJob(id), input.consumed)
+	);
+}
+
 function agentItem(
 	input: TrayInput,
 	memory: TrayMemory,
@@ -590,6 +594,9 @@ function agentItem(
 		memory.settled.delete(id);
 	} else if (memory.dismissed.has(key) || agentResultReached(job, input.consumed)) {
 		return undefined;
+	} else if (!memory.settled.has(id)) {
+		// How its card shows it ended, kept for when its row leaves at park (see {@link finishedStatus}).
+		memory.settled.set(id, status);
 	}
 	const name = agentTitle(id);
 	const type = agentType(id, session, ref, name);
@@ -622,7 +629,7 @@ function agentItem(
 		start: remembered.start,
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(memory, id, session, doing.text),
+		look: agentHasLook(memory, id, session, ref, doing.text),
 	};
 }
 
@@ -630,7 +637,13 @@ function agentItem(
  * Whether an agent's closer look ({@link trayAgentDetail}) adds to its card: operations to
  * list, or a task line other than what the card says.
  */
-function agentHasLook(memory: TrayMemory, id: string, session: ObservableSession | undefined, text: string): boolean {
+function agentHasLook(
+	memory: TrayMemory,
+	id: string,
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+	text: string,
+): boolean {
 	const progress = session?.progress;
 	if (
 		progress &&
@@ -638,7 +651,9 @@ function agentHasLook(memory: TrayMemory, id: string, session: ObservableSession
 			(session.status === "active" && (progress.currentTool || progress.streaming?.kind === "call")))
 	)
 		return true;
-	const task = memory.derive(`task:${id}`, [session?.description, progress], () => agentTask(session));
+	const task = memory.derive(`task:${id}`, [session?.description, progress, ref?.history?.description], () =>
+		agentTask(session, ref),
+	);
 	return task !== "" && task !== text;
 }
 
@@ -721,7 +736,7 @@ function finishedAgentItem(
 		start: acted - (duration ?? 0),
 		duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(memory, id, session, text),
+		look: agentHasLook(memory, id, session, ref, text),
 	};
 }
 
@@ -893,8 +908,10 @@ export interface TrayBuild {
  * places (see {@link TrayMemory.places}), never by activity, then the
  * session's background jobs by start time; so a new card only appends after
  * the last of its kind, and settling moves a card once, into its place among
- * the settled. While anything is live the done card stands for every finished
- * agent without a card. While nothing is (quiet) finished agents are not grouped: the newest
+ * the settled. A finished background agent whose row has left (at park)
+ * keeps its settled card until its result is delivered. While anything is
+ * live the done card stands for every finished agent without a card. While
+ * nothing is (quiet) finished agents are not grouped: the newest
  * {@link TRAY_QUIET_CARD_LIMIT} each get a settled card, and the done card
  * stands only for the earlier ones and dismissed ones. A card keeps its key
  * across the switch.
@@ -929,7 +946,16 @@ function buildCards(input: TrayInput, memory: TrayMemory): TrayBuild {
 			carded.add(id);
 		};
 		for (const session of sessions.values()) add(session.id, session);
-		for (const ref of input.refs) if (!seen.has(ref.id) && registryRunning(input, ref)) add(ref.id, undefined);
+		for (const ref of input.refs) {
+			if (seen.has(ref.id)) continue;
+			if (registryRunning(input, ref)) {
+				add(ref.id, undefined);
+			} else if (keepsSettledCard(input, memory, ref.id)) {
+				seen.add(ref.id);
+				agents.push(finishedAgentItem(input, memory, ref.id, undefined, ref));
+				carded.add(ref.id);
+			}
+		}
 		const placed = agents.map(item => ({ item, place: place(item.ref) })).sort((a, b) => byPlace(a.place, b.place));
 		for (let i = 0; i < placed.length; i++) agents[i] = placed[i]!.item;
 	} else {
@@ -1003,16 +1029,33 @@ function isLive(status: TspTrayStatus): boolean {
 	return status === "queued" || status === "running";
 }
 
-/** The task line of an agent's closer look: what it was asked, as plain text. */
-function agentTask(session: ObservableSession | undefined): string {
+/**
+ * The task line of an agent's closer look: what it was asked, as plain text; with no session, the task its record
+ * keeps (its last run's description once its row has left at park).
+ */
+function agentTask(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
 	const progress = session?.progress;
-	return plainTexts.get(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "");
+	return plainTexts.get(
+		session?.description ??
+			progress?.description ??
+			progress?.assignment ??
+			progress?.task ??
+			ref?.history?.description ??
+			"",
+	);
 }
 
-/** An agent's task and last operations, from its observer session. */
-export function trayAgentDetail(session: ObservableSession | undefined, now: number): TrayAgentDetail {
+/**
+ * An agent's task and last operations, from its observer session; with no session, the task its record keeps (its
+ * last run's description once its row has left at park) and no operations, as for an agent restored from disk.
+ */
+export function trayAgentDetail(
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+	now: number,
+): TrayAgentDetail {
 	const progress = session?.progress;
-	const task = agentTask(session);
+	const task = agentTask(session, ref);
 	if (!progress) return { task, tail: [] };
 	const active = session?.status === "active";
 	const current = active ? progress.currentTool : undefined;
@@ -1261,6 +1304,7 @@ export class TrayFeed {
 			peeked?.item === "agent"
 				? trayAgentDetail(
 						input.sessions.find(session => session.id === peeked.ref),
+						input.refs.find(candidate => candidate.id === peeked.ref),
 						input.now,
 					)
 				: undefined;

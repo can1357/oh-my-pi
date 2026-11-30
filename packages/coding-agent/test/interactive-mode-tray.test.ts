@@ -22,6 +22,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task";
+import { recordRunSummary } from "@oh-my-pi/pi-coding-agent/task/run-record";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -640,6 +641,57 @@ describe("InteractiveMode tray", () => {
 		await traySynced();
 		expect(shape()).toEqual({ quiet: undefined, cards: ["TrayOld:running", "done:done"] });
 	});
+
+	it("shows a parked agent's outcome, task, model and usage from its record once its observer row has left, on the next UI sync", async () => {
+		// Regression: a parked agent's card and closer look keep its run's observer row for the whole session (its
+		// last operations stay listed); or, once the row has left, they show no outcome line, task, model or usage; or
+		// a park whose cost write scheduled a UI sync runs that whole sync in its own call stack, though no observer
+		// row changed since the last sync.
+		await open();
+		const registry = AgentRegistry.global();
+		const ref = sub("TrayScan", { displayName: "m2", sessionFile: transcript("TrayScan"), status: "running" });
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayScan", 0, "started", "Scan the configs"));
+		const last = progress("TrayScan", {
+			status: "completed",
+			description: "Scan the configs",
+			recentTools: [{ tool: "read", args: "config/app.toml", argsKey: "path", endMs: 1_000 }],
+			recentOutput: ["**3** configs set `debug`"],
+			toolCount: 3,
+			tokens: 9_000,
+			contextTokens: 22_000,
+			contextWindow: 100_000,
+			cost: 0.25,
+			resolvedModel: "anthropic/claude-sonnet-4-5",
+		});
+		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, last);
+		// The executor writes the run's record as the run ends, then reports the end.
+		recordRunSummary(registry, ref, last.progress);
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayScan", 0, "completed", "Scan the configs"));
+		registry.setStatus("TrayScan", "idle");
+		await traySynced();
+
+		// The park writes the agent's cost to its record first, as `AgentLifecycleManager.park` does: that schedules a
+		// UI sync, which runs on its timer, not in the park's call stack.
+		const rebuild = vi.spyOn(mode.hud.subagents.entries, "set");
+		registry.setHistory("TrayScan", { directCost: 0.25 });
+		registry.setStatus("TrayScan", "parked");
+		expect(rebuild).not.toHaveBeenCalled();
+		await traySynced();
+		expect(rebuild).toHaveBeenCalled();
+		const card = children(trayOf()).find(node => node.p?.ref === "TrayScan");
+		expect(card?.p).toMatchObject({ status: "done", aria: "TrayScan, m2, done, 3 configs set debug, 3 tools" });
+		trayAction("tray.peek", "TrayScan");
+		const look = children(trayOf()).at(-1);
+		expect(look?.p).toMatchObject({ role: "omp.tray.peek", ref: "TrayScan" });
+		expect(children(children(look)[0]).find(node => role(node) === "omp.tray.peek.meta")?.p?.text).toBe(
+			"m2 · claude-sonnet-4-5 · 3 tools · 22% · $0.250",
+		);
+		// The task the agent was given; its last operations left with the row, as a restored agent has none.
+		expect(children(look).map(node => [role(node), node.p?.text])).toEqual([
+			["omp.tray.peek.head", undefined],
+			["omp.tray.peek.task", "Scan the configs"],
+		]);
+	}, 15_000);
 
 	it("sends the main agent working while the model streams, waiting from the wait call until another call starts, then idle", async () => {
 		const seen: unknown[] = [];

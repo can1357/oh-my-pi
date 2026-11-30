@@ -73,7 +73,7 @@ import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pendi
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -133,6 +133,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { recordRunSummary } from "./run-record";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -2014,7 +2015,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// a UI label (e.g. the eval bridge's `label`), compress the assignment into a
 	// tiny-model one-sentence label off the spawn's critical path. Best-effort —
 	// a late label still lands via the finalize-time reads of `progress.description`;
-	// failures just leave the label unset.
+	// failures just leave the label unset. A label that resolves before the session
+	// is live (its agent registered) sends no frame: it rides the first frame after
+	// `started`.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
 		generateTaskLabel(
@@ -2030,7 +2033,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
-				if (!resolved) scheduleProgress();
+				if (!resolved && activeSession) scheduleProgress();
 			})
 			.catch(err => {
 				logger.debug("Subagent label generation failed", {
@@ -3314,6 +3317,12 @@ interface FinalizeRunArgs {
 	publishMessageResult?: boolean;
 	sessionFile?: string;
 	startTime: number;
+	/**
+	 * The registry generation this run acquired, the only one its summary goes to
+	 * (see {@link recordRunSummary}); undefined when startup never acquired one, as
+	 * when the SDK refused a launch because another generation owns its id.
+	 */
+	agentRef: AgentRef | undefined;
 }
 
 /**
@@ -3479,6 +3488,9 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
 	monitor.scheduleProgress(true);
+	// The row this run's frames fed leaves when the agent parks: its record keeps what the row showed. A run that
+	// never acquired a generation writes no record: the id's record, if any, is another generation's.
+	if (args.agentRef) recordRunSummary(AgentRegistry.global(), args.agentRef, progress);
 
 	// Emit lifecycle end event after finalization so yield status is reflected
 	const settledPayload = {
@@ -3773,13 +3785,15 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const turnStartTime = Date.now();
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
-		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
+		// The generation whose live session runs this turn.
+		const turnRef = AgentRegistry.global().get(id);
+		const sessionFile = turnRef?.sessionFile ?? options.sessionFile ?? undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
 		// ordinary async-result delivery, and what its `wait` blocks on. A
 		// parent wake owns the whole turn; a mid-turn parent request owns it only
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
-		const ownerId = AgentRegistry.global().get(id)?.parentId;
+		const ownerId = turnRef?.parentId;
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
@@ -3957,6 +3971,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					signal: jobCancel.signal,
 					sessionFile,
 					startTime: turnStartTime,
+					agentRef: turnRef,
 				});
 			} catch (caught) {
 				finalizeError = caught;
@@ -4456,6 +4471,7 @@ async function driveFollowUpTurn(
 			publishMessageResult: true,
 			sessionFile,
 			startTime,
+			agentRef: ref,
 		});
 	} finally {
 		releaseIrcWakes();
@@ -5045,6 +5061,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// turn instead of one this run's monitor would take as the result.
 	let releaseIrcWakes: (() => void) | undefined;
 	let registryAbortUnsubscribe: (() => void) | null = null;
+	/** The registry generation this launch acquired: the ref the SDK claimed for the id and attached the session to. */
+	let acquiredRef: AgentRef | undefined;
 	let reviveSession: AgentReviver | null = null;
 	const wakeOptions: IrcWakeTurnMonitorOptions = {
 		id,
@@ -5536,6 +5554,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				acquiredRef = AgentRegistry.global().get(id);
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -5960,8 +5979,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			detached: options.detached,
 			sessionFile: subtaskSessionFile,
 			startTime,
+			agentRef: acquiredRef,
 		});
-		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		// Like the run's summary, the output path goes only onto the generation this launch acquired.
+		if (acquiredRef) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath }, undefined, acquiredRef);
 		return result;
 	} finally {
 		// The result is published: messages held during the run get their own

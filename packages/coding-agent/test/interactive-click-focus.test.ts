@@ -8,6 +8,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -64,6 +65,7 @@ describe("inline click-to-focus geometry", () => {
 		authStorage?.close();
 		tempDir?.removeSync();
 		resetSettingsForTest();
+		AgentRegistry.resetGlobalForTests();
 	});
 
 	/** A live `task` card whose one running agent is `id`; resolves once its row is on screen. */
@@ -149,6 +151,10 @@ describe("inline click-to-focus geometry", () => {
 		await start();
 
 		for (let index = 0; index < 5; index++) {
+			// A spawn registers its agent before the agent's first frame: a frame for an agent the registry does not
+			// hold leaves no row.
+			const id = `ToggleAgent${index}`;
+			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: null, status: "running" });
 			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
 				id: `ToggleAgent${index}`,
 				index,

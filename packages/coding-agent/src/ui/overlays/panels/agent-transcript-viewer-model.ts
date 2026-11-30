@@ -21,6 +21,7 @@ import type {
 	AgentTranscriptEntry,
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
+import type { AgentMetricsSummary } from "../../../registry/agent-hub-types";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
@@ -36,6 +37,8 @@ export interface ViewerAgentRef {
 	readonly status: ViewerAgentStatus;
 	readonly parentId?: string;
 	readonly sessionFile?: string | null;
+	/** The usage the agent's record keeps, for when its observer row has left at park. */
+	readonly history?: { readonly metrics?: AgentMetricsSummary };
 }
 
 /**
@@ -275,11 +278,26 @@ export class AgentTranscriptViewerModel {
 		return Boolean(this.deps.remote || this.deps.lifecycle);
 	}
 
-	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
+	/**
+	 * The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would
+	 * only advance the clock are not sent. With no observed progress, the usage the agent's record keeps.
+	 */
 	progress(): ViewerProgress | undefined {
 		const session = this.deps.observers?.getSession(this.deps.agentId);
 		const progress = session?.progress;
-		if (!progress || session.status !== "active" || session.progressAt === undefined) return progress;
+		if (!progress) {
+			const metrics = this.ref()?.history?.metrics;
+			return (
+				metrics && {
+					contextTokens: metrics.contextTokens,
+					contextWindow: metrics.contextWindow,
+					durationMs: metrics.durationMs,
+					toolCount: metrics.tools,
+					cost: metrics.cost,
+				}
+			);
+		}
+		if (session.status !== "active" || session.progressAt === undefined) return progress;
 		return { ...progress, durationMs: progress.durationMs + Math.max(0, Date.now() - session.progressAt) };
 	}
 

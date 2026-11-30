@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgDisplayPinnedAgents, cfgDisplaySubagentLivePreview } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -678,6 +679,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		vi.restoreAllMocks();
 		setActiveTodoDescriptions([]);
 		resetSettingsForTest();
+		AgentRegistry.resetGlobalForTests();
 	});
 
 	/** Init the mode with fake timers. */
@@ -707,8 +709,18 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		const phases = checklist?.p?.phases as { items: { text: string; status: string }[] }[] | undefined;
 		return phases?.flatMap(phase => phase.items) ?? [];
 	};
+	/**
+	 * Register `ids` as running subagents, as a spawn does before its first frame (its label waits for the live
+	 * session): a frame for an agent the registry does not hold leaves no row.
+	 */
+	const registerRunning = (...ids: string[]): void => {
+		for (const id of ids) {
+			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: null, status: "running" });
+		}
+	};
 
 	it("coalesces a burst of progress observer changes into one HUD rebuild", async () => {
+		registerRunning(...Array.from({ length: 6 }, (_, index) => `BurstAgent${index}`));
 		await mode.init({ suppressWelcomeIntro: true });
 		const rebuild = vi.spyOn(mode.hud.subagents.entries, "set");
 		vi.useFakeTimers();
@@ -729,6 +741,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("does not repaint unchanged background progress after the HUD settles", async () => {
+		registerRunning("Background");
 		await start();
 		const payload = makeProgressPayload("Background", 0, "Compile", true);
 		await emitProgress(payload);
@@ -744,6 +757,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("updates native checklist matches outside the terminal TODO window", async () => {
 		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		registerRunning("Reviewer");
 		await mode.init({ suppressWelcomeIntro: true });
 		const lastStatus = () =>
 			checklistItems(describeNode(() => resolveChildren(StatusHud({ model: mode.hud.status }))()[0])).at(-1)?.status;
@@ -775,6 +789,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	it("lights the transcript todo card's matching task after the sticky HUD auto-cleared", async () => {
 		cfgDisplayPinnedAgents.override(Settings.instance, "off");
 		cfgTasksTodoClearDelay.override(session.settings, 0);
+		registerRunning("Reviewer");
 		await start();
 		const target = "Verify transcript repaint";
 		const contents = [...Array.from({ length: 10 }, (_, index) => `Inspect module ${index}`), target];
@@ -822,6 +837,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("applies the setting over a clicked expand override", async () => {
+		registerRunning(...Array.from({ length: 5 }, (_, index) => `Override${index}`));
 		await start();
 		for (let index = 0; index < 5; index++) {
 			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle(`Override${index}`, index, `job ${index}`));
@@ -839,6 +855,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("advances a quiet call's elapsed marker from the terminal clock and drops it for an identical new call", async () => {
 		cfgDisplaySubagentLivePreview.override(Settings.instance, true);
+		registerRunning("Sleeper");
 		await start();
 		setSystemTime(1_000_000);
 		const payload = makeProgressPayload("Sleeper", 0, "Run sleep", true);
