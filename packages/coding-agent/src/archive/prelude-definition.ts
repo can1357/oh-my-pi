@@ -152,7 +152,6 @@ function toolList(tool: string | string[] | undefined): string[] | undefined {
 }
 
 async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSignal): Promise<ArchiveView<unknown>> {
-	const window = params.action === "session" ? undefined : resolveWindow(params);
 	// A session id prefix as given, or a `.jsonl` transcript path resolved against the cwd.
 	const ref = (id: string) => (id.endsWith(".jsonl") ? resolveToCwd(id, cwd) : id);
 	// A transcript is bounded by its character budget, not a record limit.
@@ -162,40 +161,45 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 			budget,
 			detail: params.detail ?? "auto",
 			turns: params.turns,
-			window,
+			window: resolveWindow(params),
 			signal,
 		});
 	}
 	const count = params.limit ?? DEFAULT_LIMIT;
-	if (params.action === "projects") return archiveProjects(count, window);
+	if (params.action === "projects") return archiveProjects(count, resolveWindow(params));
 	if (params.action === "session") return archiveSession(ref(params.id), count);
 	if (params.action === "messages")
-		return archiveMessages(ref(params.id), { kinds: params.kinds, window, limit: count, signal });
+		return archiveMessages(ref(params.id), {
+			kinds: params.kinds,
+			window: resolveWindow(params),
+			limit: count,
+			signal,
+		});
 	// Omitted `project` means the session's own working directory, `"*"` every project, anything else a path.
-	const scope: ActivityScope = {
+	const scope = (): ActivityScope => ({
 		cwd: params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd),
-		window,
+		window: resolveWindow(params),
 		limit: count,
 		subagents: "subagents" in params && params.subagents === true,
-	};
+	});
 	switch (params.action) {
 		case "sessions":
-			return archiveSessions(scope);
+			return archiveSessions(scope());
 		case "prompts":
-			return archivePrompts(params.query, scope);
+			return archivePrompts(params.query, scope());
 		case "search":
-			return archiveSearch(params.query, scope);
+			return archiveSearch(params.query, scope());
 		case "recaps":
-			return archiveRecaps(scope);
+			return archiveRecaps(scope());
 		case "grep": {
 			const sources = params.sources ?? ["user", "assistant", "thinking", "args", "result"];
 			const options = { sources, tools: toolList(params.tool) };
-			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope, signal);
+			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope(), signal);
 		}
 	}
 	const filter = { tools: toolList(params.tool), args: params.match, result: params.result, error: params.error };
-	if (params.action === "calls") return archiveCalls(filter, regexFlags(params.flags), scope, signal);
-	return archiveStats(params.by ?? "tool", filter, regexFlags(params.flags), scope, signal);
+	if (params.action === "calls") return archiveCalls(filter, regexFlags(params.flags), scope(), signal);
+	return archiveStats(params.by ?? "tool", filter, regexFlags(params.flags), scope(), signal);
 }
 
 /** Status-tree line for a completed archive call: `archive.search("retry")`, `archive.sessions(*)`. */

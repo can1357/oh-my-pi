@@ -177,6 +177,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
+import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -2871,6 +2872,7 @@ export class ModelRegistry {
 				found: true,
 			};
 		} else if (status === "not-found") {
+			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2894,6 +2896,7 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
+		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
@@ -3413,6 +3416,8 @@ export class ModelRegistry {
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
+			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
 			// read from per-deployment `model_info`.
 			// rich-v8 invalidates rosters the `/v1/models` fallback cached before the
@@ -3423,7 +3428,7 @@ export class ModelRegistry {
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v9`;
+			return `${providerConfig.provider}:litellm-rich-v10`;
 		}
 		return providerConfig.provider;
 	}
@@ -4602,6 +4607,11 @@ export class ModelRegistry {
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
 		return this.#models;
+	}
+
+	/** The models.yml this registry reads (its YAML fallback when only that exists). */
+	modelsConfigPath(): string {
+		return this.#modelsConfigFile.path();
 	}
 
 	/**

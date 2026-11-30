@@ -27,7 +27,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "19.3.0"
+version = "19.4.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -435,10 +435,13 @@ html5ever = "0.40.1"
 # ──────────────────────────────────────────────────────────────────────────────
 # Tokenization
 # ──────────────────────────────────────────────────────────────────────────────
+aho-corasick = "1.1"
+prost = "0.14"
 xutf = "2.4"
 zstd = "0.14"
 fancy-regex = "0.19"
 tiktoken-rs = "0.12"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Version Control (in-process git + jujutsu)
