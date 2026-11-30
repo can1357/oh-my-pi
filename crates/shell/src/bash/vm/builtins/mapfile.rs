@@ -1,5 +1,7 @@
 //! `mapfile` / `readarray` (bash `builtins/mapfile.def`).
 
+use std::cell::Cell;
+
 use bstr::BString;
 
 use super::{
@@ -225,7 +227,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 		return Ok(batch);
 	}
 	// Up to `lines` lines as part `part`, and whether the input ended.
-	let too_large = std::cell::Cell::new(None);
+	let too_large = Cell::new(None);
 	let read = |part: u64, lines: u64| -> Result<(BString, bool), super::Need> {
 		let (Ok(part), Ok(lines)) = (u32::try_from(part), u32::try_from(lines)) else {
 			return Ok((BString::default(), true));
