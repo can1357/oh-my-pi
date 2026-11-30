@@ -254,6 +254,12 @@ export interface TspColProps {
 	 * quiet tray out of sight until the user asks for it.
 	 */
 	quiet?: boolean;
+	/**
+	 * On `omp.tray`: an `agents.open` action on the tray opens the agent hub, as the HUD pill's agents
+	 * segment does. A host that shows no tray (a phone) opens the hub so; without it, it lists the
+	 * tray's agents itself.
+	 */
+	hub?: boolean;
 	/** On `omp.tray.card`: what the card stands for. */
 	item?: TspTrayItem;
 	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */
