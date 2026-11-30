@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- An extension that appends to the system prompt in `before_agent_start` no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
 
 ## [19.4.0] - 2026-11-30
 

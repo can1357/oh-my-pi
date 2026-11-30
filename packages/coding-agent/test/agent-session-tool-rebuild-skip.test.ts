@@ -154,8 +154,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		initialMessages?: AgentMessage[];
 		/** Rebuild renders the mounted tool-command catalog and reports it, like `toolCommandDocsAll`. */
 		exposeToolCommandCatalog?: boolean;
-		/** Per-turn system prompt replacement returned by before_agent_start. */
-		beforeAgentStartSystemPrompt?: string[];
+		/** Per-turn system prompt replacement returned by before_agent_start, or a builder over the prompt it receives. */
+		beforeAgentStartSystemPrompt?: string[] | ((systemPrompt: string[]) => string[]);
 		/** Inline late tool-command docs for `mcp__nucleus_*` mounts. */
 		inlineDocs?: boolean;
 		/** Model binds signed thinking to its prompt prefix, so implicit rebuilds freeze once a reply exists. */
@@ -234,7 +234,10 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			},
 			extensionRunner: options.beforeAgentStartSystemPrompt
 				? ({
-						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+						emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+							const override = options.beforeAgentStartSystemPrompt;
+							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
+						},
 						emit: async () => undefined,
 					} as unknown as ExtensionRunner)
 				: undefined,
@@ -914,6 +917,21 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			expectOneNotice(contexts[1], ["Unavailable; invocations fail:", SEARCH.name]);
 		},
 	);
+
+	it("sends no mount notice for commands a before_agent_start override keeps from the base catalog", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: base => [...base, "extension policy"],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("first");
+		// The appended override still ships the catalog; repeating it as a notice doubles its tokens (#21168).
+		expect(systemPrompts[0]?.at(-1)).toBe("extension policy");
+		expect(systemPrompts[0]?.join("\n")).toContain(SEARCH.name);
+		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
+	});
 
 	it("seeds announced tool commands from resumed history, resets them on /new, and keeps queued ones across a branch", async () => {
 		const prior: AgentMessage = {
