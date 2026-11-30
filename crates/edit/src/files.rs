@@ -89,8 +89,28 @@ fn restore_untouched_line_endings(
 		.collect();
 	let old = line_tokens_str(before_lf);
 	let new = line_tokens_str(after_lf);
-	let mut runs = diff_line_tokens(&old, &new).into_iter().peekable();
-	let (mut old_at, mut new_at) = (0, 0);
+	// Lines outside the edited region are untouched by construction and keep their
+	// own endings. Diffing only the region between them stops a duplicate of an
+	// untouched line from being matched in place of it.
+	let prefix = old
+		.iter()
+		.zip(&new)
+		.take_while(|(old_line, new_line)| old_line == new_line)
+		.count();
+	let suffix = old[prefix..]
+		.iter()
+		.rev()
+		.zip(new[prefix..].iter().rev())
+		.take_while(|(old_line, new_line)| old_line == new_line)
+		.count();
+	let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+	for index in 0..prefix {
+		push_line(out, new[index], endings[index]);
+	}
+	let mut runs = diff_line_tokens(&old[prefix..old_end], &new[prefix..new_end])
+		.into_iter()
+		.peekable();
+	let (mut old_at, mut new_at) = (prefix, prefix);
 	while let Some(run) = runs.next() {
 		if !run.added && !run.removed {
 			let count = run.count as usize;
@@ -139,6 +159,9 @@ fn restore_untouched_line_endings(
 			push_line(out, line, ending);
 		}
 		new_at = added.end;
+	}
+	for offset in 0..suffix {
+		push_line(out, new[new_end + offset], endings[old_end + offset]);
 	}
 }
 
