@@ -362,9 +362,17 @@ async function openBrowser(
 		// A tab that fell back to Chromium keeps it, as does one opened while the WebKit host was not installed.
 		const chromium = chromiumKind(params, session);
 		if (browserKey(existing.browser.kind) === browserKey(chromium)) kind = chromium;
-	} else if (existingKind?.kind === "relay" && resolved.kind === "relay" && !appNamesUrl(params)) {
-		// Reopening by name keeps the relay the tab was adopted from: the open would otherwise resolve the newest
-		// relay and refuse the name as bound to another browser. An app that is a relay URL still names one.
+	} else if (
+		existingKind?.kind === "relay" &&
+		resolved.kind === "relay" &&
+		existingKind.cdpUrl !== resolved.cdpUrl &&
+		!existingKind.windowsInstance &&
+		!appNamesUrl(params) &&
+		(await relayEndpointsToSearch(resolved.cdpUrl, boundRelayUrl(params, session))).includes(existingKind.cdpUrl)
+	) {
+		// Reopening by name keeps the live local relay (another Chrome profile's) the tab was adopted from: the open
+		// would otherwise resolve the newest relay and refuse the name as bound to another browser. A relay that is
+		// gone, a Windows relay seen from WSL, or an app naming a relay URL still resolves as before.
 		kind = existingKind;
 	}
 	if (kind.kind === "relay" && params.target) {
