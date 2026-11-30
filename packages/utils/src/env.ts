@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, normalizePathForComparison, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -241,26 +241,6 @@ function filterChildShellEnvInternal(
 	return result;
 }
 
-/** Project current when this module loads: where `process.env` got its dotenv values (Bun's autoload and the read below). */
-const launchProjectDir = getProjectDir();
-const homeDir = os.homedir();
-let dotenvProjectDir: string | undefined =
-	homeDir && normalizePathForComparison(launchProjectDir) === normalizePathForComparison(homeDir)
-		? undefined
-		: launchProjectDir;
-
-/**
- * The project whose dotenv files child shells must not inherit: the launch
- * directory, whatever the project is switched to later. For a launch from the
- * home directory it is instead the project current at the first lookup.
- *
- * @internal Read by `procmgr`; not part of the public API.
- */
-export function getDotenvProjectDir(): string {
-	dotenvProjectDir ??= getProjectDir();
-	return dotenvProjectDir;
-}
-
 /** Filters process env for child shells without launch-cwd dotenv values. */
 export function filterChildShellEnv(
 	env: Record<string, string | undefined>,
@@ -307,7 +287,7 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 }
 
 // Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(os.homedir(), ".env"));
+const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
 const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
 const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));

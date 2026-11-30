@@ -3,7 +3,8 @@ import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { Subprocess } from "bun";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
-import { $env, filterChildShellEnv, getDotenvProjectDir } from "./env";
+import { getDotenvProjectDir } from "./dotenv-pin";
+import { $env, filterChildShellEnv } from "./env";
 import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
 
