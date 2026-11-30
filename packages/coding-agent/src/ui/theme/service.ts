@@ -117,6 +117,7 @@ export function getCurrentThemeName(): string | undefined {
 	return controller?.name;
 }
 
+/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
 export function getThemeLoadError(): ThemeLoadError | undefined {
 	return controller?.loadError;
 }

@@ -59,6 +59,7 @@ export interface ThemeResult {
 	readonly error?: string;
 }
 
+/** A configured theme that failed to load, with the error, while the `dark` fallback stands in for it. */
 export interface ThemeLoadError {
 	readonly name: string;
 	readonly error: string;
@@ -111,6 +112,7 @@ export class ThemeController {
 		return this.#name;
 	}
 
+	/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
 	get loadError(): ThemeLoadError | undefined {
 		return this.#loadError;
 	}
