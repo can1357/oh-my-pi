@@ -8,7 +8,6 @@ import {
 import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
-import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -25,6 +24,7 @@ import {
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
