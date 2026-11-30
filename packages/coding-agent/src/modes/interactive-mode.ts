@@ -6163,6 +6163,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The terminal's busy indicator (OSC 9;4; the driver keeps it alive where terminals drop it). */
 	setTerminalProgress = (busy: boolean): void => this.shell.host?.driver.setProgress(busy);
 
+	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */
+	editorAreaDialogOpen = (): boolean => this.#editorAreaDialog !== undefined;
+
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();
