@@ -16,6 +16,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
 
 ## [19.4.0] - 2026-11-30
 
