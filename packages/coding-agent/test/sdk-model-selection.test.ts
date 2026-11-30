@@ -1410,6 +1410,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain("Could not restore model litellm/cold-model");
 	});
 
+	test("falls back with a warning for a provider the settings disable", async () => {
+		// A disabled provider (an extension's, say) is still named by this install, so its
+		// session is not a removed provider's and resumes as it did before.
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange("disabled-extension/some-model");
+		// The registry reads the same settings as the session, as one install's do.
+		const settings = Settings.isolated({ modelRoles: { default: SONNET }, disabledProviders: ["disabled-extension"] });
+		const { session, modelFallbackMessage } = await start({
+			...authed(["anthropic"], { settings }),
+			sessionManager,
+			settings,
+			hasUI: true,
+		});
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelFallbackMessage).toContain("Could not restore model disabled-extension/some-model");
+	});
+
 	test.each([
 		{ arm: "resume", entry: `${SONNET}:high`, expected: Effort.High },
 		{ arm: "switch", entry: `${SONNET}:high`, expected: Effort.High },
