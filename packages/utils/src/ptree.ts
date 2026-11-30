@@ -776,8 +776,8 @@ type ChildSpawnOptions<In extends InMask = InMask> = Omit<
 	 * session has no controlling terminal, so the command cannot open `/dev/tty`,
 	 * and terminal job control (Ctrl-C, Ctrl-Z) and a terminal hangup (SIGHUP) no
 	 * longer reach it directly; stop it with `kill()`, `signal` or `timeout`.
-	 * `detached: false` with `subreaper` contradicts this and is refused on every
-	 * platform.
+	 * `detached: false` with `subreaper` contradicts this and throws on Linux;
+	 * other platforms ignore `subreaper` and apply `detached` as given.
 	 */
 	subreaper?: boolean;
 	/** Expose and retain complete stderr for a later `wait({ stderr: "full" })`. */
@@ -790,10 +790,12 @@ function spawnInternal<In extends InMask = InMask>(
 	retainFullStderr: boolean,
 ): ChildProcess<In> {
 	const { timeout = -1, signal, stderr, detached, subreaper = false, ...rest } = opts ?? {};
-	if (subreaper && detached === false) {
-		throw new Error("subreaper implies detached: the subreaper leads its own process group (omit detached: false)");
-	}
 	const useSubreaper = subreaper && process.platform === "linux";
+	if (useSubreaper && detached === false) {
+		throw new Error(
+			"subreaper implies detached on Linux: the subreaper leads its own process group (omit detached: false)",
+		);
+	}
 	// A subreaper leads its own group, so the stop's freeze and kill reach the
 	// command it is forking (see `subreaper`).
 	const leadsGroup = detached === true || useSubreaper;

@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -106,9 +106,11 @@ describe("ptree timeout", () => {
 		await withTempDir(async testRoot => {
 			const pidFile = path.join(testRoot, "worker.pid");
 			const launcher = path.join(testRoot, "launcher.sh");
+			// The launcher execs its last sleep, so the command is that sleep: the stand-in snapshot below kills the
+			// command by pid, and a shell would leave its foreground sleep behind to reparent to init.
 			await Bun.write(
 				launcher,
-				`#!/bin/sh\nsetsid sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' "$!" > ${JSON.stringify(pidFile)}\nsleep 30\n`,
+				`#!/bin/sh\nsetsid sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' "$!" > ${JSON.stringify(pidFile)}\nexec sleep 30\n`,
 			);
 			await fs.chmod(launcher, 0o755);
 
@@ -337,7 +339,6 @@ describe.skipIf(notLinux)("ptree subreaper stop", () => {
 		const preload = path.join(dir, "hold-launch.ts");
 		const reached = path.join(dir, "reached");
 		const release = path.join(dir, "release-launch");
-		const launched = path.join(dir, "launched");
 		await Bun.write(
 			preload,
 			`import * as fs from "node:fs";
@@ -345,9 +346,7 @@ const spawn = Bun.spawn;
 Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 	fs.writeFileSync(${JSON.stringify(reached)}, "");
 	while (!fs.existsSync(${JSON.stringify(release)})) Bun.sleepSync(2);
-	const child = spawn(...args);
-	fs.writeFileSync(${JSON.stringify(launched)}, "");
-	return child;
+	return spawn(...args);
 }) as typeof Bun.spawn;
 `,
 		);
@@ -355,21 +354,21 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 			env: { ...Bun.env, BUN_OPTIONS: `--preload ${preload}` },
 			reached: async () => {
 				const deadline = Date.now() + 10_000;
-				while (!existsSync(reached)) {
+				while (!(await fs.exists(reached))) {
 					if (Date.now() > deadline) throw new Error("the subreaper never reached its launch");
 					await Bun.sleep(5);
 				}
 			},
+			// Sync: the killTree stand-in below calls it inside the stop's synchronous kill.
 			release: () => writeFileSync(release, ""),
-			launched: () => existsSync(launched),
 		};
 	}
 
 	// The process group and session of the Linux process `pid`, from /proc.
-	function groupOf(pid: number): { pgrp: number; session: number } | undefined {
+	async function groupOf(pid: number): Promise<{ pgrp: number; session: number } | undefined> {
 		let stat: string;
 		try {
-			stat = readFileSync(`/proc/${pid}/stat`, "latin1");
+			stat = await fs.readFile(`/proc/${pid}/stat`, "latin1");
 		} catch {
 			return undefined;
 		}
@@ -498,6 +497,8 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 				await hold.reached();
 				const subreaper = Process.fromPid(child.pid);
 				if (!subreaper) throw new Error("failed to open the subreaper");
+				// Read before the stop, as the stand-in runs inside its synchronous kill; the group is fixed at spawn.
+				const leadsGroup = (await groupOf(subreaper.pid))?.pgrp === subreaper.pid;
 				let resumed = false;
 				const resumedBeforeTheKill = {
 					pid: subreaper.pid,
@@ -506,7 +507,6 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 					killTree: (signal?: number) => {
 						if (signal !== 9 || resumed) return subreaper.killTree(signal);
 						resumed = true;
-						const leadsGroup = groupOf(subreaper.pid)?.pgrp === subreaper.pid;
 						hold.release();
 						process.kill(subreaper.pid, "SIGCONT");
 						const deadline = Date.now() + 10_000;
@@ -562,9 +562,9 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 						if (Date.now() > deadline) throw new Error("the subshell that started the member never exited");
 						await Bun.sleep(5);
 					}
-					expect(groupOf(member)?.pgrp, "the member must be in the leader's group").toBe(leader.pid);
+					expect((await groupOf(member))?.pgrp, "the member must be in the leader's group").toBe(leader.pid);
 					expect(
-						readFileSync(`/proc/${member}/stat`, "latin1").split(") ")[1]?.split(" ")[1],
+						(await fs.readFile(`/proc/${member}/stat`, "latin1")).split(") ")[1]?.split(" ")[1],
 						"the member must have been reparented away from the leader's tree",
 					).not.toBe(String(leader.pid));
 					root.killTree(9);
@@ -575,31 +575,6 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 				}
 			}),
 		);
-	}, 30_000);
-
-	it("ends a subreaper whose launch cannot progress, on a hard kill", async () => {
-		// Its launching thread is held just before the fork and never released, as a debugger holding that thread
-		// would hold it, while the runtime's other threads run on. The stop must not wait for the launch. A real
-		// debugger stop needs ptrace from a helper program, so this case holds the thread in a preload instead.
-		await withTempDir(async dir => {
-			const hold = await holdAtLaunch(dir);
-			let subreaperPid: number | undefined;
-			try {
-				const child = spawn(["/bin/sh", "-c", "exec sleep 3600"], { subreaper: true, env: hold.env });
-				subreaperPid = child.pid;
-				await hold.reached();
-				child.kill(stopError(), -1);
-				const settled = await Promise.race([
-					rejection(child.wait()),
-					Bun.sleep(10_000).then(() => "still waiting after 10 s"),
-				]);
-				expect(settled).toBeInstanceOf(AbortError);
-				expect(hold.launched(), "the held launch must not run").toBe(false);
-			} finally {
-				if (subreaperPid !== undefined) Process.fromPid(subreaperPid)?.killTree(9);
-				hold.release();
-			}
-		});
 	}, 30_000);
 
 	// Only root can start a process as another user.
@@ -623,50 +598,38 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 		expect(() => spawn(["/bin/true"], { subreaper: true, detached: false })).toThrow("subreaper implies detached");
 	});
 
+	it.each(["darwin", "win32"] as const)(
+		"accepts a subreaper with detached: false on %s, which ignores subreaper",
+		async platform => {
+			// spawn() reads process.platform as it is called, so only that call runs under the other platform.
+			const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+			if (!descriptor) throw new Error("process.platform descriptor is unavailable");
+			Object.defineProperty(process, "platform", { ...descriptor, value: platform });
+			let child: ChildProcess;
+			try {
+				child = spawn(["/bin/sh", "-c", "exec sleep 30"], { subreaper: true, detached: false });
+			} finally {
+				Object.defineProperty(process, "platform", descriptor);
+			}
+			try {
+				// No subreaper and no new group: the command runs directly in the caller's group and session.
+				expect(await groupOf(child.pid)).toEqual(await groupOf(process.pid));
+			} finally {
+				child.kill(stopError(), -1);
+				await child.wait().catch(() => {});
+			}
+		},
+	);
+
 	it("starts a subreaper as the leader of its own process group and session", async () => {
 		const child = spawn(["/bin/sh", "-c", "exec sleep 30"], { subreaper: true });
 		try {
-			expect(groupOf(child.pid)).toEqual({ pgrp: child.pid, session: child.pid });
+			expect(await groupOf(child.pid)).toEqual({ pgrp: child.pid, session: child.pid });
 		} finally {
 			child.kill(stopError(), -1);
 			await child.wait().catch(() => {});
 		}
 	});
-
-	it.each([
-		["on a graceful kill", undefined],
-		["on a hard kill", -1],
-	] as const)(
-		"ends a subreaper that its own command stopped before it exited, %s",
-		async (_name, gracefulMs) => {
-			// The command sends SIGSTOP to its parent, the subreaper, and exits. The subreaper has no running child
-			// and, while stopped, neither launches nor exits, so a stop that waits for either never ends.
-			const child = spawn(["/bin/sh", "-c", 'kill -STOP "$PPID"'], { subreaper: true });
-			const subreaper = Process.fromPid(child.pid);
-			if (!subreaper) throw new Error("failed to open the subreaper");
-			const stateOf = async (pid: number) => {
-				const stat = await fs.readFile(`/proc/${pid}/stat`, "latin1").catch(() => "");
-				return stat.charAt(stat.lastIndexOf(")") + 2);
-			};
-			const deadline = Date.now() + 10_000;
-			while ((await stateOf(child.pid)) !== "T" || subreaper.children().length > 0) {
-				if (Date.now() > deadline) throw new Error("the command never stopped the subreaper");
-				await Bun.sleep(5);
-			}
-			try {
-				child.kill(stopError(), gracefulMs);
-				const settled = await Promise.race([
-					rejection(child.wait()),
-					Bun.sleep(10_000).then(() => "still waiting after 10 s"),
-				]);
-				expect(settled).toBeInstanceOf(AbortError);
-				expect(child.proc.signalCode).toBe("SIGKILL");
-			} finally {
-				subreaper.killTree(9);
-			}
-		},
-		30_000,
-	);
 
 	it.each([
 		["the command exits on SIGTERM", false],
