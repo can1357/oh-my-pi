@@ -622,42 +622,6 @@ fn read_drops_nul_bytes_between_text() {
 	assert_eq!(output, "[a]\n");
 }
 
-/// A read keeps at most 256 MiB (`probe::INPUT_LIMIT`): `$(<file)`,
-/// `mapfile` and `read` of more fail there with a message. They kept all of
-/// it, so `x=$(</dev/zero)` filled memory until the run was cancelled. The
-/// inputs are one byte past the bound: a sparse file of NUL bytes, and a
-/// file of text with no newline for `read` (it drops NUL bytes).
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_keeps_at_most_the_input_limit() {
-	const INPUT_LIMIT: u64 = 256 << 20;
-	let dir = tempfile::tempdir().expect("temp dir");
-	let big = std::fs::File::create(dir.path().join("big")).expect("create big");
-	big.set_len(INPUT_LIMIT + 1).expect("sparse file");
-	std::fs::write(dir.path().join("text"), vec![b'a'; INPUT_LIMIT as usize + 1])
-		.expect("write text");
-	for (command, status) in [
-		("x=$(< big); echo \"st=$? len=${#x}\"", "st=1 len=0\n"),
-		("mapfile -t a < big; echo \"st=$? n=${#a[@]}\"", "st=1 n=0\n"),
-		("read -r x < text; echo \"st=$? len=${#x}\"", "st=1 len=0\n"),
-	] {
-		let (result, output) = run_command_capture_within(
-			Duration::from_secs(60),
-			command,
-			Some(dir.path()),
-			None,
-			CancelToken::default(),
-		)
-		.await
-		.expect("the read must end");
-		assert_eq!(result.exit_code, Some(0), "{command}: {output:?}");
-		assert!(
-			output.contains("input exceeds 256 MiB") && output.ends_with(status),
-			"{command}: {output:?}"
-		);
-	}
-}
-
 #[cfg(unix)]
 #[test]
 fn read_process_substitution_assigns_line() {

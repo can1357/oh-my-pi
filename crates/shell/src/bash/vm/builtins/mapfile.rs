@@ -57,7 +57,7 @@ impl Spec<'_> {
 /// What one run of `mapfile` stores, as `(line number, line)` with lines
 /// numbered from 1 after the skipped ones, and the line whose callback is
 /// due: the next run stores it. `too_large`: the input went past
-/// `probe::INPUT_LIMIT`, with the message; nothing more is read.
+/// `EngineConfig::input_limit`, with the message; nothing more is read.
 struct Batch {
 	lines:     Vec<(u64, BString)>,
 	callback:  Option<(u64, BString)>,
