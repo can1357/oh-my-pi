@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Ctrl+Z no longer suspends omp at once while a turn, subagents or background jobs are running. The first press names what is running, and a second press within 3 seconds suspends.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
