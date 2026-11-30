@@ -109,6 +109,7 @@ import {
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
+	replaceLiveMessages,
 	stripImagesFromMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
@@ -3220,8 +3221,7 @@ export class SessionMaintenance {
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {
 		const compactedMessages = this.#host.agent.state.messages;
 		if (compactedMessages === activeMessages) return;
-		activeMessages.splice(0, activeMessages.length, ...compactedMessages);
-		invalidateConvertToLlmArrayCache(activeMessages);
+		replaceLiveMessages(activeMessages, compactedMessages);
 	}
 
 	/**
