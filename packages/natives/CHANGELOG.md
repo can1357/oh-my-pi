@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `HighlightStream.preview()` highlights an unfinished line without advancing the stream.
+
 ### Changed
 
 - x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.

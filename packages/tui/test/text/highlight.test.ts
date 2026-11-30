@@ -49,6 +49,32 @@ describe("highlighting", () => {
 		expect(lines[1]!.some(span => span.s === "toolDiffRemoved")).toBe(true);
 	});
 
+	it("previews changed tails without consuming their lexical state", () => {
+		const prefix = "const x = 1;\n/* open\n";
+		for (const code of [
+			`${prefix}unfinished`,
+			`${prefix}ends */ const y = 2;`,
+			`${prefix}still open\nnext */`,
+			`${prefix}still open\nnext */\n`,
+			"const x = 1;\nconst unrelated = 3;\n",
+			prefix,
+		]) {
+			const fresh = new Highlighter("typescript");
+			const expected = [...fresh.push(code), ...fresh.finish()];
+			expect(highlightSpans(code, "typescript")).toEqual(expected);
+		}
+	});
+
+	it.each(["return 1;", "return 1;\n/* open\nstill open"])("keeps cached spans private: %s", code => {
+		const rows = highlightSpans(code, "typescript");
+		rows[0]![0]!.t = "changed";
+		rows[0]!.splice(1);
+		rows.pop();
+		const fresh = new Highlighter("typescript");
+		expect(highlightSpans(code, "typescript")).toEqual([...fresh.push(code), ...fresh.finish()]);
+		expect(highlightCode(code, "typescript", theme).map(line => Bun.stripANSI(line))).toEqual(code.split("\n"));
+	});
+
 	it("streams chunks to the same result as one call", () => {
 		const code = "const a = 1;\n/* multi\nline */\nlet b = `x\ny`;\n";
 		const whole = highlightSpans(code, "typescript");

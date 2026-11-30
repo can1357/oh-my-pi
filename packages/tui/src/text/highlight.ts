@@ -101,6 +101,11 @@ export function highlightSpans(code: string, lang: string | undefined): Highligh
 	if (lang === undefined || lang === "" || !nativeSupports(lang)) {
 		return code.split("\n").map(line => (line === "" ? [] : [{ t: line }]));
 	}
+	// Callers own the result, including individual spans.
+	return sourceRows(code, lang).map(line => line.map(span => ({ ...span })));
+}
+
+function uncachedSpans(code: string, lang: string): HighlightedLine[] {
 	const reader = new SpanReader();
 	reader.read(nativeHighlight(code, lang, SENTINELS));
 	return reader.takeAll();
@@ -148,6 +153,64 @@ function highlightCache(theme: HighlightingTheme): LRUCache<string, readonly str
 	return cache;
 }
 
+type SourceRows = readonly (readonly Readonly<TspSpan>[])[];
+
+const sourceLines = new LRUCache<string, SourceRows>({
+	max: HIGHLIGHT_CACHE_ENTRIES,
+	maxSize: HIGHLIGHT_CACHE_SIZE,
+	sizeCalculation: (rows, key) => HIGHLIGHT_ENTRY_OVERHEAD + key.length + 24 * rows[0]!.length,
+});
+
+interface SourceBlock {
+	text: string;
+	/** Everything consumed by the stream, ending at a newline. */
+	prefix: string;
+	stream: HighlightStream;
+	rows: SourceRows;
+}
+
+const sourceBlocks = new LRUCache<string, SourceBlock>({
+	max: 64,
+	maxSize: HIGHLIGHT_CACHE_SIZE,
+	sizeCalculation: ({ text, rows }, key) => {
+		let size = HIGHLIGHT_ENTRY_OVERHEAD + key.length + text.length;
+		for (const row of rows) size += 8 + 24 * row.length;
+		return size;
+	},
+});
+
+/** Theme-independent spans for a supported grammar. Only the open line is provisional. */
+function sourceRows(code: string, lang: string): SourceRows {
+	const firstBreak = code.indexOf("\n");
+	if (firstBreak < 0) {
+		const key = `${lang}\0${code}`;
+		const cached = sourceLines.get(key);
+		if (cached) return cached;
+		const rows = uncachedSpans(code, lang);
+		sourceLines.set(key, rows);
+		return rows;
+	}
+
+	// A literal terminal escape in the source can span a newline; decode it in one pass.
+	if (code.includes("\x1b")) return uncachedSpans(code, lang);
+	const key = `${lang}\0${code.slice(0, firstBreak)}`;
+	const cached = sourceBlocks.get(key);
+	if (cached?.text === code) return cached.rows;
+	// The first line locates a candidate. Verify the entire committed prefix before reusing its state.
+	const previous = cached && code.startsWith(cached.prefix) ? cached : undefined;
+	const stream = previous?.stream ?? new HighlightStream(lang, SENTINELS);
+	const start = previous?.prefix.length ?? 0;
+	const end = code.lastIndexOf("\n") + 1;
+	const reader = new SpanReader();
+	if (end > start) reader.read(stream.push(code.slice(start, end)));
+	if (end < code.length) reader.read(stream.preview(code.slice(end)));
+	const delta = reader.takeAll();
+	const rows = previous ? previous.rows.slice(0, -1) : delta;
+	if (previous) for (const row of delta) rows.push(row);
+	sourceBlocks.set(key, { text: code, prefix: code.slice(0, end), stream, rows });
+	return rows;
+}
+
 /** `code` highlighted for a terminal: one styled string per line (plain lines for unknown languages). */
 export function highlightCode(code: string, lang: string | undefined, theme: Theme): string[] {
 	if (lang === undefined || lang === "" || !nativeSupports(lang)) return code.split("\n");
@@ -155,7 +218,7 @@ export function highlightCode(code: string, lang: string | undefined, theme: The
 	const key = `${lang}\0${code}`;
 	let rows = cache.get(key);
 	if (!rows) {
-		rows = highlightSpans(code, lang).map(line => renderSpans(line, theme));
+		rows = sourceRows(code, lang).map(line => renderSpans(line, theme));
 		cache.set(key, rows);
 	}
 	// A fresh array: callers append to it.
