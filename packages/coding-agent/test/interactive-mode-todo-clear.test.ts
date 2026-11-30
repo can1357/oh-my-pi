@@ -6,7 +6,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
 import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
-import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgTasksTodoClearDelay, cfgTodoSticky } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -398,6 +398,15 @@ describe("InteractiveMode todo HUD", () => {
 		await mode.handleTodoCommand("collapse");
 		expect(render()).not.toContain("Task 8");
 		expect(render()).toContain("3 more todos");
+	});
+
+	it("warns instead of expanding the HUD while todo.sticky is off", () => {
+		mode.setTodos(todos("Implementation", { "Wire it up": "in_progress" }));
+		cfgTodoSticky.override(session.settings, false);
+
+		mode.setTodoExpanded(true);
+		expect(mode.todoExpanded).toBe(false);
+		expect(customEntries("todo_hud_state")).toHaveLength(0);
 	});
 
 	describe("compact todo for small terminal height (< 18 rows)", () => {

@@ -373,6 +373,7 @@ import {
 	cfgRatchetEnabled,
 	cfgReadToolResultPreview,
 	cfgTasksTodoClearDelay,
+	cfgTodoSticky,
 } from "../tools/settings";
 import { cfgTaskShowResolvedModelBadge, cfgWorktreeOnExit, cfgWorktreeOnStart } from "../task/settings";
 import { cfgMcpRenderMarkdownResults } from "../mcp/settings";
@@ -493,6 +494,7 @@ const cfgLiveUiSettings = combine({
 	"tui.vimStartMode": cfgTuiVimStartMode,
 	"display.pinnedAgents": cfgDisplayPinnedAgents,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
+	"todo.sticky": cfgTodoSticky,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
@@ -3366,6 +3368,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		if (any("display.subagentLivePreview")) this.#renderSubagentList();
+		if (any("todo.sticky")) this.#renderTodoList();
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||
@@ -3930,6 +3933,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/** `todo.sticky`: whether the plan is pinned in the dock (off leaves it in the transcript only). */
+	#todoHudSticky(): boolean {
+		return cfgTodoSticky.get((this.#todoPhasesOwner ?? this.session).settings);
+	}
+
 	#renderTodoList(): void {
 		const descriptions = this.#getActiveSubagentDescriptions();
 		this.#todoHudSubagentKey = descriptions.join("\n");
@@ -3937,7 +3945,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		batch(() => {
 			todo.phases.set(this.todoPhases);
 			todo.expanded.set(this.todoExpanded);
-			todo.hidden.set(this.#todoHudHidden);
+			todo.hidden.set(this.#todoHudHidden || !this.#todoHudSticky());
 			todo.descriptions.set(descriptions);
 		});
 		setActiveTodoDescriptions(descriptions);
@@ -7498,6 +7506,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	setTodoExpanded(expanded: boolean): void {
+		if (expanded && !this.#todoHudSticky()) {
+			this.showWarning("Todo HUD is unpinned (todo.sticky is off); expand has nothing to show.");
+			return;
+		}
 		this.todoExpanded = expanded;
 		if (expanded) {
 			const owner = this.#todoPhasesOwner ?? this.viewSession;

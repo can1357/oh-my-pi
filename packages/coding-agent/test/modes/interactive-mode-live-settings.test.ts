@@ -20,6 +20,7 @@ import {
 	cfgSymbolPreset,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTodoSticky } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 describe("InteractiveMode live settings", () => {
 	let tempDir: TempDir;
@@ -94,6 +95,19 @@ describe("InteractiveMode live settings", () => {
 		expect(effective.leftSegments).toEqual(["time", "model"]);
 		expect(effective.contextLine).toBe("off");
 		expect(mode.hideThinkingBlock).toBe(true);
+	});
+
+	it("unpins and re-pins the todo HUD when todo.sticky changes outside the settings panel", async () => {
+		mode.setTodos([{ name: "Implementation", tasks: [{ content: "Wire it up", status: "in_progress" }] }]);
+		expect(mode.hud.todo.window()).toBeDefined();
+
+		cfgTodoSticky.set(session.settings, false);
+		await Promise.resolve();
+		expect(mode.hud.todo.window()).toBeUndefined();
+
+		cfgTodoSticky.set(session.settings, true);
+		await Promise.resolve();
+		expect(mode.hud.todo.window()).toBeDefined();
 	});
 
 	it("invalidates the idle checkout on both child discovery transitions", async () => {
