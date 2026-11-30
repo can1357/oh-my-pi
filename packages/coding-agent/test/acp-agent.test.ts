@@ -872,14 +872,17 @@ describe("ACP agent", () => {
 	});
 
 	it("plan-proposal handler approves and notes autosave failure without the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession({
-			elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
-		}, async harness => {
-			const blocker = path.join(harness.cwdA, "blocker");
-			await Bun.write(blocker, "x");
-			cfgPlanAutosave.set(Settings.instance, true);
-			cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
-		});
+		const { harness, session, writePlan } = await openPlanSession(
+			{
+				elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+			},
+			async harness => {
+				const blocker = path.join(harness.cwdA, "blocker");
+				await Bun.write(blocker, "x");
+				cfgPlanAutosave.set(Settings.instance, true);
+				cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
+			},
+		);
 		await writePlan("words-counter-plan.md");
 		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
 
