@@ -565,6 +565,32 @@ async fn collect_filter_rewrites_kept_entries() {
 	assert_eq!(got.len(), 2);
 }
 
+/// A collect holds memory for the entries it keeps, not for every entry it
+/// walks past (#21050).
+#[tokio::test(flavor = "multi_thread")]
+async fn collect_holds_no_path_the_filter_rejects() {
+	// Rejected paths that would fill two arena chunks if held.
+	let filler = "x".repeat(200);
+	let names: Vec<String> = (0..2 * arena::CHUNK / filler.len())
+		.map(|n| format!("d/{n}{filler}"))
+		.collect();
+	let mut specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	specs.push("d/needle");
+	let tmp = make_tree("rejected-paths", &specs);
+	let got = collect(&Fs::native(), tmp.path(), &Options::default(), true, |_, entry| {
+		if entry.path.ends_with(b"needle") {
+			Action::Continue
+		} else {
+			Action::Skip
+		}
+	})
+	.await
+	.expect("collect");
+	assert_eq!(got.iter().map(|entry| lossy(&entry)).collect::<Vec<_>>(), ["d/needle"]);
+	let most = got._arenas.iter().map(arena::seam::chunks).max();
+	assert!(most <= Some(1), "an arena holds {most:?} chunks: rejected paths were kept");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_detail_reports_sizes_and_mtimes() {
 	let tmp = make_tree("full", &["dir/five=12345", "empty="]);
