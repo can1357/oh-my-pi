@@ -11,6 +11,8 @@ import { cfgModelToolCallLoopGuardThreshold } from "@oh-my-pi/pi-coding-agent/se
 import { toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession tool-call loop guard", () => {
+	// The session a cell's bridge calls reach: each test sets it once its session exists.
+	let current: AgentSession | undefined;
 	const harness = useSessionHarness();
 	beforeAll(() => harness.authStorage.keys.setRuntime("openai", "openai-test-key"));
 
@@ -39,8 +41,12 @@ describe("AgentSession tool-call loop guard", () => {
 	function cellSessionFor(session: () => AgentSession, tools: readonly AgentTool[] = [lookupTool]): ToolSession {
 		return {
 			getToolByName: (name: string) => tools.find(tool => tool.name === name),
-			recordCellToolCall: (call: ToolCall, result: AgentToolResult | undefined, modelStarted: boolean) =>
-				session().recordCellToolCall(call, result, modelStarted),
+			recordCellToolCall: (
+				call: ToolCall,
+				result: AgentToolResult | undefined,
+				modelStarted: boolean,
+				unresolved: boolean,
+			) => session().recordCellToolCall(call, result, modelStarted, unresolved),
 		} as unknown as ToolSession;
 	}
 
@@ -89,7 +95,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("redirects a call that a cell repeats through the eval bridge", async () => {
-		let current: AgentSession | undefined;
 		const cellSession = cellSessionFor(() => current!);
 		const cellTool: AgentTool = {
 			name: "run_cell",
@@ -99,7 +104,7 @@ describe("AgentSession tool-call loop guard", () => {
 			execute: async () => {
 				// A cell that loops over one failing call. Each bridged call reports to the loop guard through the eval bridge.
 				for (let index = 0; index < 5; index++) {
-					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession, parentToolCallId: "tc-cell" });
 				}
 				return { content: [{ type: "text" as const, text: "5 calls failed" }] };
 			},
@@ -138,7 +143,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("does not redirect a repeat a cell made outside a model turn", async () => {
-		let current: AgentSession | undefined;
 		const cellSession = cellSessionFor(() => current!);
 		const mock = createMockModel({ provider: "openai", responses: [{ content: ["Done."] }] });
 		const { session, settings } = harness.create({
@@ -213,7 +217,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("redirects a cell loop whose repeats span model turns", async () => {
-		let current: AgentSession | undefined;
 		const cellSession = cellSessionFor(() => current!);
 		const cellTool: AgentTool = {
 			name: "run_cell",
@@ -222,7 +225,7 @@ describe("AgentSession tool-call loop guard", () => {
 			parameters: type({ "code?": "string" }),
 			execute: async () => {
 				for (let index = 0; index < 2; index++) {
-					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession, parentToolCallId: "tc-cell" });
 				}
 				return { content: [{ type: "text" as const, text: "2 calls failed" }] };
 			},
@@ -264,7 +267,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("applies a threshold changed mid-turn to the cell's next call", async () => {
-		let current: AgentSession | undefined;
 		const cellSession = cellSessionFor(() => current!);
 		const cellTool: AgentTool = {
 			name: "run_cell",
@@ -273,11 +275,11 @@ describe("AgentSession tool-call loop guard", () => {
 			parameters: type({ "code?": "string" }),
 			execute: async () => {
 				for (let index = 0; index < 2; index++) {
-					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession, parentToolCallId: "tc-cell" });
 				}
 				cfgModelToolCallLoopGuardThreshold.set(current!.settings, 2);
 				for (let index = 0; index < 2; index++) {
-					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession, parentToolCallId: "tc-cell" });
 				}
 				return { content: [{ type: "text" as const, text: "4 calls failed" }] };
 			},
@@ -311,7 +313,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("redirects a cell repeat made after its model turn ended", async () => {
-		let current: AgentSession | undefined;
 		const cellSession = cellSessionFor(() => current!);
 		let release!: () => void;
 		const gate = new Promise<void>(resolve => {
@@ -370,7 +371,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("reports a cyclic cell argument as the tool's refusal and still counts the repeats", async () => {
-		let current: AgentSession | undefined;
 		const errors: string[] = [];
 		const echo: AgentTool = {
 			name: "echo",
@@ -386,11 +386,12 @@ describe("AgentSession tool-call loop guard", () => {
 			description: "Mock cell tool that passes a cyclic object to echo",
 			parameters: type({ "code?": "string" }),
 			execute: async () => {
-				const cyclic: Record<string, unknown> = {};
+				// A null prototype makes `String` throw, the failure that used to replace the refusal.
+				const cyclic: Record<string, unknown> = Object.create(null);
 				cyclic.self = cyclic;
 				for (let index = 0; index < 3; index++) {
 					try {
-						await callSessionTool("echo", { value: cyclic }, { session: cellSession });
+						await callSessionTool("echo", { value: cyclic }, { session: cellSession, parentToolCallId: "tc-cell" });
 					} catch (error) {
 						errors.push(error instanceof Error ? error.message : String(error));
 					}
@@ -425,8 +426,49 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
 	});
 
+	it("redirects a cell whose calls name tools that do not exist as a streak of unresolved calls", async () => {
+		const cellSession = cellSessionFor(() => current!, []);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that calls tools that do not exist",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (const name of ["wri", "ed", "pach"]) {
+					try {
+						await callSessionTool(name, { path: "a.txt" }, { session: cellSession, parentToolCallId: "tc-cell" });
+					} catch {
+						// Each refusal is the expected outcome; the guard's count is what this test reads.
+					}
+				}
+				return { content: [{ type: "text" as const, text: "3 attempts" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Done."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tools that do not exist");
+	});
+
 	it("runs a cell call whose arguments are not JSON once, without failing it", async () => {
-		let current: AgentSession | undefined;
 		let executions = 0;
 		const echo: AgentTool = {
 			name: "echo",
@@ -446,7 +488,7 @@ describe("AgentSession tool-call loop guard", () => {
 			parameters: type({ "code?": "string" }),
 			execute: async () => {
 				for (let index = 0; index < 3; index++) {
-					await callSessionTool("echo", { value: 5n }, { session: cellSession });
+					await callSessionTool("echo", { value: 5n }, { session: cellSession, parentToolCallId: "tc-cell" });
 				}
 				return { content: [{ type: "text" as const, text: "3 echoes" }] };
 			},
@@ -477,7 +519,6 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it("counts a cell call that names no tool", async () => {
-		let current: AgentSession | undefined;
 		const cellSession = cellSessionFor(() => current!, []);
 		const cellTool: AgentTool = {
 			name: "run_cell",
@@ -487,7 +528,7 @@ describe("AgentSession tool-call loop guard", () => {
 			execute: async () => {
 				for (let index = 0; index < 3; index++) {
 					try {
-						await callSessionTool("nosuch", { op: "done" }, { session: cellSession });
+						await callSessionTool("nosuch", { op: "done" }, { session: cellSession, parentToolCallId: "tc-cell" });
 					} catch {
 						// The bridge reports the unknown tool to the script; the loop guard still counts the attempt.
 					}
