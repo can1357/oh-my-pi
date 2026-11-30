@@ -25,6 +25,7 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
+import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { AgentTelemetryConfig } from "./telemetry";
 
@@ -198,9 +199,72 @@ export interface SteeringQueueState {
 }
 
 /**
+ * Tool-call dispatch and dialect options shared by `AgentOptions` and {@link AgentLoopConfig},
+ * so the agent forwards one declared set of fields to its loop.
+ */
+export interface AgentToolCallingOptions {
+	/**
+	 * Optional transform applied to tool call arguments before execution.
+	 * Use for deobfuscating secrets or rewriting arguments.
+	 */
+	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	/**
+	 * Opt-in speculative execution for finalized, discard-safe tool calls.
+	 *
+	 * Candidates remain invisible until ordinary dispatch commits their result.
+	 */
+	speculativeToolExecution?: SpeculativeToolExecutionConfig;
+	/**
+	 * Resolve a tool call whose name matched no advertised tool (including
+	 * `customWireName` aliases). Lets hosts route calls to tools they expose
+	 * through a side transport (e.g. mounted tool commands run through `bash`)
+	 * instead of failing with "Tool not found". Returning `undefined` keeps the failure.
+	 *
+	 * `advertised` is the very snapshot exact-name dispatch just searched — the
+	 * set offered to THIS request. A host must resolve against it rather than
+	 * its own live tool state: an MCP `tools/list_changed` mid-stream reassigns
+	 * the agent's tools, so live state can hold a roster the model never saw,
+	 * and a name-recovering host would dispatch a tool this request never
+	 * advertised while exact dispatch still answered from the snapshot.
+	 */
+	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
+	/**
+	 * Names reachable through {@link resolveFallbackTool} but absent from the
+	 * advertised set (e.g. mounted tool commands run through `bash`). Consulted
+	 * only to name a plausible target when a call misses, so a mis-transcribed
+	 * command name is recoverable; never a dispatch source.
+	 */
+	suggestFallbackToolNames?: () => Iterable<string>;
+
+	/**
+	 * Enable intent tracing for tool calls.
+	 * When enabled, the harness injects a `string` field into tool schemas sent to the model,
+	 * then strips from arguments before executing tools.
+	 */
+	intentTracing?: boolean;
+	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
+	intentDescription?: string;
+	/**
+	 * Strip tool descriptions (top-level + nested schema annotations) from the
+	 * provider-bound tool specs. Use when the full catalog is rendered into the
+	 * system prompt instead, so descriptions are not duplicated on the wire.
+	 */
+	pruneToolDescriptions?: boolean;
+	/**
+	 * Owned tool calling dialect.
+	 *
+	 * Undefined keeps provider-native tool calling. A dialect value sends no
+	 * native `tools`, forces `toolChoice` off, appends that dialect's tool catalog
+	 * instructions, re-encodes prior tool calls/results as text, and parses the
+	 * model's text output back into canonical `toolCall` blocks.
+	 */
+	dialect?: Dialect;
+}
+
+/**
  * Configuration for the agent loop.
  */
-export interface AgentLoopConfig extends SimpleStreamOptions {
+export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
@@ -289,6 +353,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
+
+	/** A fork's owner-worded tool descriptions; see {@link InheritedToolDescriptions}. */
+	inheritedToolDescriptions?: InheritedToolDescriptions;
 
 	/**
 	 * Resolves the API key or resolver for the current model before each LLM call.
@@ -461,62 +528,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 
-	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
-	 */
-	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
-	/**
-	 * Opt-in speculative execution for finalized, discard-safe tool calls.
-	 *
-	 * Candidates remain invisible until ordinary dispatch commits their result.
-	 */
-	speculativeToolExecution?: SpeculativeToolExecutionConfig;
-	/**
-	 * Resolve a tool call whose name matched no advertised tool (including
-	 * `customWireName` aliases). Lets hosts route calls to tools they expose
-	 * through a side transport (e.g. mounted tool commands run through `bash`)
-	 * instead of failing with "Tool not found". Returning `undefined` keeps the failure.
-	 *
-	 * `advertised` is the very snapshot exact-name dispatch just searched — the
-	 * set offered to THIS request. A host must resolve against it rather than
-	 * its own live tool state: an MCP `tools/list_changed` mid-stream reassigns
-	 * the agent's tools, so live state can hold a roster the model never saw,
-	 * and a name-recovering host would dispatch a tool this request never
-	 * advertised while exact dispatch still answered from the snapshot.
-	 */
-	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
-	/**
-	 * Names reachable through {@link resolveFallbackTool} but absent from the
-	 * advertised set (e.g. mounted tool commands run through `bash`). Consulted
-	 * only to name a plausible target when a call misses, so a mis-transcribed
-	 * command name is recoverable; never a dispatch source.
-	 */
-	suggestFallbackToolNames?: () => Iterable<string>;
-
-	/**
-	 * Enable intent tracing for tool calls.
-	 * When enabled, the harness injects a `string` field into tool schemas sent to the model,
-	 * then strips from arguments before executing tools.
-	 */
-	intentTracing?: boolean;
-	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
-	intentDescription?: string;
-	/**
-	 * Strip tool descriptions (top-level + nested schema annotations) from the
-	 * provider-bound tool specs. Use when the full catalog is rendered into the
-	 * system prompt instead, so descriptions are not duplicated on the wire.
-	 */
-	pruneToolDescriptions?: boolean;
-	/**
-	 * Owned tool calling dialect.
-	 *
-	 * Undefined keeps provider-native tool calling. A dialect value sends no
-	 * native `tools`, forces `toolChoice` off, appends that dialect's tool catalog
-	 * instructions, re-encodes prior tool calls/results as text, and parses the
-	 * model's text output back into canonical `toolCall` blocks.
-	 */
-	dialect?: Dialect;
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
 	 * being requested. Authoritative when set: its return value (including

@@ -1,12 +1,7 @@
 /**
- * Activity views of the `archive` prelude: tool calls, regex matches over
- * transcript text, call counts, and one transcript's records.
- *
- * This module picks the transcripts in scope from file metadata alone (the
- * project's session directory, modification and creation times within the
- * window, and, with `subagents`, the subagent transcripts of those sessions);
- * the native scanner (`transcriptCalls` and friends in pi-natives) reads them
- * in parallel off the JS thread and filters records by time, tool, and regex.
+ * Activity views of the `archive` prelude: tool calls, regex matches over transcript text, call counts, and one
+ * transcript's records. Transcripts in scope are picked from file metadata alone; the native scanner (pi-natives)
+ * reads them in parallel off the JS thread and filters records by time, tool, and regex.
  */
 import * as fs from "node:fs";
 import {
@@ -14,9 +9,9 @@ import {
 	type TranscriptFile,
 	type TranscriptHeader,
 	type TranscriptRecord,
-	TranscriptRecordKind,
+	type TranscriptRecordKind,
 	type TranscriptRegexFlags,
-	TranscriptSource,
+	type TranscriptSource,
 	TranscriptStatsKey,
 	transcriptCalls,
 	transcriptGrep,
@@ -32,7 +27,7 @@ import { listSubSessionFiles } from "../session/sub-sessions";
 import type { TimeWindow } from "../session/time-window";
 import { parseCallArgs, type TranscriptKind } from "../session/transcript-view";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
-import { type ArchiveScope, type ArchiveView, ago, resolveSessionFile, scopeLabel, shortId } from "./archive";
+import { type ArchiveScope, type ArchiveView, ago, listing, resolveSessionFile, scopeLabel, shortId } from "./archive";
 
 /** Text a `grep` searches: a message's text, or a tool call's arguments or result. */
 export type GrepSource = "user" | "assistant" | "thinking" | "args" | "result";
@@ -43,10 +38,9 @@ export type ArchiveStatsKey = "tool" | "day" | "model" | "version" | "project" |
 export interface ArchiveOrigin {
 	/** Id of the top-level session. */
 	session: string;
-	/** Slash-joined subagent id within the session ("Scout", "Scout/Helper"); `null` for the session itself. */
+	/** Slash-joined subagent id within the session ("Scout/Helper"); `null` for the session itself. */
 	agent: string | null;
 	project: string;
-	/** Transcript JSONL file; pass it to `archive.messages`. */
 	file: string;
 }
 
@@ -57,17 +51,13 @@ export interface ArchiveCall extends ArchiveOrigin {
 	entry: string | null;
 	callId: string;
 	tool: string;
-	/** Arguments; strings longer than 4,000 characters keep their first and last 2,000. */
 	args: Record<string, unknown>;
-	/** Result text; longer than 1,000 characters keeps its first and last 500. `null` until the result exists. */
+	/** `null` until the result exists. */
 	result: string | null;
-	/** Characters of the whole result. */
 	resultChars: number | null;
 	isError: boolean | null;
-	/** The last 4,000 characters of the thinking and reply before the call. */
 	reasoning: string | null;
 	model: string | null;
-	/** omp version that recorded the call. */
 	version: string | null;
 }
 
@@ -76,18 +66,15 @@ export interface ArchiveGrepHit extends ArchiveOrigin {
 	at: string | null;
 	entry: string | null;
 	source: TranscriptSource;
-	/** Tool whose arguments or result matched. */
 	tool: string | null;
 	callId: string | null;
 	/** Snippet around the match. */
 	text: string;
-	/** The matched text. */
 	match: string;
 }
 
-/** Calls counted under one key. */
+/** Calls counted under one key (`null` when unknown). */
 export interface ArchiveStat {
-	/** Tool, local day (`YYYY-MM-DD`), model, version, project path, or session id; `null` when unknown. */
 	key: string | null;
 	calls: number;
 	errors: number;
@@ -106,59 +93,34 @@ export interface ArchiveMessage {
 	isError: boolean | null;
 }
 
-/** An activity view's scope: an {@link ArchiveScope}, plus the subagent transcripts of its sessions when `subagents`. */
+/** An {@link ArchiveScope}, plus the subagent transcripts of its sessions when `subagents`. */
 export interface ActivityScope extends ArchiveScope {
 	subagents: boolean;
 }
 
-/** Regex flags of an activity view: the grep tool's dialect. */
-export type ActivityFlags = TranscriptRegexFlags;
-
-/** Which tool calls count; omitted fields match every call. */
-export type ActivityCallFilter = TranscriptCallFilter;
+/** What {@link readTranscript} reads of one transcript: the newest `limit` records of `kinds` (all when omitted). */
+export interface TranscriptReadOptions {
+	kinds?: readonly TranscriptKind[];
+	window?: TimeWindow;
+	limit: number;
+	signal?: AbortSignal;
+}
 
 /** The transcripts a view reads, in scanner order, with where each came from. */
 interface Transcripts {
 	files: TranscriptFile[];
-	origins: TranscriptOrigin[];
-}
-
-/** Where a scanned transcript came from, before its header is read. */
-interface TranscriptOrigin {
-	/** Session id from the file name; the scanner's header fills it in when the name holds none. */
-	session: string | undefined;
-	agent: string | null;
-	/** Index of the top-level session's transcript in {@link Transcripts.files}. */
-	main: number;
+	origins: { session: string | undefined; agent: string | null; main: number }[];
 }
 
 /** Most records a listing prints; records always hold every one. */
 const LISTED_RECORDS = 30;
-/** Display width of a listing's text previews. */
 const PREVIEW_WIDTH = 160;
-/** Session directories read at once while listing subagent transcripts. */
 const SUBAGENT_LISTING_CONCURRENCY = 32;
-
-const SOURCE: Record<GrepSource, TranscriptSource> = {
-	user: TranscriptSource.User,
-	assistant: TranscriptSource.Assistant,
-	thinking: TranscriptSource.Thinking,
-	args: TranscriptSource.Args,
-	result: TranscriptSource.Result,
-};
-
-const RECORD_KIND: Record<TranscriptKind, TranscriptRecordKind> = {
-	user: TranscriptRecordKind.User,
-	assistant: TranscriptRecordKind.Assistant,
-	thinking: TranscriptRecordKind.Thinking,
-	call: TranscriptRecordKind.Call,
-	result: TranscriptRecordKind.Result,
-};
 
 /** The newest `scope.limit` tool calls in scope matching `filter`. */
 export async function archiveCalls(
-	filter: ActivityCallFilter,
-	flags: ActivityFlags,
+	filter: TranscriptCallFilter,
+	flags: TranscriptRegexFlags,
 	scope: ActivityScope,
 	signal?: AbortSignal,
 ): Promise<ArchiveView<ArchiveCall[]>> {
@@ -179,21 +141,27 @@ export async function archiveCalls(
 		model: call.model ?? null,
 		version: call.version ?? null,
 	}));
-	const lines =
-		calls.length === 0 ? [`No tool calls ${scopeLabel(scope)}.`] : [`Tool calls ${scopeLabel(scope)}, newest first:`];
-	for (const call of calls.slice(0, LISTED_RECORDS)) {
-		const facts = [originLabel(call, scope), call.at ? ago(call.at) : "undated", call.tool];
-		if (call.isError) facts.push("error");
-		lines.push(`- ${facts.join(" · ")}`, `  ${previewLine(primaryArgument(call.args), PREVIEW_WIDTH)}`);
-		if (call.result !== null) lines.push(`  → ${previewLine(call.result, PREVIEW_WIDTH)}`);
-	}
-	return { text: finish(lines, calls.length), records: calls };
+	const label = scopeLabel(scope);
+	const text = listing(
+		calls,
+		`No tool calls ${label}.`,
+		`Tool calls ${label}, newest first:`,
+		call => {
+			const facts = [originLabel(call, scope), call.at ? ago(call.at) : "undated", call.tool];
+			if (call.isError) facts.push("error");
+			const lines = [`- ${facts.join(" · ")}`, `  ${previewLine(primaryArgument(call.args), PREVIEW_WIDTH)}`];
+			if (call.result !== null) lines.push(`  → ${previewLine(call.result, PREVIEW_WIDTH)}`);
+			return lines;
+		},
+		LISTED_RECORDS,
+	);
+	return { text, records: calls };
 }
 
 /** The newest `scope.limit` matches of `pattern` in `sources` in scope; `tools` narrows the argument and result sources. */
 export async function archiveGrep(
 	pattern: string,
-	flags: ActivityFlags,
+	flags: TranscriptRegexFlags,
 	options: { sources: readonly GrepSource[]; tools?: string[] },
 	scope: ActivityScope,
 	signal?: AbortSignal,
@@ -204,7 +172,8 @@ export async function archiveGrep(
 		...scope.window,
 		pattern,
 		flags,
-		sources: options.sources.map(source => SOURCE[source]),
+		// The native string enum's values are these names.
+		sources: options.sources as readonly string[] as TranscriptSource[],
 		tools: options.tools,
 		limit: scope.limit,
 		signal,
@@ -221,46 +190,44 @@ export async function archiveGrep(
 		match: hit.matched,
 	}));
 	const subject = `of ${JSON.stringify(pattern)} ${scopeLabel(scope)}`;
-	const lines = hits.length === 0 ? [`No matches ${subject}.`] : [`Matches ${subject}, newest first:`];
-	for (const hit of hits.slice(0, LISTED_RECORDS)) {
-		const where = hit.tool ? `${hit.source} of ${hit.tool}` : hit.source;
-		const facts = [originLabel(hit, scope), hit.at ? ago(hit.at) : "undated", where];
-		lines.push(`- ${facts.join(" · ")}`, `  ${previewLine(hit.text, PREVIEW_WIDTH)}`);
-	}
-	return { text: finish(lines, hits.length), records: hits };
+	const text = listing(
+		hits,
+		`No matches ${subject}.`,
+		`Matches ${subject}, newest first:`,
+		hit => {
+			const where = hit.tool ? `${hit.source} of ${hit.tool}` : hit.source;
+			const facts = [originLabel(hit, scope), hit.at ? ago(hit.at) : "undated", where];
+			return [`- ${facts.join(" · ")}`, `  ${previewLine(hit.text, PREVIEW_WIDTH)}`];
+		},
+		LISTED_RECORDS,
+	);
+	return { text, records: hits };
 }
 
 /** Tool calls in scope matching `filter`, counted by `by`: most calls first, days newest first; the top `scope.limit` keys. */
 export async function archiveStats(
 	by: ArchiveStatsKey,
-	filter: ActivityCallFilter,
-	flags: ActivityFlags,
+	filter: TranscriptCallFilter,
+	flags: TranscriptRegexFlags,
 	scope: ActivityScope,
 	signal?: AbortSignal,
 ): Promise<ArchiveView<ArchiveStat[]>> {
 	const transcripts = await transcriptsInScope(scope);
-	const perTranscript: Record<ArchiveStatsKey, TranscriptStatsKey> = {
-		tool: TranscriptStatsKey.Tool,
-		day: TranscriptStatsKey.Day,
-		model: TranscriptStatsKey.Model,
-		version: TranscriptStatsKey.Version,
-		project: TranscriptStatsKey.PerTranscript,
-		session: TranscriptStatsKey.PerTranscript,
-	};
+	const perOrigin = by === "project" || by === "session";
 	const found = await transcriptStats({
 		...transcripts,
 		...scope.window,
 		filter,
 		flags,
-		by: perTranscript[by],
+		// The native string enum's values are these names; projects and sessions are counted per transcript here.
+		by: perOrigin ? TranscriptStatsKey.PerTranscript : (by as string as TranscriptStatsKey),
 		signal,
 	});
 	const origin = originOf(transcripts, found.headers, scope);
 	const buckets = new Map<string | null, ArchiveStat>();
+	const totals = { calls: 0, errors: 0 };
 	for (const counted of found.stats) {
-		let key = counted.key ?? null;
-		if (by === "project") key = origin(counted.file).project;
-		else if (by === "session") key = origin(counted.file).session;
+		const key = perOrigin ? origin(counted.file)[by] : (counted.key ?? null);
 		let bucket = buckets.get(key);
 		if (!bucket) {
 			bucket = { key, calls: 0, errors: 0 };
@@ -268,32 +235,32 @@ export async function archiveStats(
 		}
 		bucket.calls += counted.calls;
 		bucket.errors += counted.errors;
+		totals.calls += counted.calls;
+		totals.errors += counted.errors;
 	}
 	const all = [...buckets.values()];
 	if (by === "day") all.sort((a, b) => (b.key ?? "").localeCompare(a.key ?? ""));
 	else all.sort((a, b) => b.calls - a.calls);
 	const records = all.slice(0, scope.limit);
-	const totals = { calls: 0, errors: 0 };
-	for (const stat of all) {
-		totals.calls += stat.calls;
-		totals.errors += stat.errors;
-	}
-	const lines =
-		records.length === 0
-			? [`No tool calls ${scopeLabel(scope)}.`]
-			: [`Tool calls by ${by} ${scopeLabel(scope)}: ${countLabel(totals)}`];
-	for (const stat of records.slice(0, LISTED_RECORDS)) {
-		let key = stat.key ?? "(unknown)";
-		if (stat.key !== null && by === "project") key = shortenPath(stat.key);
-		else if (stat.key !== null && by === "session") key = shortId(stat.key);
-		lines.push(`- ${key} · ${countLabel(stat)}`);
-	}
-	return { text: finish(lines, records.length), records };
+	const label = scopeLabel(scope);
+	const text = listing(
+		records,
+		`No tool calls ${label}.`,
+		`Tool calls by ${by} ${label}: ${countLabel(totals)}`,
+		stat => {
+			let key = stat.key ?? "(unknown)";
+			if (stat.key !== null && by === "project") key = shortenPath(stat.key);
+			else if (stat.key !== null && by === "session") key = shortId(stat.key);
+			return [`- ${key} · ${countLabel(stat)}`];
+		},
+		LISTED_RECORDS,
+	);
+	return { text, records };
 }
 
 /**
- * The newest `limit` records of `kinds` in one transcript, whole, oldest
- * first: a session by id prefix, or any transcript file (subagents included).
+ * The newest `limit` records of `kinds` in one transcript, whole, oldest first: a session by id prefix, or any
+ * transcript file (subagents included).
  *
  * @throws {ToolError} when no session or several match, or the file is not readable.
  */
@@ -328,20 +295,9 @@ export async function archiveMessages(
 	return { text: lines.join("\n"), records };
 }
 
-/** What {@link readTranscript} reads of one transcript. */
-export interface TranscriptReadOptions {
-	/** Kinds kept; all when omitted. */
-	kinds?: readonly TranscriptKind[];
-	window?: TimeWindow;
-	/** Newest records kept at most. */
-	limit: number;
-	signal?: AbortSignal;
-}
-
 /**
- * The newest `limit` records of one transcript, oldest first, with the file
- * they came from: a session by id prefix, or any transcript file. Backs
- * `archive.messages` and `archive.transcript`.
+ * The newest `limit` records of one transcript, oldest first, with the file they came from: a session by id prefix,
+ * or any transcript file.
  *
  * @throws {ToolError} when no session or several match, or the file is not readable.
  */
@@ -358,7 +314,8 @@ export async function readTranscript(
 	}
 	const records = await transcriptMessages({
 		path: file,
-		kinds: options.kinds?.map(kind => RECORD_KIND[kind]),
+		// The native string enum's values are these names.
+		kinds: options.kinds as readonly string[] as TranscriptRecordKind[] | undefined,
 		...options.window,
 		limit: options.limit,
 		signal: options.signal,
@@ -367,11 +324,9 @@ export async function readTranscript(
 }
 
 /**
- * The transcripts in scope, from file metadata only: top-level session files
- * of the project (every project when `cwd` is undefined) written since the
- * window opened and created before it closed, plus, with `subagents`, the
- * subagent transcripts of those sessions written since it opened. The scanner
- * filters each record by its own time.
+ * The transcripts in scope, from file metadata only: top-level session files of the project written since the window
+ * opened and created before it closed, plus, with `subagents`, their subagent transcripts written since it opened.
+ * The scanner filters each record by its own time.
  */
 async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
 	const since = scope.window?.since;
@@ -405,19 +360,18 @@ async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
 			if (result) logger.debug("Subagent transcripts not listed", { error: String(result.reason) });
 			continue;
 		}
-		const main = mains[index];
+		const main = mains[index].index;
 		for (const { file, agent } of result.value) {
 			transcripts.files.push(file);
-			transcripts.origins.push({ session: transcripts.origins[main.index].session, agent, main: main.index });
+			transcripts.origins.push({ session: transcripts.origins[main].session, agent, main });
 		}
 	}
 	return transcripts;
 }
 
 /**
- * Resolves a scanned file index to its origin. The project is the top-level
- * session's working directory (a subagent may run in a worktree of its own),
- * else the transcript's own, else the scope's.
+ * Resolves a scanned file index to its origin. The project is the top-level session's working directory (a subagent
+ * may run in a worktree of its own), else the transcript's own, else the scope's.
  */
 function originOf(
 	transcripts: Transcripts,
@@ -463,10 +417,4 @@ function primaryArgument(args: Record<string, unknown>): string {
 function countLabel(counted: { calls: number; errors: number }): string {
 	const share = counted.calls > 0 ? ` (${((counted.errors / counted.calls) * 100).toFixed(1)}%)` : "";
 	return `${formatCount("call", counted.calls)} · ${formatCount("error", counted.errors)}${share}`;
-}
-
-/** A listing's lines with its overflow note. */
-function finish(lines: string[], total: number): string {
-	if (total > LISTED_RECORDS) lines.push(`… ${total - LISTED_RECORDS} more in the returned records`);
-	return lines.join("\n");
 }

@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { FENCE_RE } from "../../utils/render-utils";
+import { closesFence, openingFence } from "../../utils/render-utils";
 
 // Small per-mode MRU memo for formatThinkingForDisplay. During a streaming
 // tick the same growing thinking text is formatted up to three times (reveal
@@ -292,14 +292,7 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 		if (i === last) cache.state = { ...state };
 
 		if (state.inFence) {
-			const close = FENCE_RE.exec(line);
-			// A closing fence is the same char, at least as long, with nothing else on the line.
-			if (
-				close &&
-				close[2]![0] === state.fenceChar &&
-				close[2]!.length >= state.fenceLen &&
-				line.slice(close[1]!.length + close[2]!.length).trim() === ""
-			) {
+			if (closesFence(line, state.fenceChar, state.fenceLen)) {
 				state.inFence = false;
 				state.fenceChar = "";
 				state.fenceLen = 0;
@@ -313,22 +306,17 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 		// Drop the whole line so `**Headline**\n\n<!-- -->` leaves no blank tail.
 		if (hasComment && isCommentNoise(line, i === last)) continue;
 
-		const open = FENCE_RE.exec(line);
-		if (open) {
-			const marker = open[2]!;
-			const ch = marker[0]!;
-			// A backtick fence's info string may not contain a backtick.
-			if (!(ch === "`" && line.slice(open[1]!.length + marker.length).includes("`"))) {
-				state.inFence = true;
-				state.fenceChar = ch;
-				state.fenceLen = marker.length;
-				if (proseOnly) {
-					appendFoldEllipsis(state);
-				} else {
-					pushFoldLine(state, line);
-				}
-				continue;
+		const fence = openingFence(line);
+		if (fence) {
+			state.inFence = true;
+			state.fenceChar = fence.char;
+			state.fenceLen = fence.len;
+			if (proseOnly) {
+				appendFoldEllipsis(state);
+			} else {
+				pushFoldLine(state, line);
 			}
+			continue;
 		}
 		pushFoldLine(state, line);
 	}

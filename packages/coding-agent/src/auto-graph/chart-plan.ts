@@ -9,6 +9,7 @@ import {
 	type Status,
 	type TableAnalysis,
 	type TableColumn,
+	plainValue,
 	writtenSlack,
 } from "./table-data";
 
@@ -1132,12 +1133,12 @@ function guessFlow(
 		table.columns.some(other => other.restates === column.index && endsOf(other, column, rows));
 	if (!column.dim || !FLOW_DIMS[column.dim] || column.scores || column.mixed || PER_UNIT.test(column.header))
 		return undefined;
-	const cells = rows.map(row => flowCell(column, row));
+	const cells = rows.map(row => plainValue(column, row));
 	if (cells.some(cell => !cell)) return undefined;
 	const values = cells.map(cell => cell!.value);
 	const negative = values.some(value => value < 0);
-	const totalRow = table.totals.find(row => flowCell(column, row));
-	const sums = totalRow !== undefined && addsUp(cells as NumberCell[], flowCell(column, totalRow)!);
+	const totalRow = table.totals.find(row => plainValue(column, row));
+	const sums = totalRow !== undefined && addsUp(cells as NumberCell[], plainValue(column, totalRow)!);
 	// A total the rows miss is a subset or overlapping parts, not one run.
 	if ((totalRow !== undefined || led) && !sums) return undefined;
 	const last = rows.at(-1)!;
@@ -1205,14 +1206,6 @@ function nested(cells: readonly NumberCell[], names: readonly string[]): boolean
 	);
 }
 
-/** The cell of `column` at `row` as one plain number of the column's dimension (no range or transition). */
-function flowCell(column: TableColumn, row: number): NumberCell | undefined {
-	const cell = column.cells[row];
-	return isNumber(cell) && cell.dim === column.dim && cell.upper === undefined && cell.to === undefined
-		? cell
-		: undefined;
-}
-
 /** `cells` sum to `total` within the precision they were written in. */
 function addsUp(cells: readonly NumberCell[], total: NumberCell): boolean {
 	const sum = cells.reduce((acc, cell) => acc + cell.value, 0);
@@ -1228,8 +1221,8 @@ function addsUp(cells: readonly NumberCell[], total: NumberCell): boolean {
  */
 function laidOut(offsets: TableColumn, size: TableColumn, rows: readonly number[]): boolean {
 	if (offsets.dim !== size.dim) return false;
-	const starts = rows.map(row => flowCell(offsets, row));
-	const sizes = rows.map(row => flowCell(size, row));
+	const starts = rows.map(row => plainValue(offsets, row));
+	const sizes = rows.map(row => plainValue(size, row));
 	if (starts.some(cell => !cell) || sizes.some(cell => !cell || cell.value < 0)) return false;
 	let contiguous = 0;
 	for (let at = 1; at < rows.length; at++) {
@@ -1245,7 +1238,7 @@ function laidOut(offsets: TableColumn, size: TableColumn, rows: readonly number[
 function endsOf(running: TableColumn, step: TableColumn, rows: readonly number[]): boolean {
 	let sum = 0;
 	for (const row of rows) {
-		const [total, by] = [flowCell(running, row), flowCell(step, row)];
+		const [total, by] = [plainValue(running, row), plainValue(step, row)];
 		if (!total || !by) return false;
 		sum += by.value;
 		if (Math.abs(total.value - sum) > writtenSlack(total) + 1e-9 * Math.abs(sum)) return false;
@@ -2667,13 +2660,13 @@ function flowSpec(
 	const column = table.columns[plan.series[0] ?? -1];
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
 	const offsets = plan.kind === "timeline" && plan.offsets !== undefined ? table.columns[plan.offsets] : undefined;
-	const starts = offsets && rows.map(row => flowCell(offsets, row)?.value ?? Number.NaN);
+	const starts = offsets && rows.map(row => plainValue(offsets, row)?.value ?? Number.NaN);
 	const x =
 		offsets && starts?.every(Number.isFinite)
 			? { name: offsets.header, dim: offsets.dim ?? entry.dim, unit: offsets.unit, values: starts }
 			: undefined;
-	const row = column && table.totals.find(at => flowCell(column, at));
-	const cell = row === undefined || !column ? undefined : flowCell(column, row);
+	const row = column && table.totals.find(at => plainValue(column, at));
+	const cell = row === undefined || !column ? undefined : plainValue(column, row);
 	const values = entry.points.flatMap(point => (point ? [point] : []));
 	const total =
 		cell && label
@@ -2688,7 +2681,7 @@ function flowSpec(
 					},
 				};
 	const cap =
-		plan.kind === "waterfall" && plan.limit !== undefined && column ? flowCell(column, plan.limit) : undefined;
+		plan.kind === "waterfall" && plan.limit !== undefined && column ? plainValue(column, plan.limit) : undefined;
 	const capName = label && plan.limit !== undefined ? label.cells[plan.limit]!.text : "";
 	return {
 		x,
@@ -3858,6 +3851,15 @@ function rivalGap(spec: ChartSpec, entry: ChartSeries): Fact | undefined {
 	};
 }
 
+/** The categories whose factor moved by at least {@link STILL_FACTOR} either way, with their factors. */
+function movedFactors(factors: readonly (number | undefined)[]): { at: number; factor: number }[] {
+	return factors.flatMap((factor, at) =>
+		factor !== undefined && factor > 0 && Math.abs(Math.log(factor)) >= Math.log(STILL_FACTOR)
+			? [{ at, factor }]
+			: [],
+	);
+}
+
 /**
  * Every category moving one way by more than {@link STILL_FACTOR} (three at
  * least): `every model fell (median 2.5× less)`, or `improved` / `regressed`
@@ -3871,11 +3873,7 @@ function consensusMove(
 	subject: string,
 	span: string,
 ): Fact | undefined {
-	const moved = factors.flatMap((factor, at) =>
-		factor !== undefined && factor > 0 && Math.abs(Math.log(factor)) >= Math.log(STILL_FACTOR)
-			? [{ at, factor }]
-			: [],
-	);
+	const moved = movedFactors(factors);
 	// Categories without both values (`✓ | ✓`) neither move nor stand still: every measured one counts.
 	const measured = factors.filter(factor => factor !== undefined && factor > 0).length;
 	if (moved.length < 3 || moved.length < measured) return undefined;
@@ -3919,11 +3917,7 @@ function splitMove(
 	polarities: readonly (Polarity | undefined)[] | undefined,
 	moveText: (at: number) => string,
 ): Fact | undefined {
-	const moved = factors.flatMap((factor, at) =>
-		factor !== undefined && factor > 0 && Math.abs(Math.log(factor)) >= Math.log(STILL_FACTOR)
-			? [{ at, factor }]
-			: [],
-	);
+	const moved = movedFactors(factors);
 	const toned = moved.every(item => polarities?.[item.at]);
 	// A move's side: better or worse where every polarity is known, else down or up.
 	const side = (item: { at: number; factor: number }) =>
@@ -4335,14 +4329,24 @@ function fitKind(kind: ChartKind, series: readonly ChartSeries[], hasX: boolean)
 const MAX_STATS = 4;
 
 /**
+ * A row name marked by one of `words` (an alternation): as its first or last word, or opening a bracketed
+ * qualifier (`old`, `new parser`, `on main`, `Collect (old)`). Mid-sentence the same word describes the row
+ * (`feat: added previous chats and new chat tab handover`), not the condition it names.
+ */
+function rowMarker(words: string): RegExp {
+	return new RegExp(`^(?:${words})\\b|\\b(?:${words})$|[([](?:${words})\\b`, "i");
+}
+
+/**
  * Row names marking the before side of a comparison. Narrower than {@link BEFORE}: row names are prose
  * (`full writes to *.sh`), where `to`, `from` or `with` say nothing about a condition.
  */
-const ROW_BEFORE =
-	/\b(?:before|old|baseline|original|previous|prev|stock|unpatched|default|main|master|current|cold)\b/i;
+const ROW_BEFORE = rowMarker(
+	"before|old|baseline|original|previous|prev|stock|unpatched|default|main|master|current|cold",
+);
 
 /** Row names marking the after side of a comparison, narrower than {@link AFTER} for the same reason. */
-const ROW_AFTER = /\b(?:after|new|patched|fixed|optimi[sz]ed|proposed|pr|branch|head|ours|warm)\b/i;
+const ROW_AFTER = rowMarker("after|new|patched|fixed|optimi[sz]ed|proposed|pr|branch|head|ours|warm");
 
 /** Row names that are code identifiers (`` `PI_CHUNK_LINES` ``, `MAX_OP_RETURN_LEN`): settings, not metrics. */
 const IDENTIFIER = /^`|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;

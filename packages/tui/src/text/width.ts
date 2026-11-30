@@ -19,7 +19,8 @@ import {
 	wrapTextWithAnsi,
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
-import { escapeLength, SgrState, stripEscapes, tokens } from "./ansi";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { escapeLength, forEachEscape, SgrState, stripEscapes, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -128,17 +129,11 @@ function measureWidth(text: string): number {
 		// OSC 66 spans back by their metadata.
 		measured = "";
 		let start = 0;
-		for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
-			const length = escapeLength(text, i);
-			if (length === 0) {
-				i++;
-				continue;
-			}
-			if (i > start) measured += text.slice(start, i);
-			if (text.startsWith(OSC66, i)) sized += sizedWidth(text.slice(i, i + length));
-			i += length;
-			start = i;
-		}
+		forEachEscape(text, (at, length) => {
+			if (at > start) measured += text.slice(start, at);
+			if (text.startsWith(OSC66, at)) sized += sizedWidth(text.slice(at, at + length));
+			start = at + length;
+		});
 		if (start < text.length) measured += text.slice(start);
 	}
 	let width = Bun.stringWidth(measured, { countAnsiEscapeCodes: false, ambiguousIsNarrow: true }) + sized;
@@ -155,8 +150,6 @@ function measureWidth(text: string): number {
 	}
 	return width;
 }
-
-const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /** One grapheme, or one escape sequence, of styled text. */
 export interface Piece {
@@ -175,7 +168,11 @@ export function pieces(text: string): Piece[] {
 			out.push({ text: token.text, width: sized ? sizedWidth(token.text) : 0, escape: !sized });
 			continue;
 		}
-		for (const { segment } of segmenter.segment(token.text)) {
+		if (PRINTABLE_ASCII.test(token.text)) {
+			for (let i = 0; i < token.text.length; i++) out.push({ text: token.text[i]!, width: 1, escape: false });
+			continue;
+		}
+		for (const { segment } of segmentGraphemes(token.text)) {
 			out.push({ text: segment, width: visibleWidth(segment), escape: false });
 		}
 	}

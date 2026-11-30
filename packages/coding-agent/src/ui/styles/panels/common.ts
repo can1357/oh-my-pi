@@ -10,7 +10,7 @@ import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspKbdProps, TspSpan, TspText, TspTextProps } from "@oh-my-pi/pi-wire";
 import type { Keybinding } from "../../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../../config/keybindings/key-id";
-import { formatKeys, keyHintPlatform } from "../../keys/format";
+import { formatKeys, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatKeyHint, formatTooltipKey, keyLabel } from "../../keys/hints";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
@@ -88,16 +88,6 @@ export function kbdGlyph(keys: readonly string[]): string {
 /** The `role` prop of `node`. */
 export function roleOf(node: UiNode): string | undefined {
 	return (node.props() as { role?: string }).role;
-}
-
-/** The first node (depth-first, `node` included) passing `test`. */
-export function findNode(node: UiNode, test: (node: UiNode) => boolean): UiNode | undefined {
-	if (test(node)) return node;
-	for (const child of node.children()) {
-		const hit = findNode(child, test);
-		if (hit) return hit;
-	}
-	return undefined;
 }
 
 /** The text of a key hint strip (`omp.overlay.hints`): `⎋ cancel  ⏎ submit`. */

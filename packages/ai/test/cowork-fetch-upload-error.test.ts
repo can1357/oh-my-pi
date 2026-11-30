@@ -86,33 +86,23 @@ async function sendThrough(port: number): Promise<unknown> {
 		.catch((error: unknown) => error);
 }
 
-async function expectRetryable(error: unknown): Promise<void> {
-	expect(error).toBeInstanceOf(AIError.AnthropicConnectionError);
-	const finalized = await AIError.finalize(error, { api: "anthropic-messages", provider: "anthropic" });
-	expect(AIError.retriable(finalized.id)).toBe(true);
-}
-
 describe("cowork transport connection lost before a response", () => {
+	const uploading = "while uploading the 32.0MB request body; no response received";
 	it.each([
-		["256 KiB", () => 256 * 1024],
-		["halfway", (contentLength: number) => Math.floor(contentLength / 2)],
-	])("says the body was still uploading when the connection drops %s into it", async (_, cutoff) => {
-		const port = await droppingServer(cutoff);
-		const error = await sendThrough(port);
-
-		await expectRetryable(error);
+		["256 KiB into the body", () => 256 * 1024, uploading],
+		["halfway into the body", (contentLength: number) => Math.floor(contentLength / 2), uploading],
+		[
+			"after the whole body",
+			(contentLength: number) => contentLength,
+			"after the 32.0MB request body was written to the socket, before any response",
+		],
+	])("names the upload phase when the connection drops %s", async (_, cutoff, phase) => {
+		const error = await sendThrough(await droppingServer(cutoff));
+		expect(error).toBeInstanceOf(AIError.AnthropicConnectionError);
+		const finalized = await AIError.finalize(error, { api: "anthropic-messages", provider: "anthropic" });
+		expect(AIError.retriable(finalized.id)).toBe(true);
 		const { message } = error as Error;
 		expect(message).toStartWith("Connection error: connection lost after ");
-		expect(message).toContain("while uploading the 32.0MB request body; no response received");
-	});
-
-	it("says the body was written to the socket when the connection drops before any response", async () => {
-		const port = await droppingServer(contentLength => contentLength);
-		const error = await sendThrough(port);
-
-		await expectRetryable(error);
-		const { message } = error as Error;
-		expect(message).toStartWith("Connection error: connection lost after ");
-		expect(message).toContain("after the 32.0MB request body was written to the socket, before any response");
+		expect(message).toContain(phase);
 	});
 });

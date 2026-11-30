@@ -25,7 +25,6 @@ import type {
 	MCPServerDisplay,
 } from "../../../extensibility/inventory/mcp-runtime";
 import {
-	type DisabledReason,
 	type Extension,
 	type ExtensionKind,
 	type ExtensionProvider,
@@ -35,10 +34,19 @@ import {
 
 export type { ExtensionInspectorSource, LiveToolRecord };
 
+/**
+ * Canonical tool paths, kept on the live source. Canonicalizing is a `realpath` (slow on Windows)
+ * and every selection move redraws every tool row, so each path resolves once per source: one
+ * `/extensions` session.
+ */
+const kCanonicalPaths = Symbol("extensions.canonicalPaths");
+
 /** The session's live tools, joined with discovered tool files. */
 export interface ToolRuntimeSource {
 	getLiveTool(name: string): LiveToolRecord | undefined;
 	listLiveTools?(): LiveToolRecord[];
+	/** Memo of {@link snapshotTools}' path canonicalization. */
+	[kCanonicalPaths]?: Map<string, string>;
 }
 
 /** Lines of prose/content shown before an expand. */
@@ -54,52 +62,28 @@ export const DESCRIPTION_LINES = 3;
 
 // ─── Kinds ──────────────────────────────────────────────────────────────────
 
-export const KIND_ORDER: readonly ExtensionKind[] = [
-	"extension-module",
-	"skill",
-	"tool",
-	"slash-command",
-	"rule",
-	"mcp",
-	"hook",
-	"prompt",
-	"context-file",
-	"instruction",
-];
-
-const KIND_LABELS: Record<ExtensionKind, string> = {
-	"extension-module": "Extension Modules",
-	skill: "Skills",
-	tool: "Tools",
-	"slash-command": "Commands",
-	rule: "Rules",
-	mcp: "MCP Servers",
-	hook: "Hooks",
-	prompt: "Prompts",
-	"context-file": "Context",
-	instruction: "Instructions",
+const KINDS: Record<ExtensionKind, { readonly label: string; readonly icon: string }> = {
+	"extension-module": { label: "Extension Modules", icon: "icon.extensionTool" },
+	skill: { label: "Skills", icon: "icon.extensionSkill" },
+	tool: { label: "Tools", icon: "icon.extensionTool" },
+	"slash-command": { label: "Commands", icon: "icon.extensionSlashCommand" },
+	rule: { label: "Rules", icon: "icon.extensionRule" },
+	mcp: { label: "MCP Servers", icon: "icon.extensionMcp" },
+	hook: { label: "Hooks", icon: "icon.extensionHook" },
+	prompt: { label: "Prompts", icon: "icon.extensionPrompt" },
+	"context-file": { label: "Context", icon: "icon.extensionContextFile" },
+	instruction: { label: "Instructions", icon: "icon.extensionInstruction" },
 };
 
-const KIND_ICONS: Record<ExtensionKind, string> = {
-	"extension-module": "icon.extensionTool",
-	skill: "icon.extensionSkill",
-	tool: "icon.extensionTool",
-	"slash-command": "icon.extensionSlashCommand",
-	rule: "icon.extensionRule",
-	mcp: "icon.extensionMcp",
-	hook: "icon.extensionHook",
-	prompt: "icon.extensionPrompt",
-	"context-file": "icon.extensionContextFile",
-	instruction: "icon.extensionInstruction",
-};
+export const KIND_ORDER = Object.keys(KINDS) as readonly ExtensionKind[];
 
 export function kindLabel(kind: ExtensionKind): string {
-	return KIND_LABELS[kind] ?? kind;
+	return KINDS[kind]?.label ?? kind;
 }
 
 /** The symbol key of a kind's icon. */
 export function kindIcon(kind: ExtensionKind): string {
-	return KIND_ICONS[kind] ?? "format.bullet";
+	return KINDS[kind]?.icon ?? "format.bullet";
 }
 
 // ─── Provider tabs and dashboard state ──────────────────────────────────────
@@ -132,57 +116,57 @@ export function filterByProvider(extensions: Extension[], providerId: string): E
 	return providerId === "all" ? extensions : extensions.filter(ext => ext.source.provider === providerId);
 }
 
-/** An item's state from its source: disabled by the user, shadowed, or provider off. */
-export function resolveExtensionState(
-	source: { provider: string },
-	disabled: boolean,
-	shadowed: boolean,
-	providers: readonly ExtensionProvider[],
-): { state: ExtensionState; disabledReason?: DisabledReason } {
-	if (disabled) return { state: "disabled", disabledReason: "item-disabled" };
-	if (shadowed) return { state: "shadowed", disabledReason: "shadowed" };
-	const provider = providers.find(entry => entry.id === source.provider);
-	if (provider?.enabled === false) return { state: "disabled", disabledReason: "provider-disabled" };
-	return { state: "active" };
-}
-
 /** `ext` with the user's disable list applied (immediate feedback before a refresh). */
 export function withDisabledIds(
 	ext: Extension,
 	disabled: ReadonlySet<string>,
 	providers: readonly ExtensionProvider[],
 ): Extension {
-	if (disabled.has(ext.id)) {
-		if (ext.state === "disabled" && ext.disabledReason === "item-disabled") return ext;
-		return { ...ext, state: "disabled", disabledReason: "item-disabled" };
-	}
-	if (ext.state !== "disabled" || ext.disabledReason !== "item-disabled") return ext;
-	const resolved = resolveExtensionState(ext.source, false, isShadowedExtension(ext), providers);
-	const next: Extension = { ...ext, state: resolved.state };
-	if (resolved.disabledReason) next.disabledReason = resolved.disabledReason;
-	else delete next.disabledReason;
-	return next;
+	const userDisabled = ext.state === "disabled" && ext.disabledReason === "item-disabled";
+	if (disabled.has(ext.id)) return userDisabled ? ext : { ...ext, state: "disabled", disabledReason: "item-disabled" };
+	if (!userDisabled) return ext;
+	// Re-enabled: the state its source gives it (shadowed, or provider off).
+	const { disabledReason: _, ...rest } = ext;
+	if (isShadowedExtension(ext)) return { ...rest, state: "shadowed", disabledReason: "shadowed" };
+	if (providers.find(entry => entry.id === ext.source.provider)?.enabled === false)
+		return { ...rest, state: "disabled", disabledReason: "provider-disabled" };
+	return { ...rest, state: "active" };
 }
 
 // ─── Live sources ───────────────────────────────────────────────────────────
 
+/** One draw's view of the live tools (see {@link snapshotTools}). */
+export interface ToolSnapshot extends ToolRuntimeSource {
+	/** `normalizePathForComparison`, memoized for the lifetime of the snapshotted source. */
+	canonicalPath(filePath: string): string;
+}
+
+/** `normalizePathForComparison`, memoized for the lifetime of the snapshotted source. */
+function memoizedCanonicalPath(source: ToolRuntimeSource): (filePath: string) => string {
+	const paths = (source[kCanonicalPaths] ??= new Map());
+	return filePath => {
+		let canonical = paths.get(filePath);
+		if (canonical === undefined) {
+			canonical = normalizePathForComparison(filePath);
+			paths.set(filePath, canonical);
+		}
+		return canonical;
+	};
+}
+
 /** One listing of the live tools for a draw (the session is asked once). */
-export function snapshotTools(source: ToolRuntimeSource | undefined): ToolRuntimeSource | undefined {
-	if (!source?.listLiveTools) return source;
+export function snapshotTools(source: ToolRuntimeSource | undefined): ToolSnapshot | undefined {
+	if (!source) return undefined;
+	const canonicalPath = memoizedCanonicalPath(source);
+	if (!source.listLiveTools) return { getLiveTool: name => source.getLiveTool(name), canonicalPath };
 	const listed = source.listLiveTools();
 	const byName = new Map(listed.map(entry => [entry.name, entry]));
-	return { getLiveTool: name => byName.get(name), listLiveTools: () => listed };
+	return { getLiveTool: name => byName.get(name), listLiveTools: () => listed, canonicalPath };
 }
 
 export function isDiscoveredMcpServer(raw: unknown): raw is MCPServerDisplay {
-	return (
-		!!raw &&
-		typeof raw === "object" &&
-		"name" in raw &&
-		typeof raw.name === "string" &&
-		"_source" in raw &&
-		raw._source !== undefined
-	);
+	const object = record(raw);
+	return typeof object?.name === "string" && object._source !== undefined;
 }
 
 function isFilesystemPath(value: string): boolean {
@@ -190,24 +174,23 @@ function isFilesystemPath(value: string): boolean {
 }
 
 /** The live tools a discovered tool file registered (a factory may register several). */
-export function liveToolsFor(ext: Extension, source: ToolRuntimeSource | undefined): LiveToolRecord[] {
+export function liveToolsFor(ext: Extension, source: ToolSnapshot | undefined): LiveToolRecord[] {
 	if (!source || isShadowedExtension(ext)) return [];
 	const listed = source.listLiveTools?.();
 	const exact =
 		listed?.find(tool => tool.name === ext.name) ??
 		(listed === undefined || listed.length === 0 ? source.getLiveTool(ext.name) : undefined);
-	const seen = new Set<string>();
-	const candidates: LiveToolRecord[] = [];
+	// Unique by name, the exact match first.
+	const byName = new Map<string, LiveToolRecord>();
 	for (const tool of exact ? [exact, ...(listed ?? [])] : (listed ?? [])) {
-		if (seen.has(tool.name)) continue;
-		seen.add(tool.name);
-		candidates.push(tool);
+		if (!byName.has(tool.name)) byName.set(tool.name, tool);
 	}
+	const candidates = [...byName.values()];
 	const fromFile = candidates.filter(
 		tool =>
 			tool.sourcePath &&
 			isFilesystemPath(tool.sourcePath) &&
-			normalizePathForComparison(tool.sourcePath) === normalizePathForComparison(ext.path),
+			source.canonicalPath(tool.sourcePath) === source.canonicalPath(ext.path),
 	);
 	if (fromFile.length > 0) return fromFile;
 	if (candidates.some(tool => tool.sourcePath && isFilesystemPath(tool.sourcePath))) return [];
@@ -240,28 +223,25 @@ function joinHints(...parts: (string | undefined)[]): string | undefined {
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 
+const MCP_HINTS: Record<Exclude<MCPConnectionHealth, "connected">, string> = {
+	inactive: "inactive",
+	connecting: "connecting…",
+	disconnected: "unavailable",
+};
+
 function mcpListHint(snapshot: MCPRuntimeSnapshot): string {
-	switch (snapshot.health) {
-		case "inactive":
-			return "inactive";
-		case "connecting":
-			return "connecting…";
-		case "disconnected":
-			return "unavailable";
-		case "connected": {
-			const parts = [plural(snapshot.tools.length, "tool")];
-			if (snapshot.resources.length > 0) parts.push(plural(snapshot.resources.length, "resource"));
-			if (snapshot.prompts.length > 0) parts.push(plural(snapshot.prompts.length, "prompt"));
-			return parts.join(" · ");
-		}
-	}
+	if (snapshot.health !== "connected") return MCP_HINTS[snapshot.health];
+	const parts = [plural(snapshot.tools.length, "tool")];
+	if (snapshot.resources.length > 0) parts.push(plural(snapshot.resources.length, "resource"));
+	if (snapshot.prompts.length > 0) parts.push(plural(snapshot.prompts.length, "prompt"));
+	return parts.join(" · ");
 }
 
 /** A row's trailing hint: MCP health, live tool facts, the trigger, and the project. */
 export function rowHint(
 	ext: Extension,
 	mcp: MCPRuntimeSnapshot | undefined,
-	tools: ToolRuntimeSource | undefined,
+	tools: ToolSnapshot | undefined,
 ): string | undefined {
 	if (mcp) return joinHints(mcpListHint(mcp), projectHint(ext));
 	let detail: string | undefined;
@@ -299,9 +279,10 @@ export function catalogWindow(
 	entries: MCPRuntimeCatalogItem[],
 	limit: number,
 ): { shown: MCPRuntimeCatalogItem[]; hidden: number } {
-	return entries.length <= limit
-		? { shown: entries, hidden: 0 }
-		: { shown: entries.slice(0, limit), hidden: entries.length - limit };
+	return {
+		shown: entries.length <= limit ? entries : entries.slice(0, limit),
+		hidden: Math.max(0, entries.length - limit),
+	};
 }
 
 // ─── Inspector facts ────────────────────────────────────────────────────────
@@ -337,25 +318,16 @@ function strings(value: unknown): string[] | undefined {
 	return items.length > 0 ? items : undefined;
 }
 
+/** A schema as JSON: converted when it can be (Ark, `toJsonSchema()`), else read as plain JSON. */
 function jsonSchema(schema: unknown): Record<string, unknown> | undefined {
-	if (!schema) return undefined;
 	try {
-		if (isArkSchema(schema)) return arkToWireSchema(schema);
-	} catch {
-		// A schema that cannot convert is read as plain JSON below.
-	}
-	if (typeof schema === "object" && schema !== null && "toJsonSchema" in schema) {
-		const convert = schema.toJsonSchema;
-		if (typeof convert === "function") {
-			try {
-				const json: unknown = convert.call(schema);
-				if (json && typeof json === "object") return json as Record<string, unknown>;
-			} catch {
-				// Fall back to the object itself.
-			}
-		}
-	}
-	return typeof schema === "object" && schema !== null ? (schema as Record<string, unknown>) : undefined;
+		if (schema && isArkSchema(schema)) return arkToWireSchema(schema);
+	} catch {}
+	const object = record(schema);
+	try {
+		if (typeof object?.toJsonSchema === "function") return record(object.toJsonSchema.call(schema)) ?? object;
+	} catch {}
+	return object ?? undefined;
 }
 
 /** A tool's arguments from its JSON schema. */
@@ -431,20 +403,7 @@ export function toolData(
 	};
 }
 
-export function ruleData(
-	ext: Extension,
-	source?: ExtensionInspectorSource,
-): {
-	description?: string;
-	alwaysApply: boolean;
-	globs?: string[];
-	condition?: string[];
-	astCondition?: string[];
-	scope?: string[];
-	agents?: string[];
-	interruptMode?: string;
-	content: string;
-} {
+export function ruleData(ext: Extension, source?: ExtensionInspectorSource) {
 	const raw = record(ext.raw) ?? {};
 	const parsed = source?.parseRule?.(raw) ?? raw;
 	return {
@@ -460,13 +419,7 @@ export function ruleData(
 	};
 }
 
-export function skillData(ext: Extension): {
-	description?: string;
-	content: string;
-	globs?: string[];
-	alwaysApply: boolean;
-	hidden: boolean;
-} {
+export function skillData(ext: Extension) {
 	const raw = record(ext.raw) ?? {};
 	const frontmatter = record(raw.frontmatter) ?? {};
 	return {
@@ -478,12 +431,7 @@ export function skillData(ext: Extension): {
 	};
 }
 
-export function commandData(ext: Extension): {
-	description?: string;
-	body: string;
-	argumentHint?: string;
-	usesArguments: boolean;
-} {
+export function commandData(ext: Extension) {
 	const raw = record(ext.raw) ?? {};
 	const preview = commandPreview(typeof raw.content === "string" ? raw.content : undefined);
 	return {
@@ -493,33 +441,28 @@ export function commandData(ext: Extension): {
 	};
 }
 
-export function hookData(ext: Extension): { hookType?: string; tool?: string } {
+export function hookData(ext: Extension) {
 	const raw = record(ext.raw) ?? {};
 	return { hookType: field(raw, "type"), tool: field(raw, "tool") };
 }
 
 /** A prompt, context file or instruction's text (and an instruction's `applyTo`). */
-export function contentData(ext: Extension): { content: string; applyTo?: string } {
+export function contentData(ext: Extension) {
 	const raw = record(ext.raw) ?? {};
 	return { content: field(raw, "content") ?? "", applyTo: field(raw, "applyTo") };
 }
 
 /** `Active`, `Disabled (why)`, `Shadowed by …`. */
 export function enablementLabel(state: ExtensionState, reason?: string, shadowedBy?: string): string {
-	switch (state) {
-		case "active":
-			return "Active";
-		case "disabled":
-			return `Disabled (${
-				reason === "provider-disabled"
-					? "provider disabled"
-					: reason === "item-disabled"
-						? "manually disabled"
-						: "unknown"
-			})`;
-		case "shadowed":
-			return `Shadowed${shadowedBy ? ` by ${sanitizeDisplayText(shadowedBy)}` : ""}`;
-	}
+	if (state === "active") return "Active";
+	if (state === "shadowed") return `Shadowed${shadowedBy ? ` by ${sanitizeDisplayText(shadowedBy)}` : ""}`;
+	const why =
+		reason === "provider-disabled"
+			? "provider disabled"
+			: reason === "item-disabled"
+				? "manually disabled"
+				: "unknown";
+	return `Disabled (${why})`;
 }
 
 /** The inspector's identity for expand state: kind, id and path. */

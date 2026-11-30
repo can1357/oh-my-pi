@@ -8,7 +8,8 @@
 // Usage:
 //   bun scripts/ci-build-upload.ts <tag> <file>...    # all 8 release binaries
 // The viewer is read from packages/coding-agent/export-assets and must exactly
-// match src/export/html/viewer.generated.json before any network request.
+// match the src/export/html/viewer.generated.json generated with it (both come
+// from the linux-x64 release_binary leg) before any network request.
 //
 // Runs in ci.yml's `release_build` job (which npm and the Homebrew tap wait
 // for), on the binaries this run built. Requests the job's GitHub OIDC token

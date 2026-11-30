@@ -10,6 +10,25 @@ export interface EvalToolDescriptor {
 	language: EvalLanguage;
 }
 
+/** Valid tool descriptors and missing names from a kernel's `describe` reply; shared by the JS and Python kernels. */
+export function parseEvalToolDescriptors(
+	envelope: Record<string, unknown>,
+	language: EvalLanguage,
+): { tools: EvalToolDescriptor[]; missing: string[] } {
+	const rawTools = Array.isArray(envelope.tools) ? envelope.tools : [];
+	const tools: EvalToolDescriptor[] = [];
+	for (const rawTool of rawTools) {
+		if (!isRecord(rawTool)) continue;
+		const { name, description, parameters } = rawTool;
+		if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) continue;
+		tools.push({ name, description, parameters, language });
+	}
+	const missing = Array.isArray(envelope.missing)
+		? envelope.missing.filter((name): name is string => typeof name === "string")
+		: [];
+	return { tools, missing };
+}
+
 /** Result of invoking a kernel-defined tool. */
 export type EvalToolInvokeResult = { ok: true; value: unknown } | { ok: false; error: string };
 

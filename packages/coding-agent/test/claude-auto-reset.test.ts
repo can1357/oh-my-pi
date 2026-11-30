@@ -1,16 +1,20 @@
 import { describe, expect, it } from "bun:test";
 import type { OAuthAccountSummary, ResetCreditAccountStatus, UsageReport, UsageResetCredit } from "@oh-my-pi/pi-ai";
 import {
+	type ClaudeResetPlan,
+	type ClaudeResetPlanInput,
+	type ClaudeResetSkip,
+	type ClaudeResetSkipReason,
 	claudeResetStatusesFromReports,
 	planClaudeResetRedemptions,
-	type ClaudeResetPlanInput,
-	type ClaudeResetSkipReason,
 } from "@oh-my-pi/pi-coding-agent/session/claude-auto-reset";
 
 const NOW = 1_700_000_040_000;
 const HOUR = 3_600_000;
 const WEEK = 7 * 24 * HOUR;
+const URGENT_MS = 5 * 60_000;
 const ALL = { "5h": "yes", weekly: "yes", fable: "yes" } as const;
+const at = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
 
 interface ReportOptions {
 	orgId?: string;
@@ -23,66 +27,69 @@ interface ReportOptions {
 }
 
 function report(options: ReportOptions = {}): UsageReport {
-	const orgId = options.orgId ?? "org-a";
-	const email = options.email ?? "user@example.com";
+	const limit = (
+		id: string,
+		label: string,
+		scope: Record<string, unknown>,
+		windowId: string,
+		durationMs: number,
+		resetsIn: number,
+		usedFraction: number,
+	) => ({
+		id,
+		label,
+		scope: { provider: "anthropic", windowId, ...scope },
+		window: { id: windowId, label: windowId === "5h" ? "5 Hour" : "7 Day", durationMs, resetsAt: NOW + resetsIn },
+		amount: { usedFraction, unit: "percent" as const },
+	});
 	return {
 		provider: "anthropic",
 		fetchedAt: NOW,
 		limits: [
-			{
-				id: "anthropic:5h",
-				label: "Claude 5 Hour",
-				scope: { provider: "anthropic", shared: true, windowId: "5h" },
-				window: { id: "5h", label: "5 Hour", durationMs: 5 * HOUR, resetsAt: NOW + 2 * HOUR },
-				amount: { usedFraction: options.fiveHourUsed ?? 0.4, unit: "percent" },
-			},
-			{
-				id: "anthropic:7d",
-				label: "Claude 7 Day",
-				scope: { provider: "anthropic", shared: true, windowId: "7d" },
-				window: { id: "7d", label: "7 Day", durationMs: WEEK, resetsAt: NOW + 3 * 24 * HOUR },
-				amount: { usedFraction: options.weeklyUsed ?? 1, unit: "percent" },
-			},
-			{
-				id: "anthropic:7d:sonnet",
-				label: "Claude 7 Day (Sonnet)",
-				scope: { provider: "anthropic", tier: "sonnet", windowId: "7d" },
-				window: { id: "7d", label: "7 Day", durationMs: WEEK, resetsAt: NOW + 4 * 24 * HOUR },
-				amount: { usedFraction: options.sonnetUsed ?? 0.2, unit: "percent" },
-			},
+			limit(
+				"anthropic:5h",
+				"Claude 5 Hour",
+				{ shared: true },
+				"5h",
+				5 * HOUR,
+				2 * HOUR,
+				options.fiveHourUsed ?? 0.4,
+			),
+			limit("anthropic:7d", "Claude 7 Day", { shared: true }, "7d", WEEK, 3 * 24 * HOUR, options.weeklyUsed ?? 1),
+			limit(
+				"anthropic:7d:sonnet",
+				"Claude 7 Day (Sonnet)",
+				{ tier: "sonnet" },
+				"7d",
+				WEEK,
+				4 * 24 * HOUR,
+				options.sonnetUsed ?? 0.2,
+			),
 			...(options.fableUsed === undefined
 				? []
 				: [
-						{
-							id: "anthropic:7d:fable",
-							label: "Claude 7 Day (Fable)",
-							scope: { provider: "anthropic", tier: "fable", windowId: "7d" },
-							window: { id: "7d", label: "7 Day", durationMs: WEEK, resetsAt: NOW + 5 * 24 * HOUR },
-							amount: { usedFraction: options.fableUsed, unit: "percent" as const },
-						},
+						limit(
+							"anthropic:7d:fable",
+							"Claude 7 Day (Fable)",
+							{ tier: "fable" },
+							"7d",
+							WEEK,
+							5 * 24 * HOUR,
+							options.fableUsed,
+						),
 					]),
 		],
-		metadata: { email, orgId },
+		metadata: { email: options.email ?? "user@example.com", orgId: options.orgId ?? "org-a" },
 	};
 }
 
-interface StatusOptions {
-	credentialId?: number;
-	orgId?: string;
-	email?: string;
-	active?: boolean;
-	availableCount?: number;
-	eligible?: boolean;
-	redeemableCount?: number;
-	nextCreditId?: string;
-	cooldownUntil?: string;
+interface StatusOptions extends Partial<Omit<ResetCreditAccountStatus, "credits">> {
 	credit?: Partial<UsageResetCredit>;
 }
 
-function status(options: StatusOptions = {}): ResetCreditAccountStatus {
-	const id = options.credit?.id ?? "cedar-1";
+function status({ credit: creditOverrides, ...overrides }: StatusOptions = {}): ResetCreditAccountStatus {
 	const credit: UsageResetCredit = {
-		id,
+		id: "cedar-1",
 		program: "cedar_ember",
 		title: "Saved reset",
 		remainingCount: 1,
@@ -92,23 +99,31 @@ function status(options: StatusOptions = {}): ResetCreditAccountStatus {
 		blocking: ["anthropic:7d"],
 		usedFractions: { "anthropic:5h": 0.4, "anthropic:7d": 1 },
 		status: "available",
-		expiresAt: new Date(NOW + 2 * HOUR).toISOString(),
-		...options.credit,
+		expiresAt: at(2 * HOUR),
+		...creditOverrides,
 	};
 	return {
 		provider: "anthropic",
-		credentialId: options.credentialId ?? 11,
-		email: options.email ?? "user@example.com",
-		orgId: options.orgId ?? "org-a",
-		active: options.active ?? true,
-		availableCount: options.availableCount ?? 1,
-		redeemableCount: options.redeemableCount ?? 1,
-		eligible: options.eligible ?? true,
-		nextCreditId: options.nextCreditId ?? id,
-		cooldownUntil: options.cooldownUntil,
+		credentialId: 11,
+		email: "user@example.com",
+		orgId: "org-a",
+		active: true,
+		availableCount: 1,
+		redeemableCount: 1,
+		eligible: true,
+		nextCreditId: credit.id,
 		credits: [credit],
+		...overrides,
 	};
 }
+
+const settings = (overrides: Partial<ClaudeResetPlanInput["settings"]> = {}): ClaudeResetPlanInput["settings"] => ({
+	modes: ALL,
+	minBlockedMinutes: 60,
+	keepCredits: 0,
+	salvageHorizonMs: 12 * HOUR,
+	...overrides,
+});
 
 function input(overrides: Partial<ClaudeResetPlanInput> = {}): ClaudeResetPlanInput {
 	return {
@@ -116,7 +131,7 @@ function input(overrides: Partial<ClaudeResetPlanInput> = {}): ClaudeResetPlanIn
 		trigger: "blocked",
 		provider: "anthropic",
 		modelId: "claude-sonnet-4-6",
-		settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 0, salvageHorizonMs: 12 * HOUR },
+		settings: settings(),
 		reports: [report()],
 		statuses: [status()],
 		attemptedKeys: new Set(),
@@ -126,10 +141,36 @@ function input(overrides: Partial<ClaudeResetPlanInput> = {}): ClaudeResetPlanIn
 	};
 }
 
+const plan = (overrides: Partial<ClaudeResetPlanInput> = {}) => planClaudeResetRedemptions(input(overrides));
+const sweep = (overrides: Partial<ClaudeResetPlanInput> = {}) => plan({ trigger: "sweep", ...overrides });
+
+/** The plan spends nothing and its first skip carries `reason`. */
+function expectFirstSkip(result: ClaudeResetPlan, reason: ClaudeResetSkipReason): void {
+	expect(result.actions).toEqual([]);
+	expect(result.skipped[0]?.reason).toBe(reason);
+}
+
+/** The plan spends nothing and skips account `org|credential` under `rule` for `reason`. */
+function expectSkipped(
+	result: ClaudeResetPlan,
+	rule: ClaudeResetSkip["rule"],
+	reason: ClaudeResetSkipReason,
+	accountKey = "anthropic|org-a|11",
+): void {
+	expect(result.actions).toEqual([]);
+	expect(result.skipped).toContainEqual({ accountKey, rule, reason });
+}
+
+const JUNIPER: Partial<UsageResetCredit> = {
+	id: "juniper_tide",
+	program: "juniper_tide",
+	clears: ["anthropic:5h"],
+	requiresLimit: true,
+};
+
 describe("planClaudeResetRedemptions: blocked recovery", () => {
 	it("spends only the live server-selected Cedar grant through its durable credential", () => {
-		const plan = planClaudeResetRedemptions(input());
-		expect(plan.actions).toEqual([
+		expect(plan().actions).toEqual([
 			expect.objectContaining({
 				reason: "blocked-account",
 				target: {
@@ -149,160 +190,93 @@ describe("planClaudeResetRedemptions: blocked recovery", () => {
 
 	it("restores a weekly-blocked account with a full reset that also clears the Fable cap", () => {
 		// A full reset clears both caps; healthy Fable headroom must not mark it a Fable-only grant.
-		const plan = planClaudeResetRedemptions(
-			input({
-				reports: [report({ fableUsed: 0.48 })],
-				statuses: [
-					status({
-						credit: {
-							clears: ["anthropic:7d", "anthropic:7d:fable"],
-							blocking: [],
-							usedFractions: { "anthropic:7d": 1, "anthropic:7d:fable": 0.48 },
-						},
-					}),
-				],
-			}),
-		);
-		expect(plan.actions).toMatchObject([
+		const result = plan({
+			reports: [report({ fableUsed: 0.48 })],
+			statuses: [
+				status({
+					credit: {
+						clears: ["anthropic:7d", "anthropic:7d:fable"],
+						blocking: [],
+						usedFractions: { "anthropic:7d": 1, "anthropic:7d:fable": 0.48 },
+					},
+				}),
+			],
+		});
+		expect(result.actions).toMatchObject([
 			{ reason: "blocked-account", window: "weekly", blockedWindows: ["anthropic:7d"] },
 		]);
 	});
 
 	it("uses quota evidence from live reset discovery when broker reports are unavailable or stale", () => {
-		const live = status();
-		live.report = report();
-		const stale = report({ weeklyUsed: 0.1 });
-		stale.fetchedAt = NOW - HOUR;
-
+		const live = status({ report: report() });
+		const stale = { ...report({ weeklyUsed: 0.1 }), fetchedAt: NOW - HOUR };
 		for (const reports of [null, [stale]]) {
-			const plan = planClaudeResetRedemptions(input({ reports, statuses: [live] }));
-			expect(plan.actions).toMatchObject([
+			expect(plan({ reports, statuses: [live] }).actions).toMatchObject([
 				{ reason: "blocked-account", target: { credentialId: 11 }, blockedWindows: ["anthropic:7d"] },
 			]);
 		}
-	});
-
-	it("does not redeem using another organization's reset-discovery quota", () => {
-		const live = status();
-		live.report = report({ orgId: "org-other" });
-
-		const plan = planClaudeResetRedemptions(input({ reports: null, statuses: [live] }));
-
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: "anthropic|org-a|11",
-			rule: "account",
-			reason: "no-report",
-		});
+		// Never another organization's reset-discovery quota.
+		expectSkipped(
+			plan({ reports: null, statuses: [status({ report: report({ orgId: "org-other" }) })] }),
+			"account",
+			"no-report",
+		);
 	});
 
 	it("uses live grant exhaustion when the usage report predates the blocking response", () => {
-		const plan = planClaudeResetRedemptions(
-			input({
-				reports: [report({ fiveHourUsed: 0.4, weeklyUsed: 0.5 })],
-				statuses: [status({ credit: { blocking: [], usedFractions: { "anthropic:7d": 1 } } })],
-			}),
-		);
-		expect(plan.actions).toMatchObject([
+		const result = plan({
+			reports: [report({ fiveHourUsed: 0.4, weeklyUsed: 0.5 })],
+			statuses: [status({ credit: { blocking: [], usedFractions: { "anthropic:7d": 1 } } })],
+		});
+		expect(result.actions).toMatchObject([
 			{
 				reason: "blocked-account",
-				target: { provider: "anthropic", credentialId: 11, creditId: "cedar-1" },
+				target: { credentialId: 11, creditId: "cedar-1" },
 				blockedWindows: ["anthropic:7d"],
 			},
 		]);
 	});
 
 	it("never guesses eligibility or a grant when the live listing cannot select one", () => {
-		expect(planClaudeResetRedemptions(input({ statuses: [] })).actions).toEqual([]);
-		const changedSelection = status({ nextCreditId: "cedar-replaced" });
-		const plan = planClaudeResetRedemptions(input({ statuses: [changedSelection] }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: "anthropic|org-a|11",
-			rule: "account",
-			reason: "no-selected-credit",
-		});
+		expect(plan({ statuses: [] }).actions).toEqual([]);
+		expectSkipped(plan({ statuses: [status({ nextCreditId: "cedar-replaced" })] }), "account", "no-selected-credit");
 	});
 
 	it("allows Juniper for a sole 5h block but never for a weekly or model-scoped block", () => {
 		const juniper = status({
-			credit: {
-				id: "juniper_tide",
-				program: "juniper_tide",
-				clears: ["anthropic:5h"],
-				blocking: ["anthropic:5h"],
-				usedFractions: { "anthropic:5h": 1 },
-				requiresLimit: true,
-			},
+			credit: { ...JUNIPER, blocking: ["anthropic:5h"], usedFractions: { "anthropic:5h": 1 } },
 		});
-		const fiveHourOnly = planClaudeResetRedemptions(
-			input({ reports: [report({ fiveHourUsed: 1, weeklyUsed: 0.5 })], statuses: [juniper] }),
+		expect(
+			plan({ reports: [report({ fiveHourUsed: 1, weeklyUsed: 0.5 })], statuses: [juniper] }).actions,
+		).toMatchObject([{ program: "juniper_tide", blockedWindows: ["anthropic:5h"], remainingMs: 2 * HOUR }]);
+		expectSkipped(
+			plan({ reports: [report({ fiveHourUsed: 1, weeklyUsed: 1 })], statuses: [juniper] }),
+			"blocked-account",
+			"incomplete-coverage",
 		);
-		expect(fiveHourOnly.actions).toMatchObject([
-			{ program: "juniper_tide", blockedWindows: ["anthropic:5h"], remainingMs: 2 * HOUR },
-		]);
-
-		const weeklyAlsoBlocked = planClaudeResetRedemptions(
-			input({ reports: [report({ fiveHourUsed: 1, weeklyUsed: 1 })], statuses: [juniper] }),
-		);
-		expect(weeklyAlsoBlocked.actions).toEqual([]);
-		expect(weeklyAlsoBlocked.skipped).toContainEqual({
-			accountKey: "anthropic|org-a|11",
-			rule: "blocked-account",
-			reason: "incomplete-coverage",
-		});
 	});
 
 	it("refuses a Cedar grant that does not clear an exhausted relevant model scope", () => {
-		const plan = planClaudeResetRedemptions(input({ reports: [report({ weeklyUsed: 0.5, sonnetUsed: 1 })] }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: "anthropic|org-a|11",
-			rule: "blocked-account",
-			reason: "incomplete-coverage",
-		});
+		expectSkipped(
+			plan({ reports: [report({ weeklyUsed: 0.5, sonnetUsed: 1 })] }),
+			"blocked-account",
+			"incomplete-coverage",
+		);
 	});
 
 	it("honors provider cooldown, local reserve, and episode deferral before mutation", () => {
-		// A Cedar grant can hold several resets. The bank depth versions an
-		// episode key: ambiguous retries retain it, while a confirmed decrement
-		// permits a later reset from the same grant.
-		const first = planClaudeResetRedemptions(
-			input({
-				statuses: [
-					status({
-						availableCount: 2,
-						redeemableCount: 2,
-						credit: { remainingCount: 2 },
-					}),
-				],
-			}),
-		).actions[0];
-		const next = planClaudeResetRedemptions(input()).actions[0];
-		expect(first?.attemptKey).not.toBe(next?.attemptKey);
-		const cooling = planClaudeResetRedemptions(
-			input({ statuses: [status({ cooldownUntil: new Date(NOW + HOUR).toISOString() })] }),
+		// A Cedar grant can hold several resets. The bank depth versions an episode key: ambiguous
+		// retries retain it, while a confirmed decrement permits a later reset from the same grant.
+		const deep = status({ availableCount: 2, redeemableCount: 2, credit: { remainingCount: 2 } });
+		const planned = plan().actions[0]!;
+		expect(plan({ statuses: [deep] }).actions[0]?.attemptKey).not.toBe(planned.attemptKey);
+		expectFirstSkip(plan({ statuses: [status({ cooldownUntil: at(HOUR) })] }), "provider-cooldown");
+		expectFirstSkip(plan({ settings: settings({ keepCredits: 1 }) }), "reserve");
+		expectSkipped(
+			plan({ deferredUntilByKey: new Map([[planned.attemptKey, NOW + HOUR]]) }),
+			"blocked-account",
+			"deferred",
 		);
-		expect(cooling.actions).toEqual([]);
-		expect(cooling.skipped[0]?.reason).toBe("provider-cooldown");
-
-		const reserved = planClaudeResetRedemptions(
-			input({ settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 1, salvageHorizonMs: 12 * HOUR } }),
-		);
-		expect(reserved.actions).toEqual([]);
-		expect(reserved.skipped[0]?.reason).toBe("reserve");
-
-		const planned = planClaudeResetRedemptions(input()).actions[0];
-		expect(planned).toBeDefined();
-		const deferred = planClaudeResetRedemptions(
-			input({ deferredUntilByKey: new Map([[planned!.attemptKey, NOW + HOUR]]) }),
-		);
-		expect(deferred.actions).toEqual([]);
-		expect(deferred.skipped).toContainEqual({
-			accountKey: "anthropic|org-a|11",
-			rule: "blocked-account",
-			reason: "deferred",
-		});
 	});
 
 	it("never restores an account outside the session's account pool when its own account holds only the reserve", () => {
@@ -311,36 +285,23 @@ describe("planClaudeResetRedemptions: blocked recovery", () => {
 			orgId: "org-b",
 			active: false,
 			availableCount: 2,
-			credit: { id: "cedar-2", expiresAt: new Date(NOW + 20 * 24 * HOUR).toISOString() },
+			credit: { id: "cedar-2", expiresAt: at(20 * 24 * HOUR) },
 		});
-		const plan = planClaudeResetRedemptions(
-			input({
-				settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 1, salvageHorizonMs: 12 * HOUR },
-				reports: [report(), report({ orgId: "org-b" })],
-				statuses: [status(), excluded],
-				permitsCredential: credentialId => credentialId === 11,
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: "anthropic|org-b|22",
-			rule: "blocked-account",
-			reason: "outside-account-pool",
+		const result = plan({
+			settings: settings({ keepCredits: 1 }),
+			reports: [report(), report({ orgId: "org-b" })],
+			statuses: [status(), excluded],
+			permitsCredential: credentialId => credentialId === 11,
 		});
+		expectSkipped(result, "blocked-account", "outside-account-pool", "anthropic|org-b|22");
 	});
 });
 
 describe("planClaudeResetRedemptions: window consent", () => {
-	const settings = (modes: ClaudeResetPlanInput["settings"]["modes"]) => ({
-		modes,
-		minBlockedMinutes: 60,
-		keepCredits: 0,
-		salvageHorizonMs: 12 * HOUR,
-	});
 	const fiveHourBlock = { fiveHourUsed: 1, weeklyUsed: 0.5 };
 	const fiveHourCredit = { blocking: ["anthropic:5h"], usedFractions: { "anthropic:5h": 1 } };
 	const fable = { clears: ["anthropic:5h", "anthropic:7d:fable"], usedFractions: {} };
-	const expiring = { requiresLimit: false, blocking: [], expiresAt: new Date(NOW + 60_000).toISOString() };
+	const expiring = { requiresLimit: false, blocking: [], expiresAt: at(60_000) };
 
 	it.each<{
 		name: string;
@@ -408,117 +369,75 @@ describe("planClaudeResetRedemptions: window consent", () => {
 			expected: "window-disabled",
 		},
 	])("$name", ({ trigger, modes, usage, credit, expected }) => {
-		const plan = planClaudeResetRedemptions(
-			input({
-				trigger: trigger ?? "blocked",
-				modelId: "claude-fable-5",
-				settings: settings(modes),
-				...(usage ? { reports: [report(usage)] } : {}),
-				...(credit ? { statuses: [status({ credit })] } : {}),
-			}),
-		);
+		const result = plan({
+			trigger: trigger ?? "blocked",
+			modelId: "claude-fable-5",
+			settings: settings({ modes }),
+			...(usage ? { reports: [report(usage)] } : {}),
+			...(credit ? { statuses: [status({ credit })] } : {}),
+		});
 		const rule = trigger === "sweep" ? "expiring-credit" : "blocked-account";
 		const outcome: string | undefined =
-			plan.actions.find(action => action.reason === rule)?.window ??
-			plan.skipped.find(skip => skip.rule === rule)?.reason;
+			result.actions.find(action => action.reason === rule)?.window ??
+			result.skipped.find(skip => skip.rule === rule)?.reason;
 		expect(outcome).toBe(expected);
 	});
 });
 
 describe("planClaudeResetRedemptions: expiry salvage", () => {
+	const idle = [report({ fiveHourUsed: 0, weeklyUsed: 0, sonnetUsed: 0 })];
+	const unlimitedCredit = (expiresInMs: number): Partial<UsageResetCredit> => ({
+		expiresAt: at(expiresInMs),
+		requiresLimit: false,
+		blocking: [],
+		usedFractions: {},
+	});
+
 	it("salvages at the inclusive five-minute boundary despite zero horizon, reserve, and zero usage", () => {
-		const urgentInput = input({
+		const urgent = input({
 			trigger: "sweep",
-			settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 1, salvageHorizonMs: 0 },
-			reports: [report({ fiveHourUsed: 0, weeklyUsed: 0, sonnetUsed: 0 })],
-			statuses: [
-				status({
-					credit: {
-						expiresAt: new Date(NOW + 5 * 60_000).toISOString(),
-						requiresLimit: false,
-						blocking: [],
-						usedFractions: {},
-					},
-				}),
-			],
+			settings: settings({ keepCredits: 1, salvageHorizonMs: 0 }),
+			reports: idle,
+			statuses: [status({ credit: unlimitedCredit(URGENT_MS) })],
 		});
-		expect(planClaudeResetRedemptions(urgentInput).actions).toMatchObject([
+		expect(planClaudeResetRedemptions(urgent).actions).toMatchObject([
 			{
 				reason: "expiring-credit",
 				target: { credentialId: 11, creditId: "cedar-1" },
-				expiresInMs: 5 * 60_000,
+				expiresInMs: URGENT_MS,
 				salvageUsedFraction: 0,
 				requiresLimit: false,
 			},
 		]);
-		expect(
-			planClaudeResetRedemptions({ ...urgentInput, settings: { ...urgentInput.settings, modes: {} } }).actions,
-		).toEqual([]);
-		for (const expiresInMs of [-1, 0, 5 * 60_000 + 1]) {
-			expect(
-				planClaudeResetRedemptions({
-					...urgentInput,
-					statuses: [
-						status({
-							credit: {
-								...urgentInput.statuses[0]!.credits[0]!,
-								expiresAt: new Date(NOW + expiresInMs).toISOString(),
-							},
-						}),
-					],
-				}).actions,
-			).toEqual([]);
+		expect(planClaudeResetRedemptions({ ...urgent, settings: { ...urgent.settings, modes: {} } }).actions).toEqual(
+			[],
+		);
+		for (const expiresInMs of [-1, 0, URGENT_MS + 1]) {
+			const statuses = [status({ credit: unlimitedCredit(expiresInMs) })];
+			expect(planClaudeResetRedemptions({ ...urgent, statuses }).actions).toEqual([]);
 		}
-		expect(
-			planClaudeResetRedemptions({
-				...urgentInput,
-				nowMs: NOW + 5 * 60_000 - 1,
-				reports: [report({ fiveHourUsed: 0, weeklyUsed: 0, sonnetUsed: 0 })],
-			}).actions,
-		).toHaveLength(1);
+		expect(planClaudeResetRedemptions({ ...urgent, nowMs: NOW + URGENT_MS - 1 }).actions).toHaveLength(1);
 	});
 
 	it("preserves reserve, usage, and horizon policies immediately outside the urgent window", () => {
-		const outsideInput = input({
+		const outside = input({
 			trigger: "sweep",
 			reports: [report({ fiveHourUsed: 0.1, weeklyUsed: 0.1, sonnetUsed: 0.1 })],
-			statuses: [
-				status({
-					credit: {
-						expiresAt: new Date(NOW + 5 * 60_000 + 1).toISOString(),
-						requiresLimit: false,
-						blocking: [],
-						usedFractions: {},
-					},
-				}),
-			],
+			statuses: [status({ credit: unlimitedCredit(URGENT_MS + 1) })],
 		});
-		const mostlyFree = planClaudeResetRedemptions(outsideInput);
-		expect(mostlyFree.actions).toEqual([]);
-		expect(mostlyFree.skipped[0]?.reason).toBe("window-mostly-free");
-		const reserved = planClaudeResetRedemptions({
-			...outsideInput,
-			settings: { ...outsideInput.settings, keepCredits: 1 },
-		});
-		expect(reserved.actions).toEqual([]);
-		expect(reserved.skipped[0]?.reason).toBe("reserve");
-		const noHorizon = planClaudeResetRedemptions({
-			...outsideInput,
-			reports: [report()],
-			settings: { ...outsideInput.settings, salvageHorizonMs: 0 },
-		});
-		expect(noHorizon.actions).toEqual([]);
+		expectFirstSkip(planClaudeResetRedemptions(outside), "window-mostly-free");
+		expectFirstSkip(planClaudeResetRedemptions({ ...outside, settings: settings({ keepCredits: 1 }) }), "reserve");
+		const noHorizon = { ...outside, reports: [report()], settings: settings({ salvageHorizonMs: 0 }) };
+		expect(planClaudeResetRedemptions(noHorizon).actions).toEqual([]);
 	});
 
 	it("uses urgent salvage rather than bypassing the blocked-recovery reserve", () => {
-		const plan = planClaudeResetRedemptions(
-			input({
-				settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 1, salvageHorizonMs: 0 },
-				statuses: [status({ credit: { expiresAt: new Date(NOW + 60_000).toISOString() } })],
-			}),
-		);
-		expect(plan.actions).toMatchObject([{ reason: "expiring-credit", requiresLimit: true }]);
-		expect(plan.skipped).toContainEqual({
+		const result = plan({
+			settings: settings({ keepCredits: 1, salvageHorizonMs: 0 }),
+			statuses: [status({ credit: { expiresAt: at(60_000) } })],
+		});
+		expect(result.actions).toMatchObject([{ reason: "expiring-credit", requiresLimit: true }]);
+		expect(result.skipped).toContainEqual({
 			accountKey: "anthropic|org-a|11",
 			rule: "blocked-account",
 			reason: "reserve",
@@ -526,17 +445,7 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
 	});
 
 	it("salvages only live eligible Juniper grants with supported five-hour exhaustion", () => {
-		const juniper = status({
-			credit: {
-				id: "juniper_tide",
-				program: "juniper_tide",
-				clears: ["anthropic:5h"],
-				blocking: [],
-				usedFractions: {},
-				requiresLimit: true,
-				expiresAt: new Date(NOW + 5 * 60_000).toISOString(),
-			},
-		});
+		const juniper = status({ credit: { ...JUNIPER, blocking: [], usedFractions: {}, expiresAt: at(URGENT_MS) } });
 		const juniperInput = input({
 			trigger: "sweep",
 			reports: [report({ fiveHourUsed: 1, weeklyUsed: 0.5 })],
@@ -555,121 +464,80 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
 			[0, 0, "no-blocked-window"],
 			[1, 1, "incomplete-coverage"],
 		] as const) {
-			const plan = planClaudeResetRedemptions({
-				...juniperInput,
-				reports: [report({ fiveHourUsed, weeklyUsed })],
-			});
-			expect(plan.actions).toEqual([]);
-			expect(plan.skipped[0]?.reason).toBe(reason);
+			expectFirstSkip(
+				planClaudeResetRedemptions({ ...juniperInput, reports: [report({ fiveHourUsed, weeklyUsed })] }),
+				reason,
+			);
 		}
 		expect(
 			planClaudeResetRedemptions({ ...juniperInput, statuses: [{ ...juniper, eligible: false }] }).actions,
 		).toEqual([]);
-		const outside = planClaudeResetRedemptions({
-			...juniperInput,
-			statuses: [
-				status({
-					credit: { ...juniper.credits[0]!, expiresAt: new Date(NOW + 5 * 60_000 + 1).toISOString() },
-				}),
-			],
-		});
-		expect(outside.actions).toEqual([]);
-		expect(outside.skipped[0]?.reason).toBe("unsupported-program");
+		const later = status({ credit: { ...juniper.credits[0]!, expiresAt: at(URGENT_MS + 1) } });
+		expectFirstSkip(planClaudeResetRedemptions({ ...juniperInput, statuses: [later] }), "unsupported-program");
 	});
 
 	it("never overrides live grant safety or provider constraints for imminent expiry", () => {
-		const urgent = status({ credit: { expiresAt: new Date(NOW + 60_000).toISOString() } });
+		const urgent = status({ credit: { expiresAt: at(60_000) } });
 		const credit = urgent.credits[0]!;
-		const cases: { live: ResetCreditAccountStatus; reason: ClaudeResetSkipReason }[] = [
-			{ live: { ...urgent, eligible: false }, reason: "ineligible" },
-			{ live: { ...urgent, error: "listing failed" }, reason: "credits-unknown" },
-			{ live: { ...urgent, credentialId: Number.NaN }, reason: "no-identity" },
-			{ live: { ...urgent, availableCount: 0 }, reason: "no-credits" },
-			{ live: { ...urgent, redeemableCount: 0 }, reason: "no-credits" },
-			{ live: { ...urgent, nextCreditId: "unselected" }, reason: "no-selected-credit" },
-			{
-				live: { ...urgent, cooldownUntil: new Date(NOW + 1).toISOString() },
-				reason: "provider-cooldown",
-			},
-			{ live: { ...urgent, credits: [{ ...credit, usable: false }] }, reason: "credit-unusable" },
-			{ live: { ...urgent, credits: [{ ...credit, remainingCount: 0 }] }, reason: "credit-unusable" },
-			{ live: { ...urgent, credits: [{ ...credit, expiresAt: "invalid" }] }, reason: "credit-expired" },
-			{ live: { ...urgent, credits: [{ ...credit, expiresAt: undefined }] }, reason: "no-expiring-credit" },
-			{
-				live: { ...urgent, credits: [{ ...credit, clears: ["anthropic:5h"] }] },
-				reason: "incomplete-coverage",
-			},
-			{
-				live: { ...urgent, credits: [{ ...credit, blocking: ["anthropic:unsupported"] }] },
-				reason: "unsupported-window",
-			},
+		const withCredit = (patch: Partial<UsageResetCredit>) => ({ ...urgent, credits: [{ ...credit, ...patch }] });
+		const cases: Array<[ResetCreditAccountStatus, ClaudeResetSkipReason]> = [
+			[{ ...urgent, eligible: false }, "ineligible"],
+			[{ ...urgent, error: "listing failed" }, "credits-unknown"],
+			[{ ...urgent, credentialId: Number.NaN }, "no-identity"],
+			[{ ...urgent, availableCount: 0 }, "no-credits"],
+			[{ ...urgent, redeemableCount: 0 }, "no-credits"],
+			[{ ...urgent, nextCreditId: "unselected" }, "no-selected-credit"],
+			[{ ...urgent, cooldownUntil: at(1) }, "provider-cooldown"],
+			[withCredit({ usable: false }), "credit-unusable"],
+			[withCredit({ remainingCount: 0 }), "credit-unusable"],
+			[withCredit({ expiresAt: "invalid" }), "credit-expired"],
+			[withCredit({ expiresAt: undefined }), "no-expiring-credit"],
+			[withCredit({ clears: ["anthropic:5h"] }), "incomplete-coverage"],
+			[withCredit({ blocking: ["anthropic:unsupported"] }), "unsupported-window"],
 		];
-		for (const { live, reason } of cases) {
-			const plan = planClaudeResetRedemptions(input({ trigger: "sweep", statuses: [live] }));
-			expect(plan.actions).toEqual([]);
-			expect(plan.skipped[0]?.reason).toBe(reason);
-		}
-		const limitGated = planClaudeResetRedemptions(
-			input({
-				trigger: "sweep",
-				reports: [report({ fiveHourUsed: 0, weeklyUsed: 0, sonnetUsed: 0 })],
-				statuses: [{ ...urgent, credits: [{ ...credit, blocking: [], usedFractions: {} }] }],
-			}),
+		for (const [live, reason] of cases) expectFirstSkip(sweep({ statuses: [live] }), reason);
+		expectFirstSkip(
+			sweep({ reports: idle, statuses: [withCredit({ blocking: [], usedFractions: {} })] }),
+			"no-blocked-window",
 		);
-		expect(limitGated.actions).toEqual([]);
-		expect(limitGated.skipped[0]?.reason).toBe("no-blocked-window");
 	});
 
 	it("ignores long nonterminal deferrals only while urgent, retaining dedupe and the 60-second cooldown", () => {
-		const urgentInput = input({
-			trigger: "sweep",
-			statuses: [status({ credit: { expiresAt: new Date(NOW + 5 * 60_000).toISOString() } })],
-		});
-		const action = planClaudeResetRedemptions(urgentInput).actions[0]!;
-		expect(action).toBeDefined();
+		const urgent = input({ trigger: "sweep", statuses: [status({ credit: { expiresAt: at(URGENT_MS) } })] });
+		const action = planClaudeResetRedemptions(urgent).actions[0]!;
 		for (const deferredKey of [action.attemptKey, `block|${action.accountKey}|previous-episode`]) {
-			const deferredUntilByKey = new Map([[deferredKey, NOW + HOUR]]);
-			expect(planClaudeResetRedemptions({ ...urgentInput, deferredUntilByKey }).actions).toHaveLength(1);
-			const outside = planClaudeResetRedemptions({ ...urgentInput, nowMs: NOW - 1, deferredUntilByKey });
-			expect(outside.actions).toEqual([]);
-			expect(outside.skipped[0]?.reason).toBe("deferred");
-			const attempted = planClaudeResetRedemptions({
-				...urgentInput,
-				deferredUntilByKey,
-				attemptedKeys: new Set([action.attemptKey]),
+			const deferred = { ...urgent, deferredUntilByKey: new Map([[deferredKey, NOW + HOUR]]) };
+			const lastAttemptAgo = (ms: number) => ({
+				...deferred,
+				lastAttemptAtByAccount: new Map([[action.accountKey, NOW - ms]]),
 			});
-			expect(attempted.actions).toEqual([]);
-			expect(attempted.skipped[0]?.reason).toBe("already-attempted");
-			const cooling = planClaudeResetRedemptions({
-				...urgentInput,
-				deferredUntilByKey,
-				lastAttemptAtByAccount: new Map([[action.accountKey, NOW - 60_000 + 1]]),
-			});
-			expect(cooling.actions).toEqual([]);
-			expect(cooling.skipped[0]?.reason).toBe("cooldown");
-			expect(
-				planClaudeResetRedemptions({
-					...urgentInput,
-					deferredUntilByKey,
-					lastAttemptAtByAccount: new Map([[action.accountKey, NOW - 60_000]]),
-				}).actions,
-			).toHaveLength(1);
+			expect(planClaudeResetRedemptions(deferred).actions).toHaveLength(1);
+			expectFirstSkip(planClaudeResetRedemptions({ ...deferred, nowMs: NOW - 1 }), "deferred");
+			expectFirstSkip(
+				planClaudeResetRedemptions({ ...deferred, attemptedKeys: new Set([action.attemptKey]) }),
+				"already-attempted",
+			);
+			expectFirstSkip(planClaudeResetRedemptions(lastAttemptAgo(60_000 - 1)), "cooldown");
+			expect(planClaudeResetRedemptions(lastAttemptAgo(60_000)).actions).toHaveLength(1);
 		}
 	});
 
-	it("salvages an expiring early-use Cedar grant only for materially used covered quota", () => {
-		const early = status({
-			credit: {
-				requiresLimit: false,
-				blocking: [],
-				clears: ["anthropic:7d"],
-				usedFractions: { "anthropic:7d": 0.4 },
-			},
-		});
-		const plan = planClaudeResetRedemptions(
-			input({ trigger: "sweep", reports: [report({ weeklyUsed: 0.4 })], statuses: [early] }),
-		);
-		expect(plan.actions).toMatchObject([
+	it("salvages an expiring Cedar grant only for materially used covered quota, and a limit-gated one only when exhausted", () => {
+		const covered = (requiresLimit: boolean, used: number) =>
+			sweep({
+				reports: [report({ weeklyUsed: used })],
+				statuses: [
+					status({
+						credit: {
+							requiresLimit,
+							blocking: [],
+							clears: ["anthropic:7d"],
+							usedFractions: { "anthropic:7d": used },
+						},
+					}),
+				],
+			});
+		expect(covered(false, 0.4).actions).toMatchObject([
 			{
 				reason: "expiring-credit",
 				target: { provider: "anthropic", credentialId: 11, creditId: "cedar-1", orgId: "org-a" },
@@ -678,52 +546,18 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
 				requiresLimit: false,
 			},
 		]);
-
-		const mostlyFree = planClaudeResetRedemptions(
-			input({
-				trigger: "sweep",
-				reports: [report({ weeklyUsed: 0.1 })],
-				statuses: [status({ credit: { ...early.credits[0]!, usedFractions: { "anthropic:7d": 0.1 } } })],
-			}),
-		);
-		expect(mostlyFree.actions).toEqual([]);
-		expect(mostlyFree.skipped[0]?.reason).toBe("window-mostly-free");
-	});
-
-	it("requires actual exhaustion before salvaging a limit-gated Cedar grant", () => {
-		const partial = status({
-			credit: {
-				requiresLimit: true,
-				blocking: [],
-				clears: ["anthropic:7d"],
-				usedFractions: { "anthropic:7d": 0.8 },
-			},
-		});
-		const plan = planClaudeResetRedemptions(
-			input({ trigger: "sweep", reports: [report({ weeklyUsed: 0.8 })], statuses: [partial] }),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped[0]?.reason).toBe("no-blocked-window");
+		expectFirstSkip(covered(false, 0.1), "window-mostly-free");
+		expectFirstSkip(covered(true, 0.8), "no-blocked-window");
 	});
 
 	it("keeps same-email organizations and their attempt keys independent", () => {
-		const firstStatus = status({ credentialId: 11, orgId: "org-a", active: true });
-		const secondStatus = status({
-			credentialId: 22,
-			orgId: "org-b",
-			active: false,
-			credit: { id: "cedar-2" },
+		const result = sweep({
+			reports: [report({ orgId: "org-a" }), report({ orgId: "org-b" })],
+			statuses: [status(), status({ credentialId: 22, orgId: "org-b", active: false, credit: { id: "cedar-2" } })],
 		});
-		const plan = planClaudeResetRedemptions(
-			input({
-				trigger: "sweep",
-				reports: [report({ orgId: "org-a" }), report({ orgId: "org-b" })],
-				statuses: [firstStatus, secondStatus],
-			}),
-		);
-		expect(plan.actions.map(action => action.accountKey)).toEqual(["anthropic|org-a|11", "anthropic|org-b|22"]);
-		expect(new Set(plan.actions.map(action => action.attemptKey)).size).toBe(2);
-		expect(plan.actions.map(action => action.target.credentialId)).toEqual([11, 22]);
+		expect(result.actions.map(action => action.accountKey)).toEqual(["anthropic|org-a|11", "anthropic|org-b|22"]);
+		expect(new Set(result.actions.map(action => action.attemptKey)).size).toBe(2);
+		expect(result.actions.map(action => action.target.credentialId)).toEqual([11, 22]);
 	});
 });
 
@@ -732,17 +566,16 @@ describe("claudeResetStatusesFromReports", () => {
 	const early = status({
 		credit: { requiresLimit: false, blocking: [], clears: ["anthropic:7d"], usedFractions: { "anthropic:7d": 0.4 } },
 	});
-
-	function withInventory(usage: UsageReport): UsageReport {
-		const { availableCount, redeemableCount, eligible, nextCreditId, credits } = early;
-		return { ...usage, resetCredits: { availableCount, redeemableCount, eligible, nextCreditId, credits } };
-	}
+	const { availableCount, redeemableCount, eligible, nextCreditId, credits } = early;
+	const withInventory = (options: ReportOptions): UsageReport => ({
+		...report({ orgId: "org-a", weeklyUsed: 0.4, ...options }),
+		resetCredits: { availableCount, redeemableCount, eligible, nextCreditId, credits },
+	});
+	const planFor = (accounts: OAuthAccountSummary[], reports: UsageReport[]) =>
+		sweep({ reports, statuses: claudeResetStatusesFromReports(accounts, reports) });
 
 	it("finds a candidate for a credential stored without its organization under the one discovery stamped on its report", () => {
-		const reports = [withInventory(report({ orgId: "org-a", weeklyUsed: 0.4 }))];
-		const statuses = claudeResetStatusesFromReports([legacy], reports);
-		const plan = planClaudeResetRedemptions(input({ trigger: "sweep", reports, statuses }));
-		expect(plan.actions).toMatchObject([
+		expect(planFor([legacy], [withInventory({})]).actions).toMatchObject([
 			{
 				reason: "expiring-credit",
 				accountKey: "anthropic|org-a|11",
@@ -753,11 +586,13 @@ describe("claudeResetStatusesFromReports", () => {
 
 	it("never hands a credential stored without its organization the report of a stored credential for the same account", () => {
 		const sibling: OAuthAccountSummary = { ...legacy, position: 1, credentialId: 22, orgId: "org-a", active: false };
-		const reports = [withInventory(report({ orgId: "org-a", weeklyUsed: 0.4 }))];
-		const statuses = claudeResetStatusesFromReports([legacy, sibling], reports);
-		const plan = planClaudeResetRedemptions(input({ trigger: "sweep", reports, statuses }));
-		expect(plan.actions.map(action => action.target.credentialId)).toEqual([22]);
-		expect(plan.skipped).toContainEqual({ accountKey: "anthropic|-|11", rule: "account", reason: "credits-unknown" });
+		const result = planFor([legacy, sibling], [withInventory({})]);
+		expect(result.actions.map(action => action.target.credentialId)).toEqual([22]);
+		expect(result.skipped).toContainEqual({
+			accountKey: "anthropic|-|11",
+			rule: "account",
+			reason: "credits-unknown",
+		});
 	});
 
 	it("keeps a credential stored without its organization apart from another member of that organization", () => {
@@ -768,12 +603,7 @@ describe("claudeResetStatusesFromReports", () => {
 			orgId: "org-a",
 			active: false,
 		};
-		const reports = [
-			withInventory(report({ orgId: "org-a", weeklyUsed: 0.4 })),
-			withInventory(report({ orgId: "org-a", email: "member@example.com", weeklyUsed: 0.4 })),
-		];
-		const statuses = claudeResetStatusesFromReports([legacy, member], reports);
-		const plan = planClaudeResetRedemptions(input({ trigger: "sweep", reports, statuses }));
-		expect(plan.actions.map(action => action.accountKey)).toEqual(["anthropic|org-a|11", "anthropic|org-a|22"]);
+		const result = planFor([legacy, member], [withInventory({}), withInventory({ email: "member@example.com" })]);
+		expect(result.actions.map(action => action.accountKey)).toEqual(["anthropic|org-a|11", "anthropic|org-a|22"]);
 	});
 });

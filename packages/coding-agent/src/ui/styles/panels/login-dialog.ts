@@ -1,9 +1,4 @@
-/**
- * The sign-in flow in the terminal: a box titled `Login to <provider>` with
- * the flow as it happened — the sign-in link (accented, every wrapped row a
- * link to it), how to open it, instructions, prompts with their fields and
- * answers, waits and progress (dim).
- */
+/** The sign-in flow: a titled box with the link, instructions, prompts, answers and progress. */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -24,7 +19,9 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				content.push("");
 				break;
 			case "url":
-				for (const row of wrap(piece.url, inner)) content.push(theme.fg("accent", link(piece.url, row)));
+				for (const row of wrap((cx.hyperlinks ? piece.label : undefined) ?? piece.url, inner)) {
+					content.push(theme.fg("accent", link(piece.url, row)));
+				}
 				break;
 			case "text": {
 				for (const row of wrap(

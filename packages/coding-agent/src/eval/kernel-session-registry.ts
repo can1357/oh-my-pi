@@ -10,6 +10,7 @@ import {
 	isCancellationError,
 	isTimedOutCancellation,
 	type SessionOwners,
+	settleSessionReset,
 	waitForPromiseWithCancellation,
 } from "./executor-base";
 
@@ -94,6 +95,8 @@ interface KernelSessionRegistry<TKernel extends RegistryKernel, TOptions extends
 	disposeByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void>;
 	executeOnSession(code: string, cwd: string, options: TOptions): Promise<R>;
 	peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined;
+	/** Live kernels of every session `ownerId` holds. */
+	liveKernelsOwnedBy(ownerId: string): TKernel[];
 }
 
 export function normalizeKernelSessionCwd(cwd: string): string {
@@ -425,32 +428,31 @@ export function createKernelSessionRegistry<
 		return kernel?.isAlive() ? kernel : undefined;
 	}
 
+	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
+		const kernels: TKernel[] = [];
+		for (const session of sessions.values()) {
+			if (session.ownerIds.has(ownerId) && session.kernel.isAlive()) kernels.push(session.kernel);
+		}
+		return kernels;
+	}
+
 	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
 		if (options.bridge && !options.bridgeSessionId) {
 			options.bridgeSessionId = sessionId;
 		}
-		if (options.reset) {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-			else {
-				servedKernelIds.delete(sessionKey);
-				const resetPromise = resetSession(sessionKey);
-				resettingSessions.set(
-					sessionKey,
-					resetPromise.then(() => undefined),
-				);
-				try {
-					await resetPromise;
-				} finally {
-					resettingSessions.delete(sessionKey);
-				}
-			}
-		} else {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-		}
+		const resetting = settleSessionReset(
+			resettingSessions,
+			sessionKey,
+			options.reset
+				? () => {
+						servedKernelIds.delete(sessionKey);
+						return resetSession(sessionKey);
+					}
+				: undefined,
+		);
+		if (resetting) await resetting;
 		const session = await acquireSession(sessionKey, sessionId, cwd, options);
 		throwIfCallerCancelled(options);
 		const kernel = await acquireLiveSessionKernel(session, cwd, options);
@@ -484,5 +486,5 @@ export function createKernelSessionRegistry<
 		return result;
 	}
 
-	return { disposeAll, disposeByOwner, executeOnSession, peekLiveKernel };
+	return { disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel };
 }

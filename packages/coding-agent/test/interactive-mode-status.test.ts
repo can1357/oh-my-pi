@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
+import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -6,15 +8,24 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import { jsx } from "@oh-my-pi/pi-tui";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
-import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
+import { instrumentRelay, waitFor } from "./collab/helpers/throttled-host";
+import {
+	type ContextOverrides,
+	createInteractiveModeContext,
+	renderTranscript,
+} from "./helpers/interactive-mode-context";
 import { renderRows } from "./helpers/mode-terminal";
 
 /** A fixture context whose transcript helpers are the real {@link UiHelpers}. */
-function createHarness(): { ctx: InteractiveModeContext; helpers: UiHelpers } {
+function createHarness(overrides?: ContextOverrides): { ctx: InteractiveModeContext; helpers: UiHelpers } {
 	const ctx = createInteractiveModeContext({
-		session: { buildTranscriptSessionContext: () => buildSessionContext([]) },
+		...overrides,
+		session: { buildTranscriptSessionContext: () => buildSessionContext([]), ...overrides?.session },
 	});
 	const helpers = new UiHelpers(ctx);
+	ctx.showStatus = helpers.showStatus.bind(helpers);
+	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
 	ctx.renderSessionContext = helpers.renderSessionContext.bind(helpers);
 	ctx.renderSessionContextIncrementally = helpers.renderSessionContextIncrementally.bind(helpers);
@@ -40,48 +51,26 @@ describe("InteractiveMode.showStatus", () => {
 		resetSettingsForTest();
 	});
 
-	test("coalesces immediately-sequential status messages", () => {
+	test("coalesces sequential statuses, re-mounts an identical one, and appends after other content", () => {
 		const { ctx, helpers } = createHarness();
 
 		helpers.showStatus("STATUS_ONE");
-		expect(blocks(ctx)).toHaveLength(1);
-		expect(lastText(ctx)).toContain("STATUS_ONE");
-
 		helpers.showStatus("STATUS_TWO");
-		// second status updates the previous notice instead of appending
 		expect(blocks(ctx)).toHaveLength(1);
 		expect(lastText(ctx)).toContain("STATUS_TWO");
 		expect(lastText(ctx)).not.toContain("STATUS_ONE");
-	});
 
-	test("a repeated identical status swaps in a fresh notice so native terminals re-toast it", () => {
-		const { ctx, helpers } = createHarness();
-
-		helpers.showStatus("Objective: ship it");
+		// A repeated status swaps in a new block: native terminals only toast a node they have not seen.
 		const first = blocks(ctx)[0];
-		helpers.showStatus("Objective: ship it");
-		// One line in the transcript, but a new block: the reconciler only
-		// sends a toast for a node it has not seen, never for identical props.
+		helpers.showStatus("STATUS_TWO");
 		expect(blocks(ctx)).toHaveLength(1);
 		expect(blocks(ctx)[0]).not.toBe(first);
-		expect(lastText(ctx)).toContain("Objective: ship it");
-	});
 
-	test("appends a new status line if something else was added in between", () => {
-		const { ctx, helpers } = createHarness();
-
-		helpers.showStatus("STATUS_ONE");
-		expect(blocks(ctx)).toHaveLength(1);
-
-		// Something else gets added to the chat in between status updates
 		ctx.present(() => jsx("text", { text: "OTHER" }));
-		expect(blocks(ctx)).toHaveLength(2);
-
-		helpers.showStatus("STATUS_TWO");
-		// adds a fresh notice rather than rewriting the stale one
+		helpers.showStatus("STATUS_THREE");
 		expect(blocks(ctx)).toHaveLength(3);
-		expect(lastText(ctx)).toContain("STATUS_TWO");
-		expect(blockText(blocks(ctx)[0])).toContain("STATUS_ONE");
+		expect(lastText(ctx)).toContain("STATUS_THREE");
+		expect(blockText(blocks(ctx)[0])).toContain("STATUS_TWO");
 	});
 
 	test("a keyed status updates its line across notices but appends once other content follows", () => {
@@ -107,24 +96,81 @@ describe("InteractiveMode.showStatus", () => {
 		expect(blockText(blocks(ctx)[0])).toContain("Connected");
 	});
 
-	test("preserves startup notifications while rendering the initial transcript", async () => {
-		const { ctx, helpers } = createHarness();
+	test("a collab host replaces its reconnecting notice when the relay recovers", async () => {
+		const { ctx } = createHarness();
+		const host = new CollabHost(ctx);
+		const relay = installInMemoryRelay();
+		try {
+			const probe = instrumentRelay(relay, { throttle: false });
+			await host.start("ws://localhost:8788");
+			expect(transcript(ctx)).not.toContain("Collab relay reconnected");
 
-		helpers.showWarning("startup notification probe");
-		await helpers.renderInitialMessages({ preserveExistingChat: true });
+			probe.hostSocket().close();
+			await waitFor(() => !host.relayConnected, "host did not see the relay disconnect");
+			expect(transcript(ctx)).toContain("reconnecting…");
+			ctx.showStatus("Unrelated status", { collapse: false });
 
-		expect(transcript(ctx)).toContain("startup notification probe");
+			await waitFor(() => host.relayConnected, "host did not reconnect to the relay");
+			const recovered = transcript(ctx);
+			expect(recovered).not.toContain("reconnecting…");
+			expect(recovered).toContain("Collab relay reconnected");
+			expect(recovered).toContain("Unrelated status");
+		} finally {
+			try {
+				await host.stop("test done");
+			} finally {
+				uninstallInMemoryRelay();
+			}
+		}
 	});
 
-	test("preserves optimistic user signatures when rebuilding transcript state", () => {
+	test("a collab guest clears its reconnecting notice once the host snapshot is restored", async () => {
+		const { ctx: hostCtx } = createHarness({ session: { emitNotice: () => {} } });
+		const { ctx: guestCtx } = createHarness({
+			session: {
+				switchSession: async () => true,
+				newSession: async () => true,
+				agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+			},
+			eventController: { resetTranscriptAnchors: () => {}, takeDisplaceableComponents: () => [] },
+			resetObserverRegistry: () => {},
+			syncRunningSubagentBadge: () => {},
+		});
+		guestCtx.setCollabGuest = guest => {
+			Object.assign(guestCtx, { collabGuest: guest });
+		};
+		const host = new CollabHost(hostCtx);
+		const guest = new CollabGuestLink(guestCtx);
+		const relay = installInMemoryRelay();
+		const connect = spyOn(relay, "connect");
+		try {
+			await host.start("ws://localhost:8788");
+			await guest.join(host.link);
+			const guestSocket = connect.mock.calls.find(([socket]) => socket.role === "guest")?.[0];
+			if (!guestSocket) throw new Error("relay did not see a guest connection");
+			guestSocket.close();
+			await waitFor(() => lastText(guestCtx).includes("reconnecting…"), "guest did not show a retry notice");
+			await waitFor(() => lastText(guestCtx).includes("Reconnected to collab session"), "guest did not recover");
+			expect(transcript(guestCtx)).not.toContain("reconnecting…");
+		} finally {
+			try {
+				await guest.leave("test done").finally(() => host.stop("test done"));
+			} finally {
+				uninstallInMemoryRelay();
+			}
+		}
+	});
+
+	test("rebuilding the transcript keeps startup notifications and the optimistic user signature (#783)", async () => {
 		const { ctx, helpers } = createHarness();
 		ctx.optimisticUserMessageSignature = "hello\u00001";
 
+		helpers.showWarning("startup notification probe");
+		await helpers.renderInitialMessages({ preserveExistingChat: true });
 		helpers.renderSessionContext(buildSessionContext([]));
 
-		// renderSessionContext must not clear the signature — the message_start
-		// handler owns this lifecycle and uses it to guard against clearing the
-		// user's in-progress editor draft during an optimistic send (#783).
+		expect(transcript(ctx)).toContain("startup notification probe");
+		// message_start owns the signature: it guards the in-progress draft during an optimistic send.
 		expect(ctx.optimisticUserMessageSignature).toBe("hello\u00001");
 	});
 });

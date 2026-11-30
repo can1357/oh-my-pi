@@ -30,7 +30,7 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import type { WorkingTerm } from "../styles/dock/working";
-import { kbdKeys } from "../keys/format";
+import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatTooltipKey } from "../keys/hints";
 
 /** A maintenance run in the working row's place: a retry waiting out its delay, or context compaction. */
@@ -107,7 +107,9 @@ export function workingLabel(spec: WorkingSpec): string {
 /** The line a text terminal shows at wall time `now`. */
 export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: string) => string): string {
 	const variant = spec.variant;
-	const cancel = spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
+	// Only a maintenance line names the cancel key; the working look draws the key as its glyph.
+	const cancel =
+		variant === undefined || spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
 		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;

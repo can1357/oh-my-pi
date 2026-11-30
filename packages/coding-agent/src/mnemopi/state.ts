@@ -4,6 +4,7 @@ import type * as MnemopiNs from "@oh-my-pi/pi-mnemopi";
 import type {
 	MemoryFacadeStats,
 	Mnemopi,
+	MnemopiOptions,
 	RecallResult,
 	RememberFacadeOptions,
 	RememberInput,
@@ -30,6 +31,7 @@ import {
 } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
+import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import memoryRecallChangesPrompt from "../prompts/system/memory-recall-changes.md" with { type: "text" };
@@ -37,7 +39,7 @@ import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with
 import { type MnemopiBackendConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { mnemopiEmbedClient } from "./embed-client";
 import { filterRelevantMemories } from "./relevance";
-import { cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
+import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
 
 /** A rendered recall block and where each tracked memory's text starts in it. */
 interface RecallBlock {
@@ -318,6 +320,20 @@ export interface MnemopiSessionStateApi {
 	rememberScoped(memory: MnemopiRememberInput, options?: MnemopiRememberOptions, target?: MnemopiBankTarget): string;
 	getScopedStats(): MnemopiBankStats[];
 	consolidate(options?: MnemopiConsolidateOptions): Promise<void>;
+}
+
+/**
+ * The memory instructions. They say automatic retention of completed turns is enabled
+ * only when it is: `mnemopi.autoRetain` is on and the session is top-level. A subagent
+ * aliases its parent's banks and retains nothing of its own
+ * ({@link MnemopiSessionState.maybeRetainOnAgentEnd}). The line states the policy, not
+ * that a turn was saved: retention runs every `mnemopi.retainEveryNTurns` turns, and a
+ * backend that failed to start retains nothing. Read from the settings, not from a
+ * Mnemopi state: a session renders its first system prompt before its state exists.
+ * A live `mnemopi.*` edit re-applies the backend, so the state's config agrees with the settings.
+ */
+export function renderMnemopiInstructions(settings: Settings, subagent: boolean): string {
+	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && cfgMnemopiAutoRetain.get(settings) });
 }
 
 export class MnemopiSessionState implements MnemopiSessionStateApi {
@@ -751,7 +767,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * that ends in "…" when it cut one.
 	 */
 	budgetRecallBlock(block: string): string {
-		const instructions = prompt.render(mnemopiInstructions);
+		const instructions = renderMnemopiInstructions(this.session.settings, this.aliasOf !== undefined);
 		return truncateApproxTokens(
 			[instructions, block].join("\n\n").trim(),
 			cfgMnemopiInjectionTokenLimit.get(this.session.settings),
@@ -1220,7 +1236,14 @@ function createScopedResources(config: MnemopiBackendConfig): MnemopiScopedResou
 	const open = (bank: string): MnemopiScopedMemory => {
 		const existing = memories.get(bank);
 		if (existing) return existing;
-		const scoped = { bank, memory: createMemory(config, bank) };
+		const scoped = {
+			bank,
+			memory: openBankMemory(config, bank, {
+				proactiveLinking: config.proactiveLinking,
+				polyphonicRecall: config.polyphonicRecall,
+				enhancedRecall: config.enhancedRecall,
+			}),
+		};
 		memories.set(bank, scoped);
 		return scoped;
 	};
@@ -1330,7 +1353,8 @@ function normalizeRecallQuery(query: string): string {
 		.trim();
 }
 
-function createMemory(config: MnemopiBackendConfig, bank: string): Mnemopi {
+/** Open the coding agent's Mnemopi instance on `bank`; `options` are applied over the configured provider options. */
+export function openBankMemory(config: MnemopiBackendConfig, bank: string, options: MnemopiOptions): Mnemopi {
 	const providerOptions = config.providerOptions as Record<string, unknown>;
 	const { Mnemopi } = requireMnemopi();
 	return new Mnemopi({
@@ -1341,9 +1365,7 @@ function createMemory(config: MnemopiBackendConfig, bank: string): Mnemopi {
 		authorType: "agent",
 		channelId: bank,
 		...providerOptions,
-		proactiveLinking: config.proactiveLinking,
-		polyphonicRecall: config.polyphonicRecall,
-		enhancedRecall: config.enhancedRecall,
+		...options,
 	} as ConstructorParameters<typeof Mnemopi>[0]);
 }
 

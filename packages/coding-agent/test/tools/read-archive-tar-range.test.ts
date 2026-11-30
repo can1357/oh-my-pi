@@ -1,11 +1,11 @@
 import { afterEach, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { RACY_STAMP_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/tools/racy-stamp";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as ar from "@oh-my-pi/pi-utils/ar";
+import { toolSession } from "../helpers/ucodingagen7";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -19,13 +19,7 @@ async function settle(filePath: string): Promise<void> {
 }
 
 function makeSession(cwd: string): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => null,
-		settings: Settings.isolated(),
-	};
+	return toolSession(cwd);
 }
 
 it("lists a plain TAR past the in-memory ceiling and reads only its selected small member", async () => {

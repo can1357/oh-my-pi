@@ -17,6 +17,8 @@ rust_library(
         "src/file/magic*",
         # Embedded Perl modules.
         "src/perl/**/*.pm",
+        # Perl's UCD character names, zstd-compressed.
+        "src/perl/charnames.zst",
         # `include_bytes!` wire captures for the rsync sender tests.
         "src/rsync/sender/testdata/*",
     ]),

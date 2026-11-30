@@ -4,6 +4,8 @@ import * as path from "node:path";
 import {
 	$env,
 	$which,
+	directoryIsEnterableSync,
+	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
 	isExecutable,
@@ -219,7 +221,9 @@ function runningImageReplaced(): boolean {
  * newest process in that group, so anchoring them to the install dir leaks
  * into newly opened terminal tabs. With no declared host entry (bun test, SDK
  * embedding) fall back to a cwd-relative `src/cli.ts`, which Bun subprocess
- * IPC handles more reliably under `bun test`.
+ * IPC handles more reliably under `bun test`. A compiled binary refuses to
+ * start in a deleted working directory, so once this process's cwd is gone
+ * (e.g. a removed worktree) the hosted branches pin {@link getSafeProjectCwd}.
  *
  * `sameBuild` keeps a worker that runs host-sent code (JS eval preludes) on
  * this process's build: after an in-place upgrade the on-disk binary is a
@@ -230,10 +234,17 @@ export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?:
 		options?.sameBuild && process.platform === "linux" && isCompiledBinary() && runningImageReplaced()
 			? "/proc/self/exe"
 			: resolveExecutablePath();
-	if (isCompiledBinary()) return { cmd: [executable, workerArg] };
+	// Bun caches `process.cwd()` on the main thread (it throws only in workers),
+	// so check the directory itself.
+	let inherited: string | undefined;
+	try {
+		inherited = process.cwd();
+	} catch {}
+	const cwd = inherited !== undefined && directoryIsEnterableSync(inherited) ? undefined : getSafeProjectCwd();
+	if (isCompiledBinary()) return { cmd: [executable, workerArg], cwd };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
-		return { cmd: [executable, hostEntry, workerArg] };
+		return { cmd: [executable, hostEntry, workerArg], cwd };
 	}
 	const packageRoot = path.resolve(import.meta.dir, "..", "..");
 	return { cmd: [executable, "src/cli.ts", workerArg], cwd: packageRoot };
@@ -608,6 +619,34 @@ export function spawnWorkerOrUnavailable<Handle>(
 		logger.warn(warnMessage, { error: error instanceof Error ? error.message : String(error) });
 		return unavailable(error);
 	}
+}
+
+/** Builds the error {@link listenWorkerErrors} reports for each Worker failure event. */
+export interface WorkerErrorSources {
+	event(event: ErrorEvent): Error;
+	messageError(data: unknown): Error;
+	/** When set, the worker's `close` event is reported as this error. */
+	exit?(): Error;
+}
+
+/** Forwards a Worker's `error`, `messageerror` and (optionally) `close` events to `handler`; returns the unsubscribe. Shared by the in-thread worker handles. */
+export function listenWorkerErrors(
+	worker: Worker,
+	handler: (error: Error) => void,
+	sources: WorkerErrorSources,
+): () => void {
+	const onError = (event: ErrorEvent): void => handler(sources.event(event));
+	const onMessageError = (event: MessageEvent): void => handler(sources.messageError(event.data));
+	const exit = sources.exit;
+	const onClose = exit ? (): void => handler(exit()) : undefined;
+	worker.addEventListener("error", onError);
+	worker.addEventListener("messageerror", onMessageError);
+	if (onClose) worker.addEventListener("close", onClose);
+	return () => {
+		worker.removeEventListener("error", onError);
+		worker.removeEventListener("messageerror", onMessageError);
+		if (onClose) worker.removeEventListener("close", onClose);
+	};
 }
 
 /** Forward a worker's structured `log` message to the matching logger level. */

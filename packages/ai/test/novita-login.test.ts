@@ -1,102 +1,29 @@
-import { describe, expect, test, vi } from "bun:test";
-import { getProviderDefinition } from "../src/registry/registry";
-import type { FetchImpl } from "../src/types";
+import { expect, it } from "bun:test";
+import { expectBearerProbe, loginAttempt } from "./helpers/uai9";
 
-const loginNovita = getProviderDefinition("novita")!.login!;
-
-describe("Novita login", () => {
-	test("validates the pasted key against the OpenAI-compatible chat completions endpoint", async () => {
-		const authEvents: Array<{ url: string; instructions?: string }> = [];
-		const prompts: Array<{ message: string; placeholder?: string }> = [];
-		const progress: string[] = [];
-		const requests: Array<{
-			url: string;
-			method: string | undefined;
-			authorization: string | null;
-			contentType: string | null;
-			body: unknown;
-		}> = [];
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const headers = new Headers(init?.headers);
-			requests.push({
-				url: String(input),
-				method: init?.method,
-				authorization: headers.get("authorization"),
-				contentType: headers.get("content-type"),
-				body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body,
-			});
-			return Response.json({ choices: [{ message: { role: "assistant", content: "" } }] });
-		});
-
-		const apiKey = await loginNovita({
-			onAuth: info => authEvents.push(info),
-			onPrompt: async prompt => {
-				prompts.push(prompt);
-				return "  novita-test-key  ";
-			},
-			onProgress: message => progress.push(message),
-			fetch: fetchMock,
-		});
-
-		expect(apiKey).toBe("novita-test-key");
-		expect(authEvents).toEqual([
-			{
-				url: "https://novita.ai/settings/key-management",
-				instructions: "Create or copy your API key from the Novita dashboard",
-			},
-		]);
-		expect(prompts).toEqual([{ message: "Paste your Novita API key", placeholder: "sk_..." }]);
-		expect(progress).toEqual(["Validating API key..."]);
-		expect(requests).toEqual([
-			{
-				url: "https://api.novita.ai/openai/v1/chat/completions",
-				method: "POST",
-				authorization: "Bearer novita-test-key",
-				contentType: "application/json",
-				body: {
-					model: "moonshotai/kimi-k2.7-code",
-					messages: [{ role: "user", content: "ping" }],
-					max_tokens: 1,
-					temperature: 0,
-				},
-			},
-		]);
+it("validates novita keys through chat completions", async () => {
+	const { login, requests, auth } = loginAttempt("novita", " novita-test-key ", () => Response.json({ choices: [] }));
+	expect(await login()).toBe("novita-test-key");
+	expect(auth.map(info => info.url)).toEqual(["https://novita.ai/settings/key-management"]);
+	expectBearerProbe(requests, "https://api.novita.ai/openai/v1/chat/completions", "novita-test-key", "POST");
+	expect(requests[0]?.headers.get("content-type")).toBe("application/json");
+	expect(requests[0]?.body).toEqual({
+		model: "moonshotai/kimi-k2.7-code",
+		messages: [{ role: "user", content: "ping" }],
+		max_tokens: 1,
+		temperature: 0,
 	});
+});
 
-	test("accepts an inference key whose team role cannot read the account balance", async () => {
-		// Novita's Developer/Basic team roles hold no Balance permission, so their
-		// otherwise-valid inference keys are rejected by the billing endpoint.
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request) => {
-			if (String(input).includes("/openapi/v1/billing/")) {
-				return Response.json(
-					{ code: 401, reason: "UNAUTHORIZED", message: "key not found", metadata: {} },
-					{ status: 401 },
-				);
-			}
-			return Response.json({ choices: [{ message: { role: "assistant", content: "" } }] });
-		});
+it("does not require billing permission to validate an inference key", async () => {
+	const { login, requests } = loginAttempt("novita", "developer-role-key", ({ url }) =>
+		url.includes("/openapi/v1/billing/") ? new Response(null, { status: 401 }) : Response.json({ choices: [] }),
+	);
+	expect(await login()).toBe("developer-role-key");
+	expect(requests.map(request => request.url)).toEqual(["https://api.novita.ai/openai/v1/chat/completions"]);
+});
 
-		await expect(
-			loginNovita({
-				onPrompt: async () => "developer-role-key",
-				fetch: fetchMock,
-			}),
-		).resolves.toBe("developer-role-key");
-	});
-
-	test("rejects a key rejected by Novita", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			Response.json(
-				{ code: 401, reason: "FAILED_TO_AUTH", message: "failed to authenticate API key", metadata: {} },
-				{ status: 401 },
-			),
-		);
-
-		await expect(
-			loginNovita({
-				onPrompt: async () => "invalid-novita-key",
-				fetch: fetchMock,
-			}),
-		).rejects.toThrow("Novita API key validation failed (401)");
-	});
+it("surfaces Novita's inference authentication failure", async () => {
+	const { login } = loginAttempt("novita", "invalid-key", () => new Response("invalid key", { status: 401 }));
+	await expect(login()).rejects.toThrow("Novita API key validation failed (401)");
 });

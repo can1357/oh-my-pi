@@ -1730,7 +1730,7 @@ mod tests {
 	/// Runs `df` with `args` and exported `env`, from the repository's
 	/// crate directory. Returns `(status, stdout, stderr)`.
 	fn run(env: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
-		let (mut host, capture) = Host::for_test("df", "", env!("CARGO_MANIFEST_DIR"));
+		let (mut host, capture) = Host::for_test("df", "", std::env::current_dir().expect("test cwd"));
 		for (key, value) in env {
 			host.set_test_var(key, value);
 		}
@@ -1755,8 +1755,8 @@ mod tests {
 	/// Mount point printed for the `/` operand: the root, or on Windows the
 	/// drive root holding the crate directory.
 	fn root_target() -> String {
-		let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-		crate_dir.ancestors().last().unwrap_or(crate_dir).to_string_lossy().into_owned()
+		let cwd = std::env::current_dir().expect("test cwd");
+		cwd.ancestors().last().unwrap().to_string_lossy().into_owned()
 	}
 
 	#[test]

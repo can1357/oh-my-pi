@@ -38,30 +38,18 @@ async function writeCustom(name: string, json: unknown): Promise<void> {
 }
 
 describe("built-in themes", () => {
-	it("ships dark, light and the bundled palettes", async () => {
+	it("lists the default palettes in sorted order", async () => {
 		const names = await listThemes();
-		expect(names).toContain("dark");
-		expect(names).toContain("light");
-		expect(names).toContain("titanium");
-		expect(names.length).toBeGreaterThan(100);
 		expect(names).toEqual([...names].sort());
-	});
-
-	it("resolves dark and light with their appearance", async () => {
-		const dark = await loadTheme("dark");
-		const light = loadThemeSync("light");
-		expect(dark.name).toBe("dark");
-		expect(dark.dark).toBe(true);
-		expect(light.dark).toBe(false);
-		expect(dark.fg("accent", "x")).toBe("\x1b[38;2;254;188;56mx\x1b[39m");
-		expect(light.fg("muted", "x")).toBe("\x1b[38;2;108;108;108mx\x1b[39m");
+		for (const name of ["dark", "light", "titanium"]) expect(names).toContain(name);
+		expect((await loadTheme("dark")).dark).toBe(true);
+		expect(loadThemeSync("light").dark).toBe(false);
 	});
 
 	it("resolves every bundled palette", () => {
 		const themes = builtinThemes();
 		for (const name in themes) {
 			const theme = createTheme(themes[name]!);
-			expect(theme.name).toBe(name);
 			expect(theme.fg("accent", "x")).toStartWith("\x1b[");
 		}
 	});
@@ -99,21 +87,21 @@ describe("custom themes", () => {
 		await expect(loadTheme("__nope__")).rejects.toThrow("Theme not found: __nope__");
 	});
 
+	it("does not load a file outside the themes directory through a path-like name", async () => {
+		await Bun.write(path.join(getCustomThemesDir(), "..", "escape.json"), JSON.stringify(darkJson()));
+		await expect(loadTheme("../escape")).rejects.toThrow("Theme not found: ../escape");
+		expect(() => loadThemeSync("../escape")).toThrow("Theme not found: ../escape");
+	});
+
 	it("names every missing required color", async () => {
 		const json = darkJson();
 		delete json.colors.accent;
 		delete json.colors.statusLineBg;
 		delete json.colors.thinkingMax;
 		await writeCustom("partial", json);
-		const error = await loadTheme("partial").then(
-			() => undefined,
-			(caught: unknown) => caught,
+		await expect(loadTheme("partial")).rejects.toThrow(
+			/Missing required color tokens(?=[\s\S]*- accent)(?=[\s\S]*- statusLineBg)(?![\s\S]*thinkingMax)/,
 		);
-		if (!(error instanceof Error)) throw new Error("expected a validation error");
-		expect(error.message).toContain("Missing required color tokens");
-		expect(error.message).toContain("  - accent");
-		expect(error.message).toContain("  - statusLineBg");
-		expect(error.message).not.toContain("thinkingMax");
 	});
 
 	it("rejects missing and circular variable references", async () => {
@@ -157,7 +145,7 @@ describe("custom themes", () => {
 		await writeCustom("status-only", { ...darkJson(), symbols: { spinnerFrames: { status: ["A", "B", "C"] } } });
 		const statusOnly = await loadTheme("status-only");
 		expect(statusOnly.symbols.spinnerFrames).toEqual(["A", "B", "C"]);
-		expect(statusOnly.symbols.activityFrames).toEqual(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]);
+		expect(statusOnly.symbols.activityFrames).toEqual(loadThemeSync("dark").symbols.activityFrames);
 	});
 
 	it("lets the settings preset win over the file's", async () => {

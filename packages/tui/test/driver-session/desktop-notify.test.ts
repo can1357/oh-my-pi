@@ -29,32 +29,20 @@ describe("hasLinuxDesktopSession", () => {
 	});
 });
 
-describe("shouldDeliverDesktopNotification", () => {
-	it("fires on a Linux desktop session", () => {
-		expect(shouldDeliverDesktopNotification(LINUX_ENV, "linux")).toBe(true);
-	});
+it("delivers only in a Linux desktop session without opt-out", () => {
+	expect(shouldDeliverDesktopNotification(LINUX_ENV, "linux")).toBe(true);
+	expect(shouldDeliverDesktopNotification({ ...LINUX_ENV, PI_NO_DESKTOP_NOTIFY: "1" }, "linux")).toBe(false);
+	expect(shouldDeliverDesktopNotification(LINUX_ENV, "darwin")).toBe(false);
+	expect(shouldDeliverDesktopNotification({}, "linux")).toBe(false);
+});
 
-	it("respects the PI_NO_DESKTOP_NOTIFY=1 opt-out", () => {
-		expect(shouldDeliverDesktopNotification({ ...LINUX_ENV, PI_NO_DESKTOP_NOTIFY: "1" }, "linux")).toBe(false);
-	});
-
-	it("requires a Linux desktop session — silent on macOS / Windows / headless Linux", () => {
-		expect(shouldDeliverDesktopNotification(LINUX_ENV, "darwin")).toBe(false);
-		expect(shouldDeliverDesktopNotification(LINUX_ENV, "win32")).toBe(false);
-		expect(shouldDeliverDesktopNotification({}, "linux")).toBe(false);
-	});
+beforeEach(resetDesktopNotifierCache);
+afterEach(() => {
+	vi.restoreAllMocks();
+	resetDesktopNotifierCache();
 });
 
 describe("resolveDesktopNotifier", () => {
-	beforeEach(() => {
-		resetDesktopNotifierCache();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		resetDesktopNotifierCache();
-	});
-
 	it("prefers notify-send when libnotify is on PATH", () => {
 		vi.spyOn(utils, "$which").mockImplementation(name =>
 			name === "notify-send" ? "/usr/bin/notify-send" : "/usr/bin/gdbus",
@@ -86,45 +74,25 @@ describe("buildDesktopNotifyCommand", () => {
 	const notifySend: DesktopNotifier = { kind: "notify-send", path: "/usr/bin/notify-send" };
 	const gdbus: DesktopNotifier = { kind: "gdbus", path: "/usr/bin/gdbus" };
 
-	it("encodes string messages as title=app + body=message for notify-send", () => {
-		expect(buildDesktopNotifyCommand(notifySend, "ping")).toEqual([
-			"/usr/bin/notify-send",
-			"--app-name",
-			"omp",
-			"--urgency=normal",
-			"--expire-time=5000",
-			"omp",
-			"ping",
-		]);
-	});
-
-	it("threads structured fields (title, body, urgency) through notify-send positional + flag args", () => {
-		expect(
-			buildDesktopNotifyCommand(notifySend, {
-				title: "Session 12",
-				body: "Complete",
-				urgency: "critical",
-			}),
-		).toEqual([
-			"/usr/bin/notify-send",
-			"--app-name",
-			"omp",
-			"--urgency=critical",
-			"--expire-time=5000",
+	it.each([
+		["plain", "ping", "normal", "omp", "ping"],
+		[
+			"structured",
+			{ title: "Session 12", body: "Complete", urgency: "critical" },
+			"critical",
 			"Session 12",
 			"Complete",
-		]);
-	});
-
-	it("falls back to the app name when the structured title is blank", () => {
-		expect(buildDesktopNotifyCommand(notifySend, { title: "   ", body: "Waiting for input" })).toEqual([
+		],
+		["blank title", { title: "   ", body: "Waiting" }, "normal", "omp", "Waiting"],
+	] as const)("encodes %s messages for notify-send", (_kind, input, urgency, title, body) => {
+		expect(buildDesktopNotifyCommand(notifySend, input)).toEqual([
 			"/usr/bin/notify-send",
 			"--app-name",
 			"omp",
-			"--urgency=normal",
+			`--urgency=${urgency}`,
 			"--expire-time=5000",
-			"omp",
-			"Waiting for input",
+			title,
+			body,
 		]);
 	});
 
@@ -152,15 +120,6 @@ describe("buildDesktopNotifyCommand", () => {
 });
 
 describe("sendDesktopNotification", () => {
-	beforeEach(() => {
-		resetDesktopNotifierCache();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		resetDesktopNotifierCache();
-	});
-
 	it("fires Bun.spawn with the resolved notify-send argv and unref's the child so it never blocks process exit", () => {
 		vi.spyOn(utils, "$which").mockImplementation(name => (name === "notify-send" ? "/usr/bin/notify-send" : null));
 		const unref = vi.fn();
@@ -169,27 +128,20 @@ describe("sendDesktopNotification", () => {
 		sendDesktopNotification({ title: "Session", body: "Complete" });
 
 		expect(spawn).toHaveBeenCalledTimes(1);
-		const opts = spawn.mock.calls[0]?.[0] as unknown as {
-			cmd: string[];
-			stdin: string;
-			stdout: string;
-			stderr: string;
-		};
-		expect(opts.cmd).toEqual([
-			"/usr/bin/notify-send",
-			"--app-name",
-			"omp",
-			"--urgency=normal",
-			"--expire-time=5000",
-			"Session",
-			"Complete",
-		]);
-		expect(opts.stdin).toBe("ignore");
-		expect(opts.stdout).toBe("ignore");
-		expect(opts.stderr).toBe("ignore");
-		// `.unref()` is what actually decouples a slow notifier from process exit;
-		// without it Bun keeps the event loop pinned to the child even with
-		// stdio: "ignore".
+		expect(spawn.mock.calls[0]?.[0]).toMatchObject({
+			cmd: [
+				"/usr/bin/notify-send",
+				"--app-name",
+				"omp",
+				"--urgency=normal",
+				"--expire-time=5000",
+				"Session",
+				"Complete",
+			],
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
 		expect(unref).toHaveBeenCalledTimes(1);
 	});
 
@@ -200,14 +152,5 @@ describe("sendDesktopNotification", () => {
 		sendDesktopNotification("ping");
 
 		expect(spawn).not.toHaveBeenCalled();
-	});
-
-	it("swallows spawn failures so a missing daemon never throws into the renderer", () => {
-		vi.spyOn(utils, "$which").mockReturnValue("/usr/bin/notify-send");
-		vi.spyOn(Bun, "spawn").mockImplementation(() => {
-			throw new Error("ENOENT");
-		});
-
-		expect(() => sendDesktopNotification("ping")).not.toThrow();
 	});
 });

@@ -77,64 +77,56 @@ function withSteps(steps: MCPProgress[]): MCPServerConnection {
 	});
 }
 
-describe("MCP tools/call progress updates", () => {
-	for (const kind of ["connected"] as const) {
-		it(`${kind}: emits coalesced progress partials without changing the final result`, async () => {
-			const connection = withSteps([
-				{ progress: 1, message: "Fetching\n\trows" },
-				{ progress: 2, message: "Fetching rows" },
-				{ progress: 3, total: 4, message: "Fetching rows" },
-				{ progress: 4, total: 4 },
-				{ progress: 5 },
-			]);
-			const tool = new MCPTool(connection, definition);
-			const updates: AgentToolResult<MCPToolDetails>[] = [];
-			const actual = await tool.execute("progress", {}, partial => updates.push(partial), context);
-			const baseline = await tool.execute("no-progress", {}, undefined, context);
+/** Executes `tool` once, collecting every progress partial. */
+async function collect(tool: MCPTool, id = "progress") {
+	const updates: AgentToolResult<MCPToolDetails>[] = [];
+	const final = await tool.execute(id, {}, partial => updates.push(partial), context);
+	return { final, updates, texts: updates.map(update => (update.content[0] as { text: string }).text) };
+}
 
-			expect(updates.map(update => update.content[0])).toEqual([
-				{ type: "text", text: "Fetching rows" },
-				{ type: "text", text: "Fetching rows (3/4)" },
-				{ type: "text", text: "4/4" },
-				{ type: "text", text: "5" },
-			]);
-			expect(updates[0]?.details).toEqual({
-				serverName: connection.name,
-				mcpToolName: definition.name,
-				provider: "fixture",
-				providerName: "Fixture",
-				progress: { progress: 1, message: "Fetching\n\trows" },
-			});
-			expect(
-				updates.every(update => !Object.hasOwn(update, "isError") && !Object.hasOwn(update.details!, "isError")),
-			).toBe(true);
-			expect(actual).toEqual(baseline);
-			expect(actual.isError).toBe(true);
-			expect<unknown>(actual.details?.structuredContent).toEqual(result.structuredContent);
-			expect(actual.details).not.toHaveProperty("progress");
-			// Coalescing belongs to one execute call, not to the reusable tool instance.
-			const next: AgentToolResult<MCPToolDetails>[] = [];
-			await tool.execute("next", {}, partial => next.push(partial), context);
-			expect(next).toHaveLength(4);
+describe("MCP tools/call progress updates", () => {
+	it("emits coalesced progress partials without changing the final result", async () => {
+		const connection = withSteps([
+			{ progress: 1, message: "Fetching\n\trows" },
+			{ progress: 2, message: "Fetching rows" },
+			{ progress: 3, total: 4, message: "Fetching rows" },
+			{ progress: 4, total: 4 },
+			{ progress: 5 },
+		]);
+		const tool = new MCPTool(connection, definition);
+		const { final, updates, texts } = await collect(tool);
+		const baseline = await tool.execute("no-progress", {}, undefined, context);
+
+		expect(texts).toEqual(["Fetching rows", "Fetching rows (3/4)", "4/4", "5"]);
+		expect(updates[0]?.details).toEqual({
+			serverName: connection.name,
+			mcpToolName: definition.name,
+			provider: "fixture",
+			providerName: "Fixture",
+			progress: { progress: 1, message: "Fetching\n\trows" },
 		});
-	}
+		expect(
+			updates.every(update => !Object.hasOwn(update, "isError") && !Object.hasOwn(update.details!, "isError")),
+		).toBe(true);
+		expect(final).toEqual(baseline);
+		expect(final.isError).toBe(true);
+		expect<unknown>(final.details?.structuredContent).toEqual(result.structuredContent);
+		expect(final.details).not.toHaveProperty("progress");
+		// Coalescing belongs to one execute call, not to the reusable tool instance.
+		expect((await collect(tool, "next")).updates).toHaveLength(4);
+	});
 
 	it("caps and sanitizes a multiline server message in the partial's text, keeping the count", async () => {
 		const message = `first\n\t${"x".repeat(400)}`;
-		const tool = new MCPTool(
-			withSteps([
-				{ progress: 1, message },
-				{ progress: 2, total: 3, message },
-			]),
-			definition,
+		const { texts } = await collect(
+			new MCPTool(
+				withSteps([
+					{ progress: 1, message },
+					{ progress: 2, total: 3, message },
+				]),
+				definition,
+			),
 		);
-		const updates: AgentToolResult<MCPToolDetails>[] = [];
-		await tool.execute("bounded-message", {}, partial => updates.push(partial), context);
-		const texts = updates.map(update => {
-			const content = update.content[0];
-			if (content?.type !== "text") throw new Error("missing progress text");
-			return content.text;
-		});
 		expect(texts).toHaveLength(2);
 		for (const text of texts) {
 			expect(text).toStartWith("first ");
@@ -146,35 +138,27 @@ describe("MCP tools/call progress updates", () => {
 
 	it("shows home paths in the partial's text as ~ and keeps the raw message in details", async () => {
 		const message = `Indexing ${os.homedir()}/private/repo`;
-		const tool = new MCPTool(withSteps([{ progress: 1, total: 2, message }]), definition);
-		const updates: AgentToolResult<MCPToolDetails>[] = [];
-		await tool.execute("home-path", {}, partial => updates.push(partial), context);
-		expect(updates.map(update => update.content[0])).toEqual([
-			{ type: "text", text: "Indexing ~/private/repo (1/2)" },
-		]);
+		const { texts, updates } = await collect(
+			new MCPTool(withSteps([{ progress: 1, total: 2, message }]), definition),
+		);
+		expect(texts).toEqual(["Indexing ~/private/repo (1/2)"]);
 		expect(updates[0]?.details?.progress).toEqual({ progress: 1, total: 2, message });
 	});
 
-	for (const kind of ["connected"] as const) {
-		for (const failure of ["auth", "connection"] as const) {
-			it(`${kind}: retains progress on a ${failure} retry`, async () => {
-				const first = connectionFor(options => {
-					report(options, { progress: 1, message: "initial" });
-					if (failure === "connection") throw new Error("Transport closed");
-					return {
-						content: [{ type: "text", text: "authorize" }],
-						isError: true,
-						_meta: { "mcp/www_authenticate": ["Bearer realm=fixture"] },
-					};
-				});
-				const next = withSteps([{ progress: 2, message: "retry" }]);
-				const tool = new MCPTool(first, definition, async () => next);
-				const messages: string[] = [];
-				await tool.execute("retry", {}, partial => messages.push(partial.details!.progress!.message!), context);
-				expect(messages).toEqual(["initial", "retry"]);
-			});
-		}
-	}
+	it.each(["auth", "connection"] as const)("retains progress on a %s retry", async failure => {
+		const first = connectionFor(options => {
+			report(options, { progress: 1, message: "initial" });
+			if (failure === "connection") throw new Error("Transport closed");
+			return {
+				content: [{ type: "text", text: "authorize" }],
+				isError: true,
+				_meta: { "mcp/www_authenticate": ["Bearer realm=fixture"] },
+			};
+		});
+		const next = withSteps([{ progress: 2, message: "retry" }]);
+		const { texts } = await collect(new MCPTool(first, definition, async () => next));
+		expect(texts).toEqual(["initial", "retry"]);
+	});
 
 	it("coalesces a progress burst to its newest step and drops one still waiting when the call ends", async () => {
 		const tool = new MCPTool(
@@ -186,10 +170,9 @@ describe("MCP tools/call progress updates", () => {
 			}),
 			definition,
 		);
-		const texts: unknown[] = [];
-		await tool.execute("burst", {}, partial => texts.push(partial.content[0]), context);
+		const { updates } = await collect(tool);
 		vi.advanceTimersByTime(PROGRESS_UPDATE_INTERVAL_MS * 2);
-		expect(texts).toEqual([
+		expect(updates.map(update => update.content[0])).toEqual([
 			{ type: "text", text: "1/9" },
 			{ type: "text", text: "3/9" },
 		]);

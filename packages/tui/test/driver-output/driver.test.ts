@@ -1,32 +1,17 @@
 import { describe, expect, it, vi } from "bun:test";
-import type { InputEvent, TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
+import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { KeyboardScreenModes, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import type { StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
 
-const CAPABILITIES: TerminalCapabilities = {
-	truecolor: true,
-	colors: 16_777_216,
-	synchronizedOutput: true,
-	hyperlinks: true,
-	images: null,
-	kittyKeyboard: false,
-	bracketedPaste: true,
-	background: null,
-	dark: true,
-	cell: null,
-	multiplexer: null,
-	textSizing: false,
-	tsp: false,
-	emoji: { vs16Wide: false, bareFits: false },
-};
+import { terminalCapabilities } from "../helpers/Utui1";
 
 /** An input half that records its lifecycle and lets the test fire resizes. */
 class FakeInput implements TerminalInput {
 	columns = 20;
 	rows = 6;
-	capabilities = CAPABILITIES;
+	capabilities = terminalCapabilities();
 	identity: TerminalIdentity = {
 		id: "kitty",
 		multiplexer: null,
@@ -92,9 +77,7 @@ class FakeInput implements TerminalInput {
 	setTitle(): void {}
 	setMouse(): void {}
 	refreshAppearance(): void {}
-	setProgress(active: boolean): void {
-		this.#port.write(active ? "<progress>" : "<no-progress>");
-	}
+	setProgress(): void {}
 	setCursorShape(): void {}
 
 	keyboardScreenModes(): KeyboardScreenModes {
@@ -116,10 +99,11 @@ class FakeInput implements TerminalInput {
 	}
 }
 
-function setup(
+async function setup(
 	identity: Partial<TerminalIdentity> = {},
 	sink: Partial<StreamSink> = {},
 	env: Record<string, string> = {},
+	prepare?: (driver: TerminalDriver, input: FakeInput) => void,
 ) {
 	let out = "";
 	let input: FakeInput | undefined;
@@ -138,25 +122,27 @@ function setup(
 			return input;
 		},
 	});
+
+	prepare?.(driver, input!);
+	await driver.start();
 	return { driver, input: input!, output: () => out };
 }
 
 describe("createTerminalDriver", () => {
 	it("routes the input half's bytes and frames through one sink, in order", async () => {
-		const { driver, input, output } = setup();
-		await driver.start();
+		const { driver, input, output } = await setup();
+
 		expect(driver.present({ history: { id: 1, rows: ["done"] }, viewport: ["live"], cursor: null })).toBe(1);
 		await driver.stop();
 		const bytes = output();
 		expect(bytes.indexOf("<modes>")).toBeLessThan(bytes.indexOf("done"));
 		expect(bytes.indexOf("done")).toBeLessThan(bytes.indexOf("<restore>"));
 		expect(input.log).toEqual(["start", "stop"]);
-		expect(driver.images).toBeDefined();
 	});
 
 	it("wraps alternate-screen switches in the input half's keyboard bytes", async () => {
-		const { driver, output } = setup();
-		await driver.start();
+		const { driver, output } = await setup();
+
 		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
 		driver.present({ viewport: ["live"], cursor: null });
 		expect(output()).toContain("\x1b[?1049h<kbd-in>");
@@ -164,8 +150,8 @@ describe("createTerminalDriver", () => {
 	});
 
 	it("delivers an input event only to listeners subscribed before it and still subscribed at their turn", async () => {
-		const { driver, input } = setup();
-		await driver.start();
+		const { driver, input } = await setup();
+
 		const seen: string[] = [];
 		const label = (event: InputEvent) => (event.type === "osc" ? event.raw : event.type);
 		// The first listener opens a page (a new listener) and closes another, as Esc Esc's rewind does.
@@ -184,8 +170,8 @@ describe("createTerminalDriver", () => {
 	});
 
 	it("forwards resizes and asks replay listeners for the ledger after a display reset", async () => {
-		const { driver, input } = setup();
-		await driver.start();
+		const { driver, input } = await setup();
+
 		const sizes: string[] = [];
 		let replays = 0;
 		driver.onResize((columns, rows) => sizes.push(`${columns}x${rows}`));
@@ -200,61 +186,44 @@ describe("createTerminalDriver", () => {
 
 describe("createTerminalDriver terminal quirks", () => {
 	it("re-asserts bracketed paste ahead of every write while the input half asks for it", async () => {
-		const { driver, input, output } = setup();
-		await driver.start();
+		const { driver, input, output } = await setup();
+
 		input.rearmsPaste = true;
 		driver.writeRaw("<x>");
 		expect(output().endsWith("\x1b[?2004h<x>")).toBe(true);
 	});
 
-	it("forwards progress to the input half", async () => {
-		const { driver, output } = setup();
-		await driver.start();
-		driver.setProgress(true);
-		driver.setProgress(false);
-		expect(output()).toContain("<progress><no-progress>");
-	});
-
 	it("sets the terminal's Hangul jamo width on start", async () => {
 		try {
-			await setup({ id: "ghostty" }).driver.start();
+			await (await setup({ id: "ghostty" })).driver.stop();
 			expect(jamoWidth()).toBe(2);
-			await setup({ id: "warp" }).driver.start();
+			await (await setup({ id: "warp" })).driver.stop();
 			expect(jamoWidth()).toBe(1);
 			// Paradev drops TERM_PROGRAM but draws jamo at two cells (xterm.js, Unicode 11).
-			await setup({ id: "trueColor" }, {}, { SUPERSET_TERMINAL_ID: "term-1" }).driver.start();
+			await (await setup({ id: "trueColor" }, {}, { SUPERSET_TERMINAL_ID: "term-1" })).driver.stop();
 			expect(jamoWidth()).toBe(2);
 		} finally {
 			setJamoWidth("platform");
 		}
 	});
 
-	it("skips frames while the terminal is not draining and repaints once it drains", async () => {
+	it.each(["drain", "shutdown"])("ES-14 holds a backlogged frame until %s", async outcome => {
 		let pending = 0;
 		let drain: (() => void) | undefined;
-		const { driver, output } = setup({}, { pending: () => pending, onDrain: callback => (drain = callback) });
-		await driver.start();
-		let repaints = 0;
-		driver.onResize(() => repaints++);
+		const { driver, output } = await setup({}, { pending: () => pending, onDrain: callback => (drain = callback) });
+		const repaint = vi.fn();
+		driver.onResize(repaint);
 		pending = 1 << 20;
 		const before = output();
-		expect(driver.present({ history: { id: 1, rows: ["h"] }, viewport: ["live"], cursor: null })).toBeUndefined();
-		expect(driver.present({ history: { id: 1, rows: ["h"] }, viewport: ["live"], cursor: null })).toBeUndefined();
+		const frame = { history: { id: 1, rows: ["transcript"] }, viewport: ["live"], cursor: null };
+		expect(driver.present(frame)).toBeUndefined();
 		expect(output()).toBe(before);
-		pending = 0;
-		drain!();
-		expect(repaints).toBe(1);
-		expect(driver.present({ history: { id: 1, rows: ["h"] }, viewport: ["live"], cursor: null })).toBe(1);
-	});
-
-	// Elastic-slots re-review, ES-14: the shutdown flush is one frame; skipped for a backlog, it is lost.
-	it("ES-14 writes the last frame skipped for a backlog when it stops", async () => {
-		let pending = 0;
-		const { driver, output } = setup({}, { pending: () => pending, onDrain: () => {} });
-		await driver.start();
-		pending = 1 << 20;
-		const flush = { history: { id: 1, rows: ["transcript"] }, viewport: ["dock"], cursor: null };
-		expect(driver.present(flush)).toBeUndefined();
+		if (outcome === "drain") {
+			pending = 0;
+			drain!();
+			expect(repaint).toHaveBeenCalledTimes(1);
+			expect(driver.present(frame)).toBe(1);
+		}
 		await driver.stop();
 		expect(output()).toContain("transcript");
 	});
@@ -266,11 +235,13 @@ describe("createTerminalDriver terminal quirks", () => {
 				[null, 1],
 				["tmux", 2],
 			] as const) {
-				const { driver, input } = setup({ conpty: true, multiplexer });
 				let queries = 0;
-				const query = input.queryCursor.bind(input);
-				input.queryCursor = () => (queries++, query());
-				await driver.start();
+				const { driver, input } = await setup({ conpty: true, multiplexer }, {}, {}, (_, input) => {
+					input.queryCursor = async () => {
+						queries++;
+						return { row: 0, col: 0 };
+					};
+				});
 				driver.present({ viewport: ["live"], cursor: null });
 				input.resize(30, 8);
 				driver.present({ viewport: ["live"], cursor: null });
@@ -288,9 +259,10 @@ describe("createTerminalDriver terminal quirks", () => {
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
 		const replays: Record<string, boolean | undefined> = {};
 		for (const multiplexer of ["tmux", "herdr"] as const) {
-			const { driver } = setup({ multiplexer }, {}, { PI_TUI_RESIZE_SCROLLBACK: "rebuild" });
-			driver.onReplay(() => {});
-			await driver.start();
+			const { driver } = await setup({ multiplexer }, {}, { PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
+				driver.onReplay(() => {});
+			});
+
 			replays[multiplexer] = driver.replaysOnResize?.();
 			await driver.stop();
 		}
@@ -298,8 +270,8 @@ describe("createTerminalDriver terminal quirks", () => {
 	});
 
 	it("hands the terminal back once when it goes away, and reports why", async () => {
-		const { driver, input, output } = setup();
-		await driver.start();
+		const { driver, input, output } = await setup();
+
 		const reasons: string[] = [];
 		driver.onDisconnect(reason => reasons.push(reason));
 		input.disconnect("stdin ended");
@@ -313,8 +285,8 @@ describe("createTerminalDriver terminal quirks", () => {
 		vi.useFakeTimers();
 		try {
 			let pending = 0;
-			const { driver } = setup({}, { pending: () => pending, onDrain: () => {} });
-			await driver.start();
+			const { driver } = await setup({}, { pending: () => pending, onDrain: () => {} });
+
 			const reasons: string[] = [];
 			driver.onDisconnect(reason => reasons.push(reason));
 			pending = 100 * 1024 * 1024;

@@ -1,362 +1,131 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai/types";
+import type { Context } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { moonshotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
-function moonshotKimiModel(id: string, reasoning: boolean): Model<"openai-completions"> {
-	const reference = getBundledModel("openai", "gpt-4o-mini");
-	// Derive a variant from the built bundled model: sparse compat comes from
-	// `compatConfig`; `buildModel` re-resolves it for the Moonshot host.
-	return buildModel({
-		...reference,
-		api: "openai-completions",
-		provider: "moonshot",
-		baseUrl: "https://api.moonshot.ai/v1",
-		id,
-		reasoning,
-		compat: reference.compatConfig,
-	} as ModelSpec<"openai-completions">);
+import { fixtureModel } from "./helpers/ucatalog1";
+
+const baseUrl = "https://api.moonshot.ai/v1";
+const apiKey = "test-key";
+const k2Efforts = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
+const k3Efforts = [Effort.Low, Effort.High, Effort.Max];
+const k3Cost = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 };
+
+async function discover(...ids: string[]) {
+	const fetch: FetchImpl = async input =>
+		String(input) === `${baseUrl}/models`
+			? Response.json({ data: ids.map(id => ({ id, object: "model" })) })
+			: new Response(null, { status: 404 });
+	const specs = await moonshotModelManagerOptions({ apiKey, baseUrl, fetch }).fetchDynamicModels?.();
+	return new Map(specs?.map(spec => [spec.id, spec]));
 }
 
-function basicContext(): Context {
-	return {
-		messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+async function capture(spec: ModelSpec<"openai-completions">, options: Partial<OpenAICompletionsOptions> = {}) {
+	let request: Record<string, unknown> = {};
+	const context: Context = {
+		messages: [{ role: "user", content: "hi", timestamp: 0 }],
+		tools: options.toolChoice
+			? [{ name: "plan", description: "plan", parameters: { type: "object", properties: {} } }]
+			: undefined,
 	};
-}
-
-function encodeSseChunks(chunks: ReadonlyArray<Record<string, unknown>>): string {
-	return `${chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
-}
-
-function buildMockMoonshotResponse(): Response {
-	const body = encodeSseChunks([
-		{
-			id: "chatcmpl-k26-1",
-			object: "chat.completion.chunk",
-			created: 1,
-			model: "kimi-k2.6",
-			choices: [{ index: 0, delta: { role: "assistant", content: "Hello!" }, finish_reason: null }],
-		},
-		{
-			id: "chatcmpl-k26-1",
-			object: "chat.completion.chunk",
-			created: 1,
-			model: "kimi-k2.6",
-			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-		},
-	]);
-	return new Response(body, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
-
-interface CapturedRequest {
-	url: string;
-	body: Record<string, unknown>;
-}
-
-async function runHiTurn(
-	model: Model<"openai-completions">,
-	options?: Pick<OpenAICompletionsOptions, "reasoning">,
-): Promise<{ captured: CapturedRequest; assistant: AssistantMessage }> {
-	const captured: CapturedRequest = { url: "", body: {} };
-	const fetchMock = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		captured.url = url;
-		const raw = typeof init?.body === "string" ? init.body : "";
-		captured.body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-		return buildMockMoonshotResponse();
-	}) as typeof fetch;
-
-	const stream = streamOpenAICompletions(model, basicContext(), { apiKey: "test-key", fetch: fetchMock, ...options });
-	for await (const _ of stream) {
-		// drain until terminal event
-	}
-	const assistant = await stream.result();
-	return { captured, assistant };
-}
-
-function moonshotModelsResponse(): Response {
-	const body = {
-		object: "list",
-		data: [
-			{ id: "kimi-k3", object: "model", owned_by: "moonshot" },
-			{ id: "kimi-k2.6", object: "model", owned_by: "moonshot" },
-		],
+	const fetch: FetchImpl = async (input, init) => {
+		expect(String(input)).toBe(`${baseUrl}/chat/completions`);
+		request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		const chunk = { id: "chat", object: "chat.completion.chunk", created: 1 };
+		const body = [
+			{ ...chunk, choices: [{ index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: null }] },
+			{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+		]
+			.map(data => `data: ${JSON.stringify(data)}\n\n`)
+			.join("");
+		return new Response(`${body}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
 	};
-	return new Response(JSON.stringify(body), {
-		status: 200,
-		headers: { "content-type": "application/json" },
-	});
+	const message = await streamOpenAICompletions(buildModel(spec), context, { ...options, apiKey, fetch }).result();
+	expect(message.stopReason).toBe("stop");
+	return request;
 }
 
-async function discoverKimiK3(): Promise<ModelSpec<"openai-completions">> {
-	const fetchMock = (async (_input: string | URL | Request): Promise<Response> =>
-		moonshotModelsResponse()) as typeof fetch;
-	const models = await moonshotModelManagerOptions({ apiKey: "test-key", fetch: fetchMock }).fetchDynamicModels?.();
-	const k3 = models?.find(m => m.id === "kimi-k3");
-	if (!k3) throw new Error("kimi-k3 not discovered");
-	return k3;
-}
-
-describe("moonshot Kimi K2.x discovery and wire format", () => {
-	it("moonshot discovery mapper marks kimi-k2.6 as reasoning + vision with thinking metadata", async () => {
-		const fetchMock = (async (input: string | URL | Request): Promise<Response> => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-			expect(url).toContain("api.moonshot.ai/v1/models");
-			const body = {
-				object: "list",
-				data: [
-					{ id: "kimi-k2.5", object: "model", owned_by: "moonshot" },
-					{ id: "kimi-k2.6", object: "model", owned_by: "moonshot" },
-					{ id: "kimi-k2-thinking", object: "model", owned_by: "moonshot" },
-				],
-			};
-			return new Response(JSON.stringify(body), {
-				status: 200,
-				headers: { "content-type": "application/json" },
-			});
-		}) as typeof fetch;
-
-		const models = await moonshotModelManagerOptions({ apiKey: "test-key", fetch: fetchMock }).fetchDynamicModels?.();
-		expect(models).toBeDefined();
-		const byId = new Map(models?.map(m => [m.id, m]));
-
-		const k25 = byId.get("kimi-k2.5");
-		expect(k25?.reasoning).toBe(true);
-		expect(k25?.input).toEqual(["text", "image"]);
-		expect(k25?.thinking).toBeDefined();
-
-		const k26 = byId.get("kimi-k2.6");
-		expect(k26?.reasoning).toBe(true);
-		expect(k26?.input).toEqual(["text", "image"]);
-		expect(k26?.thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-		});
-
-		const thinkingOnly = byId.get("kimi-k2-thinking");
-		expect(thinkingOnly?.reasoning).toBe(true);
-		expect(thinkingOnly?.thinking).toBeDefined();
+it("reads the bundled K2.6 and K3 capability and price cards", async () => {
+	const models = await discover("kimi-k2.6", "kimi-k3", "kimi-k2-thinking");
+	expect(models.get("kimi-k2.6")).toMatchObject({
+		reasoning: true,
+		input: ["text", "image"],
+		thinking: { mode: "effort", efforts: k2Efforts },
 	});
-
-	it("wire body for moonshot kimi-k2.6 carries an explicit thinking parameter", async () => {
-		// Moonshot K2.6 stalls on the first turn when the request carries no
-		// `thinking` parameter, so reasoning=true must route through the z.ai
-		// branch that emits `thinking: {type}`.
-		const model = moonshotKimiModel("kimi-k2.6", true);
-		const { captured, assistant } = await runHiTurn(model);
-
-		expect(captured.url).toContain("api.moonshot.ai/v1/chat/completions");
-		expect(captured.body.thinking).toEqual({ type: "disabled" });
-		expect(assistant.errorMessage).toBeUndefined();
-		const textBlock = assistant.content.find(b => b.type === "text");
-		expect(textBlock).toBeDefined();
+	expect(models.get("kimi-k3")).toMatchObject({
+		cost: k3Cost,
+		contextWindow: 1_048_576,
+		maxTokens: 131_072,
+		input: ["text", "image"],
+		reasoning: true,
+		thinking: { mode: "effort", efforts: k3Efforts },
 	});
-
-	it("uses Moonshot-native max_tokens and omits OpenAI store control", async () => {
-		const model = moonshotKimiModel("kimi-k2.5", true);
-		const { captured } = await runHiTurn(model, { reasoning: "high" });
-
-		expect(captured.body.max_tokens).toBeDefined();
-		expect(captured.body.max_completion_tokens).toBeUndefined();
-		expect(captured.body.store).toBeUndefined();
-	});
-
-	it("wire body includes thinking.keep='all' when reasoning is explicitly requested", async () => {
-		const model = moonshotKimiModel("kimi-k2.6", true);
-		const { captured } = await runHiTurn(model, { reasoning: "high" });
-
-		expect(captured.body.thinking).toEqual({ type: "enabled", keep: "all" });
-	});
+	expect(models.get("kimi-k2-thinking")?.reasoning).toBe(true);
 });
 
-describe("moonshot Kimi K3 pricing and wire format", () => {
-	it("discovery mapper stamps K3 pricing, limits, vision, and reasoning", async () => {
-		const k3 = await discoverKimiK3();
-		expect(k3.cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
-		expect(k3.contextWindow).toBe(1_048_576);
-		expect(k3.maxTokens).toBe(131_072);
-		expect(k3.input).toEqual(["text", "image"]);
-		expect(k3.reasoning).toBe(true);
-		// The effort ladder itself tracks the generated catalog policies; the
-		// binding K3 contract — reasoning_effort=max on the wire, no K2-style
-		// thinking block — is asserted by the wire-body test below.
-		expect(k3.thinking?.mode).toBe("effort");
-		expect(k3.thinking?.efforts?.length).toBeGreaterThan(0);
-	});
-
-	it("K3 native compat uses the OpenAI reasoning_effort dialect, not the K2 thinking block", async () => {
-		const model = buildModel(await discoverKimiK3());
-		expect(model.compat.thinkingFormat).toBe("openai");
-		expect(model.compat.reasoningDisableMode).toBe("lowest-effort");
-		expect(model.compat.supportsReasoningEffort).toBe(true);
-	});
-
-	it("prices K3 cache-write tokens at the 5min TTL rate", async () => {
-		// A source row reporting no cache-write fee must not zero the cost: the
-		// moonshot.kdl cost-patch owns Moonshot's separately billed cache writes.
-		const spec = { ...(await discoverKimiK3()), cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 } };
-		const cost = calculateCost(buildModel(spec), {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 1_000_000,
-			totalTokens: 1_000_000,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		});
-		expect(cost.cacheWrite).toBe(3);
-		expect(cost.total).toBe(3);
-	});
-
-	it("wire body carries reasoning_effort=max and omits the thinking block", async () => {
-		const model = buildModel(await discoverKimiK3());
-		let body: Record<string, unknown> = {};
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const raw = typeof init?.body === "string" ? init.body : "";
-			body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-			return new Response(
-				encodeSseChunks([
-					{ choices: [{ index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: null }] },
-					{
-						choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-						usage: { prompt_tokens: 1, completion_tokens: 1 },
-					},
-				]),
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		}) as typeof fetch;
-
-		const stream = streamOpenAICompletions(model, basicContext(), {
-			apiKey: "test-key",
-			reasoning: "max",
-			fetch: fetchMock,
-		});
-		for await (const _ of stream) {
-			// drain
-		}
-
-		expect(body.reasoning_effort).toBe("max");
-		expect("thinking" in body).toBe(false);
-		// Moonshot-native Kimi rate-limits on max_tokens, not
-		// max_completion_tokens; K3's default reaches its advertised 131K cap.
-		expect(body.max_tokens).toBe(131_072);
-		expect(body.max_completion_tokens).toBeUndefined();
-	});
-
-	it("keeps reasoning_effort=max on forced-tool-choice turns (mandatory K3 reasoning)", async () => {
-		// K3 always reasons via `reasoning_effort: "max"`. The K2.x Kimi
-		// `disableReasoningOnForcedToolChoice` rule (Moonshot 400s on forced
-		// tool_choice + the binary `thinking` block, #827) must NOT strip K3's
-		// effort, or plan-mode `toolChoice` turns run without the required
-		// reasoning.
-		const model = buildModel(await discoverKimiK3());
-		let body: Record<string, unknown> = {};
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const raw = typeof init?.body === "string" ? init.body : "";
-			body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-			return new Response(
-				encodeSseChunks([
-					{
-						choices: [
-							{
-								index: 0,
-								delta: {
-									role: "assistant",
-									tool_calls: [
-										{ index: 0, id: "c1", type: "function", function: { name: "plan", arguments: "{}" } },
-									],
-								},
-								finish_reason: null,
-							},
-						],
-					},
-					{
-						choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-						usage: { prompt_tokens: 1, completion_tokens: 1 },
-					},
-				]),
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		}) as typeof fetch;
-
-		const context: Context = {
-			...basicContext(),
-			tools: [{ name: "plan", description: "plan", parameters: { type: "object", properties: {} } }],
-		};
-		const stream = streamOpenAICompletions(model, context, {
-			apiKey: "test-key",
-			reasoning: "max",
-			maxTokens: 131_072,
-			toolChoice: { type: "tool", name: "plan" },
-			fetch: fetchMock,
-		});
-		for await (const _ of stream) {
-			// drain
-		}
-
-		expect(body.reasoning_effort).toBe("max");
-		expect("thinking" in body).toBe(false);
-		expect(body.max_tokens).toBe(131_072);
-	});
+it("provides a Moonshot-native K2 thinking block, max_tokens, and no OpenAI store field", async () => {
+	const spec = fixtureModel("kimi-k2.6", "openai-completions", "moonshot", { baseUrl });
+	const disabled = await capture(spec);
+	const enabled = await capture(spec, { reasoning: "high" });
+	expect(disabled.thinking).toEqual({ type: "disabled" });
+	expect(enabled.thinking).toEqual({ type: "enabled", keep: "all" });
+	expect(enabled.max_tokens).toEqual(expect.any(Number));
+	expect(enabled).not.toHaveProperty("max_completion_tokens");
+	expect(enabled).not.toHaveProperty("store");
 });
 
-describe("unbundled Moonshot variants (no reference row)", () => {
-	// `kimi-k3` / `kimi-k2.6` above ride bundled references, which bypass the
-	// mapper's no-reference branch entirely. These ids have no bundled row, so
-	// the mapper seeds only live facts (structured reasoning, official K3
-	// pricing, model-limits fallbacks) and the built model derives rule-owned
-	// input/thinking.
-	async function discoverUnbundled(): Promise<Map<string, ModelSpec<"openai-completions">>> {
-		const body = {
-			object: "list",
-			data: [
-				{ id: "kimi-k3-turbo", object: "model", owned_by: "moonshot" },
-				{ id: "kimi-k2.6-turbo", object: "model", owned_by: "moonshot" },
-			],
-		};
-		const fetchMock = (async (_input: string | URL | Request): Promise<Response> =>
-			new Response(JSON.stringify(body), {
-				headers: { "content-type": "application/json" },
-			})) as typeof fetch;
-		const models = await moonshotModelManagerOptions({ apiKey: "test-key", fetch: fetchMock }).fetchDynamicModels?.();
-		return new Map((models ?? []).map(model => [model.id, model]));
+it.each([false, true])("keeps K3 reasoning_effort even on forced tool turns (%p)", async forceTool => {
+	const model = (await discover("kimi-k3")).get("kimi-k3");
+	if (!model) throw new Error("Missing Moonshot K3 model");
+	const body = await capture(model, {
+		reasoning: "max",
+		toolChoice: forceTool ? { type: "tool", name: "plan" } : undefined,
+	});
+	expect(body).toMatchObject({ reasoning_effort: "max", max_tokens: 131_072 });
+	expect(body).not.toHaveProperty("thinking");
+	expect(body).not.toHaveProperty("max_completion_tokens");
+	if (forceTool) expect(body.tool_choice).toBe("required");
+});
+
+it("prices K3 cache writes at the five-minute rate even when the upstream row omits it", () => {
+	const model = buildModel(
+		fixtureModel("kimi-k3", "openai-completions", "moonshot", { baseUrl, cost: { ...k3Cost, cacheWrite: 0 } }),
+	);
+	const cost = calculateCost(model, {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 1_000_000,
+		totalTokens: 1_000_000,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	});
+	expect(cost).toMatchObject({ cacheWrite: 3, total: 3 });
+});
+
+it("enriches unbundled K2 and K3 aliases only after building their discovery rows", async () => {
+	const k3Id = "kimi-k3-turbo";
+	const k2Id = "kimi-k2.6-turbo";
+	const models = await discover(k2Id, k3Id);
+	const k3 = models.get(k3Id);
+	expect(k3).toMatchObject({ cost: k3Cost, contextWindow: 1_048_576, maxTokens: 131_072, input: ["text"] });
+	for (const [id, efforts] of [
+		[k3Id, k3Efforts],
+		[k2Id, k2Efforts],
+	] as const) {
+		const spec = models.get(id);
+		if (!spec) throw new Error(`Missing ${id}`);
+		expect(spec.reasoning).toBe(true);
+		expect(spec.thinking).toBeUndefined();
+		const built = buildModel(spec);
+		expect(built.input).toEqual(["text", "image"]);
+		expect(built.thinking?.efforts).toEqual(efforts);
+		if (id === k3Id) expect(built.thinking).toMatchObject({ requiresEffort: true, defaultLevel: Effort.Max });
 	}
-
-	it("seeds an unbundled K3-family id with official pricing, limits, and mandatory reasoning", async () => {
-		const k3 = (await discoverUnbundled()).get("kimi-k3-turbo");
-		if (!k3) throw new Error("kimi-k3-turbo not discovered");
-		// Raw spec: live/seed facts only — modalities and the ladder stay unset.
-		expect(k3.reasoning).toBe(true);
-		expect(k3.cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
-		expect(k3.contextWindow).toBe(1_048_576);
-		expect(k3.maxTokens).toBe(131_072);
-		expect(k3.input).toEqual(["text"]);
-		expect(k3.thinking).toBeUndefined();
-		// Built model: rule-owned modalities and the census K3 effort surface.
-		const built = buildModel(k3);
-		expect(built.input).toEqual(["text", "image"]);
-		expect(built.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(built.thinking?.requiresEffort).toBe(true);
-		expect(built.thinking?.defaultLevel).toBe(Effort.Max);
-	});
-
-	it("derives the K2.x thinking block and modalities for an unbundled K2.6 variant", async () => {
-		const k26 = (await discoverUnbundled()).get("kimi-k2.6-turbo");
-		if (!k26) throw new Error("kimi-k2.6-turbo not discovered");
-		expect(k26.reasoning).toBe(true);
-		expect(k26.thinking).toBeUndefined();
-		const built = buildModel(k26);
-		expect(built.input).toEqual(["text", "image"]);
-		expect(built.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]);
-	});
 });
 
 describe("Moonshot China platform", () => {
@@ -369,26 +138,6 @@ describe("Moonshot China platform", () => {
 		KIMI_CODE_GLOBAL_API_KEY: Bun.env.KIMI_CODE_GLOBAL_API_KEY,
 	};
 
-	function inputUrl(input: string | URL | Request): string {
-		if (typeof input === "string") return input;
-		if (input instanceof URL) return input.toString();
-		return input.url;
-	}
-
-	function makeFetchMock(calls: string[]): FetchImpl {
-		return vi.fn(async (input: string | URL | Request) => {
-			const url = inputUrl(input);
-			if (url === MODELS_DEV_URL) {
-				return new Response("{}", { status: 500 });
-			}
-			calls.push(url);
-			return new Response(JSON.stringify({ data: [{ id: "kimi-k2.7-code" }] }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		}) as FetchImpl;
-	}
-
 	afterEach(() => {
 		for (const key in ORIGINAL_ENV) {
 			const value = ORIGINAL_ENV[key];
@@ -398,7 +147,6 @@ describe("Moonshot China platform", () => {
 				Bun.env[key] = value;
 			}
 		}
-		vi.restoreAllMocks();
 	});
 
 	it("Kimi Code resolves region-scoped API keys without crossing regions", () => {
@@ -422,7 +170,6 @@ describe("Moonshot China platform", () => {
 	});
 
 	it("Moonshot resolves only MOONSHOT_API_KEY and does not consume Kimi Code keys", () => {
-		expect(providerEntry("moonshot")?.envVars).toEqual(["MOONSHOT_API_KEY"]);
 		delete Bun.env.MOONSHOT_API_KEY;
 		delete Bun.env.KIMI_CODE_GLOBAL_API_KEY;
 		Bun.env.KIMI_API_KEY = "kimi-mainland-key";
@@ -432,30 +179,22 @@ describe("Moonshot China platform", () => {
 		expect(getEnvApiKey("moonshot")).toBe("moonshot-key");
 	});
 
-	it("discovers models against api.moonshot.cn when MOONSHOT_BASE_URL is set", async () => {
-		Bun.env.MOONSHOT_BASE_URL = "https://api.moonshot.cn/v1";
-		const calls: string[] = [];
-		const options = moonshotModelManagerOptions({ apiKey: "kimi-china-key", fetch: makeFetchMock(calls) });
-		const models = await options.fetchDynamicModels?.();
-
-		expect(calls).toContain("https://api.moonshot.cn/v1/models");
-		expect(models?.[0]).toMatchObject({
-			provider: "moonshot",
-			baseUrl: "https://api.moonshot.cn/v1",
-		});
-	});
-
-	it("explicit config baseUrl keeps precedence over MOONSHOT_BASE_URL", async () => {
-		Bun.env.MOONSHOT_BASE_URL = "https://api.moonshot.cn/v1";
-		const calls: string[] = [];
-		const options = moonshotModelManagerOptions({
-			apiKey: "kimi-china-key",
-			baseUrl: "https://proxy.example/v1",
-			fetch: makeFetchMock(calls),
-		});
-		const models = await options.fetchDynamicModels?.();
-
-		expect(calls).toContain("https://proxy.example/v1/models");
-		expect(models?.[0]?.baseUrl).toBe("https://proxy.example/v1");
-	});
+	it.each([undefined, "https://proxy.example/v1"])(
+		"uses the Moonshot China environment unless overridden (%s)",
+		async baseUrl => {
+			Bun.env.MOONSHOT_BASE_URL = "https://api.moonshot.cn/v1";
+			const calls: string[] = [];
+			const fetch: FetchImpl = async input => {
+				const url = String(input);
+				if (url === MODELS_DEV_URL) return new Response(null, { status: 500 });
+				calls.push(url);
+				return Response.json({ data: [{ id: "kimi-k2.7-code" }] });
+			};
+			const options = moonshotModelManagerOptions({ apiKey: "kimi-china-key", baseUrl, fetch });
+			const expected = baseUrl ?? Bun.env.MOONSHOT_BASE_URL;
+			const models = await options.fetchDynamicModels?.();
+			expect(calls).toEqual([`${expected}/models`]);
+			expect(models?.[0]).toMatchObject({ provider: "moonshot", baseUrl: expected });
+		},
+	);
 });

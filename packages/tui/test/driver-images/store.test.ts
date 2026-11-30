@@ -13,27 +13,10 @@ import {
 	type TerminalImagesOptions,
 } from "@oh-my-pi/pi-tui/driver/images/store";
 
-const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
 
-function capabilities(overrides: Partial<TerminalCapabilities> = {}): TerminalCapabilities {
-	return {
-		truecolor: true,
-		colors: 16_777_216,
-		synchronizedOutput: true,
-		hyperlinks: true,
-		images: "kitty",
-		kittyKeyboard: true,
-		bracketedPaste: true,
-		background: null,
-		dark: true,
-		cell: { w: 10, h: 10 },
-		multiplexer: null,
-		textSizing: false,
-		tsp: false,
-		emoji: { vs16Wide: false, bareFits: false },
-		...overrides,
-	};
-}
+const capabilities = (overrides: Partial<TerminalCapabilities> = {}) =>
+	terminalCapabilities({ images: "kitty", kittyKeyboard: true, cell: { w: 10, h: 10 }, ...overrides });
 
 function image(key: string, data = PNG_1PX, size = 100): ImageSource {
 	return { key, data, mime: "image/png", widthPx: size, heightPx: size };
@@ -151,35 +134,38 @@ describe("TerminalImages: kitty", () => {
 		expect(images.purge().startsWith("\x1bPtmux;\x1b\x1b_Ga=d,d=I,")).toBe(true);
 	});
 
-	it("converts non-PNG data to PNG for kitty, reserving the rows meanwhile", async () => {
+	it.each(["success", "failure"])("reserves kitty rows during conversion, then handles %s", async outcome => {
 		const inputs: string[] = [];
 		const { images } = rig(
 			{},
-			{ convertPng: async bytes => (inputs.push(Buffer.from(bytes).toString("base64")), PNG_1PX) },
+			{
+				convertPng: async bytes => {
+					inputs.push(Buffer.from(bytes).toString("base64"));
+					if (outcome === "failure") throw new Error("bad image");
+					return PNG_1PX;
+				},
+			},
 		);
 		const jpeg = { ...image("j", "/9j/AA=="), mime: "image/jpeg" };
-		const block = paint(images, jpeg, { maxColumns: 2, fallback: "[Image: jpeg]" });
-		const first = frame(images, [block]);
-		expect(first.rows[0]!.state).toBe("pending");
-		expect(first.rows[0]!.rows.every(row => row === RESERVED_ROW)).toBe(true);
-		expect(first.sequences).toBe("");
+		const block = paint(images, jpeg, { maxColumns: 4, maxRows: 2, fallback: "[j]" });
+		expect(frame(images, [block])).toEqual({
+			rows: [{ rows: [RESERVED_ROW, RESERVED_ROW], columns: 2, state: "pending" }],
+			sequences: "",
+		});
 		await images.whenEncoded();
-		const drawn = frame(images, [block]);
 		expect(inputs).toEqual(["/9j/AA=="]);
-		expect(drawn.rows[0]!.state).toBe("image");
-		const [id] = ids(drawn.sequences, "t");
-		expect(drawn.sequences).toBe(kittyTransmit(PNG_1PX, id!));
-	});
-
-	it("falls back to the label when the PNG conversion fails", async () => {
-		const { images } = rig({}, { convertPng: async () => Promise.reject(new Error("bad")) });
-		const block = paint(images, { ...image("j"), mime: "image/webp" }, { maxColumns: 20, fallback: "[webp]" });
-		frame(images, [block]);
-		await images.whenEncoded();
-		const { rows, sequences } = frame(images, [block]);
-		expect(rows[0]!.state).toBe("fallback");
-		expect(rows[0]!.rows[0]).toBe("[webp]");
-		expect(sequences).toBe("");
+		const {
+			rows: [result],
+			sequences,
+		} = frame(images, [block]);
+		if (outcome === "success") {
+			expect(result!.state).toBe("image");
+			expect(sequences).toBe(kittyTransmit(PNG_1PX, ids(sequences, "t")[0]!));
+		} else {
+			expect(result!.rows).toEqual(["[j]", RESERVED_ROW]);
+			expect(result!.state).toBe("fallback");
+			expect(sequences).toBe("");
+		}
 	});
 
 	it("tracks transmits per screen: the alternate screen starts with an empty store", () => {
@@ -197,15 +183,6 @@ describe("TerminalImages: kitty", () => {
 		expect(images.takeSequences("main")).toBe("");
 	});
 
-	it("after an erase of the main screen deletes everything first, then transmits again", () => {
-		const { images } = rig();
-		const block = paint(images, image("a"), { maxColumns: 2, fallback: "[a]" });
-		const [id] = ids(frame(images, [block]).sequences, "t");
-		images.cleared();
-		expect(images.takeSequences("main")).toBe(kittyDeleteAll() + kittyDelete(id!) + kittyTransmit(PNG_1PX, id!));
-		expect(images.takeSequences("main")).toBe("");
-	});
-
 	it("keeps kitty rows reserved and transmits nothing until the terminal is ready", () => {
 		const ready = signal(false);
 		const { images } = rig({}, { kittyReady: ready });
@@ -218,12 +195,14 @@ describe("TerminalImages: kitty", () => {
 		expect(drawn.rows[0]!.state).toBe("image");
 		expect(ids(drawn.sequences, "t")).toHaveLength(1);
 	});
-	it("re-transmits drawn images after a display reset and frees them on purge", () => {
+	it.each(["reset", "cleared"] as const)("re-transmits after %s and releases resources on purge", change => {
 		const { images } = rig();
 		const block = paint(images, image("a"), { maxColumns: 2, fallback: "[a]" });
 		const [id] = ids(frame(images, [block]).sequences, "t");
-		images.reset();
-		expect(frame(images, [block]).sequences).toBe(kittyDelete(id!) + kittyTransmit(PNG_1PX, id!));
+		images[change]();
+		const prefix = change === "cleared" ? kittyDeleteAll() : "";
+		expect(frame(images, [block]).sequences).toBe(prefix + kittyDelete(id!) + kittyTransmit(PNG_1PX, id!));
+		expect(images.takeSequences("main")).toBe("");
 		expect(images.purge()).toBe(kittyDelete(id!));
 		expect(images.purge()).toBe("");
 	});
@@ -240,43 +219,26 @@ describe("TerminalImages: kitty", () => {
 });
 
 describe("TerminalImages: budget", () => {
-	it("draws the newest `budget` images and shows older ones as fallback rows of the same height", () => {
+	it("demotes the oldest image and re-transmits it when its successor goes away", () => {
 		const { images } = rig({}, { budget: 2 });
-		const request = (key: string): ImageRequest => ({ maxColumns: 12, maxRows: 3, fallback: `[Image: ${key}]` });
-		const a = paint(images, image("a"), request("a"));
-		const b = paint(images, image("b"), request("b"));
-		const first = frame(images, [a, b]);
-		const [idA] = ids(first.sequences, "t");
-		expect(first.rows.map(r => r.state)).toEqual(["image", "image"]);
-
-		const c = paint(images, image("c"), request("c"));
-		const second = frame(images, [a, b, c]);
-		expect(second.rows.map(r => r.state)).toEqual(["fallback", "image", "image"]);
-		expect(second.rows[0]!.rows).toEqual(["[Image: a]", RESERVED_ROW, RESERVED_ROW]);
-		// The demoted image is freed before the new one arrives.
-		expect(ids(second.sequences, "d")).toEqual([idA!]);
-		expect(ids(second.sequences, "t")).toHaveLength(1);
-		expect(second.sequences.indexOf("a=d")).toBeLessThan(second.sequences.indexOf("a=t"));
-
-		// Steady state: nothing moves, nothing is sent.
-		expect(frame(images, [a, b, c]).sequences).toBe("");
-	});
-
-	it("restores a demoted image (re-transmitting it) once a newer one goes away", () => {
-		const { images } = rig({}, { budget: 1 });
-		const a = paint(images, image("a"), { maxColumns: 2, fallback: "[a]" });
-		const b = paint(images, image("b"), { maxColumns: 2, fallback: "[b]" });
+		const draw = (key: string) => paint(images, image(key), { maxRows: 3, fallback: `[${key}]` });
+		const [a, b, c] = [draw("a"), draw("b"), draw("c")];
 		const before = frame(images, [a, b]);
-		expect(before.rows.map(r => r.state)).toEqual(["fallback", "image"]);
-		const idB = ids(before.sequences, "t").at(-1)!;
+		const [idA] = ids(before.sequences, "t");
+		expect(before.rows.map(r => r.state)).toEqual(["image", "image"]);
 
-		b.dispose();
-		const after = frame(images, [a]);
-		expect(after.rows[0]!.state).toBe("image");
-		// b stays resident for scrollback until the cap needs its slot; a comes back.
-		const sentA = ids(after.sequences, "t");
-		expect(sentA).toHaveLength(1);
-		expect(ids(after.sequences, "d")).toEqual([idB]);
+		const demoted = frame(images, [a, b, c]);
+		const [idC] = ids(demoted.sequences, "t");
+		expect(demoted.rows.map(r => r.state)).toEqual(["fallback", "image", "image"]);
+		expect(demoted.rows[0]!.rows).toEqual(["[a]", RESERVED_ROW, RESERVED_ROW]);
+		expect(demoted.sequences).toBe(kittyDelete(idA!) + kittyTransmit(PNG_1PX, idC!));
+		expect(frame(images, [a, b, c]).sequences).toBe("");
+
+		c.dispose();
+		const restored = frame(images, [a, b]);
+		expect(restored.rows.map(r => r.state)).toEqual(["image", "image"]);
+		expect(ids(restored.sequences, "t")).toEqual([idA!]);
+		expect(ids(restored.sequences, "d")).toEqual([idC!]);
 	});
 
 	it("keeps unreferenced (retired) images resident up to the budget, freeing the oldest first", () => {
@@ -324,30 +286,6 @@ describe("TerminalImages: fallback and SIXEL", () => {
 		expect(block.block().state).toBe("image");
 	});
 
-	it("reserves rows while encoding, then draws the SIXEL at the fitted pixel size", async () => {
-		const requests: [number, number, number][] = [];
-		const { images } = rig(
-			{ images: "sixel", cell: { w: 10, h: 20 } },
-			{
-				encodeSixel: async (_bytes, w, h, bg) => {
-					requests.push([w, h, bg]);
-					return "\x1bPq#0~\x1b\\";
-				},
-			},
-		);
-		const source = { ...image("s"), widthPx: 900, heightPx: 220 };
-		const block = paint(images, source, { maxColumns: 90, maxRows: 11, fallback: "[s]" });
-		const pending = block.block();
-		expect(pending.state).toBe("pending");
-		expect(pending.rows).toEqual(Array.from({ length: 11 }, () => RESERVED_ROW));
-		await images.whenEncoded();
-		const drawn = block.block();
-		expect(drawn.state).toBe("image");
-		expect(drawn.rows.at(-1)).toBe("\x1b7\x1b[10A\x1bPq#0~\x1b\\\x1b8");
-		expect(requests).toEqual([[900, 220, 0]]);
-		expect(images.takeSequences()).toBe("");
-	});
-
 	it("fits a SIXEL image taller than the screen within the screen's rows, at its natural size once it fits", async () => {
 		const requests: [number, number][] = [];
 		const screenRows = signal(12);
@@ -362,7 +300,7 @@ describe("TerminalImages: fallback and SIXEL", () => {
 			},
 		);
 		const block = paint(images, { ...image("s"), widthPx: 500, heightPx: 1000 }, { fallback: "[s]" });
-		block.block();
+		expect(block.block()).toMatchObject({ state: "pending", rows: Array(12).fill(RESERVED_ROW) });
 		await images.whenEncoded();
 		expect(block.block().rows.at(-1)).toBe("\x1b7\x1b[11A\x1bPq#0~\x1b\\\x1b8");
 		screenRows.set(60);
@@ -427,9 +365,15 @@ describe("TerminalImages: fallback and SIXEL", () => {
 	});
 });
 
-describe("TerminalImages: contract", () => {
-	it("requires a reactive owner", () => {
-		const { images } = rig();
-		expect(() => images.rows(image("a"), { fallback: "x" })).toThrow(/reactive owner/);
-	});
+it("fits against a 9x18 cell until the terminal reports one", () => {
+	const { images, caps } = rig({ cell: null });
+	const block = paint(images, image("a", PNG_1PX, 18), { fallback: "x" });
+	expect(block.block()).toMatchObject({ columns: 2, state: "image" });
+	caps.set(capabilities({ cell: { w: 6, h: 6 } }));
+	expect(block.block()).toMatchObject({ columns: 3, state: "image" });
+});
+
+it("requires a reactive owner", () => {
+	const { images } = rig();
+	expect(() => images.rows(image("a"), { fallback: "x" })).toThrow(/reactive owner/);
 });

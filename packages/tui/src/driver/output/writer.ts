@@ -139,7 +139,7 @@ export interface FrameWriterOptions {
 	/** The frame source can answer `replay` invalidations (otherwise resizes never replay). */
 	readonly canReplay?: () => boolean;
 	/** Ask the frame source for a new frame. */
-	readonly onInvalidate?: (request: Invalidation) => void;
+	readonly onInvalidate?: (request: Invalidation, cause?: "resize-rebuild") => void;
 }
 
 function schedule(callback: () => void, ms: number): () => void {
@@ -190,6 +190,11 @@ interface Transaction {
 	readonly quiet: boolean;
 	/** The viewport reached the bottom row before the resize. */
 	readonly full: boolean;
+	/**
+	 * Screen row of the viewport top before the resize, when known and short of
+	 * the bottom: borrowed frames stay there. Undefined: bottom-anchored.
+	 */
+	readonly top: number | undefined;
 	cancel: (() => void) | undefined;
 }
 
@@ -449,6 +454,8 @@ export class FrameWriter {
 		this.#expectEcho = false;
 		if (!this.#resize) {
 			const inPlace = this.#options.inPlaceResize?.() ?? false;
+			const known = this.#topKnown();
+			const full = known && this.#shown.length > 0 && this.#topLo + this.#shown.length >= before.rows;
 			this.#resize = {
 				columns: before.columns,
 				rows: before.rows,
@@ -456,7 +463,8 @@ export class FrameWriter {
 				grew: false,
 				inPlace,
 				quiet: inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false)),
-				full: this.#topKnown() && this.#shown.length > 0 && this.#topLo + this.#shown.length >= before.rows,
+				full,
+				top: known && !full ? this.#topLo : undefined,
 				cancel: undefined,
 			};
 		}
@@ -641,9 +649,16 @@ export class FrameWriter {
 		let skipped = 0;
 		if (this.#pushed.length > 0 && (this.#pendingClear || history?.kind === "replay")) this.#pushed = [];
 		if (this.#pushed.length > 0 && past.length > 0) {
-			// Rows a height shrink already pushed into scrollback are not written twice.
+			// Rows a height shrink already pushed into scrollback are not written twice. Compare the
+			// original identity of rows whose cut image was replaced, not the replacement's bytes.
 			let same = 0;
-			while (same < past.length && same < this.#pushed.length && past[same] === this.#pushed[same]) same++;
+			while (same < past.length && same < this.#pushed.length) {
+				// The pushed copy is the original row, or already the cut one when the viewport had cut it.
+				const pushed = this.#pushed[same];
+				const original = history?.originalRows?.[same];
+				if (past[same] !== pushed && (original === undefined || normalizeRow(original, width) !== pushed)) break;
+				same++;
+			}
 			this.#pushed = same === past.length ? this.#pushed.slice(same) : [];
 			skipped = same;
 			past = past.slice(skipped);
@@ -823,15 +838,19 @@ export class FrameWriter {
 		this.#write(body, park, show, lead);
 	}
 
-	/** The viewport tail, bottom-anchored on the borrowed alternate screen. */
+	/**
+	 * The viewport tail on the borrowed alternate screen: at the row it held
+	 * before the resize ({@link Transaction.top}) while it fits below it, else
+	 * bottom-anchored, so a short session does not jump to the bottom mid-drag.
+	 */
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
-		const pad = height - tail.length;
 		const cut = frame.viewport.length - tail.length;
-		const rows = [...Array.from({ length: pad }, () => ""), ...tail];
+		const top = Math.min(this.#resize?.top ?? height, height - tail.length);
+		const rows = [...Array.from({ length: top }, () => ""), ...tail];
 		const cursor =
-			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + pad, col: frame.cursor.col } : null;
+			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + top, col: frame.cursor.col } : null;
 		this.#paintAlternate(rows, cursor, prefix, false);
 	}
 
@@ -903,7 +922,7 @@ export class FrameWriter {
 			this.#pendingClear = true;
 			this.#replayAppends = false;
 			this.#stale = false;
-			this.#options.onInvalidate?.(replay ? "replay" : "repaint");
+			this.#options.onInvalidate?.(replay ? "replay" : "repaint", tx.full ? "resize-rebuild" : undefined);
 			return;
 		}
 		this.#replayAppends = replay === "append";
@@ -981,7 +1000,7 @@ export class FrameWriter {
 			// coordinates: replay instead of trusting the pulled-down copy.
 			this.#pendingClear = true;
 			this.#replayAppends = false;
-			this.#options.onInvalidate?.("replay");
+			this.#options.onInvalidate?.("replay", "resize-rebuild");
 			return;
 		}
 		const replay = this.#replayAppends;

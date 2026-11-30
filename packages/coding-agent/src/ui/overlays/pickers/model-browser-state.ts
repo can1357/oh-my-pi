@@ -17,6 +17,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getFactoryDroidCreditRate } from "@oh-my-pi/pi-catalog/models";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -60,6 +61,7 @@ import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import { providerIconsRevision } from "../../../config/provider-icons";
 
 /** The rule between the Recent block and the rest. */
 export const SEPARATOR = Object.freeze({ separator: true as const });
@@ -111,6 +113,8 @@ interface PickerRowKey {
 	readonly pickerProvider: boolean;
 	/** Whether rows over the session's context are flagged (the tokens they compare against are kept per row). */
 	readonly markOverContext: boolean;
+	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
+	readonly icons: number;
 }
 
 /** Picker rows per item for one {@link PickerRowKey}, valid until a price falls due. */
@@ -137,6 +141,7 @@ function storeServes(store: PickerRowStore, key: PickerRowKey): boolean {
 		store.revision === key.revision &&
 		store.pickerProvider === key.pickerProvider &&
 		store.markOverContext === key.markOverContext &&
+		store.icons === key.icons &&
 		(store.until === Number.POSITIVE_INFINITY || Date.now() < store.until)
 	);
 }
@@ -193,6 +198,7 @@ export interface ModelRowView {
 	readonly selector: string;
 	readonly provider: string;
 	readonly id: string;
+	readonly displayName?: string;
 	readonly labelColor?: string;
 	readonly current: boolean;
 	/** The context window the session exceeds (`4.1k`); undefined when it fits. */
@@ -695,6 +701,7 @@ export class ModelBrowserState {
 			provider: item.provider,
 			id: item.id,
 			...(item.labelColor ? { labelColor: item.labelColor } : {}),
+			...(providerEntry(item.provider)?.useModelNamesInPicker ? { displayName: model.name } : {}),
 			current: item.selector === this.#current(),
 			...(this.isOverContext(item) ? { overContext: tokenCount(window) } : {}),
 			...(intelligenceOf(model) !== undefined ? { intelligence: intelligenceOf(model) } : {}),
@@ -749,8 +756,9 @@ export class ModelBrowserState {
 
 	// ─── Picker (`picker` kind) ─────────────────────────────────────────────
 
-	/** A picker row's label: the model id, after `provider/` unless the provider shows as a logo. */
+	/** A picker row's name, or its ID with an optional provider prefix. */
 	pickerLabel(item: ModelBrowserItem): string {
+		if (providerEntry(item.provider)?.useModelNamesInPicker) return item.model.name;
 		return item.provider === "" || !this.#pickerProvider() ? item.id : item.selector;
 	}
 
@@ -764,6 +772,7 @@ export class ModelBrowserState {
 			revision: this.source.revision,
 			pickerProvider: this.#pickerProvider(),
 			markOverContext: this.#markOverContext(),
+			icons: providerIconsRevision(),
 		};
 		const current = this.#pickerRows;
 		if (current && current.perf === perf && storeServes(current.store, key)) return current.store;
@@ -987,8 +996,9 @@ export class ModelBrowserState {
 	// ─── Internals ──────────────────────────────────────────────────────────
 
 	#scopedHits(item: ModelBrowserItem, provider: string, model: string): [number, number][] | undefined {
+		const label = this.pickerLabel(item);
+		if (label !== item.selector) return fuzzyHits(label, model);
 		const idHits = fuzzyHits(item.id, model) ?? [];
-		if (this.pickerLabel(item) === item.id) return idHits.length > 0 ? idHits : undefined;
 		const offset = item.provider.length + 1;
 		const ranges = [
 			...(fuzzyHits(item.provider, provider) ?? []),
@@ -1176,11 +1186,14 @@ export function glyph(key: string): string {
 	return UNICODE_GLYPHS[key] ?? "";
 }
 
-/** The thinking glyph of a role chip: ⦸ for off, the level's own otherwise; none for inherit. */
-export function thinkingGlyph(level: ConfiguredThinkingLevel): string {
+/**
+ * The thinking glyph of a role chip: ⦸ for off, the level's own (its first word) otherwise; none for
+ * inherit. `symbol` resolves glyph keys: the theme's symbol preset in the terminal, unicode by default.
+ */
+export function thinkingGlyph(level: ConfiguredThinkingLevel, symbol: (key: string) => string = glyph): string {
 	if (level === ThinkingLevel.Inherit) return "";
-	if (level === ThinkingLevel.Off) return glyph("status.disabled");
-	const symbol = glyph(`thinking.${level === "auto" ? "autoPending" : level}`);
-	const space = symbol.indexOf(" ");
-	return space < 0 ? symbol : symbol.slice(0, space);
+	if (level === ThinkingLevel.Off) return symbol("status.disabled");
+	const levelSymbol = symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
+	const space = levelSymbol.indexOf(" ");
+	return space < 0 ? levelSymbol : levelSymbol.slice(0, space);
 }

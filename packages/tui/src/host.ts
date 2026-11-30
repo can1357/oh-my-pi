@@ -28,6 +28,7 @@ import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
 	driverImages,
+	type ReplayOptions,
 	type SelectionMotion,
 	TermBackend,
 	type TermBackendOptions,
@@ -88,6 +89,12 @@ export interface HostOptions extends Pick<
 	/** Driver configuration (resize policy, image budget, test streams). */
 	readonly driver?: TerminalDriverOptions;
 	/**
+	 * Start the terminal renderer on an erased display: its first frame clears the screen and
+	 * scrollback in the same write, so it never shows below what the terminal held. Not applied
+	 * when the surface opens natively.
+	 */
+	readonly clear?: boolean;
+	/**
 	 * Called synchronously right before the in-process terminal renderer starts
 	 * (initial rows launch or optimistic-Tern fallback). Lets callers register
 	 * terminal-only painters lazily so native Tern sessions never load them.
@@ -131,8 +138,13 @@ export interface Host {
 	 * repaint (always false natively, where nothing retires).
 	 */
 	retired(node: UiNode): boolean;
+	/**
+	 * Whether the terminal acknowledged rows of `node`'s own content in history, not only the
+	 * separator above it (always false natively).
+	 */
+	contentInHistory(node: UiNode): boolean;
 	/** Redraw terminal history from the current main region (its retired rows changed or went away). */
-	replayHistory(): void;
+	replayHistory(options?: ReplayOptions): void;
 	/**
 	 * The settled main block holding `node` changed after it was final: a Tern terminal, which
 	 * dropped its description, gets it again (a plain terminal replays history instead).
@@ -250,6 +262,7 @@ type Renderer = Pick<
 	| "native"
 	| "hour12"
 	| "retired"
+	| "contentInHistory"
 	| "replayHistory"
 	| "redescribe"
 	| "dispatch"
@@ -388,6 +401,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				return connection.hello.hour12;
 			},
 			retired: () => false,
+			contentInHistory: () => false,
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
 			dispatch: event => backend.dispatch(event),
@@ -460,7 +474,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			native: false,
 			hour12: undefined,
 			retired: node => backend.retired(node),
-			replayHistory: () => driver.resetDisplay(),
+			contentInHistory: node => backend.contentInHistory(node),
+			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
 			dispatch: event => backend.dispatch(event),
 			feature: () => false,
@@ -514,7 +529,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		},
 		driver,
 		retired: node => renderer.retired(node),
-		replayHistory: () => renderer.replayHistory(),
+		contentInHistory: node => renderer.contentInHistory(node),
+		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
@@ -547,6 +563,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			}
 		},
 	};
+	if (!connection && options.clear) driver.resetDisplay();
 	renderer = connection ? nativeRenderer(connection) : termRenderer();
 	offEarly();
 	for (const event of early) if (!options.intercept?.(event)) renderer.dispatch(event);

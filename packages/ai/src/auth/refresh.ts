@@ -104,6 +104,10 @@ function tokenFingerprint(token: unknown): string {
 }
 
 type LeasedExchangeOutcome<T extends OAuthCredential> = { result: StoredOAuthRefreshResult<T> } | { failure: unknown };
+/** The credential a stored refresh targets, or the result it settles on without refreshing. */
+type RefreshTarget<T extends OAuthCredential> =
+	| { settled: StoredOAuthRefreshResult<T> }
+	| { row: StoredAuthCredential; current: T };
 
 type OrganizationScope = Pick<
 	OAuthCredentials,
@@ -300,9 +304,11 @@ export class OAuthRefresher {
 	 * a blocked event loop can outlive its TTL, and an expired lease no peer
 	 * took is still ours) instead of dropping the only valid token. A refused
 	 * save is retried too, within the same 60 s window, while the row still
-	 * holds the spent token: a peer that took over the lapsed lease hands it
-	 * back once the provider rejects that token, but the next peer can hold it
-	 * at the moment this save lands.
+	 * holds the spent token and a peer holds (or lapsed) the lease: a peer that
+	 * took over the lapsed lease hands it back once the provider rejects that
+	 * token, but the next peer can hold it at the moment this save lands. A
+	 * refusal when no lease exists or when our own lease is still live right
+	 * now is terminal, since waiting on a peer lease cannot make it succeed.
 	 */
 	async #persistExchangedCredential(
 		provider: string,
@@ -353,6 +359,24 @@ export class OAuthRefresher {
 				const stored = this.#deps.store.listAuthCredentials(provider).find(entry => entry.id === credentialId);
 				if (!stored || serializeCredential(provider, stored.credential)?.data !== expectedData) {
 					logger.warn("OAuth exchanged token not saved", { ...fingerprints, leaseHeld: renewed });
+					return false;
+				}
+				if (!lease) {
+					logger.warn("OAuth exchanged token save refused without a refresh lease", {
+						...fingerprints,
+						leaseHeld: false,
+					});
+					return false;
+				}
+				const holder = lease.store.getCredentialRefreshLeaseHolder?.(credentialId);
+				if (holder?.owner === lease.owner && holder.expiresAtMs > Date.now()) {
+					// Our own lease is still live right now and the row still matches
+					// what we read, so lease contention did not cause the refusal;
+					// retrying while holding our own lease cannot succeed.
+					logger.warn("OAuth exchanged token save refused under our own live lease", {
+						...fingerprints,
+						leaseHeld: true,
+					});
 					return false;
 				}
 				if (!refused) {
@@ -447,6 +471,67 @@ export class OAuthRefresher {
 		});
 	}
 
+	/**
+	 * Re-reads the provider's rows into the pool and picks the credential to
+	 * refresh, settling without a refresh when it is gone, fresh, or not
+	 * refreshable. Runs before and again after taking the refresh lease.
+	 */
+	#refreshTarget<T extends OAuthCredential>(
+		provider: string,
+		options: StoredOAuthRefreshOptions<T>,
+		refreshSkewMs: number,
+	): RefreshTarget<T> {
+		const rows = this.#deps.store.listAuthCredentials(provider);
+		this.#deps.pool.replace(
+			provider,
+			rows.map(row => ({ id: row.id, credential: row.credential })),
+		);
+		const row = rows.find(
+			entry =>
+				entry.credential.type === "oauth" &&
+				(options.credentialId === undefined || entry.id === options.credentialId),
+		);
+		if (row?.credential.type !== "oauth") {
+			return { settled: { credential: undefined, refreshed: false, removed: false } };
+		}
+		const current = options.credentialFromRow(row.credential);
+		if (!current) {
+			return { settled: { credential: undefined, refreshed: false, removed: false } };
+		}
+		const currentIsFresh = Date.now() + refreshSkewMs < current.expires;
+		// A peer rotated the credential out from under the caller's observation.
+		// Adopt the stored copy only when it is still usable; a stored copy that
+		// is itself expired must fall through to a refresh rather than be handed
+		// back and fail the downstream `getOAuthApiKey` expiry precondition.
+		if (currentIsFresh && this.#storedIsNewer(current, options)) {
+			return { settled: { credential: current, refreshed: false, removed: false } };
+		}
+		if (!options.forceRefresh && currentIsFresh) {
+			return { settled: { credential: current, refreshed: false, removed: false } };
+		}
+		if (options.canRefresh && !options.canRefresh(current)) {
+			return { settled: { credential: current, refreshed: false, removed: false } };
+		}
+		return { row, current };
+	}
+
+	/** Reloads the pool and reports the row's stored credential as an unrefreshed outcome. */
+	async #storedOutcome<T extends OAuthCredential>(
+		provider: string,
+		credentialId: number,
+		options: StoredOAuthRefreshOptions<T>,
+	): Promise<LeasedExchangeOutcome<T>> {
+		await this.#deps.pool.reload();
+		const latest = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
+		return {
+			result: {
+				credential: latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined,
+				refreshed: false,
+				removed: false,
+			},
+		};
+	}
+
 	async #refreshStored<T extends OAuthCredential = OAuthCredential>(
 		provider: string,
 		options: StoredOAuthRefreshOptions<T>,
@@ -463,37 +548,9 @@ export class OAuthRefresher {
 		while (leaseStore) {
 			if (this.#shuttingDown) throw new AIError.AbortError("OAuth refresh stopped during shutdown");
 			if (options.signal?.aborted) throw new AIError.AbortError("OAuth refresh ownership aborted by caller");
-			const rows = this.#deps.store.listAuthCredentials(provider);
-			this.#deps.pool.replace(
-				provider,
-				rows.map(row => ({ id: row.id, credential: row.credential })),
-			);
-			const row = rows.find(
-				entry =>
-					entry.credential.type === "oauth" &&
-					(options.credentialId === undefined || entry.id === options.credentialId),
-			);
-			if (row?.credential.type !== "oauth") {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const current = options.credentialFromRow(row.credential);
-			if (!current) {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const currentIsFresh = Date.now() + refreshSkewMs < current.expires;
-			// A peer rotated the credential out from under the caller's observation.
-			// Adopt the stored copy only when it is still usable; a stored copy that
-			// is itself expired must fall through to a refresh rather than be handed
-			// back and fail the downstream `getOAuthApiKey` expiry precondition.
-			if (currentIsFresh && this.#storedIsNewer(current, options)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (!options.forceRefresh && currentIsFresh) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (options.canRefresh && !options.canRefresh(current)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
+			const target = this.#refreshTarget(provider, options, refreshSkewMs);
+			if ("settled" in target) return target.settled;
+			const { row, current } = target;
 			// A caller whose budget ran out must not start an exchange it will not wait for.
 			if (Date.now() >= waitDeadline) return this.#budgetExceeded(provider, options, current);
 			// This process already had this refresh token rejected after taking over
@@ -546,42 +603,17 @@ export class OAuthRefresher {
 		}
 
 		try {
-			const rows = this.#deps.store.listAuthCredentials(provider);
-			this.#deps.pool.replace(
-				provider,
-				rows.map(row => ({ id: row.id, credential: row.credential })),
-			);
-			const row = rows.find(
-				entry =>
-					entry.credential.type === "oauth" &&
-					(options.credentialId === undefined || entry.id === options.credentialId),
-			);
-			if (row?.credential.type !== "oauth") {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const current = options.credentialFromRow(row.credential);
-			if (!current) {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const currentIsFresh = Date.now() + refreshSkewMs < current.expires;
-			// Re-check after acquiring the lease: a peer that held it may have just
-			// rotated the row, mirroring the pre-lease guard.
-			if (currentIsFresh && this.#storedIsNewer(current, options)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (!options.forceRefresh && currentIsFresh) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (options.canRefresh && !options.canRefresh(current)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
+			// Re-check after acquiring the lease: a peer that held it may have just rotated the row.
+			const target = this.#refreshTarget(provider, options, refreshSkewMs);
+			if ("settled" in target) return target.settled;
+			const { row, current } = target;
 			// Arm the drain first: once exit has begun, arming it sets `#shuttingDown`, so a
 			// refresh that starts then stops here instead of spending a token nobody saves.
 			this.#armShutdownDrain();
 			if (this.#shuttingDown || options.signal?.aborted) {
 				throw new AIError.AbortError("OAuth refresh stopped before token exchange");
 			}
-			const serialized = serializeCredential(provider, current);
+			const serialized = serializeCredential(provider, row.credential);
 			if (!serialized) return { credential: current, refreshed: false, removed: false };
 			// Acquiring the lease can block on SQLite past the deadline; do not start an exchange nobody waits for.
 			if (Date.now() >= waitDeadline) return this.#budgetExceeded(provider, options, current);
@@ -797,15 +829,7 @@ export class OAuthRefresher {
 					this.#deps.pool.emitDisabled(credentialDisabledEvent(provider, row, disabledCause));
 					return { result: { credential: undefined, refreshed: false, removed: true } };
 				}
-				await this.#deps.pool.reload();
-				const latest = this.#deps.pool.entries(provider).find(entry => entry.id === row.id)?.credential;
-				return {
-					result: {
-						credential: latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined,
-						refreshed: false,
-						removed: false,
-					},
-				};
+				return await this.#storedOutcome(provider, row.id, options);
 			} finally {
 				leaseRenewalStop.abort();
 				await leaseRenewal;
@@ -841,15 +865,7 @@ export class OAuthRefresher {
 					))
 				) {
 					logger.warn("OAuth refresh lost its compare-and-set; exchanged token not saved", fingerprints);
-					await this.#deps.pool.reload();
-					const latest = this.#deps.pool.entries(provider).find(entry => entry.id === row.id)?.credential;
-					return {
-						result: {
-							credential: latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined,
-							refreshed: false,
-							removed: false,
-						},
-					};
+					return await this.#storedOutcome(provider, row.id, options);
 				}
 			} else {
 				this.#deps.store.updateAuthCredential(row.id, merged);

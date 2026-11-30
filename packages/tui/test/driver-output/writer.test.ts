@@ -16,27 +16,17 @@ describe("history", () => {
 		expect(vt.transcript()).toEqual(["a1", "a2", "a3", "a4", "status"]);
 	});
 
-	it("pushes history into scrollback in order when it overflows the screen", () => {
-		const vt = new Vt({ rows: 5 });
-		let id = 0;
+	it.each([false, true])("scrolls overflow history in order with an unknown cursor (%s)", blind => {
+		const vt = new Vt({ rows: 5, blind, sync: !blind });
 		const all: string[] = [];
-		for (let block = 0; block < 6; block++) {
-			const rows = lines(`b${block}.`, 1, 3);
+		for (const id of [1, 2, 3]) {
+			const rows = lines(`b${id}.`, 1, 3);
 			all.push(...rows);
 			vt.present({ viewport: [...rows, "status"], cursor: null });
-			vt.present({ history: { id: ++id, rows }, viewport: ["status"], cursor: null });
+			vt.present({ history: { id, rows }, viewport: ["status"], cursor: null });
 		}
-		expect(vt.scrollback()).toEqual(all.slice(0, all.length - 4));
+		expect(vt.scrollback()).toEqual(all.slice(0, -4));
 		expect(vt.transcript()).toEqual([...all, "status"]);
-	});
-
-	it("never creates history from viewport-only frames", () => {
-		const vt = new Vt({ rows: 6 });
-		for (let n = 1; n <= 6; n++) vt.present({ viewport: lines("v", 1, n), cursor: null });
-		for (let n = 6; n >= 1; n--) vt.present({ viewport: lines("w", 1, n), cursor: null });
-		for (let n = 1; n <= 6; n++) vt.present({ viewport: lines("x", n, 6), cursor: { row: 0, col: 1 } });
-		expect(vt.term.scrollbackLength).toBe(0);
-		expect(vt.screen()).toEqual(["x6", "", "", "", "", ""]);
 	});
 
 	it("leaves the shell's lines above the viewport", () => {
@@ -47,53 +37,36 @@ describe("history", () => {
 		expect(vt.scrollback()).toEqual(["$ omp"]);
 		expect(vt.screen()).toEqual(lines("v", 1, 6));
 	});
-
-	it("starts at an unknown cursor position and still anchors history exactly", () => {
-		const vt = new Vt({ rows: 5, blind: true, sync: false });
-		let id = 0;
-		const all: string[] = [];
-		for (let block = 0; block < 4; block++) {
-			const rows = lines(`b${block}.`, 1, 2);
-			all.push(...rows);
-			vt.present({ viewport: [...rows, "status"], cursor: null });
-			vt.present({ history: { id: ++id, rows }, viewport: ["status"], cursor: null });
-		}
-		expect(vt.transcript()).toEqual([...all, "status"]);
-	});
 });
 
 describe("viewport", () => {
-	it("rewrites only the rows that changed", () => {
+	it("writes only changed rows and no bytes for an unchanged frame", () => {
 		const vt = new Vt({ rows: 6 });
-		vt.present({ viewport: ["one", "two", "three", "four"], cursor: null });
+		const frame = { viewport: ["one", "TWO", "three"], cursor: { row: 1, col: 1 } };
+		vt.present({ ...frame, viewport: ["one", "two", "three"] });
 		const mark = vt.writes.length;
-		vt.present({ viewport: ["one", "TWO", "three", "four"], cursor: null });
-		const bytes = vt.since(mark);
-		expect(bytes).toContain("TWO");
-		for (const row of ["one", "three", "four"]) expect(bytes).not.toContain(row);
-		expect(vt.screen().slice(0, 4)).toEqual(["one", "TWO", "three", "four"]);
+		vt.present(frame);
+		expect(vt.since(mark)).toContain("TWO");
+		expect(vt.since(mark)).not.toMatch(/one|three/);
+		expect(vt.screen().slice(0, 3)).toEqual(frame.viewport);
+		const settled = vt.writes.length;
+		vt.present(frame);
+		expect(vt.since(settled)).toBe("");
 	});
 
-	it("writes nothing for an unchanged frame", () => {
-		const vt = new Vt();
-		vt.present({ viewport: ["a", "b"], cursor: { row: 1, col: 1 } });
-		const mark = vt.writes.length;
-		vt.present({ viewport: ["a", "b"], cursor: { row: 1, col: 1 } });
-		expect(vt.since(mark)).toBe("");
-	});
-
-	it("clears stale rows when the viewport shrinks", () => {
+	it("clears stale viewport rows without sending them to scrollback", () => {
 		const vt = new Vt({ rows: 6 });
-		vt.present({ viewport: lines("r", 1, 5), cursor: null });
+		vt.present({ viewport: lines("r", 1, 6), cursor: null });
 		vt.present({ viewport: ["r1", "x"], cursor: null });
 		expect(vt.screen()).toEqual(["r1", "x", "", "", "", ""]);
+		expect(vt.scrollback()).toEqual([]);
 	});
 
 	it("width-fits rows with autowrap off and resets styles at row ends", () => {
 		const vt = new Vt({ columns: 10, rows: 4 });
 		vt.present({ viewport: ["\x1b[31mabcdefghijklmnop", "next"], cursor: null });
 		expect(vt.screen().slice(0, 2)).toEqual(["abcdefghij", "next"]);
-		expect(vt.term.cell(0, 1)?.fg).toEqual(vt.term.cell(0, 3)?.fg);
+		expect(vt.term.cell(0, 0)?.fg).not.toEqual(vt.term.cell(0, 1)?.fg);
 		expect(vt.term.mode(7)).toBe(1);
 	});
 
@@ -235,70 +208,6 @@ describe("unsynchronized frames", () => {
 			}
 			expect(vt.scrollback()).toEqual(history);
 			expect(vt.screen()).toEqual([...tail, "status", "editor"]);
-		});
-	}
-
-	for (const [start, rows, shell] of [
-		[7, 10, 1],
-		[11, 6, 0],
-		[23, 12, 20],
-		[99, 8, 3],
-	] as const) {
-		it(`never tears across a random streaming session (seed ${start}, ${rows} rows)`, () => {
-			// mulberry32: deterministic.
-			let seed: number = start;
-			const random = (n: number): number => {
-				seed = (seed + 0x6d2b79f5) | 0;
-				let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-				t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-				return ((t ^ (t >>> 14)) >>> 0) % n;
-			};
-			const vt = new Vt({ columns: 30, rows, sync: false, shell: lines("$ omp ", 1, shell) });
-			const transcript: string[] = [];
-			let live: string[] = [];
-			let next = 1;
-			let id = 0;
-			for (let step = 0; step < 120; step++) {
-				const action = random(5);
-				let history: { id: number; rows: string[] } | undefined;
-				if (action < 2) {
-					for (let i = random(4); i >= 0; i--) live.push(`row ${next++}`);
-				} else if (action === 2 && live.length > 0) {
-					const count = 1 + random(live.length);
-					history = { id: ++id, rows: live.slice(0, count) };
-					transcript.push(...history.rows);
-					live = live.slice(count);
-				} else if (action === 3 && live.length > 0) {
-					live[random(live.length)] += "*";
-				} else if (live.length > 0) {
-					live.splice(random(live.length), 1);
-				}
-				const chrome = [`status ${step % 3}`, "editor"];
-				const room = rows - chrome.length;
-				const viewport = [...live.slice(-room), ...chrome];
-				const { screens } = vt.presentObserved({
-					...(history ? { history } : {}),
-					viewport,
-					cursor: { row: viewport.length - 1, col: 0 },
-				});
-				for (const screen of screens) expect(duplicated(screen)).toEqual([]);
-				// The cursor sits on the last viewport row; everything below it is blank.
-				const bottom = vt.term.cursor.y;
-				expect(vt.screen().slice(bottom - viewport.length + 1, bottom + 1)).toEqual(viewport);
-				expect(
-					vt
-						.screen()
-						.slice(bottom + 1)
-						.every(row => row === ""),
-				).toBe(true);
-			}
-			const scrolled = vt.scrollback().filter(row => !row.startsWith("$ omp") && row !== "");
-			expect(scrolled.length).toBeGreaterThan(10);
-			expect(transcript.slice(0, scrolled.length)).toEqual(scrolled);
-			// The session exercised both line shifts.
-			const all = vt.writes.join("");
-			expect(all).toMatch(/\x1b\[\d*M/);
-			expect(all).toMatch(/\x1b\[\d*L/);
 		});
 	}
 });

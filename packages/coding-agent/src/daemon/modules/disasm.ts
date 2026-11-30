@@ -22,13 +22,13 @@ import {
 	formatDatabaseHandle,
 	type HostRequest,
 	type HostStatus,
-	lineReader,
 	parseDisasmUnitParams,
 	parseDisasmUnitState,
 	parseHostRequest,
 } from "../../disasm/protocol";
 import { databaseRef, prepareStoreDir } from "../../disasm/store";
 import { DisasmWorker, type WorkerFiles } from "../../disasm/supervisor";
+import { lineReader } from "../../utils/line-reader";
 import type { DaemonModule, ModuleContext, ModuleTunnel, ModuleUnit } from "../module";
 import { unitLogDir } from "../paths";
 import type { UnitPolicy } from "../protocol";

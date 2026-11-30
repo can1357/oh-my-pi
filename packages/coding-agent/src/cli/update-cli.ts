@@ -17,6 +17,7 @@ import {
 	getUpdateStateDir,
 	isCompiledBinary,
 	isEnoent,
+	isRecord,
 	logger,
 	pathIsWithinLexical,
 	VERSION,
@@ -41,7 +42,7 @@ import {
 	fetchBuild,
 	type UpdateChannel,
 } from "./build-service";
-import { managedInstallName } from "./managed-install";
+import { isSourceCheckout, managedInstallName } from "./managed-install";
 import {
 	DEFAULT_NPM_REGISTRY,
 	loadNpmRegistryResolver,
@@ -52,6 +53,8 @@ import {
 
 import { cfgUpdateChannel } from "../modes/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+export { isSourceCheckout };
 
 const PACKAGE = "@oh-my-pi/pi-coding-agent";
 const HOMEBREW_FORMULA = "can1357/tap/omp";
@@ -128,10 +131,6 @@ export interface ReleaseInfo {
 	 * so the install sees the same catalog as the check. See #1686.
 	 */
 	registry: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /**
@@ -299,16 +298,6 @@ function tryRealpath(p: string): string | undefined {
 }
 
 /**
- * Whether this omp runs from a source checkout (the dev launcher or a `bun link` of
- * `src/cli.ts`) rather than a compiled binary or a package-manager install, which
- * always lives under `node_modules`. Checkouts update through git, so update
- * prompts are noise there.
- */
-export function isSourceCheckout(): boolean {
-	return !isCompiledBinary() && !import.meta.dir.split(path.sep).includes("node_modules");
-}
-
-/**
  * Whether the running omp may install its own updates: not a source checkout
  * (git updates it), not kept by a managing app (Tern updates its omp itself),
  * and not in the Nix store. Judged from the running build alone, without the
@@ -391,7 +380,7 @@ function isManagerOwnedBinEntry(linkTarget: string | undefined, nodeModulesDir: 
 
 type UpdateMethod = "brew" | "mise" | "nix" | "bun" | "npm" | "binary";
 
-interface UpdateMethodResolutionOptions {
+export interface UpdateMethodResolutionOptions {
 	homebrewPrefix?: string;
 	miseBinDirs?: readonly string[];
 	miseDataDir?: string;

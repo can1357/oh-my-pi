@@ -2919,6 +2919,10 @@
 					"type": "boolean",
 					"description": "The command ended with `set -e` on; the next command starts with it off."
 				},
+				"exited": {
+					"type": "boolean",
+					"description": "The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."
+				},
 				"images": {
 					"type": "array",
 					"items": {
@@ -3835,6 +3839,10 @@
 				},
 				"active": {
 					"type": "boolean"
+				},
+				"connection": {
+					"$ref": "#/$defs/LogoutAccountConnection",
+					"description": "Present when signing out can also disconnect the account at the provider."
 				}
 			},
 			"required": [
@@ -3846,6 +3854,37 @@
 				"active"
 			],
 			"description": "A stored credential `logout` can remove; `active` marks credentials the session may be using."
+		},
+		"LogoutAccountConnection": {
+			"type": "object",
+			"properties": {
+				"disconnectLabel": {
+					"type": "string",
+					"description": "Label for the action that disconnects the account at the provider."
+				},
+				"manage": {
+					"$ref": "#/$defs/LogoutAccountLink",
+					"description": "Provider page where the connection can be managed."
+				}
+			},
+			"required": [
+				"disconnectLabel"
+			]
+		},
+		"LogoutAccountLink": {
+			"type": "object",
+			"properties": {
+				"label": {
+					"type": "string"
+				},
+				"url": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"label",
+				"url"
+			]
 		},
 		"HandoffResult": {
 			"type": "object",
@@ -5960,7 +5999,7 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {},
-					"description": "Submitted values by control `name`: a string, a number, or a string array."
+					"description": "Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted)."
 				}
 			},
 			"required": [

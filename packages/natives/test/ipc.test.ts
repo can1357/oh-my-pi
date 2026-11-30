@@ -1,31 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import {
-	IpcConnection,
-	type IpcConnectOptions,
-	type IpcListenOptions,
-	IpcServer,
-	ipcEndpoint,
-} from "../native/index.js";
+import { IpcConnection, type IpcListenOptions, IpcServer, ipcEndpoint } from "../native/index.js";
+import { failureOf, useTempDirs } from "./helpers/tnatives1";
 
 const isWindows = process.platform === "win32";
+const LINES = { framing: "lines" } as const;
+const tempDir = useTempDirs();
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function tempDir(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ipc-"));
-	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
-	return dir;
-}
-
-async function endpointIn(): Promise<string> {
-	return ipcEndpoint(await tempDir(), `ep-${process.pid}-${cleanups.length}`);
-}
+const freshEndpoint = () => ipcEndpoint(tempDir("pi-ipc-"), `ep-${process.pid}`);
 
 async function listen(
 	endpoint: string,
@@ -37,40 +25,32 @@ async function listen(
 	return server;
 }
 
-async function connect(endpoint: string, options: IpcConnectOptions): Promise<IpcConnection> {
-	const connection = await IpcConnection.connect(endpoint, options);
+async function connect(endpoint: string, framing: "lines" | "raw" = "lines"): Promise<IpcConnection> {
+	const connection = await IpcConnection.connect(endpoint, { framing });
 	cleanups.push(() => connection.destroy());
 	return connection;
 }
 
-async function rejection(promise: Promise<unknown>): Promise<Error & { code?: string }> {
-	try {
-		await promise;
-	} catch (error) {
-		return error as Error & { code?: string };
-	}
-	throw new Error("expected rejection");
+/** A lines client and the server side of its connection. */
+async function pair(options: IpcListenOptions = LINES) {
+	const endpoint = freshEndpoint();
+	const accepted = Promise.withResolvers<IpcConnection>();
+	await listen(endpoint, options, connection => accepted.resolve(connection));
+	const client = await connect(endpoint);
+	return { client, accepted: accepted.promise };
 }
 
-/** Frames and the close of one started lines connection, in arrival order. */
-interface Recorded {
-	events: string[];
-	closes: number;
-	reason: string | null | undefined;
-	closed: Promise<void>;
-	/** Resolves once at least `count` events (frames + close) arrived. */
-	until(count: number): Promise<void>;
-}
-
-function record(connection: IpcConnection): Recorded {
+/** Starts `connection` and records its frames and close (as "<close>") in arrival order. */
+function record(connection: IpcConnection) {
 	const closed = Promise.withResolvers<void>();
 	const waiters: { count: number; resolve: () => void }[] = [];
-	const recorded: Recorded = {
-		events: [],
+	const recorded = {
+		events: [] as string[],
 		closes: 0,
-		reason: undefined,
+		reason: undefined as string | null | undefined,
 		closed: closed.promise,
-		until(count) {
+		/** Resolves once at least `count` events arrived. */
+		until(count: number): Promise<void> {
 			if (recorded.events.length >= count) return Promise.resolve();
 			const waiter = Promise.withResolvers<void>();
 			waiters.push({ count, resolve: waiter.resolve });
@@ -90,37 +70,20 @@ function record(connection: IpcConnection): Recorded {
 	return recorded;
 }
 
-/** Server whose accepted connections resolve `accepted` in order. */
-async function acceptingServer(endpoint: string, options: IpcListenOptions) {
-	const accepted = Promise.withResolvers<IpcConnection>();
-	const server = await listen(endpoint, options, connection => accepted.resolve(connection));
-	return { server, accepted: accepted.promise };
-}
-
-/** Leave a socket file with no listener behind by SIGKILLing its owner. */
+/** Leaves a socket file with no listener behind by SIGKILLing its owner. */
 async function staleSocket(endpoint: string): Promise<void> {
-	const child = Bun.spawn(
-		[
-			process.execPath,
-			"-e",
-			`require("node:net").createServer().listen(${JSON.stringify(endpoint)}, () => process.kill(process.pid, "SIGKILL"))`,
-		],
-		{ stdout: "ignore", stderr: "ignore" },
-	);
-	await child.exited;
+	const script = `require("node:net").createServer().listen(${JSON.stringify(endpoint)}, () => process.kill(process.pid, "SIGKILL"))`;
+	await Bun.spawn([process.execPath, "-e", script], { stdout: "ignore", stderr: "ignore" }).exited;
 	expect((await fs.lstat(endpoint)).isSocket()).toBe(true);
 }
 
+const noop = () => {};
+
 describe("native IPC", () => {
 	test("lines echo round-trip", async () => {
-		const endpoint = await endpointIn();
-		await listen(endpoint, { framing: "lines" }, connection => {
-			connection.start(
-				line => connection.send(`echo:${line}`),
-				() => {},
-			);
-		});
-		const client = await connect(endpoint, { framing: "lines" });
+		const endpoint = freshEndpoint();
+		await listen(endpoint, LINES, connection => connection.start(line => connection.send(`echo:${line}`), noop));
+		const client = await connect(endpoint);
 		const seen = record(client);
 		expect(client.send("hello")).toBe(true);
 		expect(client.send("wörld ✓")).toBe(true);
@@ -128,52 +91,34 @@ describe("native IPC", () => {
 		expect(seen.events).toEqual(["echo:hello", "echo:wörld ✓"]);
 		expect(() => client.send("bad\nline")).toThrow(TypeError);
 		expect(() => client.send(new Uint8Array([1]))).toThrow(TypeError);
-		expect(() =>
-			client.startRaw(
-				() => {},
-				() => {},
-			),
-		).toThrow(TypeError);
+		expect(() => client.startRaw(noop, noop)).toThrow(TypeError);
 	});
 
 	test("raw round-trip", async () => {
-		const endpoint = await endpointIn();
-		await listen(endpoint, { framing: "raw" }, connection => {
-			connection.startRaw(
-				chunk => connection.send(chunk),
-				() => {},
-			);
-		});
-		const client = await connect(endpoint, { framing: "raw" });
+		const endpoint = freshEndpoint();
+		await listen(endpoint, { framing: "raw" }, connection =>
+			connection.startRaw(chunk => connection.send(chunk), noop),
+		);
+		const client = await connect(endpoint, "raw");
 		const payload = Uint8Array.from({ length: 70_000 }, (_, i) => (i * 7) % 256);
 		const expected = [...payload, 0xc3, 0xbf];
 		const received: number[] = [];
 		const done = Promise.withResolvers<void>();
-		client.startRaw(
-			chunk => {
-				expect(chunk).toBeInstanceOf(Uint8Array);
-				received.push(...chunk);
-				if (received.length >= expected.length) done.resolve();
-			},
-			() => {},
-		);
+		client.startRaw(chunk => {
+			expect(chunk).toBeInstanceOf(Uint8Array);
+			received.push(...chunk);
+			if (received.length >= expected.length) done.resolve();
+		}, noop);
 		client.send(payload.subarray(0, 3));
 		client.send(payload.subarray(3));
 		client.send("\u00ff");
 		await done.promise;
 		expect(received).toEqual(expected);
-		expect(() =>
-			client.start(
-				() => {},
-				() => {},
-			),
-		).toThrow(TypeError);
+		expect(() => client.start(noop, noop)).toThrow(TypeError);
 	});
 
 	test("frames sent before start() are delivered", async () => {
-		const endpoint = await endpointIn();
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines" });
-		const client = await connect(endpoint, { framing: "lines" });
+		const { client, accepted } = await pair();
 		client.send("one");
 		client.send("two");
 		client.end();
@@ -182,57 +127,39 @@ describe("native IPC", () => {
 		await seen.closed;
 		expect(seen.events).toEqual(["one", "two", "<close>"]);
 		expect(seen.reason).toBeNull();
-		expect(() => record(client)).not.toThrow();
-		expect(() =>
-			client.start(
-				() => {},
-				() => {},
-			),
-		).toThrow();
+		record(client);
+		expect(() => client.start(noop, noop)).toThrow();
 	});
 
 	test("listen on a live endpoint rejects EADDRINUSE", async () => {
-		const endpoint = await endpointIn();
-		await listen(endpoint, { framing: "lines" }, () => {});
-		const error = await rejection(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
-		expect(error.code).toBe("EADDRINUSE");
-	});
-
-	test.skipIf(isWindows)("a stale socket file is taken over", async () => {
-		const endpoint = await endpointIn();
-		await staleSocket(endpoint);
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines" });
-		await connect(endpoint, { framing: "lines" });
-		expect(await accepted).toBeInstanceOf(IpcConnection);
+		const endpoint = freshEndpoint();
+		await listen(endpoint, LINES, noop);
+		expect(await failureOf(IpcServer.listen(endpoint, LINES, noop))).toMatchObject({ code: "EADDRINUSE" });
 	});
 
 	test("connect to a missing endpoint rejects ENOENT", async () => {
-		const endpoint = await endpointIn();
-		const error = await rejection(IpcConnection.connect(endpoint, { framing: "lines" }));
-		expect(error.code).toBe("ENOENT");
+		expect(await failureOf(IpcConnection.connect(freshEndpoint(), LINES))).toMatchObject({ code: "ENOENT" });
 	});
 
-	test.skipIf(isWindows)("connect to a stale socket file rejects ECONNREFUSED", async () => {
-		const endpoint = await endpointIn();
+	test.skipIf(isWindows)("a stale socket file refuses connections and is taken over by listen", async () => {
+		const endpoint = freshEndpoint();
 		await staleSocket(endpoint);
-		const error = await rejection(IpcConnection.connect(endpoint, { framing: "lines" }));
-		expect(error.code).toBe("ECONNREFUSED");
+		expect(await failureOf(IpcConnection.connect(endpoint, LINES))).toMatchObject({ code: "ECONNREFUSED" });
+		const accepted = Promise.withResolvers<IpcConnection>();
+		await listen(endpoint, LINES, connection => accepted.resolve(connection));
+		await connect(endpoint);
+		expect(await accepted.promise).toBeInstanceOf(IpcConnection);
 	});
 
 	test.skipIf(isWindows)("ipcEndpoint relocates an over-long dir", async () => {
-		const dir = path.join(await tempDir(), "d".repeat(120));
+		const dir = path.join(tempDir("pi-ipc-"), "d".repeat(120));
 		const name = `long-${process.pid}`;
 		const endpoint = ipcEndpoint(dir, name);
 		expect(endpoint).toMatch(new RegExp(`^/tmp/omp-${process.getuid!()}/[0-9a-f]{16}\\.sock$`));
 		expect(ipcEndpoint(dir, name)).toBe(endpoint);
 		expect(Buffer.byteLength(endpoint)).toBeLessThan(104);
-		await listen(endpoint, { framing: "lines" }, connection => {
-			connection.start(
-				line => connection.send(line.toUpperCase()),
-				() => {},
-			);
-		});
-		const client = await connect(endpoint, { framing: "lines" });
+		await listen(endpoint, LINES, connection => connection.start(line => connection.send(line.toUpperCase()), noop));
+		const client = await connect(endpoint);
 		const seen = record(client);
 		client.send("relocated");
 		await seen.until(1);
@@ -240,12 +167,9 @@ describe("native IPC", () => {
 	});
 
 	test("small and large frames arrive in send order, within and across tasks", async () => {
-		// Small frames coalesce until the end of the task while large ones may
-		// be written immediately; a 4 MiB frame also overflows the socket
-		// buffer so later frames queue behind its unwritten tail.
-		const endpoint = await endpointIn();
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines" });
-		const client = await connect(endpoint, { framing: "lines" });
+		// Small frames coalesce until the end of the task while large ones may be written immediately; a
+		// 4 MiB frame also overflows the socket buffer so later frames queue behind its unwritten tail.
+		const { client, accepted } = await pair();
 		const peer = record(await accepted);
 		const big = "b".repeat(4 * 1024 * 1024);
 		const mid = "m".repeat(128 * 1024);
@@ -265,9 +189,7 @@ describe("native IPC", () => {
 	});
 
 	test("send then end() delivers everything before the peer sees close", async () => {
-		const endpoint = await endpointIn();
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines" });
-		const client = await connect(endpoint, { framing: "lines" });
+		const { client, accepted } = await pair();
 		const seen = record(await accepted);
 		const expected = Array.from({ length: 2000 }, (_, i) => `line-${i}-${"x".repeat(i % 97)}`);
 		for (const line of expected) client.send(line);
@@ -280,9 +202,7 @@ describe("native IPC", () => {
 	});
 
 	test("destroy() fires onClose(null) exactly once", async () => {
-		const endpoint = await endpointIn();
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines" });
-		const client = await connect(endpoint, { framing: "lines" });
+		const { client, accepted } = await pair();
 		const peer = record(await accepted);
 		const seen = record(client);
 		client.destroy();
@@ -291,17 +211,14 @@ describe("native IPC", () => {
 		expect(client.send("dropped")).toBe(false);
 		await client.drained();
 		await Promise.all([seen.closed, peer.closed]);
-		// Both closes travel the same ordered queue; a duplicate would have been
-		// queued before the peer's close round-trip completed.
+		// Both closes travel one ordered queue; a duplicate would precede the peer's close round-trip.
 		expect(seen.closes).toBe(1);
 		expect(seen.reason).toBeNull();
 		expect(peer.reason).toBeNull();
 	});
 
 	test("an oversize line closes the receiver with EMSGSIZE", async () => {
-		const endpoint = await endpointIn();
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines", maxFrameBytes: 16 });
-		const client = await connect(endpoint, { framing: "lines" });
+		const { client, accepted } = await pair({ framing: "lines", maxFrameBytes: 16 });
 		const seen = record(await accepted);
 		client.send("short");
 		client.send("y".repeat(100));
@@ -311,8 +228,8 @@ describe("native IPC", () => {
 	});
 
 	test.skipIf(isWindows)("server.close() unlinks the socket file", async () => {
-		const endpoint = await endpointIn();
-		const server = await IpcServer.listen(endpoint, { framing: "lines" }, () => {});
+		const endpoint = freshEndpoint();
+		const server = await IpcServer.listen(endpoint, LINES, noop);
 		expect(server.endpoint).toBe(endpoint);
 		const stat = await fs.lstat(endpoint);
 		expect(stat.isSocket()).toBe(true);
@@ -323,11 +240,11 @@ describe("native IPC", () => {
 	});
 
 	test("an unref'd idle client does not keep the process alive", async () => {
-		const endpoint = await endpointIn();
-		const { accepted } = await acceptingServer(endpoint, { framing: "lines" });
-		const nativeModule = path.join(import.meta.dir, "../native/index.js");
+		const endpoint = freshEndpoint();
+		const accepted = Promise.withResolvers<IpcConnection>();
+		await listen(endpoint, LINES, connection => accepted.resolve(connection));
 		const script = `
-			const { IpcConnection } = require(${JSON.stringify(nativeModule)});
+			const { IpcConnection } = require(${JSON.stringify(path.join(import.meta.dir, "../native/index.js"))});
 			IpcConnection.connect(${JSON.stringify(endpoint)}, { framing: "lines" }).then(connection => {
 				connection.start(() => {}, () => {});
 				connection.unref();
@@ -336,13 +253,11 @@ describe("native IPC", () => {
 		`;
 		const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
 		try {
-			// Booting the child loads the native addon, which takes seconds on a loaded
-			// machine; only a child that never connects at all fails here.
-			const connection = await Promise.race([accepted, Bun.sleep(45_000).then(() => undefined)]);
+			// Booting the child loads the addon, which takes seconds on a loaded machine.
+			const connection = await Promise.race([accepted.promise, Bun.sleep(45_000).then(() => undefined)]);
 			if (!connection) throw new Error("the child never connected");
 			const peer = record(connection);
-			// Real time is the subject from here: a leaked loop ref means the child
-			// never exits, so the only observable failure is the deadline expiring.
+			// A leaked loop ref means the child never exits, so the only observable failure is a real deadline.
 			const deadline = Bun.sleep(10_000).then(() => "timeout" as const);
 			expect(await Promise.race([child.exited, deadline])).toBe(0);
 			expect(await new Response(child.stdout).text()).toContain("connected");

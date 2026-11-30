@@ -120,6 +120,8 @@ pub struct SessionConfig {
 	pub vfs:             Option<VfsFs>,
 	/// Runtime the host's timers (`read -t`, `TMOUT`) sleep on.
 	pub runtime:         tokio::runtime::Handle,
+	/// Runtime pi's in-process utilities run on; `None` is `runtime`.
+	pub extras:          Option<tokio::runtime::Handle>,
 	/// Decodes what externals write into a text capture
 	/// ([`RunOptions::text_capture`]); `None` is the platform default
 	/// ([`crate::output_decode::external_output_decoding`]).
@@ -611,12 +613,13 @@ impl Session {
 		image: Option<&Image>,
 		sessions: Sessions,
 	) -> Result<Self, SessionError> {
-		let SessionConfig { env, cwd, fs, vfs, runtime, output_decoding } = config;
+		let SessionConfig { env, cwd, fs, vfs, runtime, extras, output_decoding } = config;
 		let (jobs, rx) = flume::unbounded();
 		let children = Children::default();
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
-		let tools = ToolConfig::from_env(&env, vfs.clone(), runtime.clone());
+		let extras = extras.unwrap_or_else(|| runtime.clone());
+		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions);
 		if output_decoding.is_some() {
 			host.set_output_decoding(output_decoding);
@@ -1114,6 +1117,7 @@ mod tests {
 			fs: Box::new(StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding: None,
 		})
 		.unwrap()
@@ -1807,6 +1811,96 @@ mod tests {
 		assert!(bytes <= HISTORY_OUTPUT_BYTES);
 		assert!(trace.snapshot_json().len() <= HISTORY_BYTES * 2);
 		assert!(matches!(snapshot.history.last().unwrap().data, HistoryData::RunEnd { status: 0 }));
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_grow_with_a_sourced_library() {
+		use std::fmt::Write;
+
+		use crate::bash::trace::history::HistoryData;
+		let dir = tempfile::tempdir().unwrap();
+		let mut sizes = Vec::new();
+		for fillers in [4000, 8000] {
+			let lib = dir.path().join(format!("lib{fillers}.sh"));
+			let mut body = String::from("first() { echo first-body; }\n");
+			for i in 0..fillers {
+				writeln!(body, "filler_{i}=value_{i}").unwrap();
+			}
+			body.push_str("last() { echo last-body; }\ntail_var=set\n");
+			std::fs::write(&lib, &body).unwrap();
+			let script = format!(". '{}'; first; last; echo \"$tail_var\"", lib.display());
+			let (captured, trace) = trace_capture(&mut session(), &script).await;
+			// Execution is untouched: every library line ran.
+			assert_eq!(captured.stdout, "first-body\nlast-body\nset\n");
+			let snapshot = trace.snapshot();
+			let last = format!("filler_{}", fillers - 1);
+			assert!(
+				!snapshot.history.iter().any(|event| matches!(
+					&event.data,
+					HistoryData::Assign { name, .. } if name.as_slice() == last.as_bytes()
+				)),
+				"events of an elided unit are not journaled"
+			);
+			// A function the kept part defines is still traced; the output of
+			// the rest stays in the journal, unattributed.
+			assert!(
+				snapshot
+					.history
+					.iter()
+					.filter(|event| matches!(event.data, HistoryData::Output { .. }))
+					.any(|event| producer_source(&snapshot, event) == b"echo first-body")
+			);
+			assert_eq!(trace_output(&snapshot), captured.stdout);
+			// A stored copy still draws: the kept library part, not the rest.
+			let json = trace.snapshot_json();
+			let stored =
+				crate::bash::trace::viz::StoredVisualization::from_snapshot_json(&json).unwrap();
+			let drawn = stored.presentation_json(&Default::default()).unwrap();
+			assert!(drawn.contains("filler_1="), "kept part is drawn");
+			assert!(!drawn.contains(&format!("{last}=")), "elided part is not drawn");
+			sizes.push(json.len());
+		}
+		// Twice the library, the same trace (timestamps may gain a digit).
+		assert!(sizes[1] < sizes[0] * 11 / 10, "trace sizes {sizes:?}");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_keep_a_huge_literal_of_a_sourced_script() {
+		let dir = tempfile::tempdir().unwrap();
+		let lib = dir.path().join("big.sh");
+		let literal = "x".repeat(1024 * 1024);
+		std::fs::write(&lib, format!("big='{literal}'\n")).unwrap();
+		let script = format!(". '{}'; echo \"${{#big}}\"", lib.display());
+		let (captured, trace) = trace_capture(&mut session(), &script).await;
+		assert_eq!(captured.stdout, "1048576\n");
+		let json = trace.snapshot_json().len();
+		assert!(json < 64 * 1024, "trace is {json} bytes for a 1 MiB literal");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_does_not_grow_with_forks_in_a_sourced_library() {
+		use std::fmt::Write;
+		let dir = tempfile::tempdir().unwrap();
+		let mut sizes = Vec::new();
+		for lines in [1000, 2000] {
+			let lib = dir.path().join(format!("forks{lines}.sh"));
+			let mut body = String::new();
+			for i in 0..lines {
+				writeln!(body, "v_{i}=$(echo {i}); ( : {i} ); echo {i} | cat >/dev/null").unwrap();
+			}
+			std::fs::write(&lib, &body).unwrap();
+			let script = format!(". '{}'; echo \"$v_{}\"", lib.display(), lines - 1);
+			let (captured, trace) = trace_capture(&mut session(), &script).await;
+			assert_eq!(captured.stdout, format!("{}\n", lines - 1));
+			let snapshot = trace.snapshot();
+			let units = snapshot.units.len();
+			sizes.push((trace.snapshot_json().len(), units));
+		}
+		// A fork re-announcing an elided unit maps it to the elided unit too.
+		assert!(
+			sizes[1].1 == sizes[0].1 && sizes[1].0 < sizes[0].0 * 11 / 10,
+			"trace sizes {sizes:?}"
+		);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

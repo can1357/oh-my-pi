@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Usage } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TextContent, Usage } from "@oh-my-pi/pi-ai";
 import { isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	collectPendingToolCalls,
@@ -20,44 +19,79 @@ import {
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import { isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import { getAgentDir, getTerminalSessionsDir, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
-interface JsonlMessageEntry {
-	type: "message";
-	id: string;
-	parentId: string | null;
-	timestamp: string;
-	message: {
-		role: "user";
-		content: string;
-		timestamp: number;
-	};
-}
+type Json = Record<string, unknown>;
+const timestamp = new Date().toISOString();
+const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+const smallUsage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: zeroCost };
 
-async function createSessionWithArtifacts(root: string): Promise<{
-	cwd: string;
-	sessionDir: string;
-	sourceFile: string;
-	sourceArtifactsDir: string;
-}> {
+const claude = { api: "anthropic-messages", provider: "anthropic", model: "claude" };
+const message = (id: string, parentId: string | null, body: Json) => ({
+	type: "message",
+	id,
+	parentId,
+	timestamp,
+	message: body,
+});
+const custom = (id: string, parentId: string, customType: string, data: unknown) => ({
+	type: "custom",
+	id,
+	parentId,
+	timestamp,
+	customType,
+	data,
+});
+const user = (content: string) => ({ role: "user", content, timestamp: 1 });
+const assistant = (content: Json[], stopReason = "toolUse", usage: Json = smallUsage) => ({
+	role: "assistant",
+	content,
+	...claude,
+	stopReason,
+	timestamp: 2,
+	usage,
+});
+const toolCall = (id: string, name = "bash", args: Json = { command: "sleep 40" }) => ({
+	type: "toolCall",
+	id,
+	name,
+	arguments: args,
+});
+const toolResult = (toolCallId: string, toolName: string, text: string, details?: Json) => ({
+	role: "toolResult",
+	toolCallId,
+	toolName,
+	content: [{ type: "text", text }],
+	isError: false,
+	timestamp: 3,
+	details,
+});
+
+/** Write a session `<root>/sessions/<name>` whose header is `id` and cwd is `<root>/project`. */
+async function writeSource(root: string, id: string, entries: readonly Json[], name = "source.jsonl") {
 	const cwd = path.join(root, "project");
 	const sessionDir = path.join(root, "sessions");
-	const sourceFile = path.join(sessionDir, "source.jsonl");
-	const sourceArtifactsDir = sourceFile.slice(0, -".jsonl".length);
-	const sourceHeader: SessionHeader = {
-		type: "session",
-		version: CURRENT_SESSION_VERSION,
-		id: "source-with-artifacts",
-		timestamp: new Date().toISOString(),
-		cwd,
-	};
-	await fs.mkdir(path.join(sourceArtifactsDir, "nested"), { recursive: true });
-	await Bun.write(sourceFile, `${JSON.stringify(sourceHeader)}\n`);
-	await Bun.write(path.join(sourceArtifactsDir, "1.read.log"), "tool output");
-	await Bun.write(path.join(sourceArtifactsDir, "nested", "result.txt"), "nested output");
-	return { cwd, sessionDir, sourceFile, sourceArtifactsDir };
+	const sourceFile = path.join(sessionDir, name);
+	const header = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd };
+	await Bun.write(sourceFile, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+	return { root, cwd, sessionDir, sourceFile };
+}
+
+async function fork(
+	source: { root: string; cwd: string; sourceFile: string },
+	dirName: string,
+	options: { copyArtifacts?: boolean; resetInheritedCost?: boolean; repairInterruptedTail?: boolean } = {},
+	sourceFile = source.sourceFile,
+) {
+	const manager = await SessionManager.forkFrom(sourceFile, source.cwd, path.join(source.root, dirName), undefined, {
+		suppressBreadcrumb: true,
+		...options,
+	});
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("expected forked session file");
+	return { manager, file, artifactsDir: file.slice(0, -".jsonl".length) };
 }
 
 /** Load a session file's transcript entries, dropping the non-entry session header. */
@@ -65,6 +99,26 @@ async function loadHistory(file: string): Promise<SessionEntry[]> {
 	const entries = await loadEntriesFromFile(file);
 	return entries.filter((entry): entry is SessionEntry => entry.type !== "session");
 }
+
+async function headerOf(file: string | undefined): Promise<SessionHeader | undefined> {
+	if (!file) throw new Error("expected a session file");
+	const [header] = await loadEntriesFromFile(file);
+	return header?.type === "session" ? header : undefined;
+}
+
+function findToolResult(entries: SessionEntry[], toolCallId: string) {
+	const entry = entries.find(
+		(e): e is SessionMessageEntry =>
+			e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === toolCallId,
+	);
+	if (entry?.message.role !== "toolResult") throw new Error(`expected a tool result for ${toolCallId}`);
+	return entry.message;
+}
+
+const hasText = (content: (TextContent | ImageContent)[], text: string) =>
+	content.some(block => block.type === "text" && block.text.includes(text));
+const hasSyntheticResult = (entries: SessionEntry[]) =>
+	entries.some(entry => entry.type === "message" && isSyntheticToolResultMessage(entry.message));
 
 describe("SessionManager.forkFrom", () => {
 	it("suppresses terminal breadcrumbs while preserving source history under a new parented session", async () => {
@@ -74,624 +128,267 @@ describe("SessionManager.forkFrom", () => {
 		setAgentDir(path.join(tempDir.path(), "agent"));
 		process.env.TERM_SESSION_ID = "omp-fork-test";
 		try {
-			const cwd = path.join(tempDir.path(), "project");
-			const sessionDir = path.join(tempDir.path(), "sessions");
-			await fs.mkdir(sessionDir, { recursive: true });
-			const sourceFile = path.join(sessionDir, "source.jsonl");
-			const timestamp = new Date().toISOString();
-			const sourceHeader: SessionHeader = {
-				type: "session",
-				version: CURRENT_SESSION_VERSION,
-				id: "source-session",
-				timestamp,
-				cwd,
-			};
-			const sourceMessage: JsonlMessageEntry = {
-				type: "message",
-				id: "message-1",
-				parentId: null,
-				timestamp,
-				message: { role: "user", content: "hello", timestamp: Date.now() },
-			};
-			const sourceText = `${JSON.stringify(sourceHeader)}\n${JSON.stringify(sourceMessage)}\n`;
-			await Bun.write(sourceFile, sourceText);
-
+			const source = await writeSource(tempDir.path(), "source-session", [
+				message("message-1", null, user("hello")),
+			]);
+			const sourceText = await Bun.file(source.sourceFile).text();
 			const terminalId = getTerminalId();
 			expect(terminalId).toBeString();
 			const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId ?? "missing");
 			await removeWithRetries(breadcrumbFile);
 
-			const forked = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
-				suppressBreadcrumb: true,
-			});
-			await Bun.sleep(10);
-			const cloneFile = forked.getSessionFile();
-			expect(cloneFile).toBeString();
-			if (!cloneFile) throw new Error("expected forked session file");
+			const { file } = await fork(source, "sessions");
+			await Bun.sleep(10); // breadcrumb writes are fire-and-forget; give one a chance to land
 
-			expect(await Bun.file(sourceFile).text()).toBe(sourceText);
+			expect(await Bun.file(source.sourceFile).text()).toBe(sourceText);
 			expect(await Bun.file(breadcrumbFile).exists()).toBe(false);
-			expect(cloneFile).not.toBe(sourceFile);
-
-			const cloneEntries = await loadEntriesFromFile(cloneFile);
-			const cloneHeader = cloneEntries.find((entry): entry is SessionHeader => entry.type === "session");
-			const cloneMessage = cloneEntries.find((entry): entry is SessionMessageEntry => entry.type === "message");
-			expect(cloneHeader?.id).not.toBe(sourceHeader.id);
-			expect(cloneHeader?.parentSession).toBe(sourceHeader.id);
-			expect(cloneHeader?.cwd).toBe(cwd);
-			if (cloneMessage?.message.role !== "user") throw new Error("expected forked user message");
-			expect(cloneMessage.message.content).toBe("hello");
+			expect(file).not.toBe(source.sourceFile);
+			const header = await headerOf(file);
+			expect(header?.id).not.toBe("source-session");
+			expect(header?.parentSession).toBe("source-session");
+			expect(header?.cwd).toBe(source.cwd);
+			expect(await loadHistory(file)).toMatchObject([{ message: { role: "user", content: "hello" } }]);
 		} finally {
-			if (previousTermSessionId === undefined) {
-				delete process.env.TERM_SESSION_ID;
-			} else {
-				process.env.TERM_SESSION_ID = previousTermSessionId;
-			}
+			if (previousTermSessionId === undefined) delete process.env.TERM_SESSION_ID;
+			else process.env.TERM_SESSION_ID = previousTermSessionId;
 			setAgentDir(previousAgentDir);
 		}
 	});
 
-	it("copies source artifacts recursively into the fork by default", async () => {
+	it("copies source artifacts recursively unless the caller opts out", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-artifacts-");
-		const { cwd, sessionDir, sourceFile, sourceArtifactsDir } = await createSessionWithArtifacts(tempDir.path());
+		const source = await writeSource(tempDir.path(), "source-with-artifacts", []);
+		const sourceArtifactsDir = source.sourceFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(sourceArtifactsDir, "1.read.log"), "tool output");
+		await Bun.write(path.join(sourceArtifactsDir, "nested", "result.txt"), "nested output");
 
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
-			suppressBreadcrumb: true,
-		});
-		const forkFile = forked.getSessionFile();
-		if (!forkFile) throw new Error("expected forked session file");
-		const forkArtifactsDir = forkFile.slice(0, -".jsonl".length);
-
-		expect(await Bun.file(path.join(forkArtifactsDir, "1.read.log")).text()).toBe("tool output");
-		expect(await Bun.file(path.join(forkArtifactsDir, "nested", "result.txt")).text()).toBe("nested output");
+		const copied = await fork(source, "copied");
+		expect(await Bun.file(path.join(copied.artifactsDir, "1.read.log")).text()).toBe("tool output");
+		expect(await Bun.file(path.join(copied.artifactsDir, "nested", "result.txt")).text()).toBe("nested output");
 		expect(await Bun.file(path.join(sourceArtifactsDir, "1.read.log")).text()).toBe("tool output");
-	});
 
-	it("does not copy artifacts when the caller opts out", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-no-artifacts-");
-		const { cwd, sessionDir, sourceFile } = await createSessionWithArtifacts(tempDir.path());
-
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
-			copyArtifacts: false,
-			suppressBreadcrumb: true,
-		});
-		const forkFile = forked.getSessionFile();
-		if (!forkFile) throw new Error("expected forked session file");
-		const forkArtifactsDir = forkFile.slice(0, -".jsonl".length);
-
-		expect(await Bun.file(path.join(forkArtifactsDir, "1.read.log")).exists()).toBe(false);
+		const skipped = await fork(source, "skipped", { copyArtifacts: false });
+		expect(await Bun.file(path.join(skipped.artifactsDir, "1.read.log")).exists()).toBe(false);
 	});
 
 	it("does not treat an extensionless source's parent directory as artifacts", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-extensionless-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		const forkDir = path.join(tempDir.path(), "forks");
-		const sourceFile = path.join(sessionDir, "source");
-		const unrelatedFile = path.join(sessionDir, "unrelated.txt");
-		const sourceHeader: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "extensionless-source",
-			timestamp: new Date().toISOString(),
-			cwd,
-		};
-		await fs.mkdir(sessionDir, { recursive: true });
-		await Bun.write(sourceFile, `${JSON.stringify(sourceHeader)}\n`);
+		const source = await writeSource(tempDir.path(), "extensionless-source", [], "source");
+		const unrelatedFile = path.join(source.sessionDir, "unrelated.txt");
 		await Bun.write(unrelatedFile, "must not be copied");
 
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, forkDir, undefined, {
-			suppressBreadcrumb: true,
-		});
-		const forkFile = forked.getSessionFile();
-		if (!forkFile) throw new Error("expected forked session file");
-		const forkArtifactsDir = forkFile.slice(0, -".jsonl".length);
+		const { artifactsDir } = await fork(source, "forks");
 
-		expect(await Bun.file(path.join(forkArtifactsDir, "unrelated.txt")).exists()).toBe(false);
+		expect(await Bun.file(path.join(artifactsDir, "unrelated.txt")).exists()).toBe(false);
 		expect(await Bun.file(unrelatedFile).text()).toBe("must not be copied");
 	});
 
 	it("zeroes inherited cost while preserving token counts only when reset is requested", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-cost-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const sourceHeader: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "cost-source",
-			timestamp,
-			cwd,
-		};
-		const assistantEntry = {
-			type: "message",
-			id: "assistant-1",
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "task-call-1", name: "task", arguments: { task: "inspect" } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude",
-				stopReason: "toolUse",
-				timestamp: Date.now(),
-				usage: {
-					input: 100,
-					output: 50,
-					cacheRead: 10,
-					cacheWrite: 5,
-					totalTokens: 165,
-					premiumRequests: 2,
-					credits: { cost: 3, committedCost: 3, acuCost: 1 },
-					cost: { input: 1, output: 4, cacheRead: 0.5, cacheWrite: 0.5, total: 6 },
-				},
-			},
-		};
-		const taskUsage = {
-			input: 40,
-			output: 10,
-			cacheRead: 2,
-			cacheWrite: 1,
-			totalTokens: 53,
-			premiumRequests: 3,
-			credits: { cost: 10, committedCost: 10, acuCost: 2 },
-			cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
-		};
-		const nestedUsage = {
-			input: 5,
+		const spend = { premiumRequests: 1, credits: { cost: 4, committedCost: 4, acuCost: 1 } };
+		const usageOf = (input: number, totalTokens: number) => ({
+			input,
 			output: 3,
 			cacheRead: 1,
 			cacheWrite: 2,
-			totalTokens: 11,
-			premiumRequests: 1,
-			credits: { cost: 4, committedCost: 4, acuCost: 1 },
+			totalTokens,
+			...spend,
 			cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
-		};
-		const nestedTaskSnapshot = (
-			id: string,
-			usage: typeof taskUsage,
-			progressCost: number,
-			nestedTask?: TaskToolDetails,
-		): TaskToolDetails => ({
-			projectAgentsDir: null,
+		});
+		const assistantUsage = { ...usageOf(100, 165), premiumRequests: 2, cost: { ...zeroCost, output: 6, total: 6 } };
+		const taskUsage = usageOf(40, 53);
+		const nestedUsage = usageOf(5, 11);
+		const grandchildUsage = usageOf(8, 16);
+		const inflightUsage = usageOf(6, 12);
+		const inflightGrandchildUsage = usageOf(9, 18);
+		const progressGrandchildUsage = usageOf(7, 14);
+		/** The billing-bearing fields of a task snapshot; nested snapshots hang off its result or progress row. */
+		const snapshot = (
+			usage: Usage,
+			nested: { result?: Json; inflight?: Json; progress?: Json },
+			resultUsage = usage,
+		) => ({
 			usage,
-			totalDurationMs: 1,
 			results: [
 				{
-					index: 0,
-					id,
-					agent: "worker",
-					agentSource: "bundled",
-					task: "inspect nested",
-					exitCode: 0,
-					output: "done",
-					stderr: "",
-					truncated: false,
-					durationMs: 1,
-					tokens: usage.totalTokens,
-					requests: 1,
-					usage,
-					...(nestedTask ? { extractedToolData: { task: [nestedTask] } } : {}),
+					usage: resultUsage,
+					tokens: resultUsage.totalTokens,
+					...(nested.result && { extractedToolData: { task: [nested.result] } }),
 				},
 			],
 			progress: [
 				{
-					index: 0,
-					id,
-					agent: "worker",
-					agentSource: "bundled",
-					status: "completed",
-					task: "inspect nested",
-					recentTools: [],
-					recentOutput: [],
-					toolCount: 1,
-					requests: 1,
-					tokens: usage.totalTokens,
-					cost: progressCost,
-					durationMs: 1,
+					cost: 10,
+					tokens: resultUsage.totalTokens,
+					inflightTaskDetails: nested.inflight,
+					...(nested.progress && { extractedToolData: { task: [nested.progress] } }),
 				},
 			],
 		});
-		const grandchildUsage = { ...nestedUsage, input: 8, totalTokens: 16 };
-		const inflightUsage = { ...nestedUsage, input: 6, totalTokens: 12 };
-		const inflightGrandchildUsage = { ...nestedUsage, input: 9, totalTokens: 18 };
-		const progressGrandchildUsage = { ...nestedUsage, input: 7, totalTokens: 14 };
-		const grandchildDetails = nestedTaskSnapshot("grandchild", grandchildUsage, 17);
-		const inflightGrandchildDetails = nestedTaskSnapshot("inflight-grandchild", inflightGrandchildUsage, 19);
-		const inflightTaskDetails = nestedTaskSnapshot("inflight", inflightUsage, 9, inflightGrandchildDetails);
-		const progressGrandchildDetails = nestedTaskSnapshot("progress-grandchild", progressGrandchildUsage, 21);
-		const taskResultEntry = {
-			type: "message",
-			id: "task-result-1",
-			parentId: "assistant-1",
-			timestamp,
-			message: {
-				role: "toolResult",
-				toolCallId: "task-call-1",
-				toolName: "task",
-				content: [{ type: "text", text: "completed worker" }],
-				isError: false,
-				timestamp: Date.now(),
-				details: {
-					usage: taskUsage,
-					results: [
-						{
-							index: 0,
-							id: "nested-agent",
-							agent: "worker",
-							agentSource: "bundled",
-							task: "inspect",
-							exitCode: 0,
-							output: "done",
-							stderr: "",
-							truncated: false,
-							durationMs: 1,
-							tokens: 11,
-							requests: 1,
-							usage: nestedUsage,
-							extractedToolData: { task: [grandchildDetails] },
-						},
-					],
-					progress: [
-						{
-							index: 0,
-							id: "nested-agent",
-							agent: "worker",
-							agentSource: "bundled",
-							status: "completed",
-							task: "inspect",
-							recentTools: [],
-							recentOutput: [],
-							toolCount: 1,
-							requests: 1,
-							tokens: 11,
-							cost: 10,
-							inflightTaskDetails,
-							extractedToolData: { task: [progressGrandchildDetails] },
-							durationMs: 1,
-						},
-					],
-				},
+		const taskDetails = snapshot(
+			taskUsage,
+			{
+				result: snapshot(grandchildUsage, {}),
+				inflight: snapshot(inflightUsage, { result: snapshot(inflightGrandchildUsage, {}) }),
+				progress: snapshot(progressGrandchildUsage, {}),
 			},
-		};
-		await Bun.write(
-			sourceFile,
-			`${JSON.stringify(sourceHeader)}\n${JSON.stringify(assistantEntry)}\n${JSON.stringify(taskResultEntry)}\n`,
+			nestedUsage,
 		);
-		const sourceText = await Bun.file(sourceFile).text();
-		const sourceManager = await SessionManager.open(sourceFile, sessionDir, undefined, { suppressBreadcrumb: true });
+		const call = toolCall("task-call-1", "task", { task: "inspect" });
+		const source = await writeSource(tempDir.path(), "cost-source", [
+			message("assistant-1", null, assistant([call], "toolUse", assistantUsage)),
+			message("task-result-1", "assistant-1", toolResult("task-call-1", "task", "completed worker", taskDetails)),
+		]);
+		const sourceText = await Bun.file(source.sourceFile).text();
+		const sourceManager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, {
+			suppressBreadcrumb: true,
+		});
 
-		const findAssistant = async (file: string) => {
-			const entries = await loadEntriesFromFile(file);
-			const entry = entries.find((e): e is SessionMessageEntry => e.type === "message");
-			if (entry?.message.role !== "assistant") throw new Error("expected assistant message");
-			return entry.message;
+		const preserved = await fork(source, "keep");
+		expect(await loadHistory(preserved.file)).toEqual(await loadHistory(source.sourceFile));
+		expect(preserved.manager.getUsageStatistics().cost).toBe(16);
+
+		const reset = await fork(source, "reset", { resetInheritedCost: true });
+		const [assistantEntry, resultEntry] = await loadHistory(reset.file);
+		if (assistantEntry?.type !== "message" || assistantEntry.message.role !== "assistant") {
+			throw new Error("expected assistant message");
+		}
+		if (resultEntry?.type !== "message" || resultEntry.message.role !== "toolResult") {
+			throw new Error("expected task tool result");
+		}
+		// Token counts are context, not spend — compaction anchors depend on them.
+		const expectUsageReset = (actual: Usage | undefined, expected: Usage) => {
+			expect(actual).toEqual({ ...expected, cost: zeroCost, credits: undefined, premiumRequests: undefined });
 		};
-		const findTaskDetails = async (file: string): Promise<TaskToolDetails> => {
-			const entries = await loadEntriesFromFile(file);
-			const entry = entries.find(
-				(e): e is SessionMessageEntry =>
-					e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "task",
-			);
-			if (!entry || entry.message.role !== "toolResult") throw new Error("expected task tool result");
-			if (!isTaskToolDetails(entry.message.details)) throw new Error("expected task tool details");
-			return entry.message.details;
+		const expectSnapshotReset = (details: TaskToolDetails | undefined, usage: Usage, resultUsage = usage) => {
+			expectUsageReset(details?.usage, usage);
+			expectUsageReset(details?.results[0]?.usage, resultUsage);
+			expect(details?.progress?.[0]).toMatchObject({ cost: 0, tokens: resultUsage.totalTokens });
 		};
-		const findNestedTaskDetails = (extractedToolData: Record<string, unknown[]> | undefined): TaskToolDetails => {
-			const nested = extractedToolData?.task?.[0];
+		const nestedTask = (extracted: Record<string, unknown[]> | undefined): TaskToolDetails => {
+			const nested = extracted?.task?.[0];
 			if (!isTaskToolDetails(nested)) throw new Error("expected nested task details");
 			return nested;
 		};
-		const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-		const expectUsagePreserved = (actual: Usage | undefined, expected: Usage) => {
-			expect(actual?.cost).toEqual(expected.cost);
-			expect(actual?.credits).toEqual(expected.credits);
-			expect(actual?.premiumRequests).toBe(expected.premiumRequests);
-			expect(actual?.input).toBe(expected.input);
-			expect(actual?.output).toBe(expected.output);
-			expect(actual?.cacheRead).toBe(expected.cacheRead);
-			expect(actual?.cacheWrite).toBe(expected.cacheWrite);
-			expect(actual?.totalTokens).toBe(expected.totalTokens);
-		};
-		const expectUsageReset = (actual: Usage | undefined, expected: Usage) => {
-			expect(actual?.cost).toEqual(zeroCost);
-			expect(actual?.credits).toBeUndefined();
-			expect(actual?.premiumRequests).toBeUndefined();
-			expect(actual?.input).toBe(expected.input);
-			expect(actual?.output).toBe(expected.output);
-			expect(actual?.cacheRead).toBe(expected.cacheRead);
-			expect(actual?.cacheWrite).toBe(expected.cacheWrite);
-			expect(actual?.totalTokens).toBe(expected.totalTokens);
-		};
+		expectUsageReset(assistantEntry.message.usage, assistantUsage);
+		const details = resultEntry.message.details;
+		if (!isTaskToolDetails(details)) throw new Error("expected task tool details");
+		expectSnapshotReset(details, taskUsage, nestedUsage);
+		expectSnapshotReset(nestedTask(details.results[0]?.extractedToolData), grandchildUsage);
+		const inflight = details.progress?.[0]?.inflightTaskDetails;
+		expectSnapshotReset(inflight, inflightUsage);
+		expectSnapshotReset(nestedTask(inflight?.results[0]?.extractedToolData), inflightGrandchildUsage);
+		expectSnapshotReset(nestedTask(details.progress?.[0]?.extractedToolData), progressGrandchildUsage);
 
-		const preserved = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "keep"), undefined, {
-			suppressBreadcrumb: true,
-		});
-		const preservedFile = preserved.getSessionFile();
-		if (!preservedFile) throw new Error("expected preserved fork file");
-		const preservedMessage = await findAssistant(preservedFile);
-		expect(preservedMessage.usage.cost.total).toBe(6);
-		expect(preservedMessage.usage.premiumRequests).toBe(2);
-		const preservedTaskDetails = await findTaskDetails(preservedFile);
-		expect(preserved.getUsageStatistics().cost).toBe(16);
-		expect(preservedTaskDetails.usage?.cost).toEqual(taskUsage.cost);
-		expect(preservedTaskDetails.usage?.credits).toEqual(taskUsage.credits);
-		expect(preservedTaskDetails.usage?.premiumRequests).toBe(taskUsage.premiumRequests);
-		expect(preservedTaskDetails.results[0]?.usage?.cost).toEqual(nestedUsage.cost);
-		expect(preservedTaskDetails.results[0]?.usage?.credits).toEqual(nestedUsage.credits);
-		expect(preservedTaskDetails.results[0]?.usage?.premiumRequests).toBe(nestedUsage.premiumRequests);
-		expect(preservedTaskDetails.progress?.[0]?.cost).toBe(10);
-		const preservedTaskResult = preservedTaskDetails.results[0];
-		if (!preservedTaskResult) throw new Error("expected direct task result");
-		const preservedGrandchild = findNestedTaskDetails(preservedTaskResult.extractedToolData);
-		expectUsagePreserved(preservedGrandchild.usage, grandchildUsage);
-		expectUsagePreserved(preservedGrandchild.results[0]?.usage, grandchildUsage);
-		expect(preservedGrandchild.progress?.[0]?.cost).toBe(17);
-		const preservedProgress = preservedTaskDetails.progress?.[0];
-		if (!preservedProgress) throw new Error("expected task progress");
-		const preservedInflight = preservedProgress.inflightTaskDetails;
-		if (!preservedInflight) throw new Error("expected in-flight task details");
-		expectUsagePreserved(preservedInflight.usage, inflightUsage);
-		expectUsagePreserved(preservedInflight.results[0]?.usage, inflightUsage);
-		expect(preservedInflight.progress?.[0]?.cost).toBe(9);
-		const preservedInflightGrandchild = findNestedTaskDetails(preservedInflight.results[0]?.extractedToolData);
-		expectUsagePreserved(preservedInflightGrandchild.usage, inflightGrandchildUsage);
-		expectUsagePreserved(preservedInflightGrandchild.results[0]?.usage, inflightGrandchildUsage);
-		expect(preservedInflightGrandchild.progress?.[0]?.cost).toBe(19);
-		const preservedProgressGrandchild = findNestedTaskDetails(preservedProgress.extractedToolData);
-		expectUsagePreserved(preservedProgressGrandchild.usage, progressGrandchildUsage);
-		expectUsagePreserved(preservedProgressGrandchild.results[0]?.usage, progressGrandchildUsage);
-		expect(preservedProgressGrandchild.progress?.[0]?.cost).toBe(21);
-
-		const reset = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "reset"), undefined, {
-			suppressBreadcrumb: true,
-			resetInheritedCost: true,
-		});
-		const resetFile = reset.getSessionFile();
-		if (!resetFile) throw new Error("expected reset fork file");
-		const resetMessage = await findAssistant(resetFile);
-		expect(resetMessage.usage.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
-		expect(resetMessage.usage.credits).toBeUndefined();
-		expect(resetMessage.usage.premiumRequests).toBeUndefined();
-		// Token counts are context, not spend — compaction anchors depend on them.
-		expect(resetMessage.usage.input).toBe(100);
-		expect(resetMessage.usage.output).toBe(50);
-		expect(resetMessage.usage.totalTokens).toBe(165);
-		const resetTaskDetails = await findTaskDetails(resetFile);
-		expectUsageReset(resetTaskDetails.usage, taskUsage);
-		expect(resetTaskDetails.results[0]?.usage?.cost).toEqual(zeroCost);
-		expect(resetTaskDetails.results[0]?.usage?.credits).toBeUndefined();
-		expect(resetTaskDetails.results[0]?.usage?.premiumRequests).toBeUndefined();
-		expect(resetTaskDetails.progress?.[0]?.cost).toBe(0);
-		expect(resetTaskDetails.progress?.[0]?.tokens).toBe(11);
-		const resetTaskResult = resetTaskDetails.results[0];
-		if (!resetTaskResult) throw new Error("expected direct task result");
-		expectUsageReset(resetTaskResult.usage, nestedUsage);
-		const resetGrandchild = findNestedTaskDetails(resetTaskResult.extractedToolData);
-		expectUsageReset(resetGrandchild.usage, grandchildUsage);
-		expectUsageReset(resetGrandchild.results[0]?.usage, grandchildUsage);
-		expect(resetGrandchild.progress?.[0]?.cost).toBe(0);
-		expect(resetGrandchild.progress?.[0]?.tokens).toBe(grandchildUsage.totalTokens);
-		const resetProgress = resetTaskDetails.progress?.[0];
-		if (!resetProgress) throw new Error("expected task progress");
-		const resetInflight = resetProgress.inflightTaskDetails;
-		if (!resetInflight) throw new Error("expected in-flight task details");
-		expectUsageReset(resetInflight.usage, inflightUsage);
-		expectUsageReset(resetInflight.results[0]?.usage, inflightUsage);
-		expect(resetInflight.progress?.[0]?.cost).toBe(0);
-		expect(resetInflight.progress?.[0]?.tokens).toBe(inflightUsage.totalTokens);
-		const resetInflightGrandchild = findNestedTaskDetails(resetInflight.results[0]?.extractedToolData);
-		expectUsageReset(resetInflightGrandchild.usage, inflightGrandchildUsage);
-		expectUsageReset(resetInflightGrandchild.results[0]?.usage, inflightGrandchildUsage);
-		expect(resetInflightGrandchild.progress?.[0]?.cost).toBe(0);
-		expect(resetInflightGrandchild.progress?.[0]?.tokens).toBe(inflightGrandchildUsage.totalTokens);
-		const resetProgressGrandchild = findNestedTaskDetails(resetProgress.extractedToolData);
-		expectUsageReset(resetProgressGrandchild.usage, progressGrandchildUsage);
-		expectUsageReset(resetProgressGrandchild.results[0]?.usage, progressGrandchildUsage);
-		expect(resetProgressGrandchild.progress?.[0]?.cost).toBe(0);
-		expect(resetProgressGrandchild.progress?.[0]?.tokens).toBe(progressGrandchildUsage.totalTokens);
-		// Token counts are context, not spend — compaction anchors depend on them.
-		expect(resetTaskDetails.usage?.input).toBe(40);
-		expect(resetTaskDetails.usage?.cacheRead).toBe(2);
-		expect(resetTaskDetails.usage?.totalTokens).toBe(53);
-		expect(resetTaskDetails.results[0]?.usage?.input).toBe(5);
-		expect(resetTaskDetails.results[0]?.usage?.cacheRead).toBe(1);
-		expect(resetTaskDetails.results[0]?.usage?.totalTokens).toBe(11);
-		const sourceMessage = sourceManager.getEntries().find(entry => entry.type === "message");
-		if (sourceMessage?.type !== "message" || sourceMessage.message.role !== "assistant") {
-			throw new Error("expected source assistant message");
-		}
-		expect(sourceMessage.message.usage.cost.total).toBe(6);
-		expect(sourceMessage.message.usage.premiumRequests).toBe(2);
-		expect(await Bun.file(sourceFile).text()).toBe(sourceText);
+		expect(sourceManager.getEntries()[0]).toMatchObject({ message: { usage: assistantUsage } });
+		expect(await Bun.file(source.sourceFile).text()).toBe(sourceText);
 		await sourceManager.close();
 	});
 
 	it("marks the copied prefix of a reset fork and keeps it in sessions derived from it", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-inherited-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const lines = [
-			{ type: "session", version: CURRENT_SESSION_VERSION, id: "inherited-source", timestamp, cwd },
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp,
-				message: { role: "user", content: "hi", timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "a1",
-				parentId: "u1",
-				timestamp,
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "ok" }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude",
-					stopReason: "stop",
-					timestamp: 2,
-					usage: {
-						input: 1,
-						output: 1,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 2,
-						cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 },
-					},
-				},
-			},
-		];
-		await Bun.write(sourceFile, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
-		const headerOf = async (file: string | undefined) => {
-			if (!file) throw new Error("expected a session file");
-			const [header] = await loadEntriesFromFile(file);
-			return header?.type === "session" ? header : undefined;
-		};
+		const paidUsage = { ...smallUsage, cost: { ...zeroCost, input: 1, output: 1, total: 2 } };
+		const source = await writeSource(tempDir.path(), "inherited-source", [
+			message("u1", null, user("hi")),
+			message("a1", "u1", assistant([{ type: "text", text: "ok" }], "stop", paidUsage)),
+		]);
 
-		const plain = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "plain"), undefined, {
-			suppressBreadcrumb: true,
-		});
-		expect((await headerOf(plain.getSessionFile()))?.inheritedThroughEntryId).toBeUndefined();
-
-		const reset = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "reset"), undefined, {
-			suppressBreadcrumb: true,
-			resetInheritedCost: true,
-		});
-		const resetFile = reset.getSessionFile();
-		expect((await headerOf(resetFile))?.inheritedThroughEntryId).toBe("a1");
-
+		const plain = await fork(source, "plain");
+		expect((await headerOf(plain.file))?.inheritedThroughEntryId).toBeUndefined();
+		const reset = await fork(source, "reset", { resetInheritedCost: true });
+		expect((await headerOf(reset.file))?.inheritedThroughEntryId).toBe("a1");
 		// A plain copy of the reset fork still owes those calls to the original parent.
-		if (!resetFile) throw new Error("expected reset fork file");
-		const copy = await SessionManager.forkFrom(resetFile, cwd, path.join(tempDir.path(), "copy"), undefined, {
-			suppressBreadcrumb: true,
-		});
-		expect((await headerOf(copy.getSessionFile()))?.inheritedThroughEntryId).toBe("a1");
-
+		const copy = await fork(source, "copy", {}, reset.file);
+		expect((await headerOf(copy.file))?.inheritedThroughEntryId).toBe("a1");
 		// A branch that ends before the marker keeps the inherited prefix ending at its last kept entry.
-		const branchedFile = reset.createBranchedSession("u1");
-		expect((await headerOf(branchedFile))?.inheritedThroughEntryId).toBe("u1");
-		await Promise.all([plain.close(), reset.close(), copy.close()]);
+		expect((await headerOf(reset.manager.createBranchedSession("u1")))?.inheritedThroughEntryId).toBe("u1");
+		await Promise.all([plain.manager.close(), reset.manager.close(), copy.manager.close()]);
+	});
+
+	it("records what a user fork already spent as its baseline: the whole copy, or a branch's kept entries", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-baseline-");
+		const paid = (total: number) => ({ ...smallUsage, cost: { ...zeroCost, total } });
+		const source = await writeSource(tempDir.path(), "baseline-source", [
+			message("u1", null, user("one")),
+			message("a1", "u1", assistant([{ type: "text", text: "a" }], "stop", paid(1))),
+			message("u2", "a1", user("two")),
+			message("a2", "u2", assistant([{ type: "text", text: "b" }], "stop", paid(2))),
+		]);
+		const whole = await fork(source, "whole");
+		await whole.manager.fork({ cost: 0.5 });
+		expect(whole.manager.getForkBaseline()).toEqual({ own: 3, subagents: 0.5 });
+		expect((await headerOf(whole.manager.getSessionFile()))?.forkBaseline).toEqual({ own: 3, subagents: 0.5 });
+
+		const branch = await fork(source, "branch");
+		branch.manager.createBranchedSession("a1", { subagentTree: { cost: 0 } });
+		expect(branch.manager.getForkBaseline()).toEqual({ own: 1, subagents: 0 });
+		// A fork of what spent nothing records none, so a free session's cost segment stays hidden.
+		const free = await fork(source, "free");
+		free.manager.createBranchedSession("u1", { subagentTree: { cost: 0 } });
+		expect(free.manager.getForkBaseline()).toBeUndefined();
+		// Forks the user did not make (a plain copy) record none.
+		const plain = await fork(source, "plain");
+		expect(plain.manager.getForkBaseline()).toBeUndefined();
+		await Promise.all([whole.manager.close(), branch.manager.close(), free.manager.close(), plain.manager.close()]);
 	});
 
 	it("turns a pre-marker /tan clone's fork boundary into the header marker of sessions derived from it", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-legacy-tan-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "legacy-tan.jsonl");
-		const timestamp = new Date().toISOString();
-		const message = (id: string, parentId: string | null, role: "user" | "assistant") => ({
-			type: "message",
-			id,
-			parentId,
-			timestamp,
-			message:
-				role === "user"
-					? { role, content: "hi", timestamp: 1 }
-					: {
-							role,
-							content: [{ type: "text", text: "ok" }],
-							api: "anthropic-messages",
-							provider: "anthropic",
-							model: "claude",
-							stopReason: "stop",
-							timestamp: 2,
-							usage: {
-								input: 1,
-								output: 1,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 2,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
-						},
-		});
 		// Written before `inheritedThroughEntryId`: the copied `u1`/`a1`, the boundary, then the clone's own turn.
-		const lines = [
-			{ type: "session", version: CURRENT_SESSION_VERSION, id: "legacy-tan", timestamp, cwd },
-			message("u1", null, "user"),
-			message("a1", "u1", "assistant"),
-			{ type: "custom", id: "b1", parentId: "a1", timestamp, customType: "tan-fork-boundary", data: "legacy-tan" },
-			message("u2", "b1", "user"),
-		];
-		await Bun.write(sourceFile, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
-		const headerOf = async (file: string | undefined) => {
-			if (!file) throw new Error("expected a session file");
-			const [header] = await loadEntriesFromFile(file);
-			return header?.type === "session" ? header : undefined;
-		};
+		const source = await writeSource(
+			tempDir.path(),
+			"legacy-tan",
+			[
+				message("u1", null, user("hi")),
+				message("a1", "u1", assistant([{ type: "text", text: "ok" }], "stop")),
+				custom("b1", "a1", "tan-fork-boundary", "legacy-tan"),
+				message("u2", "b1", user("hi")),
+			],
+			"legacy-tan.jsonl",
+		);
+		const open = () =>
+			SessionManager.open(source.sourceFile, source.sessionDir, undefined, { suppressBreadcrumb: true });
 
-		const copy = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "copy"), undefined, {
-			suppressBreadcrumb: true,
-		});
-		expect((await headerOf(copy.getSessionFile()))?.inheritedThroughEntryId).toBe("a1");
-
+		const copy = await fork(source, "copy");
+		expect((await headerOf(copy.file))?.inheritedThroughEntryId).toBe("a1");
 		// A branch ending before the boundary drops it; the header marker must carry the prefix instead.
-		const source = await SessionManager.open(sourceFile, sessionDir, undefined, { suppressBreadcrumb: true });
-		const branchedFile = source.createBranchedSession("u1");
-		expect((await headerOf(branchedFile))?.inheritedThroughEntryId).toBe("u1");
-
-		const forked = await SessionManager.open(sourceFile, sessionDir, undefined, { suppressBreadcrumb: true });
-		const fork = await forked.fork();
-		expect((await headerOf(fork?.newSessionFile))?.inheritedThroughEntryId).toBe("a1");
-		await Promise.all([copy.close(), source.close(), forked.close()]);
+		const branched = await open();
+		expect((await headerOf(branched.createBranchedSession("u1")))?.inheritedThroughEntryId).toBe("u1");
+		const forked = await open();
+		expect((await headerOf((await forked.fork())?.newSessionFile))?.inheritedThroughEntryId).toBe("a1");
+		await Promise.all([copy.manager.close(), branched.close(), forked.close()]);
 	});
 
-	for (const { name, createStorage, padding } of [
+	it.each([
 		{ name: "buffered file", createStorage: () => new FileSessionStorage(), padding: "" },
 		{ name: "streamed file", createStorage: () => new FileSessionStorage(), padding: "x".repeat(8 * 1024 * 1024) },
 		{ name: "memory", createStorage: () => new MemorySessionStorage(), padding: "" },
-	]) {
-		it(`keeps independently loaded ${name} entries unchanged when the fork migrates and branches`, async () => {
+	])(
+		"keeps independently loaded $name entries unchanged when the fork migrates and branches",
+		async ({ createStorage, padding }) => {
 			using tempDir = TempDir.createSync("@omp-session-fork-ownership-");
 			const cwd = tempDir.path();
-			const sessionDir = path.join(cwd, "sessions");
-			const sourceFile = path.join(sessionDir, "source.jsonl");
+			const sourceFile = path.join(cwd, "sessions", "source.jsonl");
 			const storage = createStorage();
-			const timestamp = new Date().toISOString();
-			const sourceText =
-				[
-					{ type: "session", version: 2, id: "legacy-source", timestamp, cwd },
-					{
-						type: "message",
-						id: "user",
-						parentId: null,
-						timestamp,
-						message: { role: "user", content: "source", timestamp: 1 },
-					},
-					{
-						type: "message",
-						id: "hook",
-						parentId: "user",
-						timestamp,
-						message: {
-							role: "hookMessage",
-							customType: "legacy",
-							content: padding || "legacy output",
-							display: true,
-							timestamp: 2,
-						},
-					},
-				]
-					.map(entry => JSON.stringify(entry))
-					.join("\n") + "\n";
+			const hook = { role: "hookMessage", customType: "legacy", content: padding || "legacy output", display: true };
+			const sourceText = `${[
+				{ type: "session", version: 2, id: "legacy-source", timestamp, cwd },
+				message("user", null, user("source")),
+				message("hook", "user", { ...hook, timestamp: 2 }),
+			]
+				.map(entry => JSON.stringify(entry))
+				.join("\n")}\n`;
 			await storage.writeText(sourceFile, sourceText);
 			const loadedBeforeFork = await loadEntriesFromFile(sourceFile, storage);
+
 			const forked = await SessionManager.forkFrom(sourceFile, cwd, path.join(cwd, "forks"), storage, {
 				suppressBreadcrumb: true,
 				copyArtifacts: false,
 			});
-			const migrated = forked.getEntries().find(entry => entry.id === "hook");
-			expect(migrated).toMatchObject({ type: "message", message: { role: "custom", customType: "legacy" } });
+			expect(forked.getEntries().find(entry => entry.id === "hook")).toMatchObject({
+				type: "message",
+				message: { role: "custom", customType: "legacy" },
+			});
 			forked.branch("user");
 			forked.appendMessage({ role: "user", content: "fork-only continuation", timestamp: 3 });
 			expect(forked.buildSessionContext().messages).toMatchObject([
@@ -699,439 +396,110 @@ describe("SessionManager.forkFrom", () => {
 				{ role: "user", content: "fork-only continuation" },
 			]);
 			await forked.close();
+
 			expect(loadedBeforeFork[0]).toMatchObject({ type: "session", version: 2 });
 			expect(loadedBeforeFork[2]).toMatchObject({ type: "message", message: { role: "hookMessage" } });
 			expect(loadedBeforeFork).toEqual(await loadEntriesFromFile(sourceFile, storage));
 			expect(await storage.readText(sourceFile)).toBe(sourceText);
-		});
-	}
+		},
+	);
 
-	it("pairs an unresolved tool call with an unknown-outcome result only when repair is requested", async () => {
+	// The parent may still be executing the forked tail's calls, so repair pairs them with an unknown outcome.
+	it.each([
+		{
+			name: "a mid-turn tool call",
+			toolCallId: "toolu_live",
+			entries: [message("m1", null, assistant([toolCall("toolu_live")]))],
+		},
+		{
+			name: "a length-stopped call that has a start marker",
+			toolCallId: "toolu_truncated",
+			entries: [
+				message("m1", null, assistant([toolCall("toolu_truncated", "write", { path: "partial.txt" })], "length")),
+				custom("m2", "m1", TOOL_EXECUTION_START_CUSTOM_TYPE, {
+					toolCallId: "toolu_truncated",
+					toolName: "write",
+					startedAt: timestamp,
+				}),
+			],
+		},
+		{
+			name: "only the active branch when siblings hold assistants and results",
+			toolCallId: "toolu_active",
+			entries: [
+				message("active-assistant", null, assistant([toolCall("toolu_active")])),
+				message(
+					"sibling-result",
+					"active-assistant",
+					toolResult("toolu_active", "bash", "completed on abandoned branch"),
+				),
+				message("sibling-assistant", null, assistant([toolCall("toolu_sibling", "read", { path: "old.txt" })])),
+				message("active-leaf", "active-assistant", user("continue on this branch")),
+			],
+		},
+	])("repairs $name with an unknown-outcome result only when requested", async ({ toolCallId, entries }) => {
 		using tempDir = TempDir.createSync("@omp-session-fork-repair-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "live-parent",
-			timestamp,
-			cwd,
-		};
-		// Parent is mid-turn: the assistant emitted a tool call whose result was
-		// delivered only to the parent, so the forked tail is non-terminal.
-		const assistant = {
-			type: "message",
-			id: "m1",
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "toolu_live", name: "bash", arguments: { command: "sleep 40" } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude",
-				stopReason: "toolUse",
-				timestamp: Date.now(),
-				usage: {
-					input: 10,
-					output: 5,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 15,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			},
-		};
-		await Bun.write(sourceFile, `${JSON.stringify(header)}\n${JSON.stringify(assistant)}\n`);
-
-		const untouched = await SessionManager.forkFrom(
-			sourceFile,
-			cwd,
-			path.join(tempDir.path(), "untouched"),
-			undefined,
-			{
-				suppressBreadcrumb: true,
-			},
-		);
-		const untouchedEntries = await loadHistory(untouched.getSessionFile()!);
-		expect(collectPendingToolCalls(untouchedEntries).map(call => call.toolCallId)).toEqual(["toolu_live"]);
-
-		const repaired = await SessionManager.forkFrom(
-			sourceFile,
-			cwd,
-			path.join(tempDir.path(), "repaired"),
-			undefined,
-			{
-				suppressBreadcrumb: true,
-				repairInterruptedTail: true,
-			},
-		);
-		const repairedEntries = await loadHistory(repaired.getSessionFile()!);
-		expect(collectPendingToolCalls(repairedEntries)).toEqual([]);
-		const result = repairedEntries.find(
-			(entry): entry is SessionMessageEntry => entry.type === "message" && entry.message.role === "toolResult",
-		);
-		if (!result || result.message.role !== "toolResult") throw new Error("expected an unknown tool result");
-		expect(result.message.toolCallId).toBe("toolu_live");
-		expect(result.message.isError).toBe(true);
-		expect(result.message).not.toHaveProperty("details");
-		expect(
-			result.message.content.some(
-				block => block.type === "text" && block.text.includes("may still be running this tool"),
-			),
-		).toBe(true);
+		const source = await writeSource(tempDir.path(), "live-parent", entries);
+		const untouched = (await fork(source, "untouched")).manager.getBranch();
+		expect(collectPendingToolCalls(untouched).map(call => call.toolCallId)).toEqual([toolCallId]);
+		const { manager, file } = await fork(source, "repaired", { repairInterruptedTail: true });
+		const branch = manager.getBranch();
+		expect(collectPendingToolCalls(branch)).toEqual([]);
+		const result = findToolResult(branch, toolCallId);
+		expect(result.isError).toBe(true);
+		expect(result).not.toHaveProperty("details");
+		expect(hasText(result.content, "may still be running this tool")).toBe(true);
+		expect(hasSyntheticResult(await loadHistory(file))).toBe(false);
 	});
 
 	it("leaves an exited source's interrupted tail to resume recovery", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-exited-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const entries = [
-			{ type: "session", version: CURRENT_SESSION_VERSION, id: "crashed-parent", timestamp, cwd },
-			{
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp,
-				message: {
-					role: "assistant",
-					content: [{ type: "toolCall", id: "toolu_crashed", name: "bash", arguments: { command: "make" } }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude",
-					stopReason: "toolUse",
-					timestamp: Date.now(),
-					usage: {
-						input: 10,
-						output: 5,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 15,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-				},
-			},
-			{
-				type: "custom",
-				id: "m2",
-				parentId: "m1",
-				timestamp,
-				customType: SESSION_EXIT_CUSTOM_TYPE,
-				data: { reason: "uncaughtException", kind: "fatal", recordedAt: timestamp },
-			},
-		];
-		await Bun.write(sourceFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		const source = await writeSource(tempDir.path(), "crashed-parent", [
+			message("m1", null, assistant([toolCall("toolu_crashed", "bash", { command: "make" })])),
+			custom("m2", "m1", SESSION_EXIT_CUSTOM_TYPE, {
+				reason: "uncaughtException",
+				kind: "fatal",
+				recordedAt: timestamp,
+			}),
+		]);
 
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "fork"), undefined, {
-			suppressBreadcrumb: true,
-			repairInterruptedTail: true,
-		});
-		const branch = forked.getBranch();
+		const branch = (await fork(source, "fork", { repairInterruptedTail: true })).manager.getBranch();
+
 		expect(collectPendingToolCalls(branch).map(call => call.toolCallId)).toEqual(["toolu_crashed"]);
 		expect(describePendingToolCalls(branch)).toContain("toolu_crashed");
 		expect(createInterruptedTurnAbortMessage(branch)?.stopReason).toBe("aborted");
 		const [result] = createInterruptedToolResults(branch);
 		expect(result?.toolCallId).toBe("toolu_crashed");
-		expect(
-			result?.content.some(block => block.type === "text" && block.text.includes("Previous OMP process exited")),
-		).toBe(true);
+		expect(hasText(result?.content ?? [], "Previous OMP process exited")).toBe(true);
 	});
 
-	it("retains the length-stop guard only when a call has no start marker", async () => {
+	it("pairs a length-stopped call without a start marker with the truncation guard", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-length-repair-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "length-limited-parent",
-			timestamp,
-			cwd,
-		};
-		const assistant = {
-			type: "message",
-			id: "m1",
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [
-					{
-						type: "toolCall",
-						id: "toolu_truncated",
-						name: "write",
-						arguments: { path: "partial.txt", content: "incomplete payload" },
-					},
-				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude",
-				stopReason: "length",
-				timestamp: Date.now(),
-				usage: {
-					input: 10,
-					output: 5,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 15,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			},
-		};
-		await Bun.write(sourceFile, `${JSON.stringify(header)}\n${JSON.stringify(assistant)}\n`);
+		const call = toolCall("toolu_truncated", "write", { path: "partial.txt", content: "incomplete payload" });
+		const source = await writeSource(tempDir.path(), "length-limited-parent", [
+			message("m1", null, assistant([call], "length")),
+		]);
 
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "fork"), undefined, {
-			suppressBreadcrumb: true,
-			repairInterruptedTail: true,
-		});
-		const branch = forked.getBranch();
+		const branch = (await fork(source, "fork", { repairInterruptedTail: true })).manager.getBranch();
+
 		expect(collectPendingToolCalls(branch)).toEqual([]);
-		const result = branch.find(
-			(entry): entry is SessionMessageEntry =>
-				entry.type === "message" &&
-				entry.message.role === "toolResult" &&
-				isSyntheticToolResultMessage(entry.message),
-		);
-		if (!result || !isSyntheticToolResultMessage(result.message)) {
-			throw new Error("expected a synthetic tool result for the truncated call");
-		}
-		expect(result.message.toolCallId).toBe("toolu_truncated");
-		expect(result.message.details).toMatchObject({ source: "assistant_stop_length", executed: false });
-		expect(
-			result.message.content.some(
-				block => block.type === "text" && block.text.includes("truncated and unsafe to run"),
-			),
-		).toBe(true);
-		const startedSourceFile = path.join(sessionDir, "started-source.jsonl");
-		const startedHeader = { ...header, id: "length-started-parent" };
-		const startMarker = {
-			type: "custom",
-			id: "m2",
-			parentId: "m1",
-			timestamp,
-			customType: TOOL_EXECUTION_START_CUSTOM_TYPE,
-			data: { toolCallId: "toolu_truncated", toolName: "write", startedAt: timestamp },
-		};
-		await Bun.write(
-			startedSourceFile,
-			`${JSON.stringify(startedHeader)}\n${JSON.stringify(assistant)}\n${JSON.stringify(startMarker)}\n`,
-		);
-		const startedFork = await SessionManager.forkFrom(
-			startedSourceFile,
-			cwd,
-			path.join(tempDir.path(), "started-fork"),
-			undefined,
-			{
-				suppressBreadcrumb: true,
-				repairInterruptedTail: true,
-			},
-		);
-		const startedEntries = await loadHistory(startedFork.getSessionFile()!);
-		expect(collectPendingToolCalls(startedEntries)).toEqual([]);
-		const startedResult = startedEntries.find(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "toolResult" &&
-				entry.message.toolCallId === "toolu_truncated",
-		);
-		if (startedResult?.type !== "message" || startedResult.message.role !== "toolResult") {
-			throw new Error("expected the started length-stopped call to be paired");
-		}
-		expect(isSyntheticToolResultMessage(startedResult.message)).toBe(false);
-		expect(startedResult.message).not.toHaveProperty("details");
-		expect(
-			startedResult.message.content.some(
-				block => block.type === "text" && block.text.includes("may still be running this tool"),
-			),
-		).toBe(true);
-	});
-
-	it("repairs only the active branch when sibling paths contain assistants and results", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-branch-repair-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "branched-parent",
-			timestamp,
-			cwd,
-		};
-		const usage = {
-			input: 10,
-			output: 5,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 15,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		const activeAssistant = {
-			type: "message",
-			id: "active-assistant",
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "toolu_active", name: "bash", arguments: { command: "sleep 40" } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude",
-				stopReason: "toolUse",
-				timestamp: Date.now(),
-				usage,
-			},
-		};
-		const siblingResult = {
-			type: "message",
-			id: "sibling-result",
-			parentId: "active-assistant",
-			timestamp,
-			message: {
-				role: "toolResult",
-				toolCallId: "toolu_active",
-				toolName: "bash",
-				content: [{ type: "text", text: "completed on abandoned branch" }],
-				isError: false,
-				timestamp: Date.now(),
-			},
-		};
-		const siblingAssistant = {
-			type: "message",
-			id: "sibling-assistant",
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "toolu_sibling", name: "read", arguments: { path: "old.txt" } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude",
-				stopReason: "toolUse",
-				timestamp: Date.now(),
-				usage,
-			},
-		};
-		const activeLeaf = {
-			type: "message",
-			id: "active-leaf",
-			parentId: "active-assistant",
-			timestamp,
-			message: { role: "user", content: "continue on this branch", timestamp: Date.now() },
-		};
-		await Bun.write(
-			sourceFile,
-			`${JSON.stringify(header)}\n${JSON.stringify(activeAssistant)}\n${JSON.stringify(siblingResult)}\n${JSON.stringify(siblingAssistant)}\n${JSON.stringify(activeLeaf)}\n`,
-		);
-
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "fork"), undefined, {
-			suppressBreadcrumb: true,
-			repairInterruptedTail: true,
-		});
-		const branch = forked.getBranch();
-		expect(collectPendingToolCalls(branch)).toEqual([]);
-		const result = branch.find(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "toolResult" &&
-				entry.message.toolCallId === "toolu_active",
-		);
-		if (result?.type !== "message" || result.message.role !== "toolResult") {
-			throw new Error("expected the active branch's unknown tool result");
-		}
-		expect(result.message).not.toHaveProperty("details");
-		expect(
-			result.message.content.some(
-				block => block.type === "text" && block.text.includes("may still be running this tool"),
-			),
-		).toBe(true);
-		expect(
-			(await loadHistory(forked.getSessionFile()!)).some(
-				entry =>
-					entry.type === "message" &&
-					isSyntheticToolResultMessage(entry.message) &&
-					entry.message.toolCallId === "toolu_sibling",
-			),
-		).toBe(false);
+		const result = findToolResult(branch, "toolu_truncated");
+		expect(isSyntheticToolResultMessage(result)).toBe(true);
+		expect(result.details).toMatchObject({ source: "assistant_stop_length", executed: false });
+		expect(hasText(result.content, "truncated and unsafe to run")).toBe(true);
 	});
 
 	it("leaves an already-terminal tail with a completed tool call untouched when repair is requested", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-terminal-");
-		const cwd = path.join(tempDir.path(), "project");
-		const sessionDir = path.join(tempDir.path(), "sessions");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const sourceFile = path.join(sessionDir, "source.jsonl");
-		const timestamp = new Date().toISOString();
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "settled-parent",
-			timestamp,
-			cwd,
-		};
-		const assistant = {
-			type: "message",
-			id: "m1",
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "toolu_done", name: "bash", arguments: { command: "echo hi" } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude",
-				stopReason: "toolUse",
-				timestamp: Date.now(),
-				usage: {
-					input: 10,
-					output: 5,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 15,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			},
-		};
-		const toolResult = {
-			type: "message",
-			id: "m2",
-			parentId: "m1",
-			timestamp,
-			message: {
-				role: "toolResult",
-				toolCallId: "toolu_done",
-				toolName: "bash",
-				content: [{ type: "text", text: "hi" }],
-				isError: false,
-				timestamp: Date.now(),
-			},
-		};
-		await Bun.write(
-			sourceFile,
-			`${JSON.stringify(header)}\n${JSON.stringify(assistant)}\n${JSON.stringify(toolResult)}\n`,
-		);
+		const source = await writeSource(tempDir.path(), "settled-parent", [
+			message("m1", null, assistant([toolCall("toolu_done", "bash", { command: "echo hi" })])),
+			message("m2", "m1", toolResult("toolu_done", "bash", "hi")),
+		]);
 
-		const forked = await SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), "fork"), undefined, {
-			suppressBreadcrumb: true,
-			repairInterruptedTail: true,
-		});
-		const forkedEntries = await loadHistory(forked.getSessionFile()!);
-		const messageEntries = forkedEntries.filter(entry => entry.type === "message");
-		expect(messageEntries).toHaveLength(2);
-		expect(collectPendingToolCalls(forkedEntries)).toEqual([]);
-		expect(forkedEntries.some(entry => entry.type === "message" && isSyntheticToolResultMessage(entry.message))).toBe(
-			false,
-		);
+		const history = await loadHistory((await fork(source, "fork", { repairInterruptedTail: true })).file);
+
+		expect(history.filter(entry => entry.type === "message")).toHaveLength(2);
+		expect(collectPendingToolCalls(history)).toEqual([]);
+		expect(hasSyntheticResult(history)).toBe(false);
 	});
 });

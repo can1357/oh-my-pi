@@ -566,6 +566,8 @@ export interface BashResult {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
@@ -857,6 +859,20 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	/** Present when signing out can also disconnect the account at the provider. */
+	connection?: LogoutAccountConnection;
+}
+
+export interface LogoutAccountConnection {
+	/** Label for the action that disconnects the account at the provider. */
+	disconnectLabel: string;
+	/** Provider page where the connection can be managed. */
+	manage?: LogoutAccountLink;
+}
+
+export interface LogoutAccountLink {
+	label: string;
+	url: string;
 }
 
 export interface HandoffResult {
@@ -1516,7 +1532,7 @@ export interface AnswersUiResponse {
 export interface DataUiResponse {
 	type: "extension_ui_response";
 	id: string;
-	/** Submitted values by control `name`: a string, a number, or a string array. */
+	/** Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted). */
 	data: Record<string, unknown>;
 }
 

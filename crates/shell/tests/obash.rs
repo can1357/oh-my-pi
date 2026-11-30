@@ -14,9 +14,7 @@ use crate::obash_support::{command, obash, output};
 const LOOP: &str = "for i in 1 2; do echo $i; done";
 
 fn events_fixture(name: &str) -> PathBuf {
-	PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-		.join("src/testkit/fixtures/events")
-		.join(name)
+	PathBuf::from("src/testkit/fixtures/events").join(name)
 }
 
 #[test]
@@ -296,7 +294,7 @@ fn extras_come_before_path_unless_no_extras() {
 	              echo \"${PIPESTATUS[*]}\"";
 	let run = |own: &[&str]| {
 		let out = output(
-			command(env!("CARGO_BIN_EXE_obash"))
+			command(obash_support::obash_path())
 				.env("PATH", &path)
 				.args(own)
 				.args(["-c", script]),

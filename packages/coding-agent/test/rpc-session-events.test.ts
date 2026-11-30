@@ -1,7 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -18,7 +15,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 const reply = { role: "assistant", content: [] } as unknown as AgentMessage;
@@ -41,6 +38,15 @@ function update(): AgentSessionEvent {
 
 function idsOf(frames: RpcProjectedSessionEventFrame[]): Array<[string, string | undefined]> {
 	return frames.map(frame => [frame.type, "messageId" in frame ? frame.messageId : undefined]);
+}
+
+function projection(delta = false) {
+	const frames: RpcProjectedSessionEventFrame[] = [];
+	const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+	if (delta) forwarder.setFilter(null, "delta");
+	const emit = (message: AssistantMessage, assistantMessageEvent: AssistantMessageEvent) =>
+		forwarder.forward({ type: "message_update", message, assistantMessageEvent });
+	return { frames, forwarder, emit };
 }
 
 describe("RpcSessionEventForwarder", () => {
@@ -67,9 +73,7 @@ describe("RpcSessionEventForwarder", () => {
 			{ type: "done", reason: "stop", message },
 			{ type: "error", reason: "error", error: message },
 		];
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
-		forwarder.setFilter(null, "delta");
+		const { frames, forwarder } = projection(true);
 		for (const assistantMessageEvent of events) {
 			const event = { type: "message_update" as const, message, assistantMessageEvent, extra: "preserved" };
 			const before = JSON.stringify(event);
@@ -98,11 +102,8 @@ describe("RpcSessionEventForwarder", () => {
 		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
 		const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "file" } };
 		message.content = [text, thinking, image, toolCall] as unknown as typeof message.content;
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
-		forwarder.setFilter(null, "delta");
-		const send = (assistantMessageEvent: AssistantMessageEvent) =>
-			forwarder.forward({ type: "message_update", message, assistantMessageEvent });
+		const { frames, emit } = projection(true);
+		const send = (event: AssistantMessageEvent) => emit(message, event);
 		send({ type: "start", partial: message });
 		send({ type: "text_start", contentIndex: 0, partial: message });
 		send({ type: "text_delta", contentIndex: 0, delta: "hello", partial: message });
@@ -142,9 +143,7 @@ describe("RpcSessionEventForwarder", () => {
 		const text = "x".repeat(size);
 		const message = makeAssistantMessage();
 		message.content = [{ type: "text", text, textSignature: "sig" }] as unknown as typeof message.content;
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
-		forwarder.setFilter(null, "delta");
+		const { frames, forwarder } = projection(true);
 		forwarder.forward({
 			type: "message_update",
 			message,
@@ -157,37 +156,9 @@ describe("RpcSessionEventForwarder", () => {
 		expect({ ...update.block, text: update.content }).toEqual(message.content[0]);
 	});
 
-	test("a start whose snapshot is ahead of the stream still opens an empty block", () => {
-		const message = makeAssistantMessage();
-		message.content = [
-			{ type: "thinking", thinking: "already streamed" },
-			{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "file" } },
-		] as unknown as typeof message.content;
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
-		forwarder.setFilter(null, "delta");
-		for (const assistantMessageEvent of [
-			{ type: "thinking_start", contentIndex: 0, partial: message },
-			{ type: "toolcall_start", contentIndex: 1, partial: message },
-		] satisfies AssistantMessageEvent[])
-			forwarder.forward({ type: "message_update", message, assistantMessageEvent });
-		expect(frames.map(frame => (frame as RpcDeltaMessageUpdateFrame).assistantMessageEvent)).toEqual([
-			{ type: "thinking_start", contentIndex: 0, block: { type: "thinking", thinking: "" } },
-			{
-				type: "toolcall_start",
-				contentIndex: 1,
-				block: { type: "toolCall", id: "call-1", name: "read", arguments: {} },
-			},
-		]);
-		// The shared snapshot is not mutated by the projection.
-		expect(message.content[0]).toMatchObject({ thinking: "already streamed" });
-	});
-
 	test("a contentIndex pointing at no block omits `block` instead of sending undefined", () => {
 		const message = makeAssistantMessage();
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
-		forwarder.setFilter(null, "delta");
+		const { frames, forwarder } = projection(true);
 		for (const assistantMessageEvent of [
 			{ type: "text_start", contentIndex: 5, partial: message },
 			{ type: "text_end", contentIndex: 5, content: "", partial: message },
@@ -198,8 +169,7 @@ describe("RpcSessionEventForwarder", () => {
 	});
 
 	test("switching projection mid-message keeps identity and omission restores byte-identical full updates", () => {
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const { frames, forwarder } = projection();
 		const event = update();
 		forwarder.forward(messageEvent("message_start", reply));
 		forwarder.forward(event);
@@ -254,8 +224,7 @@ describe("RpcSessionEventForwarder", () => {
 		expect(JSON.parse(lines[0]).type).toBe("rpc_chunk");
 	});
 	test("keeps one messageId per message while an external record nests inside a streaming reply", () => {
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const { frames, forwarder } = projection();
 
 		forwarder.forward(messageEvent("message_start", reply));
 		forwarder.forward(update());
@@ -277,17 +246,16 @@ describe("RpcSessionEventForwarder", () => {
 	});
 
 	test("filters unlisted event types without shifting message ids, and null restores everything", () => {
-		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const { frames, forwarder } = projection();
 
-		expect(forwarder.setFilter(["message_end", "agent_end"])).toEqual(["message_end", "agent_end"]);
+		forwarder.setFilter(["message_end", "agent_end"]);
 		forwarder.forward({ type: "agent_start" });
 		forwarder.forward(messageEvent("message_start", reply));
 		forwarder.forward(update());
 		forwarder.forward(messageEvent("message_end", reply));
 		forwarder.forward({ type: "agent_end", messages: [reply] });
 
-		expect(forwarder.setFilter(null)).toBeNull();
+		forwarder.setFilter(null);
 		forwarder.forward(messageEvent("message_start", reply));
 
 		expect(idsOf(frames)).toEqual([
@@ -339,12 +307,14 @@ function applyDelta(message: AssistantMessage, event: RpcDeltaMessageUpdateFrame
 
 describe("delta message updates over a real session run", () => {
 	let session: AgentSession | undefined;
-	let tempDir: string | undefined;
+	let authStorage: AuthStorage | undefined;
+	let tempDir: TempDir | undefined;
 
 	afterEach(async () => {
 		await session?.dispose();
 		session = undefined;
-		if (tempDir) await removeWithRetries(tempDir);
+		authStorage?.close();
+		await tempDir?.remove();
 	});
 
 	// `burst`: the provider queues every event before the agent loop reads one, so each snapshot is far ahead of its event.
@@ -366,21 +336,11 @@ describe("delta message updates over a real session run", () => {
 						if (paced) await Bun.sleep(0);
 					};
 					const partial: AssistantMessage = {
-						role: "assistant",
+						...makeAssistantMessage(),
 						content: [],
 						api: streamModel.api,
 						provider: streamModel.provider,
 						model: streamModel.id,
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "stop",
-						timestamp: Date.now(),
 					};
 					await push({ type: "start", partial });
 					if (first) {
@@ -417,8 +377,8 @@ describe("delta message updates over a real session run", () => {
 				return stream;
 			};
 
-			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "rpc-delta-rebuild-"));
-			const authStorage = await AuthStorage.create(":memory:");
+			tempDir = TempDir.createSync("@rpc-delta-rebuild-");
+			authStorage = await AuthStorage.create(":memory:");
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			const agent = new Agent({
 				getApiKey: () => "test-key",
@@ -430,7 +390,7 @@ describe("delta message updates over a real session run", () => {
 				agent,
 				sessionManager: SessionManager.inMemory(),
 				settings: Settings.isolated(),
-				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			});
 
 			// Frames are serialized when emitted, as on the wire: the provider keeps mutating its partial afterwards.

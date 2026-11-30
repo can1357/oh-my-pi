@@ -1,32 +1,40 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, test } from "bun:test";
-import { createRoot, isUiNode, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
-import { DEFAULT_SPINNER_INTERVAL_MS, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { expect, test } from "bun:test";
+import type { UiNode } from "@oh-my-pi/pi-tui";
+import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import "@oh-my-pi/pi-tui/term/painters/index";
 import { formatDuration } from "@oh-my-pi/pi-tui/term/painters/elapsed";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 const theme = loadThemeSync("dark");
+const paint = (node: unknown, width: number, clock: { now?: number; spinnerInterval?: number } = {}): string[] =>
+	renderBlock(node as UiNode, width, { env: staticEnvironment(theme, { now: 0, ...clock }) }).rows.map(stripEscapes);
 
-function paint(jsx: JSXNode, width: number, now = 0, spinnerInterval?: number): string[] {
-	return createRoot(dispose => {
-		try {
-			if (!isUiNode(jsx)) throw new Error("expected one node");
-			const env = staticEnvironment(theme, { now, ...(spinnerInterval === undefined ? {} : { spinnerInterval }) });
-			return [...paintNode(env, jsx as UiNode, width).rows].map(stripEscapes);
-		} finally {
-			dispose();
-		}
-	});
-}
+const list = (
+	<list selected="a" max={2}>
+		<item key="a" label="alpha" detail="first" value="1" />
+		<item key="b" label="beta" />
+		<item key="c" label="gamma" />
+	</list>
+);
+const tree = (
+	<tree
+		nodes={[
+			{ id: "src", label: "src", open: true, children: [{ id: "a", label: "a.ts" }] },
+			{ id: "test", label: "test", children: [{ id: "b", label: "b.ts" }] },
+		]}
+	/>
+);
+const json = <json value={{ libraries: [{ id: "/facebook/react", stars: 230000 }], ok: true }} open={1} />;
 
-const KINDS: Record<string, () => JSXNode> = {
-	badge: () => <badge text="truncated" tone="warning" />,
-	icon: () => <icon name="folder" />,
-	kbd: () => <kbd keys={["ctrl", "o"]} />,
-	kv: () => (
+const KINDS: Record<string, unknown> = {
+	badge: <badge text="truncated" tone="warning" />,
+	icon: <icon name="folder" />,
+	kbd: <kbd keys={["ctrl", "o"]} />,
+	kv: (
 		<kv
 			items={[
 				{ k: "model", v: "a very long value that has to wrap across rows" },
@@ -34,14 +42,8 @@ const KINDS: Record<string, () => JSXNode> = {
 			]}
 		/>
 	),
-	list: () => (
-		<list selected="a" max={2}>
-			<item key="a" label="alpha" detail="first" value="1" />
-			<item key="b" label="beta" />
-			<item key="c" label="gamma" />
-		</list>
-	),
-	table: () => (
+	list,
+	table: (
 		<table
 			cols={[
 				{ id: "name", head: "Name", grow: 1 },
@@ -53,58 +55,41 @@ const KINDS: Record<string, () => JSXNode> = {
 			]}
 		/>
 	),
-	tree: () => (
-		<tree
-			nodes={[
-				{ id: "src", label: "src", open: true, children: [{ id: "a", label: "a.ts" }] },
-				{ id: "test", label: "test", children: [{ id: "b", label: "b.ts" }] },
-			]}
-		/>
-	),
-	json: () => <json value={{ libraries: [{ id: "/facebook/react", stars: 230000 }], ok: true }} open={1} />,
-	progress: () => <progress value={0.42} label="indexing" />,
-	meter: () => <meter value={0.74} label="74%" total="200K" thresholds={{ warn: 0.7 }} />,
-	rate: () => <rate value={42.34} unit="tok" />,
-	elapsed: () => <elapsed age={4200} />,
-	spinner: () => <spinner label="working" />,
-	shimmer: () => <shimmer text="thinking" />,
+	tree,
+	json,
+	progress: <progress value={0.42} label="indexing" />,
+	meter: <meter value={0.74} label="74%" total="200K" thresholds={{ warn: 0.7 }} />,
+	rate: <rate value={42.34} unit="tok" />,
+	elapsed: <elapsed age={4200} />,
+	spinner: <spinner label="working" />,
+	shimmer: <shimmer text="thinking" />,
 };
 
-describe("generic painters", () => {
-	for (const kind in KINDS) {
-		test(`${kind} fits every width`, () => {
-			for (const width of [1, 8, 20, 80]) {
-				for (const row of paint(KINDS[kind]!(), width)) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
-			}
-		});
+test.each(Object.keys(KINDS))("%s fits every width", kind => {
+	for (const width of [1, 8, 20, 80]) {
+		for (const row of paint(KINDS[kind], width)) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
 	}
+});
 
-	test("list marks the selection and clamps to max", () => {
-		expect(paint(KINDS.list!(), 30)).toEqual(["❯ alpha  first               1", "… 2 more"]);
-	});
+test("list marks the selection and clamps to max; tree folds closed nodes; json opens one level", () => {
+	expect(paint(list, 30)).toEqual(["❯ alpha  first               1", "… 2 more"]);
+	expect(paint(tree, 30)).toEqual(["├─ ▾ src", "│  └─ a.ts", "└─ ▸ test"]);
+	expect(paint(json, 60)).toEqual([
+		"├ • libraries [1]",
+		'    └─ 0: {id: "/facebook/react", stars: 230000}',
+		"└ • ok: true",
+	]);
+});
 
-	test("tree folds closed nodes", () => {
-		expect(paint(KINDS.tree!(), 30)).toEqual(["├─ ▾ src", "│  └─ a.ts", "└─ ▸ test"]);
-	});
+test("spinner frames follow the clock at the spinner interval; a 0 interval holds the first", () => {
+	const frames = theme.symbols.spinnerFrames;
+	expect(paint(<spinner />, 10, { now: DEFAULT_SPINNER_INTERVAL_MS * 3 })).toEqual([frames[3]!]);
+	expect(paint(<spinner />, 10, { now: 500, spinnerInterval: 250 })).toEqual([frames[2]!]);
+	expect(paint(<spinner />, 10, { now: DEFAULT_SPINNER_INTERVAL_MS * 3, spinnerInterval: 0 })).toEqual([frames[0]!]);
+});
 
-	test("json lists the root entries and opens one level", () => {
-		expect(paint(KINDS.json!(), 60)).toEqual([
-			"├ • libraries [1]",
-			'    └─ 0: {id: "/facebook/react", stars: 230000}',
-			"└ • ok: true",
-		]);
-	});
-
-	test("spinner frames follow the clock at the spinner interval; a 0 interval holds the first", () => {
-		const frames = theme.symbols.spinnerFrames;
-		expect(paint(<spinner />, 10, DEFAULT_SPINNER_INTERVAL_MS * 3)).toEqual([frames[3]!]);
-		expect(paint(<spinner />, 10, 250 * 2, 250)).toEqual([frames[2]!]);
-		expect(paint(<spinner />, 10, DEFAULT_SPINNER_INTERVAL_MS * 3, 0)).toEqual([frames[0]!]);
-	});
-
-	test("elapsed counts on from the age it first painted", () => {
-		expect(paint(<elapsed age={4200} />, 10, 1000)).toEqual(["4.2s"]);
-		expect(paint(<elapsed age={0} stopped={65_000} format="clock" />, 10)).toEqual(["1:05"]);
-		expect(formatDuration(3_725_000)).toBe("1h 2m");
-	});
+test("elapsed counts on from the age it first painted", () => {
+	expect(paint(<elapsed age={4200} />, 10, { now: 1000 })).toEqual(["4.2s"]);
+	expect(paint(<elapsed age={0} stopped={65_000} format="clock" />, 10)).toEqual(["1:05"]);
+	expect(formatDuration(3_725_000)).toBe("1h 2m");
 });

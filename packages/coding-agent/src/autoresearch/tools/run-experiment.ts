@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
 import { formatBytes, procmgr } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
@@ -28,7 +27,7 @@ import { formatNum } from "../tool-details";
 import { formatElapsed } from "../results-data";
 import { buildExperimentState } from "../state";
 import { quotePosixArgument } from "../../utils/shell-quote";
-import { openAutoresearchStorageIfExists } from "../storage";
+import { NO_ACTIVE_SESSION_ERROR, openActiveSession } from "../storage";
 import type { AutoresearchToolFactoryOptions } from "../types";
 import type { ASIData, RunDetails, RunExperimentProgressDetails } from "../tool-details";
 import { DEFAULT_HARNESS_COMMAND, HARNESS_FILENAME } from "../tool-details";
@@ -68,19 +67,9 @@ export function createRunExperimentTool(
 		parameters: runExperimentSchema,
 		defaultInactive: true,
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const storage = await openAutoresearchStorageIfExists(ctx.cwd);
-			const currentBranch = (await vcs.git(ctx.cwd)?.currentBranch()) ?? null;
-			const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
-			if (!storage || !session) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: no active autoresearch session for the current branch. Call init_experiment first.",
-						},
-					],
-				};
-			}
+			const active = await openActiveSession(ctx.cwd);
+			if (!active) return { content: [{ type: "text", text: NO_ACTIVE_SESSION_ERROR }] };
+			const { storage, session } = active;
 
 			const runtime = options.getRuntime(ctx);
 

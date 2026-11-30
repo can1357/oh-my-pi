@@ -1,14 +1,11 @@
 /**
  * Composer prose assists over the terminal: the magic-keyword glow (a gradient
- * per enabled keyword, swept on the terminal clock) and macOS spelling (typo
- * marks, autocorrect after a completed word, the replacement picker), with
- * Apple's service replaced by a fake backend.
+ * per enabled keyword, swept on the terminal clock), macOS spelling (typo
+ * marks, autocorrect after a completed word, the replacement picker) with
+ * Apple's service replaced by a fake backend, chip links and argument hints.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createRoot, type KeyEvent } from "@oh-my-pi/pi-tui";
-import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { describe, expect, mock, test } from "bun:test";
+import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { Settings } from "../../../src/config/settings";
 import { MacOSSpellingProvider, type SpellingBackend } from "../../../src/modes/view-model/prompt/macos-spelling";
 import { Composer, ComposerChips } from "../../../src/ui/composer";
@@ -16,76 +13,41 @@ import { chipHref } from "../../../src/ui/composer/composer";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../../src/ui/composer/magic-keywords";
 import { skillAtomizer } from "../../../src/ui/composer/skill-chips";
 import { attachSpelling } from "../../../src/ui/composer/spelling";
-import { initTheme } from "../../../src/ui/theme/service";
+import { inTerminal, useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
+import { settle } from "./harness";
 
-const restoreTheme = currentTheme();
+useTruecolorTheme();
 
-beforeAll(() => {
-	// The glow assertions read truecolor SGR: pin the depth instead of following the runner's env.
-	initTheme({ capabilities: { truecolor: true, colors: 16_777_216, dark: true, emoji: CONSERVATIVE_EMOJI } });
-});
-
-afterAll(() => {
-	setCurrentTheme(restoreTheme);
-});
-
-function mount(composer: Composer): TestTerminal {
-	const term = createTestTerminal(() => ({ main: [composer.node] }), { columns: 60, rows: 8, theme: currentTheme() });
-	term.focus(composer.field);
-	return term;
-}
-
+const inputRow = (term: TestTerminal) => term.rows().find(line => line.includes("now")) ?? "";
 /** Truecolor foregrounds painted on the composer's input row. */
-function foregrounds(term: TestTerminal): string[] {
-	const row = term.rows().find(line => line.includes("now")) ?? "";
-	return [...row.matchAll(/\x1b\[38;2;(\d+;\d+;\d+)m/g)].map(match => match[1]!);
-}
+const foregrounds = (term: TestTerminal) => [...inputRow(term).matchAll(/\x1b\[38;2;(\d+;\d+;\d+)m/g)].map(m => m[1]!);
 
-const settle = async () => {
-	for (let i = 0; i < 5; i++) await Promise.resolve();
-};
+function glowing(settings: Settings, animate?: () => boolean): Composer {
+	const composer = new Composer({ text: "please ultrathink now" });
+	composer.addDecorator(magicKeywordDecorator(() => enabledMagicKeywords(settings), animate));
+	return composer;
+}
 
 describe("magic keyword glow", () => {
-	test("paints an enabled keyword with its gradient, moving on the terminal clock", () => {
-		createRoot(dispose => {
-			const settings = Settings.isolated({});
-			const composer = new Composer({ text: "please ultrathink now" });
-			composer.addDecorator(magicKeywordDecorator(() => enabledMagicKeywords(settings)));
-			const term = mount(composer);
+	test("paints an enabled keyword with its gradient, moving on the terminal clock", () =>
+		inTerminal(mount => {
+			const term = mount(glowing(Settings.isolated({})));
 			const still = foregrounds(term);
 			// Ten letters of the keyword, each its own stop, over the plain text color.
 			expect(new Set(still).size).toBeGreaterThan(5);
 			term.tick(450);
 			expect(foregrounds(term)).not.toEqual(still);
-			term.dispose();
-			dispose();
-		});
-	});
+		}));
 
-	test("stays plain when the keyword's setting is off, and still without animation", () => {
-		createRoot(dispose => {
-			const off = Settings.isolated({ "magicKeywords.ultrathink": false });
-			const composer = new Composer({ text: "please ultrathink now" });
-			composer.addDecorator(magicKeywordDecorator(() => enabledMagicKeywords(off)));
-			const term = mount(composer);
-			expect(new Set(foregrounds(term)).size).toBeLessThanOrEqual(2);
-			term.dispose();
-
-			const still = new Composer({ text: "please ultrathink now" });
-			still.addDecorator(
-				magicKeywordDecorator(
-					() => enabledMagicKeywords(Settings.isolated({})),
-					() => false,
-				),
-			);
-			const stillTerm = mount(still);
-			const before = foregrounds(stillTerm);
-			stillTerm.tick(450);
-			expect(foregrounds(stillTerm)).toEqual(before);
-			stillTerm.dispose();
-			dispose();
-		});
-	});
+	test("stays plain when the keyword's setting is off, and still without animation", () =>
+		inTerminal(mount => {
+			const off = mount(glowing(Settings.isolated({ "magicKeywords.ultrathink": false })));
+			expect(new Set(foregrounds(off)).size).toBeLessThanOrEqual(2);
+			const still = mount(glowing(Settings.isolated({}), () => false));
+			const before = foregrounds(still);
+			still.tick(450);
+			expect(foregrounds(still)).toEqual(before);
+		}));
 });
 
 describe("macOS spelling", () => {
@@ -95,132 +57,113 @@ describe("macOS spelling", () => {
 		autocorrectWord: async (text, start, length) => (text.slice(start, start + length) === "teh" ? "the" : null),
 		spellingGuesses: async () => ["the", "tea"],
 	};
-	const ctrlDot: KeyEvent = { id: "ctrl+.", kind: "press", raw: "" };
-
-	function setup(features: { typoDetection: boolean; autocorrect: boolean }) {
+	const spelled = (typoDetection: boolean, autocorrect: boolean) => {
 		const composer = new Composer();
-		const detach = attachSpelling(composer, new MacOSSpellingProvider(backend), {
-			features: () => features,
+		attachSpelling(composer, new MacOSSpellingProvider(backend), {
+			features: () => ({ typoDetection, autocorrect }),
 			isSuggestionsKey: key => key.id === "ctrl+.",
 		});
-		const term = mount(composer);
-		return { composer, term, detach };
-	}
+		return composer;
+	};
 
-	test("underlines a misspelled word once the caret has left it", async () => {
-		await createRoot(async dispose => {
-			const { composer, term } = setup({ typoDetection: true, autocorrect: false });
+	test("underlines a misspelled word once the caret has left it", () =>
+		inTerminal(async mount => {
+			const composer = spelled(true, false);
+			const term = mount(composer);
 			composer.setText("teh cat now");
 			await settle();
 			term.render();
-			const row = term.rows().find(line => line.includes("now")) ?? "";
-			expect(row).toMatch(/\x1b\[4m(?:\x1b\[[\d;]*m)*teh/);
-			term.dispose();
-			dispose();
-		});
-	});
+			expect(inputRow(term)).toMatch(/\x1b\[4m(?:\x1b\[[\d;]*m)*teh/);
+		}));
 
-	test("autocorrects a word a space completes", async () => {
-		await createRoot(async dispose => {
-			const { composer, term } = setup({ typoDetection: false, autocorrect: true });
-			term.type("teh ");
+	test("autocorrects a word a space completes", () =>
+		inTerminal(async mount => {
+			const composer = spelled(false, true);
+			mount(composer).type("teh ");
 			await settle();
 			expect(composer.text()).toBe("the ");
 			expect(composer.cursor()).toBe(4);
-			term.dispose();
-			dispose();
-		});
-	});
+		}));
 
-	test("lists replacements for the word at the caret; accepting one replaces it", async () => {
-		await createRoot(async dispose => {
-			const { composer, term } = setup({ typoDetection: true, autocorrect: false });
+	test("lists replacements for the word at the caret; accepting one replaces it", () =>
+		inTerminal(async mount => {
+			const composer = spelled(true, false);
+			const term = mount(composer);
 			composer.setText("say teh");
 			await settle();
-			term.press(ctrlDot.id);
+			term.press("ctrl+.");
 			await settle();
 			expect(composer.completing()).toBe(true);
 			term.press("down");
 			term.press("enter");
 			expect(composer.text()).toBe("say tea");
-			term.dispose();
-			dispose();
+		}));
+
+	test("autocorrect judges a candidate on the whole logical line the typo pass checks", async () => {
+		const autocorrectWord = mock(async () => "received");
+		const provider = new MacOSSpellingProvider({
+			...backend,
+			checkSpelling: async () => [{ start: 0, length: 8 }],
+			autocorrectWord,
 		});
+		provider.setFeatures({ typoDetection: false, autocorrect: true });
+		expect(await provider.tryAutocorrect(["alpha bravo", "recieved and more"], 1, 9)).toEqual({
+			replaceLen: 9,
+			insert: "received ",
+		});
+		expect(autocorrectWord).toHaveBeenCalledWith("recieved and more", 0, 8);
 	});
 });
 
-describe("chip links", () => {
-	test("an image chip links to its file in the draft and on its card where the terminal draws links", () => {
-		createRoot(dispose => {
+describe("chip links where the terminal draws links", () => {
+	test("an image chip links to its file in the draft and on its card", () =>
+		inTerminal(mount => {
 			const composer = new Composer();
 			composer.insertAtom("[Image #1]", "[Image #1]", {
 				kind: "image",
 				image: { type: "image", data: "aGk=", mimeType: "image/png" },
 				link: "/tmp/shot.png",
 			});
-			const term = createTestTerminal(() => ({ main: [ComposerChips({ composer }), composer.node] }), {
-				columns: 60,
+			const term = mount(composer, {
+				main: [ComposerChips({ composer }), composer.node],
 				rows: 12,
-				theme: currentTheme(),
 				capabilities: { hyperlinks: true },
 			});
-			term.focus(composer.field);
-			// The file URI as this platform spells it (a drive-qualified path on Windows).
-			const href = chipHref("/tmp/shot.png");
-			const links = term.rows().filter(row => row.includes(`\x1b]8;;${href}`));
-			// The card's title and the chip in the draft.
-			expect(links.length).toBe(2);
-			term.dispose();
-			dispose();
-		});
-	});
-});
+			// The file URI as this platform spells it (a drive-qualified path on Windows); the card's title and the chip.
+			expect(term.rows().filter(row => row.includes(`\x1b]8;;${chipHref("/tmp/shot.png")}`))).toHaveLength(2);
+		}));
 
-describe("skill chip link", () => {
-	test("links the chip to its SKILL.md where the terminal draws links", () => {
-		createRoot(dispose => {
+	test("a skill chip links to its SKILL.md", () =>
+		inTerminal(mount => {
 			const composer = new Composer();
+			const skill = "/tmp/skills/review/SKILL.md";
 			composer.setAtomizer(
 				skillAtomizer(
-					name => (name === "review" ? "/tmp/skills/review/SKILL.md" : undefined),
+					name => (name === "review" ? skill : undefined),
 					() => "✦",
 				),
 			);
 			composer.setCollapsedText("/skill:review now");
-			const term = createTestTerminal(() => ({ main: [composer.node] }), {
-				columns: 60,
-				rows: 6,
-				theme: currentTheme(),
-				capabilities: { hyperlinks: true },
-			});
-			term.focus(composer.field);
-			const row = term.rows().find(line => line.includes("now")) ?? "";
-			const href = RegExp.escape(chipHref("/tmp/skills/review/SKILL.md")!);
-			expect(row).toMatch(new RegExp(`\\x1b\\]8;;${href}[^\\x1b]*\\x1b\\\\(?:\\x1b\\[[\\d;]*m)*✦ review`));
-			term.dispose();
-			dispose();
-		});
-	});
+			const href = RegExp.escape(chipHref(skill)!);
+			const term = mount(composer, { rows: 6, capabilities: { hyperlinks: true } });
+			expect(inputRow(term)).toMatch(
+				new RegExp(`\\x1b\\]8;;${href}[^\\x1b]*\\x1b\\\\(?:\\x1b\\[[\\d;]*m)*✦ review`),
+			);
+		}));
 });
 
-describe("argument hint", () => {
-	test("shows the provider's hint for the command's arguments at the line end", () => {
-		createRoot(dispose => {
-			const composer = new Composer({
-				autocomplete: {
-					getSuggestions: () => null,
-					applyCompletion: lines => ({ lines, cursorLine: 0, cursorCol: lines[0]!.length }),
-					getInlineHint: lines => (lines[0] === "/git-sync " ? "[base branch] [next]" : null),
-				},
-			});
-			const term = mount(composer);
-			term.type("/git-sync ");
-			expect(term.screen().join("\n")).toContain("/git-sync ▏[base branch] [next]");
-			// Mid-line the hint goes.
-			term.press("left");
-			expect(term.screen().join("\n")).not.toContain("[base branch]");
-			term.dispose();
-			dispose();
+test("argument hint shows the provider's hint for the command's arguments at the line end only", () =>
+	inTerminal(mount => {
+		const composer = new Composer({
+			autocomplete: {
+				getSuggestions: () => null,
+				applyCompletion: lines => ({ lines, cursorLine: 0, cursorCol: lines[0]!.length }),
+				getInlineHint: lines => (lines[0] === "/git-sync " ? "[base branch] [next]" : null),
+			},
 		});
-	});
-});
+		const term = mount(composer);
+		term.type("/git-sync ");
+		expect(term.screen().join("\n")).toContain("/git-sync ▏[base branch] [next]");
+		term.press("left");
+		expect(term.screen().join("\n")).not.toContain("[base branch]");
+	}));

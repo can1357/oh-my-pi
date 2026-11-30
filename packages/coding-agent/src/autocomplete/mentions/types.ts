@@ -3,27 +3,18 @@
  *
  * Every category source implements {@link MentionSource}, returning ranked items
  * alongside a normalized {@link MatchTier} so the Intent Arbiter keeps Files on
- * top while letting explicit namespaces (`@m:`, `@p2p:`, `@ses:`, …)
+ * top while letting explicit namespaces (`@m:`, `@chat:`, …)
  * and unambiguous strong matches shine cleanly.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
 import type { AutocompleteItem } from "../autocomplete";
 
-/** Built-in mention categories, with Files first by default. */
-export type MentionCategoryId = "files" | "models" | "agents" | "sessions" | "vcs" | "forge" | "mcp" | "ssh";
+/** Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub items alike. */
+export type MentionCategoryId = "files" | "models" | "chat" | "vcs" | "mcp" | "ssh";
 
 /** Canonical display order: Files always lead unless another scope is locked or clearly wins. */
-export const MENTION_CATEGORY_ORDER: readonly MentionCategoryId[] = [
-	"files",
-	"models",
-	"agents",
-	"sessions",
-	"vcs",
-	"forge",
-	"mcp",
-	"ssh",
-];
+export const MENTION_CATEGORY_ORDER: readonly MentionCategoryId[] = ["files", "models", "chat", "vcs", "mcp", "ssh"];
 
 /**
  * Normalized match strength across heterogeneous sources. Lower is stronger.
@@ -41,8 +32,14 @@ export const MATCH_TIER = {
 
 export type MatchTier = (typeof MATCH_TIER)[keyof typeof MATCH_TIER];
 
-/** Git or forge result filter. */
-export type MentionSubKind = "pr" | "issue" | "branch" | "commit" | "tag" | "diff";
+/** A scope of the palette's scope bar: one category the user can lock a mention to. */
+export type MentionScopeId = "files" | "models" | "chat" | "git" | "mcp" | "ssh";
+
+/**
+ * What a Git mention narrows to: one kind of repository ref, one kind of GitHub item, or `github`
+ * for pull requests and issues together (`#123`, `@#`, `@git:#`).
+ */
+export type MentionSubKind = "branch" | "commit" | "tag" | "diff" | "pr" | "issue" | "github";
 
 /** Parsed state of the mention token currently under the composer caret. */
 export interface MentionQuery {
@@ -56,7 +53,7 @@ export interface MentionQuery {
 	readonly rawBody: string;
 	/** Unambiguous syntactic lock (`^`, `#123`, `@m:`, `@./`, `@#42`, …). */
 	readonly syntaxLock?: MentionCategoryId;
-	/** Explicit sub-kind filter (`@pr:`, `@iss:`, `@git:branch:`, `pr #123`, …). */
+	/** Explicit sub-kind filter (`@git:branch:`, `@git:pr:`, `@git:#`, `pr #123`, …). */
 	readonly subKind?: MentionSubKind;
 	/** Whether the `@` token opened with a double quote (`@"…`). */
 	readonly quoted?: boolean;
@@ -84,7 +81,7 @@ export interface MentionModelEffort {
 export interface MentionItem extends AutocompleteItem {
 	readonly category: MentionCategoryId;
 	readonly tier: MatchTier;
-	/** Canonical token written into the draft on accept (`^provider/id`, `@path`, `agent://…`, `session://…`, `git://…`, `pr://…`). */
+	/** Canonical token written into the draft on accept (`^provider/id`, `@path`, `agent://<pid>`, `session://…`, `git://…`, `pr://…`). */
 	readonly insertText: string;
 	/** Append a trailing space after `insertText` (false for directories and `@category:` shortcuts). */
 	readonly appendSpace?: boolean;
@@ -107,7 +104,7 @@ export interface MentionSourceResult {
 	readonly total: number;
 	/** Source still has an in-flight async pass. */
 	readonly loading?: boolean;
-	/** False when this category does not apply (e.g. Git outside a repo, Agents when empty). */
+	/** False when this category does not apply (e.g. Git outside a repo). */
 	readonly available: boolean;
 }
 
@@ -117,8 +114,11 @@ export interface MentionSourceMeta {
 	readonly label: string;
 }
 
-/** Pluggable mention source participating in the unified selector. */
-export interface MentionSource extends MentionSourceMeta {
+/**
+ * A half of a category several queriers answer together, without its own `id`/`label`: the
+ * composite source presents them as one. Results must carry the composite's category.
+ */
+export interface MentionPart {
 	/** Synchronous Tier 0 / warm-cache query. Must be fast (<2ms) and never throw. */
 	querySync(q: MentionQuery): MentionSourceResult;
 	/** Optional cancellable async refinement (Tier 1 / Tier 2). */
@@ -131,10 +131,32 @@ export interface MentionSource extends MentionSourceMeta {
 	warm?(): void;
 }
 
+/** Pluggable mention source participating in the unified selector. */
+export interface MentionSource extends MentionSourceMeta, MentionPart {}
+
+/** One scope of the palette's scope bar, as the picker draws it. */
+export interface MentionScopeView {
+	readonly id: MentionScopeId;
+	readonly label: string;
+	/** Native icon name. */
+	readonly icon: string;
+	/** The matches of its category for the current query, when there are 1..99. */
+	readonly count?: number;
+}
+
 /** Structured palette payload attached to {@link AutocompleteSuggestions} for unified mentions. */
 export interface MentionPaletteView {
 	/** The category that took over the palette: a syntax lock (`@m:`, `^`, `#123`) or a clear winner. */
 	readonly lockedScope?: MentionCategoryId;
+	/** The scopes of the registered categories, in the order Tab walks them. */
+	readonly scopes: readonly MentionScopeView[];
+	/**
+	 * The scope the mention is explicitly in: its `@<namespace>:` token, the files lock, `^`, `#123`
+	 * or path syntax. A clear winner taking over the list is not one.
+	 */
+	readonly scope?: MentionScopeId;
+	/** What is typed after the trigger and any `@<namespace>:` token (`@m:opus:high` → `opus:high`). */
+	readonly typed: string;
 	readonly columns: readonly TspPickerColumn[];
 	readonly pickerItems: readonly TspPickerItem[];
 	readonly order: readonly (string | TspPickerGroup)[];
@@ -142,4 +164,23 @@ export interface MentionPaletteView {
 	readonly query: string;
 	readonly prefix: string;
 	readonly trigger: "@" | "^" | "#";
+}
+
+/** The strongest match tier among `items` (`MATCH_TIER.None` when empty): a source result's `bestTier`. */
+export function bestMatchTier(items: readonly MentionItem[]): MatchTier {
+	return items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+}
+
+/**
+ * Build a source result from matches already ranked best-first: shows the first `limit`, takes
+ * `bestTier` from the shown items, and counts every match in `total`.
+ */
+export function rankedSourceResult(
+	category: MentionCategoryId,
+	ranked: readonly { readonly item: MentionItem }[],
+	limit: number,
+	status: { readonly loading?: boolean; readonly available: boolean },
+): MentionSourceResult {
+	const items = ranked.slice(0, limit).map(entry => entry.item);
+	return { category, items, bestTier: bestMatchTier(items), total: ranked.length, ...status };
 }

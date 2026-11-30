@@ -2,24 +2,22 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getAgentDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { handleSkillList, runSkillsCommand } from "../../src/cli/skill-list";
 import { resetSettingsForTest } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
-import { getAgentDir, removeWithRetries, setAgentDir, Snowflake } from "@oh-my-pi/pi-utils";
-import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 
-// Every test below discovers skills through the real capability loader, which
-// walks `os.homedir()` and `getAgentDir()` for user-level providers (native
-// `<agentDir>/skills`, `~/.claude/skills`, managed auto-learn skills, and
-// `Settings.init()`'s own config.yml/settings.json lookup in the
-// `handleSkillList` tests below). Without isolating both seams, the developer's
-// or CI runner's real agent config leaks into every assertion here.
+// The capability loader walks `os.homedir()` and `getAgentDir()`; isolate both so the developer's
+// or CI runner's agent config never leaks into a listing. `directory` is the inspected project.
 let tempHome: string;
+let directory: string;
 let originalAgentDir: string;
 
 beforeEach(async () => {
 	originalAgentDir = getAgentDir();
 	tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skill-list-home-"));
+	directory = path.join(tempHome, "project");
 	spyOn(os, "homedir").mockReturnValue(tempHome);
 	setAgentDir(path.join(tempHome, ".omp", "agent"));
 });
@@ -30,147 +28,86 @@ afterEach(async () => {
 	await removeWithRetries(tempHome);
 });
 
+async function writeSkill(dir: string, name: string, description = `${name} skill.`): Promise<string> {
+	const file = path.join(dir, name, "SKILL.md");
+	await Bun.write(file, `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`);
+	return file;
+}
+
 describe("runSkillsCommand", () => {
-	test("lists skills for a directory with public metadata", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skills-cmd-"));
-		const skillsRoot = path.join(directory, "skills-fixture");
-		await fs.mkdir(path.join(skillsRoot, "first", "calendar"), { recursive: true });
-		await fs.mkdir(path.join(skillsRoot, "second", "reviewer"), { recursive: true });
-		await Bun.write(
-			path.join(skillsRoot, "first", "calendar", "SKILL.md"),
-			"---\nname: calendar\ndescription: First calendar.\n---\n\n# Calendar (First)\n",
-		);
-		await Bun.write(
-			path.join(skillsRoot, "second", "reviewer", "SKILL.md"),
-			"---\nname: reviewer\ndescription: Review code.\n---\n\n# Reviewer\n",
-		);
+	test("lists skills from custom directories with exactly the public metadata", async () => {
+		await writeSkill(path.join(directory, "first"), "calendar");
+		const reviewerFile = await writeSkill(path.join(directory, "second"), "reviewer", "Review code.");
 
-		try {
-			const result = await runSkillsCommand({
-				cwd: directory,
-				skillsSettings: { customDirectories: [path.join(skillsRoot, "first"), path.join(skillsRoot, "second")] },
-			});
+		const result = await runSkillsCommand({
+			cwd: directory,
+			skillsSettings: { customDirectories: [path.join(directory, "first"), path.join(directory, "second")] },
+		});
 
-			// Home/agent-dir isolation (see the file-level beforeEach) means only the
-			// two fixture skills below are discoverable — pin the whole listing.
-			expect(result.skills.map(skill => skill.name)).toEqual(["calendar", "reviewer"]);
-			const reviewer = result.skills.find(skill => skill.name === "reviewer");
-			expect(reviewer?.description).toBe("Review code.");
-			expect(reviewer?.filePath).toBe(path.join(skillsRoot, "second", "reviewer", "SKILL.md"));
-			expect(reviewer?.baseDir).toBe(path.join(skillsRoot, "second", "reviewer"));
-			expect(reviewer?.source).toBe("custom:user");
-			expect(reviewer?.hide).toBe(false);
-			// The public shape is fixed: internal `_source`/`containRoot` stay out.
-			expect(Object.keys(reviewer ?? {}).sort()).toEqual([
-				"baseDir",
-				"description",
-				"filePath",
-				"hide",
-				"name",
-				"source",
-			]);
-		} finally {
-			await removeWithRetries(directory);
-		}
+		expect(result.skills.map(skill => skill.name)).toEqual(["calendar", "reviewer"]);
+		// Internal `_source`/`containRoot` stay out of the public shape.
+		expect(result.skills[1]).toEqual({
+			name: "reviewer",
+			description: "Review code.",
+			filePath: reviewerFile,
+			baseDir: path.dirname(reviewerFile),
+			source: "custom:user",
+			hide: false,
+		});
 	});
 
-	test("resolves relative custom directories against the requested directory", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-rel-${Snowflake.next()}-`));
-		await fs.mkdir(path.join(directory, "rel-root", "calendar"), { recursive: true });
-		await Bun.write(
-			path.join(directory, "rel-root", "calendar", "SKILL.md"),
-			"---\nname: calendar\ndescription: Relative calendar.\n---\n\n# Calendar\n",
-		);
-
-		try {
-			const result = await runSkillsCommand({
-				cwd: directory,
-				skillsSettings: { customDirectories: ["rel-root"] },
-			});
-			const calendar = result.skills.find(
-				skill => skill.filePath === path.join(directory, "rel-root", "calendar", "SKILL.md"),
-			);
-			expect(calendar?.name).toBe("calendar");
-		} finally {
-			await removeWithRetries(directory);
-		}
-	});
-
-	test("expands a tilde custom directory against the home directory", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-tilde-${Snowflake.next()}-`));
-		// `os.homedir()` is stubbed to `tempHome` above, so `~/example-skills`
-		// names this fixture directory.
-		const skillsRoot = path.join(tempHome, "example-skills");
-		await fs.mkdir(path.join(skillsRoot, "demo"), { recursive: true });
-		await Bun.write(
-			path.join(skillsRoot, "demo", "SKILL.md"),
-			"---\nname: demo\ndescription: Home-relative demo.\n---\n\n# Demo\n",
-		);
-
-		try {
-			const result = await runSkillsCommand({
-				cwd: directory,
-				skillsSettings: { customDirectories: ["~/example-skills"] },
-			});
-			// The listing must agree with the loader: a tilde entry resolves
-			// against the home directory, not against the inspected directory.
-			expect(result.skills.map(skill => skill.name)).toEqual(["demo"]);
-			expect(result.skills[0]?.filePath).toBe(path.join(skillsRoot, "demo", "SKILL.md"));
-		} finally {
-			await removeWithRetries(directory);
-		}
+	// The listing agrees with the loader: relative entries resolve against the inspected directory, `~` against home.
+	test.each([
+		["rel-root", () => path.join(directory, "rel-root")],
+		["~/example-skills", () => path.join(tempHome, "example-skills")],
+	])("resolves custom directory %s like the loader", async (entry, root) => {
+		const file = await writeSkill(root(), "demo");
+		await fs.mkdir(directory, { recursive: true });
+		const result = await runSkillsCommand({ cwd: directory, skillsSettings: { customDirectories: [entry] } });
+		expect(result.skills.map(skill => [skill.name, skill.filePath])).toEqual([["demo", file]]);
 	});
 });
 
 describe("handleSkillList", () => {
-	// `handleSkillList` reads the inspected directory's config through
-	// `Settings.init({ cwd })`, which returns an already-initialized singleton
-	// unchanged; start from none so the fixture's `.omp/config.yml` is read.
+	// `Settings.init({ cwd })` returns an existing singleton unchanged, so start from none.
 	beforeEach(() => {
 		resetSettingsForTest();
 	});
 
 	afterEach(() => {
 		resetSettingsForTest();
-		// `Settings.init()` opens `<agentDir>/agent.db`; release it so the temp
-		// home can be removed (Windows refuses to delete open files).
+		// Release `<agentDir>/agent.db` so Windows can delete the temp home.
 		AgentStorage.close();
 	});
 
-	test("keeps stdout to TSV rows and sends warnings to stderr", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-list-${Snowflake.next()}-`));
-		for (const root of ["first", "second"]) {
-			await fs.mkdir(path.join(directory, root, "calendar"), { recursive: true });
-			await Bun.write(
-				path.join(directory, root, "calendar", "SKILL.md"),
-				`---\nname: calendar\ndescription: ${root} calendar.\n---\n\n# Calendar\n`,
-			);
+	/** Runs `handleSkillList` for `cwd`, returning its exit code and captured stdout/stderr. */
+	async function list(cwd: string, json: boolean) {
+		const output = { stdout: "", stderr: "" };
+		for (const stream of ["stdout", "stderr"] as const) {
+			spyOn(process[stream], "write").mockImplementation(((chunk: string | Uint8Array) => {
+				output[stream] += chunk.toString();
+				return true;
+			}) as typeof process.stdout.write);
 		}
+		try {
+			return { code: await handleSkillList([], cwd, json), ...output };
+		} finally {
+			spyOn(process.stdout, "write").mockRestore();
+			spyOn(process.stderr, "write").mockRestore();
+		}
+	}
+
+	test("keeps stdout to TSV rows and sends warnings to stderr", async () => {
+		for (const root of ["first", "second"])
+			await writeSkill(path.join(directory, root), "calendar", `${root} calendar.`);
 		await Bun.write(
 			path.join(directory, ".omp", "config.yml"),
 			"skills:\n  customDirectories:\n    - first\n    - second\n",
 		);
 
-		let stdout = "";
-		let stderr = "";
-		const originalStdoutWrite = process.stdout.write;
-		const originalStderrWrite = process.stderr.write;
-		process.stdout.write = ((chunk: string | Uint8Array) => {
-			stdout += chunk.toString();
-			return true;
-		}) as typeof process.stdout.write;
-		process.stderr.write = ((chunk: string | Uint8Array) => {
-			stderr += chunk.toString();
-			return true;
-		}) as typeof process.stderr.write;
-		try {
-			expect(await handleSkillList([], directory, false)).toBe(0);
-		} finally {
-			process.stdout.write = originalStdoutWrite;
-			process.stderr.write = originalStderrWrite;
-			await removeWithRetries(directory);
-		}
+		const { code, stdout, stderr } = await list(directory, false);
 
+		expect(code).toBe(0);
 		// `omp skill list | cut -f1` must see skill rows only.
 		const rows = stdout.split("\n").filter(Boolean);
 		expect(rows).toContain("calendar\tfirst calendar.");
@@ -179,80 +116,36 @@ describe("handleSkillList", () => {
 	});
 
 	test("applies global manualSkills from config and lets a project list clear it", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-layer-${Snowflake.next()}-`));
-		const projectDir = path.join(directory, "project");
-		const skillsRoot = path.join(directory, "skills");
-		const agentDir = getAgentDir();
-		await fs.mkdir(projectDir, { recursive: true });
-		for (const name of ["alpha", "beta"]) {
-			await fs.mkdir(path.join(skillsRoot, name), { recursive: true });
-			await Bun.write(
-				path.join(skillsRoot, name, "SKILL.md"),
-				`---\nname: ${name}\ndescription: ${name} skill.\n---\n\n# ${name}\n`,
-			);
-		}
-		await fs.mkdir(agentDir, { recursive: true });
+		const skillsRoot = path.join(tempHome, "skills");
+		for (const name of ["alpha", "beta"]) await writeSkill(skillsRoot, name);
 		await Bun.write(
-			path.join(agentDir, "config.yml"),
+			path.join(getAgentDir(), "config.yml"),
 			`skills:\n  customDirectories:\n    - ${JSON.stringify(skillsRoot)}\n  manualSkills:\n    - alpha\n`,
 		);
-
-		const readJson = async (projectConfig?: string) => {
+		await fs.mkdir(directory, { recursive: true });
+		const hidden = async () => {
 			resetSettingsForTest();
-			const configPath = path.join(projectDir, ".omp", "config.yml");
-			if (projectConfig === undefined) {
-				await fs.rm(path.dirname(configPath), { recursive: true, force: true });
-			} else {
-				await fs.mkdir(path.dirname(configPath), { recursive: true });
-				await Bun.write(configPath, projectConfig);
-			}
-
-			let stdout = "";
-			const stdoutSpy = spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
-				stdout += chunk.toString();
-				return true;
-			}) as typeof process.stdout.write);
-			try {
-				expect(await handleSkillList([], projectDir, true)).toBe(0);
-				return JSON.parse(stdout) as { skills: { name: string; hide: boolean }[] };
-			} finally {
-				stdoutSpy.mockRestore();
-			}
+			const { code, stdout } = await list(directory, true);
+			expect(code).toBe(0);
+			const listing: { skills: { name: string; hide: boolean }[] } = JSON.parse(stdout);
+			return listing.skills.map(skill => [skill.name, skill.hide]);
 		};
 
-		try {
-			const inherited = await readJson();
-			expect(inherited.skills.map(skill => [skill.name, skill.hide])).toEqual([
-				["alpha", true],
-				["beta", false],
-			]);
-			const cleared = await readJson("skills:\n  manualSkills: []\n");
-			expect(cleared.skills.map(skill => [skill.name, skill.hide])).toEqual([
-				["alpha", false],
-				["beta", false],
-			]);
-		} finally {
-			await removeWithRetries(directory);
-		}
+		expect(await hidden()).toEqual([
+			["alpha", true],
+			["beta", false],
+		]);
+		await Bun.write(path.join(directory, ".omp", "config.yml"), "skills:\n  manualSkills: []\n");
+		expect(await hidden()).toEqual([
+			["alpha", false],
+			["beta", false],
+		]);
 	});
 
-	test("rejects a target that is not a directory", async () => {
-		const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-skills-list-${Snowflake.next()}-`));
-		const file = path.join(directory, "file.txt");
-		await Bun.write(file, "not a directory");
-		try {
-			const missing = path.join(directory, "missing");
-			await expect(handleSkillList(["missing"], directory, false)).rejects.toThrow(
-				new CliUsageError(`Not a directory: ${missing}`),
-			);
-			await expect(handleSkillList(["file.txt"], directory, false)).rejects.toThrow(
-				new CliUsageError(`Not a directory: ${file}`),
-			);
-			await expect(handleSkillList(["file.txt/sub"], directory, false)).rejects.toThrow(
-				new CliUsageError(`Not a directory: ${path.join(file, "sub")}`),
-			);
-		} finally {
-			await removeWithRetries(directory);
-		}
+	test.each(["missing", "file.txt", "file.txt/sub"])("rejects target %s that is not a directory", async target => {
+		await Bun.write(path.join(directory, "file.txt"), "not a directory");
+		await expect(handleSkillList([target], directory, false)).rejects.toThrow(
+			new CliUsageError(`Not a directory: ${path.join(directory, target)}`),
+		);
 	});
 });

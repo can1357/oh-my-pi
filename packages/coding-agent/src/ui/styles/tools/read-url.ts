@@ -1,12 +1,4 @@
-/**
- * `read-url`: a URL read. Pending: one status row (`⏳ Read: domain /path`).
- * Settled: a frame headed by the outcome, a `Metadata` section (content
- * type, method, final URL, size, truncation, notes) and a `Content Preview`
- * of the first non-empty lines (3 collapsed, 12 expanded). Errors: an
- * error-tinted frame over the message.
- *
- * Reads {@link ReadUrlTerm}.
- */
+/** `read-url`: a pending status row, or a frame with the metadata and a content preview. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
