@@ -138,4 +138,47 @@ describe("bracketed paste over its byte cap", () => {
 		tokenizer.process("\x1b[201~");
 		expect(tokenizer.inPaste).toBe(false);
 	});
+
+	it("keeps a lost paste's watchdog armed when the paste sink throws at the cap", () => {
+		const clock = new FakeClock();
+		const log: string[] = [];
+		let throwOnce = true;
+		const tokenizer = new InputTokenizer(
+			{
+				sequence: seq => log.push(seq),
+				paste: text => {
+					log.push(`<paste:${text}>`);
+					if (throwOnce) {
+						throwOnce = false;
+						throw new Error("sink");
+					}
+				},
+			},
+			{ clock, pasteByteLimit: 16, pasteTimeout: 500 },
+		);
+		tokenizer.process("\x1b[200~");
+		expect(() => tokenizer.process("A".repeat(17))).toThrow("sink");
+		tokenizer.process("x");
+		clock.advance(500);
+		tokenizer.process("y");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "y"]);
+	});
+
+	it("keeps an open terminal message on the report path when a capped drop's watchdog fires", () => {
+		const clock = new FakeClock();
+		const log: string[] = [];
+		const tokenizer = new InputTokenizer(
+			{ sequence: seq => log.push(seq), paste: text => log.push(`<paste:${text}>`) },
+			{ clock, pasteByteLimit: 16, pasteTimeout: 500 },
+		);
+		tokenizer.process("\x1b[200~");
+		tokenizer.process("A".repeat(17));
+		clock.advance(100);
+		tokenizer.process("\x1b_tsp;BBBB");
+		clock.advance(200);
+		tokenizer.process("CCCC");
+		clock.advance(200);
+		tokenizer.process("DDDDD\x1b[201~x");
+		expect(log).toEqual([`<paste:${"A".repeat(17)}>`, "\x1b_tsp;BBBBCCCCDDDDD", "\x1b[201~", "x"]);
+	});
 });
