@@ -6,6 +6,7 @@
 
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
+- Model lists in the terminal (`/model` hub, `Alt+P` switcher, model browser) lead each row with its provider's icon, and the `/model` hub sidebar shows it in place of the status dot: Nerd Font icons under `symbolPreset: nerd` (the real brand logo for Anthropic, OpenAI, Google, GitHub Copilot, Apple, AWS Bedrock, Azure, GitLab Duo, Vercel and Cloudflare AI Gateway), Unicode symbols under `unicode`, none under `ascii`. Bifrost rows show their upstream provider's icon (`bifrost/openrouter/…` gets OpenRouter's)
 
 ### Changed
 
