@@ -175,6 +175,9 @@ const STATEMENT_FOLLOWERS = [
 	"\\u{62}",
 	"b\\u0020",
 	"\\u0062\\u0020",
+	"\\u0030foo",
+	"\\u0020",
+	"\\u0069n",
 ];
 
 // A template followed by a continuation the grammar accepts, by a name after a space, or by a name on the next line. No early close.
@@ -405,6 +408,17 @@ describe("cell syntax error position", () => {
 		const tail = await frameLine(`const x = ; ${pad}`);
 		expect(tail.startsWith("1 | const x = ;")).toBe(true);
 		expect(tail.endsWith("…")).toBe(true);
+	});
+
+	it("gives no early-close hint to a for header missing its separator after a closed template", async () => {
+		const message = (await diagnoseCellSyntaxError("for (; ``i++) {}"))?.message;
+		expect(message).toContain("(line 1, column 10)");
+		expect(message).not.toContain("closes the template literal before it");
+	});
+
+	it("hints a tagged template whose early close is followed by an escape only a tag accepts", async () => {
+		const message = (await diagnoseCellSyntaxError("const s = String.raw`x`b\\u{110000}`;"))?.message;
+		expect(message).toContain("The backtick at line 1, column 23 closes the template literal before it");
 	});
 
 	it("leaves valid cells and user-thrown errors unchanged", async () => {
