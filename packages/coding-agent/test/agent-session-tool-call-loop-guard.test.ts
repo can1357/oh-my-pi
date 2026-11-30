@@ -7,6 +7,8 @@ import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgModelToolCallLoopGuardThreshold } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession tool-call loop guard", () => {
@@ -35,9 +37,9 @@ describe("AgentSession tool-call loop guard", () => {
 	};
 
 	/** The tool session a cell's bridge calls run in; its recordCellToolCall is wired to the session as sdk.ts wires it. */
-	function cellSessionFor(session: () => AgentSession): ToolSession {
+	function cellSessionFor(session: () => AgentSession, tools: readonly AgentTool[] = [lookupTool]): ToolSession {
 		return {
-			getToolByName: (name: string) => (name === lookupTool.name ? lookupTool : undefined),
+			getToolByName: (name: string) => tools.find(tool => tool.name === name),
 			recordCellToolCall: (call: ToolCall, result: AgentToolResult | undefined) =>
 				session().recordCellToolCall(call, result),
 		} as unknown as ToolSession;
@@ -209,5 +211,253 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(redirects).toHaveLength(1);
 		expect(redirects[0]!.details).toMatchObject({ kind: "unresolved_tool_call", toolName: "ed", count: 2 });
 		expect(JSON.stringify(redirects[0]!.content)).toContain("tools that do not exist");
+	});
+
+	it("redirects a cell loop whose repeats span model turns", async () => {
+		let current: AgentSession | undefined;
+		const cellSession = cellSessionFor(() => current!);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that calls lookup twice",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (let index = 0; index < 2; index++) {
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+				}
+				return { content: [{ type: "text" as const, text: "2 calls failed" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [
+				toolCallResponse("run_cell", { code: "one" }, "tc-1"),
+				toolCallResponse("run_cell", { code: "two" }, "tc-2"),
+				{ content: ["Stopped repeating."] },
+			],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+				"model.toolCallLoopGuard.exemptTools": ["wait"],
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cells");
+		await session.waitForIdle();
+
+		// Two lookups in each of two turns: the loop only reaches the threshold when the count carries across turns.
+		expect(mock.calls).toHaveLength(3);
+		expect(JSON.stringify(mock.calls[2]!.context.messages)).toContain("tool_call_loop_detected");
+		expect(
+			session.agent.state.messages.filter(
+				message => message.role === "custom" && message.customType === "tool-call-loop-redirect",
+			),
+		).toHaveLength(1);
+	});
+
+	it("applies a threshold changed mid-turn to the cell's next call", async () => {
+		let current: AgentSession | undefined;
+		let liveSettings: Settings | undefined;
+		const cellSession = cellSessionFor(() => current!);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that lowers the threshold between two lookups",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (let index = 0; index < 2; index++) {
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+				}
+				cfgModelToolCallLoopGuardThreshold.set(liveSettings!, 2);
+				for (let index = 0; index < 2; index++) {
+					await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+				}
+				return { content: [{ type: "text" as const, text: "4 calls failed" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Stopped repeating."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 5,
+				"model.toolCallLoopGuard.exemptTools": ["wait"],
+			},
+		});
+		current = session;
+		liveSettings = settings;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+
+		// Threshold 5 would not trip on four calls; the mid-turn change to 2 must trip the cell's guard on call four.
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
+	});
+
+	it("redirects a cell repeat made after its model turn ended", async () => {
+		let current: AgentSession | undefined;
+		const cellSession = cellSessionFor(() => current!);
+		let release!: () => void;
+		const gate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		let background: Promise<void> | undefined;
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that keeps calling lookup after it returns",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				background = (async () => {
+					await gate;
+					for (let index = 0; index < 3; index++) {
+						await callSessionTool("lookup", { op: "done", task: "no such task" }, { session: cellSession });
+					}
+				})();
+				return { content: [{ type: "text" as const, text: "started" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Started."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+				"model.toolCallLoopGuard.exemptTools": ["wait"],
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+		release();
+		await background;
+
+		expect(
+			session.agent.state.messages.filter(
+				message => message.role === "custom" && message.customType === "tool-call-loop-redirect",
+			),
+		).toHaveLength(1);
+	});
+
+	it("runs a cell call whose arguments are not JSON once, without failing it", async () => {
+		let current: AgentSession | undefined;
+		let executions = 0;
+		const echo: AgentTool = {
+			name: "echo",
+			label: "Echo",
+			description: "Mock echo tool that accepts any value",
+			parameters: type({ "value?": "unknown" }),
+			execute: async () => {
+				executions++;
+				return { content: [{ type: "text" as const, text: "echoed" }] };
+			},
+		};
+		const cellSession = cellSessionFor(() => current!, [echo]);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that passes a BigInt to echo",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (let index = 0; index < 3; index++) {
+					await callSessionTool("echo", { value: 5n }, { session: cellSession });
+				}
+				return { content: [{ type: "text" as const, text: "3 echoes" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Done."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+
+		expect(executions).toBe(3);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
+	});
+
+	it("counts a cell call that names no tool", async () => {
+		let current: AgentSession | undefined;
+		const cellSession = cellSessionFor(() => current!, []);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that calls a tool name that does not exist",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (let index = 0; index < 3; index++) {
+					try {
+						await callSessionTool("nosuch", { op: "done" }, { session: cellSession });
+					} catch {
+						// The bridge reports the unknown tool to the script; the loop guard still counts the attempt.
+					}
+				}
+				return { content: [{ type: "text" as const, text: "3 misses" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "loop" }, "tc-cell"), { content: ["Done."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 3,
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("run the cell");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
 	});
 });
