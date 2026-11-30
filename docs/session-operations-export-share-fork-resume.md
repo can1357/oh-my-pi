@@ -479,11 +479,13 @@ session daemon relaunches omp panes with it after a crash: omp reports
 `omp_restore=1` (OSC 1337 user variable) beside its session file to say it
 understands the flag. `/restart` relaunches with it too.
 
-A subagent whose turn the process teardown cut off counts as left mid-turn, even
-though the teardown was clean: its owner's shutdown aborts the run with
-`INTERRUPTED_TURN_ERROR` and records its `session_exit` as a process exit
-(`postmortem.Reason.EXIT`), both for a first run the task executor drives and for
-a revived agent's turn the lifecycle teardown disposes.
+A turn the process teardown cut off counts as left mid-turn, even though the
+teardown was clean: a process-exit dispose (`postmortem.Reason.EXIT`, also used by
+`/restart`) aborts the session's own turn with `INTERRUPTED_TURN_ERROR` and records
+its `session_exit` as a process exit. The task executor treats that abort of a
+foreground `task` call like the job manager's shutdown of a background one: it
+aborts the subagent's run the same way and disposes it with a process exit, as the
+lifecycle teardown does for a revived agent's turn.
 
 1. **Subagents first.** Every persisted subagent transcript under the session
    (`<session>/<AgentId>.jsonl`, nested ones included) that its process left
@@ -499,7 +501,11 @@ a revived agent's turn the lifecycle teardown disposes.
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
    abort ends it. That turn is then retried as `/retry` does: a batch whose every
    call was cut off runs again; otherwise the model answers from where the
-   transcript stops.
+   transcript stops. A batch holding a `task` call whose subagents went on in step 1
+   (matched through the `parentToolCallId` in their `session_init`) never runs
+   again, which would spawn them twice: a hidden `restored-subagents` notice names
+   them, and the model answers from the cut-off results. Restored subagents get the
+   same rule for their own children.
 
 Nothing is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it
@@ -528,14 +534,16 @@ This is startup-only behavior; there is no interactive `/continue` slash command
 
 ## Restart
 
-Interactive `/restart` performs normal teardown, flushes postmortem cleanup and
-stdout, then relaunches the CLI. `restartArgv()` preserves launch configuration
-flags but strips original prompts/`@file` positionals and one-shot session
-selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`, and
-foreign imports). It adds `--restore <session-file>` only when the session
-actually exists on disk, so the subagents the teardown cut off mid-turn go on in
-the new process (see [CLI `--restore`](#cli---restore)); an in-memory or
-never-materialized session restarts fresh.
+Interactive `/restart` tears down as a process exit (`postmortem.Reason.EXIT`): the
+session's turn and every running subagent, foreground or background, are cut off
+rather than stopped. It then flushes postmortem cleanup and stdout and relaunches
+the CLI. `restartArgv()` preserves launch configuration flags but strips original
+prompts/`@file` positionals and one-shot session selectors (`--session`,
+`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). It adds
+`--restore <session-file>` only when the session actually exists on disk, so the
+new process goes on with what the teardown cut off exactly as it would after a
+crash (see [CLI `--restore`](#cli---restore)); an in-memory or never-materialized
+session restarts fresh.
 
 POSIX uses process-image replacement when available. Windows or a failed exec
 falls back to spawning the replacement with inherited terminal streams.
