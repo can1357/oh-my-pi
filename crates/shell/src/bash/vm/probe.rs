@@ -387,7 +387,7 @@ pub fn perform(
 			let handle = input_handle(k, vp, *fd);
 			ProbeResult::Ok(handle.is_open() && handle.poll_read(&mut tcx, &mut []).is_ready())
 		},
-		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, .. } => {
+		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
 			let handle = input_handle(k, vp, *fd);
 			let seekable = handle.kind() == Some(FileKind::Regular);
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
@@ -398,6 +398,23 @@ pub fn perform(
 				&& k.engine.config().platform == Platform::Windows;
 			let squeeze_nul = *squeeze_nul && *delim != Some(0);
 			let limit = k.engine.config().input_limit;
+			// The parts of one read share the bound: what the earlier parts
+			// kept leaves less room for this one.
+			let room = if *span_parts {
+				let earlier: usize = sc
+					.probes()
+					.iter()
+					.filter_map(|(p, r)| match (p, r) {
+						(Probe::Input { span_parts: true, .. }, ProbeResult::Input { data, .. }) => {
+							Some(data.len())
+						},
+						_ => None,
+					})
+					.sum();
+				limit.saturating_sub(earlier)
+			} else {
+				limit
+			};
 			// A kept deadline is checked before the turn's first read; a new
 			// one only once a read would wait, so a zero timeout still takes
 			// input that is there. A timer is armed only for a read that waits.
@@ -488,7 +505,7 @@ pub fn perform(
 						if squeeze_nul {
 							squeeze_nul_runs(input, start);
 						}
-						if input.len() > limit {
+						if input.len() > room {
 							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
 						}
 					},
