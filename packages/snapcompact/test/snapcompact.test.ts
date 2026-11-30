@@ -874,7 +874,6 @@ describe("compact", () => {
 		expect(archive.textTail).toContain("\u{378} tail");
 	});
 
-
 	it("re-renders later compactions from the kept source text, keeping the original head", async () => {
 		const first = await compactWith([user(`ORIGINAL BEGINNING SENTINEL. ${"A long first turn. ".repeat(600)}`)], {
 			maxFrames: 5,

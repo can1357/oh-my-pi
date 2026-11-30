@@ -1264,7 +1264,8 @@ export function followMCPTools(
 	let opened: boolean;
 	if (grants) {
 		opened = mcpManager.openToolScope(scope, null);
-		mcpManager.grantToolScope(scope, grants);
+		// A view another holder opened keeps only its own grants.
+		if (opened) mcpManager.grantToolScope(scope, grants);
 	} else {
 		opened = mcpManager.openToolScope(scope, view.seed);
 	}
