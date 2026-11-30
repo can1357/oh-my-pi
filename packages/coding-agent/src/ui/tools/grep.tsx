@@ -166,6 +166,8 @@ export type GrepTerm = {
 	readonly look: "grep";
 	/** Searched paths (`in src`), from the args. */
 	readonly scope?: string;
+	/** The file that owns a headerless result. */
+	readonly file?: string;
 	/** Output rows (detailed results: the grouped output; plain results: the non-empty lines). */
 	readonly output?: string;
 	/** The result carried match counts. */
@@ -231,6 +233,7 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 		const lines = text.split("\n");
 		const fileCount = details?.fileCount ?? 0;
 		const singleFile = scope !== undefined && fileCount === 1 && !lines.some(isGroupedHeader);
+		const file = details?.files?.length === 1 ? details.files[0] : singleFile ? details?.scopePath : undefined;
 		const counts = detailed
 			? singleFile
 				? countText(matchCount, "match")
@@ -247,7 +250,7 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 			body: [
 				groupedOutputNodes(lines, {
 					...(state.expanded ? {} : { maxFiles: COLLAPSED_FILES }),
-					...(details?.files?.length === 1 ? { file: details.files[0] } : {}),
+					file,
 				}),
 				<StatsFoot
 					notes={[hidden > 0 ? countText(hidden, "more file", "more files") : undefined, ...footNotes]}
@@ -255,7 +258,7 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 				/>,
 			],
 			term: detailed
-				? term(args, { output: text, detailed, matchCount, notes: rowNotes, ...resultLinks(args, details) })
+				? term(args, { output: text, file, detailed, matchCount, notes: rowNotes, ...resultLinks(args, details) })
 				: term(args, { output: text, ...resultLinks(args, details) }),
 		};
 	},
