@@ -195,7 +195,7 @@ function caretRows(
 		const ch = grapheme?.segment ?? " ";
 		return `${part(row.start, start)}${theme.style("inverse", ch)}${grapheme ? part(start + ch.length, row.textEnd) : ""}`;
 	});
-	return { rows, caret: { row: caretRow, col: columnOf(flat, layout[caretRow]!, start) } };
+	return { rows, caret: { row: caretRow, col: caretColumn(flat, layout[caretRow]!, at) } };
 }
 
 /** Cells before the caret cell: a caret inside a grapheme (a ZWJ sequence, a combining mark) is drawn on its start. */
