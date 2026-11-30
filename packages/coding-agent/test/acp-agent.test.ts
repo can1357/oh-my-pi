@@ -856,14 +856,14 @@ describe("ACP agent", () => {
 		expect(text).not.toMatch(/Plan refinement requested/);
 	});
 
-	it("plan-proposal refusal does not tell the agent to wait for a Default switch", async () => {
+	it("plan-proposal refusal on a client without form gives a way forward through the Default mode switch", async () => {
 		const { session, writePlan } = await openPlanSession({ clientCapabilities: {} });
 		await writePlan("words-counter-plan.md");
 		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
 
-		// The refusal is the agent's only instruction on this client; it must not send the agent
-		// to ask for a mode switch, which the plan-mode prompt forbids (approval only through propose).
-		expect(text).not.toMatch(/Default/);
+		// The refusal is the agent's only instruction on this client. The client can still present
+		// its mode selector (session/set_mode), so the refusal names that path instead of a retry.
+		expect(text).toMatch(/switch the session to Default mode/);
 	});
 
 	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
