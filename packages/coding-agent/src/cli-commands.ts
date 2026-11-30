@@ -110,6 +110,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.configHelp,
 	},
 	{
+		name: "debug",
+		load: () => import("./commands/debug").then(m => m.default),
+		help: commandHelp.debugHelp,
+	},
+	{
 		name: "dry-balance",
 		load: () => import("./commands/dry-balance").then(m => m.default),
 		help: commandHelp.dryBalanceHelp,
@@ -174,6 +179,11 @@ export const commands: CommandEntry[] = [
 		name: "models",
 		load: () => import("./commands/models").then(m => m.default),
 		help: commandHelp.modelsHelp,
+	},
+	{
+		name: "mv",
+		load: () => import("./commands/mv").then(m => m.default),
+		help: commandHelp.mvHelp,
 	},
 	{
 		name: "plugin",

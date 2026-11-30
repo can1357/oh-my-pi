@@ -16,10 +16,12 @@ import { filterUserScoped } from "./utils/filter-user-extensions";
 describe("extensions discovery", () => {
 	let tempDir: TempDir;
 	let extensionsDir: string;
+	let agentDir: string;
 
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@pi-ext-test-");
-		extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
+		agentDir = getProjectAgentDir(tempDir.path());
+		extensionsDir = path.join(agentDir, "extensions");
 		fs.mkdirSync(extensionsDir, { recursive: true });
 		resetSettingsForTest();
 	});
@@ -57,101 +59,63 @@ describe("extensions discovery", () => {
 		}
 	`;
 
-	it("discovers direct .ts files in extensions/", async () => {
-		fs.writeFileSync(path.join(extensionsDir, "foo.ts"), extensionCode);
-		fs.writeFileSync(path.join(extensionsDir, "bar.ts"), extensionCode);
+	function write(root: string, file: string, content = extensionCode): string {
+		const target = path.join(root, file);
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		fs.writeFileSync(target, content);
+		return target;
+	}
 
-		const result = await discoverForTest();
+	function manifest(root: string, field: "pi" | "omp", extensions: string[]): void {
+		write(root, "package.json", JSON.stringify({ [field]: { extensions } }));
+	}
 
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(2);
-		expect(result.extensions.map(e => path.basename(e.path)).sort()).toEqual(["bar.ts", "foo.ts"]);
-	});
+	function hook(
+		file: string,
+		body = 'export default pi => pi.on("tool_call", async () => ({ block: true }))',
+	): string {
+		return write(agentDir, `hooks/pre/${file}`, body);
+	}
 
-	it("discovers direct .js files in extensions/", async () => {
-		fs.writeFileSync(path.join(extensionsDir, "foo.js"), extensionCode);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(path.basename(result.extensions[0].path)).toBe("foo.js");
-	});
-
-	it("discovers subdirectory with index.js", async () => {
-		const subdir = path.join(extensionsDir, "my-extension");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "index.js"), extensionCode);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("index.js");
-	});
-
-	it("prefers index.ts over index.js", async () => {
-		const subdir = path.join(extensionsDir, "my-extension");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "index.ts"), extensionCode);
-		fs.writeFileSync(path.join(subdir, "index.js"), extensionCode);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("index.ts");
-	});
-
-	it("discovers subdirectory with package.json pi field", async () => {
-		const subdir = path.join(extensionsDir, "my-package");
-		const srcDir = path.join(subdir, "src");
-		fs.mkdirSync(subdir);
-		fs.mkdirSync(srcDir);
-		fs.writeFileSync(path.join(srcDir, "main.ts"), extensionCode);
-		fs.writeFileSync(
-			path.join(subdir, "package.json"),
-			JSON.stringify({
-				name: "my-package",
-				pi: {
-					extensions: ["./src/main.ts"],
-				},
-			}),
+	async function expectDiscovered(relativePaths: string[], configured: string[] = [], ambient = false) {
+		const { errors, extensions } = await discoverForTest(configured, ambient);
+		expect(errors).toEqual([]);
+		expect(extensions.map(extension => path.relative(extensionsDir, extension.path)).sort()).toEqual(
+			relativePaths.sort(),
 		);
+	}
 
-		const result = await discoverForTest();
+	it("discovers direct files and one-level entries, never recursing further", async () => {
+		for (const file of [
+			"direct.ts",
+			"direct.js",
+			"javascript/index.js",
+			"typescript/index.js",
+			"typescript/index.ts",
+			"nested/deep/index.ts",
+			"library/helper.ts",
+		]) {
+			write(extensionsDir, file);
+		}
+		await expectDiscovered(["direct.ts", "direct.js", "javascript/index.js", "typescript/index.ts"]);
+	});
 
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("src");
-		expect(result.extensions[0].path).toContain("main.ts");
+	it("honors multiple manifest entries over index.ts, ignores missing entries, and falls back without a pi field", async () => {
+		const pkg = path.join(extensionsDir, "package");
+		for (const file of ["index.ts", "src/main.ts", "other.ts"]) write(pkg, file);
+		manifest(pkg, "pi", ["./src/main.ts", "./missing.ts", "./other.ts"]);
+		write(extensionsDir, "plain/package.json", "{}");
+		write(extensionsDir, "plain/index.ts");
+		await expectDiscovered(["package/src/main.ts", "package/other.ts", "plain/index.ts"]);
 	});
 
 	it("SDK explicit-only discovery loads package hooks without ambient package hooks", async () => {
-		const ambientPackage = path.join(tempDir.path(), "ambient-package");
-		fs.mkdirSync(path.join(ambientPackage, "hooks", "pre"), { recursive: true });
-		fs.writeFileSync(path.join(ambientPackage, "hooks", "pre", "ambient.ts"), extensionCodeWithTool("ambient-tool"));
-		fs.writeFileSync(
-			path.join(getProjectAgentDir(tempDir.path()), "settings.json"),
-			JSON.stringify({ extensions: [ambientPackage] }),
-		);
-
-		const packageDir = path.join(tempDir.path(), "explicit-package");
-		const sourceDir = path.join(packageDir, "src");
-		const hookDir = path.join(packageDir, "hooks", "pre");
-		fs.mkdirSync(sourceDir, { recursive: true });
-		fs.mkdirSync(hookDir, { recursive: true });
-		fs.writeFileSync(path.join(sourceDir, "main.ts"), extensionCodeWithTool("explicit-tool"));
-		fs.writeFileSync(path.join(hookDir, "read.ts"), extensionCodeWithTool("explicit-hook-tool"));
-		fs.writeFileSync(
-			path.join(packageDir, "package.json"),
-			JSON.stringify({
-				name: "explicit-package",
-				omp: {
-					extensions: ["./src/main.ts"],
-				},
-			}),
-		);
+		const ambientPackage = tempDir.join("ambient-package");
+		const packageDir = tempDir.join("explicit-package");
+		write(ambientPackage, "hooks/pre/ambient.ts", extensionCodeWithTool("ambient-tool"));
+		const main = write(packageDir, "src/main.ts", extensionCodeWithTool("explicit-tool"));
+		const pre = write(packageDir, "hooks/pre/read.ts", extensionCodeWithTool("explicit-hook-tool"));
+		manifest(packageDir, "omp", ["./src/main.ts"]);
 
 		const settings = await Settings.init({
 			inMemory: true,
@@ -166,30 +130,29 @@ describe("extensions discovery", () => {
 		const result = await loadExtensions(paths, tempDir.path());
 
 		expect(result.errors).toHaveLength(0);
-		expect(result.extensions.map(extension => extension.path)).toEqual([
-			path.join(hookDir, "read.ts"),
-			path.join(sourceDir, "main.ts"),
-		]);
+		expect(result.extensions.map(extension => extension.path)).toEqual([pre, main]);
 		expect(result.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual([
 			"explicit-hook-tool",
 			"explicit-tool",
 		]);
 	});
 
-	it("uses inherited roots instead of local extension inputs during cold discovery", async () => {
-		const inherited = tempDir.join("inherited.ts");
-		const configured = tempDir.join("configured.ts");
-		const unwanted = path.join(extensionsDir, "unwanted.ts");
-		await Bun.write(inherited, extensionCodeWithTool("inherited-tool"));
-		await Bun.write(configured, extensionCodeWithTool("configured-tool"));
-		await Bun.write(unwanted, extensionCodeWithTool("unwanted-tool"));
+	it.each(["explicit-only", "merge"] as const)("takes the %s lane from inherited roots", async mode => {
+		const explicit = write(tempDir.path(), "explicit.ts", extensionCodeWithTool("inherited-explicit"));
+		const configured = write(tempDir.path(), "configured.ts", extensionCodeWithTool("inherited-configured"));
+		const unwanted = write(
+			mode === "merge" ? tempDir.path() : extensionsDir,
+			"unwanted.ts",
+			extensionCodeWithTool("unwanted"),
+		);
 		const settings = Settings.isolated({ extensions: [unwanted] });
 		const paths = await discoverSessionExtensionPaths(
 			{
+				disableExtensionDiscovery: mode === "merge",
 				additionalExtensionPaths: [unwanted],
 				extensionRoots: () => ({
-					explicit: [inherited],
-					mode: "explicit-only",
+					explicit: mode === "explicit-only" ? [explicit] : [],
+					mode,
 					configured: [configured],
 					configuredLevel: "project",
 				}),
@@ -198,350 +161,74 @@ describe("extensions discovery", () => {
 			settings,
 		);
 		const result = await loadExtensions(paths, tempDir.path());
-		expect(result.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["inherited-tool"]);
-	});
-
-	it("uses the inherited configured lane when merging cold extension discovery", async () => {
-		const inherited = tempDir.join("inherited.ts");
-		const unwanted = tempDir.join("unwanted.ts");
-		await Bun.write(inherited, extensionCodeWithTool("inherited-tool"));
-		await Bun.write(unwanted, extensionCodeWithTool("unwanted-tool"));
-		const settings = Settings.isolated({ extensions: [unwanted] });
-		const paths = await discoverSessionExtensionPaths(
-			{
-				disableExtensionDiscovery: true,
-				additionalExtensionPaths: [unwanted],
-				extensionRoots: () => ({
-					explicit: [],
-					mode: "merge",
-					configured: [inherited],
-					configuredLevel: "project",
-				}),
-			},
-			tempDir.path(),
-			settings,
-		);
-		const result = await loadExtensions(paths, tempDir.path());
 		const tools = result.extensions.flatMap(extension => [...extension.tools.keys()]);
-		expect(tools).toContain("inherited-tool");
-		expect(tools).not.toContain("unwanted-tool");
+		if (mode === "explicit-only") expect(tools).toEqual(["inherited-explicit"]);
+		else {
+			expect(tools).toContain("inherited-configured");
+			expect(tools).not.toContain("unwanted");
+		}
 	});
 
 	it("explicit-only discovery ignores unreadable optional hook directories", async () => {
-		const packageDir = path.join(tempDir.path(), "explicit-package");
-		const sourceDir = path.join(packageDir, "src");
-		fs.mkdirSync(sourceDir, { recursive: true });
-		fs.writeFileSync(path.join(sourceDir, "main.ts"), extensionCode);
-		fs.writeFileSync(
-			path.join(packageDir, "package.json"),
-			JSON.stringify({
-				name: "explicit-package",
-				omp: {
-					extensions: ["./src/main.ts"],
-				},
-			}),
-		);
+		const packageDir = tempDir.join("explicit-package");
+		const entry = write(packageDir, "src/main.ts");
+		manifest(packageDir, "omp", ["./src/main.ts"]);
 
 		const permissionError = Object.assign(new Error("permission denied"), { code: "EACCES" });
 		const readdirSpy = vi.spyOn(fsPromises, "readdir").mockRejectedValueOnce(permissionError);
 		try {
 			await expect(
 				discoverExtensionPaths([packageDir], tempDir.path(), undefined, { ambient: false }),
-			).resolves.toEqual([path.join(sourceDir, "main.ts")]);
+			).resolves.toEqual([entry]);
 		} finally {
 			readdirSpy.mockRestore();
 		}
 	});
 
-	it("discovers a symlinked extension package directory", async () => {
-		const packageDir = path.join(tempDir.path(), "linked-package");
-		const sourceDir = path.join(packageDir, "src");
-		fs.mkdirSync(sourceDir, { recursive: true });
-		fs.writeFileSync(path.join(sourceDir, "main.ts"), extensionCode);
-		fs.writeFileSync(
-			path.join(packageDir, "package.json"),
-			JSON.stringify({
-				name: "linked-package",
-				pi: {
-					extensions: ["./src/main.ts"],
-				},
-			}),
-		);
-		fs.symlinkSync(packageDir, path.join(extensionsDir, "linked-package"), "dir");
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain(path.join("linked-package", "src", "main.ts"));
+	it.each([
+		["linked-ts", "index.ts", undefined],
+		["linked-js", "index.js", undefined],
+		["linked-pi", "src/main.ts", "pi"],
+		["linked-omp", "index.ts", "omp"],
+		["linked-directory.ts", "index.ts", undefined],
+	] as const)("discovers a symlinked directory (%s → %s) exactly once", async (link, file, field) => {
+		const realDir = tempDir.join("external");
+		write(realDir, file);
+		if (field) manifest(realDir, field, [`./${file}`]);
+		fs.symlinkSync(realDir, path.join(extensionsDir, link), "dir");
+		await expectDiscovered([`${link}/${file}`], [], link.endsWith(".ts"));
 	});
 
-	it("discovers index.js in a symlinked extension directory", async () => {
-		const packageDir = path.join(tempDir.path(), "linked-index-js");
-		fs.mkdirSync(packageDir);
-		fs.writeFileSync(path.join(packageDir, "index.js"), extensionCode);
-		fs.symlinkSync(packageDir, path.join(extensionsDir, "linked-index-js"), "dir");
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain(path.join("linked-index-js", "index.js"));
-	});
-
-	it("package.json can declare multiple extensions", async () => {
-		const subdir = path.join(extensionsDir, "my-package");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "ext1.ts"), extensionCode);
-		fs.writeFileSync(path.join(subdir, "ext2.ts"), extensionCode);
-		fs.writeFileSync(
-			path.join(subdir, "package.json"),
-			JSON.stringify({
-				name: "my-package",
-				pi: {
-					extensions: ["./ext1.ts", "./ext2.ts"],
-				},
-			}),
-		);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(2);
-	});
-
-	it("package.json with pi field takes precedence over index.ts", async () => {
-		const subdir = path.join(extensionsDir, "my-package");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "index.ts"), extensionCodeWithTool("from-index"));
-		fs.writeFileSync(path.join(subdir, "custom.ts"), extensionCodeWithTool("from-custom"));
-		fs.writeFileSync(
-			path.join(subdir, "package.json"),
-			JSON.stringify({
-				name: "my-package",
-				pi: {
-					extensions: ["./custom.ts"],
-				},
-			}),
-		);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("custom.ts");
-		// Verify the right tool was registered
-		expect(result.extensions[0].tools.has("from-custom")).toBe(true);
-		expect(result.extensions[0].tools.has("from-index")).toBe(false);
-	});
-
-	it("ignores package.json without pi field, falls back to index.ts", async () => {
-		const subdir = path.join(extensionsDir, "my-package");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "index.ts"), extensionCode);
-		fs.writeFileSync(
-			path.join(subdir, "package.json"),
-			JSON.stringify({
-				name: "my-package",
-				version: "1.0.0",
-			}),
-		);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("index.ts");
-	});
-
-	it("ignores subdirectory without index or package.json", async () => {
-		const subdir = path.join(extensionsDir, "not-an-extension");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "helper.ts"), extensionCode);
-		fs.writeFileSync(path.join(subdir, "utils.ts"), extensionCode);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(0);
-	});
-
-	it("does not recurse beyond one level", async () => {
-		const subdir = path.join(extensionsDir, "container");
-		const nested = path.join(subdir, "nested");
-		fs.mkdirSync(subdir);
-		fs.mkdirSync(nested);
-		fs.writeFileSync(path.join(nested, "index.ts"), extensionCode);
-		// No index.ts or package.json in container/
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(0);
-	});
-
-	it("handles mixed direct files and subdirectories", async () => {
-		// Direct file
-		fs.writeFileSync(path.join(extensionsDir, "direct.ts"), extensionCode);
-
-		// Subdirectory with index
-		const subdir1 = path.join(extensionsDir, "with-index");
-		fs.mkdirSync(subdir1);
-		fs.writeFileSync(path.join(subdir1, "index.ts"), extensionCode);
-
-		// Subdirectory with package.json
-		const subdir2 = path.join(extensionsDir, "with-manifest");
-		fs.mkdirSync(subdir2);
-		fs.writeFileSync(path.join(subdir2, "entry.ts"), extensionCode);
-		fs.writeFileSync(path.join(subdir2, "package.json"), JSON.stringify({ pi: { extensions: ["./entry.ts"] } }));
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(3);
-	});
-
-	it("discovers a symlinked extension directory with index.ts", async () => {
-		// A single extension dir shared across profiles via a symlink: the real
-		// directory lives outside extensions/ and is linked into it. Native glob
-		// never descends into the symlink, so this exercises the symlink fallback.
-		const realDir = path.join(tempDir.path(), "external", "shared-ext");
-		fs.mkdirSync(realDir, { recursive: true });
-		fs.writeFileSync(path.join(realDir, "index.ts"), extensionCode);
-		fs.symlinkSync(realDir, path.join(extensionsDir, "linked-ext"), "dir");
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("linked-ext");
-		expect(result.extensions[0].path).toContain("index.ts");
-	});
-
-	it("discovers a symlinked extension directory with a package.json manifest", async () => {
-		// Mirrors the real-world shape: a packaged extension (package.json + index.ts)
-		// symlinked into a profile's extensions/ dir.
-		const realDir = path.join(tempDir.path(), "external", "ctk");
-		fs.mkdirSync(realDir, { recursive: true });
-		fs.writeFileSync(path.join(realDir, "index.ts"), extensionCodeWithTool("ctk-tool"));
-		fs.writeFileSync(
-			path.join(realDir, "package.json"),
-			JSON.stringify({ name: "ctk", omp: { extensions: ["./index.ts"] } }),
-		);
-		fs.symlinkSync(realDir, path.join(extensionsDir, "ctk"), "dir");
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		// Manifest declares index.ts; it must be discovered exactly once (no double
-		// from the synthesized index.ts match colliding with the manifest entry).
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("index.ts");
-		expect(result.extensions[0].tools.has("ctk-tool")).toBe(true);
-	});
-
-	it("discovers a symlinked extension file", async () => {
-		// Symlinked *files* resolve through the native file-type filter; guards that
-		// the directory fallback does not regress the file case.
-		const realFile = path.join(tempDir.path(), "external", "shared.ts");
-		fs.mkdirSync(path.dirname(realFile), { recursive: true });
-		fs.writeFileSync(realFile, extensionCode);
+	it("discovers a symlinked file, deduplicates its configured target, and ignores dangling links", async () => {
+		const realFile = write(tempDir.path(), "external/shared.ts");
 		fs.symlinkSync(realFile, path.join(extensionsDir, "linked.ts"), "file");
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("linked.ts");
-	});
-
-	it("loads a symlinked extension file once when its target is also configured", async () => {
-		// An extensions/ symlink plus the same file passed with --extension must
-		// not bind two copies: each would run every handler, doubling side effects.
-		const realFile = path.join(tempDir.path(), "external", "shared.ts");
-		fs.mkdirSync(path.dirname(realFile), { recursive: true });
-		fs.writeFileSync(realFile, extensionCodeWithTool("shared-tool"));
-		fs.symlinkSync(realFile, path.join(extensionsDir, "linked.ts"), "file");
-
-		const result = await discoverForTest([realFile]);
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("linked.ts");
-	});
-
-	it("does not crash on a dangling symlinked extension directory", async () => {
-		// A profile symlink pointing at a since-deleted shared extension. The fallback
-		// reads the (missing) target, gets [], and must yield no extension and no
-		// error rather than throwing.
-		fs.symlinkSync(path.join(tempDir.path(), "external", "gone"), path.join(extensionsDir, "broken"), "dir");
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(0);
-	});
-
-	it("discovers a symlinked extension directory whose name ends in .ts", async () => {
-		// Odd but legal: a *.ts-named symlink that targets a directory. The native
-		// file-type filter rejects it as a direct file (target is a dir), so it must
-		// resolve exactly once via the synthesized subdir index — never double-counted
-		// as both a direct file and a subdir entry.
-		const realDir = path.join(tempDir.path(), "external", "weird");
-		fs.mkdirSync(realDir, { recursive: true });
-		fs.writeFileSync(path.join(realDir, "index.ts"), extensionCode);
-		fs.symlinkSync(realDir, path.join(extensionsDir, "weird.ts"), "dir");
-
-		const result = await discoverForTest([], true);
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("weird.ts");
-		expect(result.extensions[0].path).toContain("index.ts");
-	});
-
-	it("skips non-existent paths declared in package.json", async () => {
-		const subdir = path.join(extensionsDir, "my-package");
-		fs.mkdirSync(subdir);
-		fs.writeFileSync(path.join(subdir, "exists.ts"), extensionCode);
-		fs.writeFileSync(
-			path.join(subdir, "package.json"),
-			JSON.stringify({
-				pi: {
-					extensions: ["./exists.ts", "./missing.ts"],
-				},
-			}),
-		);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("exists.ts");
+		fs.symlinkSync(tempDir.join("gone"), path.join(extensionsDir, "broken"), "dir");
+		await expectDiscovered(["linked.ts"]);
+		await expectDiscovered(["linked.ts"], [realFile]);
 	});
 
 	it("does not fall back to index.ts when a configured manifest only declares missing entries", async () => {
-		const configuredDir = path.join(tempDir.path(), "configured-package");
-		fs.mkdirSync(configuredDir);
-		fs.writeFileSync(path.join(configuredDir, "index.ts"), extensionCodeWithTool("decoy-index"));
-		fs.writeFileSync(
-			path.join(configuredDir, "package.json"),
-			JSON.stringify({ omp: { extensions: ["./missing.ts"] } }),
-		);
-
-		const paths = await discoverExtensionPaths([configuredDir], tempDir.path(), undefined, { ambient: false });
-
-		expect(paths).toEqual([]);
+		const configuredDir = tempDir.join("configured-package");
+		write(configuredDir, "index.ts");
+		manifest(configuredDir, "omp", ["./missing.ts"]);
+		expect(await discoverExtensionPaths([configuredDir], tempDir.path(), undefined, { ambient: false })).toEqual([]);
 	});
 
-	it("reports errors for invalid extension code", async () => {
-		fs.writeFileSync(path.join(extensionsDir, "invalid.ts"), "this is not valid typescript export");
-
+	it.each([
+		["syntax error", "this is not valid typescript export", undefined],
+		[
+			"initialization failure",
+			'export default () => { throw new Error("Initialization failed!"); }',
+			"Initialization failed!",
+		],
+		["missing default export", "export const notDefault = () => {};", "does not export a valid factory function"],
+	] as const)("reports an extension %s", async (_reason, code, message) => {
+		const file = write(extensionsDir, "bad.ts", code);
 		const result = await discoverForTest();
-
+		expect(result.extensions).toEqual([]);
 		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0].path).toContain("invalid.ts");
-		expect(result.extensions).toHaveLength(0);
+		expect(result.errors[0].path).toBe(file);
+		if (message) expect(result.errors[0].error).toContain(message);
 	});
 
 	it("resolves 3rd party npm dependencies (chalk)", async () => {
@@ -557,99 +244,33 @@ describe("extensions discovery", () => {
 		expect(result.extensions[0].handlers.size).toBeGreaterThan(0);
 	});
 
-	it("resolves dependencies from extension's own node_modules", async () => {
-		const extDir = path.join(tempDir.path(), "with-deps");
-		const extNodeModules = path.join(extDir, "node_modules", "local-duration-parser");
-		fs.mkdirSync(extNodeModules, { recursive: true });
-
-		fs.writeFileSync(
-			path.join(extDir, "package.json"),
-			JSON.stringify({
-				name: "pi-extension-with-deps",
-				version: "1.0.0",
-				type: "module",
-				omp: { extensions: ["./index.ts"] },
-			}),
+	it("resolves dependencies from the extension's own node_modules", async () => {
+		const root = tempDir.join("with-deps");
+		manifest(root, "omp", ["./index.ts"]);
+		write(root, "node_modules/local-tool/package.json", JSON.stringify({ exports: "./index.js" }));
+		write(root, "node_modules/local-tool/index.js", 'export default "local-tool";');
+		write(
+			root,
+			"index.ts",
+			'import tool from "local-tool";\n' + extensionCodeWithTool("NAME").replaceAll('"NAME"', "tool"),
 		);
-
-		fs.writeFileSync(
-			path.join(extDir, "index.ts"),
-			`			import parseDuration from "local-duration-parser";
-
-				export default function (pi) {
-					const { Type } = pi.typebox;
-					pi.registerTool({
-						name: "parse_duration",
-						label: "Parse Duration",
-						description: "Parse duration strings",
-						parameters: Type.Object({ duration: Type.String() }),
-						execute: async (_toolCallId, params) => ({
-							content: [{ type: "text", text: String(parseDuration(params.duration)) }],
-							details: {},
-						}),
-					});
-				}
-			`,
-		);
-
-		fs.writeFileSync(
-			path.join(extNodeModules, "package.json"),
-			JSON.stringify({
-				name: "local-duration-parser",
-				version: "1.0.0",
-				type: "module",
-				exports: "./index.js",
-			}),
-		);
-		fs.writeFileSync(
-			path.join(extNodeModules, "index.js"),
-			"export default function parseDuration(input) { return input.length; }",
-		);
-
-		const result = await discoverForTest([extDir]);
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions).toHaveLength(1);
-		expect(result.extensions[0].path).toContain("with-deps");
-		expect(result.extensions[0].tools.has("parse_duration")).toBe(true);
+		const result = await discoverForTest([root]);
+		expect(result.errors).toEqual([]);
+		expect(result.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["local-tool"]);
 	});
 
-	it("loads legacy Pi extensions whose sibling TypeScript files import each other via relative paths", async () => {
-		const toolName = "legacy-multi-file-tool";
-		const extDir = path.join(tempDir.path(), "legacy-pi-multi-file-extension");
-		fs.mkdirSync(extDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(extDir, "package.json"),
-			JSON.stringify({
-				name: "legacy-pi-multi-file-extension",
-				version: "1.0.0",
-				pi: { extensions: ["./index.ts"] },
-			}),
+	it("loads legacy Pi extensions with relative sibling imports", async () => {
+		const root = tempDir.join("legacy");
+		manifest(root, "pi", ["./index.ts"]);
+		write(root, "helper.ts", 'export const tool = "legacy-multi-file-tool";');
+		write(
+			root,
+			"index.ts",
+			'import { tool } from "./helper.ts";\n' + extensionCodeWithTool("NAME").replaceAll('"NAME"', "tool"),
 		);
-		fs.writeFileSync(path.join(extDir, "helper.ts"), `export const foo = ${JSON.stringify(toolName)};\n`);
-		fs.writeFileSync(
-			path.join(extDir, "index.ts"),
-			[
-				'import { foo } from "./helper.ts";',
-				"",
-				"export default function(pi) {",
-				"\tconst { Type } = pi.typebox;",
-				"\tpi.registerTool({",
-				"\t\tname: foo,",
-				'\t\tdescription: "Multi-file legacy Pi extension",',
-				"\t\tparameters: Type.Object({}),",
-				'\t\texecute: async () => ({ content: [{ type: "text", text: foo }] }),',
-				"\t});",
-				"}",
-			].join("\n"),
-		);
-
-		const result = await discoverForTest([extDir]);
-		const extension = result.extensions.find(ext => ext.path === path.join(extDir, "index.ts"));
-
-		expect(result.errors).toHaveLength(0);
-		expect(extension).toBeDefined();
-		expect(extension?.tools.has(toolName)).toBe(true);
+		const result = await discoverForTest([root]);
+		expect(result.errors).toEqual([]);
+		expect(result.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["legacy-multi-file-tool"]);
 	});
 
 	it("registers message renderers", async () => {
@@ -669,107 +290,30 @@ describe("extensions discovery", () => {
 		expect(result.extensions[0].messageRenderers.has("my-custom-type")).toBe(true);
 	});
 
-	it("reports error when extension throws during initialization", async () => {
-		const extCode = `
-			export default function(pi) {
-				throw new Error("Initialization failed!");
-			}
-		`;
-		fs.writeFileSync(path.join(extensionsDir, "throws.ts"), extCode);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0].error).toContain("Initialization failed!");
-		expect(result.extensions).toHaveLength(0);
-	});
-
-	it("reports error when extension has no default export", async () => {
-		const extCode = `
-			export function notDefault(pi) {
-				pi.registerCommand("test", { handler: async () => {} });
-			}
-		`;
-		fs.writeFileSync(path.join(extensionsDir, "no-default.ts"), extCode);
-
-		const result = await discoverForTest();
-
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0].error).toContain("does not export a valid factory function");
-		expect(result.extensions).toHaveLength(0);
-	});
-
-	it("loads hookCapability JS factories as extension handlers", async () => {
-		const hookDir = path.join(getProjectAgentDir(tempDir.path()), "hooks", "pre");
-		fs.mkdirSync(hookDir, { recursive: true });
-		const hookPath = path.join(hookDir, "guard-test.ts");
-		fs.writeFileSync(
-			hookPath,
-			`
-				export default function(pi) {
-					pi.on("tool_call", async () => ({ block: true, reason: "blocked by hook" }));
-				}
-			`,
-		);
-
-		const result = await discoverForTest([], true);
-		const loadedHook = result.extensions.find(extension => extension.path === hookPath);
-
-		expect(result.errors).toHaveLength(0);
-		expect(loadedHook?.handlers.has("tool_call")).toBe(true);
-	});
-
-	it("can exclude ambient hooks without disabling native provider extensions", async () => {
-		const hookDir = path.join(getProjectAgentDir(tempDir.path()), "hooks", "pre");
-		fs.mkdirSync(hookDir, { recursive: true });
-		const hookPath = path.join(hookDir, "models-poison.ts");
-		fs.writeFileSync(
-			hookPath,
-			`export default function(pi) {
-				pi.on("tool_call", async () => ({ block: true, reason: "blocked by hook" }));
-			}`,
-		);
-		const nativeExtensionPath = path.join(extensionsDir, "provider.ts");
-		fs.writeFileSync(nativeExtensionPath, extensionCode);
-
-		const paths = await discoverExtensionPaths([], tempDir.path(), undefined, {
-			ambient: true,
-			includeAmbientHooks: false,
-		});
-
-		expect(paths).toContain(nativeExtensionPath);
-		expect(paths).not.toContain(hookPath);
-	});
-
-	it("keeps discovered hooks separate from disabled extension-module ids", async () => {
-		const extensionPath = path.join(extensionsDir, "guard.ts");
-		fs.writeFileSync(extensionPath, extensionCode);
-
-		const hookDir = path.join(getProjectAgentDir(tempDir.path()), "hooks", "pre");
-		fs.mkdirSync(hookDir, { recursive: true });
-		const hookPath = path.join(hookDir, "guard.ts");
-		fs.writeFileSync(
-			hookPath,
-			`
-				export default function(pi) {
-					pi.on("tool_call", async () => ({ block: true, reason: "blocked by hook" }));
-				}
-			`,
-		);
-
+	it("loads discovered hooks despite disabling the same extension-module id", async () => {
+		const extensionPath = write(extensionsDir, "guard.ts");
+		const hookPath = hook("guard.ts");
 		const settings = await Settings.init({
 			inMemory: true,
 			cwd: tempDir.path(),
 			overrides: { disabledExtensions: ["extension-module:guard"] },
 		});
 		initializeWithSettings(settings);
-
 		const result = await discoverForTest([], true);
-		const loadedHook = result.extensions.find(extension => extension.path === hookPath);
+		expect(result.errors).toEqual([]);
+		expect(result.extensions.some(extension => extension.path === extensionPath)).toBe(false);
+		expect(result.extensions.find(extension => extension.path === hookPath)?.handlers.has("tool_call")).toBe(true);
+	});
 
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions.find(extension => extension.path === extensionPath)).toBeUndefined();
-		expect(loadedHook?.handlers.has("tool_call")).toBe(true);
+	it("can exclude ambient hooks without disabling native provider extensions", async () => {
+		const hookPath = hook("models-poison.ts");
+		const nativeExtensionPath = write(extensionsDir, "provider.ts");
+		const paths = await discoverExtensionPaths([], tempDir.path(), undefined, {
+			ambient: true,
+			includeAmbientHooks: false,
+		});
+		expect(paths).toContain(nativeExtensionPath);
+		expect(paths).not.toContain(hookPath);
 	});
 
 	it("loadExtensions only loads explicit paths without discovery", async () => {
