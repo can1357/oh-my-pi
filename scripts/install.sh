@@ -506,36 +506,6 @@ resolve_override_dir() {
     esac
 }
 
-# Remove only omp-owned contents of an explicit OMP_LOGS_DIR (kind logs) or
-# OMP_RUN_DIR (kind run) directory $1: the value may name a shared location
-# (OMP_LOGS_DIR=~/logs), so the directory itself is never removed. Anything
-# omp did not create is left in place with a notice.
-purge_override_contents() {
-    dir="$1"
-    kind="$2"
-    if [ "$kind" = "logs" ]; then
-        # Rotating omp logs, native crash reports, and HTTP debug dumps.
-        for f in "$dir"/omp.*.log "$dir"/native-*.log; do
-            path_exists "$f" || continue
-            remove_path "$f"
-        done
-        if [ -d "$dir/http-400-requests" ]; then
-            remove_path "$dir/http-400-requests"
-        fi
-    else
-        for sub in daemon daemons session-owners collab-hosts; do
-            if path_exists "$dir/$sub"; then
-                remove_path "$dir/$sub"
-            fi
-        done
-    fi
-    if [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
-        echo "Kept $dir: it still holds files omp did not create"
-    else
-        echo "Emptied $dir of omp's files"
-    fi
-}
-
 # Remove what an update can leave beside launcher $1: omp's self-update
 # temporaries and backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch,
 # legacy <name>.bak and <name>.new) and this script's .omp.download.<pid>.
@@ -641,8 +611,8 @@ assert_safe_state_root() {
 # unset), and the runtime root ($XDG_RUNTIME_DIR/omp, else $TMPDIR/omp on
 # macOS). The union is purged: no precedence is evaluated here, so nothing
 # active is left behind. The explicit OMP_LOGS_DIR / OMP_RUN_DIR locations are
-# never deleted wholesale — they may point at shared directories — so only
-# omp-owned contents are removed there (see purge_override_contents).
+# removed outright only when omp-owned by name (basename `omp` or `oh-my-pi`);
+# anything else is printed and refused.
 remove_state() {
     set --
     state_root="$HOME/${PI_CONFIG_DIR:-.omp}"
@@ -674,14 +644,13 @@ remove_state() {
         assert_safe_state_root "$xdg_home/omp"
         set -- "$@" "$xdg_home/omp"
     done
-    # Explicit overrides may point at shared locations (OMP_LOGS_DIR=~/logs),
-    # so they are never deleted wholesale: only omp-owned contents go (see
-    # purge_override_contents), and a directory already covered by a root
-    # above needs no separate pass. Newline-separated "kind:dir" entries.
-    trim_list=""
-    for spec in "logs:${OMP_LOGS_DIR:-}" "run:${OMP_RUN_DIR:-}"; do
-        kind="${spec%%:*}"
-        extra_dir="$(resolve_override_dir "${spec#*:}")" || continue
+    # Explicit overrides are removed outright only when omp-owned by name
+    # (basename `omp` or `oh-my-pi`): anything else is printed and refused.
+    # A directory already covered by a root above needs no separate pass.
+    # Newline-separated entries.
+    refuse_list=""
+    for extra in "${OMP_LOGS_DIR:-}" "${OMP_RUN_DIR:-}"; do
+        extra_dir="$(resolve_override_dir "$extra")" || continue
         [ -d "$extra_dir" ] || continue
         for listed in "$@"; do
             [ "$extra_dir" = "$listed" ] && continue 2
@@ -689,11 +658,18 @@ remove_state() {
                 "$listed/"*) continue 2 ;;
             esac
         done
-        assert_safe_state_root "$extra_dir"
-        trim_list="${trim_list}${kind}:${extra_dir}
-"
+        base="${extra_dir%/}"
+        base="${base##*/}"
+        case "$base" in
+            omp|oh-my-pi)
+                assert_safe_state_root "$extra_dir"
+                set -- "$@" "$extra_dir" ;;
+            *)
+                refuse_list="${refuse_list}${extra_dir}
+" ;;
+        esac
     done
-    [ $# -gt 0 ] || [ -n "$trim_list" ] || return 0
+    [ $# -gt 0 ] || [ -n "$refuse_list" ] || return 0
 
     if [ -z "$PURGE" ]; then
         confirmed=""
@@ -702,10 +678,10 @@ remove_state() {
         if [ -t 0 ]; then
             echo ""
             echo "omp's state is stored in:"
-            printf '  %s\n' "$@"
-            printf '%s' "$trim_list" | while IFS= read -r item; do
+            if [ $# -gt 0 ]; then printf '  %s\n' "$@"; fi
+            printf '%s' "$refuse_list" | while IFS= read -r item; do
                 [ -n "$item" ] || continue
-                echo "  ${item#*:} (omp's files inside only)"
+                echo "  $item (not removed: OMP_* dir is not named 'omp' or 'oh-my-pi')"
             done
             echo "It holds your sessions, settings, credentials, caches and the git"
             echo "worktrees omp created, which may contain uncommitted work."
@@ -718,10 +694,10 @@ remove_state() {
         if [ -z "$confirmed" ]; then
             echo ""
             echo "Kept omp's state (sessions, settings, credentials, caches, worktrees):"
-            printf '  %s\n' "$@"
-            printf '%s' "$trim_list" | while IFS= read -r item; do
+            if [ $# -gt 0 ]; then printf '  %s\n' "$@"; fi
+            printf '%s' "$refuse_list" | while IFS= read -r item; do
                 [ -n "$item" ] || continue
-                echo "  ${item#*:} (omp's files inside only)"
+                echo "  $item (not removed: OMP_* dir is not named 'omp' or 'oh-my-pi')"
             done
             echo "To delete it as well, re-run with --purge."
             return 0
@@ -731,11 +707,15 @@ remove_state() {
     for state_dir in "$@"; do
         remove_path "$state_dir"
     done
-    printf '%s' "$trim_list" | while IFS= read -r item; do
-        [ -n "$item" ] || continue
-        purge_override_contents "${item#*:}" "${item%%:*}"
-    done
-    echo "✓ Deleted omp's state"
+    if [ -n "$PURGE" ]; then
+        printf '%s' "$refuse_list" | while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            echo "Refusing to remove $item: OMP_* dir is not named 'omp' or 'oh-my-pi'"
+        done
+    fi
+    if [ $# -gt 0 ]; then
+        echo "✓ Deleted omp's state"
+    fi
 }
 
 # Remove what this script installs (the binary in INSTALL_DIR or the bun global
