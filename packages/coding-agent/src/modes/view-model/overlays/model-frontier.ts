@@ -200,17 +200,30 @@ function mostCommon<T>(
 	return best;
 }
 
-function maxOf(values: readonly (number | undefined)[]): number | undefined {
-	let max: number | undefined;
-	for (const value of values) if (value !== undefined && (max === undefined || value > max)) max = value;
-	return max;
+/** One row of a model, with what orders it among the model's routes. */
+interface Route {
+	readonly item: ModelBrowserItem;
+	readonly variant: boolean;
+	readonly order: number;
+}
+
+/** The first value `valueOf` finds along `routes`, in their order. */
+function firstOf(
+	routes: readonly Route[],
+	valueOf: (item: ModelBrowserItem) => number | undefined,
+): number | undefined {
+	for (const { item } of routes) {
+		const value = valueOf(item);
+		if (value !== undefined) return value;
+	}
+	return undefined;
 }
 
 /** One point's routes, built up while grouping. */
 interface Group {
 	readonly key: string;
 	readonly stem: string;
-	readonly routes: { item: ModelBrowserItem; variant: boolean; order: number }[];
+	readonly routes: Route[];
 }
 
 /**
@@ -221,7 +234,9 @@ interface Group {
  * stripped, `.`/`:` folded), so effort and thinking variants join their model
  * while `gpt-5.5-pro` stays apart from `gpt-5.5`. The preferred route follows
  * the provider priority, then a plain (non-variant) row, then row order; the
- * name is the first catalog name among the routes in that order.
+ * name is the first catalog name among the routes in that order, and Int and
+ * t/s the first each route in that order has, so a point reads as the row
+ * selecting it highlights.
  */
 export function frontierModels(items: readonly ModelBrowserItem[], options: FrontierOptions = {}): FrontierModel[] {
 	const groups = new Map<string, Group>();
@@ -243,9 +258,15 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 
 	const models: Omit<FrontierModel, "tags">[] = [];
 	for (const group of groups.values()) {
-		const int = maxOf(
-			group.routes.map(({ item }) => (Number.isFinite(item.model.int) ? item.model.int! : undefined)),
-		);
+		const routes = group.routes
+			.slice()
+			.sort(
+				(a, b) =>
+					providerRank(a.item) - providerRank(b.item) ||
+					Number(a.variant) - Number(b.variant) ||
+					a.order - b.order,
+			);
+		const int = firstOf(routes, item => (Number.isFinite(item.model.int) ? item.model.int! : undefined));
 		if (int === undefined) continue;
 		const prices = group.routes.flatMap(({ item }) => blendedPrice(item) ?? []);
 		// The list price: what most routes charge (resellers mirror it), else the lowest.
@@ -255,21 +276,11 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 			(a, b) => a < b,
 		);
 		if (price === undefined) continue;
-		const routes = group.routes
-			.slice()
-			.sort(
-				(a, b) =>
-					providerRank(a.item) - providerRank(b.item) ||
-					Number(a.variant) - Number(b.variant) ||
-					a.order - b.order,
-			);
 		const preferred = routes[0]!.item;
-		const tps = maxOf(
-			routes.map(({ item }) => {
-				const value = speedOf(item);
-				return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
-			}),
-		);
+		const tps = firstOf(routes, item => {
+			const value = speedOf(item);
+			return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+		});
 		// The most preferred route's name, a plain route's first: resellers misname (`GPT-5.6 Luna` for its Pro).
 		let name: string | undefined;
 		for (const pass of [false, true]) {

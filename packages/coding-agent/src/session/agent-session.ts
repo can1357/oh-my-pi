@@ -539,12 +539,7 @@ import {
 	type SessionMaintenanceHost,
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
-import {
-	cleanupEmptyMoveSession,
-	copySessionArtifacts,
-	extractSessionInit,
-	type SessionManager,
-} from "./session-manager";
+import { cleanupEmptyMoveSession, copySessionArtifacts, extractSessionInit, SessionManager } from "./session-manager";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
@@ -613,6 +608,14 @@ import {
 } from "./settings";
 import { type AnthropicSlowModeLane, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
 import type { UsageLimitState } from "./usage-limit";
+import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
+import {
+	PromptScheduler,
+	resolveRateLimitResetAt,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	type ScheduledPrompt,
+	type ScheduledPromptDelivery,
+} from "./scheduled-prompts";
 import { cfgInterruptMode } from "../modes/settings";
 import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
@@ -1248,6 +1251,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
 	readonly #todo: TodoTracker;
+	readonly #scheduledPrompts: PromptScheduler;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
 	readonly #modelMentions: ModelMentionRegistry;
@@ -2438,6 +2442,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			phasesChanged: () => this.#mirrorTodoPhases(),
 		};
 		this.#todo = new TodoTracker(todoHost);
+		this.#scheduledPrompts = new PromptScheduler({
+			entries: () => this.sessionManager.getEntriesView(),
+			persist: data => {
+				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
+				// A fresh session is written lazily at its first answer: a prompt scheduled before one must survive a quit.
+				if (data.prompts.length > 0) {
+					this.sessionManager.ensureOnDisk().catch((error: unknown) => {
+						logger.warn("Failed to write the session for a scheduled prompt", { error: String(error) });
+					});
+				}
+			},
+			deliver: prompt => this.#deliverScheduledPrompt(prompt),
+		});
+		this.#disposers.push(() => this.#scheduledPrompts.stop());
 		this.#leftoverProcesses = new LeftoverProcessTracker({
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -4299,6 +4317,82 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void {
 		this.#emit({ type: "notice", level, message, source });
+	}
+
+	/** Prompts scheduled with `/schedule`; inert until a host calls `start()`. */
+	get scheduledPrompts(): PromptScheduler {
+		return this.#scheduledPrompts;
+	}
+
+	/**
+	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
+	 * session refuses before taking it goes back to the host like any dropped prompt.
+	 */
+	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
+		if (this.#isDisposed) return "busy";
+		if (this.isCompacting) return "busy";
+		const admitted = Promise.withResolvers<void>();
+		let taken = false;
+		const run = this.prompt(scheduled.text, {
+			streamingBehavior: "followUp",
+			userInitiated: true,
+			onPromptAdmitted: () => {
+				taken = true;
+				admitted.resolve();
+			},
+		});
+		try {
+			await Promise.race([admitted.promise, run]);
+		} catch (error) {
+			if (error instanceof AgentBusyError) return "busy";
+			this.#promptDropped?.({
+				text: scheduled.text,
+				reason: `Scheduled prompt #${scheduled.id} was not sent: ${toError(error).message}`,
+			});
+			return "done";
+		}
+		if (taken) {
+			run.catch((error: unknown) =>
+				this.emitNotice("error", `Scheduled prompt #${scheduled.id} failed: ${toError(error).message}`, "schedule"),
+			);
+		}
+		return "done";
+	}
+
+	/**
+	 * When the active model's account can send again (epoch ms), from what omp knows: the
+	 * provider's usage-limit headers, the newest usage-limit error, and the account's usage
+	 * windows (refreshed here). Undefined when none of them says.
+	 */
+	async resolveRateLimitResetAt(signal?: AbortSignal): Promise<number | undefined> {
+		const model = this.model;
+		if (!model) return undefined;
+		const provider = model.provider;
+		let reports = this.#usageReports;
+		try {
+			reports = (await this.fetchUsageReports(signal)) ?? reports;
+		} catch (error) {
+			logger.debug("Usage reports unavailable for the rate-limit reset", { error: String(error) });
+		}
+		const identity = sessionActiveAccount(this.#modelRegistry.authStorage, provider, this.sessionId);
+		const limits = (reports ?? []).flatMap(report =>
+			report.provider !== provider
+				? []
+				: report.limits.filter(
+						limit =>
+							(!limit.scope.modelId || limit.scope.modelId === model.id) &&
+							(!identity || limitMatchesActiveAccount(report, limit, identity)),
+					),
+		);
+		const resetsAtSec = this.getUsageLimitState()?.resetsAtSec;
+		return resolveRateLimitResetAt({
+			nowMs: Date.now(),
+			blockedUntil: [
+				resetsAtSec === undefined ? undefined : resetsAtSec * 1000,
+				this.#recovery.usageLimitResetAt(provider),
+			],
+			limits,
+		});
 	}
 
 	#recordToolExecutionStart(event: Extract<AgentEvent, { type: "tool_execution_start" }>): void {
@@ -7024,13 +7118,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#freshProviderSessionId ?? this.#providerSessionId ?? sessionId ?? this.sessionManager.getSessionId();
 	}
 
+	/**
+	 * Replace any automatically inherited prompt-cache key with the one on the current session
+	 * header (written by full forks and branches); a caller-pinned key is kept. Called after
+	 * every transition onto another session file.
+	 */
 	#adoptInheritedProviderPromptCacheKey(): void {
+		this.#clearInheritedProviderPromptCacheKey();
 		const key = this.sessionManager.getHeader()?.providerPromptCacheKey;
-		if (!key) return;
-		if (this.#inheritedProviderPromptCacheKey !== undefined || this.agent.promptCacheKey === undefined) {
-			this.agent.promptCacheKey = key;
-			this.#inheritedProviderPromptCacheKey = key;
-		}
+		if (!key || this.agent.promptCacheKey !== undefined) return;
+		this.agent.promptCacheKey = key;
+		this.#inheritedProviderPromptCacheKey = key;
 	}
 
 	#clearInheritedProviderPromptCacheKey(): void {
@@ -13138,6 +13236,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 
 			this.#todo.resetCycle();
+			this.#scheduledPrompts.reload();
 			this.#planReferenceSent = false;
 			this.#planReferencePath = "local://PLAN.md";
 			this.#planReferenceApproved = false;
@@ -13280,6 +13379,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			// The list is the same, but under a new session id: no list write tells the backend.
 			this.#mirrorTodoPhases();
+			this.#scheduledPrompts.reload();
 			this.#memory.rekeyForCurrentSessionId();
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
@@ -14999,7 +15099,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (switchingToDifferentSession) {
 				this.#freshProviderSessionId = undefined;
-				this.#clearInheritedProviderPromptCacheKey();
 				this.#adoptInheritedProviderPromptCacheKey();
 				// The outgoing session's parent-derived family candidate is scoped
 				// to it; the resumed session's own header decides affinity from here.
@@ -15067,6 +15166,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#reseedTokenRate();
 			this.#advisors.resetSessionState({ preserveCost: true });
 			this.#todo.syncFromBranch();
+			this.#scheduledPrompts.reload();
 			this.#modelMentions.syncFromBranch();
 			if (switchingToDifferentSession) {
 				this.#closeAllProviderSessions("session switch");
@@ -15245,6 +15345,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#emit({ type: "model_changed" });
 			}
 			this.#todo.syncFromBranch();
+			this.#scheduledPrompts.reload();
 			this.#modelMentions.syncFromBranch();
 			this.#advisors.resetAllRuntimes();
 			this.#advisors.reattachRecorderFeeds();
@@ -15416,7 +15517,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
-					await this.sessionManager.newSession({ parentSession: previousSessionFile });
+					await this.sessionManager.newSession({
+						parentSession: previousSessionFile,
+						providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
+							this.sessionManager.getHeader() ?? undefined,
+						),
+					});
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
 					const previousSessionId = this.sessionManager.getSessionId();
@@ -15439,9 +15545,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
 			this.#todo.syncFromBranch();
+			this.#scheduledPrompts.reload();
 			this.#modelMentions.syncFromBranch();
 			this.#freshProviderSessionId = undefined;
-			this.#clearInheritedProviderPromptCacheKey();
+			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
@@ -15573,8 +15680,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
 			this.#todo.syncFromBranch();
+			this.#scheduledPrompts.reload();
 			this.#modelMentions.syncFromBranch();
 			this.#freshProviderSessionId = undefined;
+			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
