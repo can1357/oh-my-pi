@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
@@ -34,6 +35,28 @@ describe("AgentSession branching", () => {
 		expect(session.messages).toHaveLength(0);
 		if (inMemory) expect(session.sessionFile).toBeUndefined();
 		else expect(fs.existsSync(session.sessionFile!)).toBe(true);
+	});
+
+	it.each([
+		["a mid-conversation prompt", 1],
+		["the first prompt", 0],
+	])("branching before %s keeps the source session's prompt-cache affinity", async (_case, index) => {
+		const { session, sessionManager } = harness.create();
+		const first = sessionManager.appendMessage(userMessage("one"));
+		sessionManager.appendMessage(assistantMessage("ok"));
+		const second = sessionManager.appendMessage(userMessage("two"));
+		sessionManager.appendMessage(assistantMessage("ok"));
+		const sourceId = sessionManager.getSessionId();
+		expect(session.agent.promptCacheKey).toBeUndefined();
+
+		await session.branch([first, second][index]);
+
+		expect(sessionManager.getSessionId()).not.toBe(sourceId);
+		expect(session.agent.sessionId).toBe(sessionManager.getSessionId());
+		expect(session.agent.promptCacheKey).toBe(sourceId);
+		// Changing the request shape makes the inherited affinity useless; it falls back to the session id.
+		session.setThinkingLevel(ThinkingLevel.High);
+		expect(session.agent.promptCacheKey).toBeUndefined();
 	});
 
 	it("preserves an explicit title when branching before the first prompt", async () => {
