@@ -183,10 +183,11 @@ async function earlyTemplateClose(code: string): Promise<number | undefined> {
 	const name = IDENTIFIER_NAME.exec(code)?.[0];
 	if (name === undefined) return undefined;
 	// The early close's own error sits in the name it glues to the backtick. A stray backslash ends
-	// the name, and Babel reports the character after that backslash.
+	// the name, and Babel reports the character after that backslash. An error at the name's end is a
+	// keyword Babel accepts (`in`, `as`), failing on the token after it: no early close caused it.
 	const nameEnd = at + 1 + name.length;
 	const errorEnd = code[nameEnd] === "\\" ? nameEnd + 2 : nameEnd;
-	if (first.index > errorEnd) return undefined;
+	if (first.index >= errorEnd) return undefined;
 	const repaired = await firstSyntaxError(`${code.slice(0, at)}\\${code.slice(at)}`);
 	if (repaired === undefined) return at;
 	// The inserted backslash moves every later position by one.
