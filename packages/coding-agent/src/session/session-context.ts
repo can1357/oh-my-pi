@@ -1,5 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
+import {
+	customMessageEntryMessage,
+	isUserRequestEntry,
+	textContent,
+	transcriptEntryMessage,
+} from "./transcript/transcript-entry";
 import {
 	canReplayRemoteCompaction,
 	getAnthropicCompactionPayload,
@@ -7,7 +12,6 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
-	type ImageContent,
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
@@ -22,6 +26,7 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isUserAuthoredMessage,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -239,45 +244,55 @@ function snapcompactHistoryBlocksForContext(
 }
 
 /**
- * Genuine user text from the summarized span `[start, end)`, kept as plain text
- * beside a snapcompact archive. The archive's frames and text edges can drop
- * chronological middle content, so the user's own messages are read back from
- * the session path, newest first, under the retained-message token budget that
- * native V2 compaction already uses (`compaction.v2RetainedMessageBudget`).
+ * User-written text from the summarized span `[start, end)`, kept as plain text
+ * beside a snapcompact archive. The archive's frames can drop chronological middle
+ * content, so these messages are read back from the session path, newest first,
+ * under the V2 retained-message token budget (~4 characters per token). Messages
+ * the archive's text edges already carry verbatim are skipped, so none appear twice.
  */
 function retainedUserTextBlocks(
+	archive: snapcompact.Archive,
 	path: readonly SessionEntry[],
 	start: number,
 	end: number,
 	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 ): TextContent[] {
+	const edges = [archive.textHead, archive.textTail]
+		.filter((edge): edge is string => !!edge)
+		.map(edge => snapcompact.normalize(edge));
 	const kept: string[] = [];
 	let remaining = maxTokens;
 	for (let i = end - 1; i >= start && remaining > 0; i--) {
-		const entry = path[i];
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		const text = userMessageText(entry.message.content).trim();
+		const message = transcriptEntryMessage(path[i]);
+		const text = message ? userWrittenText(message)?.trim() : undefined;
 		if (!text) continue;
-		// Same ~4 characters per token estimate the V2 replay builder uses.
+		const normalized = snapcompact.normalize(text);
+		if (edges.some(edge => edge.includes(normalized))) continue;
 		const tokens = Math.ceil(text.length / 4);
 		if (tokens <= remaining) {
 			kept.push(text);
 			remaining -= tokens;
-		} else {
-			kept.push(text.slice(0, remaining * 4));
-			remaining = 0;
+			continue;
 		}
+		// Cut at the budget, never inside a surrogate pair.
+		const cut = remaining * 4;
+		const unit = text.charCodeAt(cut - 1);
+		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
+		remaining = 0;
 	}
 	if (kept.length === 0) return [];
 	return [{ type: "text", text: kept.reverse().join("\n\n") }];
 }
 
-function userMessageText(content: string | (TextContent | ImageContent)[]): string {
-	if (typeof content === "string") return content;
-	return content
-		.filter((part): part is TextContent => part.type === "text")
-		.map(part => part.text)
-		.join("\n");
+/** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
+function userWrittenText(message: AgentMessage): string | undefined {
+	if (!isUserAuthoredMessage(message)) return undefined;
+	if (message.role === "user") {
+		if (message.attribution === "agent" || message.synthetic === true) return undefined;
+	} else if (message.role === "custom" && message.excludeFromContext) {
+		return undefined;
+	}
+	return textContent(message.content, "\n");
 }
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
@@ -671,9 +686,15 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
-		const userBlocks = snapcompactArchive
-			? retainedUserTextBlocks(path, resetBoundaryIdx + 1, firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx)
-			: [];
+		const userBlocks =
+			snapcompactArchive && snapcompactBlocks
+				? retainedUserTextBlocks(
+						snapcompactArchive,
+						path,
+						resetBoundaryIdx + 1,
+						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
+					)
+				: [];
 		const compactionSummaryMsg = createCompactionSummaryMessage(
 			compaction.summary,
 			compaction.tokensBefore,
@@ -681,7 +702,7 @@ export function buildSessionContext(
 			{
 				shortSummary: compaction.shortSummary,
 				providerPayload,
-				blocks: userBlocks.length > 0 ? [...(snapcompactBlocks ?? []), ...userBlocks] : snapcompactBlocks,
+				blocks: userBlocks.length > 0 ? [...userBlocks, ...(snapcompactBlocks ?? [])] : snapcompactBlocks,
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
