@@ -66,6 +66,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
 import type { BlockOptions, InputInterceptor, OverlayOptions } from "../../src/ui/shell";
+import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
@@ -289,7 +290,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		if (!options?.live) shell.transcript.settle(block);
 		return block;
 	};
-	let editorAreaDialog: ReturnType<typeof shell.overlays.show> | undefined;
+	let editorAreaDialog: OverlayHandle | undefined;
 	const ctx = {
 		shell,
 		composer: frame.composer,
