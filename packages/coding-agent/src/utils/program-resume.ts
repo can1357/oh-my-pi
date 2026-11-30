@@ -26,7 +26,9 @@ import { resolveRestartCmd } from "../subprocess/worker-client";
 
 import {
 	captureProgramResumeToken,
+	getProgramResumePrefix,
 	getProgramResumeToken,
+	hasControlChar,
 	resetProgramResumeTokenForTests,
 } from "./program-resume-token";
 
@@ -36,15 +38,6 @@ const ST = "\x1b\\";
 const MAX_SEQUENCE_BYTES = 2048;
 /** Protocol minimum `argv` element count limit. */
 const MAX_ARGV_ELEMENTS = 64;
-/** Whether `text` contains a control character forbidden by OSC 7577 (U+0000–U+001F, U+007F, U+0080–U+009F). */
-function hasControlChar(text: string): boolean {
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
-	}
-	return false;
-}
-
 /** Live session metadata read when emitting OSC 7577 resume reports. */
 export interface ProgramResumeSource {
 	/** Resolved session file path when materialized on disk (`isSessionOnDisk()`), else undefined. */
@@ -181,7 +174,7 @@ export function reportProgramResume(): void {
 	const cwd = path.resolve(runtime.source.cwd());
 	const argv = buildResumeArgv(sessionFile, {
 		launchArgs: runtime.source.launchArgs?.(),
-		baseCmd: runtime.source.baseCmd?.(),
+		baseCmd: [...(getProgramResumePrefix() ?? []), ...(runtime.source.baseCmd?.() ?? resolveRestartCmd())],
 	});
 	const key = JSON.stringify({ argv, cwd });
 	if (key === runtime.reportedKey) return;

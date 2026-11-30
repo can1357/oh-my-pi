@@ -186,7 +186,12 @@ import {
 	settleStartupRun,
 } from "../utils/run-status";
 import { buildResumeArgv, clearProgramResume, disposeProgramResume, initProgramResume } from "../utils/program-resume";
-import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
+import {
+	getProgramResumePrefix,
+	getProgramResumeToken,
+	OSC_7577_TOKEN_ENV,
+	RESUME_PREFIX_ENV,
+} from "../utils/program-resume-token";
 import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
@@ -5950,6 +5955,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
 		const cmd = buildResumeArgv(sessionFile);
 		const resumeToken = getProgramResumeToken();
+		const resumePrefix = getProgramResumePrefix();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
 		if (process.platform !== "win32") {
@@ -5959,8 +5965,9 @@ export class InteractiveMode implements InteractiveModeContext {
 					const value = process.env[key];
 					if (value !== undefined) env[key] = value;
 				}
-				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
+				// Restore the captured OSC 7577 token and launcher prefix only for the replacement omp on this PTY.
 				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
+				if (resumePrefix) env[RESUME_PREFIX_ENV] = JSON.stringify(resumePrefix);
 				execReplace(cmd[0], cmd, env, []); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
@@ -5971,7 +5978,15 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken ? { env: { ...process.env, [OSC_7577_TOKEN_ENV]: resumeToken } } : {}),
+				...(resumeToken || resumePrefix
+					? {
+							env: {
+								...process.env,
+								...(resumeToken ? { [OSC_7577_TOKEN_ENV]: resumeToken } : {}),
+								...(resumePrefix ? { [RESUME_PREFIX_ENV]: JSON.stringify(resumePrefix) } : {}),
+							},
+						}
+					: {}),
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {
