@@ -11,7 +11,8 @@ import type { TspText } from "@oh-my-pi/pi-wire";
 import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 import { RunOutput } from "../run";
 import { gitBlobFormat } from "./git";
-import { earlierLinesLabel, styledBashOutput } from "./style";
+import { type DetectedJsonRows, detectJsonRows } from "./json";
+import { earlierLinesLabel, foldBashRows, styledBashOutput } from "./style";
 import type { BashDisplayFormat } from "./trace";
 
 /** Theme-independent styled rows behind an output node, so the terminal does not style them again. */
@@ -24,20 +25,28 @@ export function BashRunOutput(props: {
 	readonly output: string;
 	readonly role: string;
 	readonly previewLines: number;
-	readonly format: BashDisplayFormat | undefined;
+	readonly format: BashDisplayFormat | DetectedJsonRows | undefined;
+	readonly detectJson?: boolean;
 	readonly expanded: boolean;
 	/** The column cap cut rows: they end in the ellipsis and stay plain. */
 	readonly columnCut?: boolean;
 }): JSXNode {
 	let { format } = props;
+	const preview = props.expanded ? undefined : props.previewLines;
+	if (!format && props.detectJson) {
+		const limit = preview === undefined ? undefined : Math.max(preview, PREVIEW_WINDOW_ROWS);
+		format = detectJsonRows(props.output, limit, props.columnCut);
+	}
 	// Unwrapped here, a blob still draws as one code block.
 	if (typeof format === "object" && format.kind === "git-blob") format = gitBlobFormat(format, props.output);
 	if (!format) return <RunOutput output={props.output} role={props.role} previewLines={props.previewLines} />;
 	// A code block cannot leave cut rows plain, so cut source is styled row by row as well.
 	if (typeof format === "object" || props.columnCut) {
 		// Style every row either view can show: the native fold and the terminal's taller tail window.
-		const preview = props.expanded ? undefined : props.previewLines;
-		const { spans, rows } = styledBashOutput(props.output, format, preview, PREVIEW_WINDOW_ROWS, props.columnCut);
+		const { spans, rows } =
+			typeof format === "object" && format.kind === "detected-json"
+				? foldBashRows(format.rows, preview)
+				: styledBashOutput(props.output, format, preview, PREVIEW_WINDOW_ROWS, props.columnCut, props.detectJson);
 		return (
 			<text
 				key="output"

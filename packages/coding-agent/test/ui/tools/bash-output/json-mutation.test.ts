@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { bashArgvOutputFormat } from "../../../../src/ui/tools/bash-output/classify";
+import { JSON_OUTPUT } from "../../../../src/ui/tools/bash-output/json";
 import { styledBashOutput } from "../../../../src/ui/tools/bash-output/style";
 
 const escaped = 'key " \\ \t\n ][ 雪';
@@ -86,4 +87,14 @@ test("jq folds only whole, validated documents inside the producing range", () =
 			expect(styledBashOutput(pretty, partial, undefined).rows).toEqual(document);
 		}
 	}
+});
+
+test("only visible, unclassified and uncut rows in a traced batch get fallback JSON colors", () => {
+	const record = "\t[42]";
+	const lines = [record, record, `${record} cut…`, `${record} ok`];
+	const traced = { kind: "traced", ranges: [{ first: 1, end: 2, format: JSON_OUTPUT }] } as const;
+	const { rows } = styledBashOutput(lines.join("\n"), traced, 3, 3, true, true);
+	// jq cannot vouch for an indented record; fallback must not second-guess it.
+	expect(rows.slice(0, 3)).toEqual(lines.slice(0, 3));
+	expect(rows[3]).toEqual(expect.arrayContaining([{ t: "42", s: "syntaxNumber" }, { t: " ok" }]));
 });
