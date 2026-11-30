@@ -35,9 +35,10 @@ export function reconcileYamlConfig(source: string, next: Record<string, unknown
 	const edits: Edit[] = [];
 	if (isMap(doc.contents) && spliceMap(source, doc.contents, before, next, edits)) return applyEdits(source, edits);
 
-	// A change the text splice cannot express (an array, a flow mapping, a value that spans lines): let the
-	// document API rewrite that part, keeping every other node's comments and quoting.
-	reconcileValue(doc, [], before, next);
+	// A change the text splice cannot express (an array, a flow mapping, a value that spans lines): rewrite those
+	// nodes through the document API, keeping every other node's comments and quoting.
+	if (!isMap(doc.contents)) return stringifyYamlConfig(next);
+	reconcileMap(doc, doc.contents, before, next);
 	return doc.toString({ lineWidth: 0 });
 }
 
@@ -69,10 +70,11 @@ function spliceMap(
 		if (sameValue(before[key], value)) continue;
 		const node = pair.value;
 		if (isScalar(node) && node.range) {
-			// An empty value or a block scalar has a range that does not end on its own line: rewrite it another way.
+			// An empty value, a tagged value or a block scalar has a range that the text cannot be spliced into.
 			const [start, end] = node.range;
 			const text = inlineText(value);
-			if (text === undefined || end <= start || /[\r\n]/.test(source.slice(start, end))) return false;
+			if (text === undefined || node.tag !== undefined || end <= start) return false;
+			if (/[\r\n]/.test(source.slice(start, end))) return false;
 			edits.push({ start, end, text });
 			continue;
 		}
@@ -85,11 +87,13 @@ function spliceMap(
 
 	const added = liveKeys(after).filter(key => !seen.has(key));
 	if (added.length === 0) return true;
-	// New keys go after the last pair, so that pair must be a plain value that is kept.
+	// New keys go after the last pair, so that pair must be a single-line plain value that is kept.
 	const last = map.items[map.items.length - 1];
 	const lastKey = isScalar(last.key) ? String(last.key.value) : undefined;
 	const anchor = anchorOf(last);
 	if (lastKey === undefined || after[lastKey] === undefined || anchor === undefined) return false;
+	const keyStart = isScalar(last.key) ? (last.key.range?.[0] ?? 0) : 0;
+	if (isScalar(last.value) && /[\r\n]/.test(source.slice(keyStart, anchor))) return false;
 	const lines: string[] = [];
 	const pad = " ".repeat(column);
 	for (const key of added) {
@@ -107,18 +111,69 @@ function spliceMap(
 	return true;
 }
 
+/** Rewrites the nodes of `map` that differ from `before` so that it reads back as `after`, keeping the rest. */
+function reconcileMap(
+	doc: Document,
+	map: YAMLMap,
+	before: Record<string, unknown>,
+	after: Record<string, unknown>,
+): void {
+	for (const key of Object.keys(before)) {
+		if (after[key] !== undefined) continue;
+		const index = map.items.findIndex(pair => keyIs(pair, key));
+		if (index !== -1) map.items.splice(index, 1);
+	}
+	for (const key of liveKeys(after)) {
+		if (sameValue(before[key], after[key])) continue;
+		const pair = map.items.find(candidate => keyIs(candidate, key));
+		if (!pair) {
+			map.add(doc.createPair(key, after[key]));
+			continue;
+		}
+		const node = pair.value;
+		if (isMap(node) && isRecord(before[key]) && isRecord(after[key])) {
+			reconcileMap(doc, node, before[key], after[key]);
+		} else if (isScalar(node) && (typeof after[key] !== "object" || after[key] === null)) {
+			// Keep the node so its trailing comment stays with the key; an explicit tag would outlive the value.
+			node.value = after[key];
+			node.tag = undefined;
+		} else {
+			pair.value = doc.createNode(after[key]);
+		}
+	}
+	// Written pairs follow the order of `after`, which is the order the settings layer reads them in.
+	const position = new Map(liveKeys(after).map((key, index) => [key, index]));
+	map.items.sort((a, b) => (position.get(keyName(a)) ?? 0) - (position.get(keyName(b)) ?? 0));
+}
+
+function keyName(pair: Pair): string {
+	return isScalar(pair.key) ? String(pair.key.value) : "";
+}
+
+/** Whether the pair's key reads as `key`: YAML may store a numeric key, which the settings object names by string. */
+function keyIs(pair: Pair, key: string): boolean {
+	return keyName(pair) === key;
+}
+
 /**
  * Equal as the settings layer reads them: same keys and values, in the same order, since the order of some records
- * (model variants, prompt templates) is their precedence.
+ * (model variants, prompt templates) is their precedence. A key whose value is undefined is absent. Cycles, which
+ * aliases can make, compare as equal once they are entered on both sides.
  */
-function sameValue(a: unknown, b: unknown): boolean {
+function sameValue(a: unknown, b: unknown, seen = new Map<object, object>()): boolean {
 	if (isRecord(a) && isRecord(b)) {
-		const keysA = Object.keys(a);
-		const keysB = Object.keys(b);
-		return keysA.length === keysB.length && keysA.every((key, i) => key === keysB[i] && sameValue(a[key], b[key]));
+		if (seen.get(a) === b) return true;
+		seen.set(a, b);
+		const keysA = liveKeys(a);
+		const keysB = liveKeys(b);
+		return (
+			keysA.length === keysB.length && keysA.every((key, i) => key === keysB[i] && sameValue(a[key], b[key], seen))
+		);
 	}
 	if (Array.isArray(a) && Array.isArray(b)) {
-		return a.length === b.length && a.every((item, i) => sameValue(item, b[i]));
+		if (seen.get(a) === b) return true;
+		seen.set(a, b);
+		return a.length === b.length && a.every((item, i) => sameValue(item, b[i], seen));
 	}
 	return Bun.deepEquals(a, b);
 }
@@ -192,24 +247,4 @@ function applyEdits(source: string, edits: Edit[]): string {
 		text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
 	}
 	return text;
-}
-
-function reconcileValue(doc: Document, path: string[], before: unknown, after: unknown): void {
-	if (sameValue(before, after)) return;
-	if (isRecord(before) && isRecord(after) && keyOrderKept(before, after)) {
-		for (const key of Object.keys(before)) {
-			if (after[key] === undefined) doc.deleteIn([...path, key]);
-		}
-		for (const key of liveKeys(after)) {
-			reconcileValue(doc, [...path, key], before[key], after[key]);
-		}
-		return;
-	}
-	const node = doc.getIn(path, true);
-	if (isScalar(node) && (typeof after !== "object" || after === null)) {
-		// Keep the node so its trailing comment and quoting style stay with the key.
-		node.value = after;
-		return;
-	}
-	doc.setIn(path, after);
 }
