@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Quota-paused advisors retry the queued review without losing their conversation when a credential becomes available for their provider ([#21145](https://github.com/can1357/oh-my-pi/pull/21145) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
