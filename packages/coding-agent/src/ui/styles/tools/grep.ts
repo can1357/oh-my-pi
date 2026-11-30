@@ -11,7 +11,6 @@ import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { type GrepGroup, type GrepTerm, parseGrepOutput } from "../../tools/grep";
-import type { GroupedLinks } from "../../tools/grouped-output";
 import { hangingWrap } from "./frame";
 import { groupedLink } from "./grouped-output";
 import { defineToolLook, toolProps } from "./look";
@@ -21,38 +20,49 @@ import { moreItem, pathText, type SearchHead, searchHeadRows, type TreeItem, tre
 const COLLAPSED_ROWS = 6;
 const EXPANDED_ROWS = 24;
 
-/** A group's rows: its path, then `*N│` / ` N│` rows. */
+/** A group's rows: its path, then `*N│` / ` N│` rows; undefined when they take more than `room` rows. */
 function groupItem(
 	cx: PaintContext,
-	links: GroupedLinks | undefined,
+	{ links, headerlessFile }: GrepTerm,
 	group: GrepGroup,
 	compact: boolean,
 	marked: boolean,
-): { readonly rows: string[]; readonly matches: number } {
+	room: number,
+): { readonly rows: string[]; readonly matches: number } | undefined {
 	const theme = cx.theme;
-	// A headerless group is the single searched file's.
-	const owner = group.path ?? links?.scope;
-	const lines = compact && marked ? group.lines.filter(line => line.match) : group.lines;
-	const lang = group.path ? languageFromPath(group.path) : undefined;
-	const code =
-		lang && supportsLanguage(lang)
-			? highlightCode(lines.map(line => replaceTabs(line.text)).join("\n"), lang, theme)
-			: undefined;
-	const rows: string[] = group.path ? [groupedLink(cx, links, owner, pathText(theme, group.path))] : [];
+	const { lines } = group;
+	// Count and pick rows before highlighting: a group that does not fit is never painted.
+	const shown: number[] = [];
 	let matches = 0;
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
 		if (line.match || !marked) matches++;
-		const prefix = theme.fg("muted", line.prefix);
-		rows.push(
-			groupedLink(
-				cx,
-				links,
-				owner,
-				`${prefix}${code ? code[i]! : theme.fg("muted", replaceTabs(line.text))}`,
-				line.line,
-			),
-		);
+		else if (compact) continue;
+		shown.push(i);
+	}
+	if ((group.path ? 1 : 0) + shown.length > room) return undefined;
+	const owner = group.path ?? links?.scope ?? headerlessFile;
+	const lang = languageFromPath(group.path ?? headerlessFile ?? "");
+	let code: string[] | undefined;
+	if (lang && supportsLanguage(lang) && shown.length > 0) {
+		// Gaps may hide a closing delimiter: only adjacent source lines share lexer state, and
+		// each run is its own cache entry, so runs a repaint leaves unchanged stay cached.
+		// Hidden context rows still feed the lexer; rows past the last shown one do not.
+		code = [];
+		const last = shown[shown.length - 1]!;
+		for (let first = 0; first <= last;) {
+			let source = lines[first]!.text;
+			let end = first + 1;
+			while (end <= last && lines[end]!.line === lines[end - 1]!.line + 1) source += `\n${lines[end++]!.text}`;
+			code.push(...highlightCode(source, lang, theme));
+			first = end;
+		}
+	}
+	const rows: string[] = group.path ? [groupedLink(cx, links, owner, pathText(theme, group.path))] : [];
+	for (const i of shown) {
+		const line = lines[i]!;
+		const text = code ? code[i]! : theme.fg("muted", line.text);
+		rows.push(groupedLink(cx, links, owner, theme.fg("muted", line.prefix) + replaceTabs(text), line.line));
 	}
 	return { rows, matches };
 }
@@ -119,7 +129,8 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	let used = 0;
 	let shownMatches = 0;
 	for (let i = 0; i < groups.length; i++) {
-		const item = groupItem(cx, term.links, groups[i]!, !expanded, marked);
+		const item = groupItem(cx, term, groups[i]!, !expanded, marked, budget - used);
+		if (!item) break;
 		const more = i < groups.length - 1 || shownMatches + item.matches < total;
 		if (used + item.rows.length + (more ? 1 : 0) > budget) break;
 		items.push(item.rows);
