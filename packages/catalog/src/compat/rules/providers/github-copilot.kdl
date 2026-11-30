@@ -124,6 +124,13 @@ provider "github-copilot" {
 	models "grok-4.6" "grok-4.6-1m" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
+	// Copilot lists `xhigh` among Gemini 4 Neon's reasoning efforts, but the
+	// gemini class only attaches an effort ladder to revisions `>=2.5 <3.7`.
+	// residue: taxonomy ranks and exact globs do not isolate this model.
+	models "gemini-4-neon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+	}
 	// Copilot bills these OpenAI flagships in two tiers: the default tier ends
 	// at 272K prompt tokens and the long tier is served as the opt-in `-1m`
 	// sibling synthesized from `billing.token_prices.long_context`. Bundled and
