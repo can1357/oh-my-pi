@@ -10,6 +10,8 @@
 
 - Fixed LiteLLM discovery inventing a generic effort ladder: models now offer exactly the levels a deployment declares in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
 
+- Fixed LiteLLM models missing from LiteLLM's cost map (such as a new DeepSeek V4.1 Flash deployment) losing native tool calling: discovery no longer reads the `supports_function_calling: false` default from `/model_group/info` as proof the model has no tools, so `tools.format: auto` keeps sending native `tools` ([#21061](https://github.com/can1357/oh-my-pi/issues/21061))
+
 - Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
 ## [19.3.0] - 2026-11-28
