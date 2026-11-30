@@ -930,6 +930,8 @@ export interface CreateAgentSessionOptions {
 	mcpTools?: CustomTool[];
 	/** This session's view of {@link mcpManager} when it shares one it does not own (subagents); see `MCPManagerApi.getTools`. */
 	mcpToolScope?: MCPToolScope;
+	/** Refreshes this session's MCP tools from {@link mcpManager}'s current view at once; set by the follower of a shared manager (`ToolSession.syncMCPTools`). */
+	syncMCPTools?: () => Promise<void>;
 
 	/** Enable LSP integration (tool, formatting, diagnostics, warmup). Default: true */
 	enableLsp?: boolean;
@@ -2734,6 +2736,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// sessions inherit stored affinity into the child's own provider session.
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
+			obfuscate: text => obfuscator?.obfuscate(text) ?? text,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -3067,6 +3070,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
+		toolSession.syncMCPTools = options.syncMCPTools;
 		toolSession.enableMCP = enableMCP;
 		const deferMCPDiscoveryForUI = enableMCP && !mcpManager && options.hasUI === true;
 		const initialMcpManagerTools: CustomTool[] = [];
@@ -4411,6 +4415,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// this session did not start on Cursor.
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(),
+				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
