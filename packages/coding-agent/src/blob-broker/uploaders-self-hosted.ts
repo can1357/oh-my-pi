@@ -23,6 +23,9 @@ const DAY_MS = 24 * 60 * 60 * 1_000;
 /** Default bound on one FTP/FTPS curl upload; a stalled server must not block publication forever. */
 const FTP_UPLOAD_TIMEOUT_MS = 120_000;
 
+/** curl connect-phase budget for FTP/FTPS uploads; the total budget is the destination's `timeoutMs`. */
+const FTP_CONNECT_TIMEOUT_S = 15;
+
 interface OwnCloudShare {
 	statusCode: unknown;
 	url: string;
@@ -237,6 +240,10 @@ function createFtpUploader(config: DestinationRuntimeConfig): BlobUploader {
 				"--fail",
 				"--silent",
 				"--show-error",
+				"--connect-timeout",
+				String(FTP_CONNECT_TIMEOUT_S),
+				"--max-time",
+				String(timeoutMs / 1000),
 				"--ftp-create-dirs",
 				"--upload-file",
 				"-",

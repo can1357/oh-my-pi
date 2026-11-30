@@ -109,6 +109,10 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 			"--fail",
 			"--silent",
 			"--show-error",
+			"--connect-timeout",
+			"15",
+			"--max-time",
+			"120",
 			"--ftp-create-dirs",
 			"--upload-file",
 			"-",
@@ -142,6 +146,37 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 			),
 		);
 		await expect(uploader.upload(request)).rejects.toThrow("FTP upload command timed out after 200ms");
+	});
+
+	it("maps a timed-out FTP curl to the upload error instead of parking the publication", async () => {
+		await using dir = TempDir.createSync("@omp-ftp-timeout-");
+		const temp = dir.path();
+		// curl's own --max-time exit: code 28 with the reason on stderr.
+		const executable = await compileFakeExecutable(
+			temp,
+			"fake-curl-timeout",
+			`process.stderr.write("curl: (28) Operation timed out.\\n");
+process.exit(28);
+`,
+		);
+		const uploader = requiredUploader(
+			createSelfHostedUploader(
+				"ftp",
+				configured(
+					{
+						protocol: "ftp",
+						host: "upload.test",
+						port: 2121,
+						publicBaseUrl: "https://cdn.test/assets/",
+						commandBinary: executable,
+					},
+					{ username: "alice" },
+				),
+			),
+		);
+		await expect(uploader.upload(request)).rejects.toThrow(
+			/FTP upload command exited with code 28: curl: \(28\) Operation timed out/,
+		);
 	});
 
 	it("does not mis-map an encoded shared-folder path or write outside its configured subtree", async () => {
