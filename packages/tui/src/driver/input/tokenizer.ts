@@ -802,7 +802,10 @@ export class InputTokenizer {
 				}
 				if (stringEnd < 0) {
 					// Bounded like the normal path: a head past maxString is torn protocol data, so it is dropped, not held.
+					// Only a partial end marker at its tail can still end the drop, so that tail is kept.
 					if (text.length - k > this.#maxString) {
+						const tail = text.slice(text.lastIndexOf(ESC));
+						this.#dropTail = PASTE_END.startsWith(tail) ? tail : "";
 						body = true;
 						break;
 					}
