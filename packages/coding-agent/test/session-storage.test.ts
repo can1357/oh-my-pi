@@ -8,6 +8,7 @@ import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
+	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	FileSessionStorage,
@@ -15,7 +16,11 @@ import {
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import {
+	parseTitleSlotLine,
+	type SessionTitleUpdate,
+	serializeTitleSlot,
+} from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 /** A backend whose every operation is a no-op unless overridden. */
 function stubBackend(overrides: Partial<SessionStorageBackend> = {}): SessionStorageBackend {
@@ -24,7 +29,7 @@ function stubBackend(overrides: Partial<SessionStorageBackend> = {}): SessionSto
 		init: done,
 		loadIndex: async () => [],
 		readFull: async () => null,
-		readSlices: async () => ["", ""],
+		readSlices: async () => ["", "", undefined],
 		writeFull: done,
 		append: done,
 		updateSessionTitle: done,
@@ -35,7 +40,7 @@ function stubBackend(overrides: Partial<SessionStorageBackend> = {}): SessionSto
 	};
 }
 
-/** A backend indexing one session whose content `read` returns. */
+/** A backend indexing one session whose content `read` returns, with no title metadata. */
 function singleSessionBackend(
 	entry: SessionStorageIndexEntry,
 	read: () => string | null,
@@ -43,10 +48,13 @@ function singleSessionBackend(
 ): SessionStorageBackend {
 	return stubBackend({
 		loadIndex: async () => [entry],
-		readFull: async file => (file === entry.path ? read() : null),
+		readFull: async file => {
+			const text = file === entry.path ? read() : null;
+			return text === null ? null : { text, title: undefined };
+		},
 		readSlices: async (file, prefixBytes, suffixBytes) => {
 			const content = file === entry.path ? (read() ?? "") : "";
-			return [content.slice(0, prefixBytes), suffixBytes > 0 ? content.slice(-suffixBytes) : ""];
+			return [content.slice(0, prefixBytes), suffixBytes > 0 ? content.slice(-suffixBytes) : "", undefined];
 		},
 		...overrides,
 	});
@@ -555,7 +563,8 @@ describe("FileSessionStorage line streaming", () => {
 });
 
 describe("updateSessionTitle", () => {
-	const oldSlot = serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" });
+	const oldTitle: SessionTitleUpdate = { title: "Old", source: "auto", updatedAt: "t1" };
+	const oldSlot = serializeTitleSlot(oldTitle);
 
 	it("updates the fixed title slot without truncating the tail", async () => {
 		const tail = header("s", tempDir);
@@ -578,33 +587,130 @@ describe("updateSessionTitle", () => {
 		).rejects.toThrow(/ENOENT|no such file/i);
 	});
 
-	it("IndexedSessionStorage does not roll a newer optimistic title back when an older backend write fails", async () => {
-		const file = "/sessions/session.jsonl";
+	const file = "/sessions/session.jsonl";
+
+	/**
+	 * One indexed session whose title metadata holds only the title updates that committed: the first one waits
+	 * until the test fails it (`rejectFirstUpdate`), which commits nothing, and every later one commits at once.
+	 * Readers get that title with the bytes, as a shared backend gives it to every store over it.
+	 */
+	function controlledTitleBackend() {
 		let content = `${oldSlot}${header("session-id", "/cwd")}`;
+		let mtimeMs = 1;
+		let title: SessionStorageReadTitle = oldTitle;
 		const firstUpdate = Promise.withResolvers<void>();
+		const firstUpdateStarted = Promise.withResolvers<void>();
 		let updates = 0;
-		const backend = singleSessionBackend(
-			{ path: file, size: content.length, mtimeMs: 1, title: "Old", titleSource: "auto", titleUpdatedAt: "t0" },
-			() => content,
-			{
-				writeFull: async (_path, next) => {
-					content = next;
-				},
-				updateSessionTitle: () => (++updates === 1 ? firstUpdate.promise : Promise.resolve()),
+		const backend = stubBackend({
+			loadIndex: async () => [{ path: file, size: Buffer.byteLength(content), mtimeMs }],
+			readFull: async target => (target === file ? { text: content, title } : null),
+			readSlices: async (target, prefixBytes, suffixBytes) => {
+				if (target !== file) return ["", "", undefined];
+				return [content.slice(0, prefixBytes), suffixBytes > 0 ? content.slice(-suffixBytes) : "", title];
 			},
-		);
+			writeFull: async (_path, next, nextMtimeMs, nextTitle) => {
+				content = next;
+				mtimeMs = nextMtimeMs;
+				title = nextTitle;
+			},
+			append: async (_path, line, nextMtimeMs) => {
+				content += line;
+				mtimeMs = nextMtimeMs;
+			},
+			updateSessionTitle: async (_path, next, nextMtimeMs) => {
+				if (++updates === 1) {
+					firstUpdateStarted.resolve();
+					await firstUpdate.promise;
+				}
+				title = next;
+				mtimeMs = nextMtimeMs;
+			},
+			truncate: async (_path, nextMtimeMs) => {
+				content = "";
+				mtimeMs = nextMtimeMs;
+				title = undefined;
+			},
+		});
+		return {
+			backend,
+			firstUpdateStarted: firstUpdateStarted.promise,
+			/** Fail the first title update before it commits anything. */
+			rejectFirstUpdate: (error: Error) => firstUpdate.reject(error),
+		};
+	}
+
+	/** The title each reader of `indexed` gives the session: its text, its head slice and its first line. */
+	async function titlesOf(indexed: IndexedSessionStorage): Promise<Record<string, string | undefined>> {
+		const titleOf = (text: string): string | undefined => parseTitleSlotLine(text.split("\n")[0] ?? "")?.title;
+		let firstLine = "";
+		await indexed.scanLines(file, line => {
+			firstLine = line;
+			return true;
+		});
+		return {
+			readText: titleOf(await indexed.readText(file)),
+			readTextSlices: titleOf((await indexed.readTextSlices(file, 256, 0))[0]),
+			scanLines: titleOf(firstLine),
+		};
+	}
+
+	/** `title` from every reader {@link titlesOf} asks. */
+	function everywhere(title: string): Record<string, string> {
+		return { readText: title, readTextSlices: title, scanLines: title };
+	}
+
+	// If this regresses, a title update that fails after a newer one was queued puts the old title back over the
+	// newer one, or the newer one's time, on this store or on another store over the same backend.
+	it("IndexedSessionStorage does not roll a newer optimistic title back when an older backend write fails", async () => {
+		const { backend, firstUpdateStarted, rejectFirstUpdate } = controlledTitleBackend();
 		const indexed = new IndexedSessionStorage(backend);
 		await indexed.initialize();
+		const peer = new IndexedSessionStorage(backend);
+		await peer.initialize();
 
 		const first = indexed.updateSessionTitle(file, { title: "First", source: "auto", updatedAt: "t1" });
 		const second = indexed.updateSessionTitle(file, { title: "Second", source: "user", updatedAt: "t2" });
-		for (let i = 0; i < 10; i++) await Promise.resolve();
+		await firstUpdateStarted;
 
-		firstUpdate.reject(new Error("first title write failed"));
+		rejectFirstUpdate(new Error("first title write failed"));
 		await expect(first).rejects.toThrow("first title write failed");
 		await expect(second).resolves.toBeUndefined();
 		const [slotLine] = (await indexed.readText(file)).split("\n");
 		expect(JSON.parse(slotLine)).toMatchObject({ type: "title", title: "Second", source: "user", updatedAt: "t2" });
+		const local = indexed.statSync(file).mtimeMs;
+		await peer.refresh();
+		expect({
+			local: await titlesOf(indexed),
+			peer: await titlesOf(peer),
+			timeIsTheCommittedOne: local === peer.statSync(file).mtimeMs && local > 1,
+		}).toEqual({ local: everywhere("Second"), peer: everywhere("Second"), timeIsTheCommittedOne: true });
+	});
+
+	// If this regresses, a title update the backend never stored shows on this store (or the update's time does)
+	// until a refresh, or a later update after it is lost on another store over the same backend.
+	it("IndexedSessionStorage keeps the durable title and time after a title write fails before it commits, and a later one wins everywhere", async () => {
+		const { backend, firstUpdateStarted, rejectFirstUpdate } = controlledTitleBackend();
+		const indexed = new IndexedSessionStorage(backend);
+		await indexed.initialize();
+		const peer = new IndexedSessionStorage(backend);
+		await peer.initialize();
+		const before = indexed.statSync(file).mtimeMs;
+
+		const failed = indexed.updateSessionTitle(file, { title: "Lost", source: "user", updatedAt: "t1" });
+		await firstUpdateStarted;
+		rejectFirstUpdate(new Error("title write failed before its commit"));
+		await expect(failed).rejects.toThrow("title write failed before its commit");
+		expect({
+			local: await titlesOf(indexed),
+			peer: await titlesOf(peer),
+			time: indexed.statSync(file).mtimeMs,
+		}).toEqual({ local: everywhere("Old"), peer: everywhere("Old"), time: before });
+
+		await indexed.updateSessionTitle(file, { title: "Later", source: "user", updatedAt: "t2" });
+		expect({ local: await titlesOf(indexed), peer: await titlesOf(peer) }).toEqual({
+			local: everywhere("Later"),
+			peer: everywhere("Later"),
+		});
 	});
 });
 
