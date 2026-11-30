@@ -30,6 +30,7 @@ import {
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
+	validateSessionIdLaunch,
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
@@ -128,7 +129,14 @@ import {
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session/session-listing";
-import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import { CANONICAL_SESSION_ID_RE } from "./session/session-id-format";
+import {
+	ForkSourceNotFoundError,
+	hasConversationalHistory,
+	SessionManager,
+	SessionMoveRefusedError,
+} from "./session/session-manager";
+import { SessionLeaseUnavailableError } from "./session/session-storage";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
@@ -963,7 +971,9 @@ function sessionNotFound(sessionArg: string): SessionResolutionError {
 
 /**
  * Opens a resume target, first moving it into `cwd` when its recorded directory is gone.
- * Returns `undefined` when the user declines the move.
+ * Returns `undefined` when the user declines the move. With `throwIfMissing`, a transcript that
+ * is gone by now fails with ENOENT instead of being recreated at its path as a new session under
+ * a minted id.
  */
 async function openResumeTarget(
 	sessionArg: string,
@@ -971,13 +981,16 @@ async function openResumeTarget(
 	cwd: string,
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
+	throwIfMissing = false,
 ): Promise<SessionManager | undefined> {
 	const sourceCwd = session.cwd;
-	if (!sourceCwd || fsSync.existsSync(sourceCwd)) return SessionManager.open(session.path, sessionDir);
+	if (!sourceCwd || fsSync.existsSync(sourceCwd)) {
+		return SessionManager.open(session.path, sessionDir, undefined, { throwIfMissing });
+	}
 	// Filed under this folder (or a removed worktree of it): the session belongs here, no question to ask.
 	if (!(await SessionManager.isStrandedIn(session, cwd, sessionDir))) {
 		const answer = await askToMoveSession(session);
-		if (answer === "keep") return SessionManager.open(session.path, sessionDir);
+		if (answer === "keep") return SessionManager.open(session.path, sessionDir, undefined, { throwIfMissing });
 		if (answer === "unavailable") {
 			throw new SessionResolutionError(
 				`Session "${sessionArg}" belongs to a directory that no longer exists (${sourceCwd}); run interactively to move it into the current project.`,
@@ -985,7 +998,7 @@ async function openResumeTarget(
 		}
 		if (answer === "declined") return undefined;
 	}
-	return openRelocatedSession(session, cwd, sessionDir);
+	return openRelocatedSession(session, cwd, sessionDir, throwIfMissing);
 }
 
 /** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
@@ -993,9 +1006,10 @@ async function openRelocatedSession(
 	session: SessionInfo,
 	cwd: string,
 	sessionDir: string | undefined,
+	throwIfMissing = false,
 ): Promise<SessionManager> {
 	try {
-		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
+		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir, { throwIfMissing });
 	} catch (err) {
 		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
@@ -1196,8 +1210,6 @@ export function watchScopedModelSettings(
 	session.addDisposer(stop);
 }
 
-const SESSION_ID_ARG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 export function normalizeContinueSessionArgs(parsed: Args, rawArgs?: readonly string[]): void {
 	if (!parsed.continue || parsed.resume || parsed.fork) return;
 
@@ -1208,13 +1220,106 @@ export function normalizeContinueSessionArgs(parsed: Args, rawArgs?: readonly st
 		const continueIndex = rawArgs.findIndex(arg => arg === "--continue" || arg === "-c");
 		message = rawArgs[continueIndex + 1]?.trim();
 	}
-	if (!message || !SESSION_ID_ARG_RE.test(message)) return;
+	if (!message || !CANONICAL_SESSION_ID_RE.test(message.toLowerCase())) return;
 
 	const messageIndex = parsed.messages.indexOf(message);
 	if (messageIndex === -1) return;
 	parsed.resume = message;
 	parsed.continue = false;
 	parsed.messages.splice(messageIndex, 1);
+}
+
+function sessionOpenElsewhereError(sessionId: string): SessionResolutionError {
+	return new SessionResolutionError(
+		`Session "${sessionId}" is open in another running omp process. Stop that process, then run this command again to resume it.`,
+	);
+}
+
+/**
+ * What {@link openOrCreateSessionById} opened. `resumed`: a stored session held the id and was
+ * opened as `--resume <id>` opens it; `manager` is `undefined` when the user declined to move it.
+ * Otherwise a new session was created under the id, or the stored one holds no message or title yet.
+ */
+type SessionIdOpening =
+	| { resumed: true; manager: SessionManager | undefined }
+	| { resumed: false; manager: SessionManager };
+
+/**
+ * `--session-id <id>`: resume the stored session that holds exactly this id, as `--resume <id>`
+ * opens it, else start a new session under the id. Refused while another live omp process owns
+ * the session: this process would then write its turns to a new sibling session under another
+ * id, and the id the launcher recorded would no longer name the conversation. Refused too when
+ * the ownership lease cannot be taken at all, since nothing then shows the session is this
+ * process's, and when the transcript is removed while it opens, rather than writing a new
+ * session under another id at its path.
+ */
+async function openOrCreateSessionById(
+	sessionId: string,
+	cwd: string,
+	sessionDir: string | undefined,
+	askToMoveSession: SessionPrompt,
+	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
+): Promise<SessionIdOpening> {
+	try {
+		// The scopes and storage `--resume <id>` searches, matched by the exact id rather than a prefix.
+		const findHolder = () => resolveResumeTarget(sessionId, cwd, sessionDir, { exactId: true });
+		let target = await findHolder();
+		if (!target) {
+			const creation = await SessionManager.createWithSessionId(
+				cwd,
+				sessionDir,
+				sessionId,
+				async () => (await findHolder()) !== undefined,
+			);
+			if (creation.status === "created") return { resumed: false, manager: creation.manager };
+			if (creation.status === "owned-elsewhere") throw sessionOpenElsewhereError(sessionId);
+			// Another launch stored the session between the lookup and the claim: resume it.
+			target = await findHolder();
+			if (!target) throw sessionNotFound(sessionId);
+		}
+		// Claimed before it is opened: opening records it as the terminal's last session, and a session
+		// another live omp process owns is refused with nothing written.
+		const claim = SessionManager.claimStoredSession(target.session.path, target.session.id);
+		if (!claim) throw sessionOpenElsewhereError(sessionId);
+		try {
+			let manager: SessionManager | undefined;
+			try {
+				// Opened as `--resume <id>` opens it: a newer copy of its conversation is reported, a
+				// session whose directory is gone is offered a move, and one moved to another machine forks.
+				if (target.continuation) onSessionContinuation?.(target.continuation);
+				const opened = await openResumeTarget(sessionId, target.session, cwd, sessionDir, askToMoveSession, true);
+				manager = opened && (await forkIfMovedAway(opened, sessionDir));
+			} catch (error) {
+				if (!isEnoent(error) && !isEnotdir(error)) throw error;
+				throw new SessionResolutionError(
+					`Session "${sessionId}" was removed while omp opened it. Nothing was written.`,
+					"Run this command again to start a new session under this id.",
+				);
+			}
+			// The manager takes its own claim before this one is released, so the session stays this process's.
+			if (manager?.isOwnedElsewhere()) {
+				await manager.close();
+				throw sessionOpenElsewhereError(sessionId);
+			}
+			// Neither a user or assistant message nor a saved title in the transcript opened under this
+			// claim: a launch created the session and ended before its first prompt (a usage error found
+			// after session resolution, a model that did not resolve), leaving at most startup records. This
+			// launch is then still the session's first, so it starts with the fresh-launch defaults. A title
+			// (a `/rename` before the first prompt) marks a session someone named, which resumes.
+			if (manager && !manager.getSessionName() && !hasConversationalHistory(manager.getEntriesView())) {
+				return { resumed: false, manager };
+			}
+			return { resumed: true, manager };
+		} finally {
+			claim();
+		}
+	} catch (error) {
+		if (!(error instanceof SessionLeaseUnavailableError)) throw error;
+		throw new SessionResolutionError(
+			`Session "${sessionId}" was not opened. ${error.message}. Nothing was written.`,
+			"omp opens a session under --session-id only while it holds the session's ownership lease.",
+		);
+	}
 }
 
 function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSession" | "resume">): void {
@@ -1224,9 +1329,11 @@ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSessi
 }
 
 /**
- * Resolves CLI session flags into an existing, forked, in-memory, or cancelled session manager.
+ * Resolves CLI session flags into an existing, forked, in-memory, new, or cancelled session manager.
  * `"preliminary"` flag ownership is the startup parse, before extensions may claim a built-in-named flag;
  * `onSessionContinuation` hears when the chosen session's conversation went on in a newer file.
+ * A `--session-id` launch that finds its stored session sets `parsed.resume` to
+ * the id, as `--continue <id>` does, so the rest of startup treats it as that resume.
  */
 export async function createSessionManager(
 	parsed: Args,
@@ -1239,6 +1346,21 @@ export async function createSessionManager(
 	} = {},
 ): Promise<SessionManager | undefined> {
 	const { sessionDir } = parsed;
+	if (parsed.sessionId !== undefined) {
+		const opening = await openOrCreateSessionById(
+			parsed.sessionId,
+			cwd,
+			sessionDir,
+			askToMoveSession,
+			options.onSessionContinuation,
+		);
+		// The stored session opened as `--resume <id>` opens it, so startup must go on as that resume
+		// does: a declined move exits, the launch switches to the session's project, and the session
+		// keeps its model, thinking level and prewalk choice. A new session under the id, or one that holds
+		// no message or title yet, is a fresh launch.
+		if (opening.resumed) parsed.resume = parsed.sessionId;
+		return opening.manager;
+	}
 	if (parsed.fork) {
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");
 		const forkSource = parsed.fork;
@@ -1751,6 +1873,7 @@ export async function runRootCommand(
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
+		validateSessionIdLaunch(parsedArgs);
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
@@ -1884,13 +2007,6 @@ export async function runRootCommand(
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
 
-		const explicitSessionSelection = Boolean(
-			parsedArgs.continue ||
-			parsedArgs.resume ||
-			parsedArgs.fork ||
-			parsedArgs.restore ||
-			isForeignSessionImport(parsedArgs),
-		);
 		// A resumed session whose conversation went on in another file resumes that file; say so.
 		const resumedContinuations: SessionContinuation[] = [];
 		const importForeignSession = async (source: ForeignSessionSource): Promise<SessionManager> => {
@@ -1963,6 +2079,15 @@ export async function runRootCommand(
 						},
 					),
 		);
+		// After session resolution: a `--session-id` launch that resumed its stored session reads as
+		// `--resume <id>` here, so `--preset` keeps that session's thinking level as it does for a resume.
+		const explicitSessionSelection = Boolean(
+			parsedArgs.continue ||
+			parsedArgs.resume ||
+			parsedArgs.fork ||
+			parsedArgs.restore ||
+			isForeignSessionImport(parsedArgs),
+		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
@@ -1986,7 +2111,12 @@ export async function runRootCommand(
 				scopedModels = await resolveStartupScopedModels();
 			}
 		};
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		// A `--session-id` launch runs in its session's project even when it is no resume: a session a
+		// failed first launch left unnamed and without a message may lie in another project; one it
+		// created lies here.
+		const adoptsSessionProject =
+			typeof parsedArgs.resume === "string" || foreignSource || parsedArgs.sessionId !== undefined;
+		if (adoptsSessionProject && sessionManager && !parsedArgs.noSession) {
 			await adoptResumedProject(sessionManager, sessionManager.getRecordedCwd() ?? sessionManager.getCwd());
 		}
 

@@ -16,6 +16,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { Args, Mode } from "./args";
 import { PREPAINT_MODES, parsePrepaintMode } from "./prepaint";
 import { CliUsageError } from "./usage-error";
+import { CANONICAL_SESSION_ID_RE } from "../session/session-id-format";
 
 /** Runtime dependencies `args.ts` injects into the setters that validate input. */
 export interface ParseDeps {
@@ -211,6 +212,15 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 			`Invalid --service-tier value: ${JSON.stringify(value)}. Expected one of: ${SERVICE_TIER_OPENAI_VALUES.join(", ")}.`,
 		);
 	}),
+	// Thrown at parse time, unlike the deferred enum errors: a deferred error would let `--fork`,
+	// `--resume` or an import act before the launch is refused. No extension flag shadows it
+	// (see FLAGS_EXTENSIONS_CANNOT_SHADOW), so the extension-aware reparse reads it the same way.
+	"--session-id": assign("sessionId", value => {
+		// Lowercased: omp mints lowercase ids, and macOS `uuidgen` prints uppercase.
+		const id = value.toLowerCase();
+		if (CANONICAL_SESSION_ID_RE.test(id)) return id;
+		throw new CliUsageError(`Invalid --session-id value: ${JSON.stringify(value)}. Expected a UUID.`);
+	}),
 	"--spinner-interval": assign("spinnerInterval", withFlagError(parseSpinnerInterval)),
 	"--max-fps": assign("maxFps", withFlagError(parseMaxFps)),
 	"--motion": assign("motion", withFlagError(parseMotionMode)),
@@ -276,6 +286,16 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set(
  */
 export const EXTENSION_SHADOWABLE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
 
+/**
+ * Built-in flags no extension flag of the same name shadows, by the name an extension registers
+ * (without the dashes). `--session-id` selects or creates the session in the startup parse, before
+ * extensions load, so an extension that could own the name would either fail that parse with its
+ * own value or have a session opened for a value it meant for itself. {@link applyExtensionFlags}
+ * drops such a name from the flag set it reparses with, so both parses read the built-in flag and
+ * the extension's flag gets no value.
+ */
+export const FLAGS_EXTENSIONS_CANNOT_SHADOW: Readonly<Record<string, true>> = { "session-id": true };
+
 /** Marker the profile bootstrap leaves where stripping `--profile`/`--alias` would join argv tokens. */
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";
 
@@ -310,6 +330,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-claude": true,
 	"--from-codex": true,
 	"--goal": true,
+	"--session-id": true,
 };
 
 /**

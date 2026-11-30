@@ -69,6 +69,8 @@ const NAMED_SOURCES: Record<string, ValueSource> = {
 	tools: { kind: "list", values: BUILTIN_TOOL_NAMES },
 	"session-dir": DIR,
 	"plugin-dir": DIR,
+	// Free text with nothing to complete (not a path).
+	"session-id": { kind: "value" },
 };
 
 function optionsValue(desc: FlagDescriptor | ArgDescriptor): ValueSource | undefined {

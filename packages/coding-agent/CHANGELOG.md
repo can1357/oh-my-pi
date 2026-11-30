@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `--session-id <uuid>` to resume the session with that id or start a new one under it, so a launcher can record the id before the first launch and run the same command every time ([#20758](https://github.com/can1357/oh-my-pi/pull/20758) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

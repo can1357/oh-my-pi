@@ -39,6 +39,12 @@ export interface Args extends TableFlagFields {
 	/** `--restore`: resume the session {@link resume} names, then go on with what its last process left unfinished. */
 	restore?: boolean;
 	mode?: Mode;
+	/**
+	 * `--session-id`: resume the stored session that holds this id (a UUID, lowercased), or start
+	 * a new session under it instead of a minted one. Refused beside any other session selector
+	 * and beside `--goal`.
+	 */
+	sessionId?: string;
 	/** Collab link to join at startup (set by the `join` subcommand; no CLI flag). */
 	join?: string;
 	models?: string[];
@@ -100,6 +106,36 @@ export function validateRestoreLaunch(args: Args, interactive: boolean): void {
 			"--restore resumes one existing session (no continue, fork, import, goal, or --no-session).",
 		);
 	}
+}
+
+/**
+ * Reject a `--session-id` launch that also names another session selector:
+ * `--session-id` selects its session itself (the one holding the id, or a new
+ * one under it), and every other selector opens, forks, imports or drops one.
+ * ACP mode is refused too: it starts a session for each client request, so
+ * the id would name none of them. `--goal` is refused because the id can name
+ * a stored session, and a goal needs a fresh one ({@link validateGoalLaunch}).
+ * Judged on the startup parse, before session resolution. `-r` and `--session`
+ * are spellings of `--resume`, and `-c` of `--continue`.
+ */
+export function validateSessionIdLaunch(args: Args): void {
+	if (args.sessionId === undefined) return;
+	const selectors: ReadonlyArray<readonly [boolean, string]> = [
+		[args.restore === true, "--restore"],
+		[args.resume !== undefined, "--resume"],
+		[args.continue === true, "--continue"],
+		[args.fork !== undefined, "--fork"],
+		[args.noSession === true, "--no-session"],
+		[args.fromClaude === true, "--from-claude"],
+		[args.fromCodex === true, "--from-codex"],
+		[args.mode === "acp", "--mode acp"],
+		[args.goal !== undefined, "--goal"],
+	];
+	const other = selectors.find(([given]) => given)?.[1];
+	if (other === undefined) return;
+	throw new CliUsageError(
+		`--session-id cannot be combined with ${other}: --session-id selects the session itself, resuming or starting it under that id.`,
+	);
 }
 
 /** Reject a `--restore` launch carrying a prompt. Runs on the extension-aware reparse, where positionals are settled. */
@@ -239,6 +275,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				// The flag-looking token is still its (rejected) value: `--preset --profile work` must
 				// not activate a profile.
 				if (hasValue) i++;
+			} else if (arg === "--session-id") {
+				// Dropping the flag would start a session under a minted id the launcher never recorded.
+				throw new CliUsageError("--session-id requires a UUID.");
 			}
 		} else if (Object.hasOwn(OPTIONAL_FLAGS, arg)) {
 			const config = OPTIONAL_FLAGS[arg];

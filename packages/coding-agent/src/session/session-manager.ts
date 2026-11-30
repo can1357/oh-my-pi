@@ -1070,6 +1070,17 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
+ * What {@link SessionManager.createWithSessionId} did with a launcher-chosen id. Only `created`
+ * wrote anything.
+ * - `held`: a stored session already holds the id.
+ * - `owned-elsewhere`: another live omp process owns the id.
+ */
+export type SessionIdCreation =
+	| { status: "created"; manager: SessionManager }
+	| { status: "held" }
+	| { status: "owned-elsewhere" };
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -1337,7 +1348,7 @@ export class SessionManager {
 	 * does. A failed claim is retried on the next write, so a writer takes over
 	 * once the owner closed the session or exited.
 	 */
-	#claimSession(options?: { draftCwd?: string; draftDirectories?: readonly string[] }): void {
+	#claimSession(options?: { draftCwd?: string; draftDirectories?: readonly string[]; strict?: boolean }): void {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
 		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
@@ -2356,7 +2367,7 @@ export class SessionManager {
 			this.#sessionDir = path.resolve(options.sessionDir);
 			this.#storage.ensureDirSync(this.#sessionDir);
 		}
-		this.#sessionId = mintSessionId();
+		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -2404,7 +2415,13 @@ export class SessionManager {
 			this.#sessionFile =
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-			this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
+			// A chosen id may be another live process's: claimed strictly, so a lease that cannot be
+			// taken throws SessionLeaseUnavailableError rather than leaving the id's owner unknown.
+			this.#claimSession({
+				draftCwd: this.#cwd,
+				draftDirectories: this.#additionalDirectories,
+				strict: options?.sessionId !== undefined,
+			});
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
@@ -4589,12 +4606,75 @@ export class SessionManager {
 	 * Create a new session.
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
+	 * @param options New-session options; `sessionId` names the session instead of a minted id, and
+	 *   `suppressBreadcrumb` keeps the terminal's last-session record untouched.
 	 */
-	static create(cwd: string, sessionDir?: string, storage: SessionStorage = new FileSessionStorage()): SessionManager {
+	static create(
+		cwd: string,
+		sessionDir?: string,
+		storage: SessionStorage = new FileSessionStorage(),
+		options?: NewSessionOptions & { suppressBreadcrumb?: boolean },
+	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#resetToNewSession();
+		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+		manager.#resetToNewSession(options);
 		return manager;
+	}
+
+	/**
+	 * Create a new session under a launcher-chosen id, reserved for this process. Creating it takes
+	 * the id's ownership lease (strictly, as for every chosen id), then `isHeld` is asked whether a
+	 * stored session already holds the id, and only then is the header written and the session
+	 * recorded as the terminal's last session. So a second launch under the id, in another live
+	 * process, finds it taken, and a later one finds it stored. Writes nothing when another live
+	 * process owns the id or `isHeld` answers `true`. Every outcome but `created` gives the lease up,
+	 * also when `isHeld` or the header write throws, so a launch that failed never keeps the id from
+	 * another process.
+	 * @throws {SessionLeaseUnavailableError} when the lease cannot be taken at all.
+	 */
+	static async createWithSessionId(
+		cwd: string,
+		sessionDir: string | undefined,
+		sessionId: string,
+		isHeld: () => Promise<boolean>,
+	): Promise<SessionIdCreation> {
+		const manager = SessionManager.create(cwd, sessionDir, undefined, { sessionId, suppressBreadcrumb: true });
+		let created = false;
+		try {
+			// Creating the session claimed the id; no lease means another live omp process holds it.
+			if (manager.#sessionClaim?.release === undefined) return { status: "owned-elsewhere" };
+			if (await isHeld()) return { status: "held" };
+			manager.#suppressBreadcrumb = false;
+			await manager.ensureOnDisk();
+			created = true;
+			return { status: "created", manager };
+		} finally {
+			if (!created) {
+				// Closing gives up the manager's share of the lease; a close error must not hide the outcome.
+				try {
+					await manager.close();
+				} catch (closeError) {
+					logger.warn("Could not close a session that was not created", {
+						sessionId,
+						error: toError(closeError).message,
+					});
+				}
+			}
+		}
+	}
+
+	/**
+	 * Claim this process's ownership of the stored session `sessionId` at `sessionPath` before
+	 * opening it, as {@link renameSessionTitle} does, so a caller can refuse a session another
+	 * live omp process owns before opening it changes anything. Returns the release callback, or
+	 * `null` while another live process owns the session. A manager that opens the session takes
+	 * its own claim at its first write or {@link isOwnedElsewhere}; release this one after that.
+	 * Strict: a lease that cannot be taken at all throws {@link SessionLeaseUnavailableError},
+	 * because the caller could not then tell whether another process owns the session.
+	 */
+	static claimStoredSession(sessionPath: string, sessionId: string): (() => void) | null {
+		return new FileSessionStorage().claimSession(sessionId, sessionPath, { strict: true });
 	}
 
 	/**
@@ -4828,6 +4908,7 @@ export class SessionManager {
 	 * Open a session whose recorded directory `recordedCwd` is gone and move it,
 	 * artifacts included, into `cwd` so it resumes from there.
 	 * @param sessionDir Target session directory; defaults to `cwd`'s.
+	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @throws {SessionMoveRefusedError} when another live omp process writes the session.
 	 */
 	static async openRelocated(
@@ -4835,12 +4916,16 @@ export class SessionManager {
 		recordedCwd: string,
 		cwd: string,
 		sessionDir?: string,
+		options?: { throwIfMissing?: boolean },
 	): Promise<SessionManager> {
 		// Anchor at the missing recorded cwd: `open` otherwise falls back to the
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
 		// target equals it. moveTo never chdirs, so the stale cwd is only the
 		// relocation source, not a directory we enter.
-		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, { initialCwd: recordedCwd });
+		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, {
+			initialCwd: recordedCwd,
+			throwIfMissing: options?.throwIfMissing,
+		});
 		try {
 			await manager.moveTo(cwd, sessionDir);
 		} catch (error) {

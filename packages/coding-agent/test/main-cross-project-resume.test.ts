@@ -158,10 +158,15 @@ describe("runRootCommand — cross-project --resume", () => {
 		setProjectDir(originalProject);
 	});
 
-	/** Runs `omp [...] --resume 019e84ed --print`, stopping once session options are built. */
-	async function resume(settings: Settings, launchArgs: string[] = [], onSession?: (cwd?: string) => void) {
+	/** Runs `omp [...] <selector> --print`, stopping once session options are built. */
+	async function launch(
+		settings: Settings,
+		selector: string[],
+		launchArgs: string[] = [],
+		onSession?: (cwd?: string) => void,
+	) {
 		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
-		const rawArgs = [...launchArgs, "--resume", "019e84ed", "--print"];
+		const rawArgs = [...launchArgs, ...selector, "--print"];
 		const parsed = parseArgs(rawArgs);
 		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
 		let manager: SessionManager | undefined;
@@ -181,8 +186,11 @@ describe("runRootCommand — cross-project --resume", () => {
 			authStorage.close();
 			await manager?.close();
 		}
-		return { parsed, managerCwd: manager?.getCwd() };
+		return { parsed, managerCwd: manager?.getCwd(), managerFile: manager?.getSessionFile() };
 	}
+	/** Runs `omp [...] --resume 019e84ed --print`. */
+	const resume = (settings: Settings, launchArgs: string[] = [], onSession?: (cwd?: string) => void) =>
+		launch(settings, ["--resume", "019e84ed"], launchArgs, onSession);
 	const isolatedSettings = (extra = {}) => Settings.isolated({ "marketplace.autoUpdate": "off", ...extra });
 
 	it("uses the destination cwd after access returns during resume", async () => {
@@ -242,6 +250,64 @@ describe("runRootCommand — cross-project --resume", () => {
 		await resume(isolatedSettings({ enabledModels: [{ paths: [resumedProject], models: ["model-resumed"] }] }));
 		expect(resolveModelScope).toHaveBeenCalledTimes(1);
 		expect(resolveModelScope.mock.calls[0]?.[0]).toEqual(["model-resumed"]);
+	}, 15_000);
+
+	/** Stores `entries` under a fresh id in the resumed project, then launches `--session-id <id>` from the launch project. */
+	async function launchStoredSessionId(entries: object[]) {
+		// Drops the lookup mock `beforeEach` installed: the real exact-id lookup must find the stored session.
+		vi.restoreAllMocks();
+		// Its own id: session ownership leases are keyed by id and shared across test processes.
+		const sessionId = crypto.randomUUID();
+		const stamp = new Date(0).toISOString();
+		const storedFile = path.join(
+			SessionManager.getDefaultSessionDir(resumedProject),
+			`1970-01-01T00-00-00-000Z_${sessionId}.jsonl`,
+		);
+		const header = { type: "session", version: 3, id: sessionId, cwd: resumedProject, timestamp: stamp };
+		await Bun.write(storedFile, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+		const settings = isolatedSettings();
+		const reloadForCwd = vi.spyOn(settings, "reloadForCwd");
+		const preloadedCwds: (string | undefined)[] = [];
+		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockImplementation(async (_home, cwd) => {
+			preloadedCwds.push(cwd);
+		});
+		let sessionOptionsCwd: string | undefined;
+		const { parsed, managerFile } = await launch(settings, ["--session-id", sessionId], [], cwd => {
+			sessionOptionsCwd = cwd;
+		});
+		return { parsed, sessionId, storedFile, managerFile, reloadForCwd, preloadedCwds, sessionOptionsCwd };
+	}
+
+	it("--session-id switches startup to the project of the stored session it resumes", async () => {
+		const stamp = new Date(0).toISOString();
+		const { parsed, sessionId, storedFile, managerFile, reloadForCwd, preloadedCwds, sessionOptionsCwd } =
+			await launchStoredSessionId([
+				{
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: stamp,
+					message: { role: "user", content: "hi", timestamp: 0 },
+				},
+			]);
+
+		expect(managerFile, "the stored session was resumed").toBe(storedFile);
+		expect(parsed.resume, "the launch resumes it").toBe(sessionId);
+		expect(getProjectDir(), "startup moved to the session's project").toBe(resumedProject);
+		expect(reloadForCwd).toHaveBeenCalledWith(resumedProject);
+		expect(preloadedCwds, "plugins were discovered for the session's project").toContain(resumedProject);
+		expect(sessionOptionsCwd, "the session runs in its project").toBe(resumedProject);
+	}, 15_000);
+
+	it("--session-id switches startup to the project of a stored session with no turn yet", async () => {
+		// A first launch there created the session, then failed before its first prompt.
+		const { parsed, storedFile, managerFile, sessionOptionsCwd } = await launchStoredSessionId([]);
+
+		expect(managerFile, "the stored session was opened").toBe(storedFile);
+		// Not a resume: no `--resume` gate moves startup, so the `--session-id` one must.
+		expect(parsed.resume, "the launch starts fresh").toBeUndefined();
+		expect(getProjectDir(), "startup moved to the session's project").toBe(resumedProject);
+		expect(sessionOptionsCwd, "the session runs in its project").toBe(resumedProject);
 	}, 15_000);
 });
 
